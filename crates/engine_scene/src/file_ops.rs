@@ -42,6 +42,8 @@ use serde_json::Value;
 /// size MCP opens a scene at, and the size prefabs are loaded at. A policy limit; a larger file
 /// refuses the rename ([`MAP_UNREADABLE`], [`PREFAB_UNREADABLE`]).
 pub const MAX_REFERENCE_MAP_BYTES: u64 = 32 << 20;
+// A map's recovery copy is read at the size the rename reads maps at.
+const _: () = assert!(MAX_REFERENCE_MAP_BYTES == crate::document::MAX_MAP_RECOVERY_BYTES);
 
 /// A project map could not be read (missing permission, not a regular file, a link, too large,
 /// not UTF-8), so whether it uses the script is unknown.
@@ -988,7 +990,8 @@ fn plan_recovery_rewrites<H: ProjectFileHost + ?Sized>(
             if !copy_full.exists() {
                 continue; // What Studio checks before offering a map's copy.
             }
-            match read_map(&root, &copy) {
+            // Read as Studio's map recovery reads it back.
+            match crate::document::read_map_recovery(&file_full) {
                 Ok(Some(text)) => text,
                 Ok(None) => continue,
                 Err(why) => {

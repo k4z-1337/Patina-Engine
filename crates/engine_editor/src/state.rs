@@ -3402,7 +3402,15 @@ impl StudioState {
     #[cfg(not(target_family = "wasm"))]
     fn read_recovery(&mut self) -> Result<SceneDocument, SceneSdkError> {
         let autosave = engine_scene::document::autosave_path_for(&self.scene_path);
-        SceneDocument::load_from_path(&autosave).inspect_err(|err| {
+        // Bounded, and only a regular file: never a folder, a symlink or a FIFO.
+        match engine_scene::document::read_map_recovery(&self.scene_path) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => Err("it no longer exists".to_owned()),
+            Err(why) => Err(why),
+        }
+        .map_err(SceneSdkError::Io)
+        .and_then(|text| SceneDocument::from_json(&text))
+        .inspect_err(|err| {
             let message = format!("Failed to recover `{}`: {err}", autosave.display());
             self.last_error_banner = Some(message.clone());
             self.log(LogLevel::Error, message);

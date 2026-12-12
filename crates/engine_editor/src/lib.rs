@@ -452,6 +452,89 @@ mod tests {
             );
         }
 
+        /// A map recovery copy Studio cannot read whole as a regular file is refused plainly,
+        /// on both the Save and the Discard path, and nothing changes: not the map on disk, not
+        /// the copy, not the working document or its history. Over the limit (a valid scene
+        /// padded past 32 MiB), a folder, a symlink to a valid scene, a FIFO (which used to
+        /// block Studio until something wrote to it) and not UTF-8.
+        #[cfg(unix)]
+        #[test]
+        fn a_map_recovery_copy_studio_cannot_read_whole_is_refused_and_left_alone() {
+            use std::os::unix::fs::symlink;
+            let cases = [
+                "over the limit",
+                "a folder",
+                "a symlink",
+                "a FIFO",
+                "not UTF-8",
+            ];
+            for (n, what) in cases.into_iter().enumerate() {
+                for path in ["save", "discard"] {
+                    let mut case = Case::new(&format!("refused-{n}-{path}"));
+                    let valid = case.recovered.to_json_pretty().unwrap();
+                    fs::remove_file(&case.sidecar).unwrap();
+                    match what {
+                        "over the limit" => {
+                            let limit = engine_scene::document::MAX_MAP_RECOVERY_BYTES;
+                            let len = usize::try_from(limit).unwrap() + 1;
+                            let mut padded = valid.clone();
+                            padded.extend(std::iter::repeat_n(' ', len - valid.len()));
+                            fs::write(&case.sidecar, padded).unwrap();
+                        }
+                        "a folder" => fs::create_dir(&case.sidecar).unwrap(),
+                        "a symlink" => {
+                            let real = case.scene.with_file_name("elsewhere.json");
+                            fs::write(&real, &valid).unwrap();
+                            symlink(real, &case.sidecar).unwrap();
+                        }
+                        "a FIFO" => {
+                            let made = std::process::Command::new("mkfifo")
+                                .arg(&case.sidecar)
+                                .status();
+                            assert!(made.unwrap().success());
+                        }
+                        _ => fs::write(&case.sidecar, [0xff, 0xfe]).unwrap(),
+                    }
+                    let state = |p: &std::path::Path| {
+                        let m = fs::symlink_metadata(p).unwrap();
+                        (m.len(), m.modified().unwrap(), m.file_type())
+                    };
+                    let (copy, map) = (state(&case.sidecar), fs::read(&case.scene).unwrap());
+                    // Should the read wait on the FIFO, open it for writing after 5 s so the test
+                    // ends, and record that it had to.
+                    let (done, finished) = std::sync::mpsc::channel::<()>();
+                    let fifo = case.sidecar.clone();
+                    let watchdog = std::thread::spawn(move || {
+                        let timeout = std::time::Duration::from_secs(5);
+                        let waited = finished.recv_timeout(timeout).is_err();
+                        if waited {
+                            drop(fs::OpenOptions::new().write(true).open(&fifo));
+                        }
+                        waited
+                    });
+                    case.request();
+                    let result = if path == "save" {
+                        case.studio.confirm_save_and_continue()
+                    } else {
+                        case.studio.confirm_discard_and_continue()
+                    };
+                    let _ = done.send(());
+                    assert!(
+                        !watchdog.join().unwrap(),
+                        "{what}: the read waited on the copy"
+                    );
+                    assert!(result.is_err(), "{what} ({path}) is refused");
+                    assert!(
+                        case.studio.last_error_banner.is_some(),
+                        "{what}: said plainly"
+                    );
+                    case.assert_working_history();
+                    assert_eq!(fs::read(&case.scene).unwrap(), map, "{what}: the map stays");
+                    assert_eq!(state(&case.sidecar), copy, "{what}: the copy stays");
+                }
+            }
+        }
+
         #[test]
         fn invalid_recovery_never_saves_over_the_original() {
             let mut case = Case::new("invalid");
