@@ -777,7 +777,8 @@ pub const MAX_DRAFT_RECOVERY_BYTES: u64 = 16 * 1024 * 1024;
 /// Whether the draft recovery file of `file` (at [`autosave_path_for`]) is offered back: a
 /// regular file of at most [`MAX_DRAFT_RECOVERY_BYTES`] that is not older than `reference` (the
 /// file it recovers, or what was last saved from it). A missing `reference` does not make it
-/// stale. A map's recovery copy has no such rule: it is offered whenever it exists.
+/// stale. A map's recovery copy has no age rule: it is offered whenever it exists, and read
+/// with [`read_map_recovery`].
 #[cfg(not(target_family = "wasm"))]
 pub fn draft_recovery_is_current(file: &Path, reference: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(autosave_path_for(file)) else {
@@ -808,30 +809,76 @@ pub fn read_draft_recovery(file: &Path, reference: &Path) -> Option<String> {
     if !draft_recovery_is_current(file, reference) {
         return None;
     }
-    let path = autosave_path_for(file);
-    let checked = std::fs::symlink_metadata(&path).ok()?;
-    let opened = std::fs::File::open(&path).ok()?;
-    let meta = opened.metadata().ok()?;
-    if !meta.is_file() || !same_file(&checked, &meta) {
-        return None;
-    }
-    String::from_utf8(read_bounded(opened, MAX_DRAFT_RECOVERY_BYTES)?).ok()
+    read_regular_text(&autosave_path_for(file), MAX_DRAFT_RECOVERY_BYTES)
+        .ok()
+        .flatten()
 }
 
-/// At most `max` bytes from `reader`, or `None` when it holds more (or fails): it reads at most
-/// `max + 1` bytes, whatever the file does after it was checked.
+/// Largest map recovery copy (`<scene>.autosave.json`) read back, in bytes: the size a script
+/// rename reads a map's recovery copy at (`file_ops::MAX_REFERENCE_MAP_BYTES`), which is the
+/// size MCP opens a scene at. A policy limit. Studio writes a map's copy at any size; one over
+/// this is refused and left in place.
+pub const MAX_MAP_RECOVERY_BYTES: u64 = 32 << 20;
+
+/// The text of map `scene`'s recovery copy (at [`autosave_path_for`]), or `None` when there is
+/// none. Refused, with the reason, when it is not a regular file (a folder, a symlink, a FIFO),
+/// is over [`MAX_MAP_RECOVERY_BYTES`], cannot be read, is not UTF-8, or is swapped or grown past
+/// the limit after it was checked. It reads at most the limit plus one byte, and never writes or
+/// removes anything. Studio's map recovery reads the copy with this, and a script rename reads
+/// the map copies it re-points with it. A map's copy has no age rule: it is offered whenever it
+/// exists.
 #[cfg(not(target_family = "wasm"))]
-fn read_bounded(reader: impl std::io::Read, max: u64) -> Option<Vec<u8>> {
+pub fn read_map_recovery(scene: &Path) -> Result<Option<String>, String> {
+    read_regular_text(&autosave_path_for(scene), MAX_MAP_RECOVERY_BYTES)
+}
+
+/// What a recovery read says of a file that is not UTF-8: the words the read said before it was
+/// bounded.
+#[cfg(not(target_family = "wasm"))]
+const NOT_UTF8: &str = "stream did not contain valid UTF-8";
+
+/// The UTF-8 text of the regular file at `path`, read at most `max` bytes, or `None` when there
+/// is nothing there. Refused when it is not a regular file, is larger than `max`, cannot be read,
+/// is not UTF-8, or the file opened is not the one checked. It reads at most `max + 1` bytes,
+/// whatever the file does after it was checked.
+#[cfg(not(target_family = "wasm"))]
+fn read_regular_text(path: &Path, max: u64) -> Result<Option<String>, String> {
+    let checked = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !checked.is_file() {
+        return Err("it is not a regular file".to_owned());
+    }
+    let too_large = || format!("it is larger than {max} bytes");
+    if checked.len() > max {
+        return Err(too_large());
+    }
+    let opened = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = opened.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || !same_file(&checked, &meta) {
+        return Err("it changed while it was being read".to_owned());
+    }
+    let bytes = read_bounded(opened, max)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(too_large)?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| NOT_UTF8.to_owned())
+}
+
+/// At most `max` bytes from `reader`, or `None` when it holds more: it reads at most `max + 1`
+/// bytes, whatever the file does after it was checked.
+#[cfg(not(target_family = "wasm"))]
+fn read_bounded(reader: impl std::io::Read, max: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    reader
-        .take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    u64::try_from(bytes.len())
+    reader.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(u64::try_from(bytes.len())
         .ok()
         .filter(|&len| len <= max)
-        .map(|_| bytes)
+        .map(|_| bytes))
 }
 
 /// Whether `a` and `b` describe the same file: on Unix its device and inode, so a file swapped
@@ -912,10 +959,11 @@ mod disk_tests {
             pulled: 0,
             limit: 1001,
         };
-        assert_eq!(read_bounded(&mut endless, 1000), None);
+        assert_eq!(read_bounded(&mut endless, 1000).unwrap(), None);
         assert!(endless.pulled <= 1001 + 4096);
         let exact = std::io::Read::take(std::io::repeat(b'x'), 1000);
-        assert_eq!(read_bounded(exact, 1000).map(|b| b.len()), Some(1000));
+        let exact = read_bounded(exact, 1000).unwrap();
+        assert_eq!(exact.map(|b| b.len()), Some(1000));
     }
 
     /// A recovery copy swapped for a symlink to an over-limit file after its check is never
@@ -1036,5 +1084,142 @@ mod disk_tests {
         std::fs::write(&copy, "draft").unwrap();
         assert_eq!(read_draft_recovery(&file, &file).as_deref(), Some("draft"));
         assert_eq!(std::fs::read(&copy).unwrap(), b"draft");
+    }
+
+    /// A map's recovery copy that is not a regular file Studio can read whole is refused, with
+    /// why, and left exactly as it was, as is the map: over the limit, a folder, a symlink,
+    /// unreadable, a FIFO (refused before it is opened, so the read never waits on it), and not
+    /// UTF-8. A copy at the limit, and a good one, read back whole; no copy reads as none.
+    #[test]
+    fn refused_map_recovery_copies_are_left_byte_identical() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        type Make<'a> = &'a dyn Fn(&Path, &Path);
+        let cases: [(&str, Make, &str); 6] = [
+            (
+                "over the limit",
+                &|copy, _| {
+                    std::fs::File::create(copy)
+                        .unwrap()
+                        .set_len(MAX_MAP_RECOVERY_BYTES + 1)
+                        .unwrap();
+                },
+                "it is larger than 33554432 bytes",
+            ),
+            (
+                "a folder",
+                &|copy, _| std::fs::create_dir(copy).unwrap(),
+                "it is not a regular file",
+            ),
+            (
+                "a symlink",
+                &|copy, scene| {
+                    let real = scene.with_file_name("real.json");
+                    std::fs::write(&real, "{}").unwrap();
+                    symlink(real, copy).unwrap();
+                },
+                "it is not a regular file",
+            ),
+            (
+                "unreadable",
+                &|copy, _| {
+                    std::fs::write(copy, "{}").unwrap();
+                    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o000)).unwrap();
+                },
+                "Permission denied (os error 13)",
+            ),
+            (
+                "a FIFO",
+                &|copy, _| {
+                    let made = std::process::Command::new("mkfifo").arg(copy).status();
+                    assert!(made.unwrap().success());
+                },
+                "it is not a regular file",
+            ),
+            (
+                "not UTF-8",
+                &|copy, _| std::fs::write(copy, [0xff, 0xfe]).unwrap(),
+                NOT_UTF8,
+            ),
+        ];
+        let state = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .map(|m| (m.len(), m.modified().unwrap(), m.file_type()))
+        };
+        for (what, make, why) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let scene = dir.path().join("level.scene.json");
+            std::fs::write(&scene, "{}").unwrap();
+            let copy = autosave_path_for(&scene);
+            make(&copy, &scene);
+            if what == "unreadable" && std::fs::read(&copy).is_ok() {
+                eprintln!("skipped `unreadable`: this user can read a file with no permissions");
+                continue;
+            }
+            let (was_copy, was_scene) = (state(&copy), state(&scene));
+            assert_eq!(read_map_recovery(&scene), Err(why.to_owned()), "{what}");
+            assert_eq!(
+                (state(&copy), state(&scene)),
+                (was_copy, was_scene),
+                "{what}"
+            );
+            assert_eq!(std::fs::read(&scene).unwrap(), b"{}", "{what}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("level.scene.json");
+        assert_eq!(read_map_recovery(&scene), Ok(None), "no copy");
+        let copy = autosave_path_for(&scene);
+        std::fs::File::create(&copy)
+            .unwrap()
+            .set_len(MAX_MAP_RECOVERY_BYTES)
+            .unwrap();
+        let at_limit = read_map_recovery(&scene).unwrap().map(|t| t.len());
+        assert_eq!(
+            at_limit,
+            Some(usize::try_from(MAX_MAP_RECOVERY_BYTES).unwrap())
+        );
+        std::fs::write(&copy, "{}").unwrap();
+        assert_eq!(read_map_recovery(&scene), Ok(Some("{}".to_owned())));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"{}");
+    }
+
+    /// A map's recovery copy swapped for a symlink to an over-limit file after its check is
+    /// never read back: every copy read is the regular one that was checked.
+    #[test]
+    fn a_map_recovery_copy_swapped_after_its_check_is_never_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("level.scene.json");
+        let copy = autosave_path_for(&scene);
+        let big = dir.path().join("big.bin");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_MAP_RECOVERY_BYTES + 1)
+            .unwrap();
+        std::fs::write(&copy, "{}").unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, copy, big) = (stop.clone(), copy.clone(), big.clone());
+            let (small, link) = (dir.path().join("small.tmp"), dir.path().join("link.tmp"));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::fs::write(&small, "{}").unwrap();
+                    std::fs::rename(&small, &copy).unwrap();
+                    let _ = std::fs::remove_file(&link);
+                    std::os::unix::fs::symlink(&big, &link).unwrap();
+                    std::fs::rename(&link, &copy).unwrap();
+                }
+            })
+        };
+        let mut read = 0u32;
+        for _ in 0..20_000 {
+            if let Ok(Some(text)) = read_map_recovery(&scene) {
+                assert_eq!(text, "{}", "only the checked copy is read");
+                read += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(read > 0, "the regular copy is still read");
     }
 }
