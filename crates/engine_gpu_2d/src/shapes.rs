@@ -171,12 +171,7 @@ impl VectorShape2d {
 
     /// Creates an anti-aliased line segment with rounded end-caps from `a_px` to `b_px`.
     #[must_use]
-    pub fn capsule(
-        a_px: [f32; 2],
-        b_px: [f32; 2],
-        thickness_px: f32,
-        fill_rgba: [f32; 4],
-    ) -> Self {
+    pub fn capsule(a_px: [f32; 2], b_px: [f32; 2], thickness_px: f32, fill_rgba: [f32; 4]) -> Self {
         let dx = b_px[0] - a_px[0];
         let dy = b_px[1] - a_px[1];
         let len = dx.hypot(dy);
@@ -221,12 +216,7 @@ impl VectorShape2d {
 
     /// Attaches a soft world-aligned drop shadow beneath the shape.
     #[must_use]
-    pub const fn with_shadow(
-        mut self,
-        offset_px: [f32; 2],
-        blur_px: f32,
-        rgba: [f32; 4],
-    ) -> Self {
+    pub const fn with_shadow(mut self, offset_px: [f32; 2], blur_px: f32, rgba: [f32; 4]) -> Self {
         self.shadow_offset_px = offset_px;
         self.shadow_blur_px = blur_px.max(0.0);
         self.shadow_rgba = rgba;
@@ -377,7 +367,12 @@ pub fn pack_gpu_sdf_shape(shape: &VectorShape2d) -> GpuSdfShape2d {
         center_half: [shape.center_px[0], shape.center_px[1], hx, hy],
         rot_kind_param: [rot_cos, rot_sin, shape.kind.as_f32(), shape.param_px],
         stroke_aa_shadow: [stroke_w, aa_w, shadow_blur, quad_pad],
-        shadow_offset_pad: [shape.shadow_offset_px[0], shape.shadow_offset_px[1], 0.0, 0.0],
+        shadow_offset_pad: [
+            shape.shadow_offset_px[0],
+            shape.shadow_offset_px[1],
+            0.0,
+            0.0,
+        ],
         fill_rgba: shape.fill_rgba,
         stroke_rgba: shape.stroke_rgba,
         shadow_rgba: shape.shadow_rgba,
@@ -593,7 +588,13 @@ pub fn pick_sprites_2d(world_px: [f32; 2], sprites: &[Sprite2d]) -> Vec<PickHit2
         let tex_bucket =
             u16::try_from(sprite.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
         let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-        let sort_key = SortKey2d::new(sprite.layer, sprite.blend, sprite.sort_y, tex_bucket, seq_u16);
+        let sort_key = SortKey2d::new(
+            sprite.layer,
+            sprite.blend,
+            sprite.sort_y,
+            tex_bucket,
+            seq_u16,
+        );
         hits.push(PickHit2d {
             sprite_index,
             stable_id: sprite.stable_id,

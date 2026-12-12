@@ -103,7 +103,10 @@ impl fmt::Display for ColorLutError3d {
                 write!(f, "malformed cube LUT entry at line {line}: {detail}")
             }
             Self::EntryCountMismatch { expected, found } => {
-                write!(f, "cube LUT entry count mismatch: expected {expected}, found {found}")
+                write!(
+                    f,
+                    "cube LUT entry count mismatch: expected {expected}, found {found}"
+                )
             }
         }
     }
@@ -206,7 +209,10 @@ impl ColorLut3d {
 
     /// Evaluates a deterministic sRGB color mapping function across the `16×16×16` lattice.
     #[must_use]
-    pub fn from_rgb_fn(title: impl Into<String>, mut map_rgb: impl FnMut([f32; 3]) -> [f32; 3]) -> Self {
+    pub fn from_rgb_fn(
+        title: impl Into<String>,
+        mut map_rgb: impl FnMut([f32; 3]) -> [f32; 3],
+    ) -> Self {
         let mut rgba8_strip = vec![0u8; COLOR_LUT_STRIP_BYTES_3D];
         for b in 0..COLOR_LUT_DIM_3D {
             let bf = dim_index_to_norm(b, COLOR_LUT_DIM_3D);
@@ -279,12 +285,12 @@ impl ColorLut3d {
                         detail: "duplicate LUT_3D_SIZE directive".to_owned(),
                     });
                 }
-                let parsed = rest
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| ColorLutError3d::InvalidDimension {
-                        detail: format!("cannot parse `{}` as u32", rest.trim()),
-                    })?;
+                let parsed =
+                    rest.trim()
+                        .parse::<u32>()
+                        .map_err(|_| ColorLutError3d::InvalidDimension {
+                            detail: format!("cannot parse `{}` as u32", rest.trim()),
+                        })?;
                 if !(2..=MAX_CUBE_LUT_DIM_3D).contains(&parsed) {
                     return Err(ColorLutError3d::InvalidDimension {
                         detail: format!(
@@ -459,10 +465,12 @@ fn parse_rgb_triple(s: &str, line: u32) -> Result<[f32; 3], ColorLutError3d> {
                 detail: format!("expected 3 floats, got {idx}"),
             });
         };
-        let v = tok.parse::<f32>().map_err(|_| ColorLutError3d::MalformedEntry {
-            line,
-            detail: format!("invalid float `{tok}`"),
-        })?;
+        let v = tok
+            .parse::<f32>()
+            .map_err(|_| ColorLutError3d::MalformedEntry {
+                line,
+                detail: format!("invalid float `{tok}`"),
+            })?;
         if !v.is_finite() {
             return Err(ColorLutError3d::MalformedEntry {
                 line,
@@ -581,9 +589,21 @@ mod tests {
         let lut = ColorLut3d::parse_cube(cube.as_bytes()).expect("parse 17^3 .cube");
         assert_eq!(lut.title(), "SwapRB17");
         let out = lut.sample_cpu([0.90, 0.40, 0.15]);
-        assert!((out[0] - 0.15).abs() < 0.02, "expected swapped R~0.15, got {}", out[0]);
-        assert!((out[1] - 0.40).abs() < 0.02, "expected G~0.40, got {}", out[1]);
-        assert!((out[2] - 0.90).abs() < 0.02, "expected swapped B~0.90, got {}", out[2]);
+        assert!(
+            (out[0] - 0.15).abs() < 0.02,
+            "expected swapped R~0.15, got {}",
+            out[0]
+        );
+        assert!(
+            (out[1] - 0.40).abs() < 0.02,
+            "expected G~0.40, got {}",
+            out[1]
+        );
+        assert!(
+            (out[2] - 0.90).abs() < 0.02,
+            "expected swapped B~0.90, got {}",
+            out[2]
+        );
 
         let presets = [
             ColorLutPreset3d::Identity,

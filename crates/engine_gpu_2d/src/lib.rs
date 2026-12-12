@@ -92,9 +92,9 @@ pub use sdf_font::{
     bake_builtin_sdf_font_atlas, bake_sdf_from_alpha_mask, pack_gpu_sdf_glyph,
 };
 pub use shapes::{
-    GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d,
-    ShapePickHit2d, VectorShape2d, pack_gpu_sdf_shape, pick_shapes_2d, pick_sprites_2d,
-    pick_top_shape_2d, pick_top_sprite_2d, sprite_contains_world_point,
+    GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d, ShapePickHit2d,
+    VectorShape2d, pack_gpu_sdf_shape, pick_shapes_2d, pick_sprites_2d, pick_top_shape_2d,
+    pick_top_sprite_2d, sprite_contains_world_point,
 };
 pub use skinned_mesh::{
     MAX_MESH_CAGE_CELLS_2D, MAX_SKINNED_GRID_SUBDIV_2D, MeshCage2d, SkinnedMesh2d, SkinnedVertex2d,

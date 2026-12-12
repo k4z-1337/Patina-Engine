@@ -2580,11 +2580,12 @@ impl FrameEncoder {
                     ),
                 })?;
         let (mip_w, mip_h) = mip_extent_2d(dst_entry.desc.width, dst_entry.desc.height, mip_level);
-        let unpadded_row = u64::from(mip_w)
-            .checked_mul(u64::from(bpp))
-            .ok_or(GpuError::ArithmeticOverflow {
-                context: "copy_buffer_to_texture_mip::unpadded_row",
-            })?;
+        let unpadded_row =
+            u64::from(mip_w)
+                .checked_mul(u64::from(bpp))
+                .ok_or(GpuError::ArithmeticOverflow {
+                    context: "copy_buffer_to_texture_mip::unpadded_row",
+                })?;
         if bytes_per_row == 0 || !bytes_per_row.is_multiple_of(256) {
             return Err(GpuError::InvalidDescriptor {
                 field: "bytes_per_row",
@@ -2709,7 +2710,13 @@ impl FrameEncoder {
         }
         let (src_w, src_h) = mip_extent_2d(src_entry.desc.width, src_entry.desc.height, src_mip);
         let (dst_w, dst_h) = mip_extent_2d(dst_entry.desc.width, dst_entry.desc.height, dst_mip);
-        if width == 0 || height == 0 || width > src_w || height > src_h || width > dst_w || height > dst_h {
+        if width == 0
+            || height == 0
+            || width > src_w
+            || height > src_h
+            || width > dst_w
+            || height > dst_h
+        {
             return Err(GpuError::InvalidDescriptor {
                 field: "copy_extent",
                 detail: format!(

@@ -710,7 +710,8 @@ mod tests {
 
         // Verify inv_mv maps the camera-relative surface point back to local (0, 0, 0)!
         let view = cam_origin.view_matrix_camera_relative();
-        let center_view = view.transform_point3(cam_origin.relative_position(d_origin.position_world));
+        let center_view =
+            view.transform_point3(cam_origin.relative_position(d_origin.position_world));
         let inv_mv = Mat4::from_cols_array_2d(&gpu_origin.inv_mv);
         let p_local = inv_mv.transform_point3(center_view);
         assert!(

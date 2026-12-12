@@ -129,7 +129,11 @@ impl DepthOfField3dSettings {
             *state = state.wrapping_mul(0x0100_0000_01b3);
         };
         let mix_f32 = |state: &mut u64, v: f32| {
-            let bits = if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+            let bits = if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            };
             for byte in bits.to_le_bytes() {
                 mix_u8(state, byte);
             }
@@ -209,7 +213,11 @@ impl Fxaa3dSettings {
             *state = state.wrapping_mul(0x0100_0000_01b3);
         };
         let mix_f32 = |state: &mut u64, v: f32| {
-            let bits = if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+            let bits = if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            };
             for byte in bits.to_le_bytes() {
                 mix_u8(state, byte);
             }
@@ -531,11 +539,29 @@ mod tests {
         assert!(!def_dof.enabled && !def_fxaa.enabled);
 
         let dof = DepthOfField3dSettings::cinematic(8.0, 2.0, 6.0);
-        assert_eq!(dof.evaluate_signed_coc(8.0), 0.0, "exact focal plane must have CoC == 0");
-        assert_eq!(dof.evaluate_signed_coc(6.5), 0.0, "inside focus_range must have CoC == 0");
-        assert_eq!(dof.evaluate_signed_coc(9.5), 0.0, "inside focus_range must have CoC == 0");
-        assert!(dof.evaluate_signed_coc(2.5) < -0.4, "near foreground must have negative CoC");
-        assert!(dof.evaluate_signed_coc(18.0) > 0.6, "far background must have positive CoC");
+        assert_eq!(
+            dof.evaluate_signed_coc(8.0),
+            0.0,
+            "exact focal plane must have CoC == 0"
+        );
+        assert_eq!(
+            dof.evaluate_signed_coc(6.5),
+            0.0,
+            "inside focus_range must have CoC == 0"
+        );
+        assert_eq!(
+            dof.evaluate_signed_coc(9.5),
+            0.0,
+            "inside focus_range must have CoC == 0"
+        );
+        assert!(
+            dof.evaluate_signed_coc(2.5) < -0.4,
+            "near foreground must have negative CoC"
+        );
+        assert!(
+            dof.evaluate_signed_coc(18.0) > 0.6,
+            "far background must have positive CoC"
+        );
 
         let fxaa = Fxaa3dSettings::high_quality();
         assert!(fxaa.enabled);

@@ -121,7 +121,8 @@ impl VolumetricLight3dSettings {
             / f32::from(u16::try_from(full_height.max(1)).unwrap_or(1));
         let tan_y = (camera.fov_y_radians * 0.5).tan();
         let tan_x = tan_y * aspect;
-        let cam_y_rel_base = f64_to_f32_camera_rel(camera.position_world[1] - self.height_base_world);
+        let cam_y_rel_base =
+            f64_to_f32_camera_rel(camera.position_world[1] - self.height_base_world);
         let steps = self
             .sample_count
             .clamp(MIN_VOLUMETRIC_STEPS_3D, MAX_VOLUMETRIC_STEPS_3D);
@@ -173,7 +174,11 @@ impl VolumetricLight3dSettings {
             *state = state.wrapping_mul(0x0100_0000_01b3);
         };
         let mix_f32 = |state: &mut u64, v: f32| {
-            let bits = if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+            let bits = if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            };
             for byte in bits.to_le_bytes() {
                 mix_u8(state, byte);
             }
@@ -511,7 +516,10 @@ mod tests {
         let fwd = VolumetricLight3dSettings::evaluate_phase_hg(0.96, shafts.anisotropy);
         let side = VolumetricLight3dSettings::evaluate_phase_hg(0.0, shafts.anisotropy);
         let back = VolumetricLight3dSettings::evaluate_phase_hg(-0.9, shafts.anisotropy);
-        assert!(fwd > side * 4.0 && side > back, "HG phase must peak forward: fwd={fwd} side={side} back={back}");
+        assert!(
+            fwd > side * 4.0 && side > back,
+            "HG phase must peak forward: fwd={fwd} side={side} back={back}"
+        );
 
         // Height density decays smoothly with elevation above height_base_world.
         assert!((shafts.evaluate_height_density(0.0) - 1.0).abs() < 1e-6);
@@ -531,7 +539,16 @@ mod tests {
             ..Camera3d::default()
         };
         let u0 = shafts.to_raymarch_uniform(&cam0, 320, 180, 160, 90, [1.0, 0.95, 0.85], 1.0, true);
-        let u1 = shafts_far.to_raymarch_uniform(&cam_far, 320, 180, 160, 90, [1.0, 0.95, 0.85], 1.0, true);
+        let u1 = shafts_far.to_raymarch_uniform(
+            &cam_far,
+            320,
+            180,
+            160,
+            90,
+            [1.0, 0.95, 0.85],
+            1.0,
+            true,
+        );
         assert_eq!(
             bytemuck::bytes_of(&u0),
             bytemuck::bytes_of(&u1),

@@ -110,11 +110,7 @@ pub fn point_light_cube_face_view_projs(light: &PointLight3d, camera: &Camera3d)
 /// Analytic CPU mirror of the WGSL cube-face selector, local UV, and `[0, 1]` NDC depth calculation
 /// used by `sample_point_shadows_pcf` (for unit verification against [`point_light_cube_face_view_projs`]).
 #[must_use]
-pub fn point_shadow_analytic_face_uv_depth(
-    d: Vec3,
-    near: f32,
-    far: f32,
-) -> (u32, [f32; 2], f32) {
+pub fn point_shadow_analytic_face_uv_depth(d: Vec3, near: f32, far: f32) -> (u32, [f32; 2], f32) {
     let ax = d.x.abs();
     let ay = d.y.abs();
     let az = d.z.abs();

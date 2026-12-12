@@ -210,8 +210,15 @@ mod tests {
         let clip = vp0 * target_rel.extend(1.0);
         assert!(clip.w > 0.0);
         let ndc = clip.truncate() / clip.w;
-        assert!(ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4, "beam center must hit NDC origin: {ndc:?}");
-        assert!(ndc.z > 0.5 && ndc.z < 1.0, "4m depth must lie inside (0, 1): {}", ndc.z);
+        assert!(
+            ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4,
+            "beam center must hit NDC origin: {ndc:?}"
+        );
+        assert!(
+            ndc.z > 0.5 && ndc.z < 1.0,
+            "4m depth must lie inside (0, 1): {}",
+            ndc.z
+        );
 
         // +100 km world shift produces 100% bit-identical perspective light-space matrix!
         let off = [100_000.0, -5_000.0, 100_000.0];

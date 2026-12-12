@@ -322,7 +322,8 @@ impl FoliageField3d {
         } else {
             ([0.0, -10_000.0, 0.0], 0.0)
         };
-        let cam_y_minus_fog = f64_to_f32_camera_rel(camera.position_world[1] - fog_height_base_world);
+        let cam_y_minus_fog =
+            f64_to_f32_camera_rel(camera.position_world[1] - fog_height_base_world);
         let max_d = if self.max_draw_distance > 0.0 {
             self.max_draw_distance
         } else {
@@ -377,8 +378,8 @@ impl FoliageField3d {
         let dx_f64 = inst.position_world[0] - self.origin_world[0];
         let dz_f64 = inst.position_world[2] - self.origin_world[2];
         let proj = dx_f64 * f64::from(wdx) + dz_f64 * f64::from(wdz);
-        let phase_f64 = (proj * f64::from(self.wind_frequency.max(0.01)))
-            .rem_euclid(std::f64::consts::TAU);
+        let phase_f64 =
+            (proj * f64::from(self.wind_frequency.max(0.01))).rem_euclid(std::f64::consts::TAU);
         let wrapped_phase = f64_to_f32_camera_rel(phase_f64);
         let (sin_y, cos_y) = inst.yaw_radians.sin_cos();
 
@@ -423,7 +424,11 @@ impl FoliageField3d {
             if d < self.trample_radius {
                 let fall = 1.0 - d / self.trample_radius;
                 let push = fall * fall * self.trample_strength.clamp(0.0, 3.0) * t;
-                let (nx, nz) = if d > 1e-4 { (rx / d, rz / d) } else { (1.0, 0.0) };
+                let (nx, nz) = if d > 1e-4 {
+                    (rx / d, rz / d)
+                } else {
+                    (1.0, 0.0)
+                };
                 ox += nx * push * 0.85;
                 oz += nz * push * 0.85;
                 oy -= push * 0.65;
@@ -778,7 +783,8 @@ mod tests {
 
     #[test]
     fn foliage_scatter_respects_slope_altitude_and_100km_wind_phase_invariance() {
-        let terrain0 = Heightfield3d::generate_procedural_hills(17, 17, 1.0, [0.0, 0.0, 0.0], 3.5, 42);
+        let terrain0 =
+            Heightfield3d::generate_procedural_hills(17, 17, 1.0, [0.0, 0.0, 0.0], 3.5, 42);
         let terrain_far = Heightfield3d::generate_procedural_hills(
             17,
             17,
@@ -802,7 +808,10 @@ mod tests {
 
         let f0 = FoliageField3d::scatter_on_heightfield(&terrain0, &cfg0);
         let f_far = FoliageField3d::scatter_on_heightfield(&terrain_far, &cfg_far);
-        assert!(f0.instances.len() >= 50, "must scatter tufts on gentle slopes");
+        assert!(
+            f0.instances.len() >= 50,
+            "must scatter tufts on gentle slopes"
+        );
         assert_eq!(f0.instances.len(), f_far.instances.len());
         assert_eq!(f0.state_digest_u64(), f_far.state_digest_u64());
 
@@ -845,10 +854,20 @@ mod tests {
         let mut trampled = f0.clone();
         trampled.wind_strength = 0.0;
         let sample = trampled.instances[0];
-        assert_eq!(trampled.evaluate_wind_offset_cpu(&sample, 0.0), [0.0, 0.0, 0.0]);
-        trampled.trample_world = Some([sample.position_world[0] - 0.4, sample.position_world[1], sample.position_world[2]]);
+        assert_eq!(
+            trampled.evaluate_wind_offset_cpu(&sample, 0.0),
+            [0.0, 0.0, 0.0]
+        );
+        trampled.trample_world = Some([
+            sample.position_world[0] - 0.4,
+            sample.position_world[1],
+            sample.position_world[2],
+        ]);
         let disp = trampled.evaluate_wind_offset_cpu(&sample, 1.0);
-        assert!(disp[0] > 0.3 && disp[1] < -0.2, "trample must push blade +X and downward: {disp:?}");
+        assert!(
+            disp[0] > 0.3 && disp[1] < -0.2,
+            "trample must push blade +X and downward: {disp:?}"
+        );
 
         let (v, idx) = generate_grass_tuft_mesh_3d();
         assert_eq!(v.len(), 21);

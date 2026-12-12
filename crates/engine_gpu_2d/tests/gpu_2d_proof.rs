@@ -14,15 +14,13 @@ use engine_gpu_2d::{
     AseTagDirection, AsepriteDoc2d, AtlasPackConfig2d, Bone2d, BoneChannel2d, BoneTransform2d,
     Camera2d, Camera2dRig, FabrikIk2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings,
     MsdfBakeConfig2d, NineSlice2d, Palette2d, ParallaxLayer2d, PixelFont2d, PointLight2d,
-    PostFx2dSettings, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d,
-    Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, SdfFont2d, SdfTextStyle2d,
-    ShadowSegment2d, Spline2d,
-    SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteFx2d,
-    SpriteSwapOverride2d,
-    SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TtfGlyphInput2d,
-    TwoBoneIk2d, VectorShape2d, Water2dRegion, bake_ttf_msdf_atlas, emit_psd_layer_sprites,
-    emit_spline_terrain_sprites, encode_aseprite, encode_minimal_ttf, encode_psd,
-    generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d,
+    PostFx2dSettings, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d, Renderer2d,
+    Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, SdfFont2d, SdfTextStyle2d, ShadowSegment2d,
+    Spline2d, SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteFx2d,
+    SpriteSwapOverride2d, SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d,
+    TtfGlyphInput2d, TwoBoneIk2d, VectorShape2d, Water2dRegion, bake_ttf_msdf_atlas,
+    emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite, encode_minimal_ttf,
+    encode_psd, generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d,
     generate_ui_frame_rgba8, parse_aseprite, parse_psd, parse_ttf, pick_top_shape_2d,
     pick_top_sprite_2d, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
 };
@@ -1608,10 +1606,22 @@ fn sdf_vector_shapes_and_rotated_2d_picking_match_rendered_pixels() {
     // 1. Render all 4 GPU SDF primitives in ONE instanced draw call on Layer2d::UI
     //    (unlit on top of dark world lighting!) + a gold badge sprite interleaved ON TOP of the UI card!
     let badge_tex = renderer
-        .register_rgba8_texture(&mut gpu, "gold_badge", 2, 2, &make_solid([250, 212, 48, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "gold_badge",
+            2,
+            2,
+            &make_solid([250, 212, 48, 255]),
+        )
         .unwrap();
     let world_tex = renderer
-        .register_rgba8_texture(&mut gpu, "world_bg", 2, 2, &make_solid([190, 196, 204, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "world_bg",
+            2,
+            2,
+            &make_solid([190, 196, 204, 255]),
+        )
         .unwrap();
 
     let mut bg = Sprite2d::new(world_tex, [0.0, 0.0], [W as f32, H as f32]);
@@ -1625,12 +1635,13 @@ fn sdf_vector_shapes_and_rotated_2d_picking_match_rendered_pixels() {
     ui_badge.sort_y = 60.0;
     ui_badge.stable_id = 50;
 
-    let card = VectorShape2d::rounded_rect([12.0, 16.0], [42.0, 32.0], 8.0, [0.14, 0.24, 0.48, 1.0])
-        .with_stroke(3.0, [0.96, 0.80, 0.24, 1.0])
-        .with_shadow([5.0, 6.0], 4.0, [0.02, 0.03, 0.06, 0.85])
-        .with_layer(Layer2d::UI)
-        .with_sort_y(40.0)
-        .with_stable_id(101);
+    let card =
+        VectorShape2d::rounded_rect([12.0, 16.0], [42.0, 32.0], 8.0, [0.14, 0.24, 0.48, 1.0])
+            .with_stroke(3.0, [0.96, 0.80, 0.24, 1.0])
+            .with_shadow([5.0, 6.0], 4.0, [0.02, 0.03, 0.06, 0.85])
+            .with_layer(Layer2d::UI)
+            .with_sort_y(40.0)
+            .with_stable_id(101);
     let ring = VectorShape2d::ring([86.0, 34.0], 16.0, 8.0, [0.18, 0.86, 0.42, 1.0])
         .with_layer(Layer2d::UI)
         .with_sort_y(40.0)
@@ -1744,7 +1755,13 @@ fn sdf_vector_shapes_and_rotated_2d_picking_match_rendered_pixels() {
         .register_rgba8_texture(&mut gpu, "pick_red", 2, 2, &make_solid([236, 48, 56, 255]))
         .unwrap();
     let tex_blue = renderer
-        .register_rgba8_texture(&mut gpu, "pick_blue", 2, 2, &make_solid([42, 118, 244, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "pick_blue",
+            2,
+            2,
+            &make_solid([42, 118, 244, 255]),
+        )
         .unwrap();
     let mut back_s = Sprite2d::new(tex_red, [40.0, 30.0], [50.0, 24.0]);
     back_s.sort_y = 54.0;
@@ -1830,7 +1847,13 @@ fn normal_mapped_2d_sprites_react_to_light_direction_flip_and_rotation() {
 
     // Register solid stone albedo + hemisphere dome normal map + beveled tile normal map.
     let albedo = renderer
-        .register_rgba8_texture(&mut gpu, "stone_albedo", 2, 2, &make_solid([232, 232, 236, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "stone_albedo",
+            2,
+            2,
+            &make_solid([232, 232, 236, 255]),
+        )
         .unwrap();
     let hemi_norm = renderer
         .register_rgba8_texture(
@@ -1858,13 +1881,18 @@ fn normal_mapped_2d_sprites_react_to_light_direction_flip_and_rotation() {
     };
 
     // Centered hemisphere medallion at x=[60..100], y=[25..65] (center 80, 45).
-    let medallion = Sprite2d::new(albedo, [60.0, 25.0], [40.0, 40.0])
-        .with_normal_texture(hemi_norm);
+    let medallion =
+        Sprite2d::new(albedo, [60.0, 25.0], [40.0, 40.0]).with_normal_texture(hemi_norm);
 
     // 1. Light on the LEFT at (28, 45): left cheek (67, 45) faces light (bright), right cheek (93, 45) faces away (dark)!
     let light_left = Lighting2dSettings {
         ambient_rgb: [0.08, 0.08, 0.10],
-        lights: vec![PointLight2d::point([28.0, 45.0], 120.0, 1.4, [1.0, 0.96, 0.90])],
+        lights: vec![PointLight2d::point(
+            [28.0, 45.0],
+            120.0,
+            1.4,
+            [1.0, 0.96, 0.90],
+        )],
         occluders: Vec::new(),
     };
     let (tex_l, _) = renderer
@@ -1881,7 +1909,12 @@ fn normal_mapped_2d_sprites_react_to_light_direction_flip_and_rotation() {
     // 2. Move light symmetrically to the RIGHT at (132, 45): right cheek now bright, left cheek dark!
     let light_right = Lighting2dSettings {
         ambient_rgb: [0.08, 0.08, 0.10],
-        lights: vec![PointLight2d::point([132.0, 45.0], 120.0, 1.4, [1.0, 0.96, 0.90])],
+        lights: vec![PointLight2d::point(
+            [132.0, 45.0],
+            120.0,
+            1.4,
+            [1.0, 0.96, 0.90],
+        )],
         occluders: Vec::new(),
     };
     let (tex_r, _) = renderer
@@ -1898,8 +1931,8 @@ fn normal_mapped_2d_sprites_react_to_light_direction_flip_and_rotation() {
     // 3. Flip & rotate a beveled normal-mapped tile (`flip_x = true`, `rotation_rad = +PI/2`)!
     //    Because tangent normals transform through flip_x and rotation_rad, with light on the LEFT
     //    at (28, 45), the left beveled edge (63, 45) MUST STILL be brighter than the right beveled edge (97, 45)!
-    let mut tile = Sprite2d::new(albedo, [60.0, 25.0], [40.0, 40.0])
-        .with_normal_texture(bevel_norm);
+    let mut tile =
+        Sprite2d::new(albedo, [60.0, 25.0], [40.0, 40.0]).with_normal_texture(bevel_norm);
     tile.flip_x = true;
     tile.rotation_rad = std::f32::consts::FRAC_PI_2;
     let (tex_rot, _) = renderer
@@ -1949,10 +1982,22 @@ fn camera_rig_parallax_and_2d_postfx_bloom_grading_and_flash_live() {
     .expect("Renderer2d::new failed");
 
     let neon_tex = renderer
-        .register_rgba8_texture(&mut gpu, "neon_orb", 2, 2, &make_solid([255, 250, 120, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "neon_orb",
+            2,
+            2,
+            &make_solid([255, 250, 120, 255]),
+        )
         .unwrap();
     let ui_tex = renderer
-        .register_rgba8_texture(&mut gpu, "hud_badge", 2, 2, &make_solid([42, 224, 118, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "hud_badge",
+            2,
+            2,
+            &make_solid([42, 224, 118, 255]),
+        )
         .unwrap();
     let sky_tile = renderer
         .register_rgba8_texture(
@@ -1989,7 +2034,11 @@ fn camera_rig_parallax_and_2d_postfx_bloom_grading_and_flash_live() {
     assert!(!base_stats.postfx_active);
     let base_rgba = gpu.readback_rgba8(base_tex).unwrap();
     let halo_off = pixel(&base_rgba, 91, 45);
-    assert_eq!(halo_off, [12, 16, 26, 255], "without bloom, outside orb stays clear color");
+    assert_eq!(
+        halo_off,
+        [12, 16, 26, 255],
+        "without bloom, outside orb stays clear color"
+    );
 
     // 2. 2D Post-FX Bloom + Grayscale + Vignette + Screen Flash with UI kept crisp & unaffected!
     let bloom_fx = PostFx2dSettings {
@@ -2119,11 +2168,12 @@ fn sdf_vector_font_scales_smoothly_with_outline_and_shadow_over_sdf_card() {
     };
 
     // Rounded-rect SDF UI banner at sort_y=10 underneath crisp 40px SDF vector title at sort_y=50!
-    let banner = VectorShape2d::rounded_rect([8.0, 12.0], [144.0, 66.0], 10.0, [0.16, 0.22, 0.36, 1.0])
-        .with_stroke(2.0, [0.95, 0.80, 0.28, 1.0])
-        .with_layer(Layer2d::UI)
-        .with_sort_y(10.0)
-        .with_stable_id(1);
+    let banner =
+        VectorShape2d::rounded_rect([8.0, 12.0], [144.0, 66.0], 10.0, [0.16, 0.22, 0.36, 1.0])
+            .with_stroke(2.0, [0.95, 0.80, 0.28, 1.0])
+            .with_layer(Layer2d::UI)
+            .with_sort_y(10.0)
+            .with_stable_id(1);
 
     let title_style = SdfTextStyle2d {
         font_size_px: 34.0,
@@ -2281,17 +2331,15 @@ fn sprite_material_fx_outline_hit_flash_dissolve_grayscale_and_single_draw_batch
         sprites.push(s_flash);
 
         // 2: Emerald sprite with 45% procedural burn-edge dissolve (x=60..84, y=16..40)
-        let mut s_dissolve = Sprite2d::new(emerald_tex, [60.0, 16.0], [24.0, 24.0]).with_fx(
-            SpriteFx2d::dissolve(0.48, 0.18, [1.0, 0.42, 0.04], 6.0),
-        );
+        let mut s_dissolve = Sprite2d::new(emerald_tex, [60.0, 16.0], [24.0, 24.0])
+            .with_fx(SpriteFx2d::dissolve(0.48, 0.18, [1.0, 0.42, 0.04], 6.0));
         s_dissolve.sort_y = 30.0;
         s_dissolve.stable_id = 3;
         sprites.push(s_dissolve);
 
         // 3: Emerald sprite with 100% dissolve (x=92..108, y=20..36) -> completely erased!
-        let mut s_gone = Sprite2d::new(emerald_tex, [92.0, 20.0], [16.0, 16.0]).with_fx(
-            SpriteFx2d::dissolve(1.0, 0.14, [1.0, 0.42, 0.04], 6.0),
-        );
+        let mut s_gone = Sprite2d::new(emerald_tex, [92.0, 20.0], [16.0, 16.0])
+            .with_fx(SpriteFx2d::dissolve(1.0, 0.14, [1.0, 0.42, 0.04], 6.0));
         s_gone.sort_y = 30.0;
         s_gone.stable_id = 4;
         sprites.push(s_gone);
@@ -2449,13 +2497,31 @@ fn reflective_2d_water_mirrors_scene_ripples_over_time_shows_foam_and_survives_r
         .register_rgba8_texture(&mut gpu, "water_red", 2, 2, &make_solid([248, 38, 46, 255]))
         .unwrap();
     let green_tex = renderer
-        .register_rgba8_texture(&mut gpu, "water_green", 2, 2, &make_solid([34, 236, 92, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "water_green",
+            2,
+            2,
+            &make_solid([34, 236, 92, 255]),
+        )
         .unwrap();
     let gold_tex = renderer
-        .register_rgba8_texture(&mut gpu, "water_gold", 2, 2, &make_solid([255, 224, 42, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "water_gold",
+            2,
+            2,
+            &make_solid([255, 224, 42, 255]),
+        )
         .unwrap();
     let hud_tex = renderer
-        .register_rgba8_texture(&mut gpu, "water_hud", 2, 2, &make_solid([250, 250, 255, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "water_hud",
+            2,
+            2,
+            &make_solid([250, 250, 255, 255]),
+        )
         .unwrap();
 
     let cam = Camera2d {
@@ -2572,7 +2638,16 @@ fn reflective_2d_water_mirrors_scene_ripples_over_time_shows_foam_and_survives_r
         snap_to_texels: true,
     };
     renderer
-        .render_scene_2d_with_water(&mut gpu, &cam_small, &sprites, &[], &[], &[water_t0], None, None)
+        .render_scene_2d_with_water(
+            &mut gpu,
+            &cam_small,
+            &sprites,
+            &[],
+            &[],
+            &[water_t0],
+            None,
+            None,
+        )
         .unwrap();
     renderer.resize(&mut gpu, W, H).unwrap();
     let (tex_after, _) = renderer
@@ -2864,8 +2939,7 @@ fn live_2d_screen_space_shockwave_heat_haze_and_vortex_distortion() {
         for x in 6..62 {
             let a = pixel(&base_rgba, x, y);
             let b = pixel(&dist_rgba_t0, x, y);
-            if a[0].abs_diff(b[0]) >= 30 || a[1].abs_diff(b[1]) >= 30 || a[2].abs_diff(b[2]) >= 30
-            {
+            if a[0].abs_diff(b[0]) >= 30 || a[1].abs_diff(b[1]) >= 30 || a[2].abs_diff(b[2]) >= 30 {
                 ring_warped_px += 1;
             }
             if b[0].abs_diff(b[2]) >= 25 {
@@ -3028,7 +3102,13 @@ fn live_2d_meshes_curved_ribbon_trails_lightning_and_radial_ui_gauge() {
         .register_rgba8_texture(&mut gpu, "mesh2d_banner", 2, 2, &banner_rgba)
         .unwrap();
     let pillar_tex = renderer
-        .register_rgba8_texture(&mut gpu, "mesh2d_pillar", 2, 2, &make_solid([38, 44, 58, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "mesh2d_pillar",
+            2,
+            2,
+            &make_solid([38, 44, 58, 255]),
+        )
         .unwrap();
 
     // 1. Curved tapered orange-white sword-slash ribbon trail on the LEFT (Layer2d::ACTORS, sort_y=10).
@@ -3224,7 +3304,14 @@ fn live_2d_meshes_curved_ribbon_trails_lightning_and_radial_ui_gauge() {
 
     // Hot-swap the banner texture to solid vivid magenta -> Mesh2dResources invalidates cached BG automatically!
     renderer
-        .replace_rgba8_texture(&mut gpu, banner_tex, "mesh2d_banner_magenta", 2, 2, &make_solid([240, 35, 225, 255]))
+        .replace_rgba8_texture(
+            &mut gpu,
+            banner_tex,
+            "mesh2d_banner_magenta",
+            2,
+            2,
+            &make_solid([240, 35, 225, 255]),
+        )
         .unwrap();
     let (tex_swap, _) = renderer
         .render_scene_2d_complete(
@@ -3603,7 +3690,10 @@ fn live_2d_skinned_mesh_fabrik_ik_flip_swap_cage_and_lighting() {
         }
     }
 
-    assert!(rest_azure_px >= 400, "rest skinned strip must draw azure pixels, got {rest_azure_px}");
+    assert!(
+        rest_azure_px >= 400,
+        "rest skinned strip must draw azure pixels, got {rest_azure_px}"
+    );
     assert!(
         bent_upper_gold_px >= 40,
         "FABRIK-bent skinned mesh tip must curl gold pixels up near (112,24), got {bent_upper_gold_px}"
@@ -3661,7 +3751,10 @@ fn live_2d_skinned_mesh_fabrik_ik_flip_swap_cage_and_lighting() {
         )
         .unwrap();
     let rgba_after = gpu.readback_rgba8(tex_after).unwrap();
-    assert_eq!(rgba_bent, rgba_after, "skinned 2D mesh must roundtrip resize bit-identically");
+    assert_eq!(
+        rgba_bent, rgba_after,
+        "skinned 2D mesh must roundtrip resize bit-identically"
+    );
 
     eprintln!(
         "[gpu_2d_proof] skinned_mesh_2d_ok: backend={:?} tris={} rest_px={rest_azure_px} bent_tip_gold={bent_upper_gold_px} bent_diff={bent_diff_px} flip_left={flip_left_azure_px} swap_crimson={swap_crimson_px} cage_diff={cage_diff_px} resize_exact=true",
@@ -3682,9 +3775,7 @@ fn live_2d_skinned_mesh_fabrik_ik_flip_swap_cage_and_lighting() {
 #[test]
 #[ignore = "requires live GPU"]
 fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
-    use engine_gpu_2d::{
-        ClipStack2d, Mesh2d, SdfFont2d, SdfTextStyle2d, VectorShape2d,
-    };
+    use engine_gpu_2d::{ClipStack2d, Mesh2d, SdfFont2d, SdfTextStyle2d, VectorShape2d};
 
     const W: u32 = 160;
     const H: u32 = 90;
@@ -3703,20 +3794,38 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
     .unwrap();
 
     let emerald_tex = renderer
-        .register_rgba8_texture(&mut gpu, "clip_emerald", 2, 2, &make_solid([32, 224, 96, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "clip_emerald",
+            2,
+            2,
+            &make_solid([32, 224, 96, 255]),
+        )
         .unwrap();
     let magenta_tex = renderer
-        .register_rgba8_texture(&mut gpu, "clip_magenta", 2, 2, &make_solid([255, 24, 220, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "clip_magenta",
+            2,
+            2,
+            &make_solid([255, 24, 220, 255]),
+        )
         .unwrap();
     let cyan_tex = renderer
-        .register_rgba8_texture(&mut gpu, "clip_cyan", 2, 2, &make_solid([36, 228, 248, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "clip_cyan",
+            2,
+            2,
+            &make_solid([36, 228, 248, 255]),
+        )
         .unwrap();
     let font = SdfFont2d::upload_builtin(&mut renderer, &mut gpu).unwrap();
 
     // 1. World-pass sprite clipped to a left minimap portal [8, 12, 48, 56].
     let world_portal = [8u32, 12, 48, 56];
-    let mut world_sprite = Sprite2d::new(emerald_tex, [0.0, 0.0], [72.0, 90.0])
-        .with_clip_rect(Some(world_portal));
+    let mut world_sprite =
+        Sprite2d::new(emerald_tex, [0.0, 0.0], [72.0, 90.0]).with_clip_rect(Some(world_portal));
     world_sprite.layer = Layer2d::ACTORS;
     world_sprite.sort_y = 20.0;
     world_sprite.stable_id = 1;
@@ -3726,13 +3835,9 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
     let outer_ui_clip = clip_stack.push_rect([76, 10, 74, 70]);
 
     // Oversized royal-blue SDF rounded card extending past all 4 sides of outer_ui_clip.
-    let mut ui_card = VectorShape2d::rounded_rect(
-        [66.0, 2.0],
-        [94.0, 86.0],
-        4.0,
-        [0.14, 0.28, 0.72, 1.0],
-    )
-    .with_clip_rect(clip_stack.current());
+    let mut ui_card =
+        VectorShape2d::rounded_rect([66.0, 2.0], [94.0, 86.0], 4.0, [0.14, 0.28, 0.72, 1.0])
+            .with_clip_rect(clip_stack.current());
     ui_card.layer = Layer2d::UI;
     ui_card.sort_y = 10.0;
     ui_card.stable_id = 2;
@@ -3749,7 +3854,13 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
         sort_y: 20.0,
         ..SdfTextStyle2d::default()
     };
-    font.emit_text("CLIPPING_OVERFLOW", [80.0, 18.0], &text_style, 100, &mut glyphs);
+    font.emit_text(
+        "CLIPPING_OVERFLOW",
+        [80.0, 18.0],
+        &text_style,
+        100,
+        &mut glyphs,
+    );
     for g in &mut glyphs {
         g.clip_rect_px = clip_stack.current();
     }
@@ -3780,8 +3891,8 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
 
     let disjoint = clip_stack.push_rect([0, 0, 10, 10]); // disjoint from [90, 42, 44, 28] -> w=0!
     assert_eq!(disjoint[2], 0);
-    let mut empty_sentinel = Sprite2d::new(magenta_tex, [0.0, 0.0], [160.0, 90.0])
-        .with_clip_rect(clip_stack.current());
+    let mut empty_sentinel =
+        Sprite2d::new(magenta_tex, [0.0, 0.0], [160.0, 90.0]).with_clip_rect(clip_stack.current());
     empty_sentinel.layer = Layer2d::UI;
     empty_sentinel.sort_y = 41.0;
     empty_sentinel.stable_id = 5;
@@ -3792,8 +3903,8 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
     clip_stack.pop();
     clip_stack.pop();
     assert_eq!(clip_stack.current(), None);
-    let mut unclipped_badge = Sprite2d::new(cyan_tex, [60.0, 76.0], [10.0, 10.0])
-        .with_clip_rect(clip_stack.current());
+    let mut unclipped_badge =
+        Sprite2d::new(cyan_tex, [60.0, 76.0], [10.0, 10.0]).with_clip_rect(clip_stack.current());
     unclipped_badge.layer = Layer2d::UI;
     unclipped_badge.sort_y = 50.0;
     unclipped_badge.stable_id = 6;
@@ -3855,7 +3966,8 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
     for y in 0..H {
         for x in 0..W {
             let p = px(&rgba, x, y);
-            let is_green = p[1] > 140 && p[1] > p[0].saturating_add(80) && p[1] > p[2].saturating_add(60);
+            let is_green =
+                p[1] > 140 && p[1] > p[0].saturating_add(80) && p[1] > p[2].saturating_add(60);
             let is_gold = p[0] > 200 && p[1] > 150 && p[2] < 70;
             let is_white = p[0] > 200 && p[1] > 200 && p[2] > 200;
             let is_blue_card = p[2] > 130 && p[0] < 65 && p[1] < 110;
@@ -3899,16 +4011,49 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
         }
     }
 
-    assert_eq!(portal_inside_green, 48 * 56, "world portal must fill exact 48x56 scissor box");
-    assert_eq!(portal_leaked_green, 0, "world portal must leak zero pixels outside scissor box");
-    assert!(outer_blue_inside >= 2000, "outer clipped SDF card must fill panel ({outer_blue_inside})");
-    assert_eq!(outer_leaked_blue, 0, "outer clipped SDF card must leak zero pixels outside panel");
-    assert!(text_inside_white >= 120, "clipped SDF text must render crisply inside panel ({text_inside_white})");
-    assert_eq!(text_leaked_white, 0, "clipped SDF text must leak zero overflow pixels past x=150");
-    assert_eq!(inner_gold_inside, 44 * 28, "nested inner Mesh2d must fill exact 44x28 child clip box");
-    assert_eq!(inner_gold_leaked, 0, "nested inner Mesh2d must leak zero pixels outside child clip");
-    assert_eq!(magenta_leaked, 0, "out-of-bounds and disjoint zero-area clips must draw zero pixels");
-    assert_eq!(unclipped_cyan, 10 * 10, "popping ClipStack2d to None must restore full-viewport rendering");
+    assert_eq!(
+        portal_inside_green,
+        48 * 56,
+        "world portal must fill exact 48x56 scissor box"
+    );
+    assert_eq!(
+        portal_leaked_green, 0,
+        "world portal must leak zero pixels outside scissor box"
+    );
+    assert!(
+        outer_blue_inside >= 2000,
+        "outer clipped SDF card must fill panel ({outer_blue_inside})"
+    );
+    assert_eq!(
+        outer_leaked_blue, 0,
+        "outer clipped SDF card must leak zero pixels outside panel"
+    );
+    assert!(
+        text_inside_white >= 120,
+        "clipped SDF text must render crisply inside panel ({text_inside_white})"
+    );
+    assert_eq!(
+        text_leaked_white, 0,
+        "clipped SDF text must leak zero overflow pixels past x=150"
+    );
+    assert_eq!(
+        inner_gold_inside,
+        44 * 28,
+        "nested inner Mesh2d must fill exact 44x28 child clip box"
+    );
+    assert_eq!(
+        inner_gold_leaked, 0,
+        "nested inner Mesh2d must leak zero pixels outside child clip"
+    );
+    assert_eq!(
+        magenta_leaked, 0,
+        "out-of-bounds and disjoint zero-area clips must draw zero pixels"
+    );
+    assert_eq!(
+        unclipped_cyan,
+        10 * 10,
+        "popping ClipStack2d to None must restore full-viewport rendering"
+    );
 
     // 4. Live viewport resize roundtrip keeps hardware scissor clipping bit-identical!
     renderer.resize(&mut gpu, 128, 72).unwrap();
@@ -3946,7 +4091,10 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
         )
         .unwrap();
     let rgba_after = gpu.readback_rgba8(tex_after).unwrap();
-    assert_eq!(rgba, rgba_after, "hardware scissor clipping must roundtrip resize bit-identically");
+    assert_eq!(
+        rgba, rgba_after,
+        "hardware scissor clipping must roundtrip resize bit-identically"
+    );
 
     eprintln!(
         "[gpu_2d_proof] scissor_clip_2d_ok: backend={:?} changes={} portal={portal_inside_green} outer_blue={outer_blue_inside} text={text_inside_white} inner_gold={inner_gold_inside} cyan={unclipped_cyan} leaks=0 resize_exact=true",
@@ -4059,8 +4207,12 @@ fn live_2d_ttf_kern_rich_text_wrapping_and_scissor_clip() {
     };
     let msdf_plain = bake_ttf_msdf_atlas(&plain_ttf, &[' ', 'L', 'O'], &cfg).unwrap();
     let msdf_kern = bake_ttf_msdf_atlas(&kern_ttf, &[' ', 'L', 'O'], &cfg).unwrap();
-    let h_plain = msdf_plain.upload(&mut renderer, &mut gpu, "ttf_plain").unwrap();
-    let h_kern = msdf_kern.upload(&mut renderer, &mut gpu, "ttf_kern").unwrap();
+    let h_plain = msdf_plain
+        .upload(&mut renderer, &mut gpu, "ttf_plain")
+        .unwrap();
+    let h_kern = msdf_kern
+        .upload(&mut renderer, &mut gpu, "ttf_kern")
+        .unwrap();
 
     let cam = Camera2d {
         center: [80.0, 45.0],
@@ -4139,7 +4291,10 @@ fn live_2d_ttf_kern_rich_text_wrapping_and_scissor_clip() {
         &mut rich_quads,
     );
     assert_eq!(emitted, 6);
-    assert!(dims[1] > 35.0, "rich text must wrap onto >=2 lines: {dims:?}");
+    assert!(
+        dims[1] > 35.0,
+        "rich text must wrap onto >=2 lines: {dims:?}"
+    );
 
     let (tex_rich, stats_rich) = renderer
         .render_scene_2d_complete(
@@ -4187,10 +4342,22 @@ fn live_2d_ttf_kern_rich_text_wrapping_and_scissor_clip() {
         }
     }
 
-    assert!(white_line1_px >= 40, "white span 'L' must render on line 1 ({white_line1_px})");
-    assert!(gold_line1_px >= 90, "scaled gold span 'O' must render on line 1 ({gold_line1_px})");
-    assert!(cyan_line2_px >= 120, "wrapped cyan span 'LO' must wrap cleanly onto line 2 ({cyan_line2_px})");
-    assert_eq!(leaked_outside_px, 0, "scissor clip must prevent all rich-text overflow pixels");
+    assert!(
+        white_line1_px >= 40,
+        "white span 'L' must render on line 1 ({white_line1_px})"
+    );
+    assert!(
+        gold_line1_px >= 90,
+        "scaled gold span 'O' must render on line 1 ({gold_line1_px})"
+    );
+    assert!(
+        cyan_line2_px >= 120,
+        "wrapped cyan span 'LO' must wrap cleanly onto line 2 ({cyan_line2_px})"
+    );
+    assert_eq!(
+        leaked_outside_px, 0,
+        "scissor clip must prevent all rich-text overflow pixels"
+    );
 
     eprintln!(
         "[gpu_2d_proof] ttf_kern_rich_text_ok: backend={:?} kern_shift_x={right_plain}->{right_kern} white={white_line1_px} gold={gold_line1_px} cyan_l2={cyan_line2_px} leaks=0",
@@ -4232,10 +4399,22 @@ fn live_2d_color_lut_gameboy_cube_crt_scanlines_curvature_and_recovery() {
         .register_rgba8_texture(&mut gpu, "lut2d_red", 2, 2, &make_solid([238, 42, 46, 255]))
         .unwrap();
     let gold_tex = renderer
-        .register_rgba8_texture(&mut gpu, "lut2d_gold", 2, 2, &make_solid([248, 214, 48, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "lut2d_gold",
+            2,
+            2,
+            &make_solid([248, 214, 48, 255]),
+        )
         .unwrap();
     let ui_white_tex = renderer
-        .register_rgba8_texture(&mut gpu, "lut2d_ui_white", 2, 2, &make_solid([250, 250, 250, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "lut2d_ui_white",
+            2,
+            2,
+            &make_solid([250, 250, 250, 255]),
+        )
         .unwrap();
 
     let mut left_banner = Sprite2d::new(red_tex, [14.0, 14.0], [56.0, 62.0]);
@@ -4257,7 +4436,14 @@ fn live_2d_color_lut_gameboy_cube_crt_scanlines_curvature_and_recovery() {
 
     // 1. Ungraded baseline (default PostFx2dSettings is exact identity -> postfx skipped).
     let (base_tex, base_stats) = renderer
-        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&PostFx2dSettings::default()))
+        .render_full(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            None,
+            Some(&PostFx2dSettings::default()),
+        )
         .unwrap();
     assert!(!base_stats.postfx_active);
     let rgba_base = gpu.readback_rgba8(base_tex).unwrap();
@@ -4501,7 +4687,8 @@ fn live_2d_visibility_polygon_fog_of_war_iris_wipe_resize_and_recovery() {
 
     // Zone 2: Explored-but-not-currently-visible pixel at (22, 22) -> dimmed cool explored memory!
     let explored_px = px(&rgba_fow, 22, 22);
-    let explored_luma = u16::from(explored_px[0]) + u16::from(explored_px[1]) + u16::from(explored_px[2]);
+    let explored_luma =
+        u16::from(explored_px[0]) + u16::from(explored_px[1]) + u16::from(explored_px[2]);
     assert!(
         (22..=120).contains(&explored_px[0]) && (65..=260).contains(&explored_luma),
         "explored memory must be distinctly dimmer than live view yet brighter than shroud: {explored_px:?}"
@@ -4557,7 +4744,11 @@ fn live_2d_visibility_polygon_fog_of_war_iris_wipe_resize_and_recovery() {
         [0, 0, 0, 255],
         "outside iris wipe must be pure black"
     );
-    assert_eq!(iris_ui, [250, 250, 250, 255], "UI stays crisp over iris wipe");
+    assert_eq!(
+        iris_ui,
+        [250, 250, 250, 255],
+        "UI stays crisp over iris wipe"
+    );
 
     // 3. Live viewport resize() roundtrip (160x90 -> 200x112 -> 160x90)
     renderer.resize(&mut gpu, 200, 112).unwrap();
@@ -4698,13 +4889,24 @@ fn live_2d_autotile_blob47_animated_tiles_isometric_hex_and_picking() {
     let emitted = chunk.emit_visible_sprites(&cam, &mut sprites);
     assert_eq!(emitted, 18);
     let (tex_blob, stats_blob) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
-    assert_eq!(stats_blob.sprite_draw_calls, 1, "entire blob47 tilemap batches in 1 draw call");
+    assert_eq!(
+        stats_blob.sprite_draw_calls, 1,
+        "entire blob47 tilemap batches in 1 draw call"
+    );
     let rgba_blob = gpu.readback_rgba8(tex_blob).unwrap();
 
     // Top outer edge of cell (1, 0) at (32+8, 12+1) -> gold border!
-    assert_eq!(px(&rgba_blob, 40, 13), border_col, "top outer edge must show gold border");
+    assert_eq!(
+        px(&rgba_blob, 40, 13),
+        border_col,
+        "top outer edge must show gold border"
+    );
     // Shared seam between interior cells (1, 2) and (2, 2) at (48, 52) -> seamless emerald fill!
-    assert_eq!(px(&rgba_blob, 48, 52), fill_col, "shared interior seam must have zero border");
+    assert_eq!(
+        px(&rgba_blob, 48, 52),
+        fill_col,
+        "shared interior seam must have zero border"
+    );
     // Inner concave corner notch on cell (2, 2) NE corner (connecting N=(2,1) and E=(3,2), missing NE=(3,1))!
     // Cell (2, 2) spans x=[48..64), y=[44..60); NE inner notch is at (62, 45)!
     assert_eq!(
@@ -4717,10 +4919,10 @@ fn live_2d_autotile_blob47_animated_tiles_isometric_hex_and_picking() {
 
     // --- 2. Fixed-Tick u64 Animated Tiles (4-color cycling atlas) ---
     let palette4: [[u8; 4]; 4] = [
-        [40, 210, 240, 255],  // frame 0: cyan
-        [245, 200, 45, 255],  // frame 1: gold
-        [232, 58, 72, 255],   // frame 2: crimson
-        [168, 80, 235, 255],  // frame 3: violet
+        [40, 210, 240, 255], // frame 0: cyan
+        [245, 200, 45, 255], // frame 1: gold
+        [232, 58, 72, 255],  // frame 2: crimson
+        [168, 80, 235, 255], // frame 3: violet
     ];
     let mut anim_atlas = vec![0u8; 64 * 16 * 4];
     for (slot, &col) in palette4.iter().enumerate() {
@@ -4907,7 +5109,13 @@ fn live_2d_weather_rain_snow_sunbeams_mist_world_lock_resize_and_recovery() {
     .unwrap();
 
     let ui_tex = renderer
-        .register_rgba8_texture(&mut gpu, "weather_ui", 2, 2, &make_solid([250, 250, 250, 255]))
+        .register_rgba8_texture(
+            &mut gpu,
+            "weather_ui",
+            2,
+            2,
+            &make_solid([250, 250, 250, 255]),
+        )
         .unwrap();
     let mut ui_badge = Sprite2d::new(ui_tex, [132.0, 6.0], [20.0, 12.0]);
     ui_badge.layer = Layer2d::UI;
@@ -4925,12 +5133,7 @@ fn live_2d_weather_rain_snow_sunbeams_mist_world_lock_resize_and_recovery() {
     };
     let count_diff = |a: &[u8], b: &[u8], thresh: u8| -> u32 {
         let mut c = 0u32;
-        for (pa, pb) in a
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(b.as_chunks::<4>().0.iter())
-        {
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
             let d = pa[0]
                 .abs_diff(pb[0])
                 .max(pa[1].abs_diff(pb[1]))
@@ -4983,7 +5186,10 @@ fn live_2d_weather_rain_snow_sunbeams_mist_world_lock_resize_and_recovery() {
     assert!(r0_stats.weather_active);
     let rgba_rain0 = gpu.readback_rgba8(r0_tex).unwrap();
     let rain_px = count_diff(&rgba_base, &rgba_rain0, 22);
-    assert!(rain_px >= 600, "rainstorm must visibly streak & mist viewport ({rain_px})");
+    assert!(
+        rain_px >= 600,
+        "rainstorm must visibly streak & mist viewport ({rain_px})"
+    );
     assert_eq!(
         px(&rgba_rain0, 140, 10),
         [250, 250, 250, 255],
@@ -5009,7 +5215,10 @@ fn live_2d_weather_rain_snow_sunbeams_mist_world_lock_resize_and_recovery() {
         .unwrap();
     let rgba_rain1 = gpu.readback_rgba8(r1_tex).unwrap();
     let rain_anim_px = count_diff(&rgba_rain0, &rgba_rain1, 20);
-    assert!(rain_anim_px >= 350, "rain streaks must animate over time ({rain_anim_px})");
+    assert!(
+        rain_anim_px >= 350,
+        "rain streaks must animate over time ({rain_anim_px})"
+    );
 
     // 3. Snowfall renders crisp bright flakes distinct from rain
     let snow = Weather2dSettings::snowfall(0.5);
@@ -5031,7 +5240,10 @@ fn live_2d_weather_rain_snow_sunbeams_mist_world_lock_resize_and_recovery() {
         .unwrap();
     let rgba_snow = gpu.readback_rgba8(snow_tex).unwrap();
     let snow_px = count_diff(&rgba_base, &rgba_snow, 24);
-    assert!(snow_px >= 400, "snowfall must visibly draw drifting snowflakes ({snow_px})");
+    assert!(
+        snow_px >= 400,
+        "snowfall must visibly draw drifting snowflakes ({snow_px})"
+    );
 
     // 4. Forest volumetric sunbeams add warm golden shafts brighter at top than bottom!
     let sunbeams = Weather2dSettings::forest_sunbeams(0.2);

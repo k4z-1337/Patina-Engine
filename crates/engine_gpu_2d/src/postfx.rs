@@ -87,7 +87,10 @@ impl fmt::Display for ColorLutError2d {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InputTooLarge { bytes, max_bytes } => {
-                write!(f, "2D cube LUT ({bytes} bytes) exceeds cap ({max_bytes} bytes)")
+                write!(
+                    f,
+                    "2D cube LUT ({bytes} bytes) exceeds cap ({max_bytes} bytes)"
+                )
             }
             Self::InvalidUtf8 => write!(f, "2D cube LUT is not valid UTF-8"),
             Self::Unsupported1dLut => write!(f, "1D cube LUTs (`LUT_1D_SIZE`) are not supported"),
@@ -97,7 +100,10 @@ impl fmt::Display for ColorLutError2d {
                 write!(f, "malformed cube LUT entry at line {line}: {detail}")
             }
             Self::EntryCountMismatch { expected, found } => {
-                write!(f, "cube LUT entry count mismatch: expected {expected}, found {found}")
+                write!(
+                    f,
+                    "cube LUT entry count mismatch: expected {expected}, found {found}"
+                )
             }
         }
     }
@@ -107,7 +113,11 @@ impl std::error::Error for ColorLutError2d {}
 
 #[inline]
 fn f32_to_u8_clamped_2d(v: f32) -> u8 {
-    let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let clamped = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let scaled = (clamped * 255.0 + 0.5).floor();
     // Bounded to 0.0..=255.0 after clamp + floor.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -187,7 +197,8 @@ impl ColorLut2d {
             ColorLutPreset2d::CyberNeon => Self::from_rgb_fn("CyberNeon", |rgb| {
                 let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
                 let r = (rgb[0] * (1.05 + 0.32 * luma) + 0.06 * luma).clamp(0.0, 1.0);
-                let g = (rgb[1] * (0.76 + 0.22 * (1.0 - luma)) + 0.05 * (1.0 - luma)).clamp(0.0, 1.0);
+                let g =
+                    (rgb[1] * (0.76 + 0.22 * (1.0 - luma)) + 0.05 * (1.0 - luma)).clamp(0.0, 1.0);
                 let b = (rgb[2] * 1.18 + 0.12).clamp(0.0, 1.0);
                 [r, g, b]
             }),
@@ -196,7 +207,10 @@ impl ColorLut2d {
 
     /// Evaluates a deterministic sRGB mapping across the `16×16×16` lattice.
     #[must_use]
-    pub fn from_rgb_fn(title: impl Into<String>, mut map_rgb: impl FnMut([f32; 3]) -> [f32; 3]) -> Self {
+    pub fn from_rgb_fn(
+        title: impl Into<String>,
+        mut map_rgb: impl FnMut([f32; 3]) -> [f32; 3],
+    ) -> Self {
         let mut rgba8_strip = vec![0u8; COLOR_LUT_STRIP_BYTES_2D];
         for b in 0..COLOR_LUT_DIM_2D {
             let bf = f32::from(u16::try_from(b).unwrap_or(0)) / 15.0;
@@ -267,12 +281,12 @@ impl ColorLut2d {
                         detail: "duplicate LUT_3D_SIZE".to_owned(),
                     });
                 }
-                let parsed = rest
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| ColorLutError2d::InvalidDimension {
-                        detail: format!("invalid u32 `{}`", rest.trim()),
-                    })?;
+                let parsed =
+                    rest.trim()
+                        .parse::<u32>()
+                        .map_err(|_| ColorLutError2d::InvalidDimension {
+                            detail: format!("invalid u32 `{}`", rest.trim()),
+                        })?;
                 if !(2..=MAX_CUBE_LUT_DIM_2D).contains(&parsed) {
                     return Err(ColorLutError2d::InvalidDimension {
                         detail: format!("size {parsed} outside 2..={MAX_CUBE_LUT_DIM_2D}"),
@@ -433,10 +447,12 @@ fn parse_rgb_triple_2d(s: &str, line: u32) -> Result<[f32; 3], ColorLutError2d> 
                 detail: format!("expected 3 floats, got {idx}"),
             });
         };
-        let v = tok.parse::<f32>().map_err(|_| ColorLutError2d::MalformedEntry {
-            line,
-            detail: format!("invalid float `{tok}`"),
-        })?;
+        let v = tok
+            .parse::<f32>()
+            .map_err(|_| ColorLutError2d::MalformedEntry {
+                line,
+                detail: format!("invalid float `{tok}`"),
+            })?;
         if !v.is_finite() {
             return Err(ColorLutError2d::MalformedEntry {
                 line,

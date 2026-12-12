@@ -239,9 +239,10 @@ impl SkyAtmosphere3d {
     /// Unit world-space direction pointing toward the sun.
     #[must_use]
     pub fn sun_direction(&self) -> Vec3 {
-        let elev = self
-            .sun_elevation_rad
-            .clamp(-std::f32::consts::FRAC_PI_2 + 0.001, std::f32::consts::FRAC_PI_2 - 0.001);
+        let elev = self.sun_elevation_rad.clamp(
+            -std::f32::consts::FRAC_PI_2 + 0.001,
+            std::f32::consts::FRAC_PI_2 - 0.001,
+        );
         let cos_e = elev.cos();
         let sin_e = elev.sin();
         let sin_a = self.sun_azimuth_rad.sin();
@@ -311,8 +312,8 @@ impl SkyAtmosphere3d {
         let mut sky_col = horizon.lerp(zenith, rayleigh_t);
 
         // Warm golden/crimson horizon glow when sun approaches horizon.
-        let low_sun =
-            (1.0 - (sun_elev_sin.abs() * 2.6)).clamp(0.0, 1.0) * smoothstep(-0.26, 0.04, sun_elev_sin);
+        let low_sun = (1.0 - (sun_elev_sin.abs() * 2.6)).clamp(0.0, 1.0)
+            * smoothstep(-0.26, 0.04, sun_elev_sin);
         let horizon_band = (-up_t * 4.2).exp();
         let sun_side = 0.42 + 0.58 * sun_dot_pos * sun_dot_pos;
         sky_col += sunset_col * (low_sun * horizon_band * sun_side * 0.85);
@@ -323,8 +324,12 @@ impl SkyAtmosphere3d {
         let g2 = g * g;
         let denom = (1.0 + g2 - 2.0 * g * sun_dot).max(0.02);
         let hg = ((1.0 - g2) / (4.0 * std::f32::consts::PI * denom * denom.sqrt())).min(4.5);
-        let mie_tint = sunset_col.lerp(Vec3::new(1.0, 0.96, 0.88), smoothstep(0.05, 0.45, sun_elev_sin));
-        sky_col += mie_tint * (hg * self.mie_strength.max(0.0) * day_vis * (0.45 + 0.55 * horizon_band));
+        let mie_tint = sunset_col.lerp(
+            Vec3::new(1.0, 0.96, 0.88),
+            smoothstep(0.05, 0.45, sun_elev_sin),
+        );
+        sky_col +=
+            mie_tint * (hg * self.mie_strength.max(0.0) * day_vis * (0.45 + 0.55 * horizon_band));
 
         // Crisp HDR sun disk (visible above horizon when sun is up).
         let disk_cos = self.sun_disk_cos_radius.clamp(0.95, 0.9999);
@@ -347,7 +352,8 @@ impl SkyAtmosphere3d {
             let threshold = 1.0 - cov;
             let raw_mask = smoothstep(threshold, threshold + 0.34, fbm);
             let horizon_fade = smoothstep(0.015, 0.18, ray.y);
-            cloud_alpha = (raw_mask * self.cloud_density.clamp(0.0, 2.0) * horizon_fade).clamp(0.0, 0.94);
+            cloud_alpha =
+                (raw_mask * self.cloud_density.clamp(0.0, 2.0) * horizon_fade).clamp(0.0, 0.94);
 
             let silver = sun_dot_pos.powf(6.0) * 0.65 * day_vis;
             let lit_top = (0.55 + 0.45 * fbm).clamp(0.0, 1.0);
@@ -359,7 +365,10 @@ impl SkyAtmosphere3d {
         // Procedural 3D cell-hashed twinkling night starfield (attenuated by clouds & horizon).
         let night = self.night_factor();
         if night * self.star_intensity > 0.001 && ray.y > 0.02 {
-            let star_vis = night * self.star_intensity.max(0.0) * (1.0 - cloud_alpha) * smoothstep(0.02, 0.16, ray.y);
+            let star_vis = night
+                * self.star_intensity.max(0.0)
+                * (1.0 - cloud_alpha)
+                * smoothstep(0.02, 0.16, ray.y);
             let star_rgb = sample_stars_cpu(ray, self.time_secs);
             sky_col += star_rgb * star_vis;
         }
@@ -391,7 +400,11 @@ impl SkyAtmosphere3d {
             *state = state.wrapping_mul(0x0100_0000_01b3);
         };
         let mix_f32 = |state: &mut u64, v: f32| {
-            let bits = if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+            let bits = if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            };
             for byte in bits.to_le_bytes() {
                 mix_u8(state, byte);
             }
@@ -541,7 +554,8 @@ fn sample_stars_cpu(ray: Vec3, time_secs: f32) -> Vec3 {
     if core <= 0.0 {
         return Vec3::ZERO;
     }
-    let twinkle = 0.72 + 0.28 * (time_secs * (1.8 + rnd.y * 3.0) + rnd.z * std::f32::consts::TAU).cos();
+    let twinkle =
+        0.72 + 0.28 * (time_secs * (1.8 + rnd.y * 3.0) + rnd.z * std::f32::consts::TAU).cos();
     let bright = smoothstep(0.925, 0.998, rnd.x);
     let tint = Vec3::new(0.84, 0.90, 1.0).lerp(Vec3::new(1.0, 0.90, 0.74), rnd.y);
     tint * (core * twinkle * (0.45 + 1.35 * bright))
@@ -557,18 +571,28 @@ mod tests {
         let sunset = SkyAtmosphere3d::sunset();
         let night = SkyAtmosphere3d::night();
         let def = SkyAtmosphere3d::default();
-        assert!(!def.enabled, "default SkyAtmosphere3d must preserve legacy sky");
+        assert!(
+            !def.enabled,
+            "default SkyAtmosphere3d must preserve legacy sky"
+        );
         assert!(noon.enabled && sunset.enabled && night.enabled);
 
         // Noon zenith is strongly blue, brighter than night zenith.
         let noon_up = noon.sample_cpu_radiance(Vec3::Y);
         let night_up = night.sample_cpu_radiance(Vec3::Y);
-        assert!(noon_up.z > noon_up.x * 1.5, "noon zenith should be azure: {noon_up:?}");
-        assert!(noon_up.z > night_up.z * 5.0, "noon zenith must dwarf night: {noon_up:?} vs {night_up:?}");
+        assert!(
+            noon_up.z > noon_up.x * 1.5,
+            "noon zenith should be azure: {noon_up:?}"
+        );
+        assert!(
+            noon_up.z > night_up.z * 5.0,
+            "noon zenith must dwarf night: {noon_up:?} vs {night_up:?}"
+        );
 
         // Sunset horizon toward the sun is strongly warm (red >> blue).
         let sunset_dir = sunset.sun_direction();
-        let sunset_hor = sunset.sample_cpu_radiance(Vec3::new(sunset_dir.x, 0.04, sunset_dir.z).normalize());
+        let sunset_hor =
+            sunset.sample_cpu_radiance(Vec3::new(sunset_dir.x, 0.04, sunset_dir.z).normalize());
         assert!(
             sunset_hor.x > sunset_hor.z * 1.8,
             "sunset solar horizon must be warm amber/crimson: {sunset_hor:?}"
@@ -576,7 +600,10 @@ mod tests {
 
         // Looking straight at the noon sun yields bright HDR radiance (> 4.0) for Bloom.
         let sun_hit = noon.sample_cpu_radiance(noon.sun_direction());
-        assert!(sun_hit.x > 4.0 && sun_hit.y > 4.0, "sun disk must be HDR: {sun_hit:?}");
+        assert!(
+            sun_hit.x > 4.0 && sun_hit.y > 4.0,
+            "sun disk must be HDR: {sun_hit:?}"
+        );
 
         // Night starfield emits pinpoint stars on some upper-hemisphere rays.
         let mut star_hits = 0u32;
@@ -590,7 +617,10 @@ mod tests {
                 }
             }
         }
-        assert!(star_hits >= 5, "night sky must yield visible pinpoint stars, got {star_hits}");
+        assert!(
+            star_hits >= 5,
+            "night sky must yield visible pinpoint stars, got {star_hits}"
+        );
     }
 
     #[test]
@@ -613,7 +643,10 @@ mod tests {
         let noon_light = noon_12.matching_sun_light();
         let night_light = midnight_0.matching_sun_light();
         assert!(noon_light.intensity > night_light.intensity * 3.0);
-        assert!(night_light.direction_to_light[1] > 0.2, "moonlight must come from upper sky");
+        assert!(
+            night_light.direction_to_light[1] > 0.2,
+            "moonlight must come from upper sky"
+        );
 
         let sh_noon = noon_12.compute_sh_irradiance();
         let sh_night = midnight_0.compute_sh_irradiance();

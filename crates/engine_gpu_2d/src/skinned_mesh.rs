@@ -723,7 +723,17 @@ mod tests {
             None,
             Layer2d::ACTORS,
         )
-        .deform(&Rig2d { bones: vec![], attachments: vec![] }, &[], [0.0, 0.0], false, None, 0.0);
+        .deform(
+            &Rig2d {
+                bones: vec![],
+                attachments: vec![],
+            },
+            &[],
+            [0.0, 0.0],
+            false,
+            None,
+            0.0,
+        );
 
         let mut cage = MeshCage2d::new(2, 2, [10.0, 20.0], [40.0, 40.0]);
         cage.set_offset(1, 1, [8.0, -10.0]); // Pull center control point!

@@ -220,11 +220,7 @@ pub fn encode_item_id_rgba8(item_index: u32, selected: bool) -> [u8; 4] {
 /// Encodes a hardware-instanced mesh (`batch_index` in `0..64`, `instance_index` in `0..65_536`)
 /// + selection flag into `Rgba8Unorm` bytes.
 #[must_use]
-pub fn encode_instance_id_rgba8(
-    batch_index: u32,
-    instance_index: u32,
-    selected: bool,
-) -> [u8; 4] {
+pub fn encode_instance_id_rgba8(batch_index: u32, instance_index: u32, selected: bool) -> [u8; 4] {
     let r = u8::try_from(128 + batch_index.min(63)).unwrap_or(191);
     let inst = instance_index.min(65_535);
     let g = u8::try_from(inst & 0xFF).unwrap_or(0);

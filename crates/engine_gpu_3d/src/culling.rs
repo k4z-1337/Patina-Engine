@@ -871,12 +871,30 @@ mod tests {
             proj_params,
             DEFAULT_HIZ_DEPTH_BIAS,
         );
-        assert_eq!(batch.forward[0].instance_count, 1, "wall must never self-cull");
-        assert_eq!(batch.forward[1].instance_count, 0, "hidden sphere must be Hi-Z occluded");
-        assert_eq!(batch.outline[1].instance_count, 0, "hidden sphere outline must also be culled");
-        assert_eq!(batch.forward[2].instance_count, 1, "peeking sphere must stay visible");
-        assert_eq!(batch.outline[2].instance_count, 1, "peeking sphere outline must stay visible");
-        assert_eq!(batch.forward[3].instance_count, 1, "near-plane sphere must never be culled");
+        assert_eq!(
+            batch.forward[0].instance_count, 1,
+            "wall must never self-cull"
+        );
+        assert_eq!(
+            batch.forward[1].instance_count, 0,
+            "hidden sphere must be Hi-Z occluded"
+        );
+        assert_eq!(
+            batch.outline[1].instance_count, 0,
+            "hidden sphere outline must also be culled"
+        );
+        assert_eq!(
+            batch.forward[2].instance_count, 1,
+            "peeking sphere must stay visible"
+        );
+        assert_eq!(
+            batch.outline[2].instance_count, 1,
+            "peeking sphere outline must stay visible"
+        );
+        assert_eq!(
+            batch.forward[3].instance_count, 1,
+            "near-plane sphere must never be culled"
+        );
         assert_eq!(batch.visible_forward_count(4), 3);
     }
 }

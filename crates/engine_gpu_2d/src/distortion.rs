@@ -424,9 +424,19 @@ mod tests {
     #[test]
     fn distortion_builders_masks_and_digest_are_deterministic() {
         let ring = Distortion2d::shockwave_ring([80.0, 45.0], 30.0, 0.5, 10.0);
-        assert!(ring.evaluate_mask_local([0.5, 0.0]) > 0.9, "peak on ring perimeter");
-        assert!(ring.evaluate_mask_local([0.0, 0.0]) < 0.01, "calm inside shockwave eye");
-        assert_eq!(ring.evaluate_mask_local([1.05, 0.0]), 0.0, "zero outside quad radius");
+        assert!(
+            ring.evaluate_mask_local([0.5, 0.0]) > 0.9,
+            "peak on ring perimeter"
+        );
+        assert!(
+            ring.evaluate_mask_local([0.0, 0.0]) < 0.01,
+            "calm inside shockwave eye"
+        );
+        assert_eq!(
+            ring.evaluate_mask_local([1.05, 0.0]),
+            0.0,
+            "zero outside quad radius"
+        );
 
         let haze = Distortion2d::heat_haze([40.0, 40.0], [18.0, 24.0], 4.0, 1.25);
         assert!(haze.evaluate_mask_local([0.0, 0.0]) > 0.99);

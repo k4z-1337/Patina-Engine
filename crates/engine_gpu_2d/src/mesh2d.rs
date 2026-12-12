@@ -145,7 +145,8 @@ impl Mesh2d {
                 color: colors[i],
             })
             .collect();
-        let sort_y = (corners_px[0][1] + corners_px[1][1] + corners_px[2][1] + corners_px[3][1]) * 0.25;
+        let sort_y =
+            (corners_px[0][1] + corners_px[1][1] + corners_px[2][1] + corners_px[3][1]) * 0.25;
         Self {
             vertices,
             indices: vec![0, 1, 2, 0, 2, 3],
@@ -321,17 +322,18 @@ impl RibbonTrail2d {
             total_len += (dx * dx + dy * dy).sqrt();
             cum_len.push(total_len);
         }
-        let inv_total = if total_len > 1e-4 { 1.0 / total_len } else { 0.0 };
+        let inv_total = if total_len > 1e-4 {
+            1.0 / total_len
+        } else {
+            0.0
+        };
 
         let mut vertices = Vec::with_capacity(n * 2);
         let mut indices = Vec::with_capacity((n - 1) * 6);
 
         for (i, (&p, &dist_i)) in self.points_px.iter().zip(cum_len.iter()).enumerate() {
             let dir = if i == 0 {
-                norm2([
-                    self.points_px[1][0] - p[0],
-                    self.points_px[1][1] - p[1],
-                ])
+                norm2([self.points_px[1][0] - p[0], self.points_px[1][1] - p[1]])
             } else if i + 1 == n {
                 norm2([
                     p[0] - self.points_px[i - 1][0],
@@ -362,7 +364,8 @@ impl RibbonTrail2d {
                 f32::from(u16::try_from(iu).unwrap_or(0))
                     / f32::from(u16::try_from(nu).unwrap_or(1))
             };
-            let half_w = 0.5 * (self.tail_width_px + (self.head_width_px - self.tail_width_px) * t).max(0.0);
+            let half_w =
+                0.5 * (self.tail_width_px + (self.head_width_px - self.tail_width_px) * t).max(0.0);
             let col = lerp_rgba(self.tail_color, self.head_color, t);
             let u = t * self.uv_repeat_x + self.uv_scroll_x;
 
@@ -626,11 +629,17 @@ mod tests {
         };
         let bmesh0 = bolt0.build_mesh();
         assert_eq!(bmesh0.triangle_count(), 12 * 2 * 2); // 12 segs * 2 tris * (glow + core)
-        assert_eq!(bmesh0.state_digest_u64(), bolt0.build_mesh().state_digest_u64());
+        assert_eq!(
+            bmesh0.state_digest_u64(),
+            bolt0.build_mesh().state_digest_u64()
+        );
 
         let mut bolt1 = bolt0;
         bolt1.seed = 43;
-        assert_ne!(bmesh0.state_digest_u64(), bolt1.build_mesh().state_digest_u64());
+        assert_ne!(
+            bmesh0.state_digest_u64(),
+            bolt1.build_mesh().state_digest_u64()
+        );
 
         let gauge = Mesh2d::radial_arc_gauge(
             [80.0, 45.0],

@@ -410,6 +410,10 @@ fn rgb_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     if !gpu_tests_enabled() {
         eprintln!("skipping forward_plus_3d live test (set ENGINE_GPU_TESTS=1 to run)");
@@ -1315,6 +1319,10 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling_shadows_and_100km_invariance()
  {
     if !gpu_tests_enabled() {
@@ -1551,6 +1559,10 @@ fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_glb_scene() {
     if !gpu_tests_enabled() {
         eprintln!("skipping live GPU double-sided + GLB scene proof (set ENGINE_GPU_TESTS=1)");
@@ -1811,6 +1823,10 @@ fn double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_g
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invariance() {
     if !gpu_tests_enabled() {
         eprintln!("skipping live GPU 3D debug lines proof (set ENGINE_GPU_TESTS=1)");
@@ -1987,6 +2003,10 @@ fn debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invaria
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_removal() {
     if !gpu_tests_enabled() {
         eprintln!("skipping live GPU 3D SSR proof (set ENGINE_GPU_TESTS=1)");
@@ -2193,6 +2213,10 @@ fn ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_remo
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn picking_3d_screen_rays_match_rendered_pixels_instances_gizmo_and_100km_invariance() {
     if !gpu_tests_enabled() {
         eprintln!("skipping live picking 3D proof (set ENGINE_GPU_TESTS=1 to run)");
@@ -2451,6 +2475,10 @@ fn picking_3d_screen_rays_match_rendered_pixels_instances_gizmo_and_100km_invari
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss() {
     if !gpu_tests_enabled() {
         eprintln!("skipping live morph targets 3D proof (set ENGINE_GPU_TESTS=1 to run)");
@@ -2688,6 +2716,10 @@ fn morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss()
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance() {
     if !gpu_tests_enabled() {
         eprintln!("skipping live 3D billboards/particles proof (set ENGINE_GPU_TESTS=1 to run)");
@@ -3001,6 +3033,10 @@ fn billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance() {
     if !gpu_tests_enabled() {
         eprintln!("skipping live 3D terrain proof (set ENGINE_GPU_TESTS=1 to run)");
@@ -3279,6 +3315,10 @@ fn terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn gpu_compute_ibl_prefilter_and_post_fx_grading_work_across_tiers() {
     if !gpu_tests_enabled() {
         return;
@@ -3534,6 +3574,10 @@ fn gpu_compute_ibl_prefilter_and_post_fx_grading_work_across_tiers() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_environment_probe_captures_offscreen_walls_specular_and_sh_bounce_at_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -3733,6 +3777,10 @@ fn live_3d_environment_probe_captures_offscreen_walls_specular_and_sh_bounce_at_
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
     if !gpu_tests_enabled() {
         return;
@@ -4088,6 +4136,10 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_projected_decals_conform_to_geometry_walls_fade_resize_and_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -4405,6 +4457,10 @@ fn live_3d_projected_decals_conform_to_geometry_walls_fade_resize_and_100km() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_gerstner_water_waves_depth_absorption_contact_foam_resize_and_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -4642,6 +4698,10 @@ fn live_3d_gerstner_water_waves_depth_absorption_contact_foam_resize_and_100km()
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_procedural_atmospheric_sky_clouds_stars_and_probe_ibl() {
     if !gpu_tests_enabled() {
         return;
@@ -4993,6 +5053,10 @@ fn live_3d_procedural_atmospheric_sky_clouds_stars_and_probe_ibl() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -5260,6 +5324,10 @@ fn live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -5519,6 +5587,10 @@ fn live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -5811,6 +5883,10 @@ fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_perspective_shadow_casting_spotlights_pbr_cel_skinned_and_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -6119,6 +6195,10 @@ fn live_3d_perspective_shadow_casting_spotlights_pbr_cel_skinned_and_100km() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
     if !gpu_tests_enabled() {
         return;
@@ -6414,6 +6494,10 @@ fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_omnidirectional_point_light_shadows_all_directions_pbr_cel_and_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -6706,6 +6790,10 @@ fn live_3d_omnidirectional_point_light_shadows_all_directions_pbr_cel_and_100km(
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -7123,6 +7211,10 @@ fn live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km()
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
     if !gpu_tests_enabled() {
         return;
@@ -7514,6 +7606,10 @@ fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km() {
     if !gpu_tests_enabled() {
         return;

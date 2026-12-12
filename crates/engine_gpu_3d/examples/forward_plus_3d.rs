@@ -428,6 +428,9 @@ fn main() {
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 fn main() {}
 
+#[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
+fn main() {}
+
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod wasm_entry {
     use engine_gpu::{GpuDevice, NegotiationPolicy, SurfaceConfig};

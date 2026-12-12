@@ -129,12 +129,12 @@ pub fn cube_face_cameras_3d(
         (fov, [0.5, 0.5 * aspect])
     };
     let dirs_ups: [([f64; 3], [f32; 3]); 6] = [
-        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),  // 0: +X
-        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), // 1: -X
-        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),  // 2: +Y
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),   // 0: +X
+        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),  // 1: -X
+        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),   // 2: +Y
         ([0.0, -1.0, 0.0], [0.0, 0.0, -1.0]), // 3: -Y
-        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),  // 4: +Z
-        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]), // 5: -Z
+        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),   // 4: +Z
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),  // 5: -Z
     ];
     let cameras = dirs_ups.map(|(dir, up)| Camera3d {
         position_world: origin_world,
@@ -1370,7 +1370,8 @@ mod tests {
 
     #[test]
     fn cube_face_cameras_are_orthonormal_100km_invariant_and_sh_projects_octahedral_bounce() {
-        let (cams_origin, scale_land) = cube_face_cameras_3d([0.0, 1.0, 0.0], 16.0 / 9.0, 0.3, 50.0);
+        let (cams_origin, scale_land) =
+            cube_face_cameras_3d([0.0, 1.0, 0.0], 16.0 / 9.0, 0.3, 50.0);
         let (cams_far, _) =
             cube_face_cameras_3d([100_000.0, -5_000.0, 100_000.0], 16.0 / 9.0, 0.3, 50.0);
         assert!((scale_land[1] - 0.5).abs() < 1e-6);

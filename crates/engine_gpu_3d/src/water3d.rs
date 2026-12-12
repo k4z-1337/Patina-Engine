@@ -190,7 +190,8 @@ impl WaterPlane3d {
             let k = w.wave_number();
             let omega = w.angular_speed();
             let q = w.steepness.clamp(0.0, 0.45);
-            let phase = k * (dir[0] * local_x + dir[1] * local_z) - omega * self.time_sec + w.phase_offset;
+            let phase =
+                k * (dir[0] * local_x + dir[1] * local_z) - omega * self.time_sec + w.phase_offset;
             let (s, c) = phase.sin_cos();
 
             // Horizontal trochoid displacement is scaled by q / k (bounded by q * amp).
@@ -606,8 +607,7 @@ mod tests {
             bytemuck::bytes_of(&u_far),
             "Water3dUniform must be bit-identical at +100 km world shift"
         );
-        let (y_far, n_far) =
-            w_far.sample_height_and_normal_world(1.5 + shift[0], -2.25 + shift[2]);
+        let (y_far, n_far) = w_far.sample_height_and_normal_world(1.5 + shift[0], -2.25 + shift[2]);
         assert!(((y_far - shift[1]) - y1).abs() < 1e-6);
         assert_eq!(n_far, n1);
 

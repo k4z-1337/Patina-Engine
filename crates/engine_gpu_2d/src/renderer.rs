@@ -17,16 +17,12 @@ use engine_gpu::{
 use serde::{Deserialize, Serialize};
 
 use crate::camera::{Camera2d, Camera2dRig, Camera2dUniform};
-use crate::distortion::{
-    DISTORTION_2D_WGSL, Distortion2d, GpuDistortion2d, MAX_DISTORTIONS_2D,
-};
+use crate::distortion::{DISTORTION_2D_WGSL, Distortion2d, GpuDistortion2d, MAX_DISTORTIONS_2D};
 use crate::lighting::{
     DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings,
     pack_raw_lights_with_normal_height, preprocess_lights_cpu,
 };
-use crate::mesh2d::{
-    MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, Vertex2d,
-};
+use crate::mesh2d::{MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, Vertex2d};
 use crate::postfx::{
     COLOR_LUT_STRIP_HEIGHT_2D, COLOR_LUT_STRIP_WIDTH_2D, ColorLut2d, GpuBloom2dUniform,
     POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL, PostFx2dSettings,
@@ -3065,13 +3061,9 @@ impl Renderer2d {
                 sample_count: 1,
             })
         };
-        let sdf_pipe_alpha = make_sdf_pipe(
-            gpu,
-            "renderer2d_sdf_alpha",
-            BlendMode::PremultipliedAlpha,
-        )?;
-        let sdf_pipe_additive =
-            make_sdf_pipe(gpu, "renderer2d_sdf_additive", BlendMode::Additive)?;
+        let sdf_pipe_alpha =
+            make_sdf_pipe(gpu, "renderer2d_sdf_alpha", BlendMode::PremultipliedAlpha)?;
+        let sdf_pipe_additive = make_sdf_pipe(gpu, "renderer2d_sdf_additive", BlendMode::Additive)?;
 
         let sdf_glyph_stride = u64::try_from(std::mem::size_of::<GpuSdfGlyph2d>()).unwrap();
         let sdf_text_ring = DynamicBufferRing::new(
@@ -3176,13 +3168,8 @@ impl Renderer2d {
         } else {
             None
         };
-        let postfx = PostFx2dResources::new(
-            gpu,
-            config.width,
-            config.height,
-            scene_color,
-            lit_color,
-        )?;
+        let postfx =
+            PostFx2dResources::new(gpu, config.width, config.height, scene_color, lit_color)?;
 
         let present_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "renderer2d_present_bgl".to_owned(),
@@ -3551,10 +3538,11 @@ impl Renderer2d {
                 },
             ],
         })?;
-        let idx =
-            u32::try_from(self.sdf_font_atlases.len()).map_err(|_| GpuError::ArithmeticOverflow {
+        let idx = u32::try_from(self.sdf_font_atlases.len()).map_err(|_| {
+            GpuError::ArithmeticOverflow {
                 context: "register_sdf_font_atlas::index",
-            })?;
+            }
+        })?;
         self.sdf_font_atlases.push((tex, bg));
         Ok(SdfFontHandle2d(idx))
     }
@@ -3667,11 +3655,7 @@ impl Renderer2d {
     /// `recreate_device_blocking()` with zero bind-group rebuilds).
     ///
     /// Blend it onto frames by setting `PostFx2dSettings::lut_intensity` in `(0.0, 1.0]`.
-    pub fn set_color_lut(
-        &mut self,
-        gpu: &mut GpuDevice,
-        lut: &ColorLut2d,
-    ) -> Result<(), GpuError> {
+    pub fn set_color_lut(&mut self, gpu: &mut GpuDevice, lut: &ColorLut2d) -> Result<(), GpuError> {
         gpu.write_texture_2d(self.postfx.color_lut_tex, lut.strip_rgba8())
     }
 
@@ -4126,9 +4110,9 @@ impl Renderer2d {
             if m.vertices.is_empty() || m.indices.len() < 3 {
                 continue;
             }
-            let tex_bucket = m
-                .texture
-                .map_or(0, |s| u16::try_from(s.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX));
+            let tex_bucket = m.texture.map_or(0, |s| {
+                u16::try_from(s.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX)
+            });
             let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
             let key = SortKey2d::new(m.layer, m.blend, m.sort_y, tex_bucket, seq_u16);
             keyed.push((key, m.stable_id, DrawItem::Mesh(m)));
@@ -5478,7 +5462,10 @@ mod shader_tests {
                         offset_of!(GpuPostFx2dUniform, tint_vig_smooth_pad),
                     ),
                     ("flash_rgba", offset_of!(GpuPostFx2dUniform, flash_rgba)),
-                    ("lut_crt_params", offset_of!(GpuPostFx2dUniform, lut_crt_params)),
+                    (
+                        "lut_crt_params",
+                        offset_of!(GpuPostFx2dUniform, lut_crt_params),
+                    ),
                 ],
             )
             .unwrap();
@@ -5639,7 +5626,10 @@ mod shader_tests {
                         "time_wind_rain_snow",
                         offset_of!(GpuWeather2dUniform, time_wind_rain_snow),
                     ),
-                    ("shaft_params", offset_of!(GpuWeather2dUniform, shaft_params)),
+                    (
+                        "shaft_params",
+                        offset_of!(GpuWeather2dUniform, shaft_params),
+                    ),
                     ("fog_scales", offset_of!(GpuWeather2dUniform, fog_scales)),
                     ("rain_rgba", offset_of!(GpuWeather2dUniform, rain_rgba)),
                     ("snow_rgba", offset_of!(GpuWeather2dUniform, snow_rgba)),

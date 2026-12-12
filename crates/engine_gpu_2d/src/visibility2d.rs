@@ -105,7 +105,10 @@ impl VisibilityPolygon2d {
             return false;
         }
         let tri_count = if self.closed_ring { n } else { n - 1 };
-        let o = [f64::from(self.origin_world[0]), f64::from(self.origin_world[1])];
+        let o = [
+            f64::from(self.origin_world[0]),
+            f64::from(self.origin_world[1]),
+        ];
         let p = [f64::from(point_world[0]), f64::from(point_world[1])];
         for i in 0..tri_count {
             let a_f = self.perimeter_world[i];
@@ -133,7 +136,10 @@ impl VisibilityPolygon2d {
         let max_i = usize::try_from(MAX_VISIBILITY_INDICES_2D).unwrap_or(16_384);
         let tri_count = if self.closed_ring { n } else { n - 1 };
         if out_verts.len().saturating_add(n + 1) > max_v
-            || out_indices.len().saturating_add(tri_count.saturating_mul(3)) > max_i
+            || out_indices
+                .len()
+                .saturating_add(tri_count.saturating_mul(3))
+                > max_i
         {
             return;
         }
@@ -183,7 +189,12 @@ impl VisibilityPolygon2d {
         let len_u64 = u64::try_from(self.perimeter_world.len()).unwrap_or(0);
         mix(&mut h, &len_u64.to_le_bytes());
         mix(&mut h, &[u8::from(self.closed_ring)]);
-        for v in [self.origin_world[0], self.origin_world[1], self.radius_px, self.feather] {
+        for v in [
+            self.origin_world[0],
+            self.origin_world[1],
+            self.radius_px,
+            self.feather,
+        ] {
             let q = quantize_f32_i32(v);
             mix(&mut h, &q.to_le_bytes());
         }
@@ -499,8 +510,14 @@ impl FogOfWarGrid2d {
         };
         mix(&mut h, &self.width.to_le_bytes());
         mix(&mut h, &self.height.to_le_bytes());
-        mix(&mut h, &quantize_f32_i32(self.origin_world[0]).to_le_bytes());
-        mix(&mut h, &quantize_f32_i32(self.origin_world[1]).to_le_bytes());
+        mix(
+            &mut h,
+            &quantize_f32_i32(self.origin_world[0]).to_le_bytes(),
+        );
+        mix(
+            &mut h,
+            &quantize_f32_i32(self.origin_world[1]).to_le_bytes(),
+        );
         mix(&mut h, &quantize_f32_i32(self.cell_size_px).to_le_bytes());
         mix(&mut h, &self.cells);
         h
@@ -607,7 +624,12 @@ impl FogOfWar2dSettings {
                 self.explored_brightness.clamp(0.0, 1.0),
             ],
             grid_origin_inv_size,
-            flags_pad: [has_grid, self.explored_desaturation.clamp(0.0, 1.0), 0.0, 0.0],
+            flags_pad: [
+                has_grid,
+                self.explored_desaturation.clamp(0.0, 1.0),
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -808,7 +830,10 @@ mod tests {
         let wall = ShadowSegment2d::new([60.0, 10.0], [60.0, 90.0]);
         let poly = compute_visibility_polygon_2d([30.0, 50.0], 80.0, &[wall], None, 0.15);
 
-        assert!(poly.contains_point_world([45.0, 50.0]), "in front of wall must be visible");
+        assert!(
+            poly.contains_point_world([45.0, 50.0]),
+            "in front of wall must be visible"
+        );
         assert!(
             !poly.contains_point_world([80.0, 50.0]),
             "directly behind wall must be occluded"
@@ -843,7 +868,10 @@ mod tests {
             0.1,
         );
         assert!(!cone.closed_ring);
-        assert!(cone.contains_point_world([70.0, 50.0]), "ahead inside cone must be visible");
+        assert!(
+            cone.contains_point_world([70.0, 50.0]),
+            "ahead inside cone must be visible"
+        );
         assert!(
             !cone.contains_point_world([10.0, 50.0]),
             "behind observer must be outside directional cone"

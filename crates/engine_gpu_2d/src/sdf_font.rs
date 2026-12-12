@@ -518,7 +518,10 @@ pub struct SdfFont2d {
 
 impl SdfFont2d {
     /// Bakes and uploads the built-in continuous-stroke ASCII SDF atlas into `renderer`.
-    pub fn upload_builtin(renderer: &mut Renderer2d, gpu: &mut GpuDevice) -> Result<Self, GpuError> {
+    pub fn upload_builtin(
+        renderer: &mut Renderer2d,
+        gpu: &mut GpuDevice,
+    ) -> Result<Self, GpuError> {
         let (w, h, rgba) = bake_builtin_sdf_font_atlas();
         let handle = renderer.register_sdf_font_atlas(gpu, "builtin_sdf_ascii", w, h, &rgba)?;
         Ok(Self { handle })
@@ -755,7 +758,10 @@ mod tests {
             ..SdfTextStyle2d::default()
         };
         let dims = SdfFont2d::measure_text_px("PATINA VECTOR", &style);
-        assert!(dims[0] > 40.0 && dims[1] > 40.0, "wrapped 2-line dims: {dims:?}");
+        assert!(
+            dims[0] > 40.0 && dims[1] > 40.0,
+            "wrapped 2-line dims: {dims:?}"
+        );
         let mut quads = Vec::new();
         let n = font.emit_text("PATINA VECTOR", [80.0, 20.0], &style, 10, &mut quads);
         assert_eq!(n, 12); // 13 chars minus 1 space

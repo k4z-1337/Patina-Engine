@@ -101,7 +101,12 @@ pub const fn blob47_index_from_neighbors(raw_8bit: u8) -> u8 {
 
 /// Packs 4 cardinal neighbor booleans `(north, east, south, west)` into a `0..16` Wang edge index.
 #[must_use]
-pub const fn cardinal16_index_from_neighbors(north: bool, east: bool, south: bool, west: bool) -> u8 {
+pub const fn cardinal16_index_from_neighbors(
+    north: bool,
+    east: bool,
+    south: bool,
+    west: bool,
+) -> u8 {
     (north as u8) | ((east as u8) << 1) | ((south as u8) << 2) | ((west as u8) << 3)
 }
 
@@ -457,12 +462,7 @@ impl TilemapChunk2d {
 
     /// Computes the world-space top-left sprite position `[x, y]` of cell `(col, row)` under `projection`.
     #[must_use]
-    pub fn cell_to_world_px(
-        &self,
-        col: u32,
-        row: u32,
-        projection: TileProjection2d,
-    ) -> [f32; 2] {
+    pub fn cell_to_world_px(&self, col: u32, row: u32, projection: TileProjection2d) -> [f32; 2] {
         let tw = self.tile_size_px[0];
         let th = self.tile_size_px[1];
         #[allow(clippy::cast_precision_loss)]
@@ -470,7 +470,9 @@ impl TilemapChunk2d {
         #[allow(clippy::cast_precision_loss)]
         let rf = row as f32;
         match projection {
-            TileProjection2d::Orthogonal => [self.origin_px[0] + cf * tw, self.origin_px[1] + rf * th],
+            TileProjection2d::Orthogonal => {
+                [self.origin_px[0] + cf * tw, self.origin_px[1] + rf * th]
+            }
             TileProjection2d::IsometricDiamond => [
                 self.origin_px[0] + (cf - rf) * (tw * 0.5),
                 self.origin_px[1] + (cf + rf) * (th * 0.5),
@@ -501,7 +503,10 @@ impl TilemapChunk2d {
         projection: TileProjection2d,
     ) -> [f32; 2] {
         let tl = self.cell_to_world_px(col, row, projection);
-        [tl[0] + self.tile_size_px[0] * 0.5, tl[1] + self.tile_size_px[1] * 0.5]
+        [
+            tl[0] + self.tile_size_px[0] * 0.5,
+            tl[1] + self.tile_size_px[1] * 0.5,
+        ]
     }
 
     /// Exact inverse pick from world pixel `world_px` to cell `(col, row)` under `projection`

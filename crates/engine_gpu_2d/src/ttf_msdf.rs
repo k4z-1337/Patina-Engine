@@ -86,7 +86,10 @@ impl std::fmt::Display for TtfError {
             Self::UnsupportedFormat(msg) => write!(f, "unsupported TTF format: {msg}"),
             Self::InvalidGlyph(msg) => write!(f, "invalid TTF glyph: {msg}"),
             Self::CompositeDepthExceeded => {
-                write!(f, "TTF composite glyph depth exceeded {MAX_TTF_COMPOSITE_DEPTH}")
+                write!(
+                    f,
+                    "TTF composite glyph depth exceeded {MAX_TTF_COMPOSITE_DEPTH}"
+                )
             }
             Self::ArithmeticOverflow(ctx) => write!(f, "TTF arithmetic overflow in {ctx}"),
         }
@@ -172,7 +175,9 @@ fn read_u16_be(data: &[u8], off: u64, ctx: &'static str) -> Result<u16, TtfError
 
 #[inline]
 fn read_i16_be(data: &[u8], off: u64, ctx: &'static str) -> Result<i16, TtfError> {
-    Ok(i16::from_be_bytes(read_u16_be(data, off, ctx)?.to_be_bytes()))
+    Ok(i16::from_be_bytes(
+        read_u16_be(data, off, ctx)?.to_be_bytes(),
+    ))
 }
 
 #[inline]
@@ -234,7 +239,10 @@ pub fn parse_ttf(bytes: &[u8]) -> Result<TtfFont2d, TtfError> {
     let mut tables: BTreeMap<[u8; 4], (u64, u64)> = BTreeMap::new();
     for idx in 0..u64::from(num_tables) {
         let rec_off = 12u64
-            .checked_add(idx.checked_mul(16).ok_or(TtfError::ArithmeticOverflow("dir"))?)
+            .checked_add(
+                idx.checked_mul(16)
+                    .ok_or(TtfError::ArithmeticOverflow("dir"))?,
+            )
             .ok_or(TtfError::ArithmeticOverflow("dir"))?;
         let tag_slice = checked_slice(bytes, rec_off, 4, "table_tag")?;
         let tag = [tag_slice[0], tag_slice[1], tag_slice[2], tag_slice[3]];
@@ -345,7 +353,9 @@ pub fn parse_ttf(bytes: &[u8]) -> Result<TtfFont2d, TtfError> {
             read_u32_be(bytes, off, "loca32")?
         };
         if u64::from(glyph_off) > glyf_len || (i > 0 && glyph_off < prev_loc) {
-            return Err(TtfError::InvalidGlyph("non-monotonic or out-of-range loca offset"));
+            return Err(TtfError::InvalidGlyph(
+                "non-monotonic or out-of-range loca offset",
+            ));
         }
         prev_loc = glyph_off;
         loca.push(glyph_off);
@@ -758,11 +768,11 @@ impl TtfFont2d {
             let total_pts_usize = usize::try_from(total_pts).unwrap_or(0);
             let mut flags = Vec::with_capacity(total_pts_usize);
             while flags.len() < total_pts_usize {
-                let f = *checked_slice(gdata, pos, 1, "glyf.flags")?
-                    .first()
-                    .ok_or(TtfError::Truncated {
+                let f = *checked_slice(gdata, pos, 1, "glyf.flags")?.first().ok_or(
+                    TtfError::Truncated {
                         context: "glyf.flags",
-                    })?;
+                    },
+                )?;
                 pos += 1;
                 flags.push(f);
                 if (f & 0x08) != 0 {
@@ -1247,7 +1257,8 @@ pub fn encode_minimal_ttf_with_kerning(
         resolved_pairs.dedup_by_key(|p| (p.0, p.1));
         if !resolved_pairs.is_empty() {
             let n_pairs = u16::try_from(resolved_pairs.len()).unwrap_or(u16::MAX);
-            let sub_len = u16::try_from(6usize + 8usize + usize::from(n_pairs) * 6).unwrap_or(u16::MAX);
+            let sub_len =
+                u16::try_from(6usize + 8usize + usize::from(n_pairs) * 6).unwrap_or(u16::MAX);
             let mut kern_buf = Vec::with_capacity(4 + usize::from(sub_len));
             kern_buf.extend_from_slice(&0u16.to_be_bytes()); // version 0
             kern_buf.extend_from_slice(&1u16.to_be_bytes()); // nTables = 1
@@ -1411,12 +1422,19 @@ fn split_edge_thirds(e: TtfEdge2d) -> [TtfEdge2d; 3] {
             let b = eval_quad(p0, p1, p2, 2.0 / 3.0);
             let c0 = [p0[0] + (p1[0] - p0[0]) / 3.0, p0[1] + (p1[1] - p0[1]) / 3.0];
             let c2 = [p2[0] + (p1[0] - p2[0]) / 3.0, p2[1] + (p1[1] - p2[1]) / 3.0];
-            let m01 = [p0[0] + (p1[0] - p0[0]) * (2.0 / 3.0), p0[1] + (p1[1] - p0[1]) * (2.0 / 3.0)];
+            let m01 = [
+                p0[0] + (p1[0] - p0[0]) * (2.0 / 3.0),
+                p0[1] + (p1[1] - p0[1]) * (2.0 / 3.0),
+            ];
             let m12 = [p1[0] + (p2[0] - p1[0]) / 3.0, p1[1] + (p2[1] - p1[1]) / 3.0];
             let c1 = [(m01[0] + m12[0]) * 0.5, (m01[1] + m12[1]) * 0.5];
             [
                 TtfEdge2d::Quad { p0, p1: c0, p2: a },
-                TtfEdge2d::Quad { p0: a, p1: c1, p2: b },
+                TtfEdge2d::Quad {
+                    p0: a,
+                    p1: c1,
+                    p2: b,
+                },
                 TtfEdge2d::Quad { p0: b, p1: c2, p2 },
             ]
         }
@@ -2072,7 +2090,12 @@ impl MsdfFont2d {
 
     /// Measures exact kerning-aware `[max_line_width_px, total_height_px]` of single- or multi-line `text`.
     #[must_use]
-    pub fn measure_text(&self, text: &str, font_size_px: f32, extra_line_spacing_px: f32) -> [f32; 2] {
+    pub fn measure_text(
+        &self,
+        text: &str,
+        font_size_px: f32,
+        extra_line_spacing_px: f32,
+    ) -> [f32; 2] {
         let size = font_size_px.max(4.0);
         let line_h = self.line_height_em * size + extra_line_spacing_px;
         let mut max_w = 0.0_f32;
@@ -2085,7 +2108,10 @@ impl MsdfFont2d {
                 if let Some(p) = prev {
                     w += self.kerning_em(p, ch) * size;
                 }
-                w += self.glyphs.get(&ch).map_or(0.5 * size, |m| m.advance_em * size);
+                w += self
+                    .glyphs
+                    .get(&ch)
+                    .map_or(0.5 * size, |m| m.advance_em * size);
                 prev = Some(ch);
             }
             max_w = max_w.max(w);
@@ -2357,10 +2383,7 @@ impl MsdfFont2d {
         let mut cursor_y = origin_px[1];
 
         for line in &lines {
-            let max_size_in_line = line
-                .iter()
-                .map(|c| c.size_px)
-                .fold(base_size, f32::max);
+            let max_size_in_line = line.iter().map(|c| c.size_px).fold(base_size, f32::max);
             let line_h = self.line_height_em * max_size_in_line + base_style.extra_line_spacing_px;
             let baseline_y = cursor_y + self.ascender_em * max_size_in_line;
 
@@ -2500,7 +2523,11 @@ mod tests {
         let o_gid = font.glyph_id('O');
         assert_ne!(o_gid, 0);
         let o_outline = font.glyph_outline(o_gid).unwrap();
-        assert_eq!(o_outline.contours.len(), 2, "O must have outer + inner hole");
+        assert_eq!(
+            o_outline.contours.len(),
+            2,
+            "O must have outer + inner hole"
+        );
         assert!(
             o_outline.contours[0]
                 .edges
@@ -2557,9 +2584,11 @@ mod tests {
             (m_o.uv_rect[1] * ah_f).round() as u32 + 16,
         );
         let oi = usize::try_from((oy * msdf.atlas_width + ox) * 4).unwrap();
-        let o_med = msdf.atlas_rgba8[oi]
-            .min(msdf.atlas_rgba8[oi + 1])
-            .max(msdf.atlas_rgba8[oi].max(msdf.atlas_rgba8[oi + 1]).min(msdf.atlas_rgba8[oi + 2]));
+        let o_med = msdf.atlas_rgba8[oi].min(msdf.atlas_rgba8[oi + 1]).max(
+            msdf.atlas_rgba8[oi]
+                .max(msdf.atlas_rgba8[oi + 1])
+                .min(msdf.atlas_rgba8[oi + 2]),
+        );
         assert!(
             o_med < 120,
             "MSDF 'O' center hole must be strictly outside (< 120), got {o_med}"
@@ -2657,9 +2686,15 @@ mod tests {
             &mut quads,
         );
         assert_eq!(count, 4);
-        assert!(dims[1] > msdf_kern.line_height_em * 16.0 * 1.5, "must wrap onto 2 lines: {dims:?}");
+        assert!(
+            dims[1] > msdf_kern.line_height_em * 16.0 * 1.5,
+            "must wrap onto 2 lines: {dims:?}"
+        );
         assert!(quads.iter().all(|q| q.clip_rect_px == clip));
-        assert!(quads[2].pos_px[1] > quads[0].pos_px[1] + 10.0, "second word must drop to line 2");
+        assert!(
+            quads[2].pos_px[1] > quads[0].pos_px[1] + 10.0,
+            "second word must drop to line 2"
+        );
         assert_eq!(quads[0].fill_rgba, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(quads[1].fill_rgba, [1.0, 0.85, 0.15, 1.0]);
         assert_eq!(quads[2].fill_rgba, [0.2, 0.9, 1.0, 1.0]);

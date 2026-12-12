@@ -14,9 +14,9 @@ use engine_gpu::{
     FeatureStatus, FilterMode, FrameTimings, GpuDevice, GpuError, GpuTier, IndexFormat, LoadOp,
     MipFilterMode, PassKind, PrimitiveTopology, RenderFeature, RenderFeatureRegistry,
     RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, ResourceTableMode, SamplerDesc,
-    SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle,
-    TextureTable, TextureTableDesc, TextureUsage, VertexAttribute, VertexBufferLayout,
-    VertexFormat, VertexStepMode, generate_rgba8_mip_chain,
+    SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, SurfaceFrame, TextureDesc,
+    TextureFormat, TextureHandle, TextureSlotHandle, TextureTable, TextureTableDesc, TextureUsage,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, generate_rgba8_mip_chain,
 };
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
@@ -36,13 +36,13 @@ use crate::culling::{
     HIZ_LEVEL_OFFSETS, HIZ_TOTAL_TEXELS, HiZBuildUniform3d, IndirectBatch3d, cull_objects_cpu,
     world_bounding_sphere_from_model,
 };
-use crate::debug_lines::{
-    DEBUG_LINES_WGSL, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
-};
 use crate::debris3d::{
     DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisDrawBucket3d,
     DebrisMaterialEntry3d, DebrisPrepareReport3d, MAX_DEBRIS_BUCKETS_3D, MAX_DEBRIS_CHUNKS_3D,
     MAX_DEBRIS_MATERIAL_SLOTS_3D,
+};
+use crate::debug_lines::{
+    DEBUG_LINES_WGSL, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
 };
 use crate::decals::{
     DECAL_3D_WGSL, DecalBatch3d, DecalBlend3d, DecalPassUniform3d, DecalShape3d, DecalTable3d,
@@ -64,11 +64,14 @@ use crate::ibl::{
     ProbeCapture3dConfig, ProbeCaptureReport3d, ProbeStitchUniform3d, ShIrradianceL2,
     cube_face_cameras_3d,
 };
-use crate::lut3d::{
-    COLOR_LUT_STRIP_HEIGHT_3D, COLOR_LUT_STRIP_WIDTH_3D, ColorLut3d,
-};
+use crate::lut3d::{COLOR_LUT_STRIP_HEIGHT_3D, COLOR_LUT_STRIP_WIDTH_3D, ColorLut3d};
 use crate::particles3d::{
     BILLBOARD_3D_WGSL, BillboardBatch3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D,
+};
+use crate::point_shadows::{
+    MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_DEPTH_WGSL, POINT_SHADOW_TILE_DIM_3D,
+    POINT_SHADOW_TOTAL_TILES_3D, PointShadowFaceUniform3d, PointShadowTable3d,
+    point_light_cube_face_view_projs, point_light_shadow_clip_planes,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::selection3d::{GpuObjectPick3d, decode_object_id_rgba8};
@@ -78,11 +81,6 @@ use crate::selection3d::{
 };
 use crate::skinning::SkinPalette3d;
 use crate::sky3d::SkyAtmosphere3d;
-use crate::point_shadows::{
-    MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_DEPTH_WGSL, POINT_SHADOW_TILE_DIM_3D,
-    POINT_SHADOW_TOTAL_TILES_3D, PointShadowFaceUniform3d, PointShadowTable3d,
-    point_light_cube_face_view_projs, point_light_shadow_clip_planes,
-};
 use crate::spot_shadows::{
     MAX_SHADOW_SPOT_LIGHTS_3D, SPOT_SHADOW_DEPTH_WGSL, SPOT_SHADOW_TILE_DIM_3D,
     SpotShadowSlotUniform3d, SpotShadowTable3d, spot_light_view_proj_camera_relative,
@@ -92,11 +90,11 @@ use crate::ssao::{
     SsaoUniform3d,
 };
 use crate::ssr::{SSR_PREPASS_WGSL, SSR_TRACE_WGSL, Ssr3dFeature, SsrUniform3d};
+use crate::textures::PbrTextureSet;
 use crate::volumetric::{
     VOLUMETRIC_COMPOSITE_3D_WGSL, VOLUMETRIC_RAYMARCH_3D_WGSL, VolumetricCompositeUniform3d,
     VolumetricLight3dSettings, VolumetricRaymarchUniform3d,
 };
-use crate::textures::PbrTextureSet;
 use crate::water3d::{
     MAX_WATER_PLANES_3D, WATER_3D_GRID_SEGMENTS, WATER_3D_WGSL, Water3dUniform, WaterPlane3d,
     generate_water_grid_3d,
@@ -4240,24 +4238,25 @@ impl Renderer3d {
             cull_mode: CullMode::Back,
             sample_count: 1,
         })?;
-        let spot_shadow_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "spot_shadow_depth_double_sided_pipeline_3d".to_owned(),
-            shader: spot_shadow_shader,
-            vertex_entry: "vs_spot_shadow".to_owned(),
-            fragment_entry: Some("fs_spot_shadow".to_owned()),
-            bind_group_layouts: vec![shadow_bgl_frame, object_bgl],
-            vertex_buffers: vec![shadow_pos_layout.clone(), instance_idx_layout.clone()],
-            color_targets: Vec::new(),
-            depth: Some(DepthState {
-                format: TextureFormat::Depth24Plus,
-                depth_write: true,
-                depth_compare: CompareOp::LessEqual,
-                bias: DepthBias::shadow_default(),
-            }),
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        })?;
+        let spot_shadow_double_sided_pipeline =
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "spot_shadow_depth_double_sided_pipeline_3d".to_owned(),
+                shader: spot_shadow_shader,
+                vertex_entry: "vs_spot_shadow".to_owned(),
+                fragment_entry: Some("fs_spot_shadow".to_owned()),
+                bind_group_layouts: vec![shadow_bgl_frame, object_bgl],
+                vertex_buffers: vec![shadow_pos_layout.clone(), instance_idx_layout.clone()],
+                color_targets: Vec::new(),
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    bias: DepthBias::shadow_default(),
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
         let point_shadow_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "point_shadow_bgl_3d".to_owned(),
             entries: vec![BindGroupLayoutEntry {
@@ -4307,24 +4306,25 @@ impl Renderer3d {
             cull_mode: CullMode::Back,
             sample_count: 1,
         })?;
-        let point_shadow_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "point_shadow_depth_double_sided_pipeline_3d".to_owned(),
-            shader: point_shadow_shader,
-            vertex_entry: "vs_point_shadow".to_owned(),
-            fragment_entry: Some("fs_point_shadow".to_owned()),
-            bind_group_layouts: vec![point_shadow_bgl, object_bgl],
-            vertex_buffers: vec![shadow_pos_layout, instance_idx_layout.clone()],
-            color_targets: Vec::new(),
-            depth: Some(DepthState {
-                format: TextureFormat::Depth24Plus,
-                depth_write: true,
-                depth_compare: CompareOp::LessEqual,
-                bias: DepthBias::shadow_default(),
-            }),
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        })?;
+        let point_shadow_double_sided_pipeline =
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "point_shadow_depth_double_sided_pipeline_3d".to_owned(),
+                shader: point_shadow_shader,
+                vertex_entry: "vs_point_shadow".to_owned(),
+                fragment_entry: Some("fs_point_shadow".to_owned()),
+                bind_group_layouts: vec![point_shadow_bgl, object_bgl],
+                vertex_buffers: vec![shadow_pos_layout, instance_idx_layout.clone()],
+                color_targets: Vec::new(),
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    bias: DepthBias::shadow_default(),
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
 
         // 6. Sky pass pipeline (drawn at start of HDR render pass before opaque meshes)
         let sky_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -5896,18 +5896,20 @@ impl Renderer3d {
                     level_ubos_vec.push(ubo);
                     level_bgs_vec.push(bg);
                 }
-                let level_ubos: [BufferHandle; 7] = level_ubos_vec.try_into().map_err(|_| {
-                    GpuError::InvalidDescriptor {
-                        field: "hiz_level_ubos",
-                        detail: "expected 7 Hi-Z mip uniform buffers".to_owned(),
-                    }
-                })?;
-                let level_bgs: [BindGroupHandle; 7] = level_bgs_vec.try_into().map_err(|_| {
-                    GpuError::InvalidDescriptor {
-                        field: "hiz_level_bgs",
-                        detail: "expected 7 Hi-Z mip bind groups".to_owned(),
-                    }
-                })?;
+                let level_ubos: [BufferHandle; 7] =
+                    level_ubos_vec
+                        .try_into()
+                        .map_err(|_| GpuError::InvalidDescriptor {
+                            field: "hiz_level_ubos",
+                            detail: "expected 7 Hi-Z mip uniform buffers".to_owned(),
+                        })?;
+                let level_bgs: [BindGroupHandle; 7] =
+                    level_bgs_vec
+                        .try_into()
+                        .map_err(|_| GpuError::InvalidDescriptor {
+                            field: "hiz_level_bgs",
+                            detail: "expected 7 Hi-Z mip bind groups".to_owned(),
+                        })?;
                 let build_shader = gpu.create_shader(&ShaderDesc {
                     label: "hiz_build_compute_3d".to_owned(),
                     wgsl: HIZ_BUILD_COMPUTE_WGSL.to_owned(),
@@ -6300,186 +6302,185 @@ impl Renderer3d {
         }
         let mip_ubos: [BufferHandle; 4] = mip_ubos_vec.try_into().expect("4 prefilter mip UBOs");
 
-        let prefilter =
-            if gpu.capabilities().has_compute && gpu.capabilities().has_storage_buffers {
-                let staging_bytes = u64::from(PREFILTER_ENV_ROW_STRIDE_TEXELS)
-                    * u64::from(PREFILTER_ENV_BASE_DIM)
-                    * 4;
-                let staging_buf = gpu.create_buffer(&engine_gpu::BufferDesc {
-                    label: "ibl_prefilter_staging_3d".to_owned(),
-                    size_bytes: staging_bytes,
-                    usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
-                })?;
-                let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-                    label: "ibl_prefilter_bgl_3d".to_owned(),
+        let prefilter = if gpu.capabilities().has_compute && gpu.capabilities().has_storage_buffers
+        {
+            let staging_bytes =
+                u64::from(PREFILTER_ENV_ROW_STRIDE_TEXELS) * u64::from(PREFILTER_ENV_BASE_DIM) * 4;
+            let staging_buf = gpu.create_buffer(&engine_gpu::BufferDesc {
+                label: "ibl_prefilter_staging_3d".to_owned(),
+                size_bytes: staging_bytes,
+                usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+            })?;
+            let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ibl_prefilter_bgl_3d".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::StorageBufferReadWrite,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let mut mip_bgs_vec = Vec::with_capacity(4);
+            for (i, &ubo) in mip_ubos.iter().enumerate() {
+                mip_bgs_vec.push(gpu.create_bind_group(&BindGroupDesc {
+                    label: format!("ibl_prefilter_mip{}_bg", i + 1),
+                    layout: bgl,
                     entries: vec![
-                        BindGroupLayoutEntry {
+                        BindGroupEntry {
                             binding: 0,
-                            visibility: ShaderStages::COMPUTE,
-                            kind: BindingKind::UniformBuffer,
-                            array_count: None,
+                            resource: BindingResource::Buffer {
+                                buffer: ubo,
+                                offset: 0,
+                                size: None,
+                            },
                         },
-                        BindGroupLayoutEntry {
+                        BindGroupEntry {
                             binding: 1,
-                            visibility: ShaderStages::COMPUTE,
-                            kind: BindingKind::Texture2d,
-                            array_count: None,
+                            resource: BindingResource::Texture(oct_capture_tex),
                         },
-                        BindGroupLayoutEntry {
+                        BindGroupEntry {
                             binding: 2,
-                            visibility: ShaderStages::COMPUTE,
-                            kind: BindingKind::Sampler,
-                            array_count: None,
+                            resource: BindingResource::Sampler(linear_sampler),
                         },
-                        BindGroupLayoutEntry {
+                        BindGroupEntry {
                             binding: 3,
-                            visibility: ShaderStages::COMPUTE,
-                            kind: BindingKind::StorageBufferReadWrite,
-                            array_count: None,
+                            resource: BindingResource::Buffer {
+                                buffer: staging_buf,
+                                offset: 0,
+                                size: None,
+                            },
                         },
                     ],
-                })?;
-                let mut mip_bgs_vec = Vec::with_capacity(4);
-                for (i, &ubo) in mip_ubos.iter().enumerate() {
-                    mip_bgs_vec.push(gpu.create_bind_group(&BindGroupDesc {
-                        label: format!("ibl_prefilter_mip{}_bg", i + 1),
-                        layout: bgl,
-                        entries: vec![
-                            BindGroupEntry {
-                                binding: 0,
-                                resource: BindingResource::Buffer {
-                                    buffer: ubo,
-                                    offset: 0,
-                                    size: None,
-                                },
-                            },
-                            BindGroupEntry {
-                                binding: 1,
-                                resource: BindingResource::Texture(oct_capture_tex),
-                            },
-                            BindGroupEntry {
-                                binding: 2,
-                                resource: BindingResource::Sampler(linear_sampler),
-                            },
-                            BindGroupEntry {
-                                binding: 3,
-                                resource: BindingResource::Buffer {
-                                    buffer: staging_buf,
-                                    offset: 0,
-                                    size: None,
-                                },
-                            },
-                        ],
-                    })?);
-                }
-                let mip_bgs: [BindGroupHandle; 4] =
-                    mip_bgs_vec.try_into().expect("4 compute prefilter BGs");
-                let shader = gpu.create_shader(&ShaderDesc {
-                    label: "ibl_prefilter_compute_3d".to_owned(),
-                    wgsl: PREFILTER_ENV_COMPUTE_WGSL.to_owned(),
-                })?;
-                let pipeline = gpu.create_compute_pipeline(&ComputePipelineDesc {
-                    label: "ibl_prefilter_pipeline_3d".to_owned(),
-                    shader,
-                    entry_point: "cs_prefilter_env".to_owned(),
-                    bind_group_layouts: vec![bgl],
-                })?;
-                ProbePrefilterBackend::Compute {
-                    staging_buf,
-                    bgl,
-                    mip_bgs,
-                    shader,
-                    pipeline,
-                }
-            } else {
-                let scratch_dim = (PREFILTER_ENV_BASE_DIM >> 1).max(16);
-                let scratch_tex = gpu.create_texture(&TextureDesc {
-                    label: "ibl_prefilter_frag_scratch_3d".to_owned(),
-                    width: scratch_dim,
-                    height: scratch_dim,
-                    mip_levels: 1,
-                    format: TextureFormat::Rgba8Unorm,
-                    usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
-                    ..TextureDesc::default()
-                })?;
-                let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-                    label: "ibl_prefilter_frag_bgl_3d".to_owned(),
+                })?);
+            }
+            let mip_bgs: [BindGroupHandle; 4] =
+                mip_bgs_vec.try_into().expect("4 compute prefilter BGs");
+            let shader = gpu.create_shader(&ShaderDesc {
+                label: "ibl_prefilter_compute_3d".to_owned(),
+                wgsl: PREFILTER_ENV_COMPUTE_WGSL.to_owned(),
+            })?;
+            let pipeline = gpu.create_compute_pipeline(&ComputePipelineDesc {
+                label: "ibl_prefilter_pipeline_3d".to_owned(),
+                shader,
+                entry_point: "cs_prefilter_env".to_owned(),
+                bind_group_layouts: vec![bgl],
+            })?;
+            ProbePrefilterBackend::Compute {
+                staging_buf,
+                bgl,
+                mip_bgs,
+                shader,
+                pipeline,
+            }
+        } else {
+            let scratch_dim = (PREFILTER_ENV_BASE_DIM >> 1).max(16);
+            let scratch_tex = gpu.create_texture(&TextureDesc {
+                label: "ibl_prefilter_frag_scratch_3d".to_owned(),
+                width: scratch_dim,
+                height: scratch_dim,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })?;
+            let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ibl_prefilter_frag_bgl_3d".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let mut mip_bgs_vec = Vec::with_capacity(4);
+            for (i, &ubo) in mip_ubos.iter().enumerate() {
+                mip_bgs_vec.push(gpu.create_bind_group(&BindGroupDesc {
+                    label: format!("ibl_prefilter_frag_mip{}_bg", i + 1),
+                    layout: bgl,
                     entries: vec![
-                        BindGroupLayoutEntry {
+                        BindGroupEntry {
                             binding: 0,
-                            visibility: ShaderStages::FRAGMENT,
-                            kind: BindingKind::UniformBuffer,
-                            array_count: None,
+                            resource: BindingResource::Buffer {
+                                buffer: ubo,
+                                offset: 0,
+                                size: None,
+                            },
                         },
-                        BindGroupLayoutEntry {
+                        BindGroupEntry {
                             binding: 1,
-                            visibility: ShaderStages::FRAGMENT,
-                            kind: BindingKind::Texture2d,
-                            array_count: None,
+                            resource: BindingResource::Texture(oct_capture_tex),
                         },
-                        BindGroupLayoutEntry {
+                        BindGroupEntry {
                             binding: 2,
-                            visibility: ShaderStages::FRAGMENT,
-                            kind: BindingKind::Sampler,
-                            array_count: None,
+                            resource: BindingResource::Sampler(linear_sampler),
                         },
                     ],
-                })?;
-                let mut mip_bgs_vec = Vec::with_capacity(4);
-                for (i, &ubo) in mip_ubos.iter().enumerate() {
-                    mip_bgs_vec.push(gpu.create_bind_group(&BindGroupDesc {
-                        label: format!("ibl_prefilter_frag_mip{}_bg", i + 1),
-                        layout: bgl,
-                        entries: vec![
-                            BindGroupEntry {
-                                binding: 0,
-                                resource: BindingResource::Buffer {
-                                    buffer: ubo,
-                                    offset: 0,
-                                    size: None,
-                                },
-                            },
-                            BindGroupEntry {
-                                binding: 1,
-                                resource: BindingResource::Texture(oct_capture_tex),
-                            },
-                            BindGroupEntry {
-                                binding: 2,
-                                resource: BindingResource::Sampler(linear_sampler),
-                            },
-                        ],
-                    })?);
-                }
-                let mip_bgs: [BindGroupHandle; 4] =
-                    mip_bgs_vec.try_into().expect("4 fragment prefilter BGs");
-                let shader = gpu.create_shader(&ShaderDesc {
-                    label: "ibl_prefilter_frag_3d".to_owned(),
-                    wgsl: PREFILTER_ENV_FRAG_WGSL.to_owned(),
-                })?;
-                let pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
-                    label: "ibl_prefilter_frag_pipe_3d".to_owned(),
-                    shader,
-                    vertex_entry: "vs_prefilter".to_owned(),
-                    fragment_entry: Some("fs_prefilter".to_owned()),
-                    bind_group_layouts: vec![bgl],
-                    vertex_buffers: Vec::new(),
-                    color_targets: vec![ColorTargetState {
-                        format: TextureFormat::Rgba8Unorm,
-                        blend: BlendMode::Opaque,
-                    }],
-                    depth: None,
-                    topology: PrimitiveTopology::TriangleList,
-                    cull_mode: CullMode::None,
-                    sample_count: 1,
-                })?;
-                ProbePrefilterBackend::Fragment {
-                    scratch_tex,
-                    bgl,
-                    mip_bgs,
-                    shader,
-                    pipeline,
-                }
-            };
+                })?);
+            }
+            let mip_bgs: [BindGroupHandle; 4] =
+                mip_bgs_vec.try_into().expect("4 fragment prefilter BGs");
+            let shader = gpu.create_shader(&ShaderDesc {
+                label: "ibl_prefilter_frag_3d".to_owned(),
+                wgsl: PREFILTER_ENV_FRAG_WGSL.to_owned(),
+            })?;
+            let pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "ibl_prefilter_frag_pipe_3d".to_owned(),
+                shader,
+                vertex_entry: "vs_prefilter".to_owned(),
+                fragment_entry: Some("fs_prefilter".to_owned()),
+                bind_group_layouts: vec![bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            ProbePrefilterBackend::Fragment {
+                scratch_tex,
+                bgl,
+                mip_bgs,
+                shader,
+                pipeline,
+            }
+        };
         let probe_capture = ProbeCaptureResources {
             oct_capture_tex,
             stitch_ubo,
@@ -7422,12 +7423,13 @@ impl Renderer3d {
                     ],
                 })?);
             }
-            let new_bgs: [BindGroupHandle; 8] = new_bgs_vec.try_into().map_err(|_| {
-                GpuError::InvalidDescriptor {
-                    field: "water3d_plane_bgs",
-                    detail: "expected 8 water plane bind groups".to_owned(),
-                }
-            })?;
+            let new_bgs: [BindGroupHandle; 8] =
+                new_bgs_vec
+                    .try_into()
+                    .map_err(|_| GpuError::InvalidDescriptor {
+                        field: "water3d_plane_bgs",
+                        detail: "expected 8 water plane bind groups".to_owned(),
+                    })?;
             let old_bgs = std::mem::replace(&mut w3d.plane_bgs, new_bgs);
             let old_pre = std::mem::replace(&mut w3d.prepass_tex, new_water_prepass);
             let old_dep = std::mem::replace(&mut w3d.prepass_depth_tex, new_water_depth);
@@ -7669,7 +7671,9 @@ impl Renderer3d {
                 width: new_w,
                 height: new_h,
                 format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+                usage: TextureUsage::RENDER_ATTACHMENT
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::COPY_SRC,
                 ..TextureDesc::default()
             })?;
             let new_id_depth = gpu.create_texture(&TextureDesc {
@@ -7851,11 +7855,7 @@ impl Renderer3d {
     /// recovery with zero bind-group rebuilds).
     ///
     /// To blend the LUT onto rendered frames, set `scene.post_fx.lut_intensity` in `(0.0, 1.0]`.
-    pub fn set_color_lut(
-        &mut self,
-        gpu: &mut GpuDevice,
-        lut: &ColorLut3d,
-    ) -> Result<(), GpuError> {
+    pub fn set_color_lut(&mut self, gpu: &mut GpuDevice, lut: &ColorLut3d) -> Result<(), GpuError> {
         gpu.write_texture_2d(self.color_lut_tex, lut.strip_rgba8())
     }
 
@@ -7958,12 +7958,13 @@ impl Renderer3d {
                 mips_generated: PREFILTER_ENV_MIP_LEVELS,
             })
         } else {
-            let env_map = PrefilteredEnvMap3d::from_octahedral_mip0(base_mip0_rgba8).map_err(
-                |detail| GpuError::InvalidDescriptor {
-                    field: "base_mip0_rgba8",
-                    detail: detail.to_owned(),
-                },
-            )?;
+            let env_map =
+                PrefilteredEnvMap3d::from_octahedral_mip0(base_mip0_rgba8).map_err(|detail| {
+                    GpuError::InvalidDescriptor {
+                        field: "base_mip0_rgba8",
+                        detail: detail.to_owned(),
+                    }
+                })?;
             self.set_environment_ibl(gpu, &env_map)?;
             Ok(PrefilterIblReport3d {
                 used_gpu_compute: false,
@@ -8845,15 +8846,19 @@ impl Renderer3d {
             bgs_vec.push(bg);
         }
         let plane_ubos: [BufferHandle; 8] =
-            ubos_vec.try_into().map_err(|_| GpuError::InvalidDescriptor {
-                field: "water3d_plane_ubos",
-                detail: "expected 8 water UBO handles".to_owned(),
-            })?;
+            ubos_vec
+                .try_into()
+                .map_err(|_| GpuError::InvalidDescriptor {
+                    field: "water3d_plane_ubos",
+                    detail: "expected 8 water UBO handles".to_owned(),
+                })?;
         let plane_bgs: [BindGroupHandle; 8] =
-            bgs_vec.try_into().map_err(|_| GpuError::InvalidDescriptor {
-                field: "water3d_plane_bgs",
-                detail: "expected 8 water BG handles".to_owned(),
-            })?;
+            bgs_vec
+                .try_into()
+                .map_err(|_| GpuError::InvalidDescriptor {
+                    field: "water3d_plane_bgs",
+                    detail: "expected 8 water BG handles".to_owned(),
+                })?;
 
         let water_shader = gpu.create_shader(&ShaderDesc {
             label: "water3d_wgsl".to_owned(),
@@ -10399,18 +10404,20 @@ impl Renderer3d {
             ubos_vec.push(ubo);
             bgs_vec.push(bg);
         }
-        let field_ubos: [BufferHandle; 4] = ubos_vec.try_into().map_err(|_| {
-            GpuError::InvalidDescriptor {
-                field: "foliage3d_field_ubos",
-                detail: "expected 4 foliage field UBOs".to_owned(),
-            }
-        })?;
-        let field_bgs: [BindGroupHandle; 4] = bgs_vec.try_into().map_err(|_| {
-            GpuError::InvalidDescriptor {
-                field: "foliage3d_field_bgs",
-                detail: "expected 4 foliage field bind groups".to_owned(),
-            }
-        })?;
+        let field_ubos: [BufferHandle; 4] =
+            ubos_vec
+                .try_into()
+                .map_err(|_| GpuError::InvalidDescriptor {
+                    field: "foliage3d_field_ubos",
+                    detail: "expected 4 foliage field UBOs".to_owned(),
+                })?;
+        let field_bgs: [BindGroupHandle; 4] =
+            bgs_vec
+                .try_into()
+                .map_err(|_| GpuError::InvalidDescriptor {
+                    field: "foliage3d_field_bgs",
+                    detail: "expected 4 foliage field bind groups".to_owned(),
+                })?;
         let shader = gpu.create_shader(&ShaderDesc {
             label: "foliage_3d".to_owned(),
             wgsl: FOLIAGE_3D_WGSL.to_owned(),
@@ -10613,12 +10620,7 @@ impl Renderer3d {
         chunks: &[DebrisChunkInput3d],
         budget: &DebrisBudget3d,
     ) -> Result<(Frame3dStats, Option<FrameTimings>), GpuError> {
-        self.render_frame_internal(
-            gpu,
-            scene,
-            surface,
-            Some((pool, materials, chunks, budget)),
-        )
+        self.render_frame_internal(gpu, scene, surface, Some((pool, materials, chunks, budget)))
     }
 
     fn render_frame_internal(
@@ -10650,8 +10652,8 @@ impl Renderer3d {
         let mut light_cursor = 0usize;
         let mut point_shadow_table = PointShadowTable3d::default();
         let mut point_shadow_slots_used = 0usize;
-        let point_texel_u =
-            0.5 / f32::from(u16::try_from(self.point_shadow_tile_dim.saturating_mul(3)).unwrap_or(768));
+        let point_texel_u = 0.5
+            / f32::from(u16::try_from(self.point_shadow_tile_dim.saturating_mul(3)).unwrap_or(768));
         let max_point_shadows = usize::try_from(MAX_SHADOW_POINT_LIGHTS_3D).unwrap_or(2);
         for pl in &scene.point_lights {
             if light_cursor >= max_lights {
@@ -11368,7 +11370,8 @@ impl Renderer3d {
         }
 
         // 4b. Frustum + optional Hi-Z occlusion culling inputs (Tier1+ GPU @compute; Tier0 CPU fallback).
-        let used_gpu_hiz_occlusion = self.compute_frustum_cull.is_some() && self.hiz_build.is_some();
+        let used_gpu_hiz_occlusion =
+            self.compute_frustum_cull.is_some() && self.hiz_build.is_some();
         let cpu_cull_batch = if let Some(fcull) = &self.compute_frustum_cull {
             let fcull_u = FrustumCullUniform3d {
                 planes: frustum_planes.planes,
@@ -11430,10 +11433,7 @@ impl Renderer3d {
                 if let Some(dres) = &mut self.decals {
                     for &(_, mat_slot) in &prepared_decals {
                         if mat_slot != 0
-                            && !dres
-                                .material_albedo_bgs
-                                .iter()
-                                .any(|(k, _)| *k == mat_slot)
+                            && !dres.material_albedo_bgs.iter().any(|(k, _)| *k == mat_slot)
                         {
                             let mat_tex = self
                                 .material_sets
@@ -11481,26 +11481,26 @@ impl Renderer3d {
 
         // 4d. Prepare camera-relative 3D Gerstner water planes (lazy GPU init).
         let water_cap = usize::try_from(MAX_WATER_PLANES_3D).unwrap_or(8);
-        let water_planes_drawn = if !scene.water_planes.is_empty() && !scene.debug_view.is_diagnostic()
-        {
-            let count = scene.water_planes.len().min(water_cap);
-            self.ensure_water3d_resources(gpu)?;
-            if let Some(w3d) = &self.water3d {
-                for (slot, wp) in scene.water_planes[..count].iter().enumerate() {
-                    let wu = wp.to_uniform(
-                        &scene.camera,
-                        self.config.width,
-                        self.config.height,
-                        far,
-                        self.hdr_encode_scale,
-                    );
-                    gpu.write_buffer(w3d.plane_ubos[slot], 0, bytemuck::bytes_of(&wu))?;
+        let water_planes_drawn =
+            if !scene.water_planes.is_empty() && !scene.debug_view.is_diagnostic() {
+                let count = scene.water_planes.len().min(water_cap);
+                self.ensure_water3d_resources(gpu)?;
+                if let Some(w3d) = &self.water3d {
+                    for (slot, wp) in scene.water_planes[..count].iter().enumerate() {
+                        let wu = wp.to_uniform(
+                            &scene.camera,
+                            self.config.width,
+                            self.config.height,
+                            far,
+                            self.hdr_encode_scale,
+                        );
+                        gpu.write_buffer(w3d.plane_ubos[slot], 0, bytemuck::bytes_of(&wu))?;
+                    }
                 }
-            }
-            u32::try_from(count).unwrap_or(0)
-        } else {
-            0
-        };
+                u32::try_from(count).unwrap_or(0)
+            } else {
+                0
+            };
 
         // 4e. Prepare half-resolution CSM volumetric light shafts (lazy GPU init).
         let volumetric_light_enabled =
@@ -11813,7 +11813,8 @@ impl Renderer3d {
                 let mut sp_is_ds = false;
                 pass.set_pipeline(self.spot_shadow_pipeline)?;
                 pass.set_bind_group(1, self.object_bg)?;
-                for (slot_idx, &slot_bg) in self.spot_shadow_bgs[..active_slots].iter().enumerate() {
+                for (slot_idx, &slot_bg) in self.spot_shadow_bgs[..active_slots].iter().enumerate()
+                {
                     let col_u = u32::try_from(slot_idx & 1).unwrap_or(0);
                     let row_u = u32::try_from(slot_idx >> 1).unwrap_or(0);
                     let x_u = col_u.saturating_mul(stile_u);
@@ -11848,7 +11849,9 @@ impl Renderer3d {
                             let i_u32 = u32::try_from(i).unwrap_or(0);
                             let inst_off = ring_slice
                                 .offset
-                                .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                                .checked_add(
+                                    u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                )
                                 .ok_or(GpuError::ArithmeticOverflow {
                                     context: "spot_shadow_pass::instance_offset",
                                 })?;
@@ -12109,12 +12112,7 @@ impl Renderer3d {
 
             // Separate compute passes guarantee WebGPU/Vulkan storage read-after-write barriers
             // between consecutive mip levels (64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1).
-            for (lvl, (&bg, &dim)) in hiz
-                .level_bgs
-                .iter()
-                .zip(HIZ_LEVEL_DIMS.iter())
-                .enumerate()
-            {
+            for (lvl, (&bg, &dim)) in hiz.level_bgs.iter().zip(HIZ_LEVEL_DIMS.iter()).enumerate() {
                 let wg = dim.div_ceil(8);
                 enc.compute_pass(gpu, &format!("hiz_build_lvl{lvl}_3d"), |cpass| {
                     cpass.set_pipeline(hiz.build_pipeline)?;
@@ -12488,12 +12486,7 @@ impl Renderer3d {
                             context: "debris_forward::size",
                         })?;
                     pass.set_vertex_buffer(0, mesh.vertex_buf)?;
-                    pass.set_vertex_buffer_slice(
-                        1,
-                        dplan.visible_buf,
-                        byte_off,
-                        Some(byte_len),
-                    )?;
+                    pass.set_vertex_buffer_slice(1, dplan.visible_buf, byte_off, Some(byte_len))?;
                     pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                     pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.visible_count);
                     forward_draws += 1;
@@ -13040,9 +13033,7 @@ impl Renderer3d {
         }
 
         // Pass C1a-volumetric: Half-res CSM raymarched volumetric sun god-rays + bilateral HDR additive composite
-        if volumetric_light_enabled
-            && let Some(vol) = &self.volumetric
-        {
+        if volumetric_light_enabled && let Some(vol) = &self.volumetric {
             let vol_prepass_desc = RenderPassDesc {
                 label: "volumetric_prepass_3d".to_owned(),
                 color_attachments: vec![ColorAttachment::clear_texture(
@@ -14312,7 +14303,10 @@ mod shader_contract_tests {
                     ("atmo_params", offset_of!(SkyUniform3d, atmo_params)),
                     ("sun_disk_params", offset_of!(SkyUniform3d, sun_disk_params)),
                     ("cloud_params", offset_of!(SkyUniform3d, cloud_params)),
-                    ("star_wind_params", offset_of!(SkyUniform3d, star_wind_params)),
+                    (
+                        "star_wind_params",
+                        offset_of!(SkyUniform3d, star_wind_params),
+                    ),
                     ("sunset_tint", offset_of!(SkyUniform3d, sunset_tint)),
                     ("cloud_tint", offset_of!(SkyUniform3d, cloud_tint)),
                     ("atmo_sun_dir", offset_of!(SkyUniform3d, atmo_sun_dir)),
@@ -14868,7 +14862,10 @@ mod shader_contract_tests {
             .assert_struct_layout::<DofUniform3d>(
                 "DofUniform3d",
                 &[
-                    ("inv_wh_far_focus", offset_of!(DofUniform3d, inv_wh_far_focus)),
+                    (
+                        "inv_wh_far_focus",
+                        offset_of!(DofUniform3d, inv_wh_far_focus),
+                    ),
                     (
                         "range_blur_near_far",
                         offset_of!(DofUniform3d, range_blur_near_far),
@@ -14966,7 +14963,10 @@ mod shader_contract_tests {
         spot_shadow_val
             .assert_struct_layout::<SpotShadowSlotUniform3d>(
                 "SpotShadowSlotUniform3d",
-                &[("slot_index", offset_of!(SpotShadowSlotUniform3d, slot_index))],
+                &[(
+                    "slot_index",
+                    offset_of!(SpotShadowSlotUniform3d, slot_index),
+                )],
             )
             .unwrap();
 
@@ -15104,7 +15104,10 @@ mod shader_contract_tests {
                     ("dst_dim", offset_of!(HiZBuildUniform3d, dst_dim)),
                     ("src_offset", offset_of!(HiZBuildUniform3d, src_offset)),
                     ("dst_offset", offset_of!(HiZBuildUniform3d, dst_offset)),
-                    ("is_base_level", offset_of!(HiZBuildUniform3d, is_base_level)),
+                    (
+                        "is_base_level",
+                        offset_of!(HiZBuildUniform3d, is_base_level),
+                    ),
                     ("_pad0", offset_of!(HiZBuildUniform3d, _pad0)),
                     ("_pad1", offset_of!(HiZBuildUniform3d, _pad1)),
                     ("_pad2", offset_of!(HiZBuildUniform3d, _pad2)),
