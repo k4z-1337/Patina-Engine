@@ -847,15 +847,18 @@ fn prepare(
     if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_SCENE_JSON_BYTES {
         return Err("exported scene exceeds the player's 8 MiB scene limit".into());
     }
-    // The game loads each entity as Studio's Play does, through the registry's judgement of
-    // each resolved component (`SceneDocument::instantiate`), so a component Play refuses is
-    // refused here in the registry's words rather than shipped to a game that cannot load.
-    // Last, so every refusal export makes of its own comes first, as before.
+    // The game loads each entity as Studio's Play does, validating and attaching each resolved
+    // component (`ComponentDescriptor::attach`, from `SceneDocument::instantiate`), so a
+    // component Play refuses is refused here in Play's words rather than shipped to a game that
+    // cannot load. Attached to a scratch world, dropped here. Last, so every refusal export
+    // makes of its own comes first, as before.
+    let mut scratch = engine_core::World::new();
     for record in flattened.entities.values() {
+        let entity = scratch.spawn(());
         for (name, value) in &record.components {
             if let Some(descriptor) = registry.get(name) {
                 descriptor
-                    .validate_object(value)
+                    .attach(&mut scratch, entity, value)
                     .map_err(|e| format!("Scene entity {} component {name}: {e}", record.id.0))?;
             }
         }

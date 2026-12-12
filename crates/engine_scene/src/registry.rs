@@ -333,6 +333,26 @@ impl ComponentDescriptor {
         }
         Ok(())
     }
+
+    /// Validates `obj` ([`Self::validate_object`]) and attaches it to `entity` in `world`, as a
+    /// scene loads it ([`crate::SceneDocument::instantiate`]): a value that validates but does not
+    /// apply is a [`SceneSdkError::ValidationFailed`] on field `<apply>`. Applying only inserts
+    /// into `world`, so a scratch world judges a value without touching anything else.
+    pub fn attach(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        obj: &Value,
+    ) -> Result<(), SceneSdkError> {
+        self.validate_object(obj)?;
+        (self.apply_to_entity)(world, entity, obj).map_err(|reason| {
+            SceneSdkError::ValidationFailed {
+                component: self.stable_id.to_owned(),
+                field: "<apply>".into(),
+                reason,
+            }
+        })
+    }
 }
 
 /// Registry of all engine and game components editable in the Inspector and serializable in `*.scene.json`.

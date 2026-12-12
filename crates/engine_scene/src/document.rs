@@ -671,14 +671,7 @@ impl SceneDocument {
                     let desc = registry
                         .get(comp_id)
                         .ok_or_else(|| SceneSdkError::UnknownComponent(comp_id.clone()))?;
-                    desc.validate_object(comp_json)?;
-                    (desc.apply_to_entity)(world, ecs_entity, comp_json).map_err(|reason| {
-                        SceneSdkError::ValidationFailed {
-                            component: comp_id.clone(),
-                            field: "<apply>".into(),
-                            reason,
-                        }
-                    })?;
+                    desc.attach(world, ecs_entity, comp_json)?;
                 }
             }
             Ok(())
