@@ -383,6 +383,8 @@ mod validate;
 #[path = "cases/file_ops.rs"]
 mod file_ops;
 
+#[path = "cases/export_apply.rs"]
+mod export_apply;
 #[path = "cases/export_components.rs"]
 mod export_components;
 #[path = "cases/export_transforms.rs"]

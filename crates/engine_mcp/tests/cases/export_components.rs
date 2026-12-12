@@ -15,7 +15,7 @@ use std::path::Path;
 
 /// Meadowbrook with prefabs and `component` set to `value` in `file`: on entity `entity` of the
 /// map, or in the guide kit's prefab file, which its instance (#12) resolves.
-fn with_component(
+pub(super) fn with_component(
     file: &str,
     entity: &str,
     component: &str,
@@ -36,7 +36,7 @@ fn refusal(id: u64, component: &str, registry: &str) -> String {
     format!("Scene entity {id} component {component}: {registry}")
 }
 
-fn play(root: &Path) -> Result<(), String> {
+pub(super) fn play(root: &Path) -> Result<(), String> {
     studio(root)
         .start_play()
         .map(|_| ())
@@ -44,7 +44,7 @@ fn play(root: &Path) -> Result<(), String> {
 }
 
 /// The game's copy of entity `id`'s `component`.
-fn carried(root: &Path, receipt: &Value, id: &str, component: &str) -> Value {
+pub(super) fn carried(root: &Path, receipt: &Value, id: &str, component: &str) -> Value {
     let dir = root.join(receipt["directory"].as_str().unwrap());
     let game: Value =
         serde_json::from_slice(&std::fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
