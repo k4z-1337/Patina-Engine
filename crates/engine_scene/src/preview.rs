@@ -384,6 +384,7 @@ impl SceneValidator for BuiltInSceneValidator {
         prefabs: &PrefabRegistry,
         out: &mut Vec<ValidationProblem>,
     ) {
+        let mut scratch = World::new();
         for (&id, rec) in &doc.entities {
             if let Some(pid) = &rec.prefab
                 && prefabs.get(pid).is_none()
@@ -406,10 +407,14 @@ impl SceneValidator for BuiltInSceneValidator {
 
             match rec.resolve_components(registry, prefabs) {
                 Ok(resolved) => {
+                    // Each component is judged as the scene loads it in Play and in an exported
+                    // game (`ComponentDescriptor::attach`): its fields, then whether it applies.
+                    // Attached to a scratch world dropped here, so nothing else is touched.
+                    let entity = scratch.spawn(());
                     for (comp_id, val) in &resolved {
                         match registry.get(comp_id) {
                             Some(desc) => {
-                                if let Err(err) = desc.validate_object(val) {
+                                if let Err(err) = desc.attach(&mut scratch, entity, val) {
                                     // A behavior's `params` that is not an object: Play and
                                     // export refuse it, so it carries the parameter code.
                                     let params = matches!(&err,
