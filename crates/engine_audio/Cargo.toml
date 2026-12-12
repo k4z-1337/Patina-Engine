@@ -10,7 +10,11 @@ description = "Permissive OGG Vorbis / WAV audio mixer with loop points, crossfa
 workspace = true
 
 [features]
+default = ["device"]
 adaptive = []
+# Opens the desktop output device through `cpal`. Without it, desktop output is silent, as on a
+# host with no device, and decoding still works: tools that only read tracks leave it off.
+device = ["dep:cpal"]
 
 [dependencies]
 engine_core.workspace = true
@@ -23,7 +27,7 @@ serde_json.workspace = true
 log.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-cpal.workspace = true
+cpal = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # Only the browser output waits for the first user gesture.

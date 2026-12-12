@@ -42,9 +42,14 @@ impl OutputLink {
 
     /// Opens the platform's default output.
     pub(crate) fn open(max_voices: u32) -> Self {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(not(target_family = "wasm"), feature = "device"))]
         {
             native::open(max_voices)
+        }
+        #[cfg(all(not(target_family = "wasm"), not(feature = "device")))]
+        {
+            let _ = max_voices;
+            Self::silent()
         }
         #[cfg(target_family = "wasm")]
         {
@@ -68,11 +73,12 @@ impl OutputLink {
     }
 }
 
+#[cfg(any(target_family = "wasm", feature = "device"))]
 fn set_status(status: &Mutex<AudioStatus>, value: AudioStatus) {
     *status.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "device"))]
 mod native {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver};
