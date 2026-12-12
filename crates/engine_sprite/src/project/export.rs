@@ -707,9 +707,7 @@ fn prepare(
             }
             if name == "engine.audio_emitter_2d" {
                 for (_, sound) in component_files(name, value)? {
-                    let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
-                        .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                    let bytes = files::read(&root, &sound, max_bytes)?;
+                    let bytes = read_sound(&root, &sound)?;
                     let digest = sha256_hex(&bytes);
                     if verified
                         .insert(sound.clone(), digest.clone())
@@ -923,6 +921,23 @@ pub fn sound_sidecar(sound: &str) -> String {
 fn read_sound_sidecar(root: &Path, sound: &str) -> Result<Option<(String, Vec<u8>)>, String> {
     let sidecar = sound_sidecar(sound);
     Ok(files::json(root, &sidecar)?.map(|bytes| (sidecar, bytes)))
+}
+
+/// Sound `sound`'s bytes as export reads them from the project at `root` (canonical): a regular
+/// file inside it, reached without symlinks, of at most [`MAX_ASSET_FILE_BYTES`], or why export
+/// refuses it, in export's words. It reads at most that limit plus one byte.
+fn read_sound(root: &Path, sound: &str) -> Result<Vec<u8>, String> {
+    let max = usize::try_from(MAX_ASSET_FILE_BYTES)
+        .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
+    files::read(root, sound, max)
+}
+
+/// Sound `sound`'s bytes as export reads them from the project at `root` ([`read_sound`]), or
+/// why export refuses the file, in export's words. Studio's loop tab reads the track it edits
+/// with this, so the two agree on what is usable.
+pub fn sound_bytes(root: &Path, sound: &str) -> Result<Vec<u8>, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    read_sound(&root, sound)
 }
 
 /// Sound `sound`'s optional sidecar's bytes as export reads them from the project at `root`
