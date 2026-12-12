@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), and so is the map's recovery-copy read (item 92, hub #2693).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), and the rename reads each map whole as the file it checked (item 93, hub #2696).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -2123,7 +2123,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Remains:**
       - **Newly named:**
         - **Ordinary map open and load stay unbounded:** Studio's Open Scene, opening a project, switching map tabs and Discard's reload of the saved map use `SceneDocument::load_from_path`, an unbounded `read_to_string` by path. Studio also saves and autosaves a map at any size, so a map over 32 MiB writes a copy Studio will not recover.
-        - **The rename's ordinary map read (`read_map`):** it still reads a map grown after its check to its first 32 MiB, and opens by path.
+        - **The rename's ordinary map read (`read_map`):** it still reads a map grown after its check to its first 32 MiB, and opens by path. Taken in item 93.
         - **Offering:** Recover Crash Autosave is offered for a copy that will be refused (a folder, a symlink, a FIFO, one over the limit).
         - **No MCP map recovery:** MCP has no map recovery verb (it holds no recovery copy).
       - **From item 91:**
@@ -2146,11 +2146,70 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - MCP loop preview and no held draft over MCP;
         - decoding bounded only by the file limit.
 
+93. **The rename reads each map whole, as the file it checked (hub #2696, queue item 3).**
+    - **Reproduced at `2a86e2d`, from code and race tests on real files:**
+      - **Callers of `read_map`:** the script rename's map planning (`plan_rewrites`, every map on disk the host does not hold), its prefab planning (`plan_prefab_rewrites`, every prefab file not held as a draft), and the check before writing (`write_rewrites`). That check re-reads every planned map, prefab and recovery copy and writes only while it still holds the text planned from.
+      - **What `read_map` checked:** `symlink_metadata` (a regular file of at most `MAX_REFERENCE_MAP_BYTES`, 32 MiB). It then reopened the path and read with `take(32 MiB)`, the limit itself rather than the limit plus one.
+      - **Grown:** a map grown past the limit after its check was read as its first 33,554,432 bytes. Truncated text that parses as a scene would be re-pointed and written back over the whole file.
+      - **Swapped:** a map swapped for a symlink to another map after its check was read as that other map.
+      - **Both race tests fail on the old `read_map`,** in 3 of 3 runs each.
+      - **The existing outcome for a map that cannot be read:**
+        - At planning, the rename is refused before anything changes, with `MAP_UNREADABLE` (`PREFAB_UNREADABLE` for a prefab) and the banner "Not moving `…`: map `…` cannot be read (<why>)…".
+        - At the check before writing, `MAP_CHANGED` (`PREFAB_CHANGED`, `RECOVERY_CHANGED`) and "Nothing was moved: map `…` can no longer be read (<why>)…", with the files already written put back.
+    - **Fix:**
+      - **One read:** `read_map` now reads through the shared bounded read from items 91-92 (`document::read_regular_text`, made `pub(crate)`), still at `MAX_REFERENCE_MAP_BYTES`. It checks `symlink_metadata`, opens the file, and requires the open handle to be that same regular file (device and inode on Unix). It reads at most the limit plus one byte and requires UTF-8.
+      - **Refused plainly:** a map grown past the limit is refused as "it is larger than 33554432 bytes". A map swapped after its check is refused as "it changed while it was being read". Neither is re-pointed from truncated or swapped content, and nothing is deleted or written.
+      - **Unchanged:**
+        - The outcome: the same codes, banners and put-back.
+        - The reasons for a folder, symlink, FIFO, over-limit, unreadable or non-UTF-8 map, word for word.
+        - A good map re-points exactly as before.
+        - Ordinary map open and load, save and autosave size, recovery offering and recovery reads.
+        - Every validation, Play, preflight and export refusal and its wording.
+    - **Named changes:**
+      - **Same function:** prefab files, and the check before writing, read through `read_map` too, so a prefab or a planned file grown or swapped after its check is refused the same way.
+      - **New wording:** the only new words are "it changed while it was being read", for a swapped file. A grown file now gets the existing over-limit words instead of being read truncated.
+    - **Tests (`engine_scene` `file_ops::tests`, 4 new):**
+      - **Grown:** a map grown in place past the limit right after its check is never read truncated; every read is the whole map. Each grown file is replaced by a fresh small one, so no file shrinks under its reader.
+      - **Swapped:** a map swapped for a symlink to another valid map is never read as that map.
+      - **Refused cases:** a map over the limit, a folder, a symlink, a FIFO and a non-UTF-8 map each refuse the rename with `MAP_UNREADABLE` and the same "cannot be read (<why>)" words as before. The map's type, length and time, and its bytes where readable, are left exactly as they were.
+      - **A good map:** it is read whole and re-pointed to exactly `rewrite_text`'s output, as before.
+      - **Failed on the old code:** the grown and swapped tests fail on the old `read_map` (3 of 3 runs; the grown read was exactly 33,554,432 bytes). The refused and good-map tests pass on the old code too, as it refused and re-pointed those the same way.
+      - **Mutations:** removing the same-file check fails the swap test. Removing the `take` bound fails the bound test (`the_recovery_read_reads_at_most_the_limit_plus_one_byte`).
+      - **Existing tests pass:** the `file_ops` tests (changed meanwhile, put back, recovery copies), the rename tests in `engine_mcp` (`rename_recovery_references`, `rename_*`), items 91-92's recovery tests, map recovery, autosave, `save_unknown_keys`, `file_caps` and `unreadable_files`.
+    - **Run:** `cargo fmt --all --check`; `cargo test` for `engine_script` (53), `engine_scene` (27, `project-files` 39, all features 49), `engine_mcp` (201), `engine_editor` (163), `engine_sprite` (`scene` 23, `destruction` 31), `engine` `area_streaming` (5) and `destruction2d` (6), `engine_playtest` (4); clippy `-D warnings` on those, and for `wasm32-unknown-unknown` `engine_script`, `engine_scene`, `engine_editor` and the authored scene example; `cargo check --workspace --all-targets`; the browser gates (painted, starter, lit, material, meadowbrook, wall, cooked, scripthit, cues, native, authored), 10 on WebGPU and 10 on WebGL2, each asserting the backend wgpu selected. All green. The rename's disk rewrites are native-only (wasm Studio has no project folder), so these tests run on 64-bit native Linux only; the limit is a `u64` and the read length is converted with `u64::try_from`, never `as`.
+    - **Remains:**
+      - **Newly named:**
+        - **Torn reads under the limit:** a file rewritten in place during the read, staying under the limit and the same file, can still be read part old and part new; no unlocked read prevents that. The check before writing re-reads and writes only while the file still holds the planned text.
+        - **Write by path:** between that check and the write, the write still replaces whatever is at the path (`write_replacement`).
+      - **From item 92:**
+        - ordinary map open and load stay unbounded, and Studio saves and autosaves a map at any size (a map over 32 MiB writes a copy Studio will not recover, a product question left open);
+        - Recover Crash Autosave is offered for a copy that will be refused;
+        - no MCP map recovery verb.
+      - **From item 91:**
+        - the open-time FIFO race and its `libc` dependency decision;
+        - no device/inode check off Unix.
+      - **Still named:**
+        - the aggregate export limits;
+        - the Play-only `four_pillars` path;
+        - browser Studio not reporting destructibles;
+        - export's `component_files` wording differing from Play's and validation's;
+        - the `destruction` tool's warning for an uncooked destructible;
+        - the over-limit script held-copy difference;
+        - the registry difference;
+        - the non-UTF-8 wording;
+        - held-copy differences;
+        - held drafts unsaved;
+        - number spelling;
+        - the general `UnknownField` decision;
+        - no Studio dry-run UI;
+        - MCP loop preview and no held draft over MCP;
+        - decoding bounded only by the file limit.
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-92).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-93).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
