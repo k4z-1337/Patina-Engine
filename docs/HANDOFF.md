@@ -1905,7 +1905,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 **External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
 
-**System incident (hub #2348).** `playwright install-deps webkit` upgraded Homebase's shared Mesa 26.0.8 → 26.2.4, libdrm 2.4.131 → 2.4.134 and a GStreamer plugin. No services were restarted, and DBZFE and Clipper kept their PIDs. Revert is awaiting a decision. Run no further apt changes without approval, and only `--no-upgrade` with explicit packages.
+**System incident (hub #2348).** `playwright install-deps webkit` upgraded Homebase's shared Mesa 26.0.8 → 26.2.4, libdrm 2.4.131 → 2.4.134 and a GStreamer plugin. No services were restarted, and DBZFE and Clipper kept their PIDs. **Decided by Matthew, 2026-12-12 (hub #2683):** Mesa 26.2.4 stays in place; 26.0.8 is not restored or held, and no apt or system change is made for this incident. Run no further apt changes without approval, and only `--no-upgrade` with explicit packages.
 
 ## Active handoff state
 
