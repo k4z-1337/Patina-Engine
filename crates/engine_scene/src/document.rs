@@ -796,6 +796,56 @@ pub fn draft_recovery_is_current(file: &Path, reference: &Path) -> bool {
     }
 }
 
+/// `file`'s draft recovery file read back as Studio offers it: its text when
+/// [`draft_recovery_is_current`] holds, the file opened is that same regular file, and it reads
+/// to at most [`MAX_DRAFT_RECOVERY_BYTES`] of UTF-8. Otherwise `None`, as for a stale copy: a
+/// missing, symlinked, non-regular, over-limit, unreadable or non-UTF-8 file, including one
+/// swapped or grown after the check. It reads at most the limit plus one byte, and never writes
+/// or removes anything. Studio's prefab, script and loop-point drafts recover through this, and
+/// a script rename reads the prefab copies it re-points with it.
+#[cfg(not(target_family = "wasm"))]
+pub fn read_draft_recovery(file: &Path, reference: &Path) -> Option<String> {
+    if !draft_recovery_is_current(file, reference) {
+        return None;
+    }
+    let path = autosave_path_for(file);
+    let checked = std::fs::symlink_metadata(&path).ok()?;
+    let opened = std::fs::File::open(&path).ok()?;
+    let meta = opened.metadata().ok()?;
+    if !meta.is_file() || !same_file(&checked, &meta) {
+        return None;
+    }
+    String::from_utf8(read_bounded(opened, MAX_DRAFT_RECOVERY_BYTES)?).ok()
+}
+
+/// At most `max` bytes from `reader`, or `None` when it holds more (or fails): it reads at most
+/// `max + 1` bytes, whatever the file does after it was checked.
+#[cfg(not(target_family = "wasm"))]
+fn read_bounded(reader: impl std::io::Read, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    u64::try_from(bytes.len())
+        .ok()
+        .filter(|&len| len <= max)
+        .map(|_| bytes)
+}
+
+/// Whether `a` and `b` describe the same file: on Unix its device and inode, so a file swapped
+/// in after `a` was taken is not taken for it.
+#[cfg(all(not(target_family = "wasm"), unix))]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+#[cfg(all(not(target_family = "wasm"), not(unix)))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod disk_tests {
     use super::*;
@@ -833,5 +883,158 @@ mod disk_tests {
         fs::remove_file(autosave).unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    /// A reader of endless bytes that fails the test if read past `limit`.
+    struct Endless {
+        pulled: u64,
+        limit: u64,
+    }
+    impl std::io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(4096);
+            self.pulled += u64::try_from(n).unwrap();
+            assert!(
+                self.pulled <= self.limit + 4096,
+                "read {} bytes",
+                self.pulled
+            );
+            buf[..n].fill(b' ');
+            Ok(n)
+        }
+    }
+
+    /// The recovery read stops at the limit plus one byte however much the file holds, and
+    /// refuses what is over the limit; what is at the limit is read whole.
+    #[test]
+    fn the_recovery_read_reads_at_most_the_limit_plus_one_byte() {
+        let mut endless = Endless {
+            pulled: 0,
+            limit: 1001,
+        };
+        assert_eq!(read_bounded(&mut endless, 1000), None);
+        assert!(endless.pulled <= 1001 + 4096);
+        let exact = std::io::Read::take(std::io::repeat(b'x'), 1000);
+        assert_eq!(read_bounded(exact, 1000).map(|b| b.len()), Some(1000));
+    }
+
+    /// A recovery copy swapped for a symlink to an over-limit file after its check is never
+    /// read back: every copy read is the regular one that was checked.
+    #[test]
+    fn a_recovery_copy_swapped_after_its_check_is_never_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kit.prefab.json");
+        std::fs::write(&file, "{}").unwrap();
+        let copy = autosave_path_for(&file);
+        let big = dir.path().join("big.bin");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_DRAFT_RECOVERY_BYTES + 1)
+            .unwrap();
+        std::fs::write(&copy, "draft").unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, copy, big) = (stop.clone(), copy.clone(), big.clone());
+            let (small, link) = (dir.path().join("small.tmp"), dir.path().join("link.tmp"));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::fs::write(&small, "draft").unwrap();
+                    std::fs::rename(&small, &copy).unwrap();
+                    let _ = std::fs::remove_file(&link);
+                    std::os::unix::fs::symlink(&big, &link).unwrap();
+                    std::fs::rename(&link, &copy).unwrap();
+                }
+            })
+        };
+        let mut offered = 0u32;
+        for _ in 0..20_000 {
+            if let Some(text) = read_draft_recovery(&file, &file) {
+                assert_eq!(text, "draft", "only the checked copy is read");
+                offered += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(offered > 0, "the regular copy is still offered");
+    }
+
+    /// Copies Studio does not offer are refused and left exactly as they were, as is the file
+    /// they recover: over the limit, a folder, a symlink, unreadable, a FIFO, not UTF-8 or
+    /// stale. A copy at the limit, and a good one, are read back whole.
+    #[test]
+    fn refused_recovery_copies_are_left_byte_identical() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::time::{Duration, SystemTime};
+        type Make<'a> = &'a dyn Fn(&Path, &Path);
+        let cases: [(&str, Make); 7] = [
+            ("over the limit", &|copy, _| {
+                std::fs::File::create(copy)
+                    .unwrap()
+                    .set_len(MAX_DRAFT_RECOVERY_BYTES + 1)
+                    .unwrap();
+            }),
+            ("a folder", &|copy, _| std::fs::create_dir(copy).unwrap()),
+            ("a symlink", &|copy, file| {
+                let real = file.with_file_name("real.json");
+                std::fs::write(&real, "draft").unwrap();
+                symlink(real, copy).unwrap();
+            }),
+            ("unreadable", &|copy, _| {
+                std::fs::write(copy, "draft").unwrap();
+                std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }),
+            ("a FIFO", &|copy, _| {
+                let made = std::process::Command::new("mkfifo").arg(copy).status();
+                assert!(made.unwrap().success());
+            }),
+            ("not UTF-8", &|copy, _| {
+                std::fs::write(copy, [0xff, 0xfe]).unwrap()
+            }),
+            ("stale", &|copy, file| {
+                std::fs::write(copy, "draft").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(file)
+                    .unwrap()
+                    .set_modified(SystemTime::now() + Duration::from_secs(60))
+                    .unwrap();
+            }),
+        ];
+        let state = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .map(|m| (m.len(), m.modified().unwrap(), m.file_type()))
+        };
+        for (what, make) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("kit.prefab.json");
+            std::fs::write(&file, "{}").unwrap();
+            let copy = autosave_path_for(&file);
+            make(&copy, &file);
+            let (was_copy, was_file) = (state(&copy), state(&file));
+            assert_eq!(read_draft_recovery(&file, &file), None, "{what}");
+            assert_eq!((state(&copy), state(&file)), (was_copy, was_file), "{what}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"{}", "{what}");
+            if copy.is_file() && !copy.is_symlink() {
+                std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kit.prefab.json");
+        std::fs::write(&file, "{}").unwrap();
+        let copy = autosave_path_for(&file);
+        std::fs::File::create(&copy)
+            .unwrap()
+            .set_len(MAX_DRAFT_RECOVERY_BYTES)
+            .unwrap();
+        let at_limit = read_draft_recovery(&file, &file).map(|t| t.len());
+        assert_eq!(
+            at_limit,
+            Some(usize::try_from(MAX_DRAFT_RECOVERY_BYTES).unwrap())
+        );
+        std::fs::write(&copy, "draft").unwrap();
+        assert_eq!(read_draft_recovery(&file, &file).as_deref(), Some("draft"));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"draft");
     }
 }
