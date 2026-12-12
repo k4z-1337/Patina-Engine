@@ -387,6 +387,57 @@ mod tests {
         assert!(!third.is_project_path_dirty(path));
     }
 
+    /// A prefab recovery copy Studio would not read whole, or reaches through a symlink, is not
+    /// offered and is left byte-identical, as is the prefab; a good copy is still offered.
+    #[test]
+    fn a_prefab_recovery_copy_over_the_limit_or_linked_is_not_offered_and_left_alone() {
+        let path = "prefabs/villager.prefab.json";
+        let edited = |studio: &StudioState| {
+            let mut doc = studio.prefabs.get("npc.villager").unwrap().clone();
+            doc.components.get_mut("sample.npc").unwrap()["display_name"] = json!("Unsaved");
+            doc
+        };
+        for case in ["over the limit", "a symlink", "good"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let studio = studio_with_prefab_file(dir.path(), path);
+            studio
+                .prefabs
+                .get("npc.villager")
+                .unwrap()
+                .clone()
+                .save_to_path(&file)
+                .unwrap();
+            let draft = edited(&studio).to_json_pretty().unwrap();
+            let copy = engine_scene::document::autosave_path_for(&file);
+            match case {
+                "over the limit" => crate::draft_recovery::over_limit_copy(&copy, &draft),
+                "a symlink" => {
+                    let real = dir.path().join("real.json");
+                    fs::write(&real, &draft).unwrap();
+                    std::os::unix::fs::symlink(real, &copy).unwrap();
+                }
+                _ => fs::write(&copy, &draft).unwrap(),
+            }
+            let (prefab, kept) = (fs::read(&file).unwrap(), fs::read(&copy).unwrap());
+            let mut next = studio_with_prefab_file(dir.path(), path);
+            next.open_project_file(path);
+            assert_eq!(next.is_project_path_dirty(path), case == "good", "{case}");
+            assert_eq!(
+                fs::read(&file).unwrap(),
+                prefab,
+                "{case}: the prefab is untouched"
+            );
+            assert_eq!(
+                fs::read(&copy).unwrap(),
+                kept,
+                "{case}: the copy is untouched"
+            );
+            assert_eq!(copy.is_symlink(), case == "a symlink", "{case}");
+        }
+    }
+
     #[test]
     fn editable_tab_saves_defaults_and_preserves_instance_overrides_and_conflicting_disk_edits() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

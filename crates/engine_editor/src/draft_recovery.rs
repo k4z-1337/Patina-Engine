@@ -28,13 +28,66 @@ pub(crate) fn remove(file: &Path) {
 /// The text of `file`'s recovery file, if there is a regular one of a sane size that is not
 /// older than `reference` (the file it recovers, or what was last saved from it). A missing
 /// `reference` does not make it stale.
-/// The rule is `engine_scene::document::draft_recovery_is_current`, which a script rename uses
-/// too, so re-pointing a recovery file never changes whether it is offered.
+/// The read is `engine_scene::document::read_draft_recovery`, bounded by the recovery limit,
+/// which a script rename uses too, so re-pointing a recovery file never changes whether it is
+/// offered.
 pub(crate) fn read(file: &Path, reference: &Path) -> Option<String> {
-    if !engine_scene::document::draft_recovery_is_current(file, reference) {
-        return None;
+    engine_scene::document::read_draft_recovery(file, reference)
+}
+
+/// Keeps swapping a recovery copy between a regular file and a symlink to an over-limit
+/// copy until dropped, so a check and the read after it can see different files.
+#[cfg(test)]
+pub(crate) struct Swapper {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Starts swapping `copy` between a regular file holding `checked` and a symlink to `big`.
+#[cfg(test)]
+pub(crate) fn swap_after_check(copy: &Path, checked: &str, big: &Path) -> Swapper {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (flag, copy, big, checked) = (
+        stop.clone(),
+        copy.to_path_buf(),
+        big.to_path_buf(),
+        checked.to_owned(),
+    );
+    let (small, link) = (copy.with_extension("small"), copy.with_extension("link"));
+    let thread = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            std::fs::write(&small, &checked).unwrap();
+            std::fs::rename(&small, &copy).unwrap();
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&big, &link).unwrap();
+            std::fs::rename(&link, &copy).unwrap();
+        }
+    });
+    Swapper {
+        stop,
+        thread: Some(thread),
     }
-    std::fs::read_to_string(path_for(file)).ok()
+}
+
+#[cfg(test)]
+impl Drop for Swapper {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
+}
+
+/// Writes `text` padded with spaces to one byte over the recovery limit, at `path`: a copy that
+/// would recover if it were read.
+#[cfg(test)]
+pub(crate) fn over_limit_copy(path: &Path, text: &str) {
+    let len = usize::try_from(engine_scene::document::MAX_DRAFT_RECOVERY_BYTES).unwrap() + 1;
+    let mut padded = text.to_owned();
+    padded.extend(std::iter::repeat_n(' ', len - text.len()));
+    std::fs::write(path, padded).unwrap();
 }
 
 #[cfg(test)]
@@ -61,5 +114,28 @@ mod tests {
         assert_eq!(read(&file, &file).as_deref(), Some("draft"));
         remove(&file);
         assert_eq!(read(&file, &file), None);
+    }
+
+    /// A loop draft never recovers a copy swapped in after its check: only the checked one.
+    #[test]
+    fn a_loop_draft_never_recovers_a_copy_swapped_in_after_its_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let sound = "sounds/bell.wav";
+        std::fs::create_dir_all(dir.path().join("sounds")).unwrap();
+        let sidecar = dir.path().join(sound).with_added_extension("meta.json");
+        let big = dir.path().join("big.json");
+        over_limit_copy(&big, r#"{"loop_start_samples":2,"loop_end_samples":3}"#);
+        let checked = r#"{"loop_start_samples":1,"loop_end_samples":2}"#;
+        let swap = swap_after_check(&path_for(&sidecar), checked, &big);
+        let mut offered = 0u32;
+        for _ in 0..5_000 {
+            let mut draft = crate::loop_draft::LoopDraft::new([0, 4], 4, None, dir.path(), sound);
+            if draft.recover() {
+                assert_eq!(draft.range, [1, 2], "only the checked copy is recovered");
+                offered += 1;
+            }
+        }
+        drop(swap);
+        assert!(offered > 0);
     }
 }

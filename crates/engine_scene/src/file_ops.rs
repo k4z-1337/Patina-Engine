@@ -979,12 +979,10 @@ fn plan_recovery_rewrites<H: ProjectFileHost + ?Sized>(
         };
         let (copy_full, file_full) = (join(&copy)?, join(&file)?);
         let text = if prefab {
-            if !crate::document::draft_recovery_is_current(&file_full, &file_full) {
-                continue;
-            }
-            match std::fs::read_to_string(&copy_full) {
-                Ok(text) => text,
-                Err(_) => continue, // Studio does not offer a copy it cannot read.
+            // Read as Studio reads it back, so a copy Studio would not offer is left alone.
+            match crate::document::read_draft_recovery(&file_full, &file_full) {
+                Some(text) => text,
+                None => continue,
             }
         } else {
             if !copy_full.exists() {

@@ -1124,6 +1124,32 @@ mod recovery_tests {
         engine_scene::document::autosave_path_for(&root.join(REL))
     }
 
+    /// A script draft never recovers a copy swapped in after its check: only the checked one.
+    #[test]
+    fn a_script_draft_never_recovers_a_copy_swapped_in_after_its_check() {
+        let dir = project();
+        let root = dir.path();
+        let body = |source: &str| {
+            serde_json::to_string(&ScriptRecovery {
+                asset: REL.to_owned(),
+                source: source.to_owned(),
+            })
+            .unwrap()
+        };
+        let big = root.join("big.json");
+        crate::draft_recovery::over_limit_copy(&big, &body("object Big\nend\n"));
+        let swap = crate::draft_recovery::swap_after_check(&sidecar(root), &body(EDITED), &big);
+        let mut offered = 0u32;
+        for _ in 0..5_000 {
+            if let Some(source) = read_script_recovery(root, REL, Some(ON_DISK)) {
+                assert_eq!(source, EDITED, "only the checked copy is recovered");
+                offered += 1;
+            }
+        }
+        drop(swap);
+        assert!(offered > 0);
+    }
+
     #[test]
     fn an_unsaved_script_draft_survives_a_crash_and_saving_clears_it() {
         let dir = project();
