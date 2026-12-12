@@ -842,7 +842,7 @@ const NOT_UTF8: &str = "stream did not contain valid UTF-8";
 /// is not UTF-8, or the file opened is not the one checked. It reads at most `max + 1` bytes,
 /// whatever the file does after it was checked.
 #[cfg(not(target_family = "wasm"))]
-fn read_regular_text(path: &Path, max: u64) -> Result<Option<String>, String> {
+pub(crate) fn read_regular_text(path: &Path, max: u64) -> Result<Option<String>, String> {
     let checked = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

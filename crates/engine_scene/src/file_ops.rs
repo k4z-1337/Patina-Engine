@@ -605,27 +605,14 @@ pub fn point_prefab_reference(
     Some(out)
 }
 
-/// The text of map `rel`, or `None` when it is no longer there.
+/// The text of map (or prefab, or recovery copy) `rel`, or `None` when it is no longer there:
+/// a regular file of at most [`MAX_REFERENCE_MAP_BYTES`], read whole as the file that was
+/// checked. Refused when it is not, including a file grown past the limit or swapped after its
+/// check, which is never read as its first bytes or as another file.
 #[cfg(not(target_family = "wasm"))]
 fn read_map(root: &std::path::Path, rel: &str) -> Result<Option<String>, String> {
-    use std::io::Read;
     let full = crate::project_path::confined_join(root, rel)?;
-    let meta = match std::fs::symlink_metadata(&full) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    if !meta.is_file() {
-        return Err("it is not a regular file".to_owned());
-    }
-    if meta.len() > MAX_REFERENCE_MAP_BYTES {
-        return Err(format!("it is larger than {MAX_REFERENCE_MAP_BYTES} bytes"));
-    }
-    let mut text = String::new();
-    std::fs::File::open(&full)
-        .and_then(|f| f.take(MAX_REFERENCE_MAP_BYTES).read_to_string(&mut text))
-        .map_err(|e| e.to_string())?;
-    Ok(Some(text))
+    crate::document::read_regular_text(&full, MAX_REFERENCE_MAP_BYTES)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1978,5 +1965,195 @@ mod tests {
         assert_eq!(read(kit_copy), pointed(&draft_text));
         assert_eq!(read(map_copy), map_written);
         assert!(offered());
+    }
+
+    /// A project with map `scenes/a.scene.json` holding `text`, and a host for it.
+    fn project_with_map(text: &str) -> (tempfile::TempDir, std::path::PathBuf, Host) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        std::fs::write(root.join("scenes/a.scene.json"), text).unwrap();
+        let mut files = ProjectExplorerState::new_with_sample();
+        files.entries.clear();
+        files.project_root = Some(root.clone());
+        files.register_map_entry("scenes/a.scene.json");
+        let host = Host {
+            files,
+            banners: Vec::new(),
+        };
+        (dir, root, host)
+    }
+
+    /// Runs `read` until `change` has had `tries` chances to act between a map's check and its
+    /// read, and returns every text read.
+    fn read_while(
+        change: impl FnMut() + Send + 'static,
+        mut read: impl FnMut() -> Option<String>,
+        tries: u32,
+    ) -> Vec<String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let mut change = change;
+        let changer = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                change();
+            }
+        });
+        let texts: Vec<String> = (0..tries).filter_map(|_| read()).collect();
+        stop.store(true, Ordering::Relaxed);
+        changer.join().unwrap();
+        texts
+    }
+
+    /// A map grown past the limit after its check is refused, never read as its first 32 MiB:
+    /// every map the rename reads is the whole file. Each file is grown in place and then
+    /// replaced by a fresh small one, so a file being read never shrinks under its reader.
+    #[test]
+    fn a_map_grown_after_its_check_is_never_read_truncated() {
+        let text = map_text();
+        let (_dir, root, _host) = project_with_map(&text);
+        let map = root.join("scenes/a.scene.json");
+        let small = root.join("small.tmp");
+        let body = text.clone();
+        let grow = move || {
+            std::fs::write(&small, &body).unwrap();
+            std::fs::rename(&small, &map).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&map).unwrap();
+            file.set_len(MAX_REFERENCE_MAP_BYTES + 4096).unwrap();
+        };
+        let reads = read_while(
+            grow,
+            || read_map(&root, "scenes/a.scene.json").ok().flatten(),
+            400,
+        );
+        assert!(!reads.is_empty(), "the map as checked is still read");
+        for read in reads {
+            assert!(read == text, "read {} bytes, not the whole map", read.len());
+        }
+    }
+
+    /// A map swapped for a link to another map after its check is refused, never read as that
+    /// other map: every map the rename reads is the file it checked.
+    #[test]
+    fn a_map_swapped_after_its_check_is_never_read_as_another_file() {
+        let text = map_text();
+        let (_dir, root, _host) = project_with_map(&text);
+        let other = root.join("elsewhere.json");
+        std::fs::write(&other, text.replace("\"Test\"", "\"Elsewhere\"")).unwrap();
+        let map = root.join("scenes/a.scene.json");
+        let (small, link) = (root.join("small.tmp"), root.join("link.tmp"));
+        let (body, target) = (text.clone(), other.clone());
+        let swap = move || {
+            std::fs::write(&small, &body).unwrap();
+            std::fs::rename(&small, &map).unwrap();
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            std::fs::rename(&link, &map).unwrap();
+        };
+        let reads = read_while(
+            swap,
+            || read_map(&root, "scenes/a.scene.json").ok().flatten(),
+            20_000,
+        );
+        assert!(!reads.is_empty(), "the map as checked is still read");
+        for read in reads {
+            assert!(
+                read == text,
+                "read another file: {}",
+                &read[..read.len().min(80)]
+            );
+        }
+    }
+
+    /// A map the rename cannot read whole as a regular file refuses it before anything changes,
+    /// as before, and is left byte-identical: over the limit, a folder, a symlink, a FIFO and
+    /// not UTF-8.
+    #[test]
+    fn a_map_that_cannot_be_read_whole_refuses_the_rename_and_is_left_alone() {
+        use std::os::unix::fs::symlink;
+        let text = map_text();
+        let cases: [(&str, &str); 5] = [
+            ("over the limit", "it is larger than 33554432 bytes"),
+            ("a folder", "it is not a regular file"),
+            ("a symlink", "it is not a regular file"),
+            ("a FIFO", "it is not a regular file"),
+            ("not UTF-8", "stream did not contain valid UTF-8"),
+        ];
+        for (what, why) in cases {
+            let (_dir, root, mut host) = project_with_map(&text);
+            let map = root.join("scenes/a.scene.json");
+            std::fs::remove_file(&map).unwrap();
+            match what {
+                "over the limit" => {
+                    let mut padded = text.clone();
+                    let len = usize::try_from(MAX_REFERENCE_MAP_BYTES).unwrap() + 1;
+                    padded.extend(std::iter::repeat_n(' ', len - text.len()));
+                    std::fs::write(&map, padded).unwrap();
+                }
+                "a folder" => std::fs::create_dir(&map).unwrap(),
+                "a symlink" => {
+                    std::fs::write(root.join("real.json"), &text).unwrap();
+                    symlink(root.join("real.json"), &map).unwrap();
+                }
+                "a FIFO" => {
+                    let made = std::process::Command::new("mkfifo").arg(&map).status();
+                    assert!(made.unwrap().success());
+                }
+                _ => {
+                    let mut bytes = text.clone().into_bytes();
+                    bytes.push(0xff);
+                    std::fs::write(&map, bytes).unwrap();
+                }
+            }
+            let state = |p: &std::path::Path| {
+                let m = std::fs::symlink_metadata(p).unwrap();
+                (m.len(), m.modified().unwrap(), m.file_type())
+            };
+            let before = state(&map);
+            // Never opened when it is a FIFO: opening one waits for a writer.
+            let bytes = (what != "a FIFO")
+                .then(|| std::fs::read(&map).ok())
+                .flatten();
+            match plan_rewrites(&mut host, OLD, NEW, None) {
+                Err(SceneSdkError::MapReference { code, map: rel, .. }) => {
+                    assert_eq!(
+                        (code, rel.as_str()),
+                        (MAP_UNREADABLE, "scenes/a.scene.json")
+                    );
+                }
+                other => panic!("{what}: not refused: {other:?}"),
+            }
+            let banner = &host.banners[0];
+            assert!(
+                banner.contains(&format!("cannot be read ({why})")),
+                "{what}: {banner}"
+            );
+            assert_eq!(state(&map), before, "{what}: the map is left alone");
+            if let Some(bytes) = bytes {
+                assert_eq!(std::fs::read(&map).ok(), Some(bytes), "{what}");
+            }
+        }
+    }
+
+    /// A good map is re-pointed in full, as before.
+    #[test]
+    fn a_good_map_is_still_read_whole_and_re_pointed() {
+        let text = map_text();
+        let (_dir, root, mut host) = project_with_map(&text);
+        assert_eq!(
+            read_map(&root, "scenes/a.scene.json"),
+            Ok(Some(text.clone()))
+        );
+        let plans = plan_rewrites(&mut host, OLD, NEW, None).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].read, text);
+        assert_eq!(
+            plans[0].write,
+            rewrite_text(&text, OLD, NEW, &at(&[1, 3])).unwrap()
+        );
+        write_rewrites(&mut host, &plans, &[]).unwrap();
+        let written = std::fs::read_to_string(root.join("scenes/a.scene.json")).unwrap();
+        assert_eq!(written, plans[0].write);
     }
 }
