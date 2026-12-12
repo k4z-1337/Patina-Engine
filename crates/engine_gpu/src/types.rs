@@ -1276,21 +1276,28 @@ fn lin_to_srgb_u8(l: f32) -> u8 {
     } else {
         1.055 * x.powf(1.0 / 2.4) - 0.055
     };
+    // Clamped to `[0.0, 255.5]` above, so truncation to `u8` (`0..=255`) is lossless in range.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let out = (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     out
 }
 
 fn unit_to_u8(v: f32) -> u8 {
+    // Clamped to `[0.0, 255.5]` above, so truncation to `u8` (`0..=255`) is lossless in range.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let out = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     out
 }
 
+/// Explicit policy cap on 2D texture dimensions accepted by [`generate_rgba8_mip_chain`] (`16,384` px).
+pub const MAX_MIP_CHAIN_DIM_2D: u32 = 16_384;
+
 /// Generates a complete deterministic RGBA8 mipmap chain starting with `(width, height, mip0)`
 /// down to `1 x 1` using `filter`.
 ///
 /// Returns `Vec<(mip_w, mip_h, rgba8_bytes)>` indexed by mip level `0..mip_level_count_2d(w, h)`.
+/// Returns an empty `Vec` if dimensions are `0`, exceed [`MAX_MIP_CHAIN_DIM_2D`], or `mip0.len()`
+/// does not equal `width * height * 4` (checked in `u64` with no 32-bit `usize` wrap/zero bypass).
 #[must_use]
 pub fn generate_rgba8_mip_chain(
     width: u32,
@@ -1298,10 +1305,18 @@ pub fn generate_rgba8_mip_chain(
     mip0: &[u8],
     filter: MipFilterMode,
 ) -> Vec<(u32, u32, Vec<u8>)> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_MIP_CHAIN_DIM_2D || height > MAX_MIP_CHAIN_DIM_2D {
         return Vec::new();
     }
-    let expected = usize::try_from(u64::from(width) * u64::from(height) * 4).unwrap_or(0);
+    let Some(expected_u64) = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let Ok(expected) = usize::try_from(expected_u64) else {
+        return Vec::new();
+    };
     if mip0.len() != expected {
         return Vec::new();
     }

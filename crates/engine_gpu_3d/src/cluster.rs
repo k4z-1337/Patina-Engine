@@ -70,15 +70,38 @@ impl PointLightGpu3d {
         inner_angle_rad: f32,
         outer_angle_rad: f32,
     ) -> Self {
-        let dir = Vec3::from_array(direction).normalize_or(Vec3::NEG_Y);
-        let outer = outer_angle_rad.clamp(0.02, 1.55);
-        let inner = inner_angle_rad.clamp(0.01, outer);
+        let dir_raw = Vec3::from_array(direction);
+        let dir = if dir_raw.is_finite() {
+            dir_raw.normalize_or(Vec3::NEG_Y)
+        } else {
+            Vec3::NEG_Y
+        };
+        let outer = if outer_angle_rad.is_finite() {
+            outer_angle_rad.clamp(0.02, 1.55)
+        } else {
+            0.5
+        };
+        let inner = if inner_angle_rad.is_finite() {
+            inner_angle_rad.clamp(0.01, outer)
+        } else {
+            (outer * 0.5).max(0.01)
+        };
+        let clean_range = if range.is_finite() {
+            range.max(0.05)
+        } else {
+            0.05
+        };
+        let clean_intensity = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            0.0
+        };
         let cos_outer = outer.cos();
         let cos_inner = inner.cos();
         let inv_span = 1.0 / (cos_inner - cos_outer).max(1e-4);
         Self {
-            rel_pos_radius: [rel_pos[0], rel_pos[1], rel_pos[2], range.max(0.05)],
-            color_intensity: [color[0], color[1], color[2], intensity.max(0.0)],
+            rel_pos_radius: [rel_pos[0], rel_pos[1], rel_pos[2], clean_range],
+            color_intensity: [color[0], color[1], color[2], clean_intensity],
             spot_dir_cos_outer: [dir.x, dir.y, dir.z, cos_outer],
             spot_params: [inv_span, cos_inner, 0.0, 0.0],
         }
@@ -229,6 +252,18 @@ pub fn assign_clusters_cpu(
     lights: &[PointLightGpu3d],
 ) -> ClusterMasks3d {
     let mut out = ClusterMasks3d::default();
+    if !view.is_finite()
+        || !near.is_finite()
+        || !far.is_finite()
+        || near <= 0.0
+        || far <= near
+        || !tan_half_fov_x.is_finite()
+        || !tan_half_fov_y.is_finite()
+        || tan_half_fov_x <= 0.0
+        || tan_half_fov_y <= 0.0
+    {
+        return out;
+    }
     let active = lights
         .len()
         .min(usize::try_from(MAX_POINT_LIGHTS_3D).unwrap_or(32));
@@ -240,8 +275,17 @@ pub fn assign_clusters_cpu(
             light.rel_pos_radius[1],
             light.rel_pos_radius[2],
         );
-        let radius = light.rel_pos_radius[3].max(0.0);
+        let raw_r = light.rel_pos_radius[3];
+        if !rel.is_finite() || !raw_r.is_finite() || raw_r <= 0.0 {
+            view_spheres.push((Vec3::ZERO, 0.0));
+            continue;
+        }
+        let radius = raw_r.max(0.0);
         let view_pos = (view * Vec4::new(rel.x, rel.y, rel.z, 1.0)).truncate();
+        if !view_pos.is_finite() {
+            view_spheres.push((Vec3::ZERO, 0.0));
+            continue;
+        }
         view_spheres.push((view_pos, radius * radius));
     }
 
@@ -250,9 +294,13 @@ pub fn assign_clusters_cpu(
             for cx in 0..CLUSTER_X {
                 let (aabb_min, aabb_max) =
                     cluster_view_aabb(cx, cy, cz, near, far, tan_half_fov_x, tan_half_fov_y);
+                if !aabb_min.is_finite() || !aabb_max.is_finite() || !aabb_min.cmple(aabb_max).all()
+                {
+                    continue;
+                }
                 let mut mask = 0u32;
                 for (i, &(center, radius_sq)) in view_spheres.iter().enumerate() {
-                    if radius_sq <= 0.0 {
+                    if radius_sq <= 0.0 || !center.is_finite() {
                         continue;
                     }
                     let closest = center.clamp(aabb_min, aabb_max);

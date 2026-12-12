@@ -465,12 +465,62 @@ impl SkinnedMesh2d {
     }
 }
 
+#[derive(Deserialize)]
+struct MeshCage2dRaw {
+    cols: u32,
+    rows: u32,
+    bounds_min_px: [f32; 2],
+    bounds_size_px: [f32; 2],
+    offsets_px: Vec<[f32; 2]>,
+}
+
+impl TryFrom<MeshCage2dRaw> for MeshCage2d {
+    type Error = &'static str;
+
+    fn try_from(raw: MeshCage2dRaw) -> Result<Self, Self::Error> {
+        if raw.cols == 0
+            || raw.rows == 0
+            || raw.cols > MAX_MESH_CAGE_CELLS_2D
+            || raw.rows > MAX_MESH_CAGE_CELLS_2D
+        {
+            return Err("MeshCage2d cols/rows must be within 1..=MAX_MESH_CAGE_CELLS_2D");
+        }
+        if !raw.bounds_min_px[0].is_finite()
+            || !raw.bounds_min_px[1].is_finite()
+            || !raw.bounds_size_px[0].is_finite()
+            || !raw.bounds_size_px[1].is_finite()
+            || raw.bounds_size_px[0] <= 0.0
+            || raw.bounds_size_px[1] <= 0.0
+            || !raw
+                .offsets_px
+                .iter()
+                .all(|o| o[0].is_finite() && o[1].is_finite())
+        {
+            return Err(
+                "MeshCage2d bounds and offsets must be finite with positive bounds_size_px",
+            );
+        }
+        let expected = u64::from(raw.cols + 1) * u64::from(raw.rows + 1);
+        if u64::try_from(raw.offsets_px.len()).ok() != Some(expected) {
+            return Err("MeshCage2d offsets_px length must equal (cols + 1) * (rows + 1)");
+        }
+        Ok(Self {
+            cols: raw.cols,
+            rows: raw.rows,
+            bounds_min_px: raw.bounds_min_px,
+            bounds_size_px: raw.bounds_size_px,
+            offsets_px: raw.offsets_px,
+        })
+    }
+}
+
 /// Live2D / Spine-style free-form 2D lattice deformation cage (`(cols+1) × (rows+1)` control points).
 ///
 /// Applies smooth C¹ Hermite-weighted displacement deltas across any [`Mesh2d`] (including
 /// outputs of [`SkinnedMesh2d::deform`]) for breathing torsos, squash-and-stretch, wind-billowing
 /// banners, and expressive character warps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "MeshCage2dRaw")]
 pub struct MeshCage2d {
     cols: u32,
     rows: u32,

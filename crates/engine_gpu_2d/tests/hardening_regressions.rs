@@ -1,0 +1,469 @@
+//! Reproduced parser, deserialization, NaN-clamp, overflow, and dimension-cap regression tests for
+//! `engine_gpu_2d` (verified failing at `9a44bdf` prior to library fixes).
+
+use engine_gpu::TextureSlotHandle;
+use engine_gpu_2d::{
+    AseBlendMode, AseCel2d, AseColorDepth, AseError, AseFrame2d, AseLayer2d, AsepriteDoc2d, Bone2d,
+    BoneTransform2d, Camera2d, FogOfWarGrid2d, Layer2d, Lighting2dSettings, MeshCage2d,
+    ParallaxLayer2d, PointLight2d, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d, Rig2d,
+    ShadowSegment2d, SpriteSheet2d, TileProjection2d, TilemapChunk2d, TtfError, TwoBoneIk2d,
+    bake_sdf_from_alpha_mask, encode_aseprite, encode_psd, generate_ui_frame_rgba8,
+    pack_raw_lights, parse_aseprite, parse_psd, parse_ttf, segment_penumbra_occlusion_2d,
+    solve_two_bone_ik_2d, spot_cone_attenuation_2d,
+};
+
+#[test]
+fn generate_ui_frame_rgba8_caps_dimension_without_u32_overflow_panic() {
+    // At 9a44bdf, `size = 32_769` panicked on `(y * dim + x) * 4` overflowing `u32::MAX`.
+    let out = generate_ui_frame_rgba8(
+        32_769,
+        [10, 20, 30, 255],
+        [40, 50, 60, 255],
+        [70, 80, 90, 255],
+    );
+    assert!(!out.is_empty());
+    assert!(out.len() <= 1024 * 1024 * 4);
+}
+
+#[test]
+fn aseprite_composite_frame_handles_short_cel_rgba8_without_panicking() {
+    let doc = AsepriteDoc2d {
+        width: 4,
+        height: 4,
+        color_depth: AseColorDepth::Rgba32,
+        transparent_index: 0,
+        palette: vec![[0, 0, 0, 0]],
+        layers: vec![AseLayer2d {
+            index: 0,
+            name: "layer0".to_owned(),
+            visible: true,
+            is_group: false,
+            blend_mode: AseBlendMode::Normal,
+            opacity: 255,
+        }],
+        frames: vec![AseFrame2d {
+            duration_ms: 100,
+            cels: vec![AseCel2d {
+                layer_index: 0,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                z_index: 0,
+                width: 4,
+                height: 4,
+                rgba8: Vec::new(),
+            }],
+        }],
+        tags: Vec::new(),
+        slices: Vec::new(),
+    };
+    let frame = doc
+        .composite_frame(0)
+        .expect("frame index 0 exists and must skip malformed short cel safely");
+    assert_eq!(frame.len(), 4 * 4 * 4);
+    assert!(frame.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn parse_aseprite_caps_cumulative_decoded_cel_bytes_across_linked_frames() {
+    // 1st frame: 1024x1024 compressed RGBA cel (4 MiB uncompressed -> ~4 KiB zlib).
+    // Frames 1..20: 20 linked-cel chunks referencing frame 0 (total 21 * 4 MiB = 84 MiB > 64 MiB cap).
+    let base_doc = AsepriteDoc2d {
+        width: 1024,
+        height: 1024,
+        color_depth: AseColorDepth::Rgba32,
+        transparent_index: 0,
+        palette: vec![[0, 0, 0, 0]],
+        layers: vec![AseLayer2d {
+            index: 0,
+            name: "bg".to_owned(),
+            visible: true,
+            is_group: false,
+            blend_mode: AseBlendMode::Normal,
+            opacity: 255,
+        }],
+        frames: vec![AseFrame2d {
+            duration_ms: 100,
+            cels: vec![AseCel2d {
+                layer_index: 0,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                z_index: 0,
+                width: 1024,
+                height: 1024,
+                rgba8: vec![0u8; 1024 * 1024 * 4],
+            }],
+        }],
+        tags: Vec::new(),
+        slices: Vec::new(),
+    };
+    let mut bytes = encode_aseprite(&base_doc, true);
+    // Append 20 tiny linked-cel frames (16-byte frame header + 24-byte linked cel chunk = 40 bytes each).
+    for _ in 0..20 {
+        let mut frame = Vec::with_capacity(40);
+        frame.extend_from_slice(&40u32.to_le_bytes()); // frame_bytes
+        frame.extend_from_slice(&0xF1FAu16.to_le_bytes()); // magic
+        frame.extend_from_slice(&1u16.to_le_bytes()); // old_chunks
+        frame.extend_from_slice(&100u16.to_le_bytes()); // duration_ms
+        frame.extend_from_slice(&[0u8; 2]); // reserved
+        frame.extend_from_slice(&1u32.to_le_bytes()); // new_chunks
+        // Linked cel chunk (type 0x2005, cel_type = 1, linked_frame = 0): 6 + 18 = 24 bytes
+        frame.extend_from_slice(&24u32.to_le_bytes());
+        frame.extend_from_slice(&0x2005u16.to_le_bytes());
+        frame.extend_from_slice(&0u16.to_le_bytes()); // layer_index
+        frame.extend_from_slice(&0i16.to_le_bytes()); // x
+        frame.extend_from_slice(&0i16.to_le_bytes()); // y
+        frame.push(255); // opacity
+        frame.extend_from_slice(&1u16.to_le_bytes()); // cel_type = 1 (Linked)
+        frame.extend_from_slice(&0i16.to_le_bytes()); // z_index
+        frame.extend_from_slice(&[0u8; 5]); // reserved
+        frame.extend_from_slice(&0u16.to_le_bytes()); // linked_frame = 0
+        bytes.extend_from_slice(&frame);
+    }
+    let total_len = u32::try_from(bytes.len()).unwrap();
+    bytes[0..4].copy_from_slice(&total_len.to_le_bytes());
+    bytes[6..8].copy_from_slice(&21u16.to_le_bytes()); // frames = 21
+
+    assert!(
+        matches!(parse_aseprite(&bytes), Err(AseError::TooLarge { .. })),
+        "cumulative linked-cel amplification > 64 MiB must return Err(AseError::TooLarge)"
+    );
+}
+
+#[test]
+fn lighting_2d_and_two_bone_ik_2d_handle_nan_inputs_without_panicking() {
+    let seg = ShadowSegment2d::new([50.0, -10.0], [50.0, 10.0]);
+    let occ = segment_penumbra_occlusion_2d([0.0, 0.0], f32::NAN, [100.0, 0.0], seg);
+    assert!(occ.is_finite());
+
+    let att = spot_cone_attenuation_2d([0.0, 0.0], [10.0, 0.0], 0.0, 0.2, f32::NAN);
+    assert!(att.is_finite());
+
+    let settings = Lighting2dSettings {
+        ambient_rgb: [0.2, 0.2, 0.2],
+        lights: vec![PointLight2d {
+            spot_outer_half_angle_rad: f32::NAN,
+            spot_inner_half_angle_rad: 0.2,
+            ..PointLight2d::default()
+        }],
+        occluders: Vec::new(),
+    };
+    let block = pack_raw_lights(&settings, [320, 180]);
+    assert!(block.lights[0].spot_dir_cos[2].is_finite());
+
+    let rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "root".into(),
+                parent: None,
+                rest_local: BoneTransform2d::default(),
+                length_px: 20.0,
+            },
+            Bone2d {
+                name: "mid".into(),
+                parent: Some(0),
+                rest_local: BoneTransform2d {
+                    pos_px: [f32::NAN, 0.0],
+                    ..BoneTransform2d::default()
+                },
+                length_px: 20.0,
+            },
+            Bone2d {
+                name: "end".into(),
+                parent: Some(1),
+                rest_local: BoneTransform2d {
+                    pos_px: [20.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+                length_px: 10.0,
+            },
+        ],
+        attachments: Vec::new(),
+    };
+    let mut poses = rig.rest_pose();
+    let res = solve_two_bone_ik_2d(
+        &rig,
+        [0.0, 0.0],
+        false,
+        &mut poses,
+        TwoBoneIk2d {
+            root_bone: 0,
+            mid_bone: 1,
+            end_bone: 2,
+            target_world_px: [30.0, 10.0],
+            bend_clockwise: true,
+            weight: 1.0,
+        },
+    );
+    assert!(!res.solved);
+}
+
+#[test]
+fn parallax_and_hex_tilemap_picking_handle_extreme_and_non_finite_coords_without_overflow_panic() {
+    let cam = Camera2d::default();
+    let layer = ParallaxLayer2d {
+        texture: TextureSlotHandle::invalid(),
+        tile_size_px: [16.0, 16.0],
+        scroll_factor: [0.5, 0.5],
+        offset_px: [-1.0e11, 1.0e11],
+        repeat_x: true,
+        repeat_y: true,
+        tint: [1.0; 4],
+        layer: Layer2d::GROUND,
+        sort_y: 0.0,
+    };
+    let mut sprites = Vec::new();
+    let _ = layer.emit_sprites(&cam, 1, &mut sprites);
+
+    let chunk = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [24.0, 16.0],
+        8,
+        8,
+        4,
+        4,
+        TextureSlotHandle::invalid(),
+    );
+    for proj in [
+        TileProjection2d::Orthogonal,
+        TileProjection2d::IsometricDiamond,
+        TileProjection2d::HexPointyTop,
+        TileProjection2d::HexFlatTop,
+    ] {
+        assert!(chunk.world_to_cell([1.0e20, -1.0e20], proj).is_none());
+        assert!(
+            chunk
+                .world_to_cell([f32::INFINITY, f32::NEG_INFINITY], proj)
+                .is_none()
+        );
+        assert!(chunk.world_to_cell([f32::NAN, 0.0], proj).is_none());
+    }
+}
+
+#[test]
+fn mesh_cage_2d_and_fog_of_war_grid_2d_deserialize_enforce_caps_and_lengths() {
+    assert!(
+        serde_json::from_str::<MeshCage2d>(
+            r#"{"cols":4294967295,"rows":1,"bounds_min_px":[0.0,0.0],"bounds_size_px":[10.0,10.0],"offsets_px":[]}"#
+        )
+        .is_err(),
+        "MeshCage2d exceeding MAX_MESH_CAGE_CELLS_2D or mismatched offsets must fail deserialization"
+    );
+    assert!(
+        serde_json::from_str::<FogOfWarGrid2d>(
+            r#"{"width":1024,"height":1024,"origin_world":[0.0,0.0],"cell_size_px":1.0,"cells":[]}"#
+        )
+        .is_err(),
+        "FogOfWarGrid2d exceeding MAX_FOW_GRID_DIM or mismatched cells must fail deserialization"
+    );
+}
+
+fn build_sfnt(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let num_tables = u16::try_from(tables.len()).unwrap();
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+
+    let dir_end = 12 + tables.len() * 16;
+    let mut offset = dir_end;
+    let mut offsets = Vec::with_capacity(tables.len());
+    for (_, data) in tables {
+        offsets.push((offset, data.len()));
+        offset += (data.len() + 3) & !3;
+    }
+    for (i, (tag, _)) in tables.iter().enumerate() {
+        let (off, len) = offsets[i];
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(off).unwrap().to_be_bytes());
+        out.extend_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    out
+}
+
+#[test]
+fn parse_ttf_caps_format12_cmap_entries_and_composite_dag_contours() {
+    // 1. Format-12 cmap with 3 groups of 30,000 codepoints (= 90,000 > 65,536 cap).
+    let mut head = vec![0u8; 54];
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+    head[50..52].copy_from_slice(&1u16.to_be_bytes()); // indexToLocFormat = 1 (32-bit loca)
+
+    let mut maxp = vec![0u8; 6];
+    maxp[4..6].copy_from_slice(&65_000u16.to_be_bytes()); // numGlyphs = 65000
+
+    let mut hhea = vec![0u8; 36];
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&1u16.to_be_bytes()); // numOfLongHorMetrics = 1
+
+    let hmtx = vec![0u8; 4 + 64_999 * 2];
+    let loca = vec![0u8; 65_001 * 4];
+    let glyf = vec![0u8; 4];
+
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables = 1
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID
+    cmap.extend_from_slice(&10u16.to_be_bytes()); // encodingID
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // subtable offset = 12
+    // Format 12 subtable header (16 bytes) + 3 groups (36 bytes) = 52 bytes
+    cmap.extend_from_slice(&12u16.to_be_bytes()); // format = 12
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    cmap.extend_from_slice(&52u32.to_be_bytes()); // length
+    cmap.extend_from_slice(&0u32.to_be_bytes()); // language
+    cmap.extend_from_slice(&3u32.to_be_bytes()); // numGroups = 3
+    for g in 0..3u32 {
+        let start_c = 0x10000 + g * 40_000;
+        let end_c = start_c + 29_999;
+        cmap.extend_from_slice(&start_c.to_be_bytes());
+        cmap.extend_from_slice(&end_c.to_be_bytes());
+        cmap.extend_from_slice(&1u32.to_be_bytes()); // startGlyphID = 1 (all < 65000 via wrapping/clamping? wait: 1..30000 < 65000!)
+    }
+
+    let ttf_cmap_bomb = build_sfnt(&[
+        (*b"head", head.clone()),
+        (*b"maxp", maxp),
+        (*b"hhea", hhea.clone()),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"glyf", glyf),
+        (*b"cmap", cmap),
+    ]);
+    assert!(
+        matches!(
+            parse_ttf(&ttf_cmap_bomb),
+            Err(TtfError::SizeLimitExceeded { .. })
+        ),
+        "Format-12 cmap mapping > 65,536 codepoints must fail with SizeLimitExceeded"
+    );
+
+    // 2. Composite glyph 5-level binary DAG (`0 -> [1,1] -> [2,2] -> [3,3] -> [4,4] -> [5,5]`,
+    //    where leaf glyph 5 has 10 contours -> 32 * 10 = 320 contours > MAX_TTF_CONTOURS = 256).
+    let mut maxp_dag = vec![0u8; 6];
+    maxp_dag[4..6].copy_from_slice(&6u16.to_be_bytes());
+    let hmtx_dag = vec![0u8; 4 + 5 * 2];
+
+    let mut glyf_dag = Vec::new();
+    let mut loca_dag = Vec::new();
+    for gid in 0..5u16 {
+        loca_dag.extend_from_slice(&u32::try_from(glyf_dag.len()).unwrap().to_be_bytes());
+        glyf_dag.extend_from_slice(&(-1i16).to_be_bytes()); // numberOfContours = -1 (composite)
+        glyf_dag.extend_from_slice(&[0u8; 8]); // bbox
+        // Component 1 referencing gid + 1 with MORE_COMPONENTS (0x0020) | ARGS_ARE_XY_VALUES (0x0002)
+        glyf_dag.extend_from_slice(&0x0022u16.to_be_bytes());
+        glyf_dag.extend_from_slice(&(gid + 1).to_be_bytes());
+        glyf_dag.extend_from_slice(&[0u8, 0u8]);
+        // Component 2 referencing gid + 1 without MORE_COMPONENTS (0x0002)
+        glyf_dag.extend_from_slice(&0x0002u16.to_be_bytes());
+        glyf_dag.extend_from_slice(&(gid + 1).to_be_bytes());
+        glyf_dag.extend_from_slice(&[10u8, 0u8]);
+        while !glyf_dag.len().is_multiple_of(4) {
+            glyf_dag.push(0);
+        }
+    }
+    // Leaf glyph 5: 10 simple triangle contours (30 points total).
+    loca_dag.extend_from_slice(&u32::try_from(glyf_dag.len()).unwrap().to_be_bytes());
+    glyf_dag.extend_from_slice(&10i16.to_be_bytes()); // 10 contours
+    glyf_dag.extend_from_slice(&[0u8; 8]); // bbox
+    for c in 0..10u16 {
+        glyf_dag.extend_from_slice(&(c * 3 + 2).to_be_bytes()); // endPtsOfContours
+    }
+    glyf_dag.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+    glyf_dag.extend_from_slice(&[0x01u8; 30]); // on-curve, 16-bit x & y deltas
+    for i in 0..30i16 {
+        let dx: i16 = if i % 3 == 1 { 20 } else { -10 };
+        glyf_dag.extend_from_slice(&dx.to_be_bytes());
+    }
+    for i in 0..30i16 {
+        let dy: i16 = if i % 3 == 2 { 20 } else { -10 };
+        glyf_dag.extend_from_slice(&dy.to_be_bytes());
+    }
+    while !glyf_dag.len().is_multiple_of(4) {
+        glyf_dag.push(0);
+    }
+    loca_dag.extend_from_slice(&u32::try_from(glyf_dag.len()).unwrap().to_be_bytes());
+
+    let mut cmap_min = Vec::new();
+    cmap_min.extend_from_slice(&0u16.to_be_bytes());
+    cmap_min.extend_from_slice(&1u16.to_be_bytes());
+    cmap_min.extend_from_slice(&3u16.to_be_bytes());
+    cmap_min.extend_from_slice(&10u16.to_be_bytes());
+    cmap_min.extend_from_slice(&12u32.to_be_bytes());
+    cmap_min.extend_from_slice(&12u16.to_be_bytes());
+    cmap_min.extend_from_slice(&0u16.to_be_bytes());
+    cmap_min.extend_from_slice(&28u32.to_be_bytes());
+    cmap_min.extend_from_slice(&0u32.to_be_bytes());
+    cmap_min.extend_from_slice(&1u32.to_be_bytes());
+    cmap_min.extend_from_slice(&65u32.to_be_bytes());
+    cmap_min.extend_from_slice(&65u32.to_be_bytes());
+    cmap_min.extend_from_slice(&0u32.to_be_bytes());
+
+    let ttf_dag = build_sfnt(&[
+        (*b"head", head),
+        (*b"maxp", maxp_dag),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx_dag),
+        (*b"loca", loca_dag),
+        (*b"glyf", glyf_dag),
+        (*b"cmap", cmap_min),
+    ]);
+    let font = parse_ttf(&ttf_dag).expect("6-glyph DAG font header parses");
+    assert!(
+        matches!(
+            font.glyph_outline(0),
+            Err(TtfError::SizeLimitExceeded { .. })
+        ),
+        "composite glyph DAG expanding > MAX_TTF_CONTOURS (256) must fail with SizeLimitExceeded"
+    );
+}
+
+#[test]
+fn sdf_mask_baker_and_encode_psd_reject_oversized_or_short_inputs_cleanly() {
+    assert!(
+        bake_sdf_from_alpha_mask(4096, 4096, &[], 4.0).is_empty(),
+        "short/oversized alpha mask must return empty Vec without multi-MiB/GiB zero allocation"
+    );
+
+    let bad_psd = PsdDocument2d {
+        width: 8,
+        height: 8,
+        layers: vec![PsdLayer2d {
+            name: "oversized_empty".to_owned(),
+            left: 0,
+            top: 0,
+            width: 5000,
+            height: 5000,
+            opacity: 255,
+            visible: true,
+            blend_mode: PsdBlendMode::Normal,
+            rgba8: Vec::new(),
+        }],
+    };
+    let encoded = encode_psd(&bad_psd, PsdCompression::PackBitsRle);
+    let reparsed = parse_psd(&encoded).expect("clamped/sanitized PSD encode must remain parseable");
+    assert!(reparsed.layers[0].width <= 4096 && reparsed.layers[0].height <= 4096);
+
+    let sheet = SpriteSheet2d::from_grid(TextureSlotHandle::invalid(), [64, 64], 5000, 5000);
+    assert!(sheet.frames.len() <= 1024 * 1024);
+
+    let capped_chunk = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [16.0, 16.0],
+        5000,
+        5000,
+        4,
+        4,
+        TextureSlotHandle::invalid(),
+    );
+    assert!(capped_chunk.cols <= 1024 && capped_chunk.rows <= 1024);
+}

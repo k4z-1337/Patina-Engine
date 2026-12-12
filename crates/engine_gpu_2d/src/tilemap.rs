@@ -9,6 +9,9 @@ use crate::lighting::ShadowSegment2d;
 use crate::renderer::Sprite2d;
 use crate::sort_key::Layer2d;
 
+/// Hardened policy cap on tilemap chunk width or height (`1024` cells per axis).
+pub const MAX_TILEMAP_CHUNK_DIM_2D: u32 = 1024;
+
 /// High-bit tile flag flipping a tile horizontally (`u0 <-> u1`).
 pub const TILE_FLIP_X: u16 = 0x8000;
 /// High-bit tile flag flipping a tile vertically (`v0 <-> v1`).
@@ -346,12 +349,14 @@ impl TilemapChunk2d {
         tileset_rows: u32,
         texture: TextureSlotHandle,
     ) -> Self {
-        let total = usize::try_from(u64::from(cols).saturating_mul(u64::from(rows))).unwrap_or(0);
+        let clamped_cols = cols.min(MAX_TILEMAP_CHUNK_DIM_2D);
+        let clamped_rows = rows.min(MAX_TILEMAP_CHUNK_DIM_2D);
+        let total = usize::try_from(u64::from(clamped_cols) * u64::from(clamped_rows)).unwrap_or(0);
         Self {
             origin_px,
             tile_size_px: [tile_size_px[0].max(1.0), tile_size_px[1].max(1.0)],
-            cols,
-            rows,
+            cols: clamped_cols,
+            rows: clamped_rows,
             tileset_cols: tileset_cols.max(1),
             tileset_rows: tileset_rows.max(1),
             texture,
@@ -524,9 +529,17 @@ impl TilemapChunk2d {
         let th = f64::from(self.tile_size_px[1].max(1.0));
         let dx = f64::from(world_px[0]) - f64::from(self.origin_px[0]);
         let dy = f64::from(world_px[1]) - f64::from(self.origin_px[1]);
+        if !tw.is_finite() || !th.is_finite() || !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        let max_coord = f64::from(u32::MAX) + 4.0;
+        if (dx / tw).abs() > max_coord || (dy / th).abs() > max_coord {
+            return None;
+        }
 
         let (ci, ri): (i64, i64) = match projection {
             TileProjection2d::Orthogonal => {
+                // Bounded to +/- (u32::MAX + 4.0) before cast.
                 #[allow(clippy::cast_possible_truncation)]
                 let c = (dx / tw).floor() as i64;
                 #[allow(clippy::cast_possible_truncation)]
@@ -539,6 +552,7 @@ impl TilemapChunk2d {
                 let cy = (dy - th * 0.5) / (th * 0.5);
                 let cf = 0.5 * (cx + cy);
                 let rf = 0.5 * (cy - cx);
+                // Bounded to +/- 2*(u32::MAX + 4.0) before cast.
                 #[allow(clippy::cast_possible_truncation)]
                 let c = cf.round() as i64;
                 #[allow(clippy::cast_possible_truncation)]
@@ -550,11 +564,11 @@ impl TilemapChunk2d {
                 #[allow(clippy::cast_possible_truncation)]
                 let approx_r = ((dy - th * 0.5) / (th * 0.75)).round() as i64;
                 let mut best: Option<(i64, i64, f64)> = None;
-                for r in (approx_r - 1)..=(approx_r + 1) {
+                for r in approx_r.saturating_sub(1)..=approx_r.saturating_add(1) {
                     let shift = if (r & 1) != 0 { tw * 0.5 } else { 0.0 };
                     #[allow(clippy::cast_possible_truncation)]
                     let approx_c = ((dx - tw * 0.5 - shift) / tw).round() as i64;
-                    for c in (approx_c - 1)..=(approx_c + 1) {
+                    for c in approx_c.saturating_sub(1)..=approx_c.saturating_add(1) {
                         #[allow(clippy::cast_precision_loss)]
                         let ccx = (c as f64) * tw + shift + tw * 0.5;
                         #[allow(clippy::cast_precision_loss)]
@@ -574,11 +588,11 @@ impl TilemapChunk2d {
                 #[allow(clippy::cast_possible_truncation)]
                 let approx_c = ((dx - tw * 0.5) / (tw * 0.75)).round() as i64;
                 let mut best: Option<(i64, i64, f64)> = None;
-                for c in (approx_c - 1)..=(approx_c + 1) {
+                for c in approx_c.saturating_sub(1)..=approx_c.saturating_add(1) {
                     let shift = if (c & 1) != 0 { th * 0.5 } else { 0.0 };
                     #[allow(clippy::cast_possible_truncation)]
                     let approx_r = ((dy - th * 0.5 - shift) / th).round() as i64;
-                    for r in (approx_r - 1)..=(approx_r + 1) {
+                    for r in approx_r.saturating_sub(1)..=approx_r.saturating_add(1) {
                         #[allow(clippy::cast_precision_loss)]
                         let ccx = (c as f64) * (tw * 0.75) + tw * 0.5;
                         #[allow(clippy::cast_precision_loss)]

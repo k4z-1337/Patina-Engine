@@ -858,13 +858,15 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument2d, PsdError> {
 #[must_use]
 pub fn encode_psd(doc: &PsdDocument2d, compression: PsdCompression) -> Vec<u8> {
     let mut out = Vec::new();
+    let doc_w = doc.width.clamp(1, MAX_PSD_DIM);
+    let doc_h = doc.height.clamp(1, MAX_PSD_DIM);
     // 1. Header (26 bytes)
     out.extend_from_slice(PSD_MAGIC);
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&[0u8; 6]);
     out.extend_from_slice(&4u16.to_be_bytes()); // RGBA
-    out.extend_from_slice(&doc.height.to_be_bytes());
-    out.extend_from_slice(&doc.width.to_be_bytes());
+    out.extend_from_slice(&doc_h.to_be_bytes());
+    out.extend_from_slice(&doc_w.to_be_bytes());
     out.extend_from_slice(&8u16.to_be_bytes()); // 8-bit
     out.extend_from_slice(&3u16.to_be_bytes()); // RGB
 
@@ -875,16 +877,26 @@ pub fn encode_psd(doc: &PsdDocument2d, compression: PsdCompression) -> Vec<u8> {
 
     // 4. Layer and Mask Information
     let mut layer_info = Vec::new();
-    let layer_count_i16 = i16::try_from(doc.layers.len()).unwrap_or(i16::MAX);
+    let max_layers = usize::try_from(MAX_PSD_LAYERS).unwrap_or(256);
+    let active_layers = &doc.layers[..doc.layers.len().min(max_layers)];
+    let layer_count_i16 = i16::try_from(active_layers.len()).unwrap_or(i16::MAX);
     layer_info.extend_from_slice(&layer_count_i16.to_be_bytes());
 
     let mut all_channel_blobs: Vec<Vec<u8>> = Vec::new();
-    for layer in &doc.layers {
-        let px_count =
-            usize::try_from(u64::from(layer.width).saturating_mul(u64::from(layer.height)))
-                .unwrap_or(0);
-        let w_u = usize::try_from(layer.width).unwrap_or(0);
-        let h_u = usize::try_from(layer.height).unwrap_or(0);
+    let mut cumulative_px: u64 = 0;
+    for layer in active_layers {
+        let mut lw = layer.width.min(MAX_PSD_DIM);
+        let mut lh = layer.height.min(MAX_PSD_DIM);
+        let req_px = u64::from(lw) * u64::from(lh);
+        if cumulative_px.saturating_add(req_px) > MAX_PSD_TOTAL_PIXELS {
+            lw = 0;
+            lh = 0;
+        } else {
+            cumulative_px = cumulative_px.saturating_add(req_px);
+        }
+        let px_count = usize::try_from(u64::from(lw) * u64::from(lh)).unwrap_or(0);
+        let w_u = usize::try_from(lw).unwrap_or(0);
+        let h_u = usize::try_from(lh).unwrap_or(0);
 
         let mut planes = [
             Vec::with_capacity(px_count),
@@ -932,14 +944,14 @@ pub fn encode_psd(doc: &PsdDocument2d, compression: PsdCompression) -> Vec<u8> {
             layer_blobs.push((ch_id, blob));
         }
 
-        let bottom = layer
-            .top
-            .saturating_add(i32::try_from(layer.height).unwrap_or(0));
-        let right = layer
-            .left
-            .saturating_add(i32::try_from(layer.width).unwrap_or(0));
-        layer_info.extend_from_slice(&layer.top.to_be_bytes());
-        layer_info.extend_from_slice(&layer.left.to_be_bytes());
+        let lh_i32 = i32::try_from(lh).unwrap_or(0);
+        let lw_i32 = i32::try_from(lw).unwrap_or(0);
+        let top = layer.top.min(i32::MAX - lh_i32);
+        let left = layer.left.min(i32::MAX - lw_i32);
+        let bottom = top + lh_i32;
+        let right = left + lw_i32;
+        layer_info.extend_from_slice(&top.to_be_bytes());
+        layer_info.extend_from_slice(&left.to_be_bytes());
         layer_info.extend_from_slice(&bottom.to_be_bytes());
         layer_info.extend_from_slice(&right.to_be_bytes());
         layer_info.extend_from_slice(&4u16.to_be_bytes());

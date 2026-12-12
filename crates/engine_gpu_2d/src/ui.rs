@@ -110,8 +110,11 @@ impl NineSlice2d {
     }
 }
 
-/// Generates a crisp pixel-art beveled UI panel RGBA8 texture (`size x size`, `size >= 6`)
-/// suitable for [`NineSlice2d`] with border inset `[3, 3, 3, 3]`.
+/// Hardened policy cap on `generate_ui_frame_rgba8` dimension (`1024` px).
+pub const MAX_UI_FRAME_DIM_2D: u32 = 1024;
+
+/// Generates a crisp pixel-art beveled UI panel RGBA8 texture (`size x size`, clamped to
+/// `6..=MAX_UI_FRAME_DIM_2D`) suitable for [`NineSlice2d`] with border inset `[3, 3, 3, 3]`.
 #[must_use]
 pub fn generate_ui_frame_rgba8(
     size: u32,
@@ -119,7 +122,7 @@ pub fn generate_ui_frame_rgba8(
     inner_highlight: [u8; 4],
     fill: [u8; 4],
 ) -> Vec<u8> {
-    let dim = size.max(6);
+    let dim = size.clamp(6, MAX_UI_FRAME_DIM_2D);
     let mut out = vec![0u8; usize::try_from(u64::from(dim) * u64::from(dim) * 4).unwrap_or(0)];
     for y in 0..dim {
         for x in 0..dim {
@@ -132,7 +135,8 @@ pub fn generate_ui_frame_rgba8(
             } else {
                 fill
             };
-            let idx = usize::try_from((y * dim + x) * 4).unwrap_or(0);
+            let idx =
+                usize::try_from((u64::from(y) * u64::from(dim) + u64::from(x)) * 4).unwrap_or(0);
             out[idx..idx + 4].copy_from_slice(&px);
         }
     }

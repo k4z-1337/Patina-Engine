@@ -1,0 +1,281 @@
+//! Reproduced parser, deserialization, NaN-clamp, and texture-bounds regression tests for
+//! `engine_gpu_3d` (verified failing at `9a44bdf` prior to library fixes).
+
+use engine_gpu_3d::{
+    GlbAsset3d, GlbError, GlbImageRgba8, GlbMaterialTextures3d, GlbNode3d, GlbPrimitive3d,
+    Heightfield3d, Joint3d, JointTransform3d, MAX_GLB_VERTICES, Material3d, PbrTextureSet,
+    PointLightGpu3d, Skeleton3d, TwoBoneIk3d, assign_clusters_cpu, encode_glb_with_textures,
+    generate_box, heightfield_to_normal_rgba8, parse_glb, solve_two_bone_ik,
+};
+
+#[test]
+fn encode_glb_with_textures_never_panics_on_zero_dim_or_short_pbr_texture_set() {
+    let mesh = generate_box([0.5, 0.5, 0.5]);
+    let mat = Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.5);
+
+    let zero_dim = PbrTextureSet {
+        width: 0,
+        height: 8,
+        albedo_rgba8: Vec::new(),
+        normal_rgba8: Vec::new(),
+        orm_rgba8: Vec::new(),
+    };
+    let glb_zero = encode_glb_with_textures("zero_tex", &mesh, &mat, Some(&zero_dim), None, None);
+    let parsed_zero =
+        parse_glb(&glb_zero).expect("GLB encoded with invalid texture set must remain valid");
+    assert_eq!(parsed_zero.primitives.len(), 1);
+    assert!(parsed_zero.images.is_empty());
+
+    let short_buf = PbrTextureSet {
+        width: 8,
+        height: 8,
+        albedo_rgba8: vec![255; 16],
+        normal_rgba8: vec![128; 256],
+        orm_rgba8: vec![255; 256],
+    };
+    let glb_short =
+        encode_glb_with_textures("short_tex", &mesh, &mat, Some(&short_buf), None, None);
+    let parsed_short =
+        parse_glb(&glb_short).expect("GLB encoded with short texture buffer must remain valid");
+    assert_eq!(parsed_short.primitives.len(), 1);
+    assert!(parsed_short.images.is_empty());
+}
+
+#[test]
+fn build_pbr_texture_set_rejects_short_or_zero_dim_glb_images_without_panicking() {
+    let mesh = generate_box([0.5, 0.5, 0.5]);
+    let prim = GlbPrimitive3d {
+        name: "prim".to_owned(),
+        mesh_index: 0,
+        mesh,
+        material: Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.5),
+        textures: GlbMaterialTextures3d {
+            base_color_image: Some(0),
+            normal_image: None,
+            metallic_roughness_image: None,
+            occlusion_image: None,
+        },
+        double_sided: false,
+        morph_targets: Vec::new(),
+        morph_weights: Vec::new(),
+    };
+    let asset_short = GlbAsset3d {
+        primitives: vec![prim.clone()],
+        images: vec![GlbImageRgba8 {
+            name: "short".to_owned(),
+            width: 4,
+            height: 4,
+            rgba8: vec![255; 8],
+        }],
+        nodes: Vec::new(),
+        scene_roots: Vec::new(),
+        skeleton: None,
+        animations: Vec::new(),
+    };
+    assert!(asset_short.build_pbr_texture_set(0).is_none());
+
+    let asset_zero = GlbAsset3d {
+        primitives: vec![prim],
+        images: vec![GlbImageRgba8 {
+            name: "zero".to_owned(),
+            width: 0,
+            height: 4,
+            rgba8: Vec::new(),
+        }],
+        nodes: Vec::new(),
+        scene_roots: Vec::new(),
+        skeleton: None,
+        animations: Vec::new(),
+    };
+    assert!(asset_zero.build_pbr_texture_set(0).is_none());
+}
+
+#[test]
+fn resolve_scene_instances_caps_exponential_dag_expansion() {
+    let prim = GlbPrimitive3d {
+        name: "leaf".to_owned(),
+        mesh_index: 0,
+        mesh: generate_box([0.5, 0.5, 0.5]),
+        material: Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.5),
+        textures: GlbMaterialTextures3d::default(),
+        double_sided: false,
+        morph_targets: Vec::new(),
+        morph_weights: Vec::new(),
+    };
+    let id_mat = glam::Mat4::IDENTITY.to_cols_array_2d();
+    // 17-node acyclic binary diamond DAG (`0 -> [1, 1] -> [2, 2] ... -> 16`) expands to 2^16 = 65,536 instances!
+    let mut nodes = Vec::new();
+    for i in 0..16u32 {
+        nodes.push(GlbNode3d {
+            name: format!("n{i}"),
+            mesh_index: None,
+            skin_index: None,
+            children: vec![i + 1, i + 1],
+            local_matrix: id_mat,
+        });
+    }
+    nodes.push(GlbNode3d {
+        name: "leaf_16".to_owned(),
+        mesh_index: Some(0),
+        skin_index: None,
+        children: Vec::new(),
+        local_matrix: id_mat,
+    });
+    let asset = GlbAsset3d {
+        primitives: vec![prim],
+        images: Vec::new(),
+        nodes,
+        scene_roots: vec![0],
+        skeleton: None,
+        animations: Vec::new(),
+    };
+    assert!(
+        matches!(
+            asset.resolve_scene_instances(),
+            Err(GlbError::TooLarge { .. })
+        ),
+        "exponential DAG instance amplification must return Err(GlbError::TooLarge)"
+    );
+}
+
+#[test]
+fn parse_glb_caps_cumulative_vertices_across_aliased_primitives() {
+    // One 50,000-vertex VEC3 POSITION buffer (600,000 bytes) aliased by 10 primitives
+    // (= 500,000 cumulative vertices > MAX_GLB_VERTICES = 250,000).
+    let v_per_prim: u32 = 50_000;
+    let bin_len: usize = (v_per_prim as usize) * 12;
+    let bin = vec![0u8; bin_len];
+    let prims_json = (0..10)
+        .map(|_| r#"{"attributes":{"POSITION":0}}"#)
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{bin_len}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{bin_len}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{v_per_prim},"type":"VEC3"}}],"meshes":[{{"primitives":[{prims_json}]}}]}}"#
+    );
+    let mut json_bytes = json.into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(json_bytes.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&u32::try_from(bin.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let res = parse_glb(&glb);
+    assert!(
+        matches!(res, Err(GlbError::TooLarge { .. })),
+        "cumulative aliased vertices > {MAX_GLB_VERTICES} must be rejected, got: {}",
+        res.is_ok()
+    );
+}
+
+#[test]
+fn heightfield_deserialize_enforces_dimension_and_length_invariants() {
+    assert!(
+        serde_json::from_str::<Heightfield3d>(
+            r#"{"width":0,"depth":0,"cell_size":1.0,"origin_world":[0.0,0.0,0.0],"heights":[]}"#
+        )
+        .is_err(),
+        "0x0 Heightfield3d JSON must fail deserialization"
+    );
+    assert!(
+        serde_json::from_str::<Heightfield3d>(
+            r#"{"width":1,"depth":1,"cell_size":1.0,"origin_world":[0.0,0.0,0.0],"heights":[0.0]}"#
+        )
+        .is_err(),
+        "1x1 Heightfield3d JSON (< 2x2 minimum) must fail deserialization"
+    );
+    assert!(
+        serde_json::from_str::<Heightfield3d>(
+            r#"{"width":4,"depth":4,"cell_size":1.0,"origin_world":[0.0,0.0,0.0],"heights":[0.0]}"#
+        )
+        .is_err(),
+        "Heightfield3d JSON with mismatched heights length must fail deserialization"
+    );
+}
+
+#[test]
+fn spot_light_cluster_cull_and_ik_handle_nan_and_inverted_clip_planes_without_panicking() {
+    let spot = PointLightGpu3d::spot(
+        [0.0, 2.0, 0.0],
+        [0.0, -1.0, 0.0],
+        10.0,
+        [1.0, 1.0, 1.0],
+        2.0,
+        0.2,
+        f32::NAN,
+    );
+    assert!(spot.spot_dir_cos_outer[3].is_finite());
+
+    let masks = assign_clusters_cpu(
+        glam::Mat4::IDENTITY,
+        10.0,
+        1.0,
+        1.0,
+        1.0,
+        &[PointLightGpu3d::point(
+            [0.0, 0.0, -5.0],
+            2.0,
+            [1.0, 1.0, 1.0],
+            1.0,
+        )],
+    );
+    let _ = masks.non_empty_clusters();
+
+    let id_ibm = glam::Mat4::IDENTITY.to_cols_array_2d();
+    let skel = Skeleton3d {
+        joints: vec![
+            Joint3d {
+                name: "root".into(),
+                parent: None,
+                rest_local: JointTransform3d::default(),
+                inverse_bind_matrix: id_ibm,
+            },
+            Joint3d {
+                name: "mid".into(),
+                parent: Some(0),
+                rest_local: JointTransform3d {
+                    translation: [0.0, f32::NAN, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: id_ibm,
+            },
+            Joint3d {
+                name: "end".into(),
+                parent: Some(1),
+                rest_local: JointTransform3d {
+                    translation: [0.0, 1.0, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: id_ibm,
+            },
+        ],
+    };
+    let mut poses: Vec<JointTransform3d> = skel.joints.iter().map(|j| j.rest_local).collect();
+    let res = solve_two_bone_ik(
+        &skel,
+        &mut poses,
+        TwoBoneIk3d {
+            root_joint: 0,
+            mid_joint: 1,
+            end_joint: 2,
+            target_model_space: [1.0, 1.0, 0.0],
+            pole_model_space: [0.0, 0.0, 1.0],
+            weight: 1.0,
+        },
+    );
+    assert!(!res.solved);
+}
+
+#[test]
+fn heightfield_to_normal_rgba8_rejects_mismatched_or_oversized_inputs() {
+    assert!(heightfield_to_normal_rgba8(8, 8, &[], 1.0).is_empty());
+    assert!(heightfield_to_normal_rgba8(8192, 8192, &[], 1.0).is_empty());
+}

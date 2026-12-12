@@ -667,6 +667,19 @@ pub fn solve_two_bone_ik_2d(
     let p_root = worlds_0[root_i].origin_px;
     let p_mid = worlds_0[mid_i].origin_px;
     let p_end = worlds_0[end_i].origin_px;
+    if !p_root[0].is_finite()
+        || !p_root[1].is_finite()
+        || !p_mid[0].is_finite()
+        || !p_mid[1].is_finite()
+        || !p_end[0].is_finite()
+        || !p_end[1].is_finite()
+    {
+        return TwoBoneIkResult2d {
+            solved: false,
+            end_pos_px: [0.0, 0.0],
+            residual_error_px: 0.0,
+        };
+    }
 
     let dist_2d = |a: [f32; 2], b: [f32; 2]| -> f32 { (b[0] - a[0]).hypot(b[1] - a[1]) };
     if weight <= 0.0 {
@@ -679,7 +692,7 @@ pub fn solve_two_bone_ik_2d(
 
     let l1 = dist_2d(p_root, p_mid);
     let l2 = dist_2d(p_mid, p_end);
-    if l1 < 1e-4 || l2 < 1e-4 {
+    if !l1.is_finite() || !l2.is_finite() || l1 < 1e-4 || l2 < 1e-4 {
         return TwoBoneIkResult2d {
             solved: false,
             end_pos_px: p_end,
@@ -848,6 +861,14 @@ pub fn solve_fabrik_ik_2d(
     let worlds_0 = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
     let n = chain.len();
     let mut pts: Vec<[f32; 2]> = chain.iter().map(|&idx| worlds_0[idx].origin_px).collect();
+    if !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+        return FabrikIkResult2d {
+            solved: false,
+            iterations_used: 0,
+            end_pos_px: [0.0, 0.0],
+            residual_error_px: 0.0,
+        };
+    }
     let root_origin = pts[0];
     let dist_2d = |a: [f32; 2], b: [f32; 2]| -> f32 { (b[0] - a[0]).hypot(b[1] - a[1]) };
 

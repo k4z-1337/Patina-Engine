@@ -85,11 +85,35 @@ impl Default for TerrainChunkConfig3d {
     }
 }
 
+#[derive(Deserialize)]
+struct Heightfield3dRaw {
+    width: u32,
+    depth: u32,
+    cell_size: f32,
+    origin_world: [f64; 3],
+    heights: Vec<f32>,
+}
+
+impl TryFrom<Heightfield3dRaw> for Heightfield3d {
+    type Error = TerrainError;
+
+    fn try_from(raw: Heightfield3dRaw) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.width,
+            raw.depth,
+            raw.cell_size,
+            raw.origin_world,
+            raw.heights,
+        )
+    }
+}
+
 /// Authored or procedural heightfield terrain anchored at an `f64` world-space minimum corner.
 ///
 /// Sample `(ix, iz)` sits at local offset `(ix * cell_size, heights[iz * width + ix], iz * cell_size)`
 /// relative to `origin_world`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Heightfield3dRaw")]
 pub struct Heightfield3d {
     width: u32,
     depth: u32,
@@ -146,7 +170,11 @@ impl Heightfield3d {
         if width < 2 || depth < 2 || width > MAX_TERRAIN_DIM || depth > MAX_TERRAIN_DIM {
             return Err(TerrainError::InvalidDimensions { width, depth });
         }
-        if !cell_size.is_finite() || cell_size <= 0.0 {
+        if !cell_size.is_finite()
+            || cell_size <= 0.0
+            || !origin_world.iter().all(|c| c.is_finite())
+            || !heights.iter().all(|h| h.is_finite())
+        {
             return Err(TerrainError::InvalidCellSize);
         }
         let expected = u64::from(width) * u64::from(depth);

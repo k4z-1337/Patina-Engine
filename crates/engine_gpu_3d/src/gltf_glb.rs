@@ -23,10 +23,16 @@ use crate::textures::PbrTextureSet;
 pub const MAX_GLB_BYTES: u64 = 64 * 1024 * 1024;
 /// Explicit policy cap on `.glb` JSON chunk byte length (`8 MiB`).
 pub const MAX_GLB_JSON_BYTES: u64 = 8 * 1024 * 1024;
+/// Explicit policy cap on primitives across all meshes per `.glb` file.
+pub const MAX_GLB_PRIMITIVES: u32 = 512;
 /// Explicit policy cap on vertices per imported primitive.
 pub const MAX_GLB_VERTICES: u32 = 250_000;
+/// Explicit policy cap on cumulative vertices across all primitives per `.glb` file.
+pub const MAX_GLB_TOTAL_VERTICES: u32 = 250_000;
 /// Explicit policy cap on indices per imported primitive.
 pub const MAX_GLB_INDICES: u32 = 1_000_000;
+/// Explicit policy cap on cumulative indices across all primitives per `.glb` file.
+pub const MAX_GLB_TOTAL_INDICES: u32 = 1_000_000;
 /// Explicit policy cap on embedded images per `.glb` file.
 pub const MAX_GLB_IMAGES: u32 = 64;
 /// Explicit policy cap on decoded embedded image width/height (`2048` px).
@@ -37,6 +43,10 @@ pub const MAX_GLB_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_GLB_NODES: u32 = 4096;
 /// Explicit policy cap on scene node hierarchy nesting depth (prevents stack exhaustion).
 pub const MAX_GLB_SCENE_DEPTH: u32 = 64;
+/// Explicit policy cap on expanded scene instances emitted by [`GlbAsset3d::resolve_scene_instances`].
+pub const MAX_GLB_SCENE_INSTANCES: u32 = 4096;
+/// Explicit policy cap on keyframes per animation sampler channel.
+pub const MAX_GLB_ANIM_KEYFRAMES: u32 = 65_536;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION: u32 = 2;
@@ -240,14 +250,32 @@ impl GlbAsset3d {
     pub fn build_pbr_texture_set(&self, prim_index: usize) -> Option<PbrTextureSet> {
         let prim = self.primitives.get(prim_index)?;
         let tex = prim.textures;
-        let get_img = |idx: Option<u32>| -> Option<&GlbImageRgba8> {
-            let i = usize::try_from(idx?).ok()?;
-            self.images.get(i)
+        let fetch_valid_img = |idx: Option<u32>| -> Result<Option<&GlbImageRgba8>, ()> {
+            let Some(raw_idx) = idx else {
+                return Ok(None);
+            };
+            let i = usize::try_from(raw_idx).map_err(|_| ())?;
+            let img = self.images.get(i).ok_or(())?;
+            if img.width == 0
+                || img.height == 0
+                || img.width > MAX_GLB_IMAGE_DIM
+                || img.height > MAX_GLB_IMAGE_DIM
+            {
+                return Err(());
+            }
+            let expected = u64::from(img.width)
+                .checked_mul(u64::from(img.height))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or(())?;
+            if u64::try_from(img.rgba8.len()).ok() != Some(expected) {
+                return Err(());
+            }
+            Ok(Some(img))
         };
-        let alb_img = get_img(tex.base_color_image);
-        let nrm_img = get_img(tex.normal_image);
-        let mr_img = get_img(tex.metallic_roughness_image);
-        let occ_img = get_img(tex.occlusion_image);
+        let alb_img = fetch_valid_img(tex.base_color_image).ok()?;
+        let nrm_img = fetch_valid_img(tex.normal_image).ok()?;
+        let mr_img = fetch_valid_img(tex.metallic_roughness_image).ok()?;
+        let occ_img = fetch_valid_img(tex.occlusion_image).ok()?;
 
         let anchor = alb_img.or(nrm_img).or(mr_img).or(occ_img)?;
         let width = anchor.width;
@@ -319,12 +347,21 @@ impl GlbAsset3d {
     /// Evaluates the glTF 2.0 scene node hierarchy starting from [`Self::scene_roots`], composing
     /// parent-to-child transforms into world-space [`GlbSceneInstance3d`] placements.
     ///
-    /// Guards against cyclic node graphs and excessive recursion depth (`MAX_GLB_SCENE_DEPTH`).
+    /// Guards against cyclic node graphs, excessive recursion depth (`MAX_GLB_SCENE_DEPTH`), and
+    /// exponential acyclic DAG instance amplification (`MAX_GLB_SCENE_INSTANCES`).
     pub fn resolve_scene_instances(&self) -> Result<Vec<GlbSceneInstance3d>, GlbError> {
         let mut out = Vec::new();
         let mut ancestors = Vec::new();
+        let mut visited_nodes: u32 = 0;
         for &root_idx in &self.scene_roots {
-            self.visit_scene_node(root_idx, Mat4::IDENTITY, 0, &mut ancestors, &mut out)?;
+            self.visit_scene_node(
+                root_idx,
+                Mat4::IDENTITY,
+                0,
+                &mut ancestors,
+                &mut visited_nodes,
+                &mut out,
+            )?;
         }
         Ok(out)
     }
@@ -335,6 +372,7 @@ impl GlbAsset3d {
         parent_world: Mat4,
         depth: u32,
         ancestors: &mut Vec<u32>,
+        visited_nodes: &mut u32,
         out: &mut Vec<GlbSceneInstance3d>,
     ) -> Result<(), GlbError> {
         if depth > MAX_GLB_SCENE_DEPTH {
@@ -347,6 +385,15 @@ impl GlbAsset3d {
         if ancestors.contains(&node_idx) {
             return Err(GlbError::InvalidJson {
                 detail: format!("cyclic glTF node hierarchy involving node {node_idx}"),
+            });
+        }
+        let max_visits = MAX_GLB_NODES.saturating_mul(4);
+        *visited_nodes = visited_nodes.saturating_add(1);
+        if *visited_nodes > max_visits {
+            return Err(GlbError::TooLarge {
+                context: "glb_scene_node_visits",
+                actual: u64::from(*visited_nodes),
+                limit: u64::from(max_visits),
             });
         }
         let n_usize = usize::try_from(node_idx).unwrap_or(usize::MAX);
@@ -376,6 +423,16 @@ impl GlbAsset3d {
                 };
             for (prim_i, prim) in self.primitives.iter().enumerate() {
                 if prim.mesh_index == mesh_idx {
+                    let next_count = u64::try_from(out.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1);
+                    if next_count > u64::from(MAX_GLB_SCENE_INSTANCES) {
+                        return Err(GlbError::TooLarge {
+                            context: "glb_scene_instances",
+                            actual: next_count,
+                            limit: u64::from(MAX_GLB_SCENE_INSTANCES),
+                        });
+                    }
                     out.push(GlbSceneInstance3d {
                         node_index: node_idx,
                         node_name: node.name.clone(),
@@ -392,7 +449,14 @@ impl GlbAsset3d {
 
         ancestors.push(node_idx);
         for &child_idx in &node.children {
-            self.visit_scene_node(child_idx, world, depth.saturating_add(1), ancestors, out)?;
+            self.visit_scene_node(
+                child_idx,
+                world,
+                depth.saturating_add(1),
+                ancestors,
+                visited_nodes,
+                out,
+            )?;
         }
         ancestors.pop();
         Ok(())
@@ -1041,18 +1105,25 @@ fn decode_embedded_png(name: String, raw_png: &[u8]) -> Result<GlbImageRgba8, Gl
     })
 }
 
-fn encode_rgba8_to_png(width: u32, height: u32, rgba8: &[u8]) -> Vec<u8> {
+fn try_encode_rgba8_to_png(width: u32, height: u32, rgba8: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_GLB_IMAGE_DIM || height > MAX_GLB_IMAGE_DIM {
+        return None;
+    }
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))?;
+    if u64::try_from(rgba8.len()).ok() != Some(expected) {
+        return None;
+    }
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, width, height);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().expect("encode GLB PNG header");
-        writer
-            .write_image_data(rgba8)
-            .expect("encode GLB PNG pixel payload");
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(rgba8).ok()?;
     }
-    out
+    Some(out)
 }
 
 fn fallback_tangent_for_normal(normal: [f32; 3]) -> [f32; 4] {
@@ -1221,14 +1292,36 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
         Ok(tex.source)
     };
 
-    // Parse meshes & primitives
+    // Parse meshes & primitives (enforcing both per-primitive and cumulative asset budgets)
     let mut primitives = Vec::new();
+    let mut cumulative_vertices: u64 = 0;
+    let mut cumulative_indices: u64 = 0;
+    let check_attr_vcount = |s_count: u32, context: &'static str| -> Result<(), GlbError> {
+        if s_count > MAX_GLB_VERTICES {
+            return Err(GlbError::TooLarge {
+                context,
+                actual: u64::from(s_count),
+                limit: u64::from(MAX_GLB_VERTICES),
+            });
+        }
+        Ok(())
+    };
     for (mesh_i, mesh) in root.meshes.iter().enumerate() {
         let base_name = mesh
             .name
             .clone()
             .unwrap_or_else(|| format!("glb_mesh_{mesh_i}"));
         for (prim_i, prim) in mesh.primitives.iter().enumerate() {
+            let next_prim_count = u64::try_from(primitives.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            if next_prim_count > u64::from(MAX_GLB_PRIMITIVES) {
+                return Err(GlbError::TooLarge {
+                    context: "primitives",
+                    actual: next_prim_count,
+                    limit: u64::from(MAX_GLB_PRIMITIVES),
+                });
+            }
             if let Some(mode) = prim.mode
                 && mode != 4
             {
@@ -1253,11 +1346,20 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     limit: u64::from(MAX_GLB_VERTICES),
                 });
             }
+            cumulative_vertices = cumulative_vertices.saturating_add(u64::from(pos_slice.count));
+            if cumulative_vertices > u64::from(MAX_GLB_TOTAL_VERTICES) {
+                return Err(GlbError::TooLarge {
+                    context: "total_vertices",
+                    actual: cumulative_vertices,
+                    limit: u64::from(MAX_GLB_TOTAL_VERTICES),
+                });
+            }
             let positions = read_vec_f32::<3>(&pos_slice)?;
             let vcount = positions.len();
 
             let normals = if let Some(&n_idx) = prim.attributes.get("NORMAL") {
                 let s = resolve_accessor(&root, bin_bytes, n_idx, "VEC3")?;
+                check_attr_vcount(s.count, "normals")?;
                 read_vec_f32::<3>(&s)?
             } else {
                 vec![[0.0, 1.0, 0.0]; vcount]
@@ -1265,6 +1367,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let uvs = if let Some(&uv_idx) = prim.attributes.get("TEXCOORD_0") {
                 let s = resolve_accessor(&root, bin_bytes, uv_idx, "VEC2")?;
+                check_attr_vcount(s.count, "texcoords")?;
                 read_vec_f32::<2>(&s)?
             } else {
                 vec![[0.0, 0.0]; vcount]
@@ -1272,6 +1375,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let tangents = if let Some(&t_idx) = prim.attributes.get("TANGENT") {
                 let s = resolve_accessor(&root, bin_bytes, t_idx, "VEC4")?;
+                check_attr_vcount(s.count, "tangents")?;
                 read_vec_f32::<4>(&s)?
             } else {
                 normals
@@ -1282,6 +1386,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let joints_packed: Vec<u32> = if let Some(&j_idx) = prim.attributes.get("JOINTS_0") {
                 let s = resolve_accessor(&root, bin_bytes, j_idx, "VEC4")?;
+                check_attr_vcount(s.count, "joints")?;
                 let mut out = Vec::with_capacity(vcount);
                 let max_j = MAX_JOINTS_3D - 1;
                 for i in 0..usize::try_from(s.count).unwrap_or(0) {
@@ -1320,6 +1425,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let weights: Vec<[u8; 4]> = if let Some(&w_idx) = prim.attributes.get("WEIGHTS_0") {
                 let s = resolve_accessor(&root, bin_bytes, w_idx, "VEC4")?;
+                check_attr_vcount(s.count, "weights")?;
                 let mut out = Vec::with_capacity(vcount);
                 match s.component_type {
                     COMP_FLOAT => {
@@ -1358,6 +1464,14 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let indices = if let Some(idx_acc) = prim.indices {
                 let s = resolve_accessor(&root, bin_bytes, idx_acc, "SCALAR")?;
+                cumulative_indices = cumulative_indices.saturating_add(u64::from(s.count));
+                if cumulative_indices > u64::from(MAX_GLB_TOTAL_INDICES) {
+                    return Err(GlbError::TooLarge {
+                        context: "total_indices",
+                        actual: cumulative_indices,
+                        limit: u64::from(MAX_GLB_TOTAL_INDICES),
+                    });
+                }
                 let parsed = read_indices(&s)?;
                 let vcount_u32 = u32::try_from(vcount).unwrap_or(u32::MAX);
                 if let Some(&bad) = parsed.iter().find(|&&i| i >= vcount_u32) {
@@ -1369,6 +1483,15 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 }
                 parsed
             } else {
+                cumulative_indices =
+                    cumulative_indices.saturating_add(u64::try_from(vcount).unwrap_or(u64::MAX));
+                if cumulative_indices > u64::from(MAX_GLB_TOTAL_INDICES) {
+                    return Err(GlbError::TooLarge {
+                        context: "total_indices",
+                        actual: cumulative_indices,
+                        limit: u64::from(MAX_GLB_TOTAL_INDICES),
+                    });
+                }
                 (0..u32::try_from(vcount).unwrap_or(0)).collect()
             };
 
@@ -1469,46 +1592,43 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     .unwrap_or_else(|| format!("target_{t_i}"));
                 let position_deltas = if let Some(&acc_idx) = target_map.get("POSITION") {
                     let s = resolve_accessor(&root, bin_bytes, acc_idx, "VEC3")?;
-                    let deltas = read_vec_f32::<3>(&s)?;
-                    if deltas.len() != vcount {
+                    if usize::try_from(s.count).ok() != Some(vcount) {
                         return Err(GlbError::InvalidJson {
                             detail: format!(
                                 "morph target {t_i} POSITION delta count {} != vertex count {vcount}",
-                                deltas.len()
+                                s.count
                             ),
                         });
                     }
-                    deltas
+                    read_vec_f32::<3>(&s)?
                 } else {
                     Vec::new()
                 };
                 let normal_deltas = if let Some(&acc_idx) = target_map.get("NORMAL") {
                     let s = resolve_accessor(&root, bin_bytes, acc_idx, "VEC3")?;
-                    let deltas = read_vec_f32::<3>(&s)?;
-                    if deltas.len() != vcount {
+                    if usize::try_from(s.count).ok() != Some(vcount) {
                         return Err(GlbError::InvalidJson {
                             detail: format!(
                                 "morph target {t_i} NORMAL delta count {} != vertex count {vcount}",
-                                deltas.len()
+                                s.count
                             ),
                         });
                     }
-                    deltas
+                    read_vec_f32::<3>(&s)?
                 } else {
                     Vec::new()
                 };
                 let tangent_deltas = if let Some(&acc_idx) = target_map.get("TANGENT") {
                     let s = resolve_accessor(&root, bin_bytes, acc_idx, "VEC3")?;
-                    let deltas = read_vec_f32::<3>(&s)?;
-                    if deltas.len() != vcount {
+                    if usize::try_from(s.count).ok() != Some(vcount) {
                         return Err(GlbError::InvalidJson {
                             detail: format!(
                                 "morph target {t_i} TANGENT delta count {} != vertex count {vcount}",
-                                deltas.len()
+                                s.count
                             ),
                         });
                     }
-                    deltas
+                    read_vec_f32::<3>(&s)?
                 } else {
                     Vec::new()
                 };
@@ -1645,6 +1765,13 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
         let ibms: Vec<[[f32; 4]; 4]> = if let Some(ibm_acc) = skin.inverse_bind_matrices {
             let s = resolve_accessor(&root, bin_bytes, ibm_acc, "MAT4")?;
+            if s.count > MAX_JOINTS_3D {
+                return Err(GlbError::TooLarge {
+                    context: "skin_ibms",
+                    actual: u64::from(s.count),
+                    limit: u64::from(MAX_JOINTS_3D),
+                });
+            }
             read_vec_f32::<16>(&s)?
                 .into_iter()
                 .map(|m| Mat4::from_cols_array(&m).to_cols_array_2d())
@@ -1705,6 +1832,13 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     available: u64::try_from(anim.samplers.len()).unwrap_or(0),
                 })?;
             let times_slice = resolve_accessor(&root, bin_bytes, sampler.input, "SCALAR")?;
+            if times_slice.count > MAX_GLB_ANIM_KEYFRAMES {
+                return Err(GlbError::TooLarge {
+                    context: "animation_keyframes",
+                    actual: u64::from(times_slice.count),
+                    limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
+                });
+            }
             let times = read_scalars_f32(&times_slice)?;
             if let Some(&max_t) = times.last() {
                 duration = duration.max(max_t);
@@ -1718,16 +1852,37 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
             match ch.target.path.as_str() {
                 "translation" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC3")?;
+                    if s.count > MAX_GLB_ANIM_KEYFRAMES {
+                        return Err(GlbError::TooLarge {
+                            context: "animation_keyframes",
+                            actual: u64::from(s.count),
+                            limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
+                        });
+                    }
                     entry.translation_times = times;
                     entry.translations = read_vec_f32::<3>(&s)?;
                 }
                 "rotation" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC4")?;
+                    if s.count > MAX_GLB_ANIM_KEYFRAMES {
+                        return Err(GlbError::TooLarge {
+                            context: "animation_keyframes",
+                            actual: u64::from(s.count),
+                            limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
+                        });
+                    }
                     entry.rotation_times = times;
                     entry.rotations = read_vec_f32::<4>(&s)?;
                 }
                 "scale" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC3")?;
+                    if s.count > MAX_GLB_ANIM_KEYFRAMES {
+                        return Err(GlbError::TooLarge {
+                            context: "animation_keyframes",
+                            actual: u64::from(s.count),
+                            limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
+                        });
+                    }
                     entry.scale_times = times;
                     entry.scales = read_vec_f32::<3>(&s)?;
                 }
@@ -2067,14 +2222,19 @@ fn encode_glb_internal(
     let mut metallic_roughness_texture = None;
     let mut occlusion_texture = None;
 
-    if let Some(tex_set) = pbr_textures {
-        let mut push_png_image = |label: String, rgba8: &[u8]| -> u32 {
-            let png_bytes = encode_rgba8_to_png(tex_set.width, tex_set.height, rgba8);
+    if let Some(tex_set) = pbr_textures
+        && let (Some(alb_png), Some(nrm_png), Some(orm_png)) = (
+            try_encode_rgba8_to_png(tex_set.width, tex_set.height, &tex_set.albedo_rgba8),
+            try_encode_rgba8_to_png(tex_set.width, tex_set.height, &tex_set.normal_rgba8),
+            try_encode_rgba8_to_png(tex_set.width, tex_set.height, &tex_set.orm_rgba8),
+        )
+    {
+        let mut push_png_bytes = |label: String, png_bytes: &[u8]| -> u32 {
             while !bin.len().is_multiple_of(4) {
                 bin.push(0);
             }
             let byte_offset = u64::try_from(bin.len()).unwrap_or(0);
-            bin.extend_from_slice(&png_bytes);
+            bin.extend_from_slice(png_bytes);
             let byte_length = u64::try_from(png_bytes.len()).unwrap_or(0);
             let bv_idx = u32::try_from(buffer_views.len()).unwrap_or(0);
             buffer_views.push(GltfBufferView {
@@ -2096,9 +2256,9 @@ fn encode_glb_internal(
             tex_idx
         };
 
-        let alb_tex = push_png_image(format!("{name}_albedo"), &tex_set.albedo_rgba8);
-        let nrm_tex = push_png_image(format!("{name}_normal"), &tex_set.normal_rgba8);
-        let orm_tex = push_png_image(format!("{name}_orm"), &tex_set.orm_rgba8);
+        let alb_tex = push_png_bytes(format!("{name}_albedo"), &alb_png);
+        let nrm_tex = push_png_bytes(format!("{name}_normal"), &nrm_png);
+        let orm_tex = push_png_bytes(format!("{name}_orm"), &orm_png);
         base_color_texture = Some(GltfTextureInfo { index: alb_tex });
         normal_texture = Some(GltfNormalTextureInfo {
             index: nrm_tex,

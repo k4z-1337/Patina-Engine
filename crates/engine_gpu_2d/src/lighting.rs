@@ -85,6 +85,18 @@ pub fn segment_penumbra_occlusion_2d(
     frag_px: [f32; 2],
     seg: ShadowSegment2d,
 ) -> f32 {
+    if !source_radius_px.is_finite()
+        || !light_pos[0].is_finite()
+        || !light_pos[1].is_finite()
+        || !frag_px[0].is_finite()
+        || !frag_px[1].is_finite()
+        || !seg.a_px[0].is_finite()
+        || !seg.a_px[1].is_finite()
+        || !seg.b_px[0].is_finite()
+        || !seg.b_px[1].is_finite()
+    {
+        return 0.0;
+    }
     if source_radius_px <= 0.01 {
         return if segment_occludes_ray_2d(light_pos, frag_px, seg) {
             1.0
@@ -152,8 +164,16 @@ pub fn spot_cone_attenuation_2d(
     inner_half_angle_rad: f32,
     outer_half_angle_rad: f32,
 ) -> f32 {
-    if outer_half_angle_rad >= std::f32::consts::PI - 1e-4 {
+    if !outer_half_angle_rad.is_finite() || outer_half_angle_rad >= std::f32::consts::PI - 1e-4 {
         return 1.0;
+    }
+    if !light_pos[0].is_finite()
+        || !light_pos[1].is_finite()
+        || !frag_px[0].is_finite()
+        || !frag_px[1].is_finite()
+        || !direction_rad.is_finite()
+    {
+        return 0.0;
     }
     let dx = frag_px[0] - light_pos[0];
     let dy = frag_px[1] - light_pos[1];
@@ -164,7 +184,11 @@ pub fn spot_cone_attenuation_2d(
     let inv_len = len2.sqrt().recip();
     let cos_ang = (dx * inv_len) * direction_rad.cos() + (dy * inv_len) * direction_rad.sin();
     let outer = outer_half_angle_rad.clamp(0.01, std::f32::consts::PI);
-    let inner = inner_half_angle_rad.clamp(0.0, outer);
+    let inner = if inner_half_angle_rad.is_finite() {
+        inner_half_angle_rad.clamp(0.0, outer)
+    } else {
+        0.0
+    };
     let cos_outer = outer.cos();
     let cos_inner = inner.cos();
     let inv_span = 1.0 / (cos_inner - cos_outer).max(1e-4);
@@ -360,33 +384,47 @@ pub fn pack_raw_lights_with_normal_height(
     let count = settings.lights.len().min(MAX_LIGHTS_2D);
     let mut lights = [GpuLight2d::default(); MAX_LIGHTS_2D];
     for (dst, src) in lights.iter_mut().zip(settings.lights.iter().take(count)) {
-        dst.pos_inv_r2_intensity = [
-            src.pos_px[0],
-            src.pos_px[1],
-            src.radius_px.max(1.0),
-            src.intensity.max(0.0),
-        ];
+        let clean_r = if src.radius_px.is_finite() {
+            src.radius_px.max(1.0)
+        } else {
+            1.0
+        };
+        let clean_int = if src.intensity.is_finite() {
+            src.intensity.max(0.0)
+        } else {
+            0.0
+        };
+        let clean_src_r = if src.source_radius_px.is_finite() {
+            src.source_radius_px.max(0.0)
+        } else {
+            0.0
+        };
+        dst.pos_inv_r2_intensity = [src.pos_px[0], src.pos_px[1], clean_r, clean_int];
         dst.color_source_radius = [
             src.color_rgb[0],
             src.color_rgb[1],
             src.color_rgb[2],
-            src.source_radius_px.max(0.0),
+            clean_src_r,
         ];
         let outer = src.spot_outer_half_angle_rad;
-        if outer >= std::f32::consts::PI - 1e-4 {
+        if !outer.is_finite() || outer >= std::f32::consts::PI - 1e-4 {
             dst.spot_dir_cos = [1.0, 0.0, -2.0, 0.0];
         } else {
             let clamped_outer = outer.clamp(0.01, std::f32::consts::PI);
-            let clamped_inner = src.spot_inner_half_angle_rad.clamp(0.0, clamped_outer);
+            let clamped_inner = if src.spot_inner_half_angle_rad.is_finite() {
+                src.spot_inner_half_angle_rad.clamp(0.0, clamped_outer)
+            } else {
+                0.0
+            };
+            let dir_rad = if src.spot_direction_rad.is_finite() {
+                src.spot_direction_rad
+            } else {
+                0.0
+            };
             let cos_outer = clamped_outer.cos();
             let cos_inner = clamped_inner.cos();
             let inv_span = 1.0 / (cos_inner - cos_outer).max(1e-4);
-            dst.spot_dir_cos = [
-                src.spot_direction_rad.cos(),
-                src.spot_direction_rad.sin(),
-                cos_outer,
-                inv_span,
-            ];
+            dst.spot_dir_cos = [dir_rad.cos(), dir_rad.sin(), cos_outer, inv_span];
         }
     }
     let occ_count = settings.occluders.len().min(MAX_SHADOW_SEGMENTS_2D);

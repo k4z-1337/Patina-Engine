@@ -40,12 +40,13 @@ pub mod water;
 pub mod weather2d;
 
 pub use anim::{
-    ClipFrame2d, FrameRect2d, LoopMode2d, SpriteAnimator2d, SpriteClip2d, SpriteSheet2d,
+    ClipFrame2d, FrameRect2d, LoopMode2d, MAX_SPRITE_GRID_DIM_2D, SpriteAnimator2d, SpriteClip2d,
+    SpriteSheet2d,
 };
 pub use aseprite::{
     AseBlendMode, AseCel2d, AseColorDepth, AseError, AseFrame2d, AseLayer2d, AseSlice2d, AseTag2d,
     AseTagDirection, AsepriteDoc2d, MAX_ASE_BYTES, MAX_ASE_DIM, MAX_ASE_FRAMES, MAX_ASE_LAYERS,
-    MAX_ASE_UNCOMPRESSED_CEL_BYTES, encode_aseprite, parse_aseprite,
+    MAX_ASE_TOTAL_CEL_BYTES, MAX_ASE_UNCOMPRESSED_CEL_BYTES, encode_aseprite, parse_aseprite,
 };
 pub use atlas::{
     AtlasError, AtlasPackConfig2d, AtlasSpriteInput, MAX_ATLAS_DIM, MAX_ATLAS_ENTRIES,
@@ -87,9 +88,10 @@ pub use rig::{
     TwoBoneIk2d, TwoBoneIkResult2d, lerp_angle_rad, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
 };
 pub use sdf_font::{
-    GpuSdfGlyph2d, MAX_SDF_GLYPHS_2D, SDF_FONT_ATLAS_COLS, SDF_FONT_ATLAS_ROWS, SDF_FONT_CELL_DIM,
-    SDF_TEXT_2D_WGSL, SdfFont2d, SdfFontHandle2d, SdfGlyphQuad2d, SdfTextStyle2d,
-    bake_builtin_sdf_font_atlas, bake_sdf_from_alpha_mask, pack_gpu_sdf_glyph,
+    GpuSdfGlyph2d, MAX_SDF_GLYPHS_2D, MAX_SDF_MASK_DIM_2D, SDF_FONT_ATLAS_COLS,
+    SDF_FONT_ATLAS_ROWS, SDF_FONT_CELL_DIM, SDF_TEXT_2D_WGSL, SdfFont2d, SdfFontHandle2d,
+    SdfGlyphQuad2d, SdfTextStyle2d, bake_builtin_sdf_font_atlas, bake_sdf_from_alpha_mask,
+    pack_gpu_sdf_glyph,
 };
 pub use shapes::{
     GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d, ShapePickHit2d,
@@ -110,20 +112,20 @@ pub use text::{
 };
 pub use tilemap::{
     AnimatedTileRule2d, AutoTileMode2d, AutoTileRuleSet2d, BIT_E, BIT_N, BIT_NE, BIT_NW, BIT_S,
-    BIT_SE, BIT_SW, BIT_W, BLOB47_CANONICAL_MASKS, TILE_FLIP_X, TILE_FLIP_Y, TILE_ID_MASK,
-    TileProjection2d, TilemapChunk2d, blob47_index_from_neighbors, canonicalize_blob47_mask,
-    cardinal16_index_from_neighbors, generate_blob47_tileset_rgba8,
+    BIT_SE, BIT_SW, BIT_W, BLOB47_CANONICAL_MASKS, MAX_TILEMAP_CHUNK_DIM_2D, TILE_FLIP_X,
+    TILE_FLIP_Y, TILE_ID_MASK, TileProjection2d, TilemapChunk2d, blob47_index_from_neighbors,
+    canonicalize_blob47_mask, cardinal16_index_from_neighbors, generate_blob47_tileset_rgba8,
 };
 pub use ttf_msdf::{
-    MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_COMPOSITE_DEPTH, MAX_TTF_CONTOURS, MAX_TTF_GLYPHS,
-    MAX_TTF_KERN_PAIRS, MAX_TTF_POINTS, MAX_TTF_TABLES, MsdfBakeConfig2d, MsdfFont2d,
-    MsdfGlyphMetric2d, RichTextSpan2d, TtfContour2d, TtfEdge2d, TtfError, TtfFont2d,
-    TtfGlyphInput2d, TtfGlyphOutline2d, TtfKernPairInput2d, bake_ttf_msdf_atlas,
-    encode_minimal_ttf, encode_minimal_ttf_with_kerning, parse_ttf,
+    MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_CMAP_ENTRIES, MAX_TTF_COMPOSITE_DEPTH,
+    MAX_TTF_CONTOURS, MAX_TTF_GLYPHS, MAX_TTF_KERN_PAIRS, MAX_TTF_POINTS, MAX_TTF_TABLES,
+    MsdfBakeConfig2d, MsdfFont2d, MsdfGlyphMetric2d, RichTextSpan2d, TtfContour2d, TtfEdge2d,
+    TtfError, TtfFont2d, TtfGlyphInput2d, TtfGlyphOutline2d, TtfKernPairInput2d,
+    bake_ttf_msdf_atlas, encode_minimal_ttf, encode_minimal_ttf_with_kerning, parse_ttf,
 };
 pub use ui::{
-    ClipStack2d, IndexedImage2d, NineSlice2d, Palette2d, generate_ui_frame_rgba8,
-    intersect_clip_rect_2d,
+    ClipStack2d, IndexedImage2d, MAX_UI_FRAME_DIM_2D, NineSlice2d, Palette2d,
+    generate_ui_frame_rgba8, intersect_clip_rect_2d,
 };
 pub use visibility2d::{
     FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, GpuFogOfWar2dUniform,

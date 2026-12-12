@@ -371,7 +371,7 @@ impl ParallaxLayer2d {
     ) -> u32 {
         let tw = self.tile_size_px[0];
         let th = self.tile_size_px[1];
-        if tw <= 0.5 || th <= 0.5 {
+        if !tw.is_finite() || !th.is_finite() || tw <= 0.5 || th <= 0.5 {
             return 0;
         }
         let r = camera.resolve();
@@ -379,36 +379,56 @@ impl ParallaxLayer2d {
         let vis_min_y = r.origin[1];
         let vis_max_x = r.origin[0] + r.size[0];
         let vis_max_y = r.origin[1] + r.size[1];
+        if !vis_min_x.is_finite()
+            || !vis_min_y.is_finite()
+            || !vis_max_x.is_finite()
+            || !vis_max_y.is_finite()
+        {
+            return 0;
+        }
 
         // A parallax layer with factor `f` moves by `(1 - f) * camera_origin` in world space!
         let mut base_x = self.offset_px[0] + r.origin[0] * (1.0 - self.scroll_factor[0]);
         let mut base_y = self.offset_px[1] + r.origin[1] * (1.0 - self.scroll_factor[1]);
+        if !base_x.is_finite() || !base_y.is_finite() {
+            return 0;
+        }
         if camera.snap_to_texels {
             base_x = base_x.floor();
             base_y = base_y.floor();
         }
 
-        let (x_start, x_end) = if self.repeat_x {
-            let k0 = ((vis_min_x - base_x) / tw).floor();
-            let k1 = ((vis_max_x - base_x) / tw).ceil();
+        let (eff_base_x, x_start, x_end) = if self.repeat_x {
+            let rem_x = (f64::from(vis_min_x) - f64::from(base_x)).rem_euclid(f64::from(tw));
+            // Bounded to finite world coordinates within one tile period of `vis_min_x`.
             #[allow(clippy::cast_possible_truncation)]
-            (k0 as i32, (k1 as i32).max(k0 as i32 + 1))
+            let wrapped_x = (f64::from(vis_min_x) - rem_x) as f32;
+            let k1_f = ((vis_max_x - wrapped_x) / tw).ceil().clamp(1.0, 256.0);
+            // Bounded to 1.0..=256.0 before cast.
+            #[allow(clippy::cast_possible_truncation)]
+            let k1 = k1_f as i32;
+            (wrapped_x, 0, k1)
         } else {
-            (0, 1)
+            (base_x, 0, 1)
         };
-        let (y_start, y_end) = if self.repeat_y {
-            let k0 = ((vis_min_y - base_y) / th).floor();
-            let k1 = ((vis_max_y - base_y) / th).ceil();
+        let (eff_base_y, y_start, y_end) = if self.repeat_y {
+            let rem_y = (f64::from(vis_min_y) - f64::from(base_y)).rem_euclid(f64::from(th));
+            // Bounded to finite world coordinates within one tile period of `vis_min_y`.
             #[allow(clippy::cast_possible_truncation)]
-            (k0 as i32, (k1 as i32).max(k0 as i32 + 1))
+            let wrapped_y = (f64::from(vis_min_y) - rem_y) as f32;
+            let k1_f = ((vis_max_y - wrapped_y) / th).ceil().clamp(1.0, 256.0);
+            // Bounded to 1.0..=256.0 before cast.
+            #[allow(clippy::cast_possible_truncation)]
+            let k1 = k1_f as i32;
+            (wrapped_y, 0, k1)
         } else {
-            (0, 1)
+            (base_y, 0, 1)
         };
 
         let mut emitted: u32 = 0;
         for ky in y_start..y_end {
             #[allow(clippy::cast_precision_loss)]
-            let py = base_y + (ky as f32) * th;
+            let py = eff_base_y + (ky as f32) * th;
             if py + th <= vis_min_y || py >= vis_max_y {
                 continue;
             }
@@ -417,7 +437,7 @@ impl ParallaxLayer2d {
                     return emitted;
                 }
                 #[allow(clippy::cast_precision_loss)]
-                let px = base_x + (kx as f32) * tw;
+                let px = eff_base_x + (kx as f32) * tw;
                 if px + tw <= vis_min_x || px >= vis_max_x {
                     continue;
                 }

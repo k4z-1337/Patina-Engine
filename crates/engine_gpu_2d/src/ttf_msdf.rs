@@ -39,6 +39,8 @@ pub const MAX_TTF_COMPOSITE_DEPTH: u32 = 8;
 pub const MAX_TTF_ATLAS_DIM: u32 = 2048;
 /// Maximum `kern` Format 0 kerning pairs accepted across subtables.
 pub const MAX_TTF_KERN_PAIRS: u32 = 65_536;
+/// Maximum `cmap` codepoint-to-glyph entries accepted across subtables.
+pub const MAX_TTF_CMAP_ENTRIES: u32 = 65_536;
 
 /// Structured error returned by hardened TrueType `.ttf` parsing and MSDF baking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,6 +574,16 @@ fn parse_cmap(
                 if let Ok(gid) = u16::try_from(gid_u32)
                     && gid < num_glyphs
                 {
+                    if !map.contains_key(&cp)
+                        && u64::try_from(map.len()).unwrap_or(u64::MAX)
+                            >= u64::from(MAX_TTF_CMAP_ENTRIES)
+                    {
+                        return Err(TtfError::SizeLimitExceeded {
+                            limit: "MAX_TTF_CMAP_ENTRIES",
+                            got: u64::from(MAX_TTF_CMAP_ENTRIES) + 1,
+                            max: u64::from(MAX_TTF_CMAP_ENTRIES),
+                        });
+                    }
                     map.insert(cp, gid);
                 }
             }
@@ -630,7 +642,18 @@ fn parse_cmap(
                 }
             };
             if gid < num_glyphs {
-                map.insert(u32::from(cp), gid);
+                let cp_u32 = u32::from(cp);
+                if !map.contains_key(&cp_u32)
+                    && u64::try_from(map.len()).unwrap_or(u64::MAX)
+                        >= u64::from(MAX_TTF_CMAP_ENTRIES)
+                {
+                    return Err(TtfError::SizeLimitExceeded {
+                        limit: "MAX_TTF_CMAP_ENTRIES",
+                        got: u64::from(MAX_TTF_CMAP_ENTRIES) + 1,
+                        max: u64::from(MAX_TTF_CMAP_ENTRIES),
+                    });
+                }
+                map.insert(cp_u32, gid);
             }
         }
     }
@@ -851,6 +874,16 @@ impl TtfFont2d {
                     raw_pts.push((apply(xs[idx], ys[idx]), (flags[idx] & 0x01) != 0));
                 }
                 if let Some(contour) = build_ttf_contour(&raw_pts) {
+                    let next_contours = u64::try_from(out.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1);
+                    if next_contours > u64::from(MAX_TTF_CONTOURS) {
+                        return Err(TtfError::SizeLimitExceeded {
+                            limit: "MAX_TTF_CONTOURS",
+                            got: next_contours,
+                            max: u64::from(MAX_TTF_CONTOURS),
+                        });
+                    }
                     out.push(contour);
                 }
                 start_pt = end_pt + 1;

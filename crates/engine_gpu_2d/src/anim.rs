@@ -33,6 +33,9 @@ pub struct SpriteSheet2d {
     pub frames: Vec<FrameRect2d>,
 }
 
+/// Hardened policy cap on `SpriteSheet2d::from_grid` columns or rows (`1024` per axis).
+pub const MAX_SPRITE_GRID_DIM_2D: u32 = 1024;
+
 impl SpriteSheet2d {
     /// Slices a uniform `cols x rows` grid across a texture of size `tex_size_px`.
     #[must_use]
@@ -42,8 +45,8 @@ impl SpriteSheet2d {
         cols: u32,
         rows: u32,
     ) -> Self {
-        let c = cols.max(1);
-        let r = rows.max(1);
+        let c = cols.clamp(1, MAX_SPRITE_GRID_DIM_2D);
+        let r = rows.clamp(1, MAX_SPRITE_GRID_DIM_2D);
         let fw = (tex_size_px[0] / c).max(1);
         let fh = (tex_size_px[1] / r).max(1);
         let total = usize::try_from(u64::from(c).saturating_mul(u64::from(r))).unwrap_or(0);

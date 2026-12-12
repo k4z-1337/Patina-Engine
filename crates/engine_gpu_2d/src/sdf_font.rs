@@ -388,8 +388,14 @@ pub fn bake_builtin_sdf_font_atlas() -> (u32, u32, Vec<u8>) {
     (atlas_w, atlas_h, rgba)
 }
 
+/// Hardened policy cap on `bake_sdf_from_alpha_mask` width or height (`2048` texels).
+pub const MAX_SDF_MASK_DIM_2D: u32 = 2048;
+
 /// Bakes an exact Euclidean Signed-Distance-Field `Rgba8Unorm` texture from any single-channel
 /// alpha mask (`alpha >= 128` = inside), suitable for runtime baking of external / TrueType glyphs.
+///
+/// Returns an empty `Vec` if `width` or `height` is `0`, exceeds [`MAX_SDF_MASK_DIM_2D`], or
+/// `alpha_mask.len() < width * height`.
 #[must_use]
 pub fn bake_sdf_from_alpha_mask(
     width: u32,
@@ -397,11 +403,20 @@ pub fn bake_sdf_from_alpha_mask(
     alpha_mask: &[u8],
     spread_px: f32,
 ) -> Vec<u8> {
-    let w = usize::try_from(width.max(1)).unwrap_or(1);
-    let h = usize::try_from(height.max(1)).unwrap_or(1);
-    let count = w.saturating_mul(h);
+    if width == 0 || height == 0 || width > MAX_SDF_MASK_DIM_2D || height > MAX_SDF_MASK_DIM_2D {
+        return Vec::new();
+    }
+    let Ok(w) = usize::try_from(width) else {
+        return Vec::new();
+    };
+    let Ok(h) = usize::try_from(height) else {
+        return Vec::new();
+    };
+    let Some(count) = w.checked_mul(h) else {
+        return Vec::new();
+    };
     if alpha_mask.len() < count {
-        return vec![0u8; count.saturating_mul(4)];
+        return Vec::new();
     }
 
     // Separable Felzenszwalb-Huttenlocher exact O(W*H) Euclidean squared distance transform!

@@ -337,11 +337,53 @@ pub fn compute_visibility_polygon_2d(
     }
 }
 
+#[derive(Deserialize)]
+struct FogOfWarGrid2dRaw {
+    width: u32,
+    height: u32,
+    origin_world: [f32; 2],
+    cell_size_px: f32,
+    cells: Vec<u8>,
+}
+
+impl TryFrom<FogOfWarGrid2dRaw> for FogOfWarGrid2d {
+    type Error = &'static str;
+
+    fn try_from(raw: FogOfWarGrid2dRaw) -> Result<Self, Self::Error> {
+        if raw.width == 0
+            || raw.height == 0
+            || raw.width > MAX_FOW_GRID_DIM
+            || raw.height > MAX_FOW_GRID_DIM
+        {
+            return Err("FogOfWarGrid2d width/height must be within 1..=MAX_FOW_GRID_DIM");
+        }
+        if !raw.origin_world[0].is_finite()
+            || !raw.origin_world[1].is_finite()
+            || !raw.cell_size_px.is_finite()
+            || raw.cell_size_px <= 0.0
+        {
+            return Err("FogOfWarGrid2d origin_world must be finite and cell_size_px > 0");
+        }
+        let expected = u64::from(raw.width) * u64::from(raw.height);
+        if u64::try_from(raw.cells.len()).ok() != Some(expected) {
+            return Err("FogOfWarGrid2d cells length must equal width * height");
+        }
+        Ok(Self {
+            width: raw.width,
+            height: raw.height,
+            origin_world: raw.origin_world,
+            cell_size_px: raw.cell_size_px,
+            cells: raw.cells,
+        })
+    }
+}
+
 /// Persistent 2D Fog-of-War exploration memory grid (`0` = unexplored, `255` = explored).
 ///
 /// Bounded by [`MAX_FOW_GRID_DIM`] (`256×256`) and uploaded as a bilinearly filtered `Rgba8Unorm`
 /// mask texture so explored frontiers render smoothly without blocky grid stairs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "FogOfWarGrid2dRaw")]
 pub struct FogOfWarGrid2d {
     /// Grid width in cells (`1..=MAX_FOW_GRID_DIM`).
     width: u32,

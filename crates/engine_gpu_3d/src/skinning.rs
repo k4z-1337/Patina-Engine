@@ -895,6 +895,13 @@ pub fn solve_two_bone_ik(
     let p_root = worlds_0[root_i].transform_point3(Vec3::ZERO);
     let p_mid = worlds_0[mid_i].transform_point3(Vec3::ZERO);
     let p_end = worlds_0[end_i].transform_point3(Vec3::ZERO);
+    if !p_root.is_finite() || !p_mid.is_finite() || !p_end.is_finite() {
+        return TwoBoneIkResult3d {
+            solved: false,
+            end_position_model: [0.0; 3],
+            residual_error: 0.0,
+        };
+    }
 
     if weight <= 0.0 {
         return TwoBoneIkResult3d {
@@ -906,7 +913,7 @@ pub fn solve_two_bone_ik(
 
     let l1 = (p_mid - p_root).length();
     let l2 = (p_end - p_mid).length();
-    if l1 < 1e-5 || l2 < 1e-5 {
+    if !l1.is_finite() || !l2.is_finite() || l1 < 1e-5 || l2 < 1e-5 {
         return TwoBoneIkResult3d {
             solved: false,
             end_position_model: p_end.to_array(),
@@ -1089,6 +1096,14 @@ pub fn solve_fabrik_ik(
         .iter()
         .map(|&idx| worlds_0[idx].transform_point3(Vec3::ZERO))
         .collect();
+    if !pts.iter().all(|p| p.is_finite()) {
+        return FabrikIkResult3d {
+            solved: false,
+            iterations_used: 0,
+            end_position_model: [0.0; 3],
+            residual_error: 0.0,
+        };
+    }
     let root_origin = pts[0];
 
     if weight <= 0.0 {

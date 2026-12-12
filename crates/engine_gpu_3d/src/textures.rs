@@ -27,8 +27,14 @@ fn f32_to_u8_clamped(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// Hardened policy cap on `heightfield_to_normal_rgba8` width and height (`4096` texels).
+pub const MAX_NORMAL_MAP_DIM_3D: u32 = 4096;
+
 /// Converts a seamlessly tiled scalar heightfield (`0.0..=1.0`) into an RGBA8 tangent-space
 /// normal map using a 3×3 wrap-around Sobel filter.
+///
+/// Returns an empty `Vec` if `width` or `height` is `0`, exceeds [`MAX_NORMAL_MAP_DIM_3D`], or
+/// `heights.len() != width * height`.
 #[must_use]
 pub fn heightfield_to_normal_rgba8(
     width: u32,
@@ -36,13 +42,32 @@ pub fn heightfield_to_normal_rgba8(
     heights: &[f32],
     strength: f32,
 ) -> Vec<u8> {
-    let w = usize::try_from(width.max(1)).unwrap_or(1);
-    let h = usize::try_from(height.max(1)).unwrap_or(1);
-    let mut out = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+    if width == 0 || height == 0 || width > MAX_NORMAL_MAP_DIM_3D || height > MAX_NORMAL_MAP_DIM_3D
+    {
+        return Vec::new();
+    }
+    let Some(expected) = u64::from(width).checked_mul(u64::from(height)) else {
+        return Vec::new();
+    };
+    if u64::try_from(heights.len()).ok() != Some(expected) {
+        return Vec::new();
+    }
+    let Ok(w) = usize::try_from(width) else {
+        return Vec::new();
+    };
+    let Ok(h) = usize::try_from(height) else {
+        return Vec::new();
+    };
+    let Some(byte_len) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return Vec::new();
+    };
+    let clean_strength = if strength.is_finite() { strength } else { 0.0 };
+    let mut out = vec![0u8; byte_len];
     let sample = |x: usize, y: usize| -> f32 {
         let sx = x % w;
         let sy = y % h;
-        heights.get(sy * w + sx).copied().unwrap_or(0.0)
+        let v = heights.get(sy * w + sx).copied().unwrap_or(0.0);
+        if v.is_finite() { v } else { 0.0 }
     };
 
     for y in 0..h {
@@ -64,8 +89,8 @@ pub fn heightfield_to_normal_rgba8(
             let dx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
             let dy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
 
-            let nx = -dx * strength;
-            let ny = -dy * strength;
+            let nx = -dx * clean_strength;
+            let ny = -dy * clean_strength;
             let nz = 1.0_f32;
             let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
 

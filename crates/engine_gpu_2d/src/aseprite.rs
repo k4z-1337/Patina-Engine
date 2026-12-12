@@ -35,6 +35,8 @@ pub const MAX_ASE_FRAMES: u32 = 2048;
 pub const MAX_ASE_LAYERS: u32 = 256;
 /// Explicit policy cap on uncompressed bytes per compressed cel (`16 MiB` zip-bomb guard).
 pub const MAX_ASE_UNCOMPRESSED_CEL_BYTES: u64 = 16 * 1024 * 1024;
+/// Explicit policy cap on cumulative expanded RGBA8 cel bytes across all frames (including linked cels, `64 MiB`).
+pub const MAX_ASE_TOTAL_CEL_BYTES: u64 = 64 * 1024 * 1024;
 
 const ASE_FILE_MAGIC: u16 = 0xA5E0;
 const ASE_FRAME_MAGIC: u16 = 0xF1FA;
@@ -348,6 +350,13 @@ impl AsepriteDoc2d {
             }
             let cw = usize::from(cel.width);
             let ch = usize::from(cel.height);
+            let Some(expected_cel_bytes) = cw.checked_mul(ch).and_then(|px| px.checked_mul(4))
+            else {
+                continue;
+            };
+            if cel.rgba8.len() < expected_cel_bytes {
+                continue;
+            }
             for cy in 0..ch {
                 let dy = i32::from(cel.y) + i32::try_from(cy).unwrap_or(0);
                 if dy < 0 || dy >= i32::from(self.height) {
@@ -731,6 +740,7 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
     let mut tags = Vec::<AseTag2d>::new();
     let mut slices = Vec::<AseSlice2d>::new();
     let mut frames = Vec::<AseFrame2d>::with_capacity(usize::from(frame_count));
+    let mut cumulative_cel_bytes: u64 = 0;
 
     for frame_i in 0..usize::from(frame_count) {
         if cur.remaining() < 16 {
@@ -1103,6 +1113,15 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
 
         // Expand raw/compressed cels after the frame's palette chunk has been parsed!
         for c in raw_cels_deferred {
+            let expanded_bytes = u64::from(c.width) * u64::from(c.height) * 4;
+            cumulative_cel_bytes = cumulative_cel_bytes.saturating_add(expanded_bytes);
+            if cumulative_cel_bytes > MAX_ASE_TOTAL_CEL_BYTES {
+                return Err(AseError::TooLarge {
+                    context: "total_cel_bytes",
+                    actual: cumulative_cel_bytes,
+                    limit: MAX_ASE_TOTAL_CEL_BYTES,
+                });
+            }
             let rgba8 =
                 expand_cel_pixels_to_rgba8(&c.raw_pixels, color_depth, &palette, transparent_index);
             frame_cels.push(AseCel2d {
@@ -1132,6 +1151,15 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                 .iter()
                 .find(|s| s.layer_index == c.layer_index)
             {
+                let linked_bytes = u64::try_from(src_cel.rgba8.len()).unwrap_or(u64::MAX);
+                cumulative_cel_bytes = cumulative_cel_bytes.saturating_add(linked_bytes);
+                if cumulative_cel_bytes > MAX_ASE_TOTAL_CEL_BYTES {
+                    return Err(AseError::TooLarge {
+                        context: "total_cel_bytes",
+                        actual: cumulative_cel_bytes,
+                        limit: MAX_ASE_TOTAL_CEL_BYTES,
+                    });
+                }
                 frame_cels.push(AseCel2d {
                     layer_index: c.layer_index,
                     x: c.x,
