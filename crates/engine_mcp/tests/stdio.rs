@@ -417,6 +417,8 @@ mod structure_files;
 mod uncompilable_script;
 #[path = "cases/unreadable_files.rs"]
 mod unreadable_files;
+#[path = "cases/validate_apply.rs"]
+mod validate_apply;
 
 #[path = "cases/save_unknown_keys.rs"]
 mod save_unknown_keys;

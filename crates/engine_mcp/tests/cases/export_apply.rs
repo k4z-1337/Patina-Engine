@@ -3,7 +3,7 @@
 //! `SceneDocument::instantiate`), into a scratch world it drops. A component that validates but
 //! does not apply — a collider with no positive size inside the world's coordinate range — is
 //! refused by preflight and the real export alike, in Play's words, before anything is written.
-//! Validation does not judge it, alike in both hosts, as before.
+//! Validation reports it in Play's words, alike in both hosts (item 88).
 use super::export_components::{carried, play, with_component};
 use super::export_transforms::{export, studio_export};
 use super::file_caps::edit_json;
@@ -45,14 +45,16 @@ fn a_component_that_validates_but_does_not_apply_is_refused_before_anything_is_w
             json!(refusal(id)),
             "{case}"
         );
-        // Validation does not judge a value past the registry, as before, alike in both hosts.
-        assert_eq!(mcp_problems(&mut c), Vec::<Value>::new(), "{case}");
+        // Validation reports it in Play's words, alike in both hosts (item 88).
+        let own = json!({"severity": "error", "entity": id.to_string(), "asset_ref": null,
+            "message": NO_SIZE});
+        assert_eq!(mcp_problems(&mut c), std::slice::from_ref(&own), "{case}");
         drop(c);
         assert_eq!(studio_preflight(&root), Some(refusal(id)), "{case}");
         assert_eq!(studio_export(&root), Err(refusal(id)), "{case}");
         assert_eq!(
             studio_problems(&studio(&root)),
-            Vec::<Value>::new(),
+            std::slice::from_ref(&own),
             "{case}"
         );
         assert_eq!(
