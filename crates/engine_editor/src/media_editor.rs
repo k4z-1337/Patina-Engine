@@ -8,8 +8,6 @@ use engine_assets::{AssetEvent, AssetServer, AudioAsset, AudioFormat, AudioLoopM
 use engine_audio::{Audio, AudioSettings, AudioStatus, Fade, Sound, decode_audio, encode_wav};
 use engine_core::{EventReader, Resources};
 
-use std::fs;
-
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -41,7 +39,9 @@ struct LoopPanel {
 }
 
 impl LoopPanel {
-    /// Track `sound` in the project at `root`, with its metadata read as export reads it.
+    /// Track `sound` in the project at `root`, with the track and its metadata read as export
+    /// reads them: bounded by export's limits and refused where export refuses them, in
+    /// export's words.
     fn load(root: &Path, sound: &str) -> Result<(Self, LoopDraft), String> {
         let path = root.join(sound);
         let original = read_sidecar(root, sound)?;
@@ -59,7 +59,7 @@ impl LoopPanel {
             AudioFormat::OggVorbis
         };
         let decoded = decode_audio(
-            &fs::read(&path).map_err(|e| e.to_string())?,
+            &engine_sprite::project::export::sound_bytes(root, sound)?,
             format,
             meta.as_ref(),
         )
@@ -243,6 +243,7 @@ impl MediaPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn unsaved_loop_points_are_autosaved_recovered_and_cleared_by_save_or_discard() {
         let dir = tempfile::tempdir().unwrap();
@@ -560,5 +561,165 @@ mod tests {
         fs::remove_file(&side).unwrap();
         let (panel, draft) = LoopPanel::load(dir.path(), rel).unwrap();
         assert_eq!((panel.sound.loop_frames, draft.original), (None, None));
+    }
+
+    /// The most export reads of a sound, and so of a track the loop tab opens.
+    const TRACK_LIMIT: u64 = 64 << 20;
+
+    /// Makes `rel` in `dir` a sparse file of `len` bytes, which takes no disk space.
+    fn sparse_track(dir: &Path, rel: &str, len: u64) {
+        let p = dir.join(rel);
+        fs::remove_file(&p).unwrap();
+        fs::File::create(p).unwrap().set_len(len).unwrap();
+    }
+
+    /// The loop tab reads the track itself as export reads it: bounded by export's 64 MiB limit
+    /// and refused where export refuses it, in export's words (`export::over_cap` and
+    /// `export::unreadable`, which preflight and validation report). A good track loads as
+    /// before, and a track at the limit is judged by its decoder as before.
+    #[test]
+    fn the_loop_tab_reads_the_track_as_export_does() {
+        use engine_sprite::project::export::{AUDIO_ASSET, over_cap, unreadable};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let rel = track(dir.path(), None);
+        let (panel, draft) = LoopPanel::load(dir.path(), rel).unwrap();
+        assert_eq!((panel.sound.frames(), draft.range), (4, [0, 4]));
+        assert_eq!(unreadable(dir.path(), rel), None);
+
+        sparse_track(dir.path(), rel, TRACK_LIMIT);
+        assert_eq!(over_cap(dir.path(), rel, AUDIO_ASSET), None, "at the limit");
+        assert_eq!(
+            LoopPanel::load(dir.path(), rel).err().as_deref(),
+            Some("WAV decode error: Ill-formed WAVE file: no RIFF tag found"),
+            "at the limit, the decoder judges it as before"
+        );
+
+        let limit = format!("{rel} exceeds the 67108864-byte sprite import limit");
+        // One byte over, and past 2^32: each is refused after reading at most the limit plus
+        // one byte, however large the file.
+        for len in [TRACK_LIMIT + 1, (1 << 32) + 1] {
+            let dir = tempfile::tempdir().unwrap();
+            track(dir.path(), None);
+            sparse_track(dir.path(), rel, len);
+            assert_eq!(
+                LoopPanel::load(dir.path(), rel).err(),
+                Some(limit.clone()),
+                "{len}"
+            );
+            assert_eq!(
+                over_cap(dir.path(), rel, AUDIO_ASSET),
+                Some((len, TRACK_LIMIT))
+            );
+        }
+
+        let refused: [(&str, Make, String); 4] = [
+            (
+                "missing",
+                &|p| fs::remove_file(p).unwrap(),
+                format!("missing or invalid sprite file: {rel}"),
+            ),
+            (
+                "a folder",
+                &|p| {
+                    fs::remove_file(p).unwrap();
+                    fs::create_dir(p).unwrap();
+                },
+                format!("missing or invalid sprite file: {rel}"),
+            ),
+            (
+                "a symlink",
+                &|p| {
+                    let real = p.with_file_name("real.wav");
+                    fs::rename(p, &real).unwrap();
+                    symlink(real, p).unwrap();
+                },
+                format!("sprite project paths may not contain symlinks: {rel}"),
+            ),
+            (
+                "unreadable",
+                &|p| fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap(),
+                format!("{rel}: Permission denied (os error 13)"),
+            ),
+        ];
+        for (what, make, words) in refused {
+            let dir = tempfile::tempdir().unwrap();
+            track(dir.path(), None);
+            let p = dir.path().join(rel);
+            make(&p);
+            assert_eq!(
+                LoopPanel::load(dir.path(), rel).err(),
+                Some(words.clone()),
+                "{what}"
+            );
+            assert_eq!(
+                unreadable(dir.path(), rel),
+                Some(words),
+                "{what}: export's words"
+            );
+            if p.is_file() && !p.is_symlink() {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+    }
+
+    /// Opening a track that grew over the limit shows the refusal in the tab, keeps the unsaved
+    /// loop points Studio holds for it, and writes nothing: neither the track nor its metadata
+    /// changes. Restoring the track reopens it with those points, and saving them goes through.
+    #[test]
+    fn a_track_over_the_limit_is_refused_in_the_tab_and_the_held_loop_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let good = r#"{"volume_db":-2}"#;
+        let rel = track(root, Some(&|p| fs::write(p, good).unwrap()));
+        let side = root.join(rel).with_added_extension("meta.json");
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&root.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        studio.open_project_directory(root).unwrap();
+        let mut preview = MediaPreview::default();
+        let ctx = egui::Context::default();
+        let show = |preview: &mut MediaPreview, studio: &mut StudioState| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                preview.show(ui, studio, rel, ProjectItemKind::Sound, 0.0);
+            });
+            out.textures_delta.clear();
+        };
+        show(&mut preview, &mut studio);
+        assert!(matches!(preview.loaded, Some(Ok(Media::Sound(_)))));
+        studio.loop_drafts.get_mut(rel).unwrap().edit(0, 1, false);
+
+        preview.leave();
+        let bytes = fs::read(root.join(rel)).unwrap();
+        sparse_track(root, rel, TRACK_LIMIT + 1);
+        show(&mut preview, &mut studio);
+        assert_eq!(
+            preview
+                .loaded
+                .as_ref()
+                .and_then(|l| l.as_ref().err())
+                .map(String::as_str),
+            Some("sounds/bell.wav exceeds the 67108864-byte sprite import limit")
+        );
+        let held = &studio.loop_drafts[rel];
+        assert!(
+            held.dirty() && held.range == [1, 4],
+            "the unsaved loop stays"
+        );
+        assert_eq!(fs::metadata(root.join(rel)).unwrap().len(), TRACK_LIMIT + 1);
+        assert_eq!(fs::read_to_string(&side).unwrap(), good, "nothing written");
+
+        preview.leave();
+        fs::write(root.join(rel), bytes).unwrap();
+        show(&mut preview, &mut studio);
+        assert!(matches!(preview.loaded, Some(Ok(Media::Sound(_)))));
+        let held = studio.loop_drafts.get_mut(rel).unwrap();
+        assert_eq!(held.range, [1, 4], "reopened with the held loop");
+        held.save().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&side).unwrap()).unwrap();
+        assert_eq!(saved["loop_start_samples"], 1);
     }
 }
