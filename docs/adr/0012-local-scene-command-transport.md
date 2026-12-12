@@ -37,6 +37,12 @@ For `transaction_apply`, first submit a preview using the current revision and t
 
 `undo`, `redo` and `scene_save` take `expected_revision`. `history_list` shows undo/redo counts and the last 128 session actions. The actor label comes from the connected client's self-reported name. Launching the process grants permission. The host accepts up to 1 MiB per input frame, scenes up to 32 MiB on disk, and 256 edits per transaction.
 
+`sound_loop` is Studio's loop tab over MCP, through the same code (`engine_sprite::project::sound_loop`).
+- **Read:** `read` returns a project track's loop in sample frames, its frame count, sample rate and channels, and the revision of its `<track>.meta.json`.
+- **Write:** `set` writes a loop against that revision, keeping the sidecar's other keys and replacing a loop in seconds with one in frames. `undo` takes back this session's sets, newest first, and removes a sidecar a set created.
+- **Refusals:** the track and sidecar are read with export's limits and refusals, in the loop tab's words. A loop must be positive and inside the track. A refusal writes nothing.
+- **Permission:** `read` and any `dry_run` need read permission; `set` and `undo` need `--write`.
+
 ## Remaining work
 
 Revision counters, retries, audit and undo currently live for one host process. Opening a saved scene in a separate Studio process loads its document data. Live cross-client undo needs a shared running Studio session. Persistent event cursors, the remaining project-document commands, game-specific default registries in packaged clients, durable audit and the wider client compatibility matrix remain open. See the [roadmap](../../TODO.md).
