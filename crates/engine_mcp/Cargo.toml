@@ -21,7 +21,7 @@ engine_debug.workspace = true
 engine_destruction.workspace = true
 engine_destruction_2d = { workspace = true, features = ["ecs", "art-files"] }
 engine_ecs.workspace = true
-engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import", "destruction"] }
+engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import", "destruction", "sound-loop"] }
 engine_ui = { workspace = true, features=["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }
 engine_playtest = { version = "0.1.0", path = "../engine_playtest" }

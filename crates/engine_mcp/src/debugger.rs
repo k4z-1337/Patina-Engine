@@ -65,7 +65,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "debug_session",
-            description: "Control an isolated fixed-tick debugger session (start, freeze, resume, step, hit a destructible, step_until, scrub rolling replay, inspect ECS/events, capture annotated frame, stop) without mutating the authored scene. capture returns a deterministic CPU schematic of tiles, colliders and entities (capture_mode cpu_schematic_2d), not GPU-rendered pixels.",
+            description: "Control an isolated fixed-tick debugger session without mutating the authored scene; hit strikes a destructible. capture returns a deterministic CPU schematic of tiles, colliders and entities (capture_mode cpu_schematic_2d), not GPU-rendered pixels.",
             access: Access::Execute,
             input: json!({
                 "type": "object",

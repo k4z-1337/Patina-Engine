@@ -161,6 +161,7 @@ pub struct Session {
     debugger: crate::debugger::DebuggerState,
     materials: crate::material::Materials,
     sprites: crate::sprite::Sprites,
+    loops: crate::sound_loop::Loops,
     retries: VecDeque<Retry>,
     import_checks: engine_sprite::project_checks::ImportChecks,
     files: engine_scene::project_files::ProjectExplorerState,
@@ -247,6 +248,7 @@ impl Session {
             ai: Default::default(),
             debugger: Default::default(),
             materials: Default::default(),
+            loops: Default::default(),
             sprites: Default::default(),
             retries: VecDeque::new(),
             import_checks: Default::default(),
@@ -478,6 +480,14 @@ impl Session {
             let mut drafts = self.materials.unsaved();
             drafts.extend(self.sprites.unsaved());
             return Ok(json!({ "drafts": drafts }));
+        }
+        if name == "sound_loop" {
+            let writable = self.writable();
+            let (result, label) = self.loops.call(&self.root, args, writable)?;
+            if let Some(label) = label {
+                self.record(name, &label);
+            }
+            return Ok(result);
         }
         if name.starts_with("material_") {
             let writable = self.writable();

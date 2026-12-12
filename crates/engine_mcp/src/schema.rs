@@ -142,13 +142,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export_targets",
-            description: "List all game export targets (web, windows, macos, linux) and report which targets can be built on this host OS.",
+            description: "List the export targets (web, windows, macos, linux) and which this host OS can build.",
             access: Access::Read,
             input: none.clone(),
         },
         Tool {
             name: "scene_export",
-            description: "Export the current authored scene and validated project assets as a standalone build for web, linux, windows or macos (native targets build on their matching host OS). dry_run checks the export and returns its plan without writing; it works in read-only sessions.",
+            description: "Export the current authored scene and validated project assets as a standalone build for web, linux, windows or macos. dry_run checks the export and returns its plan without writing; it works in read-only sessions.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({
@@ -161,7 +161,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export_web",
-            description: "Alias for scene_export with target=\"web\": write the current authored sprite/tilemap scene and its validated project assets to a standalone, playable web directory.",
+            description: "Alias for scene_export with target=\"web\".",
             access: Access::Write,
             input: revision.clone(),
         },
@@ -179,7 +179,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_files",
-            description: "List the project's files as Studio's Files panel does (path, kind, folder, missing), the scan notes for what the project scan skipped (links, special files, oversized prefabs) and the next Undo File Action. Paged by path.",
+            description: "List the project's files as Studio's Files panel does (path, kind, folder, missing), the scan notes for what the project scan skipped and the next Undo File Action. Paged by path.",
             access: Access::Read,
             input: object(
                 json!({"after":string(),"limit":{"type":"integer","minimum":1,"maximum":512}}),
@@ -197,7 +197,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_validate",
-            description: "List the scene's problems exactly as Studio's Problems panel does: built-in and starter checks (missing prefabs, missing or uncompilable scripts, unregistered components, map bounds, Player Spawn, patrols) and project asset checks (broken imported sprites and tilemaps, missing files and LDtk sprite PNGs). Validates the open scene including unsaved edits.",
+            description: "List the scene's problems exactly as Studio's Problems panel does: built-in, starter and project asset checks. Validates the open scene including unsaved edits.",
             access: Access::Read,
             input: none.clone(),
         },
@@ -311,5 +311,6 @@ pub fn tools() -> Vec<Tool> {
     tools.extend(crate::destruction::tools());
     tools.extend(crate::material::tools());
     tools.extend(crate::sprite::tools());
+    tools.extend(crate::sound_loop::tools());
     tools
 }

@@ -17,6 +17,7 @@ mod project;
 mod protocol;
 mod schema;
 mod session;
+mod sound_loop;
 mod sprite;
 mod timeline;
 mod validate;
