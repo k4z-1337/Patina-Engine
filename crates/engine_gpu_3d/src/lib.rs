@@ -81,8 +81,8 @@ pub use culling::{
 pub use debris3d::{
     DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d, DebrisDrawBucket3d,
     DebrisMaterialEntry3d, DebrisPrepareReport3d, MAX_DEBRIS_BUCKETS_3D, MAX_DEBRIS_CHUNKS_3D,
-    MAX_DEBRIS_MATERIAL_SLOTS_3D, generate_fractured_chunk_lod0, generate_fractured_chunk_lod1,
-    generate_reference_collapse_chunks,
+    MAX_DEBRIS_MATERIAL_SLOTS_3D, PieceKey, generate_fractured_chunk_lod0,
+    generate_fractured_chunk_lod1, generate_reference_collapse_chunks,
 };
 pub use debug_lines::{
     DEBUG_LINES_WGSL, DebugLine3d, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
@@ -148,8 +148,8 @@ pub use renderer3d::{
     FORWARD_PLUS_STORAGE_WGSL, FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d,
     HdrBloom3dFeature, InstanceGpu3d, InstancedBatch3d, MAX_OBJECTS_3D, Material3d,
     MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d, ObjectTable3d, ObjectUniform3d,
-    PostFx3dSettings, Renderer3d, Renderer3dConfig, Scene3d, ShadingStyle3d,
-    ShadowCascadeUniform3d, SKY_WGSL, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
+    PostFx3dSettings, Renderer3d, Renderer3dConfig, SKY_WGSL, Scene3d, ShadingStyle3d,
+    ShadowCascadeUniform3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
     cross_width_golden_digest,
 };
 pub use selection3d::{

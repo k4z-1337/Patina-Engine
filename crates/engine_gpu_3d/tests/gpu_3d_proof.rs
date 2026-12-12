@@ -25,24 +25,21 @@ use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, Billboard3d, BillboardBlend3d,
     BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, ColorLut3d,
     ColorLutPreset3d, CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, DebugLines3d,
-    DebugView3d,
-    Decal3d, DecalBatch3d, DecalBlend3d, DecalShape3d, DirectionalLight3d, DrawItem3d, FabrikIk3d,
-    Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput,
-    GlbSceneNodeInput, HIZ_TOTAL_TEXELS, Heightfield3d, HiZPyramid3d, IndirectBatch3d,
-    InstancedBatch3d, Joint3d, JointTransform3d, Material3d,
-    MaterialTexturesHandle3d, MeshCollider3d, MeshData3d, MeshHandle3d, MeshInstance3d,
-    MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d, ParticleEmitter3dConfig,
-    ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d, PostFx3dSettings,
-    PrefilteredEnvMap3d, ProbeCapture3dConfig, Renderer3d,
-    Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
-    SkinPalette3d, SpotLight3d, TerrainChunkConfig3d, TonemapMode, TrailPoint3d, TwoBoneIk3d,
-    Vertex3d, WaterPlane3d, assign_clusters_cpu, cull_objects_cpu, cull_objects_with_hiz_cpu,
-    encode_glb_scene,
-    encode_glb_with_morph_targets, encode_glb_with_textures, generate_articulated_pillar,
-    generate_box, generate_brushed_stone_textures, generate_ground_plane,
-    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
-    pick_scene_3d, pick_scene_all_3d, solve_fabrik_ik, solve_two_bone_ik,
-    world_bounding_sphere_from_model,
+    DebugView3d, Decal3d, DecalBatch3d, DecalBlend3d, DecalShape3d, DirectionalLight3d, DrawItem3d,
+    FabrikIk3d, Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput,
+    HIZ_TOTAL_TEXELS, Heightfield3d, HiZPyramid3d, IndirectBatch3d, InstancedBatch3d, Joint3d,
+    JointTransform3d, Material3d, MaterialTexturesHandle3d, MeshCollider3d, MeshData3d,
+    MeshHandle3d, MeshInstance3d, MorphClip3d, MorphMesh3d, MorphTarget3d, MorphWeightKeyframe3d,
+    ParticleEmitter3dConfig, ParticlePool3d, PickTarget3d, PointLight3d, PointLightGpu3d,
+    PostFx3dSettings, PrefilteredEnvMap3d, ProbeCapture3dConfig, Renderer3d, Renderer3dConfig,
+    RibbonTrail3d, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d, SkinPalette3d,
+    SpotLight3d, TerrainChunkConfig3d, TonemapMode, TrailPoint3d, TwoBoneIk3d, Vertex3d,
+    WaterPlane3d, assign_clusters_cpu, cull_objects_cpu, cull_objects_with_hiz_cpu,
+    encode_glb_scene, encode_glb_with_morph_targets, encode_glb_with_textures,
+    generate_articulated_pillar, generate_box, generate_brushed_stone_textures,
+    generate_ground_plane, generate_painted_cel_textures, generate_riveted_metal_textures,
+    generate_uv_sphere, parse_glb, pick_scene_3d, pick_scene_all_3d, solve_fabrik_ik,
+    solve_two_bone_ik, world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -3882,7 +3879,9 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
         .render_frame(&mut gpu, &scene_plain_origin, None)
         .unwrap();
 
-    let rgba_hiz = gpu.readback_rgba8(renderer_hiz.ldr_output_texture()).unwrap();
+    let rgba_hiz = gpu
+        .readback_rgba8(renderer_hiz.ldr_output_texture())
+        .unwrap();
     let rgba_plain = gpu
         .readback_rgba8(renderer_plain.ldr_output_texture())
         .unwrap();
@@ -3902,7 +3901,9 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
         .as_chunks::<4>()
         .0
         .iter()
-        .filter(|px| px[1] > 140 && px[1] > px[0].saturating_add(50) && px[1] > px[2].saturating_add(40))
+        .filter(|px| {
+            px[1] > 140 && px[1] > px[0].saturating_add(50) && px[1] > px[2].saturating_add(40)
+        })
         .count();
     let crimson_px = rgba_hiz
         .as_chunks::<4>()
@@ -4046,7 +4047,9 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
         renderer_hiz
             .render_frame(&mut gpu, &scene_hiz_far, None)
             .unwrap();
-        let rgba_far = gpu.readback_rgba8(renderer_hiz.ldr_output_texture()).unwrap();
+        let rgba_far = gpu
+            .readback_rgba8(renderer_hiz.ldr_output_texture())
+            .unwrap();
         let far_px_diff = rgba_hiz
             .iter()
             .zip(rgba_far.iter())
@@ -4337,7 +4340,9 @@ fn live_3d_projected_decals_conform_to_geometry_walls_fade_resize_and_100km() {
     renderer.render_frame(&mut gpu, &inside_base, None).unwrap();
     let inside_base_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     let inside_decal = build_scene([0.0, 0.0, 0.0], true, true);
-    renderer.render_frame(&mut gpu, &inside_decal, None).unwrap();
+    renderer
+        .render_frame(&mut gpu, &inside_decal, None)
+        .unwrap();
     let inside_decal_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     let inside_cyan_px = inside_base_rgba
         .as_chunks::<4>()
@@ -4858,31 +4863,32 @@ fn live_3d_procedural_atmospheric_sky_clouds_stars_and_probe_ibl() {
 
     // 4. Automatic Live 360° Reflection Probe + Chrome Sphere IBL integration.
     let chrome_mat = Material3d::pbr([0.96, 0.96, 0.96], 1.0, 0.06);
-    let build_chrome_scene = |offset: [f64; 3], sky_atmo: engine_gpu_3d::SkyAtmosphere3d| -> Scene3d {
-        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
-        Scene3d {
-            camera: Camera3d {
-                position_world: shift([0.0, 1.5, 3.6]),
-                target_world: shift([0.0, 1.5, 0.0]),
-                up: [0.0, 1.0, 0.0],
-                fov_y_radians: 45.0_f32.to_radians(),
-                near: 0.1,
-                far: 200.0,
-            },
-            sun: sky_atmo.matching_sun_light(),
-            sky_atmosphere: sky_atmo,
-            items: vec![DrawItem3d {
-                mesh: sphere_mesh,
-                position_world: shift([0.0, 1.5, 0.0]),
-                rotation_y_radians: 0.0,
-                scale: [1.0, 1.0, 1.0],
-                material: chrome_mat,
-                casts_shadow: false,
-                skin_joint_base: None,
-            }],
-            ..Scene3d::default()
-        }
-    };
+    let build_chrome_scene =
+        |offset: [f64; 3], sky_atmo: engine_gpu_3d::SkyAtmosphere3d| -> Scene3d {
+            let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+            Scene3d {
+                camera: Camera3d {
+                    position_world: shift([0.0, 1.5, 3.6]),
+                    target_world: shift([0.0, 1.5, 0.0]),
+                    up: [0.0, 1.0, 0.0],
+                    fov_y_radians: 45.0_f32.to_radians(),
+                    near: 0.1,
+                    far: 200.0,
+                },
+                sun: sky_atmo.matching_sun_light(),
+                sky_atmosphere: sky_atmo,
+                items: vec![DrawItem3d {
+                    mesh: sphere_mesh,
+                    position_world: shift([0.0, 1.5, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: chrome_mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                }],
+                ..Scene3d::default()
+            }
+        };
 
     let sample_center_rgb = |rgba: &[u8]| -> [u32; 3] {
         let mut r_sum = 0u64;
@@ -5017,7 +5023,11 @@ fn live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km() {
         .upload_mesh(&mut gpu, "vol_back_wall", &generate_box([16.0, 2.5, 0.35]))
         .expect("upload back wall");
     let canopy_mesh = renderer
-        .upload_mesh(&mut gpu, "vol_left_canopy", &generate_box([6.0, 0.35, 11.0]))
+        .upload_mesh(
+            &mut gpu,
+            "vol_left_canopy",
+            &generate_box([6.0, 0.35, 11.0]),
+        )
         .expect("upload left canopy");
     let floor_mesh = renderer
         .upload_mesh(&mut gpu, "vol_floor", &generate_ground_plane(32.0, 32.0))
@@ -5025,83 +5035,82 @@ fn live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km() {
 
     let dark_slate = Material3d::pbr([0.04, 0.045, 0.055], 0.0, 0.92);
 
-    let build_scene =
-        |offset: [f64; 3], vol_enabled: bool, sun_dir: [f32; 3]| -> Scene3d {
-            let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
-            let mut vol = engine_gpu_3d::VolumetricLight3dSettings::golden_shafts();
-            vol.enabled = vol_enabled;
-            vol.density = 0.055;
-            vol.intensity = 0.45;
-            vol.anisotropy = 0.72;
-            vol.max_distance = 32.0;
-            vol.height_base_world = offset[1];
-            vol.height_falloff = 0.02;
-            vol.ambient_scatter = 0.005;
-            vol.sample_count = 24;
+    let build_scene = |offset: [f64; 3], vol_enabled: bool, sun_dir: [f32; 3]| -> Scene3d {
+        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        let mut vol = engine_gpu_3d::VolumetricLight3dSettings::golden_shafts();
+        vol.enabled = vol_enabled;
+        vol.density = 0.055;
+        vol.intensity = 0.45;
+        vol.anisotropy = 0.72;
+        vol.max_distance = 32.0;
+        vol.height_base_world = offset[1];
+        vol.height_falloff = 0.02;
+        vol.ambient_scatter = 0.005;
+        vol.sample_count = 24;
 
-            let sun = DirectionalLight3d {
-                direction_to_light: sun_dir,
-                color: [1.0, 0.90, 0.72],
-                intensity: 2.0,
-                shadow_extent: 16.0,
-                shadow_far_extent: 36.0,
-                csm_split_distance: 24.0,
-                csm_max_distance: 60.0,
-                shadow_distance: 28.0,
-                shadow_focus_world: shift([0.0, 2.0, 0.0]),
-                stabilize_texels: true,
-            };
-
-            Scene3d {
-                camera: Camera3d {
-                    position_world: shift([0.0, 2.2, 9.0]),
-                    target_world: shift([0.0, 2.2, -2.0]),
-                    up: [0.0, 1.0, 0.0],
-                    fov_y_radians: 50.0_f32.to_radians(),
-                    near: 0.2,
-                    far: 80.0,
-                },
-                sun,
-                sky_horizon: [0.08, 0.10, 0.14],
-                sky_zenith: [0.03, 0.04, 0.07],
-                ground_ambient: [0.02, 0.02, 0.03],
-                bloom_threshold: 1.0,
-                bloom_intensity: 0.25,
-                volumetric_light: vol,
-                items: vec![
-                    DrawItem3d {
-                        mesh: floor_mesh,
-                        position_world: shift([0.0, 0.0, 0.0]),
-                        rotation_y_radians: 0.0,
-                        scale: [1.0, 1.0, 1.0],
-                        material: dark_slate,
-                        casts_shadow: true,
-                        skin_joint_base: None,
-                    },
-                    DrawItem3d {
-                        mesh: back_wall_mesh,
-                        position_world: shift([0.0, 2.5, -10.0]),
-                        rotation_y_radians: 0.0,
-                        scale: [1.0, 1.0, 1.0],
-                        material: dark_slate,
-                        casts_shadow: true,
-                        skin_joint_base: None,
-                    },
-                    // Overhead canopy spanning ONLY the LEFT half (x=-12.2..-0.2, y=4.05..4.75, z=-11..+11):
-                    // shadows 100% of the left air column while leaving the symmetric right air column sunlit.
-                    DrawItem3d {
-                        mesh: canopy_mesh,
-                        position_world: shift([-6.2, 4.4, 0.0]),
-                        rotation_y_radians: 0.0,
-                        scale: [1.0, 1.0, 1.0],
-                        material: dark_slate,
-                        casts_shadow: true,
-                        skin_joint_base: None,
-                    },
-                ],
-                ..Scene3d::default()
-            }
+        let sun = DirectionalLight3d {
+            direction_to_light: sun_dir,
+            color: [1.0, 0.90, 0.72],
+            intensity: 2.0,
+            shadow_extent: 16.0,
+            shadow_far_extent: 36.0,
+            csm_split_distance: 24.0,
+            csm_max_distance: 60.0,
+            shadow_distance: 28.0,
+            shadow_focus_world: shift([0.0, 2.0, 0.0]),
+            stabilize_texels: true,
         };
+
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, 2.2, 9.0]),
+                target_world: shift([0.0, 2.2, -2.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 50.0_f32.to_radians(),
+                near: 0.2,
+                far: 80.0,
+            },
+            sun,
+            sky_horizon: [0.08, 0.10, 0.14],
+            sky_zenith: [0.03, 0.04, 0.07],
+            ground_ambient: [0.02, 0.02, 0.03],
+            bloom_threshold: 1.0,
+            bloom_intensity: 0.25,
+            volumetric_light: vol,
+            items: vec![
+                DrawItem3d {
+                    mesh: floor_mesh,
+                    position_world: shift([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: dark_slate,
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: back_wall_mesh,
+                    position_world: shift([0.0, 2.5, -10.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: dark_slate,
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                // Overhead canopy spanning ONLY the LEFT half (x=-12.2..-0.2, y=4.05..4.75, z=-11..+11):
+                // shadows 100% of the left air column while leaving the symmetric right air column sunlit.
+                DrawItem3d {
+                    mesh: canopy_mesh,
+                    position_world: shift([-6.2, 4.4, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: dark_slate,
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
 
     let pixel_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
         let idx = usize::try_from((y * w + x) * 4).expect("pixel index");
@@ -5278,7 +5287,11 @@ fn live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km() {
     .expect("create Renderer3d");
 
     let near_box = renderer
-        .upload_mesh(&mut gpu, "dof_near_pillar", &generate_box([0.52, 1.3, 0.45]))
+        .upload_mesh(
+            &mut gpu,
+            "dof_near_pillar",
+            &generate_box([0.52, 1.3, 0.45]),
+        )
         .expect("upload near box");
     let mid_box = renderer
         .upload_mesh(&mut gpu, "dof_mid_pillar", &generate_box([0.92, 2.3, 0.6]))
@@ -5370,32 +5383,37 @@ fn live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km() {
 
     // 1. Cinema Bokeh Depth-of-Field focused tightly on the center pillar (8.0 m ± 1.4 m).
     let dof_cfg = engine_gpu_3d::DepthOfField3dSettings::cinematic(8.0, 1.4, 6.5);
-    let dof_scene = build_scene([0.0, 0.0, 0.0], dof_cfg, engine_gpu_3d::Fxaa3dSettings::default());
+    let dof_scene = build_scene(
+        [0.0, 0.0, 0.0],
+        dof_cfg,
+        engine_gpu_3d::Fxaa3dSettings::default(),
+    );
     let (stats_dof, _) = renderer
         .render_frame(&mut gpu, &dof_scene, None)
         .expect("render dof");
     assert!(stats_dof.dof_enabled && !stats_dof.fxaa_enabled);
     let rgba_dof = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
 
-    let count_diff_rect = |a: &[u8], b: &[u8], x0: u32, x1: u32, y0: u32, y1: u32, thresh: u8| -> (u32, u8) {
-        let mut changed = 0u32;
-        let mut max_d = 0u8;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let pa = pixel_at(a, x, y);
-                let pb = pixel_at(b, x, y);
-                let d = pa[0]
-                    .abs_diff(pb[0])
-                    .max(pa[1].abs_diff(pb[1]))
-                    .max(pa[2].abs_diff(pb[2]));
-                max_d = max_d.max(d);
-                if d >= thresh {
-                    changed = changed.saturating_add(1);
+    let count_diff_rect =
+        |a: &[u8], b: &[u8], x0: u32, x1: u32, y0: u32, y1: u32, thresh: u8| -> (u32, u8) {
+            let mut changed = 0u32;
+            let mut max_d = 0u8;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let pa = pixel_at(a, x, y);
+                    let pb = pixel_at(b, x, y);
+                    let d = pa[0]
+                        .abs_diff(pb[0])
+                        .max(pa[1].abs_diff(pb[1]))
+                        .max(pa[2].abs_diff(pb[2]));
+                    max_d = max_d.max(d);
+                    if d >= thresh {
+                        changed = changed.saturating_add(1);
+                    }
                 }
             }
-        }
-        (changed, max_d)
-    };
+            (changed, max_d)
+        };
 
     // Near foreground pillar (left screen column x=35..105, y=45..135) must blur heavily!
     let (near_blur_px, _) = count_diff_rect(&rgba_off, &rgba_dof, 35, 105, 45, 135, 16);
@@ -5528,14 +5546,8 @@ fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
     .expect("create Renderer3d");
 
     // Gentle rolling dirt heightfield meadow anchored at (-8, 0, -8) spanning 16x16 m.
-    let terrain0 = Heightfield3d::generate_procedural_hills(
-        17,
-        17,
-        1.0,
-        [-8.0, 0.0, -8.0],
-        1.1,
-        1337,
-    );
+    let terrain0 =
+        Heightfield3d::generate_procedural_hills(17, 17, 1.0, [-8.0, 0.0, -8.0], 1.1, 1337);
     let terrain_mesh = renderer
         .upload_mesh(
             &mut gpu,
@@ -5544,7 +5556,11 @@ fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
         )
         .expect("upload meadow terrain");
     let canopy_mesh = renderer
-        .upload_mesh(&mut gpu, "foliage_shadow_canopy", &generate_box([2.2, 0.3, 2.2]))
+        .upload_mesh(
+            &mut gpu,
+            "foliage_shadow_canopy",
+            &generate_box([2.2, 0.3, 2.2]),
+        )
         .expect("upload shadow canopy");
 
     let dirt_mat = Material3d::pbr([0.34, 0.21, 0.12], 0.0, 0.92);
@@ -5569,80 +5585,77 @@ fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
         base_field.instances.len()
     );
 
-    let build_scene = |offset: [f64; 3],
-                       time_secs: f32,
-                       trample: bool,
-                       with_shadow_canopy: bool|
-     -> Scene3d {
-        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
-        let mut field = base_field.clone();
-        field.origin_world = shift(field.origin_world);
-        for inst in &mut field.instances {
-            inst.position_world = shift(inst.position_world);
-        }
-        field.wind_strength = 0.48;
-        field.wind_speed = 2.6;
-        field.time_secs = time_secs;
-        field.root_color = [0.05, 0.28, 0.06];
-        field.tip_color = [0.24, 0.82, 0.16];
-        field.subsurface_strength = 0.75;
-        if trample {
-            field.trample_world = Some(shift([0.0, center_y0, 0.0]));
-            field.trample_radius = 2.8;
-            field.trample_strength = 1.6;
-        }
+    let build_scene =
+        |offset: [f64; 3], time_secs: f32, trample: bool, with_shadow_canopy: bool| -> Scene3d {
+            let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+            let mut field = base_field.clone();
+            field.origin_world = shift(field.origin_world);
+            for inst in &mut field.instances {
+                inst.position_world = shift(inst.position_world);
+            }
+            field.wind_strength = 0.48;
+            field.wind_speed = 2.6;
+            field.time_secs = time_secs;
+            field.root_color = [0.05, 0.28, 0.06];
+            field.tip_color = [0.24, 0.82, 0.16];
+            field.subsurface_strength = 0.75;
+            if trample {
+                field.trample_world = Some(shift([0.0, center_y0, 0.0]));
+                field.trample_radius = 2.8;
+                field.trample_strength = 1.6;
+            }
 
-        let mut items = vec![DrawItem3d {
-            mesh: terrain_mesh,
-            position_world: shift([-8.0, 0.0, -8.0]),
-            rotation_y_radians: 0.0,
-            scale: [1.0, 1.0, 1.0],
-            material: dirt_mat,
-            casts_shadow: false,
-            skin_joint_base: None,
-        }];
-        if with_shadow_canopy {
-            // Suspended directly above the meadow center along the sun vector to cast a crisp CSM shadow onto grass!
-            items.push(DrawItem3d {
-                mesh: canopy_mesh,
-                position_world: shift([0.8, center_y0 + 3.8, -0.6]),
+            let mut items = vec![DrawItem3d {
+                mesh: terrain_mesh,
+                position_world: shift([-8.0, 0.0, -8.0]),
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
-                material: stone_mat,
-                casts_shadow: true,
+                material: dirt_mat,
+                casts_shadow: false,
                 skin_joint_base: None,
-            });
-        }
+            }];
+            if with_shadow_canopy {
+                // Suspended directly above the meadow center along the sun vector to cast a crisp CSM shadow onto grass!
+                items.push(DrawItem3d {
+                    mesh: canopy_mesh,
+                    position_world: shift([0.8, center_y0 + 3.8, -0.6]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: stone_mat,
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                });
+            }
 
-        Scene3d {
-            camera: Camera3d {
-                position_world: shift([0.0, center_y0 + 3.4, 7.2]),
-                target_world: shift([0.0, center_y0 + 0.4, -0.5]),
-                up: [0.0, 1.0, 0.0],
-                fov_y_radians: 48.0_f32.to_radians(),
-                near: 0.2,
-                far: 120.0,
-            },
-            sun: DirectionalLight3d {
-                direction_to_light: [0.25, 0.94, -0.22],
-                color: [1.0, 0.96, 0.86],
-                intensity: 3.0,
-                shadow_extent: 12.0,
-                shadow_far_extent: 28.0,
-                csm_split_distance: 20.0,
-                csm_max_distance: 55.0,
-                shadow_distance: 22.0,
-                shadow_focus_world: shift([0.0, center_y0, 0.0]),
-                stabilize_texels: false,
-            },
-            sky_horizon: [0.46, 0.68, 0.94],
-            sky_zenith: [0.10, 0.26, 0.62],
-            ground_ambient: [0.08, 0.12, 0.08],
-            foliage_fields: vec![field],
-            items,
-            ..Scene3d::default()
-        }
-    };
+            Scene3d {
+                camera: Camera3d {
+                    position_world: shift([0.0, center_y0 + 3.4, 7.2]),
+                    target_world: shift([0.0, center_y0 + 0.4, -0.5]),
+                    up: [0.0, 1.0, 0.0],
+                    fov_y_radians: 48.0_f32.to_radians(),
+                    near: 0.2,
+                    far: 120.0,
+                },
+                sun: DirectionalLight3d {
+                    direction_to_light: [0.25, 0.94, -0.22],
+                    color: [1.0, 0.96, 0.86],
+                    intensity: 3.0,
+                    shadow_extent: 12.0,
+                    shadow_far_extent: 28.0,
+                    csm_split_distance: 20.0,
+                    csm_max_distance: 55.0,
+                    shadow_distance: 22.0,
+                    shadow_focus_world: shift([0.0, center_y0, 0.0]),
+                    stabilize_texels: false,
+                },
+                sky_horizon: [0.46, 0.68, 0.94],
+                sky_zenith: [0.10, 0.26, 0.62],
+                ground_ambient: [0.08, 0.12, 0.08],
+                foliage_fields: vec![field],
+                items,
+                ..Scene3d::default()
+            }
+        };
 
     let pixel_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
         let idx = usize::try_from((y * w + x) * 4).expect("pixel index");
@@ -5760,9 +5773,13 @@ fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
 
     // 6. Live viewport resize roundtrip keeps foliage exact with zero reallocations or leaks!
     renderer.resize(&mut gpu, 240, 136).unwrap();
-    renderer.render_frame(&mut gpu, &scene_orig_full, None).unwrap();
+    renderer
+        .render_frame(&mut gpu, &scene_orig_full, None)
+        .unwrap();
     renderer.resize(&mut gpu, w, h).unwrap();
-    renderer.render_frame(&mut gpu, &scene_orig_full, None).unwrap();
+    renderer
+        .render_frame(&mut gpu, &scene_orig_full, None)
+        .unwrap();
     let rgba_after_resize = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     let max_resize_diff = rgba_orig_full
         .iter()
@@ -6275,7 +6292,8 @@ fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
             let exp = (cpu[c].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
             max_gpu_vs_cpu_err = max_gpu_vs_cpu_err.max(swap_px[c].abs_diff(exp));
         }
-        if base_px[2] > base_px[0].saturating_add(50) && swap_px[0] > swap_px[2].saturating_add(45) {
+        if base_px[2] > base_px[0].saturating_add(50) && swap_px[0] > swap_px[2].saturating_add(45)
+        {
             swapped_sky_px = swapped_sky_px.saturating_add(1);
         }
     }
@@ -6344,9 +6362,13 @@ fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
 
     // Live resize roundtrip preserves active TealOrange LUT bit-identically!
     renderer.resize(&mut gpu, 240, 136).unwrap();
-    renderer.render_frame(&mut gpu, &build_scene(1.0), None).unwrap();
+    renderer
+        .render_frame(&mut gpu, &build_scene(1.0), None)
+        .unwrap();
     renderer.resize(&mut gpu, w, h).unwrap();
-    renderer.render_frame(&mut gpu, &build_scene(1.0), None).unwrap();
+    renderer
+        .render_frame(&mut gpu, &build_scene(1.0), None)
+        .unwrap();
     let rgba_to_resized = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     assert_eq!(
         rgba_to, rgba_to_resized,
@@ -6366,9 +6388,7 @@ fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
     );
 
     // 6. clear_color_lut resets back to exact identity!
-    renderer
-        .clear_color_lut(&mut gpu)
-        .expect("clear color LUT");
+    renderer.clear_color_lut(&mut gpu).expect("clear color LUT");
     renderer
         .render_frame(&mut gpu, &build_scene(1.0), None)
         .expect("render after clear_color_lut");
@@ -6739,9 +6759,13 @@ fn live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km()
             .project_world_to_screen(world_pt, vw, vh)
             .expect("target point must project inside viewport");
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let px = proj[0].round().clamp(0.0, f32::from(u16::try_from(vw - 1).unwrap_or(0))) as u32;
+        let px = proj[0]
+            .round()
+            .clamp(0.0, f32::from(u16::try_from(vw - 1).unwrap_or(0))) as u32;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let py = proj[1].round().clamp(0.0, f32::from(u16::try_from(vh - 1).unwrap_or(0))) as u32;
+        let py = proj[1]
+            .round()
+            .clamp(0.0, f32::from(u16::try_from(vh - 1).unwrap_or(0))) as u32;
         (px, py)
     };
 
@@ -7123,7 +7147,11 @@ fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
     .expect("create Renderer3d for PBR clearcoat/triplanar/subsurface proof");
 
     let sphere_mesh = renderer
-        .upload_mesh(&mut gpu, "pbr_ext_sphere", &generate_uv_sphere(1.05, 32, 24))
+        .upload_mesh(
+            &mut gpu,
+            "pbr_ext_sphere",
+            &generate_uv_sphere(1.05, 32, 24),
+        )
         .unwrap();
 
     // Build a cube whose UVs are ALL collapsed to [0.0, 0.0] (worst-case sheer cliff / procedural mesh!)
@@ -7184,47 +7212,57 @@ fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
     };
 
     // --- PART 1: Physically-Based Clearcoat (glossy lacquer over rough dark-crimson base) ---
-    let build_clearcoat_scene = |offset: [f64; 3], clearcoat: f32, debug_view: DebugView3d| -> Scene3d {
-        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
-        let mat = Material3d::pbr([0.08, 0.03, 0.03], 0.0, 0.90).with_clearcoat(clearcoat, 0.12);
-        Scene3d {
-            camera: Camera3d {
-                position_world: shift([0.0, 0.4, 4.2]),
-                target_world: shift([0.0, 0.0, 0.0]),
-                up: [0.0, 1.0, 0.0],
-                fov_y_radians: 42.0_f32.to_radians(),
-                near: 0.1,
-                far: 50.0,
-            },
-            sun: DirectionalLight3d {
-                direction_to_light: [0.25, 0.55, 0.80],
-                color: [1.0, 0.98, 0.95],
-                intensity: 3.4,
-                ..DirectionalLight3d::default()
-            },
-            sky_horizon: [0.55, 0.72, 0.95],
-            sky_zenith: [0.15, 0.35, 0.78],
-            ground_ambient: [0.08, 0.09, 0.12],
-            debug_view,
-            items: vec![DrawItem3d {
-                mesh: sphere_mesh,
-                position_world: shift([0.0, 0.0, 0.0]),
-                rotation_y_radians: 0.0,
-                scale: [1.0, 1.0, 1.0],
-                material: mat,
-                casts_shadow: false,
-                skin_joint_base: None,
-            }],
-            ..Scene3d::default()
-        }
-    };
+    let build_clearcoat_scene =
+        |offset: [f64; 3], clearcoat: f32, debug_view: DebugView3d| -> Scene3d {
+            let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+            let mat =
+                Material3d::pbr([0.08, 0.03, 0.03], 0.0, 0.90).with_clearcoat(clearcoat, 0.12);
+            Scene3d {
+                camera: Camera3d {
+                    position_world: shift([0.0, 0.4, 4.2]),
+                    target_world: shift([0.0, 0.0, 0.0]),
+                    up: [0.0, 1.0, 0.0],
+                    fov_y_radians: 42.0_f32.to_radians(),
+                    near: 0.1,
+                    far: 50.0,
+                },
+                sun: DirectionalLight3d {
+                    direction_to_light: [0.25, 0.55, 0.80],
+                    color: [1.0, 0.98, 0.95],
+                    intensity: 3.4,
+                    ..DirectionalLight3d::default()
+                },
+                sky_horizon: [0.55, 0.72, 0.95],
+                sky_zenith: [0.15, 0.35, 0.78],
+                ground_ambient: [0.08, 0.09, 0.12],
+                debug_view,
+                items: vec![DrawItem3d {
+                    mesh: sphere_mesh,
+                    position_world: shift([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                }],
+                ..Scene3d::default()
+            }
+        };
 
     renderer
-        .render_frame(&mut gpu, &build_clearcoat_scene([0.0; 3], 0.0, DebugView3d::Lit), None)
+        .render_frame(
+            &mut gpu,
+            &build_clearcoat_scene([0.0; 3], 0.0, DebugView3d::Lit),
+            None,
+        )
         .unwrap();
     let rgba_matte = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     renderer
-        .render_frame(&mut gpu, &build_clearcoat_scene([0.0; 3], 1.0, DebugView3d::Lit), None)
+        .render_frame(
+            &mut gpu,
+            &build_clearcoat_scene([0.0; 3], 1.0, DebugView3d::Lit),
+            None,
+        )
         .unwrap();
     let rgba_coat = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
 
@@ -7239,8 +7277,14 @@ fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
                 continue;
             }
             let i = usize::try_from((y * w + x) * 4).unwrap();
-            matte_peak = matte_peak.max(rgba_matte[i]).max(rgba_matte[i + 1]).max(rgba_matte[i + 2]);
-            coat_peak = coat_peak.max(rgba_coat[i]).max(rgba_coat[i + 1]).max(rgba_coat[i + 2]);
+            matte_peak = matte_peak
+                .max(rgba_matte[i])
+                .max(rgba_matte[i + 1])
+                .max(rgba_matte[i + 2]);
+            coat_peak = coat_peak
+                .max(rgba_coat[i])
+                .max(rgba_coat[i + 1])
+                .max(rgba_coat[i + 2]);
         }
     }
     let coat_peak_gain = coat_peak.saturating_sub(matte_peak);
@@ -7273,46 +7317,55 @@ fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
     );
 
     // --- PART 2: World-Space Triplanar Albedo + Whiteout Normal on UV-collapsed cliff box ---
-    let build_triplanar_scene = |offset: [f64; 3], tri_scale: f32, debug_view: DebugView3d| -> Scene3d {
-        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
-        let mat = Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.72)
-            .with_textures(tri_tex, 1.0, 1.0, true)
-            .with_triplanar(tri_scale, 4.0);
-        Scene3d {
-            camera: Camera3d {
-                position_world: shift([3.2, 2.6, 3.6]),
-                target_world: shift([0.0, 0.0, 0.0]),
-                up: [0.0, 1.0, 0.0],
-                fov_y_radians: 44.0_f32.to_radians(),
-                near: 0.1,
-                far: 50.0,
-            },
-            sun: DirectionalLight3d {
-                direction_to_light: [0.45, 0.75, 0.45],
-                color: [1.0, 0.98, 0.94],
-                intensity: 2.5,
-                ..DirectionalLight3d::default()
-            },
-            debug_view,
-            items: vec![DrawItem3d {
-                mesh: cliff_mesh,
-                position_world: shift([0.0, 0.0, 0.0]),
-                rotation_y_radians: 0.0,
-                scale: [1.0, 1.0, 1.0],
-                material: mat,
-                casts_shadow: false,
-                skin_joint_base: None,
-            }],
-            ..Scene3d::default()
-        }
-    };
+    let build_triplanar_scene =
+        |offset: [f64; 3], tri_scale: f32, debug_view: DebugView3d| -> Scene3d {
+            let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+            let mat = Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.72)
+                .with_textures(tri_tex, 1.0, 1.0, true)
+                .with_triplanar(tri_scale, 4.0);
+            Scene3d {
+                camera: Camera3d {
+                    position_world: shift([3.2, 2.6, 3.6]),
+                    target_world: shift([0.0, 0.0, 0.0]),
+                    up: [0.0, 1.0, 0.0],
+                    fov_y_radians: 44.0_f32.to_radians(),
+                    near: 0.1,
+                    far: 50.0,
+                },
+                sun: DirectionalLight3d {
+                    direction_to_light: [0.45, 0.75, 0.45],
+                    color: [1.0, 0.98, 0.94],
+                    intensity: 2.5,
+                    ..DirectionalLight3d::default()
+                },
+                debug_view,
+                items: vec![DrawItem3d {
+                    mesh: cliff_mesh,
+                    position_world: shift([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: mat,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                }],
+                ..Scene3d::default()
+            }
+        };
 
     renderer
-        .render_frame(&mut gpu, &build_triplanar_scene([0.0; 3], 0.0, DebugView3d::Lit), None)
+        .render_frame(
+            &mut gpu,
+            &build_triplanar_scene([0.0; 3], 0.0, DebugView3d::Lit),
+            None,
+        )
         .unwrap();
     let rgba_uv_collapsed = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     renderer
-        .render_frame(&mut gpu, &build_triplanar_scene([0.0; 3], 0.5, DebugView3d::Lit), None)
+        .render_frame(
+            &mut gpu,
+            &build_triplanar_scene([0.0; 3], 0.5, DebugView3d::Lit),
+            None,
+        )
         .unwrap();
     let rgba_tri_lit = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     let tri_lit_diff = count_diff(&rgba_uv_collapsed, &rgba_tri_lit, 24);
@@ -7432,7 +7485,11 @@ fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
     gpu.recreate_device_blocking()
         .expect("device-loss recovery for PBR extensions");
     renderer
-        .render_frame(&mut gpu, &build_triplanar_scene([0.0; 3], 0.5, DebugView3d::Lit), None)
+        .render_frame(
+            &mut gpu,
+            &build_triplanar_scene([0.0; 3], 0.5, DebugView3d::Lit),
+            None,
+        )
         .unwrap();
     let rgba_tri_rec = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     assert_eq!(
@@ -7506,10 +7563,18 @@ fn live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km() {
         .unwrap();
 
     let stone_tex = renderer
-        .upload_pbr_texture_set(&mut gpu, "debris_stone", &generate_brushed_stone_textures(64))
+        .upload_pbr_texture_set(
+            &mut gpu,
+            "debris_stone",
+            &generate_brushed_stone_textures(64),
+        )
         .unwrap();
     let metal_tex = renderer
-        .upload_pbr_texture_set(&mut gpu, "debris_metal", &generate_riveted_metal_textures(64))
+        .upload_pbr_texture_set(
+            &mut gpu,
+            "debris_metal",
+            &generate_riveted_metal_textures(64),
+        )
         .unwrap();
 
     let materials = [
@@ -7602,7 +7667,9 @@ fn live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km() {
         engine_gpu_3d::generate_reference_collapse_chunks(42, 24, 256, 256, 512, [0.0; 3]);
 
     // --- PART 1: Strict zero-cost disabled and empty gates (zero GPU allocation, bit-identical) ---
-    let (base_stats, _) = renderer.render_frame(&mut gpu, &scene_origin, None).unwrap();
+    let (base_stats, _) = renderer
+        .render_frame(&mut gpu, &scene_origin, None)
+        .unwrap();
     let rgba_baseline = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     assert!(!renderer.has_debris_gpu_resources());
     assert_eq!(base_stats.debris_forward_draws, 0);
@@ -7750,9 +7817,7 @@ fn live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km() {
     let prebuilt_ticks: Vec<Vec<engine_gpu_3d::DebrisChunkInput3d>> = (0..60u64)
         .map(|t| engine_gpu_3d::generate_reference_collapse_chunks(99, t, 256, 256, 512, [0.0; 3]))
         .collect();
-    let vp_origin = scene_origin
-        .camera
-        .view_proj_camera_relative(320.0 / 180.0);
+    let vp_origin = scene_origin.camera.view_proj_camera_relative(320.0 / 180.0);
     let frustum_origin = engine_gpu_3d::FrustumPlanes3d::from_view_proj(vp_origin);
 
     let mut empty_ns_samples = Vec::with_capacity(60);
@@ -7799,7 +7864,42 @@ fn live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km() {
     let active_p99_us = (p99_ns_u64 as f64) / 1_000.0;
     assert_eq!(pool.steady_state_reallocations(), 0);
 
-    // --- PART 5: +100 km camera-relative bit-identity, live resize, device-loss recovery ---
+    // --- PART 5: +100 km camera-relative bit-identity, PieceKey multi-structure permutation
+    //     bit-identity, live resize, and device-loss recovery ---
+    let mut reversed_auth: Vec<engine_gpu_3d::DebrisChunkInput3d> = chunks_1024
+        .iter()
+        .copied()
+        .filter(|c| c.class != engine_gpu_3d::DebrisClass3d::CosmeticShard)
+        .collect();
+    reversed_auth.reverse();
+    reversed_auth.extend(
+        chunks_1024
+            .iter()
+            .copied()
+            .filter(|c| c.class == engine_gpu_3d::DebrisClass3d::CosmeticShard),
+    );
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_origin,
+            None,
+            &mut pool,
+            &materials,
+            &reversed_auth,
+            &budget_webgpu,
+        )
+        .unwrap();
+    let rgba_permuted = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_collapse, rgba_permuted,
+        "PieceKey-ordered multi-structure chunks must render 100% bit-identically regardless of submission order"
+    );
+    assert_eq!(
+        pool.steady_state_reallocations(),
+        0,
+        "multi-structure PieceKey sorting must perform ZERO heap allocations"
+    );
+
     let far_off = [100_000.0, -5_000.0, 100_000.0];
     let scene_far = build_scene(far_off);
     let chunks_far =

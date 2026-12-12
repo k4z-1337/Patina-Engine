@@ -434,8 +434,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
             if scene == "debris_3d":
                 if not debris or debris.get("tier_budget") != "desktop_webgpu":
                     raise RuntimeError(f"expected desktop_webgpu debris budget on WebGPU, got {debris}")
-                if not debris.get("zero_cost_disabled_exact") or debris.get("steady_state_reallocations") != 0:
-                    raise RuntimeError(f"failed zero-cost or zero-alloc debris invariant: {debris}")
+                if not debris.get("zero_cost_disabled_exact") or not debris.get("piece_key_contract_exact") or debris.get("steady_state_reallocations") != 0:
+                    raise RuntimeError(f"failed zero-cost, PieceKey contract, or zero-alloc debris invariant: {debris}")
                 if debris.get("ptr_bits") != 32:
                     raise RuntimeError(f"expected wasm32 ptr_bits=32, got {debris}")
                 if not (0 < debris.get("total_debris_draws", 0) < 50):
@@ -458,8 +458,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
             if scene == "debris_3d":
                 if not debris or debris.get("tier_budget") != "webgl2_compat":
                     raise RuntimeError(f"expected webgl2_compat debris budget on WebGL2, got {debris}")
-                if not debris.get("zero_cost_disabled_exact") or debris.get("steady_state_reallocations") != 0:
-                    raise RuntimeError(f"failed zero-cost or zero-alloc debris invariant: {debris}")
+                if not debris.get("zero_cost_disabled_exact") or not debris.get("piece_key_contract_exact") or debris.get("steady_state_reallocations") != 0:
+                    raise RuntimeError(f"failed zero-cost, PieceKey contract, or zero-alloc debris invariant: {debris}")
                 if debris.get("ptr_bits") != 32:
                     raise RuntimeError(f"expected wasm32 ptr_bits=32, got {debris}")
                 if not (0 < debris.get("total_debris_draws", 0) < 30):

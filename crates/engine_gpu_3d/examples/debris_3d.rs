@@ -3,11 +3,11 @@
 
 use engine_gpu::GpuTier;
 use engine_gpu_3d::{
-    Camera3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisMaterialEntry3d,
-    DirectionalLight3d, DrawItem3d, FrustumPlanes3d, Material3d, MeshHandle3d, Renderer3d,
-    Renderer3dConfig, Scene3d, generate_brushed_stone_textures, generate_fractured_chunk_lod0,
-    generate_fractured_chunk_lod1, generate_ground_plane, generate_reference_collapse_chunks,
-    generate_riveted_metal_textures,
+    Camera3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
+    DebrisMaterialEntry3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d, Material3d,
+    MeshHandle3d, PieceKey, Renderer3d, Renderer3dConfig, Scene3d, generate_brushed_stone_textures,
+    generate_fractured_chunk_lod0, generate_fractured_chunk_lod1, generate_ground_plane,
+    generate_reference_collapse_chunks, generate_riveted_metal_textures,
 };
 use serde::Serialize;
 
@@ -34,6 +34,7 @@ struct DebrisProofSummary {
     total_debris_draws: u32,
     steady_state_reallocations: u64,
     zero_cost_disabled_exact: bool,
+    piece_key_contract_exact: bool,
     ptr_bits: u32,
 }
 
@@ -154,6 +155,70 @@ fn run_60_tick_steady_state_check(
     final_chunks
 }
 
+fn verify_piece_key_contract(scene: &Scene3d, chunks: &[DebrisChunkInput3d]) -> bool {
+    let vp = scene.camera.view_proj_camera_relative(320.0 / 180.0);
+    let frustum = FrustumPlanes3d::from_view_proj(vp);
+    let auth_ok = chunks
+        .iter()
+        .filter(|c| c.class != DebrisClass3d::CosmeticShard)
+        .all(|c| c.key.is_some_and(|k| k.structure > u64::from(u32::MAX)));
+    let cosm_ok = chunks
+        .iter()
+        .filter(|c| c.class == DebrisClass3d::CosmeticShard)
+        .all(|c| c.key.is_none());
+    let k_a = PieceKey::new(0x0000_0001_0000_0009, 0xDEAD_BEEF);
+    let k_b = PieceKey::new(0x0000_0002_0000_0009, 0xDEAD_BEEF);
+    let probe = [
+        DebrisChunkInput3d {
+            key: Some(k_b),
+            class: DebrisClass3d::StructuralPiece,
+            material_slot: 0,
+            position_world: [1.0, 2.0, -2.0],
+            rotation_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.4, 0.4, 0.4],
+            tint: [1.0, 1.0, 1.0],
+            bounding_radius_local: 1.0,
+        },
+        DebrisChunkInput3d {
+            key: Some(k_a),
+            class: DebrisClass3d::StructuralPiece,
+            material_slot: 0,
+            position_world: [-1.0, 2.0, -2.0],
+            rotation_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.4, 0.4, 0.4],
+            tint: [1.0, 1.0, 1.0],
+            bounding_radius_local: 1.0,
+        },
+        DebrisChunkInput3d {
+            key: None,
+            class: DebrisClass3d::StructuralPiece,
+            material_slot: 0,
+            position_world: [0.0, 2.0, -2.0],
+            rotation_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.4, 0.4, 0.4],
+            tint: [1.0, 1.0, 1.0],
+            bounding_radius_local: 1.0,
+        },
+    ];
+    let mut probe_pool = DebrisBatchPool3d::with_capacity(16);
+    let rep = probe_pool.prepare_frame(
+        &scene.camera,
+        &frustum,
+        4,
+        &probe,
+        &DebrisBudget3d::desktop_webgpu(),
+        1,
+    );
+    auth_ok
+        && cosm_ok
+        && rep.structural_drawn == 2
+        && rep.invalid_key_rejected == 1
+        && rep.duplicate_key_rejected == 0
+        && probe_pool.accepted_piece_key(0) == Some(k_a)
+        && probe_pool.accepted_piece_key(1) == Some(k_b)
+        && probe_pool.steady_state_reallocations() == 0
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn main() {
     env_logger::init();
@@ -231,6 +296,7 @@ fn main() {
         total_debris_draws: stats.debris_forward_draws + stats.debris_shadow_draws,
         steady_state_reallocations: pool.steady_state_reallocations(),
         zero_cost_disabled_exact,
+        piece_key_contract_exact: verify_piece_key_contract(&scene, &chunks),
         ptr_bits: usize::BITS,
     };
     println!(
@@ -270,6 +336,7 @@ mod wasm_entry {
     use super::{
         DebrisProofSummary, HEIGHT, Renderer3dConfig, WIDTH, build_debris_scene,
         run_60_tick_steady_state_check, select_tier_budget, upload_debris_assets,
+        verify_piece_key_contract,
     };
 
     #[wasm_bindgen(start)]
@@ -382,6 +449,7 @@ mod wasm_entry {
             total_debris_draws: stats.debris_forward_draws + stats.debris_shadow_draws,
             steady_state_reallocations: pool.steady_state_reallocations(),
             zero_cost_disabled_exact,
+            piece_key_contract_exact: verify_piece_key_contract(&scene, &chunks),
             ptr_bits: usize::BITS,
         };
 
