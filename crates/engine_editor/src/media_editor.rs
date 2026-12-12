@@ -1,11 +1,11 @@
 //! Asset tabs use the runtime image/clip and audio decoders. Sound loops are authored as
 //! half-open source frame intervals, independent of device sample rate and channel count.
-use crate::loop_draft::{LoopDraft, read_sidecar};
+use crate::loop_draft::LoopDraft;
 use crate::sprite_import::{ImportedSprite, draw_preview};
 use crate::{ProjectItemKind, StudioState};
 use egui::{TextureHandle, Ui};
 use engine_assets::{AssetEvent, AssetServer, AudioAsset, AudioFormat, AudioLoopMeta};
-use engine_audio::{Audio, AudioSettings, AudioStatus, Fade, Sound, decode_audio, encode_wav};
+use engine_audio::{Audio, AudioSettings, AudioStatus, Fade, Sound, encode_wav};
 use engine_core::{EventReader, Resources};
 
 use std::path::{Path, PathBuf};
@@ -39,36 +39,21 @@ struct LoopPanel {
 }
 
 impl LoopPanel {
-    /// Track `sound` in the project at `root`, with the track and its metadata read as export
-    /// reads them: bounded by export's limits and refused where export refuses them, in
-    /// export's words.
+    /// Track `sound` in the project at `root`, read and decoded as MCP's `sound_loop` reads it
+    /// ([`engine_sprite::project::sound_loop::read`]): the track and its metadata bounded by
+    /// export's limits and refused where export refuses them, in export's words.
     fn load(root: &Path, sound: &str) -> Result<(Self, LoopDraft), String> {
-        let path = root.join(sound);
-        let original = read_sidecar(root, sound)?;
-        let meta: Option<AudioLoopMeta> = original
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let format = if path
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
-        {
-            AudioFormat::Wav
-        } else {
-            AudioFormat::OggVorbis
-        };
-        let decoded = decode_audio(
-            &engine_sprite::project::export::sound_bytes(root, sound)?,
-            format,
-            meta.as_ref(),
-        )
-        .map_err(|e| e.to_string())?;
-        let (start, end) = decoded.loop_frames.unwrap_or((0, decoded.frames()));
-        let draft = LoopDraft::new([start, end], decoded.frames(), original, root, sound);
+        let track = engine_sprite::project::sound_loop::read(root, sound)?;
+        let draft = LoopDraft::new(
+            track.range(),
+            track.sound.frames(),
+            track.metadata,
+            root,
+            sound,
+        );
         Ok((
             Self {
-                sound: decoded,
+                sound: track.sound,
                 playback: None,
                 error: None,
             },
@@ -243,6 +228,7 @@ impl MediaPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_audio::decode_audio;
     use std::fs;
     #[test]
     fn unsaved_loop_points_are_autosaved_recovered_and_cleared_by_save_or_discard() {

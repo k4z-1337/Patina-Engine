@@ -10,6 +10,8 @@ pub mod export;
 mod files;
 pub use bundle::SourceFile;
 mod preview;
+#[cfg(feature = "sound-loop")]
+pub mod sound_loop;
 mod tilemap;
 use engine_aseprite::import::ImportSettings;
 use engine_scene::{

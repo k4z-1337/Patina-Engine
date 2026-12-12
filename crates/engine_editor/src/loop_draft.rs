@@ -143,34 +143,19 @@ impl LoopDraft {
     }
     #[cfg(not(target_family = "wasm"))]
     pub fn validate(&self) -> Result<(), String> {
-        if self.range[0] < self.range[1] && self.range[1] <= self.frames {
-            Ok(())
-        } else {
-            Err("Choose a positive loop within the track".into())
-        }
+        engine_sprite::project::sound_loop::check(self.range, self.frames)
     }
+    /// Saves the loop through the shared save MCP's `sound_loop` uses
+    /// ([`engine_sprite::project::sound_loop::save`]), then clears this draft's recovery file.
     #[cfg(not(target_family = "wasm"))]
     pub fn save(&mut self) -> Result<(), String> {
-        use std::io::Write;
         self.validate()?;
-        if read_sidecar(&self.root, &self.sound)? != self.original {
-            return Err("Audio metadata changed on disk. Reopen the tab to reload it.".into());
-        }
-        let mut meta: serde_json::Value =
-            serde_json::from_str(self.original.as_deref().unwrap_or("{}"))
-                .map_err(|e| e.to_string())?;
-        let obj = meta
-            .as_object_mut()
-            .ok_or("Expected an audio metadata object")?;
-        obj.remove("loop_start_secs");
-        obj.remove("loop_end_secs");
-        obj.insert("loop_start_samples".into(), self.range[0].into());
-        obj.insert("loop_end_samples".into(), self.range[1].into());
-        let json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-        engine_scene::document::write_replacement(&self.sidecar, |writer| {
-            writer.write_all(json.as_bytes())
-        })
-        .map_err(|e| e.to_string())?;
+        let json = engine_sprite::project::sound_loop::save(
+            &self.root,
+            &self.sound,
+            self.original.as_deref(),
+            self.range,
+        )?;
         self.original = Some(json);
         crate::draft_recovery::remove(&self.sidecar);
         self.recovery_written = false;
@@ -179,17 +164,3 @@ impl LoopDraft {
         Ok(())
     }
 }
-/// Track `sound`'s audio metadata in the project at `root` as export reads it
-/// ([`engine_sprite::project::export::sound_sidecar_bytes`]): bounded by export's limit,
-/// confined to the project, and refused, in export's words, wherever export refuses it. `None`
-/// when there is none.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn read_sidecar(root: &std::path::Path, sound: &str) -> Result<Option<String>, String> {
-    engine_sprite::project::export::sound_sidecar_bytes(root, sound)?
-        .map(|bytes| String::from_utf8(bytes).map_err(|_| NOT_UTF8.to_owned()))
-        .transpose()
-}
-
-/// What the loop tab says of metadata that is not UTF-8, as it said before its read was bounded.
-#[cfg(not(target_family = "wasm"))]
-const NOT_UTF8: &str = "stream did not contain valid UTF-8";

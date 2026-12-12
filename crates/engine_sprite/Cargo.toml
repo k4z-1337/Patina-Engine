@@ -18,11 +18,15 @@ scene = ["dep:engine_scene"]
 # Export checks destructibles with the runtime's own check; only authoring tools enable it,
 # so no player links destruction through engine_sprite.
 destruction = ["import-authoring", "engine_scene/destruction"]
+# Loop points as Studio's loop tab and MCP read and save them; decodes tracks without opening an
+# output device.
+sound-loop = ["scene", "dep:engine_audio"]
 
 [dependencies]
 engine_sprite_import = { workspace = true, optional = true }
 engine_aseprite = { workspace=true, optional=true, features=["import"] }
 engine_scene = { workspace = true, optional = true }
+engine_audio = { version = "0.1.0", path = "../engine_audio", default-features = false, optional = true }
 engine_script = { workspace = true, optional = true }
 engine_core.workspace = true
 engine_ecs.workspace = true

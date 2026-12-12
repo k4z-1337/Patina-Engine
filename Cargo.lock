@@ -1614,6 +1614,7 @@ version = "0.1.0"
 dependencies = [
  "engine_aseprite",
  "engine_assets",
+ "engine_audio",
  "engine_core",
  "engine_ecs",
  "engine_render",
