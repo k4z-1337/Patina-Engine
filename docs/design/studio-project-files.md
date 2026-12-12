@@ -44,7 +44,7 @@ Maps and prefabs are written as one operation: a failure puts back every file al
 
 Crash-recovery copies (`<file>.autosave.json`) of maps and prefabs are re-pointed too, on disk by every host: a copy is a file, never something a host holds, so Studio and MCP rewrite the same copies. Only a copy Studio would offer back is read, so a rename never changes whether one is offered:
 
-- **A map's copy** is offered whenever it exists, so every one is re-pointed.
+- **A map's copy** is offered whenever it exists, so every one is re-pointed. It is read as Studio's map recovery reads it back (`document::read_map_recovery`): only a regular file of at most 32 MiB (`MAX_MAP_RECOVERY_BYTES`, the size the rename reads maps at), opened as the file that was checked, and read no further than the limit plus one byte. A copy that is a folder, a symlink or a FIFO, is over the limit, cannot be read or is not UTF-8 refuses the rename, as before.
 - **A prefab's copy** is offered while it is a regular file of at most 16 MiB and no older than its prefab (`document::draft_recovery_is_current`, the rule Studio's prefab tabs use). A copy that is not offered is never read, rewritten or touched, and never blocks a rename.
 - **Kept current:** when its prefab file is rewritten, an offered copy is kept no older than the file, rewritten or not, so it stays offered. Undo and a put-back after a failure do the same.
 
