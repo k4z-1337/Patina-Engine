@@ -229,3 +229,855 @@ fn texture_table_desc_deserialize_rejects_out_of_bounds_max_slots() {
     let roundtrip: TextureTableDesc = serde_json::from_str(&valid).expect("default roundtrips");
     assert_eq!(roundtrip.max_slots, 64);
 }
+
+#[test]
+fn bitflags_deserialize_rejects_unknown_bits() {
+    use engine_gpu::{BufferUsage, ColorWriteMask, ShaderStages, TextureUsage};
+
+    assert!(
+        serde_json::from_str::<BufferUsage>("256").is_err(),
+        "BufferUsage must reject unknown bit 1<<8"
+    );
+    assert!(
+        serde_json::from_str::<TextureUsage>("32").is_err(),
+        "TextureUsage must reject unknown bit 1<<5"
+    );
+    assert!(
+        serde_json::from_str::<ShaderStages>("8").is_err(),
+        "ShaderStages must reject unknown bit 1<<3"
+    );
+    assert!(
+        serde_json::from_str::<ColorWriteMask>("16").is_err(),
+        "ColorWriteMask must reject unknown bit 1<<4"
+    );
+
+    let bu = BufferUsage::VERTEX | BufferUsage::COPY_DST;
+    assert_eq!(
+        serde_json::from_str::<BufferUsage>(&serde_json::to_string(&bu).unwrap()).unwrap(),
+        bu
+    );
+    let tu = TextureUsage::SAMPLED | TextureUsage::RENDER_ATTACHMENT;
+    assert_eq!(
+        serde_json::from_str::<TextureUsage>(&serde_json::to_string(&tu).unwrap()).unwrap(),
+        tu
+    );
+    let ss = ShaderStages::VERTEX_FRAGMENT;
+    assert_eq!(
+        serde_json::from_str::<ShaderStages>(&serde_json::to_string(&ss).unwrap()).unwrap(),
+        ss
+    );
+    let cm = ColorWriteMask::ALL;
+    assert_eq!(
+        serde_json::from_str::<ColorWriteMask>(&serde_json::to_string(&cm).unwrap()).unwrap(),
+        cm
+    );
+}
+
+#[test]
+fn checked_readback_and_texture_byte_size_reject_zero_dims_or_zero_bpp() {
+    use engine_gpu::{checked_readback_layout, checked_texture_byte_size};
+
+    assert!(checked_readback_layout(0, 16, 4).is_err());
+    assert!(checked_readback_layout(16, 0, 4).is_err());
+    assert!(checked_readback_layout(16, 16, 0).is_err());
+    assert!(checked_texture_byte_size("zero_bpp", 16, 16, 0).is_err());
+}
+
+#[test]
+fn pass_plan_resolves_optional_primary_with_optional_fallback_chain_cleanly() {
+    use engine_gpu::{DeclaredPass, DeclaredTarget, GpuTier, PassKind, PassPlan, TextureFormat};
+
+    let mut plan = PassPlan::new();
+    plan.add_target(DeclaredTarget {
+        name: "ao".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    })
+    .add_pass(DeclaredPass {
+        name: "ao_t2".to_owned(),
+        kind: PassKind::Compute,
+        required_tier: GpuTier::Tier2WebGpuEnhanced,
+        requires_compute: true,
+        outputs: vec!["ao".to_owned()],
+        enabled: true,
+        optional: true,
+        fallback_pass: Some("ao_t1".to_owned()),
+        ..DeclaredPass::default()
+    })
+    .add_pass(DeclaredPass {
+        name: "ao_t1".to_owned(),
+        kind: PassKind::Render,
+        required_tier: GpuTier::Tier1WebGpuCore,
+        outputs: vec!["ao".to_owned()],
+        enabled: true,
+        optional: true,
+        fallback_pass: None,
+        ..DeclaredPass::default()
+    });
+
+    let r0 = plan
+        .resolve(&synthetic_caps(GpuTier::Tier0WebGl2Compat))
+        .expect("optional primary + optional fallback chain must skip cleanly on Tier0");
+    assert!(r0.active_passes.is_empty());
+}
+
+#[test]
+fn feature_registry_rejects_conflicting_duplicate_target_formats() {
+    use engine_gpu::{
+        DeclaredPass, DeclaredTarget, FeatureManifest, GpuTier, PassKind, RenderFeature,
+        RenderFeatureRegistry, TextureFormat,
+    };
+
+    struct FeatA;
+    impl RenderFeature for FeatA {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "feat_a".to_owned(),
+                required_tier: GpuTier::Tier0WebGl2Compat,
+                optional: false,
+                declared_targets: vec![DeclaredTarget {
+                    name: "scene".to_owned(),
+                    format: TextureFormat::Rgba8Unorm,
+                    external: false,
+                }],
+                declared_passes: vec![DeclaredPass {
+                    name: "pass_a".to_owned(),
+                    kind: PassKind::Render,
+                    outputs: vec!["scene".to_owned()],
+                    enabled: true,
+                    optional: false,
+                    ..DeclaredPass::default()
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+
+    struct FeatB;
+    impl RenderFeature for FeatB {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "feat_b".to_owned(),
+                required_tier: GpuTier::Tier0WebGl2Compat,
+                optional: false,
+                declared_targets: vec![DeclaredTarget {
+                    name: "scene".to_owned(),
+                    format: TextureFormat::Rgba16Float,
+                    external: false,
+                }],
+                declared_passes: vec![DeclaredPass {
+                    name: "pass_b".to_owned(),
+                    kind: PassKind::Render,
+                    outputs: vec!["scene".to_owned()],
+                    enabled: true,
+                    optional: false,
+                    ..DeclaredPass::default()
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+
+    let mut reg = RenderFeatureRegistry::new();
+    reg.register(Box::new(FeatA)).unwrap();
+    reg.register(Box::new(FeatB)).unwrap();
+    assert!(
+        reg.compile_plan(&synthetic_caps(GpuTier::Tier2WebGpuEnhanced))
+            .is_err(),
+        "conflicting target format declarations across active features must not be silently dropped"
+    );
+}
+
+#[cfg(feature = "naga-validate")]
+#[test]
+fn shader_contract_webgl2_denylist_catches_second_integer_mix_on_same_glsl_line() {
+    use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract};
+
+    // Returning an expression with both float vector `select` and integer vector `select`
+    // inlines `mix(vec2(...))` followed by `mix(ivec2(...))` on the same translated GLSL line.
+    let wgsl = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(vid);
+    return vec4<f32>(x, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let cond = vec2<bool>(pos.x > 1.0, pos.y > 1.0);
+    let both = select(vec2<f32>(0.2, 0.3), vec2<f32>(0.8, 0.9), cond)
+        + vec2<f32>(select(vec2<i32>(1, 2), vec2<i32>(3, 4), cond));
+    return vec4<f32>(both, 0.0, 1.0);
+}
+"#;
+    let contract = ShaderContract {
+        name: "dual_mix_webgl2".to_owned(),
+        contract_version: 1,
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: wgsl.to_owned(),
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+            EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+        ],
+        fallback_shader: None,
+    };
+    assert!(
+        validate_contract(&contract).is_err(),
+        "WebGL2 shader contract must reject integer vector select/mix even when preceded by float mix on the same GLSL line"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod live_gpu_hardening {
+    use engine_gpu::{
+        BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind,
+        BindingResource, BlendMode, BufferDesc, BufferRingDesc, BufferUsage, ClearColor,
+        ColorAttachment, ColorTarget, ColorTargetState, ComputePipelineDesc, DepthAttachment,
+        DynamicBufferRing, GpuDevice, LoadOp, NegotiationPolicy, RenderPassDesc,
+        RenderPipelineDesc, ShaderDesc, ShaderStages, StoreOp, TextureDesc, TextureFormat,
+        TextureHandle, TextureTable, TextureTableDesc, TextureUsage,
+    };
+
+    const MINIMAL_RENDER_WGSL: &str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(p[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.2, 0.6, 0.9, 1.0);
+}
+"#;
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn texture_table_insert_replace_and_destroy_rollback_cleanly_on_error() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let mut table = TextureTable::new(
+            &mut gpu,
+            &TextureTableDesc {
+                label: "rollback_test".to_owned(),
+                max_slots: 4, // 3 user slots (1..=3)
+                retirement_frames: 1,
+                ..TextureTableDesc::default()
+            },
+        )
+        .unwrap();
+
+        // Failed insert must roll back free_list, live_count, and dirty state without bricking table.
+        assert!(table.insert(&mut gpu, TextureHandle::invalid()).is_err());
+        assert_eq!(table.live_count(), 0);
+
+        let mut user_textures = Vec::new();
+        let mut slots = Vec::new();
+        for i in 0..3 {
+            let t = gpu
+                .create_texture(&TextureDesc {
+                    label: format!("u_{i}"),
+                    width: 2,
+                    height: 2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                    ..TextureDesc::default()
+                })
+                .unwrap();
+            gpu.write_texture_2d(t, &[255u8; 16]).unwrap();
+            slots.push(table.insert(&mut gpu, t).unwrap());
+            user_textures.push(t);
+        }
+        assert_eq!(table.live_count(), 3);
+
+        // Failed replace must preserve the previous valid TextureHandle and keep begin_frame healthy.
+        assert!(
+            table
+                .replace(&mut gpu, slots[0], TextureHandle::invalid())
+                .is_err()
+        );
+        assert_eq!(table.texture_or_error(slots[0]), user_textures[0]);
+        assert!(table.begin_frame(&mut gpu).is_ok());
+
+        for t in user_textures {
+            gpu.destroy_texture(t).unwrap();
+        }
+        table.destroy(&mut gpu).unwrap();
+        let stats = gpu.resource_stats();
+        assert_eq!(stats.textures, 0);
+        assert_eq!(stats.bind_groups, 0);
+        assert_eq!(stats.bind_group_layouts, 0);
+        assert_eq!(stats.samplers, 0);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn create_buffer_init_and_dynamic_buffer_ring_rollback_on_write_failure() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+
+        // 6-byte slice fails COPY_BUFFER_ALIGNMENT (4 bytes) and must leak zero GPU buffers.
+        assert!(
+            gpu.create_buffer_init("tri_u16", BufferUsage::INDEX, &[0u8; 6])
+                .is_err()
+        );
+        assert_eq!(gpu.resource_stats().buffers, 0);
+
+        // DynamicBufferRing must not advance used_in_frame() if gpu.write_buffer fails.
+        let mut ring = DynamicBufferRing::new(&mut gpu, &BufferRingDesc::default()).unwrap();
+        gpu.destroy_buffer(ring.buffer()).unwrap();
+        assert!(ring.write_bytes(&mut gpu, &[1, 2, 3, 4]).is_err());
+        assert_eq!(ring.used_in_frame(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn recreate_device_survives_non_multiple_of_4_retained_buffer_and_destroyed_shader() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+
+        let odd_buf = gpu
+            .create_buffer(&BufferDesc {
+                label: "odd_10_bytes".to_owned(),
+                size_bytes: 10,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            })
+            .unwrap();
+        gpu.write_buffer(odd_buf, 0, &[9u8; 8]).unwrap();
+
+        let shader = gpu
+            .create_shader(&ShaderDesc {
+                label: "ephemeral_shader".to_owned(),
+                wgsl: MINIMAL_RENDER_WGSL.to_owned(),
+            })
+            .unwrap();
+        let bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ephemeral_bgl".to_owned(),
+                entries: Vec::new(),
+            })
+            .unwrap();
+        let pipe = gpu
+            .create_render_pipeline(&RenderPipelineDesc {
+                label: "surviving_pipe".to_owned(),
+                shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                ..RenderPipelineDesc::default()
+            })
+            .unwrap();
+        // Destroying the source shader and layout after pipeline compilation is valid WebGPU usage.
+        gpu.destroy_shader(shader).unwrap();
+        gpu.destroy_bind_group_layout(bgl).unwrap();
+
+        let report = gpu
+            .recreate_device_blocking()
+            .expect("recreate_device_blocking must restore odd-sized buffers and live pipelines whose source shader/BGL was already destroyed");
+        assert_eq!(report.recreated_buffers, 1);
+        assert_eq!(report.recreated_render_pipelines, 1);
+
+        // Verify the recreated pipeline actually draws on the new device!
+        let target = gpu
+            .create_texture(&TextureDesc {
+                label: "post_recreate_rt".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let mut enc = gpu.create_encoder("post_recreate_draw");
+        enc.render_pass(
+            &gpu,
+            None,
+            &RenderPassDesc {
+                label: "draw".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: ColorTarget::Texture(target),
+                    resolve_target: None,
+                    load: LoadOp::Clear(ClearColor::BLACK),
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        gpu.submit(enc);
+        let rgba = gpu.readback_rgba8(target).unwrap();
+        assert!(rgba[2] > 200);
+
+        gpu.destroy_texture(target).unwrap();
+        gpu.destroy_render_pipeline(pipe).unwrap();
+        gpu.destroy_buffer(odd_buf).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn create_bind_group_rejects_zero_sized_buffers_and_unfilterable_or_unsampled_textures() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let ubo_bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ubo_bgl".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+        let ubo = gpu
+            .create_buffer(&BufferDesc {
+                label: "ubo_64".to_owned(),
+                size_bytes: 64,
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            })
+            .unwrap();
+
+        // size: Some(0) must fail instead of silently binding the whole buffer!
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "zero_explicit_size".to_owned(),
+                layout: ubo_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: ubo,
+                        offset: 0,
+                        size: Some(0),
+                    },
+                }],
+            })
+            .is_err()
+        );
+        // offset == size_bytes with size: None has 0 remaining bytes and must return Err, not panic!
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "zero_remaining_size".to_owned(),
+                layout: ubo_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: ubo,
+                        offset: 64,
+                        size: None,
+                    },
+                }],
+            })
+            .is_err()
+        );
+
+        // Texture without TextureUsage::SAMPLED must be rejected cleanly, not panic wgpu!
+        let tex_bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "tex_bgl".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+        let unsampled = gpu
+            .create_texture(&TextureDesc {
+                label: "rt_only".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "unsampled_bg".to_owned(),
+                layout: tex_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(unsampled),
+                }],
+            })
+            .is_err()
+        );
+
+        // On NativeBindingArray, Rgba32Float (unfilterable) in TextureArray on BindingKind::Texture2d must return Err!
+        if gpu.capabilities().has_texture_binding_arrays {
+            let arr_bgl = gpu
+                .create_bind_group_layout(&BindGroupLayoutDesc {
+                    label: "arr_bgl".to_owned(),
+                    entries: vec![BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: Some(2),
+                    }],
+                })
+                .unwrap();
+            let f32_tex = gpu
+                .create_texture(&TextureDesc {
+                    label: "unfilterable_f32".to_owned(),
+                    width: 2,
+                    height: 2,
+                    format: TextureFormat::Rgba32Float,
+                    usage: TextureUsage::SAMPLED,
+                    ..TextureDesc::default()
+                })
+                .unwrap();
+            assert!(
+                gpu.create_bind_group(&BindGroupDesc {
+                    label: "unfilterable_arr_bg".to_owned(),
+                    layout: arr_bgl,
+                    entries: vec![BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureArray(vec![f32_tex, f32_tex]),
+                    }],
+                })
+                .is_err()
+            );
+            gpu.destroy_texture(f32_tex).unwrap();
+            gpu.destroy_bind_group_layout(arr_bgl).unwrap();
+        }
+
+        gpu.destroy_texture(unsampled).unwrap();
+        gpu.destroy_bind_group_layout(tex_bgl).unwrap();
+        gpu.destroy_buffer(ubo).unwrap();
+        gpu.destroy_bind_group_layout(ubo_bgl).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn render_pass_rejects_non_finite_or_out_of_range_clears_and_non_attachment_depth() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let color_rt = gpu
+            .create_texture(&TextureDesc {
+                label: "c_rt".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let depth_rt = gpu
+            .create_texture(&TextureDesc {
+                label: "d_rt".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let depth_sampled_only = gpu
+            .create_texture(&TextureDesc {
+                label: "d_sampled".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+
+        let mut enc = gpu.create_encoder("bad_clears");
+        assert!(
+            enc.render_pass(
+                &gpu,
+                None,
+                &RenderPassDesc {
+                    label: "nan_color".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(color_rt),
+                        resolve_target: None,
+                        load: LoadOp::Clear(ClearColor::new(f64::NAN, 0.0, 0.0, 1.0)),
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        for bad_depth in [f32::NAN, -0.1, 1.5] {
+            assert!(
+                enc.render_pass(
+                    &gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "bad_depth_clear".to_owned(),
+                        color_attachments: Vec::new(),
+                        depth_attachment: Some(DepthAttachment::clear(depth_rt, bad_depth)),
+                    },
+                    |_| Ok(()),
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            enc.render_pass(
+                &gpu,
+                None,
+                &RenderPassDesc {
+                    label: "non_rt_depth".to_owned(),
+                    color_attachments: Vec::new(),
+                    depth_attachment: Some(DepthAttachment::clear(depth_sampled_only, 1.0)),
+                },
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+
+        gpu.destroy_texture(depth_sampled_only).unwrap();
+        gpu.destroy_texture(depth_rt).unwrap();
+        gpu.destroy_texture(color_rt).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn buffer_transfers_and_map_read_reject_unaligned_and_self_copies_without_panicking() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+
+        // MAP_READ combined with COPY_SRC is illegal in WebGPU and must return Err, not panic!
+        assert!(
+            gpu.create_buffer(&BufferDesc {
+                label: "bad_map_read".to_owned(),
+                size_bytes: 16,
+                usage: BufferUsage::MAP_READ | BufferUsage::COPY_SRC,
+            })
+            .is_err()
+        );
+
+        let b1 = gpu
+            .create_buffer(&BufferDesc {
+                label: "b1".to_owned(),
+                size_bytes: 16,
+                usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
+            })
+            .unwrap();
+        let b2 = gpu
+            .create_buffer(&BufferDesc {
+                label: "b2".to_owned(),
+                size_bytes: 16,
+                usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST,
+            })
+            .unwrap();
+        let b_odd = gpu
+            .create_buffer(&BufferDesc {
+                label: "b_odd".to_owned(),
+                size_bytes: 6,
+                usage: BufferUsage::COPY_SRC | BufferUsage::VERTEX,
+            })
+            .unwrap();
+
+        let mut enc = gpu.create_encoder("bad_buf_copies");
+        assert!(enc.copy_buffer_to_buffer(&gpu, b1, 0, b1, 0, 8).is_err());
+        assert!(enc.copy_buffer_to_buffer(&gpu, b1, 2, b2, 0, 8).is_err());
+        assert!(enc.copy_buffer_to_buffer(&gpu, b1, 0, b2, 2, 8).is_err());
+        assert!(enc.copy_buffer_to_buffer(&gpu, b1, 0, b2, 0, 6).is_err());
+        assert!(gpu.readback_buffer(b_odd).is_err());
+
+        // Rgba32Float has 16 bytes/texel; src_offset = 4 is 4-byte aligned but NOT 16-byte block aligned!
+        let src_buf = gpu
+            .create_buffer(&BufferDesc {
+                label: "src_512".to_owned(),
+                size_bytes: 512,
+                usage: BufferUsage::COPY_SRC,
+            })
+            .unwrap();
+        let f32_tex = gpu
+            .create_texture(&TextureDesc {
+                label: "dst_rgba32f".to_owned(),
+                width: 2,
+                height: 1,
+                format: TextureFormat::Rgba32Float,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        assert!(
+            enc.copy_buffer_to_texture_mip(&gpu, src_buf, 4, 256, f32_tex, 0)
+                .is_err()
+        );
+
+        gpu.destroy_texture(f32_tex).unwrap();
+        gpu.destroy_buffer(src_buf).unwrap();
+        gpu.destroy_buffer(b_odd).unwrap();
+        gpu.destroy_buffer(b2).unwrap();
+        gpu.destroy_buffer(b1).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+
+        // MSAA with mip_levels > 1 or without RENDER_ATTACHMENT or with STORAGE must fail cleanly.
+        assert!(
+            gpu.create_texture(&TextureDesc {
+                label: "msaa_mips".to_owned(),
+                width: 8,
+                height: 8,
+                mip_levels: 2,
+                sample_count: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.create_texture(&TextureDesc {
+                label: "msaa_no_rt".to_owned(),
+                width: 8,
+                height: 8,
+                mip_levels: 1,
+                sample_count: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED,
+            })
+            .is_err()
+        );
+        if gpu.capabilities().has_storage_buffers {
+            assert!(
+                gpu.create_texture(&TextureDesc {
+                    label: "msaa_storage".to_owned(),
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    sample_count: 4,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::STORAGE,
+                })
+                .is_err()
+            );
+        }
+
+        if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+            let msaa = gpu
+                .create_texture(&TextureDesc {
+                    label: "msaa_valid".to_owned(),
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    sample_count: 4,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::RENDER_ATTACHMENT
+                        | TextureUsage::COPY_DST
+                        | TextureUsage::COPY_SRC,
+                })
+                .unwrap();
+            assert!(gpu.write_texture_2d(msaa, &[0u8; 64]).is_err());
+            assert!(gpu.readback_texture_bytes(msaa).is_err());
+
+            let single = gpu
+                .create_texture(&TextureDesc {
+                    label: "single_valid".to_owned(),
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::COPY_SRC | TextureUsage::COPY_DST,
+                })
+                .unwrap();
+            let mut enc = gpu.create_encoder("bad_tex_copies");
+            assert!(
+                enc.copy_texture_to_texture_mip(&gpu, single, 0, single, 0, 4, 4)
+                    .is_err()
+            );
+            assert!(
+                enc.copy_texture_to_texture_mip(&gpu, msaa, 0, single, 0, 4, 4)
+                    .is_err()
+            );
+            gpu.destroy_texture(single).unwrap();
+            gpu.destroy_texture(msaa).unwrap();
+        }
+
+        // Invalid sample_count = 3 on render pipeline must fail cleanly.
+        let shader = gpu
+            .create_shader(&ShaderDesc {
+                label: "rp_shader".to_owned(),
+                wgsl: MINIMAL_RENDER_WGSL.to_owned(),
+            })
+            .unwrap();
+        assert!(
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "bad_msaa_pipe".to_owned(),
+                shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                sample_count: 3,
+                ..RenderPipelineDesc::default()
+            })
+            .is_err()
+        );
+        gpu.destroy_shader(shader).unwrap();
+
+        // Compute pipeline exceeding max_bind_groups must return SizeOutOfBounds, not panic!
+        if gpu.capabilities().has_compute {
+            let cs = gpu
+                .create_shader(&ShaderDesc {
+                    label: "cs".to_owned(),
+                    wgsl: "@compute @workgroup_size(1) fn cs_main() {}".to_owned(),
+                })
+                .unwrap();
+            let bgl = gpu
+                .create_bind_group_layout(&BindGroupLayoutDesc {
+                    label: "empty_bgl".to_owned(),
+                    entries: Vec::new(),
+                })
+                .unwrap();
+            let too_many = usize::try_from(gpu.capabilities().max_bind_groups).unwrap() + 1;
+            assert!(
+                gpu.create_compute_pipeline(&ComputePipelineDesc {
+                    label: "too_many_bgls".to_owned(),
+                    shader: cs,
+                    entry_point: "cs_main".to_owned(),
+                    bind_group_layouts: vec![bgl; too_many],
+                })
+                .is_err()
+            );
+            gpu.destroy_bind_group_layout(bgl).unwrap();
+            gpu.destroy_shader(cs).unwrap();
+        }
+    }
+}

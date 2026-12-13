@@ -70,10 +70,12 @@ impl ClearColor {
 }
 
 /// Buffer usage bitflags (fixed-width `u32`, `#[non_exhaustive]` constants via methods).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct BufferUsage(u32);
 
 impl BufferUsage {
+    const ALL_BITS: u32 = (1 << 8) - 1;
+
     /// Empty usage flags.
     pub const NONE: Self = Self(0);
     /// Vertex input stream.
@@ -108,7 +110,7 @@ impl BufferUsage {
     /// Returns `true` when no usage bits are set.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        (self.0 & Self::ALL_BITS) == 0
     }
 
     pub(crate) fn to_wgpu(self) -> wgpu::BufferUsages {
@@ -146,6 +148,22 @@ impl std::ops::BitOr for BufferUsage {
 
     fn bitor(self, rhs: Self) -> Self::Output {
         self.union(rhs)
+    }
+}
+
+impl<'de> Deserialize<'de> for BufferUsage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = u32::deserialize(deserializer)?;
+        let unknown = raw & !Self::ALL_BITS;
+        if unknown != 0 {
+            return Err(serde::de::Error::custom(format!(
+                "unknown BufferUsage bits: 0x{unknown:x}"
+            )));
+        }
+        Ok(Self(raw))
     }
 }
 
@@ -286,10 +304,12 @@ impl TextureFormat {
 }
 
 /// Texture usage bitflags (fixed-width `u32`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct TextureUsage(u32);
 
 impl TextureUsage {
+    const ALL_BITS: u32 = (1 << 5) - 1;
+
     /// Empty usage flags.
     pub const NONE: Self = Self(0);
     /// Sampleable in shaders.
@@ -318,7 +338,7 @@ impl TextureUsage {
     /// Returns `true` when no usage bits are set.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        (self.0 & Self::ALL_BITS) == 0
     }
 
     pub(crate) fn to_wgpu(self) -> wgpu::TextureUsages {
@@ -347,6 +367,22 @@ impl std::ops::BitOr for TextureUsage {
 
     fn bitor(self, rhs: Self) -> Self::Output {
         self.union(rhs)
+    }
+}
+
+impl<'de> Deserialize<'de> for TextureUsage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = u32::deserialize(deserializer)?;
+        let unknown = raw & !Self::ALL_BITS;
+        if unknown != 0 {
+            return Err(serde::de::Error::custom(format!(
+                "unknown TextureUsage bits: 0x{unknown:x}"
+            )));
+        }
+        Ok(Self(raw))
     }
 }
 
@@ -490,10 +526,12 @@ impl Default for ShaderDesc {
 }
 
 /// Shader stage visibility flags for bind group layout entries.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct ShaderStages(u32);
 
 impl ShaderStages {
+    const ALL_BITS: u32 = (1 << 3) - 1;
+
     /// Visible in vertex shaders.
     pub const VERTEX: Self = Self(1 << 0);
     /// Visible in fragment shaders.
@@ -535,6 +573,22 @@ impl std::ops::BitOr for ShaderStages {
 
     fn bitor(self, rhs: Self) -> Self::Output {
         self.union(rhs)
+    }
+}
+
+impl<'de> Deserialize<'de> for ShaderStages {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = u32::deserialize(deserializer)?;
+        let unknown = raw & !Self::ALL_BITS;
+        if unknown != 0 {
+            return Err(serde::de::Error::custom(format!(
+                "unknown ShaderStages bits: 0x{unknown:x}"
+            )));
+        }
+        Ok(Self(raw))
     }
 }
 
@@ -1092,10 +1146,12 @@ impl StencilState {
 }
 
 /// Which colour channels a pipeline writes (fixed-width bitflags).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct ColorWriteMask(u8);
 
 impl ColorWriteMask {
+    const ALL_BITS: u8 = (1 << 4) - 1;
+
     /// No colour writes (stencil-only or depth-only passes).
     pub const NONE: Self = Self(0);
     /// Red channel.
@@ -1129,6 +1185,22 @@ impl ColorWriteMask {
 impl Default for ColorWriteMask {
     fn default() -> Self {
         Self::ALL
+    }
+}
+
+impl<'de> Deserialize<'de> for ColorWriteMask {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = u8::deserialize(deserializer)?;
+        let unknown = raw & !Self::ALL_BITS;
+        if unknown != 0 {
+            return Err(serde::de::Error::custom(format!(
+                "unknown ColorWriteMask bits: 0x{unknown:x}"
+            )));
+        }
+        Ok(Self(raw))
     }
 }
 
@@ -1644,6 +1716,12 @@ pub fn checked_texture_byte_size(
             detail: format!("texture `{label}` dimensions must be non-zero, got {width}x{height}"),
         });
     }
+    if bytes_per_texel == 0 {
+        return Err(GpuError::InvalidDescriptor {
+            field: "texture.bytes_per_texel",
+            detail: format!("texture `{label}` bytes_per_texel must be non-zero"),
+        });
+    }
     let bytes_per_row = width
         .checked_mul(bytes_per_texel)
         .ok_or(GpuError::ArithmeticOverflow {
@@ -1663,6 +1741,18 @@ pub fn checked_readback_layout(
     height: u32,
     bytes_per_texel: u32,
 ) -> Result<(u32, u32, u64), GpuError> {
+    if width == 0 || height == 0 {
+        return Err(GpuError::InvalidDescriptor {
+            field: "texture.dimensions",
+            detail: format!("readback dimensions must be non-zero, got {width}x{height}"),
+        });
+    }
+    if bytes_per_texel == 0 {
+        return Err(GpuError::InvalidDescriptor {
+            field: "texture.bytes_per_texel",
+            detail: "readback bytes_per_texel must be non-zero".to_owned(),
+        });
+    }
     let unpadded = width
         .checked_mul(bytes_per_texel)
         .ok_or(GpuError::ArithmeticOverflow {

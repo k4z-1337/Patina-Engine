@@ -315,6 +315,11 @@ impl PassPlan {
             .iter()
             .map(|p| !fallback_targets.contains(p.name.as_str()))
             .collect();
+        let mut must_run: Vec<bool> = self
+            .passes
+            .iter()
+            .map(|p| !fallback_targets.contains(p.name.as_str()) && p.enabled && !p.optional)
+            .collect();
         let mut queue: VecDeque<usize> = fallback_in_degree
             .iter()
             .enumerate()
@@ -323,11 +328,10 @@ impl PassPlan {
 
         while let Some(idx) = queue.pop_front() {
             let pass = &self.passes[idx];
-            let is_fallback_target = fallback_targets.contains(pass.name.as_str());
             if !requested[idx] {
                 statuses.insert(pass.name.clone(), ResolvedPassStatus::Disabled);
             } else if !pass.enabled {
-                if is_fallback_target {
+                if must_run[idx] {
                     return Err(PassValidationError::UnsupportedRequiredPass {
                         pass: pass.name.clone(),
                         requirement: "fallback pass is disabled".to_owned(),
@@ -339,6 +343,7 @@ impl PassPlan {
                 if let Some(fb_name) = &pass.fallback_pass {
                     let fb_idx = pass_index[fb_name.as_str()];
                     requested[fb_idx] = true;
+                    must_run[fb_idx] |= must_run[idx];
                     statuses.insert(
                         pass.name.clone(),
                         ResolvedPassStatus::SubstitutedByFallback {
@@ -346,7 +351,7 @@ impl PassPlan {
                             reason,
                         },
                     );
-                } else if !is_fallback_target && pass.optional {
+                } else if !must_run[idx] && pass.optional {
                     statuses.insert(
                         pass.name.clone(),
                         ResolvedPassStatus::SkippedUnsupported { reason },

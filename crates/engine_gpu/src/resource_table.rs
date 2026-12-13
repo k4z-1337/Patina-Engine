@@ -240,6 +240,11 @@ impl TextureTable {
             }
         }
 
+        let capacity_usize =
+            usize::try_from(desc.max_slots).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "TextureTable::new::capacity_usize",
+            })?;
+
         let error_texture = gpu.create_texture(&TextureDesc {
             label: format!("{}_error_slot0", desc.label),
             width: 2,
@@ -248,9 +253,12 @@ impl TextureTable {
             usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
             ..TextureDesc::default()
         })?;
-        gpu.write_texture_2d(error_texture, &ERROR_TEXTURE_RGBA8)?;
+        if let Err(err) = gpu.write_texture_2d(error_texture, &ERROR_TEXTURE_RGBA8) {
+            let _ = gpu.destroy_texture(error_texture);
+            return Err(err);
+        }
 
-        let default_sampler = gpu.create_sampler(&SamplerDesc {
+        let default_sampler = match gpu.create_sampler(&SamplerDesc {
             label: format!("{}_default_sampler", desc.label),
             min_filter: desc.filter,
             mag_filter: desc.filter,
@@ -259,9 +267,15 @@ impl TextureTable {
             address_v: desc.address_mode,
             address_w: desc.address_mode,
             ..SamplerDesc::default()
-        })?;
+        }) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = gpu.destroy_texture(error_texture);
+                return Err(err);
+            }
+        };
 
-        let layout = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+        let layout = match gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: format!("{}_bgl", desc.label),
             entries: vec![
                 BindGroupLayoutEntry {
@@ -278,12 +292,15 @@ impl TextureTable {
                     array_count: None,
                 },
             ],
-        })?;
+        }) {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = gpu.destroy_sampler(default_sampler);
+                let _ = gpu.destroy_texture(error_texture);
+                return Err(err);
+            }
+        };
 
-        let capacity_usize =
-            usize::try_from(desc.max_slots).map_err(|_| GpuError::ArithmeticOverflow {
-                context: "TextureTable::new::capacity_usize",
-            })?;
         let mut slots = Vec::with_capacity(capacity_usize);
         // Slot 0: permanently reserved for built-in error texture.
         slots.push(SlotRecord {
@@ -322,7 +339,10 @@ impl TextureTable {
             retired_queue: VecDeque::new(),
             live_user_slots: 0,
         };
-        table.flush(gpu)?;
+        if let Err(err) = table.flush(gpu) {
+            let _ = table.destroy(gpu);
+            return Err(err);
+        }
         Ok(table)
     }
 
@@ -375,16 +395,29 @@ impl TextureTable {
                 capacity: self.max_slots.saturating_sub(1),
             });
         };
-        let slot_usize = usize::try_from(index).map_err(|_| GpuError::ArithmeticOverflow {
-            context: "TextureTable::insert",
-        })?;
-        let slot = &mut self.slots[slot_usize];
-        slot.texture = Some(texture);
-        slot.dirty = true;
-        let generation = slot.generation;
+        let Ok(slot_usize) = usize::try_from(index) else {
+            self.free_list.push(index);
+            return Err(GpuError::ArithmeticOverflow {
+                context: "TextureTable::insert",
+            });
+        };
+        let prev_array_dirty = self.array_dirty;
+        let generation = {
+            let slot = &mut self.slots[slot_usize];
+            slot.texture = Some(texture);
+            slot.dirty = true;
+            slot.generation
+        };
         self.live_user_slots = self.live_user_slots.saturating_add(1);
         self.array_dirty = true;
-        self.flush(gpu)?;
+        if let Err(err) = self.flush(gpu) {
+            self.slots[slot_usize].texture = None;
+            self.slots[slot_usize].dirty = false;
+            self.live_user_slots = self.live_user_slots.saturating_sub(1);
+            self.array_dirty = prev_array_dirty;
+            self.free_list.push(index);
+            return Err(err);
+        }
         Ok(TextureSlotHandle { index, generation })
     }
 
@@ -396,11 +429,24 @@ impl TextureTable {
         handle: TextureSlotHandle,
         new_texture: TextureHandle,
     ) -> Result<(), GpuError> {
-        let slot = self.validate_user_slot_mut(handle)?;
-        slot.texture = Some(new_texture);
-        slot.dirty = true;
+        let prev_array_dirty = self.array_dirty;
+        let (prev_texture, prev_dirty) = {
+            let slot = self.validate_user_slot_mut(handle)?;
+            let prev = (slot.texture, slot.dirty);
+            slot.texture = Some(new_texture);
+            slot.dirty = true;
+            prev
+        };
         self.array_dirty = true;
-        self.flush(gpu)
+        if let Err(err) = self.flush(gpu) {
+            if let Ok(slot) = self.validate_user_slot_mut(handle) {
+                slot.texture = prev_texture;
+                slot.dirty = prev_dirty;
+            }
+            self.array_dirty = prev_array_dirty;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Removes a texture slot, bumps its generation immediately (invalidating stale handles),
@@ -603,18 +649,29 @@ impl TextureTable {
     /// Destroys all GPU bind groups, layout, default sampler, and the built-in error texture
     /// owned by this table (caller-inserted user textures remain owned by the caller).
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        let mut first_err: Option<GpuError> = None;
+        let mut record = |res: Result<(), GpuError>| {
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        };
         if let Some(bg) = self.array_bind_group.take() {
-            gpu.destroy_bind_group(bg)?;
+            record(gpu.destroy_bind_group(bg));
         }
         for slot in &mut self.slots {
             if let Some(bg) = slot.bind_group.take() {
-                gpu.destroy_bind_group(bg)?;
+                record(gpu.destroy_bind_group(bg));
             }
         }
-        gpu.destroy_bind_group_layout(self.layout)?;
-        gpu.destroy_sampler(self.default_sampler)?;
-        gpu.destroy_texture(self.error_texture)?;
-        Ok(())
+        record(gpu.destroy_bind_group_layout(self.layout));
+        record(gpu.destroy_sampler(self.default_sampler));
+        record(gpu.destroy_texture(self.error_texture));
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn validate_user_slot(&self, handle: TextureSlotHandle) -> Result<&SlotRecord, GpuError> {

@@ -166,6 +166,10 @@ impl RingAllocator {
         self.cursor_in_frame = next_cursor;
         Ok((global_offset, copy_len))
     }
+
+    const fn rollback_cursor(&mut self, prev_cursor: u64) {
+        self.cursor_in_frame = prev_cursor;
+    }
 }
 
 /// GPU-backed multi-frame dynamic bump ring built entirely on [`GpuDevice`] handles.
@@ -234,17 +238,25 @@ impl DynamicBufferRing {
         let len_u64 = u64::try_from(bytes.len()).map_err(|_| GpuError::ArithmeticOverflow {
             context: "DynamicBufferRing::write_bytes::len_u64",
         })?;
+        let prev_cursor = self.allocator.used_in_frame();
         let (offset, padded_len) = self.allocator.allocate(&self.label, len_u64)?;
-        if padded_len == len_u64 {
-            gpu.write_buffer(self.buffer, offset, bytes)?;
+        let write_res = if padded_len == len_u64 {
+            gpu.write_buffer(self.buffer, offset, bytes)
         } else {
-            let padded_usize =
-                usize::try_from(padded_len).map_err(|_| GpuError::ArithmeticOverflow {
+            match usize::try_from(padded_len) {
+                Ok(padded_usize) => {
+                    let mut tmp = vec![0u8; padded_usize];
+                    tmp[..bytes.len()].copy_from_slice(bytes);
+                    gpu.write_buffer(self.buffer, offset, &tmp)
+                }
+                Err(_) => Err(GpuError::ArithmeticOverflow {
                     context: "DynamicBufferRing::write_bytes::padded_usize",
-                })?;
-            let mut tmp = vec![0u8; padded_usize];
-            tmp[..bytes.len()].copy_from_slice(bytes);
-            gpu.write_buffer(self.buffer, offset, &tmp)?;
+                }),
+            }
+        };
+        if let Err(err) = write_res {
+            self.allocator.rollback_cursor(prev_cursor);
+            return Err(err);
         }
         Ok(RingSlice {
             buffer: self.buffer,

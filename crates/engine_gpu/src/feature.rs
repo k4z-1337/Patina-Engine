@@ -197,7 +197,7 @@ impl RenderFeatureRegistry {
         caps: &GpuCapabilities,
     ) -> Result<CompiledFeaturePlan, FeaturePlanError> {
         let mut plan = PassPlan::new();
-        let mut seen_targets = std::collections::BTreeSet::new();
+        let mut seen_targets: BTreeMap<String, DeclaredTarget> = BTreeMap::new();
         let mut feature_statuses = BTreeMap::new();
 
         for entry in &self.features {
@@ -225,8 +225,17 @@ impl RenderFeatureRegistry {
             }
 
             for target in manifest.declared_targets {
-                if seen_targets.insert(target.name.clone()) {
-                    plan.add_target(target);
+                match seen_targets.get(&target.name) {
+                    None => {
+                        seen_targets.insert(target.name.clone(), target.clone());
+                        plan.add_target(target);
+                    }
+                    Some(existing) if existing == &target => {}
+                    Some(_) => {
+                        return Err(
+                            PassValidationError::DuplicateTarget { name: target.name }.into()
+                        );
+                    }
                 }
             }
             for pass in manifest.declared_passes {

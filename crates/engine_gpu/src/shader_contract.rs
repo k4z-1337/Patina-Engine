@@ -464,7 +464,7 @@ fn check_webgl2_glsl_denylist(
     }
     for (idx, line) in glsl.lines().enumerate() {
         let line_no = idx.saturating_add(1);
-        if let Some(rest) = line.split("mix(").nth(1) {
+        for rest in line.split("mix(").skip(1) {
             let trimmed = rest.trim_start();
             if trimmed.starts_with("ivec") || trimmed.starts_with("uvec") {
                 return Err(GpuError::ShaderValidation {
