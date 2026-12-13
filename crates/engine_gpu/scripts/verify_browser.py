@@ -58,6 +58,7 @@ def make_index_html(module_name: str, width: int, height: int) -> str:
 """
 
 CLEAR_RGB = (18, 24, 38)
+STENCIL_RGB = (232, 64, 200)
 CORAL_RGB = (224, 80, 64)
 CYAN_RGB = (48, 192, 224)
 ORANGE_RGB = (240, 144, 32)
@@ -77,6 +78,8 @@ PIXEL_CHECKS = [
     ("depth_overlap_near_cyan_wins", 64, 192, CYAN_RGB, 2),
     ("depth_far_orange_visible", 104, 192, ORANGE_RGB, 2),
     ("bottom_right_alpha_blend", 192, 192, BLEND_RGB, 4),
+    ("stencil_mask_inside", 120, 128, STENCIL_RGB, 2),
+    ("stencil_mask_outside_clear", 136, 128, CLEAR_RGB, 2),
 ]
 
 
@@ -542,7 +545,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                     raise RuntimeError(
                         f"[{backend}] pixel mismatch at {label} ({x},{y}): got {got}, expected {expected} (tol {tol})"
                     )
-            print(f"[{scene}:{backend}] ALL 7 screenshot pixel checks PASSED ({exp_w}x{exp_h})")
+            print(f"[{scene}:{backend}] ALL {len(PIXEL_CHECKS)} screenshot pixel checks PASSED ({exp_w}x{exp_h})")
         elif scene == "courtyard_2d":
             # 2x upscaled from 160x90 -> 320x180
             hero = rgb_at(46 * 2, 56 * 2)

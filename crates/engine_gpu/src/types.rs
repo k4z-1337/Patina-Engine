@@ -191,6 +191,8 @@ pub enum TextureFormat {
     Depth24Plus,
     /// 32-bit floating-point depth buffer (reverse-Z / high-precision 3D).
     Depth32Float,
+    /// 24-bit+ depth with an 8-bit hardware stencil (required on WebGPU, WebGL2, Vulkan and GL).
+    Depth24PlusStencil8,
 }
 
 impl TextureFormat {
@@ -203,14 +205,23 @@ impl TextureFormat {
             }
             Self::R8Unorm => Some(1),
             Self::Rgba16Float => Some(8),
-            Self::Depth24Plus | Self::Depth32Float => None,
+            Self::Depth24Plus | Self::Depth32Float | Self::Depth24PlusStencil8 => None,
         }
     }
 
     /// Whether this format is a depth attachment format.
     #[must_use]
     pub const fn is_depth(self) -> bool {
-        matches!(self, Self::Depth24Plus | Self::Depth32Float)
+        matches!(
+            self,
+            Self::Depth24Plus | Self::Depth32Float | Self::Depth24PlusStencil8
+        )
+    }
+
+    /// Whether this format carries a stencil aspect.
+    #[must_use]
+    pub const fn has_stencil(self) -> bool {
+        matches!(self, Self::Depth24PlusStencil8)
     }
 
     /// Whether this format performs hardware sRGB conversion.
@@ -229,6 +240,7 @@ impl TextureFormat {
             Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
             Self::Depth24Plus => wgpu::TextureFormat::Depth24Plus,
             Self::Depth32Float => wgpu::TextureFormat::Depth32Float,
+            Self::Depth24PlusStencil8 => wgpu::TextureFormat::Depth24PlusStencil8,
         }
     }
 
@@ -242,6 +254,7 @@ impl TextureFormat {
             wgpu::TextureFormat::Rgba16Float => Some(Self::Rgba16Float),
             wgpu::TextureFormat::Depth24Plus => Some(Self::Depth24Plus),
             wgpu::TextureFormat::Depth32Float => Some(Self::Depth32Float),
+            wgpu::TextureFormat::Depth24PlusStencil8 => Some(Self::Depth24PlusStencil8),
             _ => None,
         }
     }
@@ -727,6 +740,14 @@ pub enum CompareOp {
     LessEqual,
     /// Pass when incoming depth `>=` stored depth (reverse-Z).
     GreaterEqual,
+    /// Never pass.
+    Never,
+    /// Pass when the incoming value equals the stored value (stencil masks).
+    Equal,
+    /// Pass when the incoming value differs from the stored value.
+    NotEqual,
+    /// Pass when incoming `>` stored.
+    Greater,
 }
 
 impl CompareOp {
@@ -736,8 +757,215 @@ impl CompareOp {
             Self::Less => wgpu::CompareFunction::Less,
             Self::LessEqual => wgpu::CompareFunction::LessEqual,
             Self::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+            Self::Never => wgpu::CompareFunction::Never,
+            Self::Equal => wgpu::CompareFunction::Equal,
+            Self::NotEqual => wgpu::CompareFunction::NotEqual,
+            Self::Greater => wgpu::CompareFunction::Greater,
         }
     }
+}
+
+/// What a stencil test does to the stored stencil value.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StencilOperation {
+    /// Keep the stored value.
+    #[default]
+    Keep,
+    /// Set the stored value to `0`.
+    Zero,
+    /// Replace the stored value with the pass's stencil reference.
+    Replace,
+    /// Bitwise-invert the stored value.
+    Invert,
+    /// Increment, clamping at the maximum.
+    IncrementClamp,
+    /// Decrement, clamping at `0`.
+    DecrementClamp,
+    /// Increment, wrapping to `0`.
+    IncrementWrap,
+    /// Decrement, wrapping to the maximum.
+    DecrementWrap,
+}
+
+impl StencilOperation {
+    pub(crate) fn to_wgpu(self) -> wgpu::StencilOperation {
+        match self {
+            Self::Keep => wgpu::StencilOperation::Keep,
+            Self::Zero => wgpu::StencilOperation::Zero,
+            Self::Replace => wgpu::StencilOperation::Replace,
+            Self::Invert => wgpu::StencilOperation::Invert,
+            Self::IncrementClamp => wgpu::StencilOperation::IncrementClamp,
+            Self::DecrementClamp => wgpu::StencilOperation::DecrementClamp,
+            Self::IncrementWrap => wgpu::StencilOperation::IncrementWrap,
+            Self::DecrementWrap => wgpu::StencilOperation::DecrementWrap,
+        }
+    }
+}
+
+/// Stencil test and operations for one primitive face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StencilFaceState {
+    /// Comparison between the reference and the stored value.
+    pub compare: CompareOp,
+    /// Operation when the stencil test fails.
+    pub fail_op: StencilOperation,
+    /// Operation when the stencil test passes but the depth test fails.
+    pub depth_fail_op: StencilOperation,
+    /// Operation when both tests pass.
+    pub pass_op: StencilOperation,
+}
+
+impl StencilFaceState {
+    /// Always passes and never changes the stored value.
+    pub const IGNORE: Self = Self {
+        compare: CompareOp::Always,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op: StencilOperation::Keep,
+    };
+
+    fn to_wgpu(self) -> wgpu::StencilFaceState {
+        wgpu::StencilFaceState {
+            compare: self.compare.to_wgpu(),
+            fail_op: self.fail_op.to_wgpu(),
+            depth_fail_op: self.depth_fail_op.to_wgpu(),
+            pass_op: self.pass_op.to_wgpu(),
+        }
+    }
+}
+
+impl Default for StencilFaceState {
+    fn default() -> Self {
+        Self::IGNORE
+    }
+}
+
+/// Hardware stencil configuration for a render pipeline (all-zero masks = stencil unused).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StencilState {
+    /// Front-face stencil behaviour.
+    pub front: StencilFaceState,
+    /// Back-face stencil behaviour.
+    pub back: StencilFaceState,
+    /// Bits of the stored value and the reference compared by the test.
+    pub read_mask: u32,
+    /// Bits of the stored value written by stencil operations.
+    pub write_mask: u32,
+}
+
+impl StencilState {
+    /// Whether this state reads or writes the stencil buffer at all.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.read_mask != 0 || self.write_mask != 0
+    }
+
+    /// Stencil-only mask writer: always passes and writes the reference into `write_bits`.
+    #[must_use]
+    pub const fn write_reference(write_bits: u32) -> Self {
+        let face = StencilFaceState {
+            compare: CompareOp::Always,
+            fail_op: StencilOperation::Keep,
+            depth_fail_op: StencilOperation::Keep,
+            pass_op: StencilOperation::Replace,
+        };
+        Self {
+            front: face,
+            back: face,
+            read_mask: 0,
+            write_mask: write_bits,
+        }
+    }
+
+    /// Mask test: passes where `stored & read_bits == reference & read_bits`, never writes.
+    #[must_use]
+    pub const fn test_equal(read_bits: u32) -> Self {
+        let face = StencilFaceState {
+            compare: CompareOp::Equal,
+            fail_op: StencilOperation::Keep,
+            depth_fail_op: StencilOperation::Keep,
+            pass_op: StencilOperation::Keep,
+        };
+        Self {
+            front: face,
+            back: face,
+            read_mask: read_bits,
+            write_mask: 0,
+        }
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::StencilState {
+        wgpu::StencilState {
+            front: self.front.to_wgpu(),
+            back: self.back.to_wgpu(),
+            read_mask: self.read_mask,
+            write_mask: self.write_mask,
+        }
+    }
+}
+
+/// Which colour channels a pipeline writes (fixed-width bitflags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ColorWriteMask(u8);
+
+impl ColorWriteMask {
+    /// No colour writes (stencil-only or depth-only passes).
+    pub const NONE: Self = Self(0);
+    /// Red channel.
+    pub const RED: Self = Self(1);
+    /// Green channel.
+    pub const GREEN: Self = Self(2);
+    /// Blue channel.
+    pub const BLUE: Self = Self(4);
+    /// Alpha channel.
+    pub const ALPHA: Self = Self(8);
+    /// All channels.
+    pub const ALL: Self = Self(15);
+
+    /// Raw bits.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Union of two masks.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self((self.0 | other.0) & 15)
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::ColorWrites {
+        wgpu::ColorWrites::from_bits_truncate(u32::from(self.0))
+    }
+}
+
+impl Default for ColorWriteMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Stencil and colour-write settings applied on top of a [`RenderPipelineDesc`] by
+/// [`crate::GpuDevice::create_render_pipeline_with_stencil`].
+///
+/// The default (stencil unused, all colour channels written) is exactly what
+/// [`crate::GpuDevice::create_render_pipeline`] builds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PipelineStencilExt {
+    /// Hardware stencil test and operations (requires a stencil depth format when enabled).
+    pub stencil: StencilState,
+    /// Colour channels written by every colour target.
+    pub color_write_mask: ColorWriteMask,
+}
+
+/// Stencil load and store for a [`DepthAttachment`] on a stencil format.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StencilOps {
+    /// Clear value or load the previous contents.
+    pub load: LoadOp<u32>,
+    /// Store or discard after the pass.
+    pub store: StoreOp,
 }
 
 /// Hardware polygon depth bias applied during rasterization (commonly used for shadow maps).
@@ -1091,6 +1319,8 @@ pub struct DepthAttachment {
     pub load: LoadOp<f32>,
     /// Store or discard after the pass.
     pub store: StoreOp,
+    /// Stencil load/store for stencil formats (`None` loads and stores the stencil unchanged).
+    pub stencil: Option<StencilOps>,
 }
 
 impl DepthAttachment {
@@ -1101,6 +1331,26 @@ impl DepthAttachment {
             texture,
             load: LoadOp::Clear(clear_depth),
             store: StoreOp::Store,
+            stencil: None,
+        }
+    }
+
+    /// Clears depth to `clear_depth` and stencil to `clear_stencil`, storing both
+    /// (requires a stencil format such as [`TextureFormat::Depth24PlusStencil8`]).
+    #[must_use]
+    pub const fn clear_depth_stencil(
+        texture: TextureHandle,
+        clear_depth: f32,
+        clear_stencil: u32,
+    ) -> Self {
+        Self {
+            texture,
+            load: LoadOp::Clear(clear_depth),
+            store: StoreOp::Store,
+            stencil: Some(StencilOps {
+                load: LoadOp::Clear(clear_stencil),
+                store: StoreOp::Store,
+            }),
         }
     }
 }

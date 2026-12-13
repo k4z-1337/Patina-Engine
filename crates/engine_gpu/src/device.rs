@@ -34,10 +34,10 @@ use crate::shader_contract::{ShaderContract, ValidatedShader, validate_contract}
 use crate::types::checked_readback_layout;
 use crate::types::{
     BindGroupDesc, BindGroupLayoutDesc, BindingKind, BindingResource, BufferDesc, BufferUsage,
-    ColorTarget, CompareOp, ComputePipelineDesc, IndexFormat, LoadOp, RenderPassDesc,
-    RenderPipelineDesc, SamplerDesc, ShaderDesc, SurfaceConfig, TextureDesc, TextureFormat,
-    TextureUsage, checked_buffer_range, checked_texture_byte_size, mip_extent_2d,
-    mip_level_count_2d,
+    ColorTarget, CompareOp, ComputePipelineDesc, IndexFormat, LoadOp, PipelineStencilExt,
+    RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderDesc, StencilOps, StoreOp,
+    SurfaceConfig, TextureDesc, TextureFormat, TextureUsage, checked_buffer_range,
+    checked_texture_byte_size, mip_extent_2d, mip_level_count_2d,
 };
 
 #[derive(Debug)]
@@ -83,6 +83,7 @@ struct BindGroupEntryGpu {
 struct RenderPipelineEntry {
     raw: wgpu::RenderPipeline,
     desc: RenderPipelineDesc,
+    ext: PipelineStencilExt,
 }
 
 #[derive(Debug)]
@@ -705,19 +706,20 @@ impl GpuDevice {
         }
 
         // 7. Recreate render pipelines.
-        let live_rpipes: Vec<(u32, u32, RenderPipelineDesc)> = self
+        let live_rpipes: Vec<(u32, u32, RenderPipelineDesc, PipelineStencilExt)> = self
             .render_pipelines
             .iter_live()
-            .map(|(i, g, e)| (i, g, e.desc.clone()))
+            .map(|(i, g, e)| (i, g, e.desc.clone(), e.ext))
             .collect();
-        for (idx, generation, desc) in &live_rpipes {
-            let raw = self.compile_render_pipeline_raw(desc, None)?;
+        for (idx, generation, desc, ext) in &live_rpipes {
+            let raw = self.compile_render_pipeline_raw(desc, ext, None)?;
             let _ = self.render_pipelines.replace(
                 *idx,
                 *generation,
                 RenderPipelineEntry {
                     raw,
                     desc: desc.clone(),
+                    ext: *ext,
                 },
             )?;
         }
@@ -1254,13 +1256,13 @@ impl GpuDevice {
         })?;
 
         // 3. Collect dependent pipelines and verify all required entry points still exist.
-        let dep_render: Vec<(u32, u32, RenderPipelineDesc)> = self
+        let dep_render: Vec<(u32, u32, RenderPipelineDesc, PipelineStencilExt)> = self
             .render_pipelines
             .iter_live()
             .filter(|(_, _, entry)| entry.desc.shader == handle)
-            .map(|(idx, generation, entry)| (idx, generation, entry.desc.clone()))
+            .map(|(idx, generation, entry)| (idx, generation, entry.desc.clone(), entry.ext))
             .collect();
-        for (_, _, desc) in &dep_render {
+        for (_, _, desc, _) in &dep_render {
             match validated.entry_points.get(&desc.vertex_entry) {
                 Some(&ShaderStage::Vertex) => {}
                 other => {
@@ -1319,9 +1321,9 @@ impl GpuDevice {
             });
 
         let mut staged_render = Vec::with_capacity(dep_render.len());
-        for (idx, generation, desc) in dep_render {
-            let raw = self.compile_render_pipeline_raw(&desc, Some(&staged_shader))?;
-            staged_render.push((idx, generation, RenderPipelineEntry { raw, desc }));
+        for (idx, generation, desc, ext) in dep_render {
+            let raw = self.compile_render_pipeline_raw(&desc, &ext, Some(&staged_shader))?;
+            staged_render.push((idx, generation, RenderPipelineEntry { raw, desc, ext }));
         }
 
         let mut staged_compute = Vec::with_capacity(dep_compute.len());
@@ -1573,10 +1575,23 @@ impl GpuDevice {
         &mut self,
         desc: &RenderPipelineDesc,
     ) -> Result<RenderPipelineHandle, GpuError> {
-        let raw = self.compile_render_pipeline_raw(desc, None)?;
+        self.create_render_pipeline_with_stencil(desc, &PipelineStencilExt::default())
+    }
+
+    /// Creates a graphics render pipeline with hardware stencil state and a colour write mask
+    /// (e.g. a stencil-only mask writer with [`crate::ColorWriteMask::NONE`], or a mask test with
+    /// [`crate::StencilState::test_equal`]). The settings are kept with the handle, so device-loss
+    /// recovery and shader hot-reload rebuild the same pipeline.
+    pub fn create_render_pipeline_with_stencil(
+        &mut self,
+        desc: &RenderPipelineDesc,
+        ext: &PipelineStencilExt,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        let raw = self.compile_render_pipeline_raw(desc, ext, None)?;
         let (idx, generation) = self.render_pipelines.insert(RenderPipelineEntry {
             raw,
             desc: desc.clone(),
+            ext: *ext,
         })?;
         Ok(RenderPipelineHandle::from_raw_parts(idx, generation))
     }
@@ -1584,8 +1599,19 @@ impl GpuDevice {
     fn compile_render_pipeline_raw(
         &self,
         desc: &RenderPipelineDesc,
+        ext: &PipelineStencilExt,
         shader_override: Option<&wgpu::ShaderModule>,
     ) -> Result<wgpu::RenderPipeline, GpuError> {
+        if ext.stencil.is_enabled() && !desc.depth.is_some_and(|d| d.format.has_stencil()) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "PipelineStencilExt.stencil",
+                detail: format!(
+                    "render pipeline `{}` enables stencil but its depth format is {:?}; use TextureFormat::Depth24PlusStencil8",
+                    desc.label,
+                    desc.depth.map(|d| d.format)
+                ),
+            });
+        }
         let shader_module = match shader_override {
             Some(m) => m,
             None => {
@@ -1656,7 +1682,7 @@ impl GpuDevice {
                 Some(wgpu::ColorTargetState {
                     format: ct.format.to_wgpu(),
                     blend: ct.blend.to_wgpu(),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: ext.color_write_mask.to_wgpu(),
                 })
             })
             .collect();
@@ -1675,7 +1701,7 @@ impl GpuDevice {
             format: d.format.to_wgpu(),
             depth_write_enabled: Some(d.depth_write),
             depth_compare: Some(d.depth_compare.to_wgpu()),
-            stencil: wgpu::StencilState::default(),
+            stencil: ext.stencil.to_wgpu(),
             bias: wgpu::DepthBiasState {
                 constant: d.bias.constant,
                 slope_scale: d.bias.slope_scale(),
@@ -2451,13 +2477,36 @@ impl FrameEncoder {
                 LoadOp::Clear(v) => wgpu::LoadOp::Clear(v),
                 LoadOp::Load => wgpu::LoadOp::Load,
             };
+            let stencil_ops = if entry.desc.format.has_stencil() {
+                let ops = depth.stencil.unwrap_or(StencilOps {
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                });
+                Some(wgpu::Operations {
+                    load: match ops.load {
+                        LoadOp::Clear(v) => wgpu::LoadOp::Clear(v),
+                        LoadOp::Load => wgpu::LoadOp::Load,
+                    },
+                    store: ops.store.to_wgpu(),
+                })
+            } else if depth.stencil.is_some() {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "DepthAttachment.stencil",
+                    detail: format!(
+                        "depth attachment `{}` has no stencil aspect ({:?}); use TextureFormat::Depth24PlusStencil8",
+                        entry.desc.label, entry.desc.format
+                    ),
+                });
+            } else {
+                None
+            };
             Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &entry.view,
                 depth_ops: Some(wgpu::Operations {
                     load: depth_load,
                     store: depth.store.to_wgpu(),
                 }),
-                stencil_ops: None,
+                stencil_ops,
             })
         } else {
             None
@@ -2862,6 +2911,11 @@ impl RenderPassEncoder<'_> {
     /// Sets the scissor clipping rectangle.
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
         self.pass.set_scissor_rect(x, y, width, height);
+    }
+
+    /// Sets the stencil reference value used by stencil tests and `Replace` operations.
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        self.pass.set_stencil_reference(reference);
     }
 
     /// Issues a non-indexed draw call.

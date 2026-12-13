@@ -12,12 +12,29 @@ use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindingKind, BindingResource, BlendMode, BufferDesc, BufferUsage, ClearColor, ColorAttachment,
-    ColorTargetState, CompareOp, ComputePipelineDesc, CullMode, DeclaredPass, DeclaredTarget,
-    DepthAttachment, DepthState, FilterMode, GpuDevice, GpuTier, IndexFormat, NegotiationPolicy,
-    PassKind, PassPlan, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, SamplerDesc,
-    ShaderDesc, ShaderStages, TextureDesc, TextureFormat, TextureUsage, VertexAttribute,
-    VertexBufferLayout, VertexFormat, VertexStepMode,
+    ColorTargetState, ColorWriteMask, CompareOp, ComputePipelineDesc, CullMode, DeclaredPass,
+    DeclaredTarget, DepthAttachment, DepthState, FilterMode, GpuDevice, GpuTier, IndexFormat,
+    NegotiationPolicy, PassKind, PassPlan, PipelineStencilExt, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages, StencilState, TextureDesc,
+    TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
+
+/// Colour the stencil-tested quad writes, only where the mask set stencil bit 1.
+const STENCIL_RGBA: [u8; 4] = [232, 64, 200, 255];
+
+/// Stencil mask demo: a stencil-only writer (no colour) marks the left half of a small centre
+/// square, then an `Equal` test fills the whole square, so only the left half turns magenta.
+const STENCIL_WGSL: &str = r"
+@vertex
+fn vs_stencil(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(pos, 0.5, 1.0);
+}
+
+@fragment
+fn fs_stencil() -> @location(0) vec4<f32> {
+    return vec4<f32>(232.0 / 255.0, 64.0 / 255.0, 200.0 / 255.0, 1.0);
+}
+";
 
 const PROOF_SIZE: u32 = 256;
 
@@ -214,7 +231,7 @@ fn build_plan() -> PassPlan {
     })
     .add_target(DeclaredTarget {
         name: "scene_depth".to_owned(),
-        format: TextureFormat::Depth24Plus,
+        format: TextureFormat::Depth24PlusStencil8,
         external: false,
     })
     .add_pass(DeclaredPass {
@@ -302,7 +319,7 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
         label: "scene_depth".to_owned(),
         width: PROOF_SIZE,
         height: PROOF_SIZE,
-        format: TextureFormat::Depth24Plus,
+        format: TextureFormat::Depth24PlusStencil8,
         usage: TextureUsage::RENDER_ATTACHMENT,
         ..TextureDesc::default()
     })?;
@@ -472,7 +489,7 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
             blend: BlendMode::Opaque,
         }],
         depth: Some(DepthState {
-            format: TextureFormat::Depth24Plus,
+            format: TextureFormat::Depth24PlusStencil8,
             depth_write: true,
             depth_compare: CompareOp::LessEqual,
             ..DepthState::default()
@@ -493,7 +510,7 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
             blend: BlendMode::AlphaBlend,
         }],
         depth: Some(DepthState {
-            format: TextureFormat::Depth24Plus,
+            format: TextureFormat::Depth24PlusStencil8,
             depth_write: false,
             depth_compare: CompareOp::LessEqual,
             ..DepthState::default()
@@ -502,6 +519,66 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
         cull_mode: CullMode::None,
         sample_count: 1,
     })?;
+
+    let stencil_shader = gpu.create_shader(&ShaderDesc {
+        label: "stencil_mask_wgsl".to_owned(),
+        wgsl: STENCIL_WGSL.to_owned(),
+    })?;
+    let stencil_desc = RenderPipelineDesc {
+        label: "stencil_mask".to_owned(),
+        shader: stencil_shader,
+        vertex_entry: "vs_stencil".to_owned(),
+        fragment_entry: Some("fs_stencil".to_owned()),
+        bind_group_layouts: Vec::new(),
+        vertex_buffers: vec![VertexBufferLayout {
+            array_stride: 8,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: VertexFormat::Float32x2,
+            }],
+        }],
+        color_targets: vec![ColorTargetState {
+            format: TextureFormat::Rgba8Unorm,
+            blend: BlendMode::Opaque,
+        }],
+        depth: Some(DepthState {
+            format: TextureFormat::Depth24PlusStencil8,
+            depth_write: false,
+            depth_compare: CompareOp::Always,
+            ..DepthState::default()
+        }),
+        topology: PrimitiveTopology::TriangleList,
+        cull_mode: CullMode::None,
+        sample_count: 1,
+    };
+    let mask_write_pipe = gpu.create_render_pipeline_with_stencil(
+        &stencil_desc,
+        &PipelineStencilExt {
+            stencil: StencilState::write_reference(0x01),
+            color_write_mask: ColorWriteMask::NONE,
+        },
+    )?;
+    let mask_test_pipe = gpu.create_render_pipeline_with_stencil(
+        &stencil_desc,
+        &PipelineStencilExt {
+            stencil: StencilState::test_equal(0x01),
+            color_write_mask: ColorWriteMask::ALL,
+        },
+    )?;
+    let stencil_quad = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]]
+    };
+    let mut stencil_verts: Vec<[f32; 2]> = Vec::with_capacity(12);
+    stencil_verts.extend_from_slice(&stencil_quad(-0.12, -0.12, 0.0, 0.12));
+    stencil_verts.extend_from_slice(&stencil_quad(-0.12, -0.12, 0.12, 0.12));
+    let stencil_vb = gpu.create_buffer_init(
+        "stencil_vb",
+        BufferUsage::VERTEX,
+        bytemuck::cast_slice(&stencil_verts),
+    )?;
+    let _ = STENCIL_RGBA;
 
     let mut compute_bundle = None;
     if used_compute {
@@ -567,7 +644,7 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
                 scene_color,
                 ClearColor::from_rgba8(CLEAR_RGBA[0], CLEAR_RGBA[1], CLEAR_RGBA[2], CLEAR_RGBA[3]),
             )],
-            depth_attachment: Some(DepthAttachment::clear(scene_depth, 1.0)),
+            depth_attachment: Some(DepthAttachment::clear_depth_stencil(scene_depth, 1.0, 0)),
         },
         |pass| {
             pass.set_pipeline(opaque_pipe)?;
@@ -581,6 +658,13 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
             pass.set_vertex_buffer(0, blend_vb)?;
             pass.set_index_buffer(blend_ib, IndexFormat::Uint16)?;
             pass.draw_indexed(0..blend_count, 0, 0..1);
+
+            pass.set_vertex_buffer(0, stencil_vb)?;
+            pass.set_pipeline(mask_write_pipe)?;
+            pass.set_stencil_reference(0x01);
+            pass.draw(0..6, 0..1);
+            pass.set_pipeline(mask_test_pipe)?;
+            pass.draw(6..12, 0..1);
             Ok(())
         },
     )?;
@@ -609,7 +693,7 @@ fn main() {
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     };
     println!(
-        "path={} clear={:?} coral={:?} tex_emerald={:?} tex_gold={:?} depth_cyan={:?} depth_orange={:?} blend={:?}",
+        "path={} clear={:?} coral={:?} tex_emerald={:?} tex_gold={:?} depth_cyan={:?} depth_orange={:?} blend={:?} stencil_in={:?} stencil_out={:?}",
         if rendered.used_compute {
             "compute+storage+raster"
         } else {
@@ -622,6 +706,18 @@ fn main() {
         sample(64, 192),
         sample(104, 192),
         sample(192, 192),
+        sample(120, 128),
+        sample(136, 128),
+    );
+    assert_eq!(
+        sample(120, 128),
+        STENCIL_RGBA,
+        "stencil-tested quad inside the mask"
+    );
+    assert_eq!(
+        sample(136, 128),
+        CLEAR_RGBA,
+        "stencil-tested quad outside the mask"
     );
 
     if let Some(out_path) = std::env::args().nth(1) {
