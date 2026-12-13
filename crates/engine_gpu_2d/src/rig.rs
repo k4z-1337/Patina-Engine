@@ -342,6 +342,7 @@ impl Rig2d {
                 flip_x: att.flip_x ^ (sx < 0.0),
                 flip_y: att.flip_y ^ (sy < 0.0),
                 fx: crate::renderer::SpriteFx2d::default(),
+                mask_interaction: crate::renderer::SpriteMaskInteraction::NONE,
                 clip_rect_px: None,
                 stable_id: stable_id_base.saturating_add(seq_u64),
             });

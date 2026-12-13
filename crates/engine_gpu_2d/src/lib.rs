@@ -90,7 +90,9 @@ pub use psd::{
     parse_psd,
 };
 pub use renderer::{
-    FrameStats2d, Renderer2d, Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d, SpriteFx2d,
+    FrameStats2d, MAX_MASK_CHANNEL, MaskInteraction, Renderer2d, Renderer2dConfig,
+    SPRITE_TABLE_SLOTS, Sprite2d, SpriteFx2d, SpriteMask, SpriteMask2d, SpriteMaskInteraction,
+    rasterize_masked_sprites_2d,
 };
 pub use rig::{
     Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, FabrikIk2d, FabrikIkResult2d, Rig2d,

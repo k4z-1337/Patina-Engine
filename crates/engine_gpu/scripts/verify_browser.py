@@ -277,6 +277,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         module_name, exp_w, exp_h = "courtyard_2d", 320, 180
     elif scene == "village_2d":
         module_name, exp_w, exp_h = "village_2d", 320, 180
+    elif scene == "sprite_mask_2d":
+        module_name, exp_w, exp_h = "sprite_mask_2d", 320, 180
     elif scene == "destruction_2d":
         module_name, exp_w, exp_h = "destruction_2d", 320, 180
     elif scene == "forward_plus_3d":
@@ -584,6 +586,26 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 f"[{scene}:{backend}] ALL 3 village 2D shadow+HUD checks PASSED "
                 f"(lit_floor={lit_floor}, shadow_floor={shadow_floor}, brazier={brazier}, hud={hud_border})"
             )
+        elif scene == "sprite_mask_2d":
+            if not stats2d or stats2d.get("mask_count") != 4 or stats2d.get("active_mask_channels") != 137:
+                raise RuntimeError(f"unexpected sprite_mask_2d stats on {backend}: {stats2d}")
+            mask_checks = [
+                ("ch0_circle_inside", 30 * 2, 45 * 2, (32, 212, 120), 2),
+                ("ch0_circle_outside", 12 * 2, 20 * 2, (16, 22, 34), 2),
+                ("ch3_wall_outside", 61 * 2, 20 * 2, (232, 84, 68), 2),
+                ("ch3_window_a_punched", 70 * 2, 32 * 2, (16, 22, 34), 2),
+                ("ch3_window_overlap_punched", 79 * 2, 40 * 2, (16, 22, 34), 2),
+                ("ch7_draw_sprite_gold", 132 * 2, 30 * 2, (255, 209, 64), 3),
+                ("ch7_ui_inside_azure", 132 * 2, 45 * 2, (56, 156, 248), 2),
+                ("ch7_ui_outside_clipped", 114 * 2, 45 * 2, (16, 22, 34), 2),
+            ]
+            for label, x, y, expected, tol in mask_checks:
+                got = rgb_at(x, y)
+                if any(abs(got[c] - expected[c]) > tol for c in range(3)):
+                    raise RuntimeError(
+                        f"[{backend}] sprite_mask_2d mismatch at {label} ({x},{y}): got {got}, expected {expected}"
+                    )
+            print(f"[{scene}:{backend}] ALL {len(mask_checks)} 8-channel hardware stencil mask checks PASSED ({exp_w}x{exp_h})")
         elif scene == "forward_plus_3d":
             # Split screen 320x180: left half = Clean PBR, right half = Cel-banded; sky at top, lit spheres/pedestals in center.
             sky = rgb_at(160, 8)
@@ -687,7 +709,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle_dir", type=Path)
-    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "destruction_2d", "forward_plus_3d", "debris_3d"])
+    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "sprite_mask_2d", "destruction_2d", "forward_plus_3d", "debris_3d"])
     parser.add_argument("--backends", default="webgpu,webgl2")
     parser.add_argument("--save-dir", type=Path, default=None)
     parser.add_argument("--max-cross-diff", type=int, default=4)

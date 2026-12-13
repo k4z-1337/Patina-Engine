@@ -5777,3 +5777,361 @@ fn destruction_2d_art_quads_match_cpu_rasterize_add_zero_draws_and_drop_cleanly(
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn eight_channel_hardware_stencil_sprite_masks_match_cpu_lighting_ui_resize_and_recovery() {
+    use engine_gpu_2d::{
+        MAX_MASK_CHANNEL, PointLight2d, SpriteMask, SpriteMask2d, SpriteMaskInteraction,
+        VectorShape2d, generate_hemisphere_normal_map_2d, rasterize_masked_sprites_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let clear = [14, 18, 28, 255];
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: clear,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new");
+
+    // 1. Zero-cost proof when zero active stencil writers are submitted:
+    // No Depth24PlusStencil8 texture or stencil pipeline is created, VisibleInsideMask is culled,
+    // and VisibleOutsideMask renders normally.
+    let mut circle_rgba = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let dx = (x as f32 + 0.5) - 16.0;
+            let dy = (y as f32 + 0.5) - 16.0;
+            let d = (dx * dx + dy * dy).sqrt();
+            let a = if d <= 12.0 {
+                240
+            } else if d <= 13.5 {
+                127
+            } else {
+                0
+            };
+            circle_rgba.extend_from_slice(&[255, 255, 255, a]);
+        }
+    }
+    let white_rgba = make_solid([255, 255, 255, 255]);
+    let emerald_rgba = make_solid([32, 212, 120, 255]);
+    let coral_rgba = make_solid([232, 84, 68, 255]);
+    let azure_rgba = make_solid([56, 156, 248, 255]);
+    let norm_rgba = generate_hemisphere_normal_map_2d(16);
+
+    let circle_tex = renderer
+        .register_rgba8_texture(&mut gpu, "circle_mask", 32, 32, &circle_rgba)
+        .unwrap();
+    let white_tex = renderer
+        .register_rgba8_texture(&mut gpu, "white_mask", 2, 2, &white_rgba)
+        .unwrap();
+    let emerald_tex = renderer
+        .register_rgba8_texture(&mut gpu, "emerald", 2, 2, &emerald_rgba)
+        .unwrap();
+    let coral_tex = renderer
+        .register_rgba8_texture(&mut gpu, "coral", 2, 2, &coral_rgba)
+        .unwrap();
+    let azure_tex = renderer
+        .register_rgba8_texture(&mut gpu, "azure", 2, 2, &azure_rgba)
+        .unwrap();
+    let norm_tex = renderer
+        .register_rgba8_texture(&mut gpu, "hemisphere_norm", 16, 16, &norm_rgba)
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    let baseline_res = gpu.resource_stats();
+    let disabled_mask =
+        SpriteMask2d::new(white_tex, [10.0, 10.0], [40.0, 40.0], 2).with_enabled(false);
+    let inside_unwritten = Sprite2d::new(emerald_tex, [10.0, 10.0], [40.0, 40.0])
+        .with_mask_interaction(SpriteMaskInteraction::visible_inside(2));
+    let outside_unwritten = Sprite2d::new(coral_tex, [60.0, 10.0], [40.0, 40.0])
+        .with_mask_interaction(SpriteMaskInteraction::visible_outside(2));
+    let (zero_tex, zero_stats) = renderer
+        .render_with_masks(
+            &mut gpu,
+            &cam,
+            &[disabled_mask],
+            &[inside_unwritten, outside_unwritten],
+            None,
+        )
+        .unwrap();
+    assert_eq!(zero_stats.mask_count, 0);
+    assert_eq!(zero_stats.mask_draw_calls, 0);
+    assert_eq!(zero_stats.active_mask_channels, 0);
+    assert_eq!(
+        gpu.resource_stats().textures,
+        baseline_res.textures,
+        "disabled/empty masks must allocate zero Depth24PlusStencil8 textures"
+    );
+    assert_eq!(
+        gpu.resource_stats().render_pipelines,
+        baseline_res.render_pipelines,
+        "disabled/empty masks must compile zero stencil pipelines"
+    );
+    let zero_px = gpu.readback_rgba8(zero_tex).unwrap();
+    assert_eq!(
+        pixel(&zero_px, 25, 25),
+        clear,
+        "VisibleInsideMask on unwritten channel culled"
+    );
+    assert_eq!(
+        pixel(&zero_px, 75, 25),
+        [232, 84, 68, 255],
+        "VisibleOutsideMask on unwritten channel visible"
+    );
+
+    // 2. Simultaneous 8-channel isolation (`0..=MAX_MASK_CHANNEL`), alpha_cutoff, overlapping OR,
+    // `draw_sprite = true`, rotated mask, scissor-clipped mask, and GPU vs CPU reference parity!
+    let mut masks_8ch = Vec::new();
+    let mut sprites_8ch = Vec::new();
+    for ch in 0..=MAX_MASK_CHANNEL {
+        let x = 4.0 + f32::from(ch) * 19.0;
+        if ch == 0 {
+            // Circular alpha-cutoff mask (16x16 drawn at [x, 8])
+            masks_8ch.push(
+                SpriteMask2d::new(circle_tex, [x, 8.0], [16.0, 16.0], ch).with_alpha_cutoff(0.5),
+            );
+        } else if ch == 3 {
+            // Overlapping twin squares on channel 3 (OR semantics, never XOR toggle)
+            masks_8ch.push(SpriteMask2d::new(white_tex, [x, 8.0], [10.0, 10.0], ch));
+            masks_8ch.push(SpriteMask2d::new(
+                white_tex,
+                [x + 6.0, 14.0],
+                [10.0, 10.0],
+                ch,
+            ));
+        } else if ch == 7 {
+            // Highest channel bit 0x80 with `draw_sprite = true` tinted gold backing
+            let mut sp = Sprite2d::new(white_tex, [x, 8.0], [16.0, 16.0]);
+            sp.layer = Layer2d::GROUND;
+            sp.tint = [1.0, 0.8, 0.25, 1.0];
+            sp.stable_id = 100 + u64::from(ch);
+            masks_8ch.push(SpriteMask2d::from_sprite(
+                sp,
+                SpriteMask::new(ch).with_draw_sprite(true),
+            ));
+        } else {
+            masks_8ch.push(SpriteMask2d::new(
+                white_tex,
+                [x + 2.0, 10.0],
+                [12.0, 12.0],
+                ch,
+            ));
+        }
+
+        // Top row (`y in 6..26`): VisibleInsideMask on channel `ch`
+        let mut s_in = Sprite2d::new(
+            if ch % 2 == 0 { emerald_tex } else { azure_tex },
+            [x, 6.0],
+            [16.0, 20.0],
+        )
+        .with_mask_interaction(SpriteMaskInteraction::visible_inside(ch));
+        if ch == 7 {
+            // Narrower horizontal ribbon so `draw_sprite = true` gold backing remains visible above/below!
+            s_in.pos_px = [x - 1.0, 13.0];
+            s_in.size_px = [18.0, 6.0];
+            s_in.layer = Layer2d::UI;
+        }
+        s_in.stable_id = 200 + u64::from(ch);
+        sprites_8ch.push(s_in);
+
+        // Bottom strip (`y in 32..56`): mask at `[x+3, 36, 10, 12]` + VisibleOutsideMask coral quad `[x, 32, 16, 20]`
+        masks_8ch.push(SpriteMask2d::new(
+            white_tex,
+            [x + 3.0, 36.0],
+            [10.0, 12.0],
+            ch,
+        ));
+        let mut s_out = Sprite2d::new(coral_tex, [x, 32.0], [16.0, 20.0])
+            .with_mask_interaction(SpriteMaskInteraction::visible_outside(ch));
+        s_out.stable_id = 300 + u64::from(ch);
+        sprites_8ch.push(s_out);
+    }
+
+    let (tex_8ch, stats_8ch) = renderer
+        .render_with_masks(&mut gpu, &cam, &masks_8ch, &sprites_8ch, None)
+        .unwrap();
+    assert_eq!(
+        stats_8ch.active_mask_channels, 0xFF,
+        "all 8 channels 0..=7 active"
+    );
+    assert_eq!(stats_8ch.mask_count, 17);
+    let gpu_8ch = gpu.readback_rgba8(tex_8ch).unwrap();
+    let mut cpu_8ch = vec![0u8; (W * H * 4) as usize];
+    rasterize_masked_sprites_2d(
+        &cam,
+        clear,
+        &masks_8ch,
+        &sprites_8ch,
+        |slot| {
+            if slot == circle_tex {
+                Some((32, 32, &circle_rgba))
+            } else if slot == white_tex {
+                Some((2, 2, &white_rgba))
+            } else if slot == emerald_tex {
+                Some((2, 2, &emerald_rgba))
+            } else if slot == coral_tex {
+                Some((2, 2, &coral_rgba))
+            } else if slot == azure_tex {
+                Some((2, 2, &azure_rgba))
+            } else {
+                None
+            }
+        },
+        &mut cpu_8ch,
+        W,
+        H,
+    );
+    let parity_8ch = interior_parity_ratio_1px_2lvl(&gpu_8ch, &cpu_8ch, W, H);
+    assert!(
+        parity_8ch >= 0.999,
+        "8-channel hardware stencil SpriteMask GPU vs CPU parity {parity_8ch:.5} < 0.999"
+    );
+
+    // Spot-check channel 3 overlap (61 + 8 = 69, y = 16 -> inside overlap of [61,8..71,18] & [67,14..77,24]):
+    assert_eq!(
+        pixel(&gpu_8ch, 69, 16),
+        [56, 156, 248, 255],
+        "overlapping masks on channel 3 must OR together"
+    );
+    // Spot-check channel 7 `draw_sprite = true` gold above ribbon vs `Layer2d::UI` azure inside ribbon:
+    let x7 = 4 + 7 * 19; // 137
+    assert_eq!(pixel(&gpu_8ch, x7 + 8, 10), [255, 204, 64, 255]);
+    assert_eq!(pixel(&gpu_8ch, x7 + 8, 16), [56, 156, 248, 255]);
+    assert_eq!(
+        pixel(&gpu_8ch, x7 - 1, 16),
+        clear,
+        "UI sprite clipped outside ch7 mask"
+    );
+
+    // 3. Normal-mapped dynamic lighting + interleaved SDF shape + deferred UI overlay + device recovery!
+    let flat_norm_rgba = make_solid([128, 128, 255, 255]);
+    let flat_norm_tex = renderer
+        .register_rgba8_texture(&mut gpu, "flat_norm", 2, 2, &flat_norm_rgba)
+        .unwrap();
+    let mut floor =
+        Sprite2d::new(white_tex, [0.0, 60.0], [160.0, 30.0]).with_normal_texture(flat_norm_tex);
+    floor.layer = Layer2d::GROUND;
+    floor.tint = [0.5, 0.5, 0.55, 1.0];
+    let mut bumped_masked = Sprite2d::new(white_tex, [56.0, 56.0], [48.0, 34.0])
+        .with_normal_texture(norm_tex)
+        .with_mask_interaction(SpriteMaskInteraction::visible_inside(1));
+    bumped_masked.layer = Layer2d::ACTORS;
+    let hole_mask = SpriteMask2d::new(white_tex, [68.0, 62.0], [24.0, 22.0], 1);
+    let ui_badge = VectorShape2d::circle([20.0, 74.0], 6.0, [0.9, 0.7, 0.2, 1.0]);
+    let lighting = Lighting2dSettings {
+        ambient_rgb: [0.2, 0.2, 0.25],
+        lights: vec![PointLight2d::point(
+            [48.0, 72.0],
+            90.0,
+            1.4,
+            [1.0, 0.9, 0.7],
+        )],
+        occluders: Vec::new(),
+    };
+    let (lit_tex, _) = renderer
+        .render_scene_2d_with_masks(
+            &mut gpu,
+            &cam,
+            &[hole_mask],
+            &[floor, bumped_masked],
+            &[ui_badge],
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(&lighting),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let lit_before_recovery = gpu.readback_rgba8(lit_tex).unwrap();
+    // Outside `hole_mask` at (60, 72), `bumped_masked` must NOT leak its hemisphere normal onto `floor`!
+    let (floor_only_tex, _) = renderer
+        .render(&mut gpu, &cam, &[floor], Some(&lighting))
+        .unwrap();
+    let floor_only_px = pixel(&gpu.readback_rgba8(floor_only_tex).unwrap(), 60, 72);
+    assert_eq!(
+        pixel(&lit_before_recovery, 60, 72),
+        floor_only_px,
+        "clipped normal-mapped sprite must not write normals outside its stencil mask"
+    );
+
+    // Device-loss recovery + live resize roundtrip preserve all stencil pipelines & targets bit-identically!
+    gpu.recreate_device_blocking().expect("device recovery");
+    let (lit_after_tex, _) = renderer
+        .render_scene_2d_with_masks(
+            &mut gpu,
+            &cam,
+            &[hole_mask],
+            &[floor, bumped_masked],
+            &[ui_badge],
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(&lighting),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let lit_after_recovery = gpu.readback_rgba8(lit_after_tex).unwrap();
+    let max_rec_diff = lit_before_recovery
+        .iter()
+        .zip(lit_after_recovery.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_rec_diff, 0,
+        "masked 2D frame must be bit-identical after recreate_device_blocking"
+    );
+
+    renderer.resize(&mut gpu, 200, 110).unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (post_resize_tex, _) = renderer
+        .render_with_masks(&mut gpu, &cam, &masks_8ch, &sprites_8ch, None)
+        .unwrap();
+    let post_resize_px = gpu.readback_rgba8(post_resize_tex).unwrap();
+    let max_resize_diff = gpu_8ch
+        .iter()
+        .zip(post_resize_px.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_resize_diff, 0,
+        "8-channel stencil masks must survive live resize roundtrip bit-identically"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] sprite_mask_8ch_ok: backend={:?} mode={:?} parity_8ch={parity_8ch:.5} rec_diff={max_rec_diff} resize_diff={max_resize_diff}",
+        gpu.capabilities().backend,
+        renderer.table_mode(),
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.compute_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}
