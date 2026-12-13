@@ -561,6 +561,121 @@ pub fn ray_intersect_aabb_local(
     Some((t_min, t_max))
 }
 
+fn try_normalize_ray_dir_f64(dir: [f32; 3]) -> Option<(Vec3, glam::DVec3)> {
+    if !dir.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let raw = glam::DVec3::new(f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2]));
+    let max_abs = raw.abs().max_element();
+    if !max_abs.is_finite() || max_abs <= 0.0 {
+        return None;
+    }
+    let scaled = raw / max_abs;
+    let len = scaled.length();
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    let dn = scaled / len;
+    #[allow(clippy::cast_possible_truncation)]
+    let vf = Vec3::new(dn.x as f32, dn.y as f32, dn.z as f32);
+    if !vf.is_finite() {
+        return None;
+    }
+    Some((vf, dn))
+}
+
+fn ray_intersect_aabb_local_f64(
+    origin: glam::DVec3,
+    dir: glam::DVec3,
+    aabb: Aabb3d,
+    max_t: f64,
+) -> Option<(f64, f64)> {
+    if !origin.is_finite() || !dir.is_finite() || !max_t.is_finite() || max_t < 0.0 {
+        return None;
+    }
+    for axis in 0..3 {
+        if !aabb.min[axis].is_finite()
+            || !aabb.max[axis].is_finite()
+            || aabb.min[axis] > aabb.max[axis]
+        {
+            return None;
+        }
+    }
+    let mut t_min = 0.0_f64;
+    let mut t_max = max_t.max(0.0);
+    let o = origin.to_array();
+    let d = dir.to_array();
+    for axis in 0..3 {
+        let da = d[axis];
+        let lo = f64::from(aabb.min[axis]);
+        let hi = f64::from(aabb.max[axis]);
+        if da.abs() < 1e-18 {
+            if o[axis] < lo || o[axis] > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / da;
+            let mut t0 = (lo - o[axis]) * inv;
+            let mut t1 = (hi - o[axis]) * inv;
+            if !t0.is_finite() || !t1.is_finite() {
+                return None;
+            }
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_max < t_min {
+                return None;
+            }
+        }
+    }
+    Some((t_min, t_max))
+}
+
+fn ray_intersect_triangle_local_f64(
+    origin: glam::DVec3,
+    dir: glam::DVec3,
+    v0: glam::DVec3,
+    v1: glam::DVec3,
+    v2: glam::DVec3,
+    double_sided: bool,
+    max_t: f64,
+) -> Option<(f64, [f32; 2], glam::DVec3, bool)> {
+    const EPS: f64 = 1e-12;
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if !double_sided && det < EPS {
+        return None;
+    }
+    if det.abs() < EPS {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - v0;
+    let u = tvec.dot(pvec) * inv_det;
+    if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * inv_det;
+    if v < -1e-9 || u + v > 1.0 + 1e-9 {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv_det;
+    if !(0.0..=max_t).contains(&t) {
+        return None;
+    }
+    let back_face = det < 0.0;
+    let geo_n = e1.cross(e2).try_normalize().unwrap_or(glam::DVec3::Y);
+    let oriented_n = if back_face { -geo_n } else { geo_n };
+    #[allow(clippy::cast_possible_truncation)]
+    let bary = [u.clamp(0.0, 1.0) as f32, v.clamp(0.0, 1.0) as f32];
+    Some((t, bary, oriented_n, back_face))
+}
+
 /// Intersects a world-space [`Ray3d`] with a world-space sphere in camera-relative-safe `f64` math.
 #[must_use]
 pub fn ray_intersect_sphere(
@@ -569,17 +684,15 @@ pub fn ray_intersect_sphere(
     radius: f32,
     max_distance: f32,
 ) -> Option<RayHit3d> {
+    let eff_max_distance = sanitize_pick_max_distance_3d(max_distance)?;
     if !radius.is_finite()
         || radius <= 0.0
-        || !max_distance.is_finite()
-        || max_distance <= 0.0
         || !center_world.iter().all(|v| v.is_finite())
         || !ray.origin_world.iter().all(|v| v.is_finite())
     {
         return None;
     }
-    let dir = normalize_vec3_f64_or_picking(ray.direction, Vec3::NEG_Z);
-    let dir_d = glam::DVec3::new(f64::from(dir.x), f64::from(dir.y), f64::from(dir.z)).normalize();
+    let (dir, dir_d) = try_normalize_ray_dir_f64(ray.direction)?;
     // Hearn-Baker orthogonal projection in `f64` eliminates `b^2 - c` catastrophic cancellation
     // when `|origin - center| >> radius` (e.g., 32 km..100 km) while staying bit-identical across shifts.
     let oc_d = glam::DVec3::new(
@@ -604,11 +717,14 @@ pub fn ray_intersect_sphere(
     } else {
         return None;
     };
-    if !t_d.is_finite() || t_d > f64::from(max_distance) {
+    if !t_d.is_finite() || t_d > f64::from(eff_max_distance) {
         return None;
     }
     #[allow(clippy::cast_possible_truncation)]
     let t = t_d as f32;
+    if !(0.0..=eff_max_distance).contains(&t) {
+        return None;
+    }
     let rel_hit_d = oc_d + dir_d * t_d;
     let hit_len = rel_hit_d.length();
     let mut normal = if hit_len.is_finite() && hit_len > 1e-12 {
@@ -641,19 +757,15 @@ pub fn ray_intersect_plane(
     double_sided: bool,
     max_distance: f32,
 ) -> Option<RayHit3d> {
-    if !max_distance.is_finite()
-        || max_distance <= 0.0
-        || !plane_point_world.iter().all(|v| v.is_finite())
+    let eff_max_distance = sanitize_pick_max_distance_3d(max_distance)?;
+    if !plane_point_world.iter().all(|v| v.is_finite())
         || !ray.origin_world.iter().all(|v| v.is_finite())
         || !plane_normal.iter().all(|v| v.is_finite())
     {
         return None;
     }
-    let dir = normalize_vec3_f64_or_picking(ray.direction, Vec3::NEG_Z);
+    let (_dir, dir_d) = try_normalize_ray_dir_f64(ray.direction)?;
     let n = normalize_vec3_f64_or_picking(plane_normal, Vec3::Y);
-    let dir_d = glam::DVec3::new(f64::from(dir.x), f64::from(dir.y), f64::from(dir.z))
-        .try_normalize()
-        .unwrap_or(glam::DVec3::NEG_Z);
     let n_d = if plane_normal.iter().all(|v| v.is_finite()) {
         let raw = glam::DVec3::new(
             f64::from(plane_normal[0]),
@@ -680,12 +792,12 @@ pub fn ray_intersect_plane(
     let diff_d =
         glam::DVec3::from_array(plane_point_world) - glam::DVec3::from_array(ray.origin_world);
     let t_d = diff_d.dot(n_d) / denom_d;
-    if !t_d.is_finite() || !(0.0..=f64::from(max_distance)).contains(&t_d) {
+    if !t_d.is_finite() || !(0.0..=f64::from(eff_max_distance)).contains(&t_d) {
         return None;
     }
     #[allow(clippy::cast_possible_truncation)]
     let t = t_d as f32;
-    if !(0.0..=max_distance).contains(&t) {
+    if !(0.0..=eff_max_distance).contains(&t) {
         return None;
     }
     let oriented_n = if back_face { -n } else { n };
@@ -801,11 +913,17 @@ pub fn ray_intersect_mesh_quat(
             f64::from(rotation_quat[2]),
             f64::from(rotation_quat[3]),
         );
-        let len = dq.length();
-        if len.is_finite() && len > 1e-12 {
-            let dn = dq / len;
-            #[allow(clippy::cast_possible_truncation)]
-            Quat::from_xyzw(dn.x as f32, dn.y as f32, dn.z as f32, dn.w as f32)
+        let max_abs = dq.abs().max_element();
+        if max_abs.is_finite() && max_abs > 0.0 {
+            let scaled = dq / max_abs;
+            let len = scaled.length();
+            if len.is_finite() && len > 0.0 {
+                let dn = scaled / len;
+                #[allow(clippy::cast_possible_truncation)]
+                Quat::from_xyzw(dn.x as f32, dn.y as f32, dn.z as f32, dn.w as f32)
+            } else {
+                Quat::IDENTITY
+            }
         } else {
             Quat::IDENTITY
         }
@@ -860,14 +978,7 @@ pub fn ray_intersect_mesh_rot_scale(
     {
         return None;
     }
-    let world_dir = normalize_vec3_f64_or_picking(ray.direction, Vec3::NEG_Z);
-    let world_dir_d = glam::DVec3::new(
-        f64::from(world_dir.x),
-        f64::from(world_dir.y),
-        f64::from(world_dir.z),
-    )
-    .try_normalize()
-    .unwrap_or(glam::DVec3::NEG_Z);
+    let (world_dir, world_dir_d) = try_normalize_ray_dir_f64(ray.direction)?;
     // Subtract ray origin and object position in f64 and invert the 3x3 basis in f64 with
     // scale-normalized rank check so millimeter-authored (`1e-4`) and vista-scaled meshes stay pickable!
     let rel_origin_d =
@@ -914,43 +1025,27 @@ pub fn ray_intersect_mesh_rot_scale(
         return None;
     }
     let local_dir_d = local_dir_raw_d / local_dir_len_d;
-    #[allow(clippy::cast_possible_truncation)]
-    let local_origin = Vec3::new(
-        local_origin_d
-            .x
-            .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
-        local_origin_d
-            .y
-            .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
-        local_origin_d
-            .z
-            .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
-    );
-    #[allow(clippy::cast_possible_truncation)]
-    let local_dir = Vec3::new(
-        local_dir_d.x as f32,
-        local_dir_d.y as f32,
-        local_dir_d.z as f32,
-    );
     // Distance conversion: world_t = local_t / local_dir_len_d, so max_local_t = eff_max_distance * local_dir_len_d.
-    #[allow(clippy::cast_possible_truncation)]
-    let mut best_local_t =
-        (f64::from(eff_max_distance) * local_dir_len_d).min(f64::from(f32::MAX)) as f32;
-    if !best_local_t.is_finite() {
-        return None;
+    let mut best_local_t_d = f64::from(eff_max_distance) * local_dir_len_d;
+    if !best_local_t_d.is_finite() {
+        best_local_t_d = f64::MAX * 0.5;
     }
 
-    // Fast broad-phase local AABB rejection.
-    let (aabb_enter, _) =
-        ray_intersect_aabb_local(local_origin, local_dir, collider.local_aabb, best_local_t)?;
-    if aabb_enter > best_local_t {
+    // Fast broad-phase local AABB rejection in exact `f64` (preserving sub-millimeter accuracy at 20,000+ km).
+    let (aabb_enter_d, _) = ray_intersect_aabb_local_f64(
+        local_origin_d,
+        local_dir_d,
+        collider.local_aabb,
+        best_local_t_d,
+    )?;
+    if aabb_enter_d > best_local_t_d {
         return None;
     }
 
     // Note: `inv_upper` already reflects mirrored (`det < 0.0`, world `FrontFace::Cw`) rays back
     // into local `FrontFace::Ccw` `(p0, p1, p2)` winding; keeping `(p0, p1, p2)` unswapped matches
     // GPU `FrontFace::Cw` back-face culling and preserves `(tri[0], tri[1], tri[2])` barycentrics.
-    let mut best: Option<(f32, [f32; 2], Vec3, u32, bool)> = None;
+    let mut best: Option<(f64, [f32; 2], glam::DVec3, u32, bool)> = None;
     for (tri_i, tri) in collider.indices.as_chunks::<3>().0.iter().enumerate() {
         let Some(&p0) = collider
             .positions
@@ -970,30 +1065,30 @@ pub fn ray_intersect_mesh_rot_scale(
         else {
             continue;
         };
-        let v0 = Vec3::from_array(p0);
-        let v1 = Vec3::from_array(p1);
-        let v2 = Vec3::from_array(p2);
-        if let Some((t_local, bary, local_n, back_face)) = ray_intersect_triangle_local(
-            local_origin,
-            local_dir,
+        let v0 = glam::DVec3::new(f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2]));
+        let v1 = glam::DVec3::new(f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2]));
+        let v2 = glam::DVec3::new(f64::from(p2[0]), f64::from(p2[1]), f64::from(p2[2]));
+        if let Some((t_local_d, bary, local_n_d, back_face)) = ray_intersect_triangle_local_f64(
+            local_origin_d,
+            local_dir_d,
             v0,
             v1,
             v2,
             double_sided,
-            best_local_t,
+            best_local_t_d,
         ) && if best.is_none() {
-            t_local <= best_local_t
+            t_local_d <= best_local_t_d
         } else {
-            t_local < best_local_t
+            t_local_d < best_local_t_d
         } {
-            best_local_t = t_local;
+            best_local_t_d = t_local_d;
             let tri_u32 = u32::try_from(tri_i).unwrap_or(u32::MAX);
-            best = Some((t_local, bary, local_n, tri_u32, back_face));
+            best = Some((t_local_d, bary, local_n_d, tri_u32, back_face));
         }
     }
 
-    let (t_local, barycentric, local_n, triangle_index, back_face) = best?;
-    let world_t_d = f64::from(t_local) / local_dir_len_d;
+    let (t_local_d, barycentric, local_n_d, triangle_index, back_face) = best?;
+    let world_t_d = t_local_d / local_dir_len_d;
     if !world_t_d.is_finite() || !(0.0..=f64::from(eff_max_distance)).contains(&world_t_d) {
         return None;
     }
@@ -1002,11 +1097,7 @@ pub fn ray_intersect_mesh_rot_scale(
     if !(0.0..=eff_max_distance).contains(&world_t) {
         return None;
     }
-    let local_n_d = glam::DVec3::new(
-        f64::from(local_n.x),
-        f64::from(local_n.y),
-        f64::from(local_n.z),
-    );
+    let _ = world_dir;
     let world_n_raw_d = inv_upper_d.transpose() * local_n_d;
     let wn_max = world_n_raw_d.abs().max_element();
     let mut world_n = if wn_max.is_finite() && wn_max > 0.0 {

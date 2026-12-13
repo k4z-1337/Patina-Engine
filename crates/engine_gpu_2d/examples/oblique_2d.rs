@@ -864,6 +864,56 @@ fn render_all_three_tiers_and_final_lit(
                 "Slice 41 stencil/phases preflight failed: clean={s41_clean:?}, dbg={s41_dbg:?}"
             ));
         }
+
+        // Slice 44 preflight: Route A1 `Opaque3dRoute2d::ObliqueSharedDepth` (`OpaqueAndMask` + `Transparent`
+        // sharing `Depth24PlusStencil8` inside `Lit2dPass` on both WebGPU and WebGL2).
+        let mut s44_stages = Vec::new();
+        let mut s44_cb = |_g: &mut GpuDevice,
+                          _e: &mut engine_gpu::FrameEncoder,
+                          ctx: engine_gpu_2d::Opaque3dEncodeContext2d| {
+            if ctx.depth_stencil_target.is_none() {
+                return Err(engine_gpu::GpuError::InvalidDescriptor {
+                    field: "Opaque3dEncodeContext2d.depth_stencil_target",
+                    detail: "missing shared Depth24PlusStencil8 on ObliqueSharedDepth".to_owned(),
+                });
+            }
+            if let Some(st) = ctx.shared_depth_stage {
+                s44_stages.push(st);
+            }
+            Ok(())
+        };
+        let s44_a1 = scene
+            .look_passes
+            .render_frame_with_phases(
+                gpu,
+                &LookFrame2d {
+                    sprites: &masked_sprites,
+                    oblique_meshes: &[],
+                    ..pf_frame
+                },
+                Some(&mut LookFrameMaterials2d {
+                    sprite_masks: &mask_in,
+                    ..LookFrameMaterials2d::default()
+                }),
+                Some(&mut LookFramePhases2d {
+                    opaque_3d: Some((Opaque3dRoute2d::ObliqueSharedDepth, &mut s44_cb)),
+                    debug_overlay: None,
+                    overlay_ring: None,
+                    include_debug_overlay: false,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        if s44_stages
+            != [
+                engine_gpu_2d::ObliqueSharedDepthStage2d::OpaqueAndMask,
+                engine_gpu_2d::ObliqueSharedDepthStage2d::Transparent,
+            ]
+            || !s44_a1.executed_phases.contains(&RenderPhase2d::Opaque3d)
+        {
+            return Err(format!(
+                "Slice 44 Route A1 ObliqueSharedDepth browser preflight failed: stages={s44_stages:?}, stats={s44_a1:?}"
+            ));
+        }
     }
 
     let lit_settings = LookSettings2d {

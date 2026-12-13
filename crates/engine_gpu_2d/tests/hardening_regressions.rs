@@ -4800,6 +4800,489 @@ fn repro_s39_bug5_psd_unicode_layer_name_roundtrip_stacking_order_and_digest_len
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+)]
+fn repro_s44_bug3_route_b_blooms_native_3d_highlights_and_post_edge_distance_i64_and_100km_post_lights()
+ {
+    use engine_gpu::{
+        BlendMode, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, GpuDevice, LoadOp,
+        NegotiationPolicy, RenderPassDesc, RenderPipelineDesc, ShaderDesc, StoreOp, TextureDesc,
+        TextureFormat, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        BloomSettings2d, ExtractedLighting2d, ExtractedPostLight2d, LookFrame2d, LookFramePhases2d,
+        LookPasses2d, LookQuality2d, LookSettings2d, Opaque3dEncodeContext2d, Opaque3dRoute2d,
+        PostViewUniform2d, SceneCache2d, ViewportConfig2d, build_post_light_instances_2d,
+        post_lights_cpu_2d, post_logical_px_from_edge_2d, zoomed_layout_2d,
+    };
+
+    // 1. `post_logical_px_from_edge_2d` must not wrap `i32` subtraction when `p` and `dst_origin` span > i32::MAX:
+    let view_extreme = PostViewUniform2d {
+        surface_size: [2_000_000_000.0, 200.0],
+        px_per_logical: [1.0, 1.0],
+        dst_origin: [1_500_000_000, 0],
+        dst_size: [100, 100],
+        shift: [0, 0],
+        texel_upscale: 1,
+        zoom: 1.0,
+        scene_origin: [0.0, 0.0],
+        sub_texel_frac: [0.0, 0.0],
+        scene_size: [100.0, 100.0],
+        _pad: [0.0, 0.0],
+        globals: [0.0; 4],
+    };
+    let d_edge = post_logical_px_from_edge_2d(&view_extreme, [-1_500_000_000, 50]);
+    assert!(
+        d_edge <= 0.0,
+        "point far left of dst_origin wrapped i32 subtraction into positive interior distance {d_edge}"
+    );
+
+    // 2. `+100 km` (`3_200_000.0` px at `z = 4.0` -> `scene_origin = 12_800_000.0`, where `f32` ULP is `1.0`!)
+    //    `build_post_light_instances_2d` + `post_lights_cpu_2d` exact shift invariance vs origin:
+    let eval_post_light = |base_world: f32| -> (f32, Vec<u8>) {
+        let view = PostViewUniform2d {
+            surface_size: [16.0, 16.0],
+            px_per_logical: [1.0, 1.0],
+            dst_origin: [0, 0],
+            dst_size: [16, 16],
+            shift: [0, 0],
+            texel_upscale: 1,
+            zoom: 4.0,
+            scene_origin: [base_world * 4.0 - 1.0, base_world * 4.0 - 1.0],
+            sub_texel_frac: [0.0, 0.0],
+            scene_size: [16.0, 16.0],
+            _pad: [0.0, 0.0],
+            globals: [0.0; 4],
+        };
+        let lights = [ExtractedPostLight2d {
+            position: [base_world + 1.25, base_world + 1.75],
+            radius: 2.5,
+            bands: 4,
+            color: [1.0, 0.7, 0.3],
+        }];
+        let mut inst = Vec::new();
+        build_post_light_instances_2d(&lights, 1.0, &view, &mut inst);
+        let mut img = vec![20_u8; 16 * 16 * 4];
+        post_lights_cpu_2d(&mut img, [16, 16], &view, &inst);
+        (inst[0].center[0] - base_world, img)
+    };
+    let (dx0, img0) = eval_post_light(0.0);
+    let (dx100k, img100k) = eval_post_light(3_200_000.0);
+    assert!(
+        (dx100k - dx0).abs() < 1.0e-5 && img0 == img100k,
+        "+100km z=4 PostLights snapped/diverged from near-origin: dx0={dx0}, dx100k={dx100k}"
+    );
+
+    // 3. Live GPU Route B (`Opaque3dRoute2d::Native`): `WorldBloom2dPass` must bloom bright 3D
+    //    highlights rendered into `post_target` even when `scene_target` has ZERO 2D sprites!
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+            .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+        let vp_cfg = ViewportConfig2d {
+            internal_size_px: [64, 64],
+            ..ViewportConfig2d::default()
+        };
+        let (layout, zf) = zoomed_layout_2d(&vp_cfg, [128, 128], 0);
+        let mut scene_cache = SceneCache2d::new();
+        let st = scene_cache
+            .acquire(
+                &mut gpu,
+                layout.scene_target_size_px(),
+                layout.scene_target_size_px(),
+                false,
+                false,
+            )
+            .unwrap();
+        let out_rt = gpu
+            .create_texture(&TextureDesc {
+                label: "s44_routeb_bloom_out".to_owned(),
+                width: 128,
+                height: 128,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let sh3d = gpu
+            .create_shader(&ShaderDesc {
+                label: "s44_routeb_spot_sh".to_owned(),
+                wgsl: r#"
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    return vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
+"#
+                .to_owned(),
+            })
+            .unwrap();
+        let pipe3d = gpu
+            .create_render_pipeline(&RenderPipelineDesc {
+                label: "s44_routeb_spot_pipe".to_owned(),
+                shader: sh3d,
+                vertex_entry: "vs".to_owned(),
+                fragment_entry: Some("fs".to_owned()),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                ..RenderPipelineDesc::default()
+            })
+            .unwrap();
+        let mut look_passes = LookPasses2d::new();
+        let settings = LookSettings2d {
+            quality: LookQuality2d::High,
+            bloom: BloomSettings2d {
+                enabled: true,
+                threshold: 0.2,
+                intensity: 1.0,
+                ..BloomSettings2d::default()
+            },
+            ..LookSettings2d::default()
+        };
+        // 3D draws a bright white 16x16 square at `[56..72, 56..72]` on black background; 2D scene_target is empty (transparent)!
+        let mut draw_3d = |g: &mut GpuDevice,
+                           enc: &mut engine_gpu::FrameEncoder,
+                           ctx: Opaque3dEncodeContext2d| {
+            enc.render_pass(
+                g,
+                None,
+                &RenderPassDesc {
+                    label: "s44_3d_bright_square".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(ctx.color_target),
+                        resolve_target: None,
+                        load: LoadOp::Clear(ClearColor::BLACK),
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |rp| {
+                    rp.set_scissor_rect(56, 56, 16, 16);
+                    rp.set_pipeline(pipe3d)?;
+                    rp.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )
+        };
+        look_passes
+            .render_frame_with_phases(
+                &mut gpu,
+                &LookFrame2d {
+                    scene_target: st.color,
+                    scene_target_size: st.size,
+                    clear_scene: Some(ClearColor {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }),
+                    output_target: out_rt,
+                    output_format: TextureFormat::Rgba8Unorm,
+                    layout: &layout,
+                    base_viewport_scale: zf.base_scale,
+                    target_origin_texels: [-1, -1],
+                    sub_texel_frac: [0.0, 0.0],
+                    art_zoom: 1,
+                    settings: &settings,
+                    reduced_motion_period: None,
+                    grade_lut_a: None,
+                    grade_lut_b: None,
+                    fog_state: None,
+                    fog_noise_texture: None,
+                    globals_vec4: [0.0; 4],
+                    lit_rig: &ExtractedLighting2d::default(),
+                    sprites: &[],
+                    shadow_casters: &[],
+                    oblique_meshes: &[],
+                    particle_batches: &[],
+                    post_lights: &[],
+                    ui: None,
+                },
+                None,
+                Some(&mut LookFramePhases2d {
+                    opaque_3d: Some((Opaque3dRoute2d::Native, &mut draw_3d)),
+                    debug_overlay: None,
+                    overlay_ring: None,
+                    include_debug_overlay: false,
+                }),
+            )
+            .unwrap();
+        let rgba = gpu.readback_rgba8(out_rt).unwrap();
+        // Check halo pixel `(52, 64)` 4 px outside the `[56..72, 56..72]` 3D white square:
+        let halo_idx = (64 * 128 + 52) * 4;
+        let halo_r = rgba[halo_idx];
+        look_passes.destroy(&mut gpu).unwrap();
+        scene_cache.destroy(&mut gpu).unwrap();
+        gpu.destroy_render_pipeline(pipe3d).unwrap();
+        gpu.destroy_shader(sh3d).unwrap();
+        gpu.destroy_texture(out_rt).unwrap();
+        assert!(
+            halo_r >= 8,
+            "Route B (`Opaque3dRoute2d::Native`) WorldBloom2dPass read empty 2D scene_target instead of native 3D post_target: halo pixel (52, 64) R={halo_r} == 0!"
+        );
+    }
+}
+
+#[test]
+fn repro_s44_bug4_particles2d_100km_sub4px_velocity_wire_deser_invariants_and_spin_wrap() {
+    use engine_gpu_2d::{ParticleEmitterConfig2d, ParticlePool2d};
+
+    // 1. At `+100 km` (`100_000_000.0` px, where `f32` ULP is `8.0` px!), a particle moving at `1.5` px/tick
+    //    for 20 ticks (`+30.0` px) must actually advance ~30 px instead of freezing forever at `100_000_000.0`!
+    let mut pool = ParticlePool2d::new(
+        ParticleEmitterConfig2d {
+            origin_px: [100_000_000.0, 0.0],
+            spawn_jitter_px: [0.0, 0.0],
+            base_vel_px_per_tick: [1.5, 0.0],
+            vel_jitter_px_per_tick: [0.0, 0.0],
+            gravity_px_per_tick2: [0.0, 0.0],
+            drag_per_tick: 1.0,
+            lifetime_ticks_range: [100, 100],
+            spin_rad_per_tick: 17.0,
+            ..ParticleEmitterConfig2d::default()
+        },
+        16,
+        42,
+    );
+    pool.spawn(1);
+    for _ in 0..20 {
+        pool.step_tick();
+    }
+    let json_after = serde_json::to_value(&pool).unwrap();
+    let x_after = json_after["particles"][0]["pos_px"][0].as_f64().unwrap();
+    assert!(
+        (x_after - 100_000_032.0).abs() <= 8.0 && x_after > 100_000_016.0,
+        "ParticlePool2d froze sub-ULP velocity at +100km: x_after={x_after}"
+    );
+    let rot_after = json_after["particles"][0]["rotation_rad"].as_f64().unwrap();
+    assert!(
+        (0.0..std::f64::consts::TAU + 1.0e-5).contains(&rot_after),
+        "ParticlePool2d::step_tick must wrap rotation_rad into [0, TAU), got {rot_after}"
+    );
+
+    // 2. Deserializing corrupted wire state with expired (`age_ticks >= max_ticks`), `max_ticks == 0`,
+    //    duplicate `id`s, and stale `next_id <= max(id)` must filter dead entries, deduplicate IDs,
+    //    and advance `next_id > max(id)` so newly spawned particles never collide!
+    let raw_json = serde_json::json!({
+        "config": ParticleEmitterConfig2d::default(),
+        "max_particles": 16,
+        "rng_state": 7,
+        "next_id": 2,
+        "particles": [
+            {"pos_px": [1.0, 2.0], "vel_px": [0.0, 0.0], "rotation_rad": 0.0, "age_ticks": 5, "max_ticks": 5, "id": 10},
+            {"pos_px": [1.0, 2.0], "vel_px": [0.0, 0.0], "rotation_rad": 0.0, "age_ticks": 0, "max_ticks": 0, "id": 11},
+            {"pos_px": [3.0, 4.0], "vel_px": [0.0, 0.0], "rotation_rad": 0.0, "age_ticks": 1, "max_ticks": 10, "id": 50},
+            {"pos_px": [5.0, 6.0], "vel_px": [0.0, 0.0], "rotation_rad": 0.0, "age_ticks": 1, "max_ticks": 10, "id": 50}
+        ]
+    });
+    let mut restored: ParticlePool2d = serde_json::from_value(raw_json).unwrap();
+    assert_eq!(
+        restored.active_count(),
+        1,
+        "wire deserialization must drop expired (age>=max), zero-max, and duplicate-ID particles"
+    );
+    restored.spawn(1);
+    let spawned_json = serde_json::to_value(&restored).unwrap();
+    let id0 = spawned_json["particles"][0]["id"].as_u64().unwrap();
+    let id1 = spawned_json["particles"][1]["id"].as_u64().unwrap();
+    assert!(
+        id1 > id0 && id0 == 50,
+        "newly spawned particle ID ({id1}) must exceed existing max ID ({id0})"
+    );
+}
+
+#[test]
+fn repro_s44_bug5_destruction2d_64bit_structure_painter_order_and_100km_sag_offset_sum() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::destruction2d::{
+        ArtQuad, DestructionArtCache2d, DestructionBatch2d, DrawBody2d, DrawBox2d, PieceState2d,
+        art_quads_for_bodies,
+    };
+
+    // 1. Two 64-bit entity/structure IDs whose low 32 bits invert their painter submission order:
+    //    `structure_back = (1 << 32) | 50` submitted FIRST, `structure_front = (2 << 32) | 10` submitted SECOND.
+    //    Previously `(structure << 32) ^ piece` truncated the upper 32 bits, assigning `50 << 32` to the back
+    //    quad and `10 << 32` to the front quad — inverting `Sprite2d::stable_id` tie-break draw order!
+    let structure_back: u64 = (1_u64 << 32) | 50;
+    let structure_front: u64 = (2_u64 << 32) | 10;
+    let fake_slot = serde_json::from_value::<TextureSlotHandle>(
+        serde_json::json!({"index": 1, "generation": 1}),
+    )
+    .unwrap();
+    let mut cache = DestructionArtCache2d::new();
+    cache
+        .bind_atlas_subframe(structure_back, fake_slot, [64, 64], [0, 0, 16, 16])
+        .unwrap();
+    cache
+        .bind_atlas_subframe(structure_front, fake_slot, [64, 64], [16, 0, 16, 16])
+        .unwrap();
+
+    let quads = [
+        ArtQuad {
+            structure: structure_back,
+            piece: 0,
+            centre: [10.0, 10.0],
+            half: [4.0, 4.0],
+            rotation: 0.0,
+            src: [0, 0, 8, 8],
+            tint: [255, 0, 0, 255],
+        },
+        ArtQuad {
+            structure: structure_front,
+            piece: 0,
+            centre: [10.0, 10.0],
+            half: [4.0, 4.0],
+            rotation: 0.0,
+            src: [0, 0, 8, 8],
+            tint: [0, 255, 0, 255],
+        },
+    ];
+    let mut batch = DestructionBatch2d::new(16);
+    batch.set_enabled(true);
+    let report = batch.prepare_art_quads(&cache, &quads);
+    assert_eq!(report.emitted_sprites, 2);
+    let sprites = batch.sprites();
+    assert!(
+        sprites[0].stable_id < sprites[1].stable_id,
+        "64-bit structure IDs inverted painter order: back stable_id={} >= front stable_id={}",
+        sprites[0].stable_id,
+        sprites[1].stable_id
+    );
+
+    // 2. At `+100 km` (`100_000_000.0` px, `f32` ULP = `8.0` px), `sag_px = 3.0` + `offset.y = 3.0` (`+6.0` px total,
+    //    which rounds `100_000_006.0 -> 100_000_008.0` in a single `f64` sum) previously lost BOTH `3.0` increments
+    //    via sequential `f32` `(100_000_000.0 + 3.0) + 3.0 == 100_000_000.0`!
+    let bodies = [DrawBody2d {
+        id: "destruct-1-p1".to_owned(),
+        state: PieceState2d::Intact,
+        piece: Some(1),
+        position: [0.0, 100_000_000.0],
+        rotation: 0.0,
+        stress: 0.0,
+        sag_px: 3.0,
+        boxes: vec![DrawBox2d {
+            piece: 1,
+            offset: [0.0, 3.0],
+            half: [4.0, 4.0],
+        }],
+    }];
+    let built = art_quads_for_bodies(1, &bodies, [16, 16], [8.0, 8.0], true, |_| {
+        Some(([0.0, 0.0], [4.0, 4.0]))
+    });
+    assert_eq!(built.len(), 1);
+    assert!(
+        built[0].centre[1] > 100_000_004.0,
+        "sequential f32 (position + sag) + offset lost +6px displacement at +100km: centre.y={}",
+        built[0].centre[1]
+    );
+}
+
+#[test]
+fn repro_s44_bug6_spline2d_rtl_upward_normal_overhang_top_surface_and_100km_terrain_fill() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{Layer2d, Spline2d, SplineTerrainStyle2d, emit_spline_terrain_sprites};
+
+    // 1. Right-to-left open terrain spline (`x: 100 -> 0` at `y = 50`): `height_at_x` must return an
+    //    UPWARD (`normal.y < 0.0` in Y-down 2D coordinates) ground normal, NOT inverted downward `[0, +1]`!
+    let rtl = Spline2d {
+        points: vec![[100.0, 50.0], [0.0, 50.0]],
+        closed: false,
+    };
+    let rtl_samples = rtl.sample_polyline(4);
+    let (y_rtl, n_rtl) = Spline2d::height_at_x(&rtl_samples, 50.0).unwrap();
+    assert!((y_rtl - 50.0).abs() < 1.0e-3);
+    assert!(
+        n_rtl[1] < -0.9,
+        "right-to-left terrain spline returned downward normal {n_rtl:?} instead of upward [0, -1]"
+    );
+
+    // 2. Overhanging cliff / cave polyline (`(0, 80) -> (60, 80) -> (20, 50) -> (100, 30)`):
+    //    at `x = 40`, three segments overlap (`y = 80`, `y = 65`, `y = 45`); `height_at_x` must pick
+    //    the HIGHEST ground surface (`min y == 45.0`), not the cave floor (`80.0`)!
+    let overhang = Spline2d {
+        points: vec![[0.0, 80.0], [60.0, 80.0], [20.0, 50.0], [100.0, 30.0]],
+        closed: false,
+    };
+    let oh_samples = overhang.sample_polyline(1);
+    let (y_top, n_top) = Spline2d::height_at_x(&oh_samples, 40.0).unwrap();
+    assert!(
+        (y_top - 45.0).abs() < 0.5 && n_top[1] < 0.0,
+        "overhanging terrain must return highest ground surface y=45 with upward normal, got y={y_top}, n={n_top:?}"
+    );
+
+    // 3. At `+100 km` (`x in [100_000_000.0, 100_000_128.0]`, where `f32` ULP is `8.0` px!),
+    //    `emit_spline_terrain_sprites` with `fill_column_width_px = 2.0` previously emitted `2.5` px wide
+    //    columns whose `f32` `pos_px.x` snapped to multiples of `8.0` px — leaving `5.5` px HOLES every 8 px!
+    let far_hill = Spline2d {
+        points: vec![[100_000_000.0, 40.0], [100_000_128.0, 40.0]],
+        closed: false,
+    };
+    let far_samples = far_hill.sample_polyline(4);
+    let fill_tex = serde_json::from_value::<TextureSlotHandle>(
+        serde_json::json!({"index": 1, "generation": 1}),
+    )
+    .unwrap();
+    let cap_tex = serde_json::from_value::<TextureSlotHandle>(
+        serde_json::json!({"index": 2, "generation": 1}),
+    )
+    .unwrap();
+    let mut terrain_sprites = Vec::new();
+    emit_spline_terrain_sprites(
+        &far_samples,
+        &SplineTerrainStyle2d {
+            fill_texture: fill_tex,
+            cap_texture: cap_tex,
+            fill_column_width_px: 2.0,
+            fill_bottom_y_px: 100.0,
+            cap_thickness_px: 4.0,
+            fill_tint: [1.0; 4],
+            cap_tint: [1.0; 4],
+            layer: Layer2d::GROUND,
+            sort_y: 1.0e6,
+        },
+        1_000,
+        &mut terrain_sprites,
+    );
+    let fill_cols: Vec<_> = terrain_sprites
+        .iter()
+        .filter(|s| s.texture == fill_tex)
+        .collect();
+    assert!(!fill_cols.is_empty());
+    for probe_x in [100_000_004.0_f64, 100_000_012.0, 100_000_060.0] {
+        let covered = fill_cols.iter().any(|s| {
+            let x0 = f64::from(s.pos_px[0]);
+            let x1 = x0 + f64::from(s.size_px[0]);
+            probe_x >= x0 && probe_x <= x1
+        });
+        assert!(
+            covered,
+            "+100km terrain fill left a gap at x={probe_x} across {} columns",
+            fill_cols.len()
+        );
+    }
+    let cap_seg = terrain_sprites
+        .iter()
+        .find(|s| s.texture == cap_tex)
+        .expect("cap sprite expected");
+    assert!(
+        cap_seg.sort_y > fill_cols[0].sort_y,
+        "at sort_y = 1e6, cap sort_y ({}) collapsed to fill sort_y ({}) via +0.01 f32 ULP loss",
+        cap_seg.sort_y,
+        fill_cols[0].sort_y
+    );
+}
+
+#[test]
 fn repro_s39_bug6_lighting2d_filters_invalid_lights_before_cap_rect_overflow_zero_bevel_and_u64_clip_intersect()
  {
     use engine_gpu_2d::{

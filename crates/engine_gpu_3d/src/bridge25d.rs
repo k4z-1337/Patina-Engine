@@ -167,6 +167,103 @@ impl PixelsPerMeter3d {
         };
         (camera, proj)
     }
+
+    /// Builds an exact `+100 km`-safe [`Camera3d`] + [`ProjectionMode3d::Oblique2p5d`] pair aligned
+    /// texel-for-texel and Z-for-Z with `engine_gpu_2d::Lit2dPass`'s internal `SceneTarget` grid
+    /// (`target_size_texels = [W*D + 2, H*D + 2]`, `target_origin_texels`, `art_zoom`, `density`)
+    /// for `ADR-0010` §4.1.1 Route A1 (`Opaque3dRoute2d::ObliqueSharedDepth`).
+    #[must_use]
+    pub fn oblique_camera_for_scene_target_2d(
+        self,
+        target_size_texels: [u32; 2],
+        target_origin_texels: [i64; 2],
+        art_zoom: u32,
+        density: u32,
+    ) -> (Camera3d, ProjectionMode3d) {
+        let target_w = target_size_texels[0].max(1);
+        let target_h = target_size_texels[1].max(1);
+        let scene_zoom_u64 = u64::from(art_zoom.max(1)).saturating_mul(u64::from(density.max(1)));
+        let scene_zoom_i64 = i64::try_from(scene_zoom_u64).unwrap_or(i64::MAX).max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let scene_zoom_f64 = (scene_zoom_u64.max(1)) as f64;
+
+        let w0_x = target_origin_texels[0].div_euclid(scene_zoom_i64);
+        let w0_y = target_origin_texels[1].div_euclid(scene_zoom_i64);
+        let rem_x = target_origin_texels[0].rem_euclid(scene_zoom_i64);
+        let rem_y = target_origin_texels[1].rem_euclid(scene_zoom_i64);
+        #[allow(clippy::cast_precision_loss)]
+        let center_x_px =
+            (w0_x as f64) + ((rem_x as f64) + 0.5 * f64::from(target_w)) / scene_zoom_f64;
+        #[allow(clippy::cast_precision_loss)]
+        let center_y_px =
+            (w0_y as f64) + ((rem_y as f64) + 0.5 * f64::from(target_h)) / scene_zoom_f64;
+
+        let target_world = self.xyh_px_to_yup_meters([center_x_px, center_y_px, 0.0]);
+        let vh_m = (f64::from(target_h) / (scene_zoom_f64 * self.0)).clamp(0.05, 1.0e6);
+        let h_range_m = (f64::from(OBLIQUE_HEIGHT_RANGE_3D) / self.0).clamp(1.0, 1.0e6);
+        // Small exact power-of-two camera eye offset (`4.0 m`) minimizes `f32` ULP magnitude on
+        // `rel_pos = p_world - position_world` while keeping `rel_target = [0, -4, -4]` exact in `f32`.
+        let eye_offset_m = 4.0_f64;
+        let position_world = [
+            target_world[0],
+            target_world[1] + eye_offset_m,
+            target_world[2] + eye_offset_m,
+        ];
+        #[allow(clippy::cast_possible_truncation)]
+        let (vertical_size, height_range_meters, far_m) = (
+            vh_m as f32,
+            h_range_m as f32,
+            (h_range_m * 4.0 + vh_m * 2.0).clamp(64.0, 1.0e7) as f32,
+        );
+        let camera = Camera3d {
+            position_world,
+            target_world,
+            up: Vec3::Y.to_array(),
+            fov_y_radians: 45.0_f32.to_radians(),
+            near: 0.1,
+            far: far_m,
+        };
+        let proj = ProjectionMode3d::Oblique2p5d {
+            vertical_size,
+            height_range_meters,
+        };
+        (camera, proj)
+    }
+
+    /// Evaluates the exact WebGPU `[0, 1]` `(Y + H)` oblique NDC depth matching
+    /// `engine_gpu_2d::Lit2dPass` (`@builtin(frag_depth)` and `ObliqueMeshCameraUniform2d`) on a
+    /// `SceneTarget` of `target_size_texels` at `target_origin_texels`, `art_zoom`, and `density`.
+    #[must_use]
+    pub fn oblique_depth_ndc_for_xyh_px(
+        self,
+        xyh_px: [f64; 3],
+        target_size_texels: [u32; 2],
+        target_origin_texels: [i64; 2],
+        art_zoom: u32,
+        density: u32,
+    ) -> f32 {
+        let _ = self;
+        let target_h = target_size_texels[1].max(1);
+        let scene_zoom_u64 = u64::from(art_zoom.max(1)).saturating_mul(u64::from(density.max(1)));
+        let scene_zoom_i64 = i64::try_from(scene_zoom_u64).unwrap_or(i64::MAX).max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let scene_zoom_f64 = (scene_zoom_u64.max(1)) as f64;
+
+        let w0_y = target_origin_texels[1].div_euclid(scene_zoom_i64);
+        let rem_y = target_origin_texels[1].rem_euclid(scene_zoom_i64);
+        #[allow(clippy::cast_precision_loss)]
+        let top_rel = (rem_y as f64) / scene_zoom_f64;
+        let view_h_world = f64::from(target_h) / scene_zoom_f64;
+        let reach = 2.0 * f64::from(OBLIQUE_HEIGHT_RANGE_3D);
+        let near_rel = top_rel + view_h_world + reach;
+        let span = view_h_world + 2.0 * reach;
+        #[allow(clippy::cast_precision_loss)]
+        let y_rel = xyh_px[1] - (w0_y as f64);
+        let h_px = xyh_px[2];
+        #[allow(clippy::cast_possible_truncation)]
+        let z = ((near_rel - (y_rel + h_px)) / span) as f32;
+        canon_f32(z.clamp(0.0, 1.0))
+    }
 }
 
 /// Conjugates a unit quaternion `[qx, qy, qz, qw]` (`xyz` vector, `w` scalar) from left-handed 2D
@@ -309,5 +406,72 @@ mod tests {
         let clip_far = vp_far * Vec4::new(rel_far.x, rel_far.y, rel_far.z, 1.0);
         assert!((clip0 - clip_far).length() < 1e-6);
         assert!(clip0.x > 0.0 && clip0.y.abs() < 1e-6, "clip0={clip0:?}");
+    }
+
+    #[test]
+    fn oblique_camera_for_scene_target_2d_matches_lit2d_ndc_xyz_at_origin_and_100km() {
+        let ppm = PixelsPerMeter3d::DEFAULT_32;
+        let target_size = [322_u32, 182_u32]; // (320 + 2) x (180 + 2) margined SceneTarget
+        let art_zoom = 2_u32;
+        let density = 1_u32;
+        #[allow(clippy::cast_precision_loss)]
+        let aspect = (target_size[0] as f32) / (target_size[1] as f32);
+
+        for origin_texels in [[3_i64, -5_i64], [6_400_003_i64, -6_400_005_i64]] {
+            let (cam, proj) = ppm.oblique_camera_for_scene_target_2d(
+                target_size,
+                origin_texels,
+                art_zoom,
+                density,
+            );
+            let vp = cam.view_proj_camera_relative_with_projection(aspect, proj);
+
+            let scene_zoom = i64::from(art_zoom * density);
+            let w0_x = origin_texels[0].div_euclid(scene_zoom);
+            let w0_y = origin_texels[1].div_euclid(scene_zoom);
+            let rem_x = origin_texels[0].rem_euclid(scene_zoom);
+            let rem_y = origin_texels[1].rem_euclid(scene_zoom);
+
+            for local_xyh in [
+                [0.0_f64, 0.0, 0.0],
+                [80.5, 45.25, 0.0],
+                [80.5, 64.0, 24.0],
+                [159.75, 89.5, 96.0],
+            ] {
+                #[allow(clippy::cast_precision_loss)]
+                let world_xyh = [
+                    (w0_x as f64) + local_xyh[0],
+                    (w0_y as f64) + local_xyh[1],
+                    local_xyh[2],
+                ];
+                let yup_m = ppm.xyh_px_to_yup_meters(world_xyh);
+                let rel = cam.relative_position(yup_m);
+                let clip_3d = vp * Vec4::new(rel.x, rel.y, rel.z, 1.0);
+
+                // Exact Lit2dPass ObliqueMeshCameraUniform2d projection:
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let ndc_x_2d = ((2.0 * (local_xyh[0] * 2.0 - (rem_x as f64)))
+                    / f64::from(target_size[0])
+                    - 1.0) as f32;
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let ndc_y_2d = (1.0
+                    - (2.0 * ((local_xyh[1] - local_xyh[2]) * 2.0 - (rem_y as f64)))
+                        / f64::from(target_size[1])) as f32;
+                let ndc_z_2d = ppm.oblique_depth_ndc_for_xyh_px(
+                    world_xyh,
+                    target_size,
+                    origin_texels,
+                    art_zoom,
+                    density,
+                );
+
+                assert!(
+                    (clip_3d.x - ndc_x_2d).abs() <= 2.0e-6
+                        && (clip_3d.y - ndc_y_2d).abs() <= 2.0e-6
+                        && (clip_3d.z - ndc_z_2d).abs() <= 2.0e-6,
+                    "3D Oblique2p5d diverged from 2D Lit2dPass at origin={origin_texels:?}, local={local_xyh:?}: 3d={clip_3d:?} vs 2d=({ndc_x_2d}, {ndc_y_2d}, {ndc_z_2d})"
+                );
+            }
+        }
     }
 }

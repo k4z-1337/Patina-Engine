@@ -562,8 +562,11 @@ impl DrawBody2d {
 
 #[inline]
 fn rotate_2d(v: [f32; 2], radians: f32) -> [f32; 2] {
-    let (s, c) = radians.sin_cos();
-    [v[0] * c - v[1] * s, v[0] * s + v[1] * c]
+    let (s, c) = f64::from(radians).sin_cos();
+    let x = f64::from(v[0]);
+    let y = f64::from(v[1]);
+    #[allow(clippy::cast_possible_truncation)]
+    [(x * c - y * s) as f32, (x * s + y * c) as f32]
 }
 
 /// Builds sorted [`ArtQuad`]s for `structure`'s `bodies` from an art frame of `size` and `pivot`,
@@ -594,11 +597,14 @@ where
             continue;
         }
         let sag = if apply_cues && body.sag_px.is_finite() {
-            body.sag_px
+            f64::from(body.sag_px)
         } else {
             0.0
         };
-        let at = [body.position[0], body.position[1] + sag];
+        let at_d = [
+            f64::from(body.position[0]),
+            f64::from(body.position[1]) + sag,
+        ];
         let tint = if apply_cues {
             stress_tint(body.stress)
         } else {
@@ -625,10 +631,15 @@ where
                 [b.offset[0] + from_piece[0], b.offset[1] + from_piece[1]],
                 body.rotation,
             );
+            #[allow(clippy::cast_possible_truncation)]
+            let centre_out = [
+                (at_d[0] + f64::from(o[0])).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+                (at_d[1] + f64::from(o[1])).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+            ];
             out.push(ArtQuad {
                 structure,
                 piece: b.piece,
-                centre: [at[0] + o[0], at[1] + o[1]],
+                centre: centre_out,
                 half: [crop_size[0] * 0.5, crop_size[1] * 0.5],
                 rotation: body.rotation,
                 src,
@@ -677,7 +688,9 @@ pub fn rasterize<'a>(
         if a.validate().is_err() {
             continue;
         }
-        let (s, c) = q.rotation.sin_cos();
+        let (s_d, c_d) = f64::from(q.rotation).sin_cos();
+        #[allow(clippy::cast_possible_truncation)]
+        let (s, c) = (s_d as f32, c_d as f32);
         let ex = q.half[0] * c.abs() + q.half[1] * s.abs();
         let ey = q.half[0] * s.abs() + q.half[1] * c.abs();
         let cx = q.centre[0] - origin[0];
@@ -1588,8 +1601,18 @@ impl DestructionBatch2d {
                 f32::from(q.tint[2]) / 255.0,
                 f32::from(q.tint[3]) / 255.0,
             ];
-            let size_px = [q.half[0] * 2.0, q.half[1] * 2.0];
-            let pos_px = [q.centre[0] - q.half[0], q.centre[1] - q.half[1]];
+            #[allow(clippy::cast_possible_truncation)]
+            let size_px = [
+                (f64::from(q.half[0]) * 2.0).min(f64::from(f32::MAX)) as f32,
+                (f64::from(q.half[1]) * 2.0).min(f64::from(f32::MAX)) as f32,
+            ];
+            #[allow(clippy::cast_possible_truncation)]
+            let pos_px = [
+                (f64::from(q.centre[0]) - f64::from(q.half[0]))
+                    .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+                (f64::from(q.centre[1]) - f64::from(q.half[1]))
+                    .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+            ];
 
             let mut sp = Sprite2d::new(slot, pos_px, size_px);
             sp.uv_rect = uv_rect;
@@ -1598,7 +1621,9 @@ impl DestructionBatch2d {
             sp.blend = self.blend;
             sp.sort_y = self.sort_y;
             sp.rotation_rad = q.rotation;
-            sp.stable_id = q.key().stable_sort_id();
+            sp.stable_id = u64::try_from(self.sprites.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
             self.sprites.push(sp);
         }
 
@@ -1641,11 +1666,14 @@ impl DestructionBatch2d {
                 continue;
             }
             let sag = if body.sag_px.is_finite() {
-                body.sag_px
+                f64::from(body.sag_px)
             } else {
                 0.0
             };
-            let base_pos = [body.position[0], body.position[1] + sag];
+            let base_pos_d = [
+                f64::from(body.position[0]),
+                f64::from(body.position[1]) + sag,
+            ];
             let col = body.colour();
             let tint = [
                 f32::from(col[0]) / 255.0,
@@ -1664,16 +1692,31 @@ impl DestructionBatch2d {
                     continue;
                 }
                 let o = rotate_2d(b.offset, body.rotation);
-                let centre = [base_pos[0] + o[0], base_pos[1] + o[1]];
-                let size_px = [b.half[0] * 2.0, b.half[1] * 2.0];
-                let pos_px = [centre[0] - b.half[0], centre[1] - b.half[1]];
+                let centre_d = [
+                    base_pos_d[0] + f64::from(o[0]),
+                    base_pos_d[1] + f64::from(o[1]),
+                ];
+                #[allow(clippy::cast_possible_truncation)]
+                let size_px = [
+                    (f64::from(b.half[0]) * 2.0).min(f64::from(f32::MAX)) as f32,
+                    (f64::from(b.half[1]) * 2.0).min(f64::from(f32::MAX)) as f32,
+                ];
+                #[allow(clippy::cast_possible_truncation)]
+                let pos_px = [
+                    (centre_d[0] - f64::from(b.half[0]))
+                        .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+                    (centre_d[1] - f64::from(b.half[1]))
+                        .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+                ];
                 let mut sp = Sprite2d::new(white_slot, pos_px, size_px);
                 sp.tint = tint;
                 sp.layer = self.layer;
                 sp.blend = self.blend;
                 sp.sort_y = self.sort_y;
                 sp.rotation_rad = body.rotation;
-                sp.stable_id = PieceKey::new(structure, b.piece).stable_sort_id();
+                sp.stable_id = u64::try_from(self.sprites.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
                 self.sprites.push(sp);
                 emitted = emitted.saturating_add(1);
             }

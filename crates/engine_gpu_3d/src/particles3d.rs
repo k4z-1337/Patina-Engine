@@ -225,7 +225,9 @@ impl BillboardBatch3d {
                 },
             ]
         };
-        let push_billboard_quad = |bb: &Billboard3d, out: &mut Vec<BillboardVertex3d>| {
+        let mut alpha_quad_items: Vec<(f64, usize, [BillboardVertex3d; 6])> = Vec::new();
+        let mut next_alpha_seq = 0usize;
+        let push_billboard_quad_verts = |bb: &Billboard3d| -> [BillboardVertex3d; 6] {
             let center = camera.relative_position(bb.position_world);
             let (base_r, base_u) = match bb.orientation {
                 BillboardOrientation3d::Spherical => (cam_right, cam_up),
@@ -296,21 +298,26 @@ impl BillboardBatch3d {
                 uv_shape: [0.0, 0.0, shape],
                 color_hdr: col,
             };
-            out.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+            [v00, v10, v11, v00, v11, v01]
         };
 
-        for (i, _) in alpha_order {
+        for (i, depth) in alpha_order {
             if emitted_quads >= max_quads {
                 break;
             }
-            push_billboard_quad(&self.quads[i], &mut alpha_verts);
+            alpha_quad_items.push((
+                depth,
+                next_alpha_seq,
+                push_billboard_quad_verts(&self.quads[i]),
+            ));
+            next_alpha_seq += 1;
             emitted_quads += 1;
         }
         for i in additive_indices {
             if emitted_quads >= max_quads {
                 break;
             }
-            push_billboard_quad(&self.quads[i], &mut additive_verts);
+            additive_verts.extend_from_slice(&push_billboard_quad_verts(&self.quads[i]));
             emitted_quads += 1;
         }
 
@@ -336,10 +343,6 @@ impl BillboardBatch3d {
             if valid_points.len() < 2 {
                 continue;
             }
-            let out = match trail.blend {
-                BillboardBlend3d::Alpha => &mut alpha_verts,
-                BillboardBlend3d::Additive => &mut additive_verts,
-            };
             let shape = if trail.soft_edges { 4.0 } else { 0.0 };
             let rel_pts: Vec<Vec3> = valid_points
                 .iter()
@@ -425,9 +428,33 @@ impl BillboardBatch3d {
                     uv_shape: [u1, 0.0, shape],
                     color_hdr: c1,
                 };
-                out.extend_from_slice(&[v0l, v0r, v1r, v0l, v1r, v1l]);
+                let seg_verts = [v0l, v0r, v1r, v0l, v1r, v1l];
+                match trail.blend {
+                    BillboardBlend3d::Alpha => {
+                        let mid_world_d = 0.5
+                            * (glam::DVec3::from_array(valid_points[i].position_world)
+                                + glam::DVec3::from_array(valid_points[i + 1].position_world));
+                        let seg_depth = (mid_world_d - cam_pos_sort_d).dot(cam_fwd_d);
+                        let clean_depth = if seg_depth.is_finite() {
+                            seg_depth
+                        } else {
+                            0.0
+                        };
+                        alpha_quad_items.push((clean_depth, next_alpha_seq, seg_verts));
+                        next_alpha_seq += 1;
+                    }
+                    BillboardBlend3d::Additive => {
+                        additive_verts.extend_from_slice(&seg_verts);
+                    }
+                }
                 emitted_quads += 1;
             }
+        }
+        // Unified deterministic back-to-front depth sort across all Alpha billboards and Alpha ribbon segments!
+        alpha_quad_items.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        alpha_verts.reserve(alpha_quad_items.len() * 6);
+        for (_, _, verts) in alpha_quad_items {
+            alpha_verts.extend_from_slice(&verts);
         }
 
         (alpha_verts, additive_verts)
@@ -580,6 +607,7 @@ impl From<ParticlePool3dWire> for ParticlePool3d {
             })
             .take(cap_usize)
             .collect();
+        let age_exact_s: Vec<f64> = particles.iter().map(|p| f64::from(p.age_s)).collect();
         Self {
             config: wire.config,
             max_particles: cap,
@@ -590,12 +618,13 @@ impl From<ParticlePool3dWire> for ParticlePool3d {
             },
             tick: wire.tick,
             particles,
+            age_exact_s,
         }
     }
 }
 
 /// Deterministic fixed-tick 3D particle emitter & pool using a fixed-width `u64` Xorshift64* PRNG.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "ParticlePool3dWire")]
 pub struct ParticlePool3d {
     /// Emitter configuration.
@@ -604,6 +633,18 @@ pub struct ParticlePool3d {
     rng_state: u64,
     tick: u64,
     particles: Vec<Particle3d>,
+    #[serde(skip)]
+    age_exact_s: Vec<f64>,
+}
+
+impl PartialEq for ParticlePool3d {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self.max_particles == other.max_particles
+            && self.rng_state == other.rng_state
+            && self.tick == other.tick
+            && self.particles == other.particles
+    }
 }
 
 impl ParticlePool3d {
@@ -616,12 +657,14 @@ impl ParticlePool3d {
         } else {
             seed
         };
+        let cap_usize = usize::try_from(cap).unwrap_or(64);
         Self {
             config,
             max_particles: cap,
             rng_state: safe_seed,
             tick: 0,
-            particles: Vec::with_capacity(usize::try_from(cap).unwrap_or(64)),
+            particles: Vec::with_capacity(cap_usize),
+            age_exact_s: Vec::with_capacity(cap_usize),
         }
     }
 
@@ -696,32 +739,51 @@ impl ParticlePool3d {
             finite_or_3d(self.config.gravity[2], 0.0),
         ];
 
+        if self.age_exact_s.len() != self.particles.len() {
+            self.age_exact_s = self.particles.iter().map(|p| f64::from(p.age_s)).collect();
+        }
+        let dt_d = f64::from(dt);
         let mut write = 0usize;
         for read in 0..self.particles.len() {
             let mut p = self.particles[read];
-            if !p.age_s.is_finite() || !p.lifetime_s.is_finite() || p.lifetime_s <= 0.0 {
+            let mut age_d = self.age_exact_s[read];
+            if !p.age_s.is_finite()
+                || !age_d.is_finite()
+                || !p.lifetime_s.is_finite()
+                || p.lifetime_s <= 0.0
+            {
                 continue;
             }
-            p.age_s += dt;
-            if !p.age_s.is_finite() || p.age_s >= p.lifetime_s {
+            age_d += dt_d;
+            if !age_d.is_finite() || age_d >= f64::from(p.lifetime_s) {
                 continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                p.age_s = age_d as f32;
             }
             p.velocity[0] = (p.velocity[0] + grav[0] * dt) * damp;
             p.velocity[1] = (p.velocity[1] + grav[1] * dt) * damp;
             p.velocity[2] = (p.velocity[2] + grav[2] * dt) * damp;
-            p.position_world[0] += f64::from(p.velocity[0] * dt);
-            p.position_world[1] += f64::from(p.velocity[1] * dt);
-            p.position_world[2] += f64::from(p.velocity[2] * dt);
-            p.rotation_rad += p.spin_rad_s * dt;
+            p.position_world[0] += f64::from(p.velocity[0]) * dt_d;
+            p.position_world[1] += f64::from(p.velocity[1]) * dt_d;
+            p.position_world[2] += f64::from(p.velocity[2]) * dt_d;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                p.rotation_rad = (f64::from(p.rotation_rad) + f64::from(p.spin_rad_s) * dt_d)
+                    .rem_euclid(std::f64::consts::TAU) as f32;
+            }
             if p.position_world.iter().all(|v| v.is_finite())
                 && p.velocity.iter().all(|v| v.is_finite())
                 && p.rotation_rad.is_finite()
             {
                 self.particles[write] = p;
+                self.age_exact_s[write] = age_d;
                 write += 1;
             }
         }
         self.particles.truncate(write);
+        self.age_exact_s.truncate(write);
 
         let cap = usize::try_from(self.max_particles.min(MAX_BILLBOARD_QUADS_3D)).unwrap_or(64);
         if cap == 0 {
@@ -732,11 +794,17 @@ impl ParticlePool3d {
             f64::from(finite_or_3d(self.config.direction[1], 1.0)),
             f64::from(finite_or_3d(self.config.direction[2], 0.0)),
         );
-        let raw_len = raw_dir.length();
-        let axis = if raw_len.is_finite() && raw_len > 1e-12 {
-            let dn = raw_dir / raw_len;
-            #[allow(clippy::cast_possible_truncation)]
-            Vec3::new(dn.x as f32, dn.y as f32, dn.z as f32)
+        let max_dir_abs = raw_dir.abs().max_element();
+        let axis = if max_dir_abs.is_finite() && max_dir_abs > 0.0 {
+            let scaled = raw_dir / max_dir_abs;
+            let len = scaled.length();
+            if len.is_finite() && len > 0.0 {
+                let dn = scaled / len;
+                #[allow(clippy::cast_possible_truncation)]
+                Vec3::new(dn.x as f32, dn.y as f32, dn.z as f32)
+            } else {
+                Vec3::Y
+            }
         } else {
             Vec3::Y
         };
@@ -799,6 +867,7 @@ impl ParticlePool3d {
                 .clamp(0.05, 1.0e6);
             let rot = self.next_unit_f32() * std::f32::consts::TAU;
             let spin = self.next_range(-2.5, 2.5);
+            self.age_exact_s.push(0.0);
             self.particles.push(Particle3d {
                 position_world: [
                     ox + f64::from(spawn_off.x),

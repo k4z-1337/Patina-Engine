@@ -592,7 +592,12 @@ impl GpuDevice {
             })
             .collect();
         for snap in &live_textures {
-            Self::validate_texture_desc(&adapter, &capabilities, &snap.desc)?;
+            Self::validate_texture_desc(
+                &adapter,
+                &capabilities,
+                self.policy.force_tier0_compat,
+                &snap.desc,
+            )?;
         }
 
         let live_samplers: Vec<(u32, u32, SamplerDesc)> = self
@@ -942,6 +947,7 @@ impl GpuDevice {
                 ext,
                 raw_sh,
                 &bgl_refs,
+                layout_descs,
             )?;
             staged_rpipes.push((
                 *idx,
@@ -1000,8 +1006,14 @@ impl GpuDevice {
                     bgl_refs.push(raw_l);
                 }
             }
-            let raw =
-                Self::compile_compute_pipeline_on(&device, &capabilities, desc, raw_sh, &bgl_refs)?;
+            let raw = Self::compile_compute_pipeline_on(
+                &device,
+                &capabilities,
+                desc,
+                raw_sh,
+                &bgl_refs,
+                layout_descs,
+            )?;
             staged_cpipes.push((
                 *idx,
                 *generation,
@@ -1435,6 +1447,7 @@ impl GpuDevice {
     fn validate_texture_desc(
         adapter: &wgpu::Adapter,
         capabilities: &GpuCapabilities,
+        forced_tier0_compat: bool,
         desc: &TextureDesc,
     ) -> Result<u32, GpuError> {
         if desc.usage.is_empty() {
@@ -1524,6 +1537,18 @@ impl GpuDevice {
                     ),
                 });
             }
+            let webgl2_renderbuffer_msaa = forced_tier0_compat
+                || (cfg!(target_family = "wasm")
+                    && capabilities.backend == crate::capabilities::BackendKind::Gl);
+            if webgl2_renderbuffer_msaa && desc.usage != TextureUsage::RENDER_ATTACHMENT {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "TextureDesc.usage",
+                    detail: format!(
+                        "Tier0WebGl2Compat multisampled texture `{}` only supports TextureUsage::RENDER_ATTACHMENT (`renderbufferStorageMultisample`), got {:?}",
+                        desc.label, desc.usage
+                    ),
+                });
+            }
             let max_samples = match desc.format {
                 TextureFormat::Rgba16Float => capabilities.max_msaa_samples_hdr,
                 TextureFormat::Depth24Plus | TextureFormat::Depth32Float => {
@@ -1587,7 +1612,12 @@ impl GpuDevice {
 
     /// Creates a 2D GPU texture after checking dimensions against queried adapter limits.
     pub fn create_texture(&mut self, desc: &TextureDesc) -> Result<TextureHandle, GpuError> {
-        let mip_levels = Self::validate_texture_desc(&self.adapter, &self.capabilities, desc)?;
+        let mip_levels = Self::validate_texture_desc(
+            &self.adapter,
+            &self.capabilities,
+            self.policy.force_tier0_compat,
+            desc,
+        )?;
         let raw = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(&desc.label),
             size: wgpu::Extent3d {
@@ -3076,10 +3106,110 @@ impl GpuDevice {
             ext,
             shader_module,
             &bgl_refs,
+            &layout_descs,
         )?;
         Ok((raw, layout_descs))
     }
 
+    fn validate_pipeline_bind_group_layouts(
+        device: &wgpu::Device,
+        capabilities: &GpuCapabilities,
+        pipeline_label: &str,
+        layout_descs: &[BindGroupLayoutDesc],
+    ) -> Result<(), GpuError> {
+        let mut sampled_tex_per_stage = [0_u64; 3];
+        let mut array_tex_per_stage = [0_u64; 3];
+        let mut storage_buf_per_stage = [0_u64; 3];
+        let mut uniform_buf_per_stage = [0_u64; 3];
+        let mut sampler_per_stage = [0_u64; 3];
+        let max_arr = u64::from(capabilities.max_binding_array_elements);
+        let max_tex = u64::from(capabilities.max_sampled_textures_per_stage);
+        let max_sb = u64::from(capabilities.max_storage_buffers_per_stage);
+        let max_ub = u64::from(device.limits().max_uniform_buffers_per_shader_stage);
+        let max_samp = u64::from(device.limits().max_samplers_per_shader_stage);
+        let stages = [
+            wgpu::ShaderStages::VERTEX,
+            wgpu::ShaderStages::FRAGMENT,
+            wgpu::ShaderStages::COMPUTE,
+        ];
+        for l_desc in layout_descs {
+            for entry in &l_desc.entries {
+                let vis = entry.visibility.to_wgpu();
+                for (si, stage_flag) in stages.into_iter().enumerate() {
+                    if !vis.contains(stage_flag) {
+                        continue;
+                    }
+                    match entry.kind {
+                        BindingKind::Texture2d
+                        | BindingKind::Texture2dUnfilterable
+                        | BindingKind::DepthTexture2d => {
+                            if let Some(arr_len) = entry.array_count {
+                                array_tex_per_stage[si] =
+                                    array_tex_per_stage[si].saturating_add(u64::from(arr_len));
+                                if array_tex_per_stage[si] > max_arr {
+                                    return Err(GpuError::SizeOutOfBounds {
+                                        label: format!(
+                                            "{pipeline_label}.binding_array_elements_per_stage"
+                                        ),
+                                        requested: array_tex_per_stage[si],
+                                        limit: max_arr,
+                                    });
+                                }
+                            } else {
+                                sampled_tex_per_stage[si] =
+                                    sampled_tex_per_stage[si].saturating_add(1);
+                                if sampled_tex_per_stage[si] > max_tex {
+                                    return Err(GpuError::SizeOutOfBounds {
+                                        label: format!(
+                                            "{pipeline_label}.sampled_textures_per_stage"
+                                        ),
+                                        requested: sampled_tex_per_stage[si],
+                                        limit: max_tex,
+                                    });
+                                }
+                            }
+                        }
+                        BindingKind::StorageBufferReadOnly
+                        | BindingKind::StorageBufferReadWrite => {
+                            storage_buf_per_stage[si] = storage_buf_per_stage[si].saturating_add(1);
+                            if storage_buf_per_stage[si] > max_sb {
+                                return Err(GpuError::SizeOutOfBounds {
+                                    label: format!("{pipeline_label}.storage_buffers_per_stage"),
+                                    requested: storage_buf_per_stage[si],
+                                    limit: max_sb,
+                                });
+                            }
+                        }
+                        BindingKind::UniformBuffer => {
+                            uniform_buf_per_stage[si] = uniform_buf_per_stage[si].saturating_add(1);
+                            if uniform_buf_per_stage[si] > max_ub {
+                                return Err(GpuError::SizeOutOfBounds {
+                                    label: format!("{pipeline_label}.uniform_buffers_per_stage"),
+                                    requested: uniform_buf_per_stage[si],
+                                    limit: max_ub,
+                                });
+                            }
+                        }
+                        BindingKind::Sampler
+                        | BindingKind::NonFilteringSampler
+                        | BindingKind::ComparisonSampler => {
+                            sampler_per_stage[si] = sampler_per_stage[si].saturating_add(1);
+                            if sampler_per_stage[si] > max_samp {
+                                return Err(GpuError::SizeOutOfBounds {
+                                    label: format!("{pipeline_label}.samplers_per_stage"),
+                                    requested: sampler_per_stage[si],
+                                    limit: max_samp,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn compile_render_pipeline_on(
         device: &wgpu::Device,
         capabilities: &GpuCapabilities,
@@ -3087,6 +3217,7 @@ impl GpuDevice {
         ext: &RenderPipelineExt,
         shader_module: &wgpu::ShaderModule,
         bgl_refs: &[&wgpu::BindGroupLayout],
+        layout_descs: &[BindGroupLayoutDesc],
     ) -> Result<wgpu::RenderPipeline, GpuError> {
         let samples = desc.sample_count.max(1);
         if desc.fragment_entry.is_none() && !desc.color_targets.is_empty() {
@@ -3275,16 +3406,31 @@ impl GpuDevice {
             desc.color_targets.iter().map(|ct| ct.format.to_wgpu()),
             device.limits().max_color_attachment_bytes_per_sample,
         )?;
-        if let Some(d) = desc.depth
-            && !d.format.is_depth()
-        {
-            return Err(GpuError::InvalidDescriptor {
-                field: "DepthState.format",
-                detail: format!(
-                    "render pipeline `{}` depth format {:?} is not a depth/stencil format",
-                    desc.label, d.format
-                ),
-            });
+        if let Some(d) = desc.depth {
+            if !d.format.is_depth() {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "DepthState.format",
+                    detail: format!(
+                        "render pipeline `{}` depth format {:?} is not a depth/stencil format",
+                        desc.label, d.format
+                    ),
+                });
+            }
+            if d.bias != crate::types::DepthBias::default()
+                && !matches!(
+                    desc.topology,
+                    crate::types::PrimitiveTopology::TriangleList
+                        | crate::types::PrimitiveTopology::TriangleStrip
+                )
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "DepthState.bias",
+                    detail: format!(
+                        "render pipeline `{}` sets non-zero DepthBias {:?} on non-triangle topology {:?} (WebGPU requires zero bias for lines/points)",
+                        desc.label, d.bias, desc.topology
+                    ),
+                });
+            }
         }
         if ext.stencil.is_enabled() && !desc.depth.is_some_and(|d| d.format.has_stencil()) {
             return Err(GpuError::InvalidDescriptor {
@@ -3305,6 +3451,12 @@ impl GpuDevice {
                 limit: u64::from(capabilities.max_bind_groups),
             });
         }
+        Self::validate_pipeline_bind_group_layouts(
+            device,
+            capabilities,
+            &desc.label,
+            layout_descs,
+        )?;
 
         let layouts: Vec<Option<&wgpu::BindGroupLayout>> =
             bgl_refs.iter().map(|&l| Some(l)).collect();
@@ -3506,6 +3658,7 @@ impl GpuDevice {
             desc,
             shader_module,
             &bgl_refs,
+            &layout_descs,
         )?;
         Ok((raw, layout_descs))
     }
@@ -3516,6 +3669,7 @@ impl GpuDevice {
         desc: &ComputePipelineDesc,
         shader_module: &wgpu::ShaderModule,
         bgl_refs: &[&wgpu::BindGroupLayout],
+        layout_descs: &[BindGroupLayoutDesc],
     ) -> Result<wgpu::ComputePipeline, GpuError> {
         if !capabilities.has_compute {
             return Err(GpuError::UnsupportedCapability {
@@ -3533,6 +3687,27 @@ impl GpuDevice {
                 limit: u64::from(capabilities.max_bind_groups),
             });
         }
+        Self::validate_pipeline_bind_group_layouts(
+            device,
+            capabilities,
+            &desc.label,
+            layout_descs,
+        )?;
+        if desc.bind_group_layouts.len()
+            > usize::try_from(capabilities.max_bind_groups).unwrap_or(usize::MAX)
+        {
+            return Err(GpuError::SizeOutOfBounds {
+                label: format!("{}.bind_group_layouts", desc.label),
+                requested: u64::try_from(desc.bind_group_layouts.len()).unwrap_or(u64::MAX),
+                limit: u64::from(capabilities.max_bind_groups),
+            });
+        }
+        Self::validate_pipeline_bind_group_layouts(
+            device,
+            capabilities,
+            &desc.label,
+            layout_descs,
+        )?;
 
         let layouts: Vec<Option<&wgpu::BindGroupLayout>> =
             bgl_refs.iter().map(|&l| Some(l)).collect();

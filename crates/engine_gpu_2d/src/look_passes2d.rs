@@ -26,6 +26,7 @@ use crate::light_proxy2d::{
 use crate::lighting_25d::{IRect2d, LightGlow2d};
 use crate::lit_pass2d::{
     ExtractedLighting2d, Lit2dPass, LitFrame2d, LitSpriteInput2d, LitSpriteMaskInput2d,
+    ObliqueSharedDepthContext2d, ObliqueSharedDepthStage2d,
 };
 use crate::look2d::{
     FogSettings2d, FogState2d, Grade2dPass, GradeFrame2d, GradeSettings2d, LookQuality2d,
@@ -67,6 +68,12 @@ pub enum PhaseResolution2d {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Opaque3dRoute2d {
+    /// Route A1 (`ADR-0010` §4.1.1): 3D renders directly into the full margined internal
+    /// `SceneTarget` (`(W*D + 2) × (H*D + 2)`) sharing a single `Depth24PlusStencil8` `(Y + H)`
+    /// oblique Z-buffer with [`Lit2dPass`] (`OpaqueAndMask` after 2D ground/masks/shadow-resolve/2D
+    /// oblique meshes, `Transparent` after 2D crossing sprite cards), preserving smooth
+    /// `sub_texel_frac` camera panning and optional `@location(1)` `R8Unorm` `lamp_share` MRT.
+    ObliqueSharedDepth,
     /// Route A2: 3D renders into the internal `SceneTarget` `[1, 1, W*D, H*D]` (`shift = [0, 0]`),
     /// sharing pixel-art upscale, `Grade2dPass`, `Transition`, `PostBloom`, and `Ui` while
     /// suppressing 2D `PostLights`, `PostContactShadows`, `PostDepthOfField`, and 2D `PostFog`.
@@ -82,10 +89,16 @@ pub enum Opaque3dRoute2d {
 pub struct Opaque3dEncodeContext2d {
     /// Active 3D–2D coexistence route.
     pub route: Opaque3dRoute2d,
-    /// Destination color target (`scene_target` on Route A2, `post_target` on Route B).
+    /// Destination color target (`scene_target` on Routes A1/A2, `post_target` on Route B).
     pub color_target: TextureHandle,
     /// Texture format of `color_target` (`Rgba8Unorm`).
     pub color_format: TextureFormat,
+    /// Optional `@location(1)` `R8Unorm` `lamp_share` MRT target on Routes A1/A2 when `light_grade_bypass` is active.
+    pub lamp_share_target: Option<TextureHandle>,
+    /// Shared `Depth24PlusStencil8` Z-buffer (`Some` on [`Opaque3dRoute2d::ObliqueSharedDepth`], `None` on A2/B).
+    pub depth_stencil_target: Option<TextureHandle>,
+    /// Active shared-depth sub-pass (`Some(OpaqueAndMask | Transparent)` on Route A1, `None` on A2/B).
+    pub shared_depth_stage: Option<ObliqueSharedDepthStage2d>,
     /// Full physical dimensions `[width, height]` of `color_target`.
     pub target_size: [u32; 2],
     /// Sub-rectangle `[x, y, width, height]` inside `color_target` where 3D renders.
@@ -494,12 +507,18 @@ impl RenderPhase2d {
         match self {
             Self::Opaque3d => match route {
                 Some(Opaque3dRoute2d::Native) => PhaseResolution2d::Native,
-                Some(Opaque3dRoute2d::PixelArtSceneTarget) | None => PhaseResolution2d::Internal,
+                Some(
+                    Opaque3dRoute2d::ObliqueSharedDepth | Opaque3dRoute2d::PixelArtSceneTarget,
+                )
+                | None => PhaseResolution2d::Internal,
             },
             Self::ShadowMask | Self::Occlusion | Self::World2d => PhaseResolution2d::Internal,
             Self::LightingAndGrade | Self::Transition => match route {
                 Some(Opaque3dRoute2d::Native) => PhaseResolution2d::Native,
-                Some(Opaque3dRoute2d::PixelArtSceneTarget) | None => PhaseResolution2d::Internal,
+                Some(
+                    Opaque3dRoute2d::ObliqueSharedDepth | Opaque3dRoute2d::PixelArtSceneTarget,
+                )
+                | None => PhaseResolution2d::Internal,
             },
             Self::Ui => PhaseResolution2d::Ui,
             Self::Composite
@@ -1239,7 +1258,8 @@ impl LookPasses2d {
         };
 
         let mut in_pass_shadow_resolve: Option<InPassShadowResolve2d> = None;
-        let has_oblique_meshes = !frame.oblique_meshes.is_empty();
+        let has_oblique_meshes = !frame.oblique_meshes.is_empty()
+            || opaque_route == Some(Opaque3dRoute2d::ObliqueSharedDepth);
 
         if active.shadows {
             let casters_slice: &[ShadowCasterInput2d] = if frame.shadow_casters.is_empty() {
@@ -1487,6 +1507,12 @@ impl LookPasses2d {
             && let Some((route, encode_3d)) = ph_ctx.opaque_3d.as_mut()
         {
             match *route {
+                Opaque3dRoute2d::ObliqueSharedDepth => {
+                    // Route A1 (`ADR-0010` §4.1.1): interleaved inside `Lit2dPass` sharing one
+                    // `Depth24PlusStencil8` `(Y + H)` Z-buffer across 2D ground, 3D opaque/mask,
+                    // 2D crossing cards, and 3D transparent draws.
+                    executed_phases.push(RenderPhase2d::Opaque3d);
+                }
                 Opaque3dRoute2d::PixelArtSceneTarget => {
                     let mut clear_atts = vec![ColorAttachment::clear_texture(
                         frame.scene_target,
@@ -1520,6 +1546,9 @@ impl LookPasses2d {
                             route: Opaque3dRoute2d::PixelArtSceneTarget,
                             color_target: frame.scene_target,
                             color_format: TextureFormat::Rgba8Unorm,
+                            lamp_share_target,
+                            depth_stencil_target: None,
+                            shared_depth_stage: None,
                             target_size: [scene_w, scene_h],
                             viewport_rect: inner_rect,
                             scissor_rect: inner_rect,
@@ -1553,6 +1582,9 @@ impl LookPasses2d {
                             route: Opaque3dRoute2d::Native,
                             color_target: pt,
                             color_format: TextureFormat::Rgba8Unorm,
+                            lamp_share_target: None,
+                            depth_stencil_target: None,
+                            shared_depth_stage: None,
                             target_size: [out_w, out_h],
                             viewport_rect: b_rect,
                             scissor_rect: b_rect,
@@ -1584,12 +1616,13 @@ impl LookPasses2d {
         let eff_world_clear = match opaque_route {
             Some(Opaque3dRoute2d::PixelArtSceneTarget) => None,
             Some(Opaque3dRoute2d::Native) => Some(ClearColor::TRANSPARENT),
-            None => frame.clear_scene,
+            Some(Opaque3dRoute2d::ObliqueSharedDepth) | None => frame.clear_scene,
         };
         let should_encode_world = active.lit
             || !frame.sprites.is_empty()
             || !sprite_masks_slice.is_empty()
             || !frame.oblique_meshes.is_empty()
+            || opaque_route == Some(Opaque3dRoute2d::ObliqueSharedDepth)
             || eff_world_clear.is_some();
 
         // Physical caster separation (`origin/main` `LookFrame::caster_sprites()` parity):
@@ -1637,30 +1670,66 @@ impl LookPasses2d {
             };
             let sprite_masks_for_lit: &[LitSpriteMaskInput2d] =
                 materials.as_ref().map_or(&[], |m| m.sprite_masks);
-            let lit_stats = lit.prepare_and_encode_with_masks(
-                gpu,
-                enc,
-                &LitFrame2d {
-                    color_target: frame.scene_target,
-                    clear_color: eff_world_clear,
-                    lamp_share_target,
-                    depth_stencil_target: None,
-                    target_size: [scene_w, scene_h],
-                    target_origin_texels: frame.target_origin_texels,
-                    art_zoom,
-                    density,
-                    lamp_intensity_scale: lamp_scale,
-                    lighting_enabled: active.lit,
-                    settings: &frame.settings.lighting,
-                    rig: frame.lit_rig,
-                    occlusion_maps: occ_ref,
-                    contacts_texture: contacts_tex,
-                    sprites: lit_sprites_slice,
-                    oblique_meshes: frame.oblique_meshes,
-                },
-                sprite_masks_for_lit,
-                in_pass_shadow_resolve,
-            )?;
+            let lit_frame = LitFrame2d {
+                color_target: frame.scene_target,
+                clear_color: eff_world_clear,
+                lamp_share_target,
+                depth_stencil_target: None,
+                target_size: [scene_w, scene_h],
+                target_origin_texels: frame.target_origin_texels,
+                art_zoom,
+                density,
+                lamp_intensity_scale: lamp_scale,
+                lighting_enabled: active.lit,
+                settings: &frame.settings.lighting,
+                rig: frame.lit_rig,
+                occlusion_maps: occ_ref,
+                contacts_texture: contacts_tex,
+                sprites: lit_sprites_slice,
+                oblique_meshes: frame.oblique_meshes,
+            };
+            let lit_stats = if opaque_route == Some(Opaque3dRoute2d::ObliqueSharedDepth)
+                && let Some(ph_ctx) = phases.as_deref_mut()
+                && let Some((_, encode_3d)) = ph_ctx.opaque_3d.as_mut()
+            {
+                let mut shared_cb = |g: &mut GpuDevice,
+                                     e: &mut FrameEncoder,
+                                     sctx: ObliqueSharedDepthContext2d|
+                 -> Result<(), GpuError> {
+                    let full_rect = [0, 0, sctx.target_size[0], sctx.target_size[1]];
+                    encode_3d(
+                        g,
+                        e,
+                        Opaque3dEncodeContext2d {
+                            route: Opaque3dRoute2d::ObliqueSharedDepth,
+                            color_target: sctx.color_target,
+                            color_format: TextureFormat::Rgba8Unorm,
+                            lamp_share_target: sctx.lamp_share_target,
+                            depth_stencil_target: Some(sctx.depth_stencil_target),
+                            shared_depth_stage: Some(sctx.stage),
+                            target_size: sctx.target_size,
+                            viewport_rect: full_rect,
+                            scissor_rect: full_rect,
+                        },
+                    )
+                };
+                lit.prepare_and_encode_with_masks_and_shared_3d(
+                    gpu,
+                    enc,
+                    &lit_frame,
+                    sprite_masks_for_lit,
+                    in_pass_shadow_resolve,
+                    Some(&mut shared_cb),
+                )?
+            } else {
+                lit.prepare_and_encode_with_masks(
+                    gpu,
+                    enc,
+                    &lit_frame,
+                    sprite_masks_for_lit,
+                    in_pass_shadow_resolve,
+                )?
+            };
             mask_instances = lit_stats.mask_instances;
             mask_draws = lit_stats.mask_draws;
             lighting_stats.shadow_resolved = in_pass_shadow_resolve.is_some();
@@ -2297,6 +2366,7 @@ impl LookPasses2d {
         let mut bloom_l0_vec = [1.0_f32, 1.0, 0.0, 0.0];
         let mut bloom_levels = 0_u32;
         let mut post_bloom_phase_ran = false;
+        let bloom_uses_native_post = opaque_route == Some(Opaque3dRoute2d::Native);
         if active.bloom {
             if self.world_bloom_pass.is_none() {
                 self.world_bloom_pass = Some(WorldBloom2dPass::new(gpu)?);
@@ -2305,13 +2375,23 @@ impl LookPasses2d {
                 .world_bloom_pass
                 .as_mut()
                 .expect("world_bloom_pass ensured");
+            let (bloom_src, bloom_sz, bloom_origin, bloom_dens) = if bloom_uses_native_post {
+                (post_target, [out_w, out_h], [0_i64, 0_i64], 1_u32)
+            } else {
+                (
+                    frame.scene_target,
+                    [scene_w, scene_h],
+                    frame.target_origin_texels,
+                    density,
+                )
+            };
             if let Some(prepared) = wb.encode_glow(
                 gpu,
                 enc,
-                frame.scene_target,
-                [scene_w, scene_h],
-                frame.target_origin_texels,
-                density,
+                bloom_src,
+                bloom_sz,
+                bloom_origin,
+                bloom_dens,
                 frame.settings.quality,
                 &frame.settings.bloom,
             )? {
@@ -2444,7 +2524,16 @@ impl LookPasses2d {
                 u32::from(active.vignette),
             ],
             bloom_l0: bloom_l0_vec,
-            bloom_params: [density as f32, bloom_cfg.intensity, 0.0, 0.0],
+            bloom_params: [
+                if bloom_uses_native_post {
+                    1.0
+                } else {
+                    density as f32
+                },
+                bloom_cfg.intensity,
+                if bloom_uses_native_post { 1.0 } else { 0.0 },
+                0.0,
+            ],
             fog_color_opacity: [
                 frame.settings.fog.color_rgb[0],
                 frame.settings.fog.color_rgb[1],

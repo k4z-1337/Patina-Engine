@@ -385,21 +385,74 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
             check_webgl2_naga_ir(&contract.name, &module, &info)?;
         }
         ShaderTier::WebGpuCore | ShaderTier::NativeModern => {
-            let needs_fallback = uses_compute
+            let has_fallback = contract
+                .fallback_shader
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let mut needs_fallback = uses_compute
                 || uses_storage_buffers
                 || uses_binding_arrays
                 || uses_storage_textures
                 || uses_multisampled_textures
                 || uses_sample_builtins;
-            let has_fallback = contract
-                .fallback_shader
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
+            let mut webgl2_incompat_reason: Option<String> = None;
+            if !needs_fallback && !has_fallback {
+                if let Err(err) = check_webgl2_naga_ir(&contract.name, &module, &info) {
+                    needs_fallback = true;
+                    webgl2_incompat_reason = Some(err.to_string());
+                } else {
+                    let glsl_options = naga::back::glsl::Options {
+                        version: naga::back::glsl::Version::Embedded {
+                            version: 300,
+                            is_webgl: true,
+                        },
+                        ..naga::back::glsl::Options::default()
+                    };
+                    for (ep_name, &stage) in &discovered_entries {
+                        let pipeline_opts = naga::back::glsl::PipelineOptions {
+                            shader_stage: stage.to_naga(),
+                            entry_point: ep_name.clone(),
+                            multiview: None,
+                        };
+                        let mut glsl = String::new();
+                        match naga::back::glsl::Writer::new(
+                            &mut glsl,
+                            &module,
+                            &info,
+                            &glsl_options,
+                            &pipeline_opts,
+                            naga::proc::BoundsCheckPolicies::default(),
+                        )
+                        .and_then(|mut writer| writer.write())
+                        {
+                            Ok(_) => {
+                                if let Err(err) =
+                                    check_webgl2_glsl_denylist(&contract.name, ep_name, &glsl)
+                                {
+                                    needs_fallback = true;
+                                    webgl2_incompat_reason = Some(err.to_string());
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                needs_fallback = true;
+                                webgl2_incompat_reason = Some(format!(
+                                    "GLSL ES 3.00 translation failed for `{ep_name}`: {e:?}"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if needs_fallback && !has_fallback {
+                let extra = webgl2_incompat_reason
+                    .map(|r| format!(", webgl2_incompat={r}"))
+                    .unwrap_or_default();
                 return Err(GpuError::ShaderValidation {
                     name: contract.name.clone(),
                     detail: format!(
-                        "shader tagged {:?} uses modern GPU features (compute={uses_compute}, storage={uses_storage_buffers}, binding_arrays={uses_binding_arrays}, storage_textures={uses_storage_textures}, msaa={uses_multisampled_textures}, sample_builtins={uses_sample_builtins}) without declaring a non-empty `fallback_shader`",
+                        "shader tagged {:?} uses modern GPU features (compute={uses_compute}, storage={uses_storage_buffers}, binding_arrays={uses_binding_arrays}, storage_textures={uses_storage_textures}, msaa={uses_multisampled_textures}, sample_builtins={uses_sample_builtins}{extra}) without declaring a non-empty `fallback_shader`",
                         contract.tier
                     ),
                 });
@@ -544,26 +597,71 @@ fn check_webgl2_naga_ir(
     info: &naga::valid::ModuleInfo,
 ) -> Result<(), GpuError> {
     let check_binding = |ctx: &str, binding: Option<&naga::Binding>| -> Result<(), GpuError> {
-        if let Some(naga::Binding::BuiltIn(
-            builtin @ (naga::BuiltIn::SampleIndex | naga::BuiltIn::SampleMask),
-        )) = binding
-        {
-            return Err(GpuError::ShaderValidation {
-                name: shader_name.to_owned(),
-                detail: format!(
-                    "{ctx}: WebGL2 GLSL ES 3.00 forbids per-sample builtin `{builtin:?}` (`GL_OES_sample_variables` is unavailable in WebGL2)"
-                ),
-            });
+        match binding {
+            Some(naga::Binding::BuiltIn(
+                builtin @ (naga::BuiltIn::SampleIndex | naga::BuiltIn::SampleMask),
+            )) => {
+                return Err(GpuError::ShaderValidation {
+                    name: shader_name.to_owned(),
+                    detail: format!(
+                        "{ctx}: WebGL2 GLSL ES 3.00 forbids per-sample builtin `{builtin:?}` (`GL_OES_sample_variables` is unavailable in WebGL2)"
+                    ),
+                });
+            }
+            Some(naga::Binding::Location {
+                interpolation: Some(naga::Interpolation::Linear),
+                ..
+            }) => {
+                return Err(GpuError::ShaderValidation {
+                    name: shader_name.to_owned(),
+                    detail: format!(
+                        "{ctx}: WebGL2 GLSL ES 3.00 forbids `@interpolate(linear)` (`noperspective` is unavailable in GLSL ES 3.00)"
+                    ),
+                });
+            }
+            Some(naga::Binding::Location {
+                sampling: Some(naga::Sampling::Sample),
+                ..
+            }) => {
+                return Err(GpuError::ShaderValidation {
+                    name: shader_name.to_owned(),
+                    detail: format!(
+                        "{ctx}: WebGL2 GLSL ES 3.00 forbids `@interpolate(..., sample)` (`GL_OES_shader_multisample_interpolation` is unavailable in WebGL2)"
+                    ),
+                });
+            }
+            _ => {}
         }
         Ok(())
     };
 
     for (_, ty) in module.types.iter() {
-        if let naga::TypeInner::Struct { members, .. } = &ty.inner {
-            let sname = ty.name.as_deref().unwrap_or("<struct>");
-            for m in members {
-                check_binding(sname, m.binding.as_ref())?;
+        match &ty.inner {
+            naga::TypeInner::Struct { members, .. } => {
+                let sname = ty.name.as_deref().unwrap_or("<struct>");
+                for m in members {
+                    check_binding(sname, m.binding.as_ref())?;
+                }
             }
+            naga::TypeInner::Image {
+                dim: naga::ImageDimension::Cube,
+                arrayed: true,
+                ..
+            } => {
+                return Err(GpuError::ShaderValidation {
+                    name: shader_name.to_owned(),
+                    detail: "WebGL2 GLSL ES 3.00 forbids cube-array textures (`texture_cube_array` / `samplerCubeArray` is unavailable in WebGL2)".to_owned(),
+                });
+            }
+            naga::TypeInner::Array { base, .. } => {
+                if matches!(module.types[*base].inner, naga::TypeInner::Array { .. }) {
+                    return Err(GpuError::ShaderValidation {
+                        name: shader_name.to_owned(),
+                        detail: "WebGL2 GLSL ES 3.00 forbids multi-dimensional / nested arrays (`array<array<...>>` requires GLSL ES 3.10+)".to_owned(),
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
@@ -616,6 +714,12 @@ fn check_webgl2_naga_ir(
                         | naga::MathFunction::Pack4x8unorm
                         | naga::MathFunction::Unpack4x8snorm
                         | naga::MathFunction::Unpack4x8unorm
+                        | naga::MathFunction::Pack4xI8
+                        | naga::MathFunction::Pack4xU8
+                        | naga::MathFunction::Pack4xI8Clamp
+                        | naga::MathFunction::Pack4xU8Clamp
+                        | naga::MathFunction::Unpack4xI8
+                        | naga::MathFunction::Unpack4xU8
                         | naga::MathFunction::Ldexp
                         | naga::MathFunction::Frexp
                         | naga::MathFunction::Dot4I8Packed
@@ -728,21 +832,24 @@ fn hash_contract_parts_hex(
 ) -> String {
     let wgsl_bytes = wgsl.as_bytes();
     let wgsl_len = u64::try_from(wgsl_bytes.len()).unwrap_or(u64::MAX);
-    let ep_count = u64::try_from(entry_points.len()).unwrap_or(u64::MAX);
+    let mut sorted_eps: Vec<&EntryPointSpec> = entry_points.iter().collect();
+    sorted_eps.sort_by(|a, b| a.stage.cmp(&b.stage).then_with(|| a.name.cmp(&b.name)));
+    sorted_eps.dedup_by(|a, b| a.stage == b.stage && a.name == b.name);
+    let ep_count = u64::try_from(sorted_eps.len()).unwrap_or(u64::MAX);
     let mut payload = Vec::with_capacity(32 + wgsl_bytes.len());
     payload.extend_from_slice(&contract_version.to_le_bytes());
     payload.extend_from_slice(&(tier as u32).to_le_bytes());
     payload.extend_from_slice(&wgsl_len.to_le_bytes());
     payload.extend_from_slice(wgsl_bytes);
     payload.extend_from_slice(&ep_count.to_le_bytes());
-    for ep in entry_points {
+    for ep in sorted_eps {
         let name_bytes = ep.name.as_bytes();
         let name_len = u64::try_from(name_bytes.len()).unwrap_or(u64::MAX);
         payload.extend_from_slice(&(ep.stage as u32).to_le_bytes());
         payload.extend_from_slice(&name_len.to_le_bytes());
         payload.extend_from_slice(name_bytes);
     }
-    match fallback_shader {
+    match fallback_shader.map(str::trim).filter(|s| !s.is_empty()) {
         Some(fb) => {
             let fb_bytes = fb.as_bytes();
             let fb_len = u64::try_from(fb_bytes.len()).unwrap_or(u64::MAX);

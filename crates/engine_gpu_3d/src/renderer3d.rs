@@ -1132,6 +1132,43 @@ pub struct ExternalTarget3d {
     pub load_op: TargetLoadOp3d,
 }
 
+/// Draw phase selector for [`Renderer3d::encode_oblique_shared_depth`] (`ADR-0010` §4.1.1 Route A1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedDepthPhase3d {
+    /// Encodes 3D shadow/cluster prep plus depth-writing `AlphaMode3d::{Opaque, Mask}` meshes,
+    /// hardware-instanced batches, and optional 3D destruction debris (`depth_write: true`,
+    /// `CompareOp::LessEqual`) after 2D ground receivers and before 2D crossing sprite cards.
+    OpaqueAndMask,
+    /// Encodes depth-tested (`depth_write: false`, `CompareOp::LessEqual`) back-to-front sorted
+    /// `AlphaMode3d::Blend` 3D meshes and transparent instanced batches after 2D crossing sprite cards.
+    Transparent,
+    /// Encodes both `OpaqueAndMask` and `Transparent` back-to-back in a single shared-depth render pass.
+    All,
+}
+
+/// Caller-owned `SceneTarget` color + optional `lamp_share` MRT + shared `Depth24PlusStencil8`
+/// target descriptor for [`Renderer3d::encode_oblique_shared_depth`] (`ADR-0010` §4.1.1 Route A1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharedDepthTarget3d {
+    /// Destination `SceneTarget` color texture (`Rgba8Unorm`, `Rgba8UnormSrgb`, `Bgra8Unorm`, or `Bgra8UnormSrgb`).
+    pub color: TextureHandle,
+    /// Optional `@location(1)` `R8Unorm` `lamp_share` MRT attachment for `Grade2dPass` highlight protection.
+    pub lamp_share: Option<TextureHandle>,
+    /// Shared `Depth24PlusStencil8` (or `Depth24Plus` / `Depth32Float`) Z-buffer shared with `Lit2dPass`.
+    pub depth_stencil: TextureHandle,
+    /// Full physical dimensions `[width, height]` of `color` and `depth_stencil`.
+    pub target_size_px: [u32; 2],
+    /// Optional sub-viewport `[x, y, width, height]` (defaults to `[0, 0, target_size_px[0], target_size_px[1]]`).
+    pub viewport_rect_px: Option<[u32; 4]>,
+    /// Optional scissor `[x, y, width, height]` (defaults to `viewport_rect_px`).
+    pub scissor_rect_px: Option<[u32; 4]>,
+    /// Optional color clear (`None` uses `LoadOp::Load` to preserve 2D ground receivers).
+    pub clear_color: Option<ClearColor>,
+    /// Optional depth clear (`None` uses `LoadOp::Load` to share depth written by 2D oblique meshes/cards).
+    pub clear_depth: Option<f32>,
+}
+
 impl Default for Scene3d {
     fn default() -> Self {
         Self {
@@ -2847,8 +2884,8 @@ fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>, clip_z: f32) -> u
     let grid_y = frame.counts.z;
     let grid_z = frame.counts.w;
 
-    let u = clamp(frag_xy.x / max(frame.viewport_cluster.x, 1.0), 0.0, 0.9999);
-    let v = clamp(frag_xy.y / max(frame.viewport_cluster.y, 1.0), 0.0, 0.9999);
+    let u = clamp((frag_xy.x - frame.sh_irradiance[4].w) / max(frame.viewport_cluster.x, 1.0), 0.0, 0.9999);
+    let v = clamp((frag_xy.y - frame.sh_irradiance[5].w) / max(frame.viewport_cluster.y, 1.0), 0.0, 0.9999);
     let cx = min(u32(u * f32(grid_x)), grid_x - 1u);
     let cy = min(u32(v * f32(grid_y)), grid_y - 1u);
 
@@ -2874,7 +2911,15 @@ fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>, clip_z: f32) -> u
     );
 }
 
-fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool) -> vec4<f32> {
+struct ForwardShadeEval3d {
+    hdr_out: vec4<f32>,
+    linear_rgb: vec3<f32>,
+    alpha: f32,
+    tonemap_influence: f32,
+    lamp_share: f32,
+};
+
+fn shade_forward_full(in: VsOut3d, is_transparent: bool, front_facing: bool) -> ForwardShadeEval3d {
     let obj = objects.items[in.object_index];
     let uv_scale_xy = vec2<f32>(obj.uv_normal_params.x, obj.uv_normal_params.z);
     let tex_uv = in.uv * uv_scale_xy + obj.cel_params.yz;
@@ -3007,10 +3052,12 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
     let sun_rad = frame.sun_color_shadow.xyz * frame.sun_dir_intensity.w;
 
     var color = vec3<f32>(0.0);
+    var lamp_contrib_rgb = vec3<f32>(0.0);
     var env_spec_dbg = vec3<f32>(0.0);
     if (is_unlit) {
         let emissive_tex_lin = pow(max(raw_emissive_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
         let emissive_hdr = obj.emissive_style.xyz * emissive_tex_lin;
+        lamp_contrib_rgb = emissive_hdr;
         color = max(albedo + emissive_hdr, vec3<f32>(0.0));
     } else if (is_stylized) {
         // --- Stylized Painted-Art Banded Shading (`ADR-0007` / `ADR-0010` 2D/3D coexistence) ---
@@ -3023,6 +3070,7 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         let sun_wrapped = clamp((dot(n, sun_l) + wrap_w) / (1.0 + wrap_w), 0.0, 1.0) * shadow;
         let sun_band = quantize_stylized_band_3d(sun_wrapped, bands_f);
         var total_illum = amb_illum + sun_rad * sun_band;
+        var local_stylized_illum = vec3<f32>(0.0);
 
         let light_count = min(frame.counts.x, 32u);
         for (var i: u32 = 0u; i < light_count; i = i + 1u) {
@@ -3051,7 +3099,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
                 if (atten > 1e-5) {
                     let local_wrapped = clamp((dot(n, l_dir) + wrap_w) / (1.0 + wrap_w), 0.0, 1.0);
                     let local_band = quantize_stylized_band_3d(local_wrapped, bands_f);
-                    total_illum = total_illum + lp.color_intensity.xyz * (lp.color_intensity.w * atten * local_band);
+                    let lp_i = lp.color_intensity.xyz * (lp.color_intensity.w * atten * local_band);
+                    total_illum = total_illum + lp_i;
+                    local_stylized_illum = local_stylized_illum + lp_i;
                 }
             }
         }
@@ -3062,6 +3112,7 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         let rim_col = mix(sun_rad * 0.35 + amb_illum, vec3<f32>(1.0), 0.25) * (rim_step * shadow);
         let emissive_tex_lin = pow(max(raw_emissive_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
         let emissive_hdr = obj.emissive_style.xyz * emissive_tex_lin;
+        lamp_contrib_rgb = albedo * clamp(local_stylized_illum * inv_ref, vec3<f32>(0.0), vec3<f32>(max_gain)) + emissive_hdr;
         color = max(albedo * gain + albedo * rim_col + emissive_hdr, vec3<f32>(0.0));
     } else if (!is_cel) {
         // --- Clean Metallic-Roughness PBR (Cook-Torrance GGX + SH Diffuse + Split-Sum Specular IBL) ---
@@ -3130,12 +3181,18 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
                 let atten = ((window * window) / (dist * dist + 0.25)) * cone * local_vis_i;
                 if (atten > 1e-5) {
                     let rad = lp.color_intensity.xyz * (lp.color_intensity.w * atten);
-                    base_lit = base_lit + eval_pbr_light(n, v, l_dir, rad, albedo, metallic, roughness);
+                    let lp_pbr = eval_pbr_light(n, v, l_dir, rad, albedo, metallic, roughness);
+                    base_lit = base_lit + lp_pbr;
+                    lamp_contrib_rgb = lamp_contrib_rgb + lp_pbr;
                     if (clearcoat > 0.001) {
-                        coat_direct = coat_direct + eval_clearcoat_light(n_geom, v, l_dir, rad, clearcoat, coat_roughness);
+                        let lp_coat = eval_clearcoat_light(n_geom, v, l_dir, rad, clearcoat, coat_roughness);
+                        coat_direct = coat_direct + lp_coat;
+                        lamp_contrib_rgb = lamp_contrib_rgb + lp_coat;
                     }
                     if (sss > 0.001) {
-                        base_lit = base_lit + eval_subsurface_light(n, v, l_dir, rad, albedo, metallic, sss);
+                        let lp_sss = eval_subsurface_light(n, v, l_dir, rad, albedo, metallic, sss);
+                        base_lit = base_lit + lp_sss;
+                        lamp_contrib_rgb = lamp_contrib_rgb + lp_sss;
                     }
                 }
             }
@@ -3143,6 +3200,7 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
 
         let emissive_tex_lin = pow(max(raw_emissive_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
         let emissive_hdr = obj.emissive_style.xyz * emissive_tex_lin;
+        lamp_contrib_rgb = lamp_contrib_rgb + emissive_hdr;
         if (clearcoat > 0.001) {
             let n_dot_v_coat = max(dot(n_geom, v), 1e-4);
             let t_c = clamp(1.0 - n_dot_v_coat, 0.0, 1.0);
@@ -3183,7 +3241,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         // Crisp stylized Fresnel rim.
         let rim_pow = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 2.4);
         let rim = smoothstep(0.42, 0.50, rim_pow) * obj.cel_params.x;
-        color = color + obj.emissive_style.xyz * rim;
+        let rim_rgb = obj.emissive_style.xyz * rim;
+        color = color + rim_rgb;
+        lamp_contrib_rgb = lamp_contrib_rgb + rim_rgb;
 
         // Clustered local point lights contribute quantized cel-stepped illumination too.
         let light_count = min(frame.counts.x, 32u);
@@ -3212,7 +3272,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
                 let atten = ((window * window) / (dist * dist + 0.25)) * cone * local_vis_i;
                 let local_ndotl = max(dot(n, l_dir), 0.0);
                 let local_step = smoothstep(0.14, 0.20, local_ndotl) * 0.6 + smoothstep(0.55, 0.62, local_ndotl) * 0.4;
-                color = color + albedo * lp.color_intensity.xyz * (lp.color_intensity.w * atten * local_step * 0.45);
+                let cel_lp = albedo * lp.color_intensity.xyz * (lp.color_intensity.w * atten * local_step * 0.45);
+                color = color + cel_lp;
+                lamp_contrib_rgb = lamp_contrib_rgb + cel_lp;
             }
         }
     }
@@ -3299,20 +3361,126 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
             // WorldNormal
             dbg = n * 0.5 + vec3<f32>(0.5);
         }
-        return vec4<f32>(dbg * hdr_scale, select(0.0, base_alpha, is_transparent));
+        return ForwardShadeEval3d(
+            vec4<f32>(dbg * hdr_scale, select(0.0, base_alpha, is_transparent)),
+            dbg,
+            select(1.0, base_alpha, is_transparent),
+            1.0,
+            0.0,
+        );
     }
+
+    let luma_weights = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let lamp_luma = dot(max(lamp_contrib_rgb, vec3<f32>(0.0)), luma_weights);
+    let total_luma = dot(max(color, vec3<f32>(0.0)), luma_weights);
+    let lamp_share = clamp(
+        (lamp_luma / max(total_luma, 1e-4)) * max(frame.sh_irradiance[3].w, 0.0),
+        0.0,
+        1.0,
+    );
+    let tonemap_influence = clamp(obj.base_color_tonemap.w, 0.0, 1.0);
 
     if (is_transparent) {
         // Grazing Fresnel specular opacity boost gives realistic glass/crystal rim reflection on lit surfaces;
         // unlit transparent materials (`KHR_materials_unlit`) preserve exact authored `base_alpha`.
         let rim_f = select(pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.0), 0.0, is_unlit);
         let eff_alpha = clamp(base_alpha + (1.0 - base_alpha) * rim_f * 0.55, 0.0, 1.0);
-        return vec4<f32>(color * hdr_scale, eff_alpha);
+        return ForwardShadeEval3d(
+            vec4<f32>(color * hdr_scale, eff_alpha),
+            color,
+            eff_alpha,
+            tonemap_influence,
+            lamp_share,
+        );
     }
 
-    let tonemap_influence = clamp(obj.base_color_tonemap.w, 0.0, 1.0);
-    return vec4<f32>(color * hdr_scale, tonemap_influence);
+    return ForwardShadeEval3d(
+        vec4<f32>(color * hdr_scale, tonemap_influence),
+        color,
+        1.0,
+        tonemap_influence,
+        lamp_share,
+    );
 }
+
+fn shade_forward_internal(
+    in: VsOut3d,
+    is_transparent: bool,
+    front_facing: bool,
+) -> vec4<f32> {
+    return shade_forward_full(in, is_transparent, front_facing).hdr_out;
+}
+
+fn fwd_tonemap_aces(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn fwd_tonemap_pbr_neutral(color_in: vec3<f32>) -> vec3<f32> {
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let x = min(color_in.r, min(color_in.g, color_in.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    var color = color_in - vec3<f32>(offset);
+    let peak = max(color.r, max(color.g, color.b));
+    if (peak < start_compression) {
+        return clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    color = color * (new_peak / max(peak, 1e-5));
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return clamp(mix(color, vec3<f32>(new_peak), g), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn fwd_tonemap_stylized(x: vec3<f32>) -> vec3<f32> {
+    return clamp(x / (vec3<f32>(1.0) + x * 0.45), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn fwd_linear_to_srgb_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn encode_forward_ldr_rgba(ev: ForwardShadeEval3d) -> vec4<f32> {
+    var mapped: vec3<f32>;
+    if (frame.debug_params.x > 0.5) {
+        mapped = clamp(ev.linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        let exposure = select(1.0, frame.sh_irradiance[0].w, frame.sh_irradiance[0].w > 0.0);
+        let exposed = max(ev.linear_rgb * exposure, vec3<f32>(0.0));
+        let mode = frame.sh_irradiance[1].w;
+        var tm: vec3<f32>;
+        if (mode < 0.5) {
+            tm = fwd_tonemap_aces(exposed);
+        } else if (mode < 1.5) {
+            tm = fwd_tonemap_pbr_neutral(exposed);
+        } else {
+            tm = fwd_tonemap_stylized(exposed);
+        }
+        mapped = mix(clamp(exposed, vec3<f32>(0.0), vec3<f32>(1.0)), tm, ev.tonemap_influence);
+    }
+    if (frame.sh_irradiance[2].w > 0.5) {
+        mapped = vec3<f32>(
+            fwd_linear_to_srgb_channel(mapped.r),
+            fwd_linear_to_srgb_channel(mapped.g),
+            fwd_linear_to_srgb_channel(mapped.b),
+        );
+    }
+    return vec4<f32>(mapped, ev.alpha);
+}
+
+struct ForwardLdrMrtOut3d {
+    @location(0) color: vec4<f32>,
+    @location(1) share: vec4<f32>,
+};
 
 @fragment
 fn fs_forward(
@@ -3328,6 +3496,46 @@ fn fs_forward_transparent(
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
     return shade_forward_internal(in, true, front_facing);
+}
+
+@fragment
+fn fs_forward_ldr(
+    in: VsOut3d,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    let ev = shade_forward_full(in, false, front_facing);
+    return encode_forward_ldr_rgba(ev);
+}
+
+@fragment
+fn fs_forward_ldr_mrt(
+    in: VsOut3d,
+    @builtin(front_facing) front_facing: bool,
+) -> ForwardLdrMrtOut3d {
+    let ev = shade_forward_full(in, false, front_facing);
+    let col = encode_forward_ldr_rgba(ev);
+    let q_share = floor(clamp(ev.lamp_share, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+    return ForwardLdrMrtOut3d(col, vec4<f32>(q_share, 0.0, 0.0, 1.0));
+}
+
+@fragment
+fn fs_forward_transparent_ldr(
+    in: VsOut3d,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    let ev = shade_forward_full(in, true, front_facing);
+    return encode_forward_ldr_rgba(ev);
+}
+
+@fragment
+fn fs_forward_transparent_ldr_mrt(
+    in: VsOut3d,
+    @builtin(front_facing) front_facing: bool,
+) -> ForwardLdrMrtOut3d {
+    let ev = shade_forward_full(in, true, front_facing);
+    let col = encode_forward_ldr_rgba(ev);
+    let q_share = floor(clamp(ev.lamp_share, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+    return ForwardLdrMrtOut3d(col, vec4<f32>(q_share, 0.0, 0.0, col.a));
 }
 "#
         )
@@ -4413,6 +4621,46 @@ struct BloomResources {
     blur_pipeline: RenderPipelineHandle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SharedDepthLdrKey3d {
+    color_format: TextureFormat,
+    depth_format: TextureFormat,
+    has_lamp_share: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SharedDepthLdrPipelineSet3d {
+    key: SharedDepthLdrKey3d,
+    opaque_pipeline: RenderPipelineHandle,
+    opaque_double_sided_pipeline: RenderPipelineHandle,
+    opaque_cw_pipeline: RenderPipelineHandle,
+    opaque_double_sided_cw_pipeline: RenderPipelineHandle,
+    trans_pipeline: RenderPipelineHandle,
+    trans_double_sided_pipeline: RenderPipelineHandle,
+    trans_cw_pipeline: RenderPipelineHandle,
+    trans_double_sided_cw_pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug, Clone)]
+struct SharedDepthCachedBatch3d {
+    mesh_index: usize,
+    material: Material3d,
+    mirrored: bool,
+    visible_slice: Option<engine_gpu::RingSlice>,
+    visible_count: u32,
+}
+
+#[derive(Debug, Clone)]
+struct SharedDepthCachedFrame3d {
+    active_item_count: usize,
+    item_mirrored: Vec<bool>,
+    instance_slice: Option<engine_gpu::RingSlice>,
+    prepared_batches: Vec<SharedDepthCachedBatch3d>,
+    transparent_order: Vec<(usize, f32)>,
+    cpu_cull_batch: IndirectBatch3d,
+    stats_template: Frame3dStats,
+}
+
 /// Standalone Clustered Forward+ 3D renderer built strictly on `engine_gpu`.
 pub struct Renderer3d {
     config: Renderer3dConfig,
@@ -4540,6 +4788,8 @@ pub struct Renderer3d {
     depth_pin: Option<DepthPin3dResources>,
     foliage: Option<Foliage3dResources>,
     debris3d: Option<Debris3dResources>,
+    shared_depth_ldr: Vec<SharedDepthLdrPipelineSet3d>,
+    shared_depth_cached: Option<SharedDepthCachedFrame3d>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
@@ -7799,6 +8049,8 @@ impl Renderer3d {
             depth_pin: None,
             foliage: None,
             debris3d: None,
+            shared_depth_ldr: Vec::new(),
+            shared_depth_cached: None,
             probe_capture,
             meshes: Vec::new(),
         })
@@ -13527,6 +13779,1944 @@ impl Renderer3d {
         )
     }
 
+    /// Encodes `scene` directly into a caller-owned `SceneTarget` color (+ optional `lamp_share`
+    /// `R8Unorm` MRT) and shared `Depth24PlusStencil8` Z-buffer (`ADR-0010` §4.1.1 Route A1
+    /// `Opaque3dRoute2d::ObliqueSharedDepth`) without sky clear or intermediate HDR tonemap blits.
+    pub fn encode_oblique_shared_depth(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        scene: &Scene3d,
+        target: SharedDepthTarget3d,
+        phase: SharedDepthPhase3d,
+    ) -> Result<Frame3dStats, GpuError> {
+        self.encode_oblique_shared_depth_internal(gpu, encoder, scene, target, phase, None)
+    }
+
+    /// Variant of [`Self::encode_oblique_shared_depth`] also rendering solver-independent
+    /// hardware-instanced 3D destruction debris (`0` cost when `!budget.enabled` or empty).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_oblique_shared_depth_with_debris(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        scene: &Scene3d,
+        target: SharedDepthTarget3d,
+        phase: SharedDepthPhase3d,
+        pool: &mut DebrisBatchPool3d,
+        materials: &[DebrisMaterialEntry3d],
+        chunks: &[DebrisChunkInput3d],
+        budget: &DebrisBudget3d,
+    ) -> Result<Frame3dStats, GpuError> {
+        self.encode_oblique_shared_depth_internal(
+            gpu,
+            encoder,
+            scene,
+            target,
+            phase,
+            Some((pool, materials, chunks, budget)),
+        )
+    }
+
+    fn validate_shared_depth_target(
+        gpu: &GpuDevice,
+        target: SharedDepthTarget3d,
+    ) -> Result<(TextureFormat, TextureFormat, [u32; 4], [u32; 4]), GpuError> {
+        let color_fmt = gpu.texture_format(target.color)?;
+        if !matches!(
+            color_fmt,
+            TextureFormat::Rgba8Unorm
+                | TextureFormat::Rgba8UnormSrgb
+                | TextureFormat::Bgra8Unorm
+                | TextureFormat::Bgra8UnormSrgb
+        ) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SharedDepthTarget3d.color",
+                detail: format!("requires 8-bit LDR renderable color format, got {color_fmt:?}"),
+            });
+        }
+        let (cw, ch) = gpu.texture_dimensions(target.color)?;
+        if [cw, ch] != target.target_size_px {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SharedDepthTarget3d.target_size_px",
+                detail: format!(
+                    "expected {}x{}, got {cw}x{ch}",
+                    target.target_size_px[0], target.target_size_px[1]
+                ),
+            });
+        }
+        if let Some(share_tex) = target.lamp_share {
+            let s_fmt = gpu.texture_format(share_tex)?;
+            if s_fmt != TextureFormat::R8Unorm {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "SharedDepthTarget3d.lamp_share",
+                    detail: format!("lamp_share MRT requires R8Unorm, got {s_fmt:?}"),
+                });
+            }
+            let (sw, sh) = gpu.texture_dimensions(share_tex)?;
+            if [sw, sh] != target.target_size_px {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "SharedDepthTarget3d.lamp_share",
+                    detail: format!("lamp_share {sw}x{sh} does not match target {cw}x{ch}"),
+                });
+            }
+        }
+        let depth_fmt = gpu.texture_format(target.depth_stencil)?;
+        if !matches!(
+            depth_fmt,
+            TextureFormat::Depth24PlusStencil8
+                | TextureFormat::Depth24Plus
+                | TextureFormat::Depth32Float
+        ) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SharedDepthTarget3d.depth_stencil",
+                detail: format!(
+                    "shared depth requires Depth24PlusStencil8, Depth24Plus, or Depth32Float, got {depth_fmt:?}"
+                ),
+            });
+        }
+        let (dw, dh) = gpu.texture_dimensions(target.depth_stencil)?;
+        if [dw, dh] != target.target_size_px {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SharedDepthTarget3d.depth_stencil",
+                detail: format!("depth_stencil {dw}x{dh} does not match target {cw}x{ch}"),
+            });
+        }
+        let vp = target.viewport_rect_px.unwrap_or([0, 0, cw, ch]);
+        if vp[2] == 0
+            || vp[3] == 0
+            || u64::from(vp[0]).saturating_add(u64::from(vp[2])) > u64::from(cw)
+            || u64::from(vp[1]).saturating_add(u64::from(vp[3])) > u64::from(ch)
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SharedDepthTarget3d.viewport_rect_px",
+                detail: format!("viewport {vp:?} invalid for target {cw}x{ch}"),
+            });
+        }
+        let sc = target.scissor_rect_px.unwrap_or(vp);
+        if sc[2] == 0
+            || sc[3] == 0
+            || u64::from(sc[0]).saturating_add(u64::from(sc[2])) > u64::from(cw)
+            || u64::from(sc[1]).saturating_add(u64::from(sc[3])) > u64::from(ch)
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SharedDepthTarget3d.scissor_rect_px",
+                detail: format!("scissor {sc:?} invalid for target {cw}x{ch}"),
+            });
+        }
+        Ok((color_fmt, depth_fmt, vp, sc))
+    }
+
+    fn ensure_shared_depth_ldr_pipelines(
+        &mut self,
+        gpu: &mut GpuDevice,
+        key: SharedDepthLdrKey3d,
+    ) -> Result<SharedDepthLdrPipelineSet3d, GpuError> {
+        if let Some(found) = self.shared_depth_ldr.iter().find(|s| s.key == key).copied() {
+            return Ok(found);
+        }
+        let forward_mat_bgl = if self.use_binding_array_materials {
+            self.texture_table.bind_group_layout()
+        } else {
+            self.material_bounded_bgl
+                .expect("bounded material bgl present when not binding-array")
+        };
+        let instance_idx_layout = VertexBufferLayout {
+            array_stride: INSTANCE_GPU_3D_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 11,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let mut opaque_targets = vec![ColorTargetState {
+            format: key.color_format,
+            blend: BlendMode::Opaque,
+        }];
+        let mut trans_targets = vec![ColorTargetState {
+            format: key.color_format,
+            blend: BlendMode::AlphaBlend,
+        }];
+        if key.has_lamp_share {
+            opaque_targets.push(ColorTargetState {
+                format: TextureFormat::R8Unorm,
+                blend: BlendMode::Opaque,
+            });
+            trans_targets.push(ColorTargetState {
+                format: TextureFormat::R8Unorm,
+                blend: BlendMode::AlphaBlend,
+            });
+        }
+        let opaque_fs = if key.has_lamp_share {
+            "fs_forward_ldr_mrt"
+        } else {
+            "fs_forward_ldr"
+        };
+        let trans_fs = if key.has_lamp_share {
+            "fs_forward_transparent_ldr_mrt"
+        } else {
+            "fs_forward_transparent_ldr"
+        };
+
+        let op_back_desc = RenderPipelineDesc {
+            label: format!(
+                "shared_depth_opaque_{:?}_{:?}_mrt{}_3d",
+                key.color_format,
+                key.depth_format,
+                u8::from(key.has_lamp_share)
+            ),
+            shader: self.forward_shader,
+            vertex_entry: "vs_forward".to_owned(),
+            fragment_entry: Some(opaque_fs.to_owned()),
+            bind_group_layouts: vec![self.forward_bgl_scene, self.object_bgl, forward_mat_bgl],
+            vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout.clone()],
+            color_targets: opaque_targets.clone(),
+            depth: Some(DepthState {
+                format: key.depth_format,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        };
+        let opaque_pipeline = gpu.create_render_pipeline(&op_back_desc)?;
+        let opaque_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: format!("{}_cw", op_back_desc.label),
+                ..op_back_desc.clone()
+            },
+        )?;
+        let op_ds_desc = RenderPipelineDesc {
+            label: format!("{}_ds", op_back_desc.label),
+            cull_mode: CullMode::None,
+            ..op_back_desc
+        };
+        let opaque_double_sided_pipeline = gpu.create_render_pipeline(&op_ds_desc)?;
+        let opaque_double_sided_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: format!("{}_cw", op_ds_desc.label),
+                ..op_ds_desc
+            },
+        )?;
+
+        let tr_back_desc = RenderPipelineDesc {
+            label: format!(
+                "shared_depth_trans_{:?}_{:?}_mrt{}_3d",
+                key.color_format,
+                key.depth_format,
+                u8::from(key.has_lamp_share)
+            ),
+            shader: self.forward_shader,
+            vertex_entry: "vs_forward".to_owned(),
+            fragment_entry: Some(trans_fs.to_owned()),
+            bind_group_layouts: vec![self.forward_bgl_scene, self.object_bgl, forward_mat_bgl],
+            vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout],
+            color_targets: trans_targets,
+            depth: Some(DepthState {
+                format: key.depth_format,
+                depth_write: false,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        };
+        let trans_pipeline = gpu.create_render_pipeline(&tr_back_desc)?;
+        let trans_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: format!("{}_cw", tr_back_desc.label),
+                ..tr_back_desc.clone()
+            },
+        )?;
+        let tr_ds_desc = RenderPipelineDesc {
+            label: format!("{}_ds", tr_back_desc.label),
+            cull_mode: CullMode::None,
+            ..tr_back_desc
+        };
+        let trans_double_sided_pipeline = gpu.create_render_pipeline(&tr_ds_desc)?;
+        let trans_double_sided_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: format!("{}_cw", tr_ds_desc.label),
+                ..tr_ds_desc
+            },
+        )?;
+
+        let set = SharedDepthLdrPipelineSet3d {
+            key,
+            opaque_pipeline,
+            opaque_double_sided_pipeline,
+            opaque_cw_pipeline,
+            opaque_double_sided_cw_pipeline,
+            trans_pipeline,
+            trans_double_sided_pipeline,
+            trans_cw_pipeline,
+            trans_double_sided_cw_pipeline,
+        };
+        self.shared_depth_ldr.push(set);
+        Ok(set)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn encode_oblique_shared_depth_internal(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        scene: &Scene3d,
+        target: SharedDepthTarget3d,
+        phase: SharedDepthPhase3d,
+        debris: Option<(
+            &mut DebrisBatchPool3d,
+            &[DebrisMaterialEntry3d],
+            &[DebrisChunkInput3d],
+            &DebrisBudget3d,
+        )>,
+    ) -> Result<Frame3dStats, GpuError> {
+        let (color_fmt, depth_fmt, vp, sc) = Self::validate_shared_depth_target(gpu, target)?;
+        let pipes = self.ensure_shared_depth_ldr_pipelines(
+            gpu,
+            SharedDepthLdrKey3d {
+                color_format: color_fmt,
+                depth_format: depth_fmt,
+                has_lamp_share: target.lamp_share.is_some(),
+            },
+        )?;
+        let [vp_x, vp_y, vp_w, vp_h] = vp;
+        #[allow(clippy::cast_possible_truncation)]
+        let (vp_x_f, vp_y_f, vp_w_f, vp_h_f) = (
+            (f64::from(vp_x) as f32),
+            (f64::from(vp_y) as f32),
+            (f64::from(vp_w.max(1)) as f32).max(1.0),
+            (f64::from(vp_h.max(1)) as f32).max(1.0),
+        );
+
+        let build_attachments = || -> (Vec<ColorAttachment>, DepthAttachment) {
+            let load_color = target.clear_color.map_or(LoadOp::Load, LoadOp::Clear);
+            let mut colors = vec![ColorAttachment {
+                target: ColorTarget::Texture(target.color),
+                resolve_target: None,
+                load: load_color,
+                store: StoreOp::Store,
+            }];
+            if let Some(share_tex) = target.lamp_share {
+                colors.push(ColorAttachment {
+                    target: ColorTarget::Texture(share_tex),
+                    resolve_target: None,
+                    load: if target.clear_color.is_some() {
+                        LoadOp::Clear(ClearColor::TRANSPARENT)
+                    } else {
+                        LoadOp::Load
+                    },
+                    store: StoreOp::Store,
+                });
+            }
+            let depth_att = DepthAttachment {
+                texture: target.depth_stencil,
+                load: target.clear_depth.map_or(LoadOp::Load, LoadOp::Clear),
+                store: StoreOp::Store,
+                stencil: (depth_fmt == TextureFormat::Depth24PlusStencil8).then_some(
+                    engine_gpu::StencilOps {
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    },
+                ),
+            };
+            (colors, depth_att)
+        };
+
+        // Fast-path: when `SharedDepthPhase3d::Transparent` follows `OpaqueAndMask` in the same frame,
+        // reuse the exact prepared ring slices and shadow/cluster uniforms without re-uploading!
+        if phase == SharedDepthPhase3d::Transparent
+            && let Some(cached) = self.shared_depth_cached.take()
+        {
+            let mut stats = cached.stats_template;
+            let has_trans_batches = cached.prepared_batches.iter().any(|b| {
+                matches!(b.material.alpha_mode, AlphaMode3d::Blend) && b.visible_count > 0
+            });
+            let has_trans_items = !cached.transparent_order.is_empty()
+                && cached.instance_slice.is_some()
+                && cached.active_item_count <= scene.items.len();
+            if has_trans_items
+                || has_trans_batches
+                || target.clear_color.is_some()
+                || target.clear_depth.is_some()
+            {
+                let (color_attachments, depth_att) = build_attachments();
+                enc.render_pass(
+                    gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "shared_depth_transparent_3d".to_owned(),
+                        color_attachments,
+                        depth_attachment: Some(depth_att),
+                    },
+                    |pass| {
+                        pass.set_viewport(vp_x_f, vp_y_f, vp_w_f, vp_h_f, 0.0, 1.0);
+                        pass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
+                        let mut active_pipe = pipes.trans_pipeline;
+                        pass.set_pipeline(active_pipe)?;
+                        pass.set_bind_group(0, self.forward_bg_scene)?;
+                        pass.set_bind_group(1, self.object_bg)?;
+                        let mut bound_mat_bg: Option<BindGroupHandle> = None;
+                        if self.use_binding_array_materials {
+                            let array_bg = self.texture_table.error_binding().bind_group;
+                            pass.set_bind_group(2, array_bg)?;
+                            bound_mat_bg = Some(array_bg);
+                        }
+                        if has_trans_items && let Some(ring_slice) = cached.instance_slice {
+                            for &(i, _) in &cached.transparent_order {
+                                if cached.cpu_cull_batch.forward[i].instance_count == 0 {
+                                    continue;
+                                }
+                                let item = &scene.items[i];
+                                let target_pipe = select_4way_pipeline(
+                                    pipes.trans_pipeline,
+                                    pipes.trans_double_sided_pipeline,
+                                    pipes.trans_cw_pipeline,
+                                    pipes.trans_double_sided_cw_pipeline,
+                                    item.material.double_sided,
+                                    cached.item_mirrored[i],
+                                );
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
+                                }
+                                if !self.use_binding_array_materials {
+                                    let target_bg =
+                                        self.resolve_material_bind_group(item.material.textures);
+                                    if bound_mat_bg != Some(target_bg) {
+                                        pass.set_bind_group(2, target_bg)?;
+                                        bound_mat_bg = Some(target_bg);
+                                        stats.material_bind_group_switches += 1;
+                                    }
+                                }
+                                let mesh = self
+                                    .meshes
+                                    .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                                    .ok_or_else(|| GpuError::InvalidDescriptor {
+                                        field: "DrawItem3d.mesh",
+                                        detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                                    })?;
+                                let inst_off = ring_slice
+                                    .offset
+                                    .checked_add(
+                                        u64::try_from(i)
+                                            .unwrap_or(0)
+                                            .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                    )
+                                    .ok_or(GpuError::ArithmeticOverflow {
+                                        context: "shared_depth_transparent::instance_offset",
+                                    })?;
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    ring_slice.buffer,
+                                    inst_off,
+                                    Some(INSTANCE_GPU_3D_STRIDE),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                                stats.transparent_draws += 1;
+                            }
+                        }
+                        for batch in &cached.prepared_batches {
+                            if !matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                                || batch.visible_count == 0
+                            {
+                                continue;
+                            }
+                            if let Some(slice) = batch.visible_slice {
+                                let target_pipe = select_4way_pipeline(
+                                    pipes.trans_pipeline,
+                                    pipes.trans_double_sided_pipeline,
+                                    pipes.trans_cw_pipeline,
+                                    pipes.trans_double_sided_cw_pipeline,
+                                    batch.material.double_sided,
+                                    batch.mirrored,
+                                );
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
+                                }
+                                if !self.use_binding_array_materials {
+                                    let target_bg =
+                                        self.resolve_material_bind_group(batch.material.textures);
+                                    if bound_mat_bg != Some(target_bg) {
+                                        pass.set_bind_group(2, target_bg)?;
+                                        bound_mat_bg = Some(target_bg);
+                                        stats.material_bind_group_switches += 1;
+                                    }
+                                }
+                                let mesh = &self.meshes[batch.mesh_index];
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    slice.buffer,
+                                    slice.offset,
+                                    Some(slice.size_bytes),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                                stats.transparent_draws += 1;
+                                stats.instanced_batches_drawn += 1;
+                                stats.instanced_instances_drawn = stats
+                                    .instanced_instances_drawn
+                                    .saturating_add(batch.visible_count);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            return Ok(stats);
+        }
+        self.shared_depth_cached = None;
+
+        // Full prep + shadow/cluster passes for `OpaqueAndMask`, `All`, or standalone `Transparent`:
+        let aspect = vp_w_f / vp_h_f.max(1.0);
+        let is_perspective = matches!(scene.projection, ProjectionMode3d::Perspective);
+        let (near, far) = scene.camera.safe_clip_planes();
+        let (tan_x, tan_y) = scene.camera.frustum_tangents(aspect);
+        let view = scene.camera.view_matrix_camera_relative();
+        let view_proj = scene
+            .camera
+            .view_proj_camera_relative_with_projection(aspect, scene.projection);
+        let light_view_projs_4 = scene
+            .sun
+            .csm_4_view_projs_camera_relative(&scene.camera, self.shadow_tile_dim);
+
+        let stylized_params = scene_stylized_params_3d(scene);
+        let lamp_scale = stylized_params.0;
+        let scale_lamp = |v: f32| -> f32 { if lamp_scale == 1.0 { v } else { v * lamp_scale } };
+
+        let mut light_table = PointLightTable3d::default();
+        let max_lights = usize::try_from(MAX_POINT_LIGHTS_3D).unwrap_or(32);
+        let mut light_cursor = 0usize;
+        let mut point_shadow_table = PointShadowTable3d::default();
+        let mut point_shadow_slots_used = 0usize;
+        let point_texel_u = 0.5
+            / f32::from(u16::try_from(self.point_shadow_tile_dim.saturating_mul(3)).unwrap_or(768));
+        let max_point_shadows = usize::try_from(MAX_SHADOW_POINT_LIGHTS_3D).unwrap_or(2);
+        for pl in &scene.point_lights {
+            if light_cursor >= max_lights {
+                break;
+            }
+            let rel = scene.camera.relative_position(pl.position_world);
+            let mut packed = PointLightGpu3d::point(
+                [rel.x, rel.y, rel.z],
+                pl.radius,
+                pl.color,
+                scale_lamp(pl.intensity),
+            );
+            if pl.casts_shadow && point_shadow_slots_used < max_point_shadows {
+                let slot = point_shadow_slots_used;
+                let (p_near, p_far) = point_light_shadow_clip_planes(pl.radius);
+                point_shadow_table.pos_range[slot] = [rel.x, rel.y, rel.z, p_far];
+                point_shadow_table.params[slot] = [
+                    1.0,
+                    pl.shadow_bias.clamp(0.0002, 0.05),
+                    p_near,
+                    point_texel_u,
+                ];
+                let face_mats = point_light_cube_face_view_projs(pl, &scene.camera);
+                for (face_i, vp_face) in face_mats.iter().enumerate() {
+                    let tile_idx = slot * 6 + face_i;
+                    let face_u = PointShadowFaceUniform3d {
+                        view_proj: vp_face.to_cols_array_2d(),
+                    };
+                    gpu.write_buffer(
+                        self.point_shadow_face_bufs[tile_idx],
+                        0,
+                        bytemuck::bytes_of(&face_u),
+                    )?;
+                }
+                packed.spot_params[2] = f32::from(u8::try_from(slot + 1).unwrap_or(1));
+                point_shadow_slots_used += 1;
+            }
+            light_table.items[light_cursor] = packed;
+            light_cursor += 1;
+        }
+        let point_shadow_lights_active = u32::try_from(point_shadow_slots_used).unwrap_or(0);
+        gpu.write_buffer(
+            self.point_shadow_table_buf,
+            0,
+            bytemuck::bytes_of(&point_shadow_table),
+        )?;
+
+        let mut spot_shadow_table = SpotShadowTable3d::default();
+        let mut spot_shadow_slots_used = 0usize;
+        let spot_texel_half =
+            0.5 / f32::from(u16::try_from(self.spot_shadow_tile_dim).unwrap_or(256));
+        let max_spot_shadows = usize::try_from(MAX_SHADOW_SPOT_LIGHTS_3D).unwrap_or(4);
+        for sl in &scene.spot_lights {
+            if light_cursor >= max_lights {
+                break;
+            }
+            let rel = scene.camera.relative_position(sl.position_world);
+            let mut packed = PointLightGpu3d::spot(
+                [rel.x, rel.y, rel.z],
+                sl.direction,
+                sl.range,
+                sl.color,
+                scale_lamp(sl.intensity),
+                sl.inner_angle_rad,
+                sl.outer_angle_rad,
+            );
+            if sl.casts_shadow && spot_shadow_slots_used < max_spot_shadows {
+                let slot = spot_shadow_slots_used;
+                let vp_spot = spot_light_view_proj_camera_relative(sl, &scene.camera);
+                spot_shadow_table.view_projs[slot] = vp_spot.to_cols_array_2d();
+                spot_shadow_table.params[slot] = [
+                    1.0,
+                    sl.shadow_bias.clamp(0.0002, 0.05),
+                    spot_texel_half,
+                    0.0,
+                ];
+                packed.spot_params[2] = f32::from(u8::try_from(slot + 1).unwrap_or(1));
+                spot_shadow_slots_used += 1;
+            }
+            light_table.items[light_cursor] = packed;
+            light_cursor += 1;
+        }
+        let spot_shadow_lights_active = u32::try_from(spot_shadow_slots_used).unwrap_or(0);
+        gpu.write_buffer(
+            self.spot_shadow_table_buf,
+            0,
+            bytemuck::bytes_of(&spot_shadow_table),
+        )?;
+        let active_light_usize = light_cursor;
+        let active_point_lights = u32::try_from(active_light_usize).unwrap_or(0);
+        gpu.write_buffer(self.light_table_buf, 0, bytemuck::bytes_of(&light_table))?;
+
+        let frustum_planes = FrustumPlanes3d::from_view_proj(view_proj);
+        let max_objs = usize::try_from(MAX_OBJECTS_3D).unwrap_or(64);
+        let active_item_count = scene.items.len().min(max_objs);
+        let active_items_u32 = u32::try_from(active_item_count).unwrap_or(0);
+        let mut object_table = ObjectTable3d::default();
+        let mut cull_objects = CullObjectTable3d::default();
+        let mut regular_instances = Vec::with_capacity(active_item_count);
+        let mut item_mirrored = Vec::with_capacity(active_item_count);
+        for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+            let mesh = self
+                .meshes
+                .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "DrawItem3d.mesh",
+                    detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                })?;
+            let model: Mat4 = scene.item_model_matrix_camera_relative(i);
+            item_mirrored.push(is_model_mirrored_3d(model));
+            cull_objects.items[i] = CullObjectGpu3d {
+                sphere_center_radius: world_bounding_sphere_from_model(
+                    mesh.local_bound_center,
+                    mesh.local_bound_radius,
+                    model,
+                    item.skin_joint_base.is_some(),
+                ),
+                index_count: mesh.index_count,
+                has_outline: u32::from(item.material.has_cel_outline()),
+                _pad0: 0,
+                _pad1: 0,
+            };
+            object_table.items[i] = self.pack_object_uniform(
+                model,
+                item.material,
+                item.skin_joint_base,
+                scene.camera.position_world,
+                stylized_params,
+            );
+            regular_instances.push(InstanceGpu3d::regular(u32::try_from(i).unwrap_or(0)));
+        }
+
+        struct LocalPreparedBatch {
+            mesh_index: usize,
+            material: Material3d,
+            mirrored: bool,
+            casts_shadow: bool,
+            shadow_slice: Option<engine_gpu::RingSlice>,
+            shadow_count: u32,
+            visible_slice: Option<engine_gpu::RingSlice>,
+            visible_count: u32,
+        }
+
+        self.instance_ring.begin_frame();
+        let instance_slice = if !regular_instances.is_empty() {
+            Some(
+                self.instance_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&regular_instances))?,
+            )
+        } else {
+            None
+        };
+
+        let mut prepared_batches = Vec::with_capacity(scene.instanced_batches.len());
+        let mut instanced_instances_culled = 0u32;
+        let mut next_obj_slot = active_item_count;
+        for (batch_idx, batch) in scene.instanced_batches.iter().enumerate() {
+            if batch.instances.is_empty() || next_obj_slot >= max_objs {
+                continue;
+            }
+            let mesh_index = usize::try_from(batch.mesh.0).unwrap_or(usize::MAX);
+            let mesh = self
+                .meshes
+                .get(mesh_index)
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "InstancedBatch3d.mesh",
+                    detail: format!("unknown MeshHandle3d({})", batch.mesh.0),
+                })?;
+            let obj_slot_u32 = u32::try_from(next_obj_slot).unwrap_or(0);
+            object_table.items[next_obj_slot] = self.pack_object_uniform(
+                Mat4::IDENTITY,
+                batch.material,
+                None,
+                scene.camera.position_world,
+                stylized_params,
+            );
+            next_obj_slot += 1;
+
+            let batch_idx_u32 = u32::try_from(batch_idx).unwrap_or(0);
+            let is_transparent = matches!(batch.material.alpha_mode, AlphaMode3d::Blend);
+            let mut shadow_ccw: Vec<InstanceGpu3d> = Vec::new();
+            let mut shadow_cw: Vec<InstanceGpu3d> = Vec::new();
+            let mut visible_ccw: Vec<(InstanceGpu3d, f32)> = Vec::new();
+            let mut visible_cw: Vec<(InstanceGpu3d, f32)> = Vec::new();
+            for (inst_idx, inst) in batch.instances.iter().enumerate() {
+                let model = scene.batch_instance_model_matrix_camera_relative(batch_idx, inst_idx);
+                let mirrored = is_model_mirrored_3d(model);
+                let inst_idx_u32 = u32::try_from(inst_idx).unwrap_or(0);
+                let rec = InstanceGpu3d::batched_with_pick_id_and_selection(
+                    obj_slot_u32,
+                    batch_idx_u32,
+                    inst_idx_u32,
+                    model,
+                    inst.tint,
+                    scene
+                        .selection
+                        .is_instance_selected(batch_idx_u32, inst_idx_u32),
+                );
+                if batch.casts_shadow {
+                    if mirrored {
+                        shadow_cw.push(rec);
+                    } else {
+                        shadow_ccw.push(rec);
+                    }
+                }
+                let sphere = world_bounding_sphere_from_model(
+                    mesh.local_bound_center,
+                    mesh.local_bound_radius,
+                    model,
+                    false,
+                );
+                if frustum_planes.sphere_visible([sphere[0], sphere[1], sphere[2]], sphere[3]) {
+                    let dist_sq = if is_transparent {
+                        scene
+                            .camera
+                            .relative_position(inst.position_world)
+                            .length_squared()
+                    } else {
+                        0.0
+                    };
+                    if mirrored {
+                        visible_cw.push((rec, dist_sq));
+                    } else {
+                        visible_ccw.push((rec, dist_sq));
+                    }
+                } else {
+                    instanced_instances_culled = instanced_instances_culled.saturating_add(1);
+                }
+            }
+            for (mirrored, mut vis_dist, shd_recs) in [
+                (false, visible_ccw, shadow_ccw),
+                (true, visible_cw, shadow_cw),
+            ] {
+                if vis_dist.is_empty() && shd_recs.is_empty() {
+                    continue;
+                }
+                if is_transparent {
+                    vis_dist.sort_by(|a, b| b.1.total_cmp(&a.1));
+                }
+                let vis_recs: Vec<InstanceGpu3d> = vis_dist.into_iter().map(|(r, _)| r).collect();
+                let visible_count = u32::try_from(vis_recs.len()).unwrap_or(0);
+                let shadow_count = u32::try_from(shd_recs.len()).unwrap_or(0);
+                let visible_slice = if !vis_recs.is_empty() {
+                    Some(
+                        self.instance_ring
+                            .write_bytes(gpu, bytemuck::cast_slice(&vis_recs))?,
+                    )
+                } else {
+                    None
+                };
+                let shadow_slice = if batch.casts_shadow && !shd_recs.is_empty() {
+                    Some(
+                        self.instance_ring
+                            .write_bytes(gpu, bytemuck::cast_slice(&shd_recs))?,
+                    )
+                } else {
+                    None
+                };
+                prepared_batches.push(LocalPreparedBatch {
+                    mesh_index,
+                    material: batch.material,
+                    mirrored,
+                    casts_shadow: batch.casts_shadow,
+                    shadow_slice,
+                    shadow_count,
+                    visible_slice,
+                    visible_count,
+                });
+            }
+        }
+
+        struct LocalDebrisPlan {
+            buckets: [DebrisDrawBucket3d; MAX_DEBRIS_BUCKETS_3D],
+            bucket_count: usize,
+            mat_materials: [Material3d; 8],
+            mat_lod0_mesh: [usize; 8],
+            mat_lod1_mesh: [usize; 8],
+            mat_count: usize,
+            shadow_cascade_count: usize,
+            visible_buf: BufferHandle,
+            shadow_buf: BufferHandle,
+        }
+        let mut debris_report = DebrisPrepareReport3d::default();
+        let mut debris_plan: Option<LocalDebrisPlan> = None;
+        if let Some((pool, materials, chunks, budget)) = debris
+            && budget.enabled
+            && !chunks.is_empty()
+            && !materials.is_empty()
+        {
+            let max_debris_mats = usize::try_from(MAX_DEBRIS_MATERIAL_SLOTS_3D).unwrap_or(8);
+            let avail_slots = max_objs.saturating_sub(next_obj_slot);
+            let mat_count = materials.len().min(max_debris_mats).min(avail_slots);
+            if mat_count > 0 {
+                let debris_obj_slot_base = next_obj_slot;
+                let debris_obj_slot_base_u32 = u32::try_from(debris_obj_slot_base).unwrap_or(0);
+                let mut mat_materials = [Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.8); 8];
+                let mut mat_lod0_mesh = [0usize; 8];
+                let mut mat_lod1_mesh = [0usize; 8];
+                for (m_idx, entry) in materials[..mat_count].iter().enumerate() {
+                    let lod0_idx = usize::try_from(entry.lod0_mesh.0).unwrap_or(usize::MAX);
+                    if lod0_idx >= self.meshes.len() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "DebrisMaterialEntry3d.lod0_mesh",
+                            detail: format!("unknown MeshHandle3d({})", entry.lod0_mesh.0),
+                        });
+                    }
+                    let lod1_idx = usize::try_from(entry.lod1_mesh.0).unwrap_or(usize::MAX);
+                    if lod1_idx >= self.meshes.len() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "DebrisMaterialEntry3d.lod1_mesh",
+                            detail: format!("unknown MeshHandle3d({})", entry.lod1_mesh.0),
+                        });
+                    }
+                    mat_materials[m_idx] = entry.material;
+                    mat_lod0_mesh[m_idx] = lod0_idx;
+                    mat_lod1_mesh[m_idx] = lod1_idx;
+                    object_table.items[debris_obj_slot_base + m_idx] = self.pack_object_uniform(
+                        Mat4::IDENTITY,
+                        entry.material,
+                        None,
+                        scene.camera.position_world,
+                        stylized_params,
+                    );
+                }
+                debris_report = pool.prepare_frame_with_selection(
+                    &scene.camera,
+                    &frustum_planes,
+                    mat_count,
+                    chunks,
+                    budget,
+                    debris_obj_slot_base_u32,
+                    scene.selection.enabled.then_some(&scene.selection),
+                );
+                if !pool.visible_instances().is_empty() || !pool.shadow_instances().is_empty() {
+                    self.ensure_debris_resources(gpu)?;
+                    let deb = self
+                        .debris3d
+                        .as_ref()
+                        .expect("debris3d persistent GPU buffers initialized");
+                    if !pool.visible_instances().is_empty() {
+                        gpu.write_buffer(
+                            deb.visible_instance_buf,
+                            0,
+                            bytemuck::cast_slice(pool.visible_instances()),
+                        )?;
+                    }
+                    if !pool.shadow_instances().is_empty() {
+                        gpu.write_buffer(
+                            deb.shadow_instance_buf,
+                            0,
+                            bytemuck::cast_slice(pool.shadow_instances()),
+                        )?;
+                    }
+                    debris_plan = Some(LocalDebrisPlan {
+                        buckets: *pool.buckets(),
+                        bucket_count: (mat_count * 2).min(MAX_DEBRIS_BUCKETS_3D),
+                        mat_materials,
+                        mat_lod0_mesh,
+                        mat_lod1_mesh,
+                        mat_count,
+                        shadow_cascade_count: usize::try_from(budget.shadow_cascade_count.min(4))
+                            .unwrap_or(0),
+                        visible_buf: deb.visible_instance_buf,
+                        shadow_buf: deb.shadow_instance_buf,
+                    });
+                }
+            }
+        }
+
+        gpu.write_buffer(self.object_table_buf, 0, bytemuck::bytes_of(&object_table))?;
+        gpu.write_buffer(
+            self.skin_palette_buf,
+            0,
+            bytemuck::bytes_of(&scene.skin_palette),
+        )?;
+
+        let shadows_enabled = self.config.enable_shadows
+            && matches!(
+                self.compiled_plan
+                    .feature_statuses
+                    .get("directional_shadow_3d"),
+                Some(FeatureStatus::Active)
+            );
+        let sun_dir: Vec3 = scene.sun.normalized_direction();
+        let shadow_texel = 1.0 / f32::from(u16::try_from(self.shadow_tile_dim).unwrap_or(512));
+        let mut sh_probe = scene.custom_sh_irradiance.unwrap_or_else(|| {
+            if scene.sky_atmosphere.enabled {
+                scene.sky_atmosphere.compute_sh_irradiance()
+            } else {
+                ShIrradianceL2::from_sky(
+                    scene.sky_zenith,
+                    scene.sky_horizon,
+                    scene.ground_ambient,
+                    scene.sun.direction_to_light,
+                    scene.sun.color,
+                    0.35,
+                )
+            }
+        });
+        // Pack inline LDR tonemap + sRGB + lamp_share + viewport offset parameters into unused `.w` lanes:
+        sh_probe.coeffs[0][3] = clean_f32_3d(scene.exposure, 1.0, 0.01, 1.0e4);
+        sh_probe.coeffs[1][3] = scene.tonemap_mode.as_f32();
+        sh_probe.coeffs[2][3] = if color_fmt.is_srgb() { 0.0 } else { 1.0 };
+        sh_probe.coeffs[3][3] = if target.lamp_share.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        sh_probe.coeffs[4][3] = vp_x_f;
+        sh_probe.coeffs[5][3] = vp_y_f;
+
+        let csm_splits = scene.sun.csm_4_splits();
+        let frame_u = FrameUniform3d {
+            view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            light_view_projs: [
+                light_view_projs_4[0].to_cols_array_2d(),
+                light_view_projs_4[1].to_cols_array_2d(),
+                light_view_projs_4[2].to_cols_array_2d(),
+                light_view_projs_4[3].to_cols_array_2d(),
+            ],
+            sun_dir_intensity: [
+                sun_dir.x,
+                sun_dir.y,
+                sun_dir.z,
+                scene.sun.intensity.max(0.0),
+            ],
+            sun_color_shadow: [
+                scene.sun.color[0],
+                scene.sun.color[1],
+                scene.sun.color[2],
+                if shadows_enabled { 1.0 } else { 0.0 },
+            ],
+            sky_horizon_near: [
+                scene.sky_horizon[0],
+                scene.sky_horizon[1],
+                scene.sky_horizon[2],
+                near,
+            ],
+            sky_zenith_far: [
+                scene.sky_zenith[0],
+                scene.sky_zenith[1],
+                scene.sky_zenith[2],
+                far,
+            ],
+            ground_ambient_hdr_scale: [
+                scene.ground_ambient[0],
+                scene.ground_ambient[1],
+                scene.ground_ambient[2],
+                self.hdr_encode_scale,
+            ],
+            viewport_cluster: [vp_w_f, vp_h_f, (far / near).ln(), shadow_texel],
+            counts: [active_point_lights, CLUSTER_X, CLUSTER_Y, CLUSTER_Z],
+            debug_params: {
+                let (proj_f, sx, sz) = match scene.projection {
+                    ProjectionMode3d::Perspective => (0.0, 0.0, 0.0),
+                    ProjectionMode3d::Orthographic { .. } => (1.0, 0.0, 0.0),
+                    ProjectionMode3d::Oblique2p5d { .. } => {
+                        let (_, _, f_north) = scene.camera.oblique_ground_frame();
+                        let s_south = -f_north;
+                        (2.0, s_south.x, s_south.z)
+                    }
+                };
+                [scene.debug_view.as_f32(), proj_f, sx, sz]
+            },
+            csm_params: csm_splits,
+            sh_irradiance: sh_probe.coeffs,
+            fog_color_density: [
+                clean_f32_3d(scene.fog.color[0], 0.5, 0.0, 16.0),
+                clean_f32_3d(scene.fog.color[1], 0.6, 0.0, 16.0),
+                clean_f32_3d(scene.fog.color[2], 0.7, 0.0, 16.0),
+                if scene.fog.enabled {
+                    clean_f32_3d(scene.fog.density, 0.0, 0.0, 64.0)
+                } else {
+                    0.0
+                },
+            ],
+            fog_params: [
+                clean_f32_3d(scene.fog.start_distance, 0.0, 0.0, 1.0e6),
+                f64_to_f32_camera_rel(
+                    if scene.fog.height_base_world.is_finite()
+                        && scene.camera.position_world[1].is_finite()
+                    {
+                        scene.fog.height_base_world - scene.camera.position_world[1]
+                    } else {
+                        0.0
+                    },
+                ),
+                clean_f32_3d(scene.fog.height_falloff, 0.0, 0.0, 64.0),
+                clean_f32_3d(scene.fog.max_opacity, 1.0, 0.0, 1.0),
+            ],
+            fog_sun_scatter: [
+                clean_f32_3d(scene.fog.sun_inscatter_color[0], 1.0, 0.0, 16.0),
+                clean_f32_3d(scene.fog.sun_inscatter_color[1], 0.9, 0.0, 16.0),
+                clean_f32_3d(scene.fog.sun_inscatter_color[2], 0.7, 0.0, 16.0),
+                clean_f32_3d(scene.fog.sun_inscatter_strength, 0.0, 0.0, 64.0),
+            ],
+        };
+        gpu.write_buffer(self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_u))?;
+
+        if let Some(compute) = &self.compute_clusters {
+            let (cull_view, cull_frustum, proj_mode_code) = scene
+                .camera
+                .cluster_cull_inputs_with_projection(aspect, scene.projection);
+            let cull_u = ClusterCullUniform3d {
+                view: cull_view.to_cols_array_2d(),
+                frustum: cull_frustum,
+                counts: [
+                    active_point_lights | (proj_mode_code << 16),
+                    CLUSTER_X,
+                    CLUSTER_Y,
+                    CLUSTER_Z,
+                ],
+            };
+            gpu.write_buffer(compute.cull_uniform_buf, 0, bytemuck::bytes_of(&cull_u))?;
+        } else {
+            let masks = if is_perspective {
+                assign_clusters_cpu(
+                    view,
+                    near,
+                    far,
+                    tan_x,
+                    tan_y,
+                    &light_table.items[..active_light_usize],
+                )
+            } else {
+                assign_clusters_cpu_with_projection(
+                    &scene.camera,
+                    aspect,
+                    scene.projection,
+                    &light_table.items[..active_light_usize],
+                )
+            };
+            gpu.write_buffer(self.cluster_masks_buf, 0, bytemuck::bytes_of(&masks))?;
+        }
+
+        let cpu_cull_batch = cull_objects_cpu(&frustum_planes, &cull_objects, active_items_u32);
+        let cpu_culled_items = active_items_u32
+            .saturating_sub(cpu_cull_batch.visible_forward_count(active_item_count));
+
+        let mut transparent_order: Vec<(usize, f32)> = scene.items[..active_item_count]
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches!(item.material.alpha_mode, AlphaMode3d::Blend))
+            .map(|(i, item)| {
+                let rel = scene.camera.relative_position(item.position_world);
+                (i, rel.length_squared())
+            })
+            .collect();
+        transparent_order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let any_shadow_pass_active =
+            shadows_enabled || spot_shadow_lights_active > 0 || point_shadow_lights_active > 0;
+        let has_cutout_shadow_caster = any_shadow_pass_active
+            && (scene.items[..active_item_count].iter().any(|it| {
+                it.casts_shadow && matches!(it.material.alpha_mode, AlphaMode3d::Mask { .. })
+            }) || prepared_batches.iter().any(|b| {
+                b.casts_shadow
+                    && b.shadow_count > 0
+                    && matches!(b.material.alpha_mode, AlphaMode3d::Mask { .. })
+            }) || debris_plan.as_ref().is_some_and(|dp| {
+                shadows_enabled
+                    && dp.buckets[..dp.bucket_count].iter().any(|bk| {
+                        bk.shadow_count > 0
+                            && usize::from(bk.material_slot) < dp.mat_count
+                            && matches!(
+                                dp.mat_materials[usize::from(bk.material_slot)].alpha_mode,
+                                AlphaMode3d::Mask { .. }
+                            )
+                    })
+            }));
+        if has_cutout_shadow_caster {
+            self.ensure_cutout_shadow_pipelines(gpu)?;
+        }
+
+        let mut shadow_draws = 0u32;
+        let mut spot_shadow_draws = 0u32;
+        let mut point_shadow_draws = 0u32;
+        let mut debris_shadow_draws = 0u32;
+
+        if shadows_enabled {
+            let tile_u = self.shadow_tile_dim;
+            let tile_f = dim_u32_to_f32_3d(tile_u);
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "shared_depth_shadow_csm_3d".to_owned(),
+                    color_attachments: Vec::new(),
+                    depth_attachment: Some(DepthAttachment::clear(self.shadow_depth_tex, 1.0)),
+                },
+                |pass| {
+                    let mut active_pipe = self.shadow_pipeline;
+                    let mut bound_cutout_mat_bg: Option<BindGroupHandle> = None;
+                    pass.set_pipeline(active_pipe)?;
+                    pass.set_bind_group(1, self.object_bg)?;
+                    for (cascade_idx, cascade_bg) in self.shadow_bgs.into_iter().enumerate() {
+                        let col_u = u32::try_from(cascade_idx & 1).unwrap_or(0);
+                        let row_u = u32::try_from(cascade_idx >> 1).unwrap_or(0);
+                        let x_u = col_u.saturating_mul(tile_u);
+                        let y_u = row_u.saturating_mul(tile_u);
+                        let x_f = if col_u == 0 { 0.0 } else { tile_f };
+                        let y_f = if row_u == 0 { 0.0 } else { tile_f };
+                        pass.set_viewport(x_f, y_f, tile_f, tile_f, 0.0, 1.0);
+                        pass.set_scissor_rect(x_u, y_u, tile_u, tile_u);
+                        pass.set_bind_group(0, cascade_bg)?;
+                        if let Some(ring_slice) = instance_slice {
+                            for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                                if !item.casts_shadow
+                                    || matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                                {
+                                    continue;
+                                }
+                                let is_mask =
+                                    matches!(item.material.alpha_mode, AlphaMode3d::Mask { .. });
+                                let target_pipe = if is_mask {
+                                    let cpipes = self
+                                        .cutout_shadows
+                                        .as_ref()
+                                        .expect("cutout shadow pipelines initialized");
+                                    select_3way_cull_pipeline(
+                                        cpipes.csm_pipeline,
+                                        cpipes.csm_double_sided_pipeline,
+                                        cpipes.csm_cw_pipeline,
+                                        item.material.double_sided,
+                                        item_mirrored[i],
+                                    )
+                                } else {
+                                    select_3way_cull_pipeline(
+                                        self.shadow_pipeline,
+                                        self.shadow_double_sided_pipeline,
+                                        self.shadow_cw_pipeline,
+                                        item.material.double_sided,
+                                        item_mirrored[i],
+                                    )
+                                };
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
+                                    if !is_mask {
+                                        bound_cutout_mat_bg = None;
+                                    }
+                                }
+                                if is_mask {
+                                    let target_bg =
+                                        self.resolve_material_bind_group(item.material.textures);
+                                    if bound_cutout_mat_bg != Some(target_bg) {
+                                        pass.set_bind_group(2, target_bg)?;
+                                        bound_cutout_mat_bg = Some(target_bg);
+                                    }
+                                }
+                                let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
+                                let inst_off = ring_slice
+                                    .offset
+                                    .checked_add(
+                                        u64::try_from(i)
+                                            .unwrap_or(0)
+                                            .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                    )
+                                    .ok_or(GpuError::ArithmeticOverflow {
+                                        context: "shared_depth_shadow::instance_offset",
+                                    })?;
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    ring_slice.buffer,
+                                    inst_off,
+                                    Some(INSTANCE_GPU_3D_STRIDE),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                                shadow_draws += 1;
+                            }
+                        }
+                        for batch in &prepared_batches {
+                            if !batch.casts_shadow
+                                || batch.shadow_count == 0
+                                || matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                            {
+                                continue;
+                            }
+                            if let Some(slice) = batch.shadow_slice {
+                                let is_mask =
+                                    matches!(batch.material.alpha_mode, AlphaMode3d::Mask { .. });
+                                let target_pipe = if is_mask {
+                                    let cpipes = self
+                                        .cutout_shadows
+                                        .as_ref()
+                                        .expect("cutout shadow pipelines initialized");
+                                    select_3way_cull_pipeline(
+                                        cpipes.csm_pipeline,
+                                        cpipes.csm_double_sided_pipeline,
+                                        cpipes.csm_cw_pipeline,
+                                        batch.material.double_sided,
+                                        batch.mirrored,
+                                    )
+                                } else {
+                                    select_3way_cull_pipeline(
+                                        self.shadow_pipeline,
+                                        self.shadow_double_sided_pipeline,
+                                        self.shadow_cw_pipeline,
+                                        batch.material.double_sided,
+                                        batch.mirrored,
+                                    )
+                                };
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
+                                    if !is_mask {
+                                        bound_cutout_mat_bg = None;
+                                    }
+                                }
+                                if is_mask {
+                                    let target_bg =
+                                        self.resolve_material_bind_group(batch.material.textures);
+                                    if bound_cutout_mat_bg != Some(target_bg) {
+                                        pass.set_bind_group(2, target_bg)?;
+                                        bound_cutout_mat_bg = Some(target_bg);
+                                    }
+                                }
+                                let mesh = &self.meshes[batch.mesh_index];
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    slice.buffer,
+                                    slice.offset,
+                                    Some(slice.size_bytes),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..batch.shadow_count);
+                                shadow_draws += 1;
+                            }
+                        }
+                        if let Some(ref dplan) = debris_plan
+                            && cascade_idx < dplan.shadow_cascade_count
+                        {
+                            for bucket in &dplan.buckets[..dplan.bucket_count] {
+                                if bucket.shadow_count == 0 {
+                                    continue;
+                                }
+                                let m_idx = usize::from(bucket.material_slot);
+                                if m_idx >= dplan.mat_count {
+                                    continue;
+                                }
+                                let mat = dplan.mat_materials[m_idx];
+                                if matches!(mat.alpha_mode, AlphaMode3d::Blend) {
+                                    continue;
+                                }
+                                let is_mask = matches!(mat.alpha_mode, AlphaMode3d::Mask { .. });
+                                let target_pipe = if is_mask {
+                                    let cpipes = self
+                                        .cutout_shadows
+                                        .as_ref()
+                                        .expect("cutout shadow pipelines initialized");
+                                    if mat.double_sided {
+                                        cpipes.csm_double_sided_pipeline
+                                    } else {
+                                        cpipes.csm_pipeline
+                                    }
+                                } else if mat.double_sided {
+                                    self.shadow_double_sided_pipeline
+                                } else {
+                                    self.shadow_pipeline
+                                };
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
+                                    if !is_mask {
+                                        bound_cutout_mat_bg = None;
+                                    }
+                                }
+                                if is_mask {
+                                    let target_bg = self.resolve_material_bind_group(mat.textures);
+                                    if bound_cutout_mat_bg != Some(target_bg) {
+                                        pass.set_bind_group(2, target_bg)?;
+                                        bound_cutout_mat_bg = Some(target_bg);
+                                    }
+                                }
+                                let mesh_idx = if bucket.lod == 0 {
+                                    dplan.mat_lod0_mesh[m_idx]
+                                } else {
+                                    dplan.mat_lod1_mesh[m_idx]
+                                };
+                                let mesh = &self.meshes[mesh_idx];
+                                let byte_off = u64::from(bucket.shadow_offset)
+                                    .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                                    .ok_or(GpuError::ArithmeticOverflow {
+                                        context: "shared_debris_shadow::offset",
+                                    })?;
+                                let byte_len = u64::from(bucket.shadow_count)
+                                    .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                                    .ok_or(GpuError::ArithmeticOverflow {
+                                        context: "shared_debris_shadow::size",
+                                    })?;
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    dplan.shadow_buf,
+                                    byte_off,
+                                    Some(byte_len),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.shadow_count);
+                                shadow_draws += 1;
+                                debris_shadow_draws += 1;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+
+        if spot_shadow_lights_active > 0 {
+            let stile_u = self.spot_shadow_tile_dim;
+            let stile_f = f32::from(u16::try_from(stile_u).unwrap_or(256));
+            let active_slots = usize::try_from(spot_shadow_lights_active).unwrap_or(0);
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "shared_depth_spot_shadow_3d".to_owned(),
+                    color_attachments: Vec::new(),
+                    depth_attachment: Some(DepthAttachment::clear(self.spot_shadow_depth_tex, 1.0)),
+                },
+                |pass| {
+                    let mut active_pipe = self.spot_shadow_pipeline;
+                    pass.set_pipeline(active_pipe)?;
+                    pass.set_bind_group(1, self.object_bg)?;
+                    for (slot_idx, &slot_bg) in
+                        self.spot_shadow_bgs[..active_slots].iter().enumerate()
+                    {
+                        let col_u = u32::try_from(slot_idx & 1).unwrap_or(0);
+                        let row_u = u32::try_from(slot_idx >> 1).unwrap_or(0);
+                        let x_u = col_u.saturating_mul(stile_u);
+                        let y_u = row_u.saturating_mul(stile_u);
+                        let x_f = if col_u == 0 { 0.0 } else { stile_f };
+                        let y_f = if row_u == 0 { 0.0 } else { stile_f };
+                        pass.set_viewport(x_f, y_f, stile_f, stile_f, 0.0, 1.0);
+                        pass.set_scissor_rect(x_u, y_u, stile_u, stile_u);
+                        pass.set_bind_group(0, slot_bg)?;
+                        if let Some(ring_slice) = instance_slice {
+                            for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                                if !item.casts_shadow
+                                    || matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                                {
+                                    continue;
+                                }
+                                let target_pipe = select_3way_cull_pipeline(
+                                    self.spot_shadow_pipeline,
+                                    self.spot_shadow_double_sided_pipeline,
+                                    self.spot_shadow_cw_pipeline,
+                                    item.material.double_sided,
+                                    item_mirrored[i],
+                                );
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
+                                }
+                                let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
+                                let inst_off = ring_slice
+                                    .offset
+                                    .checked_add(
+                                        u64::try_from(i)
+                                            .unwrap_or(0)
+                                            .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                    )
+                                    .ok_or(GpuError::ArithmeticOverflow {
+                                        context: "shared_spot_shadow::instance_offset",
+                                    })?;
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    ring_slice.buffer,
+                                    inst_off,
+                                    Some(INSTANCE_GPU_3D_STRIDE),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                                spot_shadow_draws += 1;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+
+        if point_shadow_lights_active > 0 {
+            let ptile_u = self.point_shadow_tile_dim;
+            let ptile_f = f32::from(u16::try_from(ptile_u).unwrap_or(256));
+            let active_tiles = usize::try_from(point_shadow_lights_active).unwrap_or(0) * 6;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "shared_depth_point_shadow_3d".to_owned(),
+                    color_attachments: Vec::new(),
+                    depth_attachment: Some(DepthAttachment::clear(
+                        self.point_shadow_depth_tex,
+                        1.0,
+                    )),
+                },
+                |pass| {
+                    let mut active_pipe = self.point_shadow_pipeline;
+                    pass.set_pipeline(active_pipe)?;
+                    pass.set_bind_group(1, self.object_bg)?;
+                    for (tile_idx, &tile_bg) in
+                        self.point_shadow_bgs[..active_tiles].iter().enumerate()
+                    {
+                        let col_u = u32::try_from(tile_idx % 3).unwrap_or(0);
+                        let row_u = u32::try_from(tile_idx / 3).unwrap_or(0);
+                        let x_u = col_u.saturating_mul(ptile_u);
+                        let y_u = row_u.saturating_mul(ptile_u);
+                        #[allow(clippy::cast_precision_loss)]
+                        let (x_f, y_f) = ((col_u as f32) * ptile_f, (row_u as f32) * ptile_f);
+                        pass.set_viewport(x_f, y_f, ptile_f, ptile_f, 0.0, 1.0);
+                        pass.set_scissor_rect(x_u, y_u, ptile_u, ptile_u);
+                        pass.set_bind_group(0, tile_bg)?;
+                        if let Some(ring_slice) = instance_slice {
+                            for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                                if !item.casts_shadow
+                                    || matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                                {
+                                    continue;
+                                }
+                                let target_pipe = select_3way_cull_pipeline(
+                                    self.point_shadow_pipeline,
+                                    self.point_shadow_double_sided_pipeline,
+                                    self.point_shadow_cw_pipeline,
+                                    item.material.double_sided,
+                                    item_mirrored[i],
+                                );
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
+                                }
+                                let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
+                                let inst_off = ring_slice
+                                    .offset
+                                    .checked_add(
+                                        u64::try_from(i)
+                                            .unwrap_or(0)
+                                            .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                    )
+                                    .ok_or(GpuError::ArithmeticOverflow {
+                                        context: "shared_point_shadow::instance_offset",
+                                    })?;
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    ring_slice.buffer,
+                                    inst_off,
+                                    Some(INSTANCE_GPU_3D_STRIDE),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                                point_shadow_draws += 1;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+
+        if let Some(compute) = &self.compute_clusters {
+            enc.compute_pass(gpu, "shared_depth_cluster_cull_3d", |cpass| {
+                cpass.set_pipeline(compute.cull_pipeline)?;
+                cpass.set_bind_group(0, compute.cull_bg)?;
+                cpass.dispatch(1, 1, 1)?;
+                Ok(())
+            })?;
+        }
+
+        if let Some(ssao) = &self.ssao {
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "shared_depth_ssao_neutral_clear_3d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        ssao.ping_tex,
+                        ClearColor {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                    )],
+                    depth_attachment: None,
+                },
+                |_| Ok(()),
+            )?;
+        }
+
+        let mut forward_draws = 0u32;
+        let mut transparent_draws = 0u32;
+        let mut instanced_batches_drawn = 0u32;
+        let mut instanced_instances_drawn = 0u32;
+        let mut debris_forward_draws = 0u32;
+        let mut material_bind_group_switches = 0u32;
+
+        let do_opaque = matches!(
+            phase,
+            SharedDepthPhase3d::OpaqueAndMask | SharedDepthPhase3d::All
+        );
+        let do_trans = matches!(
+            phase,
+            SharedDepthPhase3d::Transparent | SharedDepthPhase3d::All
+        );
+
+        let (color_attachments, depth_att) = build_attachments();
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "shared_depth_forward_3d".to_owned(),
+                color_attachments,
+                depth_attachment: Some(depth_att),
+            },
+            |pass| {
+                pass.set_viewport(vp_x_f, vp_y_f, vp_w_f, vp_h_f, 0.0, 1.0);
+                pass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
+                let mut active_pipe = if do_opaque {
+                    pipes.opaque_pipeline
+                } else {
+                    pipes.trans_pipeline
+                };
+                pass.set_pipeline(active_pipe)?;
+                pass.set_bind_group(0, self.forward_bg_scene)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                let mut bound_mat_bg: Option<BindGroupHandle> = None;
+                if self.use_binding_array_materials {
+                    let array_bg = self.texture_table.error_binding().bind_group;
+                    pass.set_bind_group(2, array_bg)?;
+                    bound_mat_bg = Some(array_bg);
+                    material_bind_group_switches = 1;
+                }
+
+                if do_opaque {
+                    if let Some(ring_slice) = instance_slice {
+                        for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                            if matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                                || cpu_cull_batch.forward[i].instance_count == 0
+                            {
+                                continue;
+                            }
+                            let target_pipe = select_4way_pipeline(
+                                pipes.opaque_pipeline,
+                                pipes.opaque_double_sided_pipeline,
+                                pipes.opaque_cw_pipeline,
+                                pipes.opaque_double_sided_cw_pipeline,
+                                item.material.double_sided,
+                                item_mirrored[i],
+                            );
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
+                            }
+                            if !self.use_binding_array_materials {
+                                let target_bg =
+                                    self.resolve_material_bind_group(item.material.textures);
+                                if bound_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_mat_bg = Some(target_bg);
+                                    material_bind_group_switches += 1;
+                                }
+                            }
+                            let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
+                            let inst_off = ring_slice
+                                .offset
+                                .checked_add(
+                                    u64::try_from(i)
+                                        .unwrap_or(0)
+                                        .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                )
+                                .ok_or(GpuError::ArithmeticOverflow {
+                                    context: "shared_depth_opaque::instance_offset",
+                                })?;
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                ring_slice.buffer,
+                                inst_off,
+                                Some(INSTANCE_GPU_3D_STRIDE),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                            forward_draws += 1;
+                        }
+                    }
+                    for batch in &prepared_batches {
+                        if matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                            || batch.visible_count == 0
+                        {
+                            continue;
+                        }
+                        if let Some(slice) = batch.visible_slice {
+                            let target_pipe = select_4way_pipeline(
+                                pipes.opaque_pipeline,
+                                pipes.opaque_double_sided_pipeline,
+                                pipes.opaque_cw_pipeline,
+                                pipes.opaque_double_sided_cw_pipeline,
+                                batch.material.double_sided,
+                                batch.mirrored,
+                            );
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
+                            }
+                            if !self.use_binding_array_materials {
+                                let target_bg =
+                                    self.resolve_material_bind_group(batch.material.textures);
+                                if bound_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_mat_bg = Some(target_bg);
+                                    material_bind_group_switches += 1;
+                                }
+                            }
+                            let mesh = &self.meshes[batch.mesh_index];
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                slice.buffer,
+                                slice.offset,
+                                Some(slice.size_bytes),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                            forward_draws += 1;
+                            instanced_batches_drawn += 1;
+                            instanced_instances_drawn =
+                                instanced_instances_drawn.saturating_add(batch.visible_count);
+                        }
+                    }
+                    if let Some(ref dplan) = debris_plan {
+                        for bucket in &dplan.buckets[..dplan.bucket_count] {
+                            if bucket.visible_count == 0 {
+                                continue;
+                            }
+                            let m_idx = usize::from(bucket.material_slot);
+                            if m_idx >= dplan.mat_count {
+                                continue;
+                            }
+                            let mat = dplan.mat_materials[m_idx];
+                            let target_pipe = if mat.double_sided {
+                                pipes.opaque_double_sided_pipeline
+                            } else {
+                                pipes.opaque_pipeline
+                            };
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
+                            }
+                            if !self.use_binding_array_materials {
+                                let target_bg = self.resolve_material_bind_group(mat.textures);
+                                if bound_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_mat_bg = Some(target_bg);
+                                    material_bind_group_switches += 1;
+                                }
+                            }
+                            let mesh_idx = if bucket.lod == 0 {
+                                dplan.mat_lod0_mesh[m_idx]
+                            } else {
+                                dplan.mat_lod1_mesh[m_idx]
+                            };
+                            let mesh = &self.meshes[mesh_idx];
+                            let byte_off = u64::from(bucket.visible_offset)
+                                .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                                .ok_or(GpuError::ArithmeticOverflow {
+                                    context: "shared_debris_forward::offset",
+                                })?;
+                            let byte_len = u64::from(bucket.visible_count)
+                                .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                                .ok_or(GpuError::ArithmeticOverflow {
+                                    context: "shared_debris_forward::size",
+                                })?;
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                dplan.visible_buf,
+                                byte_off,
+                                Some(byte_len),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.visible_count);
+                            forward_draws += 1;
+                            debris_forward_draws += 1;
+                        }
+                    }
+                }
+
+                if do_trans {
+                    if let Some(ring_slice) = instance_slice {
+                        for &(i, _) in &transparent_order {
+                            if cpu_cull_batch.forward[i].instance_count == 0 {
+                                continue;
+                            }
+                            let item = &scene.items[i];
+                            let target_pipe = select_4way_pipeline(
+                                pipes.trans_pipeline,
+                                pipes.trans_double_sided_pipeline,
+                                pipes.trans_cw_pipeline,
+                                pipes.trans_double_sided_cw_pipeline,
+                                item.material.double_sided,
+                                item_mirrored[i],
+                            );
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
+                            }
+                            if !self.use_binding_array_materials {
+                                let target_bg =
+                                    self.resolve_material_bind_group(item.material.textures);
+                                if bound_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_mat_bg = Some(target_bg);
+                                    material_bind_group_switches += 1;
+                                }
+                            }
+                            let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
+                            let inst_off = ring_slice
+                                .offset
+                                .checked_add(
+                                    u64::try_from(i)
+                                        .unwrap_or(0)
+                                        .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                )
+                                .ok_or(GpuError::ArithmeticOverflow {
+                                    context: "shared_depth_trans::instance_offset",
+                                })?;
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                ring_slice.buffer,
+                                inst_off,
+                                Some(INSTANCE_GPU_3D_STRIDE),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                            transparent_draws += 1;
+                        }
+                    }
+                    for batch in &prepared_batches {
+                        if !matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                            || batch.visible_count == 0
+                        {
+                            continue;
+                        }
+                        if let Some(slice) = batch.visible_slice {
+                            let target_pipe = select_4way_pipeline(
+                                pipes.trans_pipeline,
+                                pipes.trans_double_sided_pipeline,
+                                pipes.trans_cw_pipeline,
+                                pipes.trans_double_sided_cw_pipeline,
+                                batch.material.double_sided,
+                                batch.mirrored,
+                            );
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
+                            }
+                            if !self.use_binding_array_materials {
+                                let target_bg =
+                                    self.resolve_material_bind_group(batch.material.textures);
+                                if bound_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_mat_bg = Some(target_bg);
+                                    material_bind_group_switches += 1;
+                                }
+                            }
+                            let mesh = &self.meshes[batch.mesh_index];
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                slice.buffer,
+                                slice.offset,
+                                Some(slice.size_bytes),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                            transparent_draws += 1;
+                            instanced_batches_drawn += 1;
+                            instanced_instances_drawn =
+                                instanced_instances_drawn.saturating_add(batch.visible_count);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        let active_features = self
+            .compiled_plan
+            .feature_statuses
+            .iter()
+            .filter_map(|(name, status)| {
+                matches!(status, FeatureStatus::Active).then_some(name.clone())
+            })
+            .collect();
+
+        let stats = Frame3dStats {
+            tier: gpu.capabilities().tier,
+            resource_table_mode: self.texture_table.mode(),
+            msaa_samples: 1,
+            used_compute_clusters: self.use_compute_clusters,
+            used_gpu_frustum_culling: false,
+            used_gpu_hiz_occlusion: false,
+            cpu_culled_items,
+            shadows_enabled,
+            ssao_enabled: false,
+            ssr_enabled: false,
+            cel_outlines_enabled: false,
+            bloom_enabled: false,
+            used_hdr_float: false,
+            cluster_count: CLUSTER_COUNT,
+            active_point_lights,
+            shadow_draws,
+            spot_shadow_lights_active,
+            spot_shadow_draws,
+            point_shadow_lights_active,
+            point_shadow_draws,
+            forward_draws,
+            transparent_draws,
+            outline_draws: 0,
+            instanced_batches_drawn,
+            instanced_instances_drawn,
+            instanced_instances_culled,
+            debug_line_segments_drawn: 0,
+            billboard_quads_drawn: 0,
+            decals_drawn: 0,
+            water_planes_drawn: 0,
+            volumetric_light_enabled: false,
+            dof_enabled: false,
+            fxaa_enabled: false,
+            selection_outline_enabled: false,
+            color_lut_active: false,
+            foliage_instances_drawn: 0,
+            foliage_instances_culled: 0,
+            debris_structural_drawn: debris_report.structural_drawn,
+            debris_rubble_drawn: debris_report.rubble_drawn,
+            debris_cosmetic_drawn: debris_report.cosmetic_drawn,
+            debris_cosmetic_dropped: debris_report.cosmetic_dropped,
+            debris_frustum_culled: debris_report.frustum_culled,
+            debris_forward_draws,
+            debris_shadow_draws,
+            debris_lod0_drawn: debris_report.lod0_drawn,
+            debris_lod1_drawn: debris_report.lod1_drawn,
+            material_bind_group_switches,
+            active_features,
+        };
+
+        if phase == SharedDepthPhase3d::OpaqueAndMask {
+            let mut template = stats.clone();
+            template.forward_draws = 0;
+            template.shadow_draws = 0;
+            template.spot_shadow_draws = 0;
+            template.point_shadow_draws = 0;
+            template.debris_forward_draws = 0;
+            template.debris_shadow_draws = 0;
+            template.instanced_batches_drawn = 0;
+            template.instanced_instances_drawn = 0;
+            self.shared_depth_cached = Some(SharedDepthCachedFrame3d {
+                active_item_count,
+                item_mirrored,
+                instance_slice,
+                prepared_batches: prepared_batches
+                    .into_iter()
+                    .map(|b| SharedDepthCachedBatch3d {
+                        mesh_index: b.mesh_index,
+                        material: b.material,
+                        mirrored: b.mirrored,
+                        visible_slice: b.visible_slice,
+                        visible_count: b.visible_count,
+                    })
+                    .collect(),
+                transparent_order,
+                cpu_cull_batch,
+                stats_template: template,
+            });
+        }
+
+        Ok(stats)
+    }
+
     fn validate_external_target(
         gpu: &GpuDevice,
         target: ExternalTarget3d,
@@ -14306,7 +16496,7 @@ impl Renderer3d {
             );
         let sun_dir: Vec3 = scene.sun.normalized_direction();
         let shadow_texel = 1.0 / f32::from(u16::try_from(self.shadow_tile_dim).unwrap_or(512));
-        let sh_probe = scene.custom_sh_irradiance.unwrap_or_else(|| {
+        let mut sh_probe = scene.custom_sh_irradiance.unwrap_or_else(|| {
             if scene.sky_atmosphere.enabled {
                 scene.sky_atmosphere.compute_sh_irradiance()
             } else {
@@ -14320,6 +16510,8 @@ impl Renderer3d {
                 )
             }
         });
+        sh_probe.coeffs[4][3] = 0.0;
+        sh_probe.coeffs[5][3] = 0.0;
         let csm_splits = scene.sun.csm_4_splits();
         let frame_u = FrameUniform3d {
             view_proj: view_proj.to_cols_array_2d(),
@@ -14696,8 +16888,13 @@ impl Renderer3d {
             if !visible_decals.is_empty() {
                 self.ensure_decal_resources(gpu)?;
                 let mut decal_table = DecalTable3d::default();
+                let decal_inv_space = match scene.projection {
+                    ProjectionMode3d::Perspective | ProjectionMode3d::Orthographic { .. } => view,
+                    ProjectionMode3d::Oblique2p5d { .. } => view_proj,
+                };
                 for (slot, (_, _, decal)) in visible_decals.iter().enumerate() {
-                    decal_table.items[slot] = decal.to_gpu(&scene.camera, view);
+                    decal_table.items[slot] =
+                        decal.to_gpu_with_inv_basis(&scene.camera, view, decal_inv_space);
                     let raw_slot = decal.textures.index();
                     let mat_slot = if matches!(decal.shape, DecalShape3d::Textured)
                         && raw_slot != 0
@@ -14738,6 +16935,20 @@ impl Renderer3d {
                             dres.material_albedo_bgs.push((mat_slot, bg));
                         }
                     }
+                    let (decal_scale_x, decal_scale_y) = match scene.projection {
+                        ProjectionMode3d::Perspective => (tan_x, tan_y),
+                        ProjectionMode3d::Orthographic { vertical_size } => {
+                            let half_h = 0.5
+                                * ProjectionMode3d::sanitized_ortho_vertical_size(vertical_size);
+                            let clean_aspect = if aspect.is_finite() {
+                                aspect.clamp(0.05, 100.0)
+                            } else {
+                                1.0
+                            };
+                            (half_h * clean_aspect, half_h)
+                        }
+                        ProjectionMode3d::Oblique2p5d { .. } => (1.0, 1.0),
+                    };
                     let pass_u = DecalPassUniform3d {
                         inv_wh_far_scale: [
                             1.0 / width_f.max(1.0),
@@ -14746,8 +16957,8 @@ impl Renderer3d {
                             self.hdr_encode_scale,
                         ],
                         tan_xy_amb_rg: [
-                            tan_x,
-                            tan_y,
+                            decal_scale_x,
+                            decal_scale_y,
                             scene.ground_ambient[0],
                             scene.ground_ambient[1],
                         ],
@@ -17583,6 +19794,16 @@ impl Renderer3d {
         gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
         gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
         gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
+        for set in self.shared_depth_ldr.drain(..) {
+            gpu.destroy_render_pipeline(set.trans_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(set.trans_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(set.trans_cw_pipeline)?;
+            gpu.destroy_render_pipeline(set.trans_pipeline)?;
+            gpu.destroy_render_pipeline(set.opaque_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(set.opaque_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(set.opaque_cw_pipeline)?;
+            gpu.destroy_render_pipeline(set.opaque_pipeline)?;
+        }
         if let Some(deb) = self.debris3d.take() {
             gpu.destroy_buffer(deb.shadow_instance_buf)?;
             gpu.destroy_buffer(deb.visible_instance_buf)?;
@@ -18203,6 +20424,10 @@ mod shader_contract_tests {
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_forward"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_forward"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_ldr"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_ldr_mrt"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent_ldr"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent_ldr_mrt"),
             ],
             ..ShaderContract::default()
         })
@@ -19099,6 +21324,10 @@ mod shader_contract_tests {
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_forward"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_forward"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_ldr"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_ldr_mrt"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent_ldr"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent_ldr_mrt"),
             ],
             fallback_shader: Some("forward_plus_uniform_3d".to_owned()),
             ..ShaderContract::default()
@@ -19116,6 +21345,10 @@ mod shader_contract_tests {
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_forward"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_forward"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_ldr"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_ldr_mrt"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent_ldr"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward_transparent_ldr_mrt"),
             ],
             fallback_shader: Some("forward_plus_storage_3d".to_owned()),
             ..ShaderContract::default()

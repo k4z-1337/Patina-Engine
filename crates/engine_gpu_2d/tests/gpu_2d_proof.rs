@@ -18990,3 +18990,329 @@ fn fs_main() -> @location(0) vec4<f32> {
     look_passes.destroy(&mut gpu).unwrap();
     assert_eq!(gpu.resource_stats(), baseline);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live Route A1 ObliqueSharedDepth 4-way mutual occlusion proof"
+)]
+fn proof_s44_route_a1_oblique_shared_depth_4way_mutual_occlusion_and_sub_texel_pan() {
+    use engine_gpu::{
+        BlendMode, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, CompareOp, CullMode,
+        DepthAttachment, DepthState, LoadOp, NegotiationPolicy, PrimitiveTopology, RenderPassDesc,
+        RenderPipelineDesc, ShaderDesc, StencilOps, StoreOp, TextureDesc, TextureFormat,
+        TextureUsage,
+    };
+    use engine_gpu_2d::{
+        ExtractedLighting2d, LitSpriteInput2d, LookFrame2d, LookFramePhases2d, LookPasses2d,
+        LookSettings2d, OBLIQUE_HEIGHT_RANGE_2D, ObliqueSharedDepthStage2d,
+        Opaque3dEncodeContext2d, Opaque3dRoute2d, PhaseResolution2d, RenderPhase2d, ScalingMode2d,
+        SceneCache2d, ViewportConfig2d, ViewportLayout2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let baseline = gpu.resource_stats();
+
+    assert_eq!(
+        RenderPhase2d::Opaque3d.resolution(Some(Opaque3dRoute2d::ObliqueSharedDepth)),
+        PhaseResolution2d::Internal
+    );
+    assert_eq!(
+        RenderPhase2d::LightingAndGrade.resolution(Some(Opaque3dRoute2d::ObliqueSharedDepth)),
+        PhaseResolution2d::Internal
+    );
+
+    let cfg = ViewportConfig2d {
+        internal_size_px: [64, 48],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [0, 0, 0, 255],
+        },
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&cfg, [64, 48]);
+    let mut scene_cache = SceneCache2d::new();
+    let st = scene_cache
+        .acquire(
+            &mut gpu,
+            layout.scene_target_size_px(),
+            layout.scene_target_size_px(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(st.size, [66, 50]);
+    let out_rt =
+        LookPasses2d::create_offscreen_output_target(&mut gpu, layout.surface_size_px, false)
+            .unwrap();
+
+    let make_solid_tex =
+        |gpu: &mut engine_gpu::GpuDevice, label: &str, w: u32, h: u32, rgba: [u8; 4]| {
+            let t = gpu
+                .create_texture(&TextureDesc {
+                    label: label.to_owned(),
+                    width: w,
+                    height: h,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                    ..TextureDesc::default()
+                })
+                .unwrap();
+            gpu.write_texture_2d(t, &rgba.repeat((w * h) as usize))
+                .unwrap();
+            t
+        };
+    let ground_tex = make_solid_tex(&mut gpu, "s44_a1_ground", 64, 48, [24, 180, 64, 255]);
+    let behind_tex = make_solid_tex(&mut gpu, "s44_a1_behind", 12, 20, [20, 60, 240, 255]);
+    let front_tex = make_solid_tex(&mut gpu, "s44_a1_front", 12, 24, [245, 210, 20, 255]);
+
+    // Exact Lit2dPass oblique NDC depth on `st.size = [66, 50]`, `target_origin_texels = [-1, -1]`:
+    // `w0_y = -1`, `rem_y = 0`, `view_h_world = 50.0`, `reach = 2048.0`, `near_rel = 2098.0`, `span = 4146.0`.
+    let oblique_z = |yh_sum: f64| -> f32 {
+        let reach = 2.0 * f64::from(OBLIQUE_HEIGHT_RANGE_2D);
+        let near_rel = 50.0 + reach;
+        let span = 50.0 + 2.0 * reach;
+        ((near_rel - (yh_sum + 1.0)) / span) as f32
+    };
+    let z_pillar = oblique_z(46.0); // Y + H = 46 (in front of behind_sprite=36, behind glass=54 & front_sprite=62)
+    let z_glass = oblique_z(54.0); // Y + H = 54 (in front of pillar=46, behind front_sprite=62)
+
+    // Screen rect helper on 66x50 SceneTarget (`texel_x = world_x + 1`, `texel_y = world_y + 1`):
+    let wgsl = format!(
+        r#"
+@vertex
+fn vs_pillar(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {{
+    var pos = array<vec2<f32>, 6>(
+        vec2<f32>(-0.363636,  0.56),
+        vec2<f32>( 0.363636,  0.56),
+        vec2<f32>(-0.363636, -0.56),
+        vec2<f32>(-0.363636, -0.56),
+        vec2<f32>( 0.363636,  0.56),
+        vec2<f32>( 0.363636, -0.56),
+    );
+    return vec4<f32>(pos[vi], {z_pillar:.8}, 1.0);
+}}
+@fragment
+fn fs_pillar() -> @location(0) vec4<f32> {{
+    return vec4<f32>(0.86, 0.12, 0.18, 1.0);
+}}
+@vertex
+fn vs_glass(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {{
+    var pos = array<vec2<f32>, 6>(
+        vec2<f32>(-0.454545,  0.44),
+        vec2<f32>( 0.454545,  0.44),
+        vec2<f32>(-0.454545, -0.44),
+        vec2<f32>(-0.454545, -0.44),
+        vec2<f32>( 0.454545,  0.44),
+        vec2<f32>( 0.454545, -0.44),
+    );
+    return vec4<f32>(pos[vi], {z_glass:.8}, 1.0);
+}}
+@fragment
+fn fs_glass() -> @location(0) vec4<f32> {{
+    return vec4<f32>(0.0, 0.92, 1.0, 0.55);
+}}
+"#
+    );
+    let sh3d = gpu
+        .create_shader(&ShaderDesc {
+            label: "s44_a1_shared3d_sh".to_owned(),
+            wgsl,
+        })
+        .unwrap();
+    let pillar_pipe = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "s44_a1_pillar_pipe".to_owned(),
+            shader: sh3d,
+            vertex_entry: "vs_pillar".to_owned(),
+            fragment_entry: Some("fs_pillar".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24PlusStencil8,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+        .unwrap();
+    let glass_pipe = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "s44_a1_glass_pipe".to_owned(),
+            shader: sh3d,
+            vertex_entry: "vs_glass".to_owned(),
+            fragment_entry: Some("fs_glass".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24PlusStencil8,
+                depth_write: false,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+        .unwrap();
+
+    let sprites = [
+        LitSpriteInput2d::ground_rgba(1, ground_tex, [64, 48], [0.0, 0.0]),
+        // Behind actor (`foot = [26, 28]`, `size = [12, 20]` -> screen `[20..32, 8..28]`):
+        // inside pillar (`x in [21..45], y in [11..39]`), `Y + H = 28 + (28 - y) <= 45 < 46` -> occluded by pillar!
+        LitSpriteInput2d::actor_rgba(2, behind_tex, [12, 20], [6.0, 20.0], [26.0, 28.0], None),
+        // Front actor (`foot = [38, 44]`, `size = [12, 24]` -> screen `[32..44, 20..44]`):
+        // at `(38, 26)`, `h = 18`, `Y + H = 44 + 18 = 62 > 54 > 46` -> occludes BOTH pillar AND glass!
+        LitSpriteInput2d::actor_rgba(3, front_tex, [12, 24], [6.0, 24.0], [38.0, 44.0], None),
+    ];
+
+    let mut seen_stages = Vec::new();
+    let mut shared_cb = |g: &mut engine_gpu::GpuDevice,
+                         enc: &mut engine_gpu::FrameEncoder,
+                         ctx: Opaque3dEncodeContext2d| {
+        assert_eq!(ctx.route, Opaque3dRoute2d::ObliqueSharedDepth);
+        let ds = ctx
+            .depth_stencil_target
+            .expect("ObliqueSharedDepth must provide shared Depth24PlusStencil8");
+        let stage = ctx
+            .shared_depth_stage
+            .expect("ObliqueSharedDepth must provide shared_depth_stage");
+        seen_stages.push(stage);
+        let pipe = match stage {
+            ObliqueSharedDepthStage2d::OpaqueAndMask => pillar_pipe,
+            ObliqueSharedDepthStage2d::Transparent => glass_pipe,
+        };
+        enc.render_pass(
+            g,
+            None,
+            &RenderPassDesc {
+                label: "s44_a1_3d_stage".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: ColorTarget::Texture(ctx.color_target),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: Some(DepthAttachment {
+                    texture: ds,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                    stencil: Some(StencilOps {
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }),
+                }),
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.draw(0..6, 0..1);
+                Ok(())
+            },
+        )
+    };
+
+    let mut look_passes = LookPasses2d::new();
+    let settings = LookSettings2d::default();
+    let rig = ExtractedLighting2d::default();
+    let stats = look_passes
+        .render_frame_with_phases(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target: st.color,
+                scene_target_size: st.size,
+                clear_scene: Some(ClearColor::BLACK),
+                output_target: out_rt,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &layout,
+                base_viewport_scale: 1,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.0, 0.0],
+                art_zoom: 1,
+                settings: &settings,
+                reduced_motion_period: None,
+                grade_lut_a: None,
+                grade_lut_b: None,
+                fog_state: None,
+                fog_noise_texture: None,
+                globals_vec4: [0.0; 4],
+                lit_rig: &rig,
+                sprites: &sprites,
+                shadow_casters: &[],
+                oblique_meshes: &[],
+                particle_batches: &[],
+                post_lights: &[],
+                ui: None,
+            },
+            None,
+            Some(&mut LookFramePhases2d {
+                opaque_3d: Some((Opaque3dRoute2d::ObliqueSharedDepth, &mut shared_cb)),
+                debug_overlay: None,
+                overlay_ring: None,
+                include_debug_overlay: false,
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(
+        seen_stages,
+        vec![
+            ObliqueSharedDepthStage2d::OpaqueAndMask,
+            ObliqueSharedDepthStage2d::Transparent
+        ]
+    );
+    assert_eq!(stats.executed_phases[0], RenderPhase2d::Opaque3d);
+    assert!(stats.executed_phases.contains(&RenderPhase2d::World2d));
+
+    let rgba = gpu.readback_rgba8(out_rt).unwrap();
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * 64 + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+
+    // 1. Open ground `(6, 6)` preserves 2D emerald ground `[24, 180, 64, 255]`:
+    let g_px = px(6, 6);
+    assert!(g_px[1] > 160 && g_px[0] < 40, "ground={g_px:?}");
+
+    // 2. Behind sprite top `(26, 9)` protruding above pillar (`y = 9 < 10`) is visible sapphire blue,
+    //    while behind sprite body `(26, 22)` behind pillar + glass is occluded by pillar + cyan glass (`R > 80`, NOT pure sapphire `[20, 60, 240]`)!
+    let behind_top = px(26, 9);
+    let behind_body = px(26, 22);
+    assert!(
+        behind_top[2] > 220 && behind_top[0] < 40,
+        "behind_top={behind_top:?}"
+    );
+    assert!(
+        behind_body[0] > 75 && behind_body[1] > 110 && behind_body[2] > 140,
+        "pillar + cyan glass must occlude behind_sprite at (26, 22), got {behind_body:?}"
+    );
+
+    // 3. Front sprite `(38, 26)` occludes BOTH the 3D crimson pillar AND the 3D cyan glass (`R > 230, G > 195, B < 40`)!
+    let front_px = px(38, 26);
+    assert!(
+        front_px[0] > 230 && front_px[1] > 195 && front_px[2] < 40,
+        "front 2D card must write @builtin(frag_depth) to occlude 3D pillar AND 3D translucent glass, got {front_px:?}"
+    );
+
+    gpu.destroy_render_pipeline(glass_pipe).unwrap();
+    gpu.destroy_render_pipeline(pillar_pipe).unwrap();
+    gpu.destroy_shader(sh3d).unwrap();
+    gpu.destroy_texture(front_tex).unwrap();
+    gpu.destroy_texture(behind_tex).unwrap();
+    gpu.destroy_texture(ground_tex).unwrap();
+    gpu.destroy_texture(out_rt).unwrap();
+    scene_cache.destroy(&mut gpu).unwrap();
+    look_passes.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+}

@@ -4083,3 +4083,248 @@ fn repro_s43_bug2_feature_registry_cross_feature_cascade_duplicate_target_and_ze
         Err(FeaturePlanError::UnsupportedRequiredFeature { ref feature, .. }) if feature == "broken_required"
     ));
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+)]
+fn repro_s44_bug1_msaa_non_attachment_usage_multi_bgl_limit_sum_and_non_tri_depth_bias() {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use engine_gpu::{
+            BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
+            DepthBias, DepthState, GpuDevice, GpuError, NegotiationPolicy, PrimitiveTopology,
+            RenderPipelineDesc, ShaderDesc, ShaderStages, TextureDesc, TextureFormat, TextureUsage,
+        };
+
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
+            force_tier0_compat: true,
+            ..NegotiationPolicy::default()
+        })
+        .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+
+        // 1. MSAA (`sample_count > 1`) with `SAMPLED` or `COPY_SRC` must return structured
+        //    `Err(GpuError::InvalidDescriptor)` before panicking inside `wgpu`!
+        let msaa_sampled = gpu.create_texture(&TextureDesc {
+            label: "bad_msaa_sampled".to_owned(),
+            width: 32,
+            height: 32,
+            sample_count: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        });
+        assert!(
+            matches!(msaa_sampled, Err(GpuError::InvalidDescriptor { .. })),
+            "MSAA sample_count > 1 with SAMPLED must return Err(InvalidDescriptor), got {msaa_sampled:?}"
+        );
+
+        // 2. Two bind group layouts that each satisfy `max_sampled_textures_per_stage` (16 on Tier0)
+        //    individually (10 + 10 = 20 > 16) must be rejected when combined on one pipeline!
+        let max_tex = gpu.capabilities().max_sampled_textures_per_stage;
+        let half_over = (max_tex / 2).saturating_add(1);
+        let mk_entries = || -> Vec<BindGroupLayoutEntry> {
+            (0..half_over)
+                .map(|b| BindGroupLayoutEntry {
+                    binding: b,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                })
+                .collect()
+        };
+        let bgl0 = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "s44_bgl0".to_owned(),
+                entries: mk_entries(),
+            })
+            .unwrap();
+        let bgl1 = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "s44_bgl1".to_owned(),
+                entries: mk_entries(),
+            })
+            .unwrap();
+        let sh = gpu
+            .create_shader(&ShaderDesc {
+                label: "s44_sh".to_owned(),
+                wgsl: r#"
+@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+"#
+                .to_owned(),
+            })
+            .unwrap();
+        let over_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s44_multi_bgl_overflow".to_owned(),
+            shader: sh,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: vec![bgl0, bgl1],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        });
+        assert!(
+            matches!(over_pipe, Err(GpuError::SizeOutOfBounds { .. })),
+            "pipeline summing sampled textures across 2 BGLs ({} > {}) must return Err(SizeOutOfBounds), got {over_pipe:?}",
+            half_over * 2,
+            max_tex
+        );
+
+        // 3. Non-zero polygon depth bias on `LineList` must return structured `Err(InvalidDescriptor)`
+        //    (WebGPU requires zero depth bias for line/point topologies):
+        let line_bias_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s44_line_bias".to_owned(),
+            shader: sh,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                bias: DepthBias::shadow_default(),
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::LineList,
+            ..RenderPipelineDesc::default()
+        });
+        assert!(
+            matches!(line_bias_pipe, Err(GpuError::InvalidDescriptor { .. })),
+            "non-zero DepthBias on LineList must return Err(InvalidDescriptor), got {line_bias_pipe:?}"
+        );
+    }
+}
+
+#[cfg(feature = "naga-validate")]
+#[test]
+fn repro_s44_bug2_shader_contract_webgl2_unpack8_linear_interp_higher_tier_fallback_and_hash() {
+    use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract};
+
+    // 1. `unpack4xU8` / `unpack4xI8` requires `bitfieldExtract` (GLSL ES 3.10+) and must fail `WebGl2Compat`!
+    let unpack_wgsl = r#"
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+@fragment fn fs(@builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+    let u = unpack4xU8(select(1u, 0x11223344u, ff));
+    return vec4<f32>(f32(u.x), f32(u.y), f32(u.z), 1.0);
+}
+"#;
+    assert!(
+        validate_contract(&ShaderContract {
+            name: "s44_unpack8".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: unpack_wgsl.to_owned(),
+            ..ShaderContract::default()
+        })
+        .is_err(),
+        "WebGl2Compat must reject unpack4xU8 (requires GLSL ES 3.10+)"
+    );
+
+    // 2. `@interpolate(linear)` emits `noperspective` (illegal in GLSL ES 3.00 / WebGL2)!
+    let linear_interp_wgsl = r#"
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(linear) v: f32,
+};
+@vertex fn vs() -> VOut {
+    var o: VOut;
+    o.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    o.v = 0.5;
+    return o;
+}
+@fragment fn fs(in: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.v, 0.0, 0.0, 1.0);
+}
+"#;
+    assert!(
+        validate_contract(&ShaderContract {
+            name: "s44_linear_interp".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: linear_interp_wgsl.to_owned(),
+            ..ShaderContract::default()
+        })
+        .is_err(),
+        "WebGl2Compat must reject @interpolate(linear) (`noperspective` is illegal in GLSL ES 3.00)"
+    );
+
+    // 3. `texture_cube_array<f32>` & nested multi-dimensional arrays (`array<array<f32, 2>, 2>`)
+    //    are illegal in GLSL ES 3.00 / WebGL2!
+    let nested_arr_wgsl = r#"
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+@fragment fn fs() -> @location(0) vec4<f32> {
+    var m: array<array<f32, 2>, 2>;
+    m[0][0] = 1.0;
+    return vec4<f32>(m[0][0], 0.0, 0.0, 1.0);
+}
+"#;
+    assert!(
+        validate_contract(&ShaderContract {
+            name: "s44_nested_arr".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: nested_arr_wgsl.to_owned(),
+            ..ShaderContract::default()
+        })
+        .is_err(),
+        "WebGl2Compat must reject multi-dimensional arrays (requires GLSL ES 3.10+)"
+    );
+
+    // 4. Higher-tier `WebGpuCore` shader using WebGL2-incompatible `firstLeadingBit` WITHOUT
+    //    declaring `fallback_shader` must fail `validate_contract`!
+    let core_no_fallback_wgsl = r#"
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+@fragment fn fs(@builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+    let b = firstLeadingBit(select(4u, 8u, ff));
+    return vec4<f32>(f32(b), 0.0, 0.0, 1.0);
+}
+"#;
+    assert!(
+        validate_contract(&ShaderContract {
+            name: "s44_core_missing_fallback".to_owned(),
+            tier: ShaderTier::WebGpuCore,
+            wgsl: core_no_fallback_wgsl.to_owned(),
+            fallback_shader: None,
+            ..ShaderContract::default()
+        })
+        .is_err(),
+        "WebGpuCore shader using GLSL ES 3.10+ firstLeadingBit without fallback_shader must fail"
+    );
+
+    // 5. `content_hash_hex` must be canonical across entry-point permutation and whitespace `fallback_shader`:
+    let clean_wgsl = r#"
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+"#;
+    let v_a = validate_contract(&ShaderContract {
+        name: "s44_hash_a".to_owned(),
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: clean_wgsl.to_owned(),
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Vertex, "vs"),
+            EntryPointSpec::new(ShaderStage::Fragment, "fs"),
+        ],
+        fallback_shader: None,
+        ..ShaderContract::default()
+    })
+    .unwrap();
+    let v_b = validate_contract(&ShaderContract {
+        name: "s44_hash_b".to_owned(),
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: clean_wgsl.to_owned(),
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Fragment, "fs"),
+            EntryPointSpec::new(ShaderStage::Vertex, "vs"),
+        ],
+        fallback_shader: Some("   ".to_owned()),
+        ..ShaderContract::default()
+    })
+    .unwrap();
+    assert_eq!(
+        v_a.content_hash_hex, v_b.content_hash_hex,
+        "ValidatedShader::content_hash_hex must canonicalize entry_points order and whitespace fallback_shader"
+    );
+}

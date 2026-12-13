@@ -11446,3 +11446,414 @@ fn live_3d_clean_capture_s1_ring_and_100km_scissored_depth_pin_unprojection() {
     renderer.destroy(&mut gpu).unwrap();
     assert_eq!(gpu.resource_stats(), baseline);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D shared-depth +100 km lamp_share MRT and stencil proof"
+)]
+fn proof_s44_renderer3d_oblique_shared_depth_100km_lamp_share_mrt_stencil_and_4way_occlusion() {
+    use engine_gpu::{
+        BlendMode, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, ColorWriteMask,
+        CompareOp, CullMode, DepthAttachment, DepthState, LoadOp, NegotiationPolicy,
+        PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineExt, ShaderDesc,
+        StencilOps, StencilState, StoreOp, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_3d::{
+        AlphaMode3d, DrawItem3d, Material3d, PixelsPerMeter3d, PointLight3d, Renderer3d,
+        Renderer3dConfig, Scene3d, SharedDepthPhase3d, SharedDepthTarget3d, generate_box,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let baseline = gpu.resource_stats();
+
+    let (tw, th) = (98_u32, 74_u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            enable_shadows: true,
+            enable_ssao: true,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let color_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s44_3d_shared_color".to_owned(),
+            width: tw,
+            height: th,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let share_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s44_3d_shared_lamp_share".to_owned(),
+            width: tw,
+            height: th,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let ds_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s44_3d_shared_depth_stencil".to_owned(),
+            width: tw,
+            height: th,
+            format: TextureFormat::Depth24PlusStencil8,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    // +100 km 2.5D scene origin (`3_200_000 px = 100_000.0 m` at `32 ppm`):
+    let ppm = PixelsPerMeter3d::DEFAULT_32;
+    let origin_texels = [3_200_000_i64 - 49, 3_200_000_i64 - 37];
+    let (camera, projection) =
+        ppm.oblique_camera_for_scene_target_2d([tw, th], origin_texels, 1, 1);
+
+    let pillar_mesh = renderer
+        .upload_mesh(
+            &mut gpu,
+            "s44_shared_pillar",
+            &generate_box([0.5, 0.75, 0.25]),
+        )
+        .unwrap();
+    let glass_mesh = renderer
+        .upload_mesh(
+            &mut gpu,
+            "s44_shared_glass",
+            &generate_box([0.75, 0.75, 0.05]),
+        )
+        .unwrap();
+
+    let mut glass_mat = Material3d::unlit([0.0, 0.92, 1.0]);
+    glass_mat.alpha_mode = AlphaMode3d::Blend;
+    glass_mat.opacity = 0.60;
+
+    let scene = Scene3d {
+        camera,
+        projection,
+        items: vec![
+            // Opaque crimson stone pillar at `[3_200_000 px, 3_200_000 px, H=24 px]` (`Y = 3_200_000`):
+            DrawItem3d {
+                mesh: pillar_mesh,
+                position_world: ppm.xyh_px_to_yup_meters([3_200_000.0, 3_200_000.0, 24.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([0.85, 0.12, 0.15], 0.0, 0.7),
+                casts_shadow: true,
+                skin_joint_base: None,
+            },
+            // Translucent cyan glass shield 16 px south (`Y = 3_200_016 px > 3_200_000 px`):
+            DrawItem3d {
+                mesh: glass_mesh,
+                position_world: ppm.xyh_px_to_yup_meters([3_200_000.0, 3_200_016.0, 24.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: glass_mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+        ],
+        point_lights: vec![PointLight3d {
+            position_world: ppm.xyh_px_to_yup_meters([3_200_000.0, 3_200_018.0, 28.0]),
+            color: [1.0, 0.85, 0.55],
+            intensity: 14.0,
+            radius: 4.0,
+            casts_shadow: false,
+            ..PointLight3d::default()
+        }],
+        ..Scene3d::default()
+    };
+
+    // Foreground 2D depth-writing card pipeline (`Y = 3_200_032 px > Y_glass = 3_200_016 px`) covering
+    // right half (`ndc_x in [0.0..0.45], ndc_y in [-0.45..0.55]`), gated by stencil bit `0x04`!
+    let z_front_card = ppm.oblique_depth_ndc_for_xyh_px(
+        [3_200_008.0, 3_200_032.0, 24.0],
+        [tw, th],
+        origin_texels,
+        1,
+        1,
+    );
+    let card_sh = gpu
+        .create_shader(&ShaderDesc {
+            label: "s44_3d_stencil_card_sh".to_owned(),
+            wgsl: format!(
+                r#"
+@vertex
+fn vs_mask(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {{
+    let x = f32(i32(vi & 1u) * 4 - 1);
+    let y = f32(i32(vi & 2u) * 2 - 1);
+    return vec4<f32>(x, y, 0.5, 1.0);
+}}
+@fragment
+fn fs_mask() -> @location(0) vec4<f32> {{
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}}
+@vertex
+fn vs_card(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {{
+    var pos = array<vec2<f32>, 6>(
+        vec2<f32>(0.0,  0.55),
+        vec2<f32>(0.45, 0.55),
+        vec2<f32>(0.0, -0.45),
+        vec2<f32>(0.0, -0.45),
+        vec2<f32>(0.45, 0.55),
+        vec2<f32>(0.45,-0.45),
+    );
+    return vec4<f32>(pos[vi], {z_front_card:.8}, 1.0);
+}}
+struct CardMrt {{
+    @location(0) color: vec4<f32>,
+    @location(1) share: vec4<f32>,
+}};
+@fragment
+fn fs_card() -> CardMrt {{
+    return CardMrt(vec4<f32>(0.96, 0.82, 0.08, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+}}
+"#
+            ),
+        })
+        .unwrap();
+    let stencil_write_pipe = gpu
+        .create_render_pipeline_ext(
+            &RenderPipelineDesc {
+                label: "s44_3d_stencil_write_pipe".to_owned(),
+                shader: card_sh,
+                vertex_entry: "vs_mask".to_owned(),
+                fragment_entry: Some("fs_mask".to_owned()),
+                bind_group_layouts: Vec::new(),
+                vertex_buffers: Vec::new(),
+                color_targets: vec![
+                    ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: BlendMode::Opaque,
+                    },
+                    ColorTargetState {
+                        format: TextureFormat::R8Unorm,
+                        blend: BlendMode::Opaque,
+                    },
+                ],
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24PlusStencil8,
+                    depth_write: false,
+                    depth_compare: CompareOp::Always,
+                    ..DepthState::default()
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            },
+            &RenderPipelineExt {
+                stencil: StencilState::write_reference(0x04),
+                color_write_mask: ColorWriteMask::NONE,
+                ..RenderPipelineExt::default()
+            },
+        )
+        .unwrap();
+    let card_pipe = gpu
+        .create_render_pipeline_ext(
+            &RenderPipelineDesc {
+                label: "s44_3d_front_card_pipe".to_owned(),
+                shader: card_sh,
+                vertex_entry: "vs_card".to_owned(),
+                fragment_entry: Some("fs_card".to_owned()),
+                bind_group_layouts: Vec::new(),
+                vertex_buffers: Vec::new(),
+                color_targets: vec![
+                    ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: BlendMode::Opaque,
+                    },
+                    ColorTargetState {
+                        format: TextureFormat::R8Unorm,
+                        blend: BlendMode::Opaque,
+                    },
+                ],
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24PlusStencil8,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    ..DepthState::default()
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            },
+            &RenderPipelineExt {
+                stencil: StencilState::test_equal(0x04),
+                color_write_mask: ColorWriteMask::ALL,
+                ..RenderPipelineExt::default()
+            },
+        )
+        .unwrap();
+
+    let mut enc = gpu.create_encoder("s44_3d_shared_depth_proof");
+    // Sub-pass 1: Clear 2D ground to meadow green + lamp_share=0 + depth=1.0 + write stencil 0x04!
+    enc.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "s44_ground_and_stencil_init".to_owned(),
+            color_attachments: vec![
+                ColorAttachment::clear_texture(
+                    color_tex,
+                    ClearColor {
+                        r: 0.12,
+                        g: 0.62,
+                        b: 0.22,
+                        a: 1.0,
+                    },
+                ),
+                ColorAttachment::clear_texture(share_tex, ClearColor::TRANSPARENT),
+            ],
+            depth_attachment: Some(DepthAttachment {
+                texture: ds_tex,
+                load: LoadOp::Clear(1.0),
+                store: StoreOp::Store,
+                stencil: Some(StencilOps {
+                    load: LoadOp::Clear(0),
+                    store: StoreOp::Store,
+                }),
+            }),
+        },
+        |rp| {
+            rp.set_pipeline(stencil_write_pipe)?;
+            rp.set_stencil_reference(0xFF);
+            rp.draw(0..3, 0..1);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let shared_target = SharedDepthTarget3d {
+        color: color_tex,
+        lamp_share: Some(share_tex),
+        depth_stencil: ds_tex,
+        target_size_px: [tw, th],
+        viewport_rect_px: None,
+        scissor_rect_px: None,
+        clear_color: None,
+        clear_depth: None,
+    };
+
+    // Sub-pass 2: 3D `OpaqueAndMask` (`LoadOp::Load` preserves meadow ground & stencil 0x04!).
+    let opaque_stats = renderer
+        .encode_oblique_shared_depth(
+            &mut gpu,
+            &mut enc,
+            &scene,
+            shared_target,
+            SharedDepthPhase3d::OpaqueAndMask,
+        )
+        .unwrap();
+    assert_eq!(opaque_stats.forward_draws, 1);
+    assert_eq!(opaque_stats.transparent_draws, 0);
+
+    // Sub-pass 3: Stencil-tested (`== 0x04`) foreground 2D gold card on right side (`x >= 49`), writing `z_front_card`!
+    enc.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "s44_2d_front_card_subpass".to_owned(),
+            color_attachments: vec![
+                ColorAttachment {
+                    target: ColorTarget::Texture(color_tex),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                },
+                ColorAttachment {
+                    target: ColorTarget::Texture(share_tex),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                },
+            ],
+            depth_attachment: Some(DepthAttachment {
+                texture: ds_tex,
+                load: LoadOp::Load,
+                store: StoreOp::Store,
+                stencil: Some(StencilOps {
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }),
+            }),
+        },
+        |rp| {
+            rp.set_pipeline(card_pipe)?;
+            rp.set_stencil_reference(0x04);
+            rp.draw(0..6, 0..1);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    // Sub-pass 4: 3D `Transparent` (reuses cached frame state -> `0` redundant shadow draws!).
+    let trans_stats = renderer
+        .encode_oblique_shared_depth(
+            &mut gpu,
+            &mut enc,
+            &scene,
+            shared_target,
+            SharedDepthPhase3d::Transparent,
+        )
+        .unwrap();
+    assert_eq!(trans_stats.shadow_draws, 0);
+    assert_eq!(trans_stats.forward_draws, 0);
+    assert_eq!(trans_stats.transparent_draws, 1);
+
+    gpu.try_submit(enc).unwrap();
+
+    let rgba = gpu.readback_rgba8(color_tex).unwrap();
+    let share_r8 = gpu.readback_texture_bytes(share_tex).unwrap();
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * tw + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    let share_at = |x: u32, y: u32| -> u8 { share_r8[(y * tw + x) as usize] };
+
+    // 1. Corner `(6, 6)` keeps untouched 2D meadow green (`LoadOp::Load`, no 3D sky pass!) and `lamp_share == 0`:
+    let corner = px(6, 6);
+    assert!(
+        corner[1] > 140 && corner[0] < 45 && share_at(6, 6) == 0,
+        "corner={corner:?}, share={}",
+        share_at(6, 6)
+    );
+
+    // 2. Left side of 3D pillar `(43, 28)` (`x < 49`, not covered by right-side 2D card) has cyan glass
+    //    blended over 3D point-lit crimson pillar AND non-zero `@location(1)` `R8Unorm` `lamp_share`!
+    let left_pillar = px(43, 28);
+    let left_share = share_at(43, 28);
+    assert!(
+        left_pillar[2] > 120 && left_pillar[0] > 40 && left_share > 20,
+        "+100km shared-depth 3D pillar + glass + lamp_share MRT expected at (43, 28): px={left_pillar:?}, share={left_share}"
+    );
+
+    // 3. Right side `(54, 28)` covered by stencil-tested (`0x04`) foreground 2D gold card (`Y = 3_200_032 > Y_glass = 3_200_016`)
+    //    must stay pure untinted gold (`R > 230, G > 195, B < 40`), proving stencil preservation AND 3D glass occlusion!
+    let right_card = px(54, 28);
+    assert!(
+        right_card[0] > 230 && right_card[1] > 195 && right_card[2] < 40,
+        "stencil-tested foreground 2D card must survive 3D OpaqueAndMask stencil and occlude 3D Transparent glass, got {right_card:?}"
+    );
+
+    gpu.destroy_render_pipeline(card_pipe).unwrap();
+    gpu.destroy_render_pipeline(stencil_write_pipe).unwrap();
+    gpu.destroy_shader(card_sh).unwrap();
+    gpu.destroy_texture(ds_tex).unwrap();
+    gpu.destroy_texture(share_tex).unwrap();
+    gpu.destroy_texture(color_tex).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+}

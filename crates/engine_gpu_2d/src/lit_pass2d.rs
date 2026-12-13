@@ -873,6 +873,46 @@ pub struct LitPassStats2d {
     pub draw_calls: u32,
 }
 
+/// Sub-pass stage within [`Lit2dPass`] where shared-depth 3D geometry renders (`ADR-0010` §4.1.1 Route A1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObliqueSharedDepthStage2d {
+    /// After 2D stencil masks, 2D ground receivers, in-pass shadow resolve, and 2D `ObliqueMesh`es;
+    /// before 2D upright crossing sprite cards (`depth_write: true`, `CompareOp::LessEqual`).
+    OpaqueAndMask,
+    /// After 2D upright crossing sprite cards (`depth_write: false`, `CompareOp::LessEqual`).
+    Transparent,
+}
+
+/// Shared-depth `SceneTarget` attachment & sub-pass descriptor passed to [`ObliqueSharedDepthEncodeFn2d`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObliqueSharedDepthContext2d {
+    /// Active shared-depth sub-pass (`OpaqueAndMask` or `Transparent`).
+    pub stage: ObliqueSharedDepthStage2d,
+    /// `Rgba8Unorm` `SceneTarget` color attachment (`LoadOp::Load`).
+    pub color_target: TextureHandle,
+    /// Optional `@location(1)` `R8Unorm` `lamp_share` MRT attachment when `light_grade_bypass` is active.
+    pub lamp_share_target: Option<TextureHandle>,
+    /// Shared `Depth24PlusStencil8` attachment (`LoadOp::Load`, `StoreOp::Store`).
+    pub depth_stencil_target: TextureHandle,
+    /// Full physical dimensions `[width, height]` of `color_target` and `depth_stencil_target`.
+    pub target_size: [u32; 2],
+    /// Exact texel-space origin `target_origin_texels` of `color_target`.
+    pub target_origin_texels: [i64; 2],
+    /// Active integer art zoom (`>= 1`).
+    pub art_zoom: u32,
+    /// Active integer scene density (`>= 1`).
+    pub density: u32,
+}
+
+/// Callback invoked by [`Lit2dPass::prepare_and_encode_with_masks_and_shared_3d`] at
+/// [`ObliqueSharedDepthStage2d::OpaqueAndMask`] and [`ObliqueSharedDepthStage2d::Transparent`].
+pub type ObliqueSharedDepthEncodeFn2d<'a> = &'a mut dyn FnMut(
+    &mut GpuDevice,
+    &mut FrameEncoder,
+    ObliqueSharedDepthContext2d,
+) -> Result<(), GpuError>;
+
 /// Frame parameters for [`Lit2dPass::prepare_and_encode`].
 #[derive(Debug, Clone, Copy)]
 pub struct LitFrame2d<'a> {
@@ -2504,6 +2544,7 @@ struct PipelineKey2d {
     is_palette: bool,
     graded: bool,
     oblique: bool,
+    depth_write: bool,
     depth_format: Option<TextureFormat>,
     stencil_mode: u8, // 0 = None, 1 = VisibleInside(ch), 2 = VisibleOutside(ch), 3 = MaskWrite(ch)
     stencil_channel: u8,
@@ -2885,6 +2926,7 @@ impl Lit2dPass {
                 is_palette: false,
                 graded: false,
                 oblique: false,
+                depth_write: false,
                 depth_format: None,
                 stencil_mode: 0,
                 stencil_channel: 0,
@@ -2896,6 +2938,7 @@ impl Lit2dPass {
                 is_palette: true,
                 graded: false,
                 oblique: false,
+                depth_write: false,
                 depth_format: None,
                 stencil_mode: 0,
                 stencil_channel: 0,
@@ -2967,7 +3010,7 @@ impl Lit2dPass {
         }
         let depth = key.depth_format.map(|format| DepthState {
             format,
-            depth_write: false,
+            depth_write: key.depth_write && key.oblique && !is_mask_write,
             depth_compare: if key.oblique && !is_mask_write {
                 CompareOp::LessEqual
             } else {
@@ -2983,10 +3026,11 @@ impl Lit2dPass {
         };
         let desc = RenderPipelineDesc {
             label: format!(
-                "lit_2d_pipe_pal{}_gr{}_ob{}_st{}_{}",
+                "lit_2d_pipe_pal{}_gr{}_ob{}_dw{}_st{}_{}",
                 u8::from(key.is_palette),
                 u8::from(key.graded),
                 u8::from(key.oblique),
+                u8::from(key.depth_write),
                 key.stencil_mode,
                 key.stencil_channel
             ),
@@ -3180,7 +3224,6 @@ impl Lit2dPass {
 
     /// Full encoder entry point accepting 8-channel hardware stencil cutout writers
     /// ([`LitSpriteMaskInput2d`]) and an optional in-pass [`InPassShadowResolve2d`].
-    #[allow(clippy::too_many_lines)]
     pub fn prepare_and_encode_with_masks(
         &mut self,
         gpu: &mut GpuDevice,
@@ -3188,6 +3231,30 @@ impl Lit2dPass {
         frame: &LitFrame2d<'_>,
         sprite_masks: &[LitSpriteMaskInput2d],
         shadow_resolve: Option<InPassShadowResolve2d>,
+    ) -> Result<LitPassStats2d, GpuError> {
+        self.prepare_and_encode_with_masks_and_shared_3d(
+            gpu,
+            encoder,
+            frame,
+            sprite_masks,
+            shadow_resolve,
+            None,
+        )
+    }
+
+    /// Route A1 (`ADR-0010` §4.1.1) shared-depth encoder entry point interleaving 2D stencil masks,
+    /// 2D ground receivers, in-pass shadow resolve, and 2D `ObliqueMesh`es with 3D
+    /// [`ObliqueSharedDepthStage2d::OpaqueAndMask`], 2D upright crossing sprite cards, and 3D
+    /// [`ObliqueSharedDepthStage2d::Transparent`] across one shared `Depth24PlusStencil8` `(Y + H)` Z-buffer.
+    #[allow(clippy::too_many_lines)]
+    pub fn prepare_and_encode_with_masks_and_shared_3d(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        frame: &LitFrame2d<'_>,
+        sprite_masks: &[LitSpriteMaskInput2d],
+        shadow_resolve: Option<InPassShadowResolve2d>,
+        shared_3d: Option<ObliqueSharedDepthEncodeFn2d<'_>>,
     ) -> Result<LitPassStats2d, GpuError> {
         let target_w = frame.target_size[0].max(1);
         let target_h = frame.target_size[1].max(1);
@@ -3396,7 +3463,8 @@ impl Lit2dPass {
         let mut invalid_proxies = 0_u32;
         let mut ordinary_ground: Option<u32> = None;
         let art_zoom_f64 = f64::from(art_zoom);
-        let oblique_active = !frame.oblique_meshes.is_empty();
+        let has_shared_3d = shared_3d.is_some();
+        let oblique_active = !frame.oblique_meshes.is_empty() || has_shared_3d;
 
         // Pack optional 8-channel hardware stencil mask writers (`0..mask_instances`) at the front
         // of `self.quads` / `self.materials`, sorted deterministically by `(channel, source, stable_id)`.
@@ -3552,7 +3620,11 @@ impl Lit2dPass {
                 None => None,
             };
             let active_proxy = validated_proxy.filter(|_| !sp.flip_y && sp.rotation_x_y == 0.0);
-            let resolved_mode = if frame.lighting_enabled || oblique_active {
+            let cutoff_layer =
+                shadow_resolve.map_or(RenderLayer2d::ACTORS, |sr| sr.receivers_below);
+            let above_ground = sp.layer >= cutoff_layer;
+            let sprite_oblique = oblique_active && (!has_shared_3d || above_ground);
+            let resolved_mode = if frame.lighting_enabled || sprite_oblique {
                 sp.surface
                     .mode
                     .resolve(sp.layer, active_proxy.is_some(), frame.settings)
@@ -3874,7 +3946,7 @@ impl Lit2dPass {
                 &mut self.mesh_infos,
             );
         }
-        let use_oblique_depth = drawn_oblique_meshes > 0;
+        let use_oblique_depth = drawn_oblique_meshes > 0 || has_shared_3d;
         if use_oblique_depth {
             #[allow(clippy::cast_precision_loss)]
             let top_rel = (rem_y as f64) / scene_zoom_f64;
@@ -4165,6 +4237,7 @@ impl Lit2dPass {
                         is_palette,
                         graded,
                         oblique: false,
+                        depth_write: false,
                         depth_format,
                         stencil_mode: 3,
                         stencil_channel: mrun.channel,
@@ -4246,12 +4319,15 @@ impl Lit2dPass {
                 continue;
             }
             let is_palette = matches!(run.source, ProxySpriteSource2d::IndexedPalette { .. });
+            let run_oblique = use_oblique_depth && (!has_shared_3d || run.above_ground);
+            let run_depth_write = has_shared_3d && run.above_ground;
             let pipe = match self.ensure_pipeline(
                 gpu,
                 PipelineKey2d {
                     is_palette,
                     graded,
-                    oblique: use_oblique_depth,
+                    oblique: run_oblique,
+                    depth_write: run_depth_write,
                     depth_format,
                     stencil_mode: st_mode,
                     stencil_channel: st_ch,
@@ -4441,119 +4517,287 @@ impl Lit2dPass {
         let mut mask_draws = 0_u32;
         let mut draw_calls = 0_u32;
 
-        let pass_res = encoder.render_pass(
-            gpu,
-            None,
-            &RenderPassDesc {
-                label: "world2d_lit_pass".to_owned(),
-                color_attachments,
-                depth_attachment: effective_depth_attachment,
-            },
-            |rp| {
-                let mut bound_sprite_vbos = false;
-                if !prepared_masks.is_empty() {
-                    rp.set_vertex_buffer(0, quad_vbo)?;
-                    rp.set_vertex_buffer(1, mat_vbo)?;
-                    bound_sprite_vbos = true;
-                    rp.set_stencil_reference(0xFF);
-                    for mrun in &prepared_masks {
-                        rp.set_pipeline(mrun.pipe)?;
-                        rp.set_bind_group(0, view_bg)?;
-                        rp.set_bind_group(1, mrun.tex_bg)?;
-                        rp.set_bind_group(2, globals_bg)?;
-                        rp.set_bind_group(3, default_mask_bg)?;
-                        rp.draw(0..4, mrun.range.clone());
-                        mask_draws = mask_draws.saturating_add(1);
-                        draw_calls = draw_calls.saturating_add(1);
-                    }
-                }
-
-                let split_ground = use_oblique_depth || shadow_resolve.is_some();
-                if !split_ground {
-                    if !prepared.is_empty() && !bound_sprite_vbos {
-                        rp.set_vertex_buffer(0, quad_vbo)?;
-                        rp.set_vertex_buffer(1, mat_vbo)?;
-                    }
-                    for run in &prepared {
-                        rp.set_pipeline(run.pipe)?;
-                        if let Some(sref) = run.stencil_ref {
-                            rp.set_stencil_reference(sref);
-                        }
-                        rp.set_bind_group(0, view_bg)?;
-                        rp.set_bind_group(1, run.tex_bg)?;
-                        rp.set_bind_group(2, globals_bg)?;
-                        rp.set_bind_group(3, run.mask_bg)?;
-                        rp.draw(0..4, run.range.clone());
-                        draw_calls = draw_calls.saturating_add(1);
-                    }
-                } else {
-                    // Phase 1: Ground sprites (`layer < cutoff_layer`) drawn before shadow resolve & oblique meshes:
-                    for run in prepared.iter().filter(|r| !r.above_ground) {
-                        if !bound_sprite_vbos {
+        let pass_res: Result<(), GpuError> = if let Some(shared_3d_fn) = shared_3d {
+            (|| -> Result<(), GpuError> {
+                let depth_att =
+                    effective_depth_attachment.expect("shared_3d enables Depth24PlusStencil8");
+                let ds_tex = depth_att.texture;
+                let sub1_depth = DepthAttachment {
+                    texture: ds_tex,
+                    load: depth_att.load,
+                    store: StoreOp::Store,
+                    stencil: has_stencil_attachment.then_some(StencilOps {
+                        load: depth_att.stencil.map_or(LoadOp::Clear(0), |s| s.load),
+                        store: StoreOp::Store,
+                    }),
+                };
+                encoder.render_pass(
+                    gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "world2d_lit_shared_ground_pass".to_owned(),
+                        color_attachments,
+                        depth_attachment: Some(sub1_depth),
+                    },
+                    |rp| {
+                        let mut bound_sprite_vbos = false;
+                        if !prepared_masks.is_empty() {
                             rp.set_vertex_buffer(0, quad_vbo)?;
                             rp.set_vertex_buffer(1, mat_vbo)?;
                             bound_sprite_vbos = true;
+                            rp.set_stencil_reference(0xFF);
+                            for mrun in &prepared_masks {
+                                rp.set_pipeline(mrun.pipe)?;
+                                rp.set_bind_group(0, view_bg)?;
+                                rp.set_bind_group(1, mrun.tex_bg)?;
+                                rp.set_bind_group(2, globals_bg)?;
+                                rp.set_bind_group(3, default_mask_bg)?;
+                                rp.draw(0..4, mrun.range.clone());
+                                mask_draws = mask_draws.saturating_add(1);
+                                draw_calls = draw_calls.saturating_add(1);
+                            }
                         }
-                        rp.set_pipeline(run.pipe)?;
-                        if let Some(sref) = run.stencil_ref {
-                            rp.set_stencil_reference(sref);
-                        }
-                        rp.set_bind_group(0, view_bg)?;
-                        rp.set_bind_group(1, run.tex_bg)?;
-                        rp.set_bind_group(2, globals_bg)?;
-                        rp.set_bind_group(3, run.mask_bg)?;
-                        rp.draw(0..4, run.range.clone());
-                        draw_calls = draw_calls.saturating_add(1);
-                    }
-                    // Phase 1.5: Optional in-pass 2D/ProxyMask shadow resolve over ground receivers:
-                    if let Some(sr) = shadow_resolve {
-                        let res_pipe = if depth_format.is_some() {
-                            sr.pipeline_depth24s8.unwrap_or(sr.pipeline_no_depth)
-                        } else {
-                            sr.pipeline_no_depth
-                        };
-                        rp.set_pipeline(res_pipe)?;
-                        rp.set_bind_group(0, sr.bind_group)?;
-                        rp.draw(0..3, 0..1);
-                        draw_calls = draw_calls.saturating_add(1);
-                        bound_sprite_vbos = false;
-                    }
-                    // Phase 2: Oblique 2.5D lit meshes (`depth_write: true`, `(Y + H)` Z-buffer):
-                    if !prepared_meshes.is_empty() {
-                        rp.set_vertex_buffer(0, mesh_vbo)?;
-                        for mrun in &prepared_meshes {
-                            rp.set_pipeline(mrun.pipe)?;
-                            rp.set_bind_group(0, mesh_cam_bg)?;
-                            rp.set_bind_group(1, mrun.tex_bg)?;
+                        for run in prepared.iter().filter(|r| !r.above_ground) {
+                            if !bound_sprite_vbos {
+                                rp.set_vertex_buffer(0, quad_vbo)?;
+                                rp.set_vertex_buffer(1, mat_vbo)?;
+                                bound_sprite_vbos = true;
+                            }
+                            rp.set_pipeline(run.pipe)?;
+                            if let Some(sref) = run.stencil_ref {
+                                rp.set_stencil_reference(sref);
+                            }
+                            rp.set_bind_group(0, view_bg)?;
+                            rp.set_bind_group(1, run.tex_bg)?;
                             rp.set_bind_group(2, globals_bg)?;
-                            rp.draw(mrun.range.clone(), 0..1);
+                            rp.set_bind_group(3, run.mask_bg)?;
+                            rp.draw(0..4, run.range.clone());
                             draw_calls = draw_calls.saturating_add(1);
                         }
-                        bound_sprite_vbos = false;
+                        if let Some(sr) = shadow_resolve {
+                            let res_pipe = if depth_format.is_some() {
+                                sr.pipeline_depth24s8.unwrap_or(sr.pipeline_no_depth)
+                            } else {
+                                sr.pipeline_no_depth
+                            };
+                            rp.set_pipeline(res_pipe)?;
+                            rp.set_bind_group(0, sr.bind_group)?;
+                            rp.draw(0..3, 0..1);
+                            draw_calls = draw_calls.saturating_add(1);
+                        }
+                        if !prepared_meshes.is_empty() {
+                            rp.set_vertex_buffer(0, mesh_vbo)?;
+                            for mrun in &prepared_meshes {
+                                rp.set_pipeline(mrun.pipe)?;
+                                rp.set_bind_group(0, mesh_cam_bg)?;
+                                rp.set_bind_group(1, mrun.tex_bg)?;
+                                rp.set_bind_group(2, globals_bg)?;
+                                rp.draw(mrun.range.clone(), 0..1);
+                                draw_calls = draw_calls.saturating_add(1);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+
+                shared_3d_fn(
+                    gpu,
+                    encoder,
+                    ObliqueSharedDepthContext2d {
+                        stage: ObliqueSharedDepthStage2d::OpaqueAndMask,
+                        color_target: frame.color_target,
+                        lamp_share_target: frame.lamp_share_target,
+                        depth_stencil_target: ds_tex,
+                        target_size: [target_w, target_h],
+                        target_origin_texels: frame.target_origin_texels,
+                        art_zoom,
+                        density,
+                    },
+                )?;
+
+                if prepared.iter().any(|r| r.above_ground) {
+                    let mut sub3_colors = vec![ColorAttachment {
+                        target: engine_gpu::ColorTarget::Texture(frame.color_target),
+                        resolve_target: None,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }];
+                    if let Some(share_tex) = frame.lamp_share_target {
+                        sub3_colors.push(ColorAttachment {
+                            target: engine_gpu::ColorTarget::Texture(share_tex),
+                            resolve_target: None,
+                            load: LoadOp::Load,
+                            store: StoreOp::Store,
+                        });
                     }
-                    // Phase 3: Crossing actor/foreground sprites (`layer >= RenderLayer2d::ACTORS`,
-                    // testing per-pixel reconstructed `(Y + H)` `@builtin(frag_depth) <= mesh_depth`):
-                    for run in prepared.iter().filter(|r| r.above_ground) {
-                        if !bound_sprite_vbos {
+                    let sub3_depth = DepthAttachment {
+                        texture: ds_tex,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                        stencil: has_stencil_attachment.then_some(StencilOps {
+                            load: LoadOp::Load,
+                            store: StoreOp::Discard,
+                        }),
+                    };
+                    encoder.render_pass(
+                        gpu,
+                        None,
+                        &RenderPassDesc {
+                            label: "world2d_lit_shared_cards_pass".to_owned(),
+                            color_attachments: sub3_colors,
+                            depth_attachment: Some(sub3_depth),
+                        },
+                        |rp| {
                             rp.set_vertex_buffer(0, quad_vbo)?;
                             rp.set_vertex_buffer(1, mat_vbo)?;
-                            bound_sprite_vbos = true;
-                        }
-                        rp.set_pipeline(run.pipe)?;
-                        if let Some(sref) = run.stencil_ref {
-                            rp.set_stencil_reference(sref);
-                        }
-                        rp.set_bind_group(0, view_bg)?;
-                        rp.set_bind_group(1, run.tex_bg)?;
-                        rp.set_bind_group(2, globals_bg)?;
-                        rp.set_bind_group(3, run.mask_bg)?;
-                        rp.draw(0..4, run.range.clone());
-                        draw_calls = draw_calls.saturating_add(1);
-                    }
+                            for run in prepared.iter().filter(|r| r.above_ground) {
+                                rp.set_pipeline(run.pipe)?;
+                                if let Some(sref) = run.stencil_ref {
+                                    rp.set_stencil_reference(sref);
+                                }
+                                rp.set_bind_group(0, view_bg)?;
+                                rp.set_bind_group(1, run.tex_bg)?;
+                                rp.set_bind_group(2, globals_bg)?;
+                                rp.set_bind_group(3, run.mask_bg)?;
+                                rp.draw(0..4, run.range.clone());
+                                draw_calls = draw_calls.saturating_add(1);
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
+
+                shared_3d_fn(
+                    gpu,
+                    encoder,
+                    ObliqueSharedDepthContext2d {
+                        stage: ObliqueSharedDepthStage2d::Transparent,
+                        color_target: frame.color_target,
+                        lamp_share_target: frame.lamp_share_target,
+                        depth_stencil_target: ds_tex,
+                        target_size: [target_w, target_h],
+                        target_origin_texels: frame.target_origin_texels,
+                        art_zoom,
+                        density,
+                    },
+                )?;
                 Ok(())
-            },
-        );
+            })()
+        } else {
+            encoder.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "world2d_lit_pass".to_owned(),
+                    color_attachments,
+                    depth_attachment: effective_depth_attachment,
+                },
+                |rp| {
+                    let mut bound_sprite_vbos = false;
+                    if !prepared_masks.is_empty() {
+                        rp.set_vertex_buffer(0, quad_vbo)?;
+                        rp.set_vertex_buffer(1, mat_vbo)?;
+                        bound_sprite_vbos = true;
+                        rp.set_stencil_reference(0xFF);
+                        for mrun in &prepared_masks {
+                            rp.set_pipeline(mrun.pipe)?;
+                            rp.set_bind_group(0, view_bg)?;
+                            rp.set_bind_group(1, mrun.tex_bg)?;
+                            rp.set_bind_group(2, globals_bg)?;
+                            rp.set_bind_group(3, default_mask_bg)?;
+                            rp.draw(0..4, mrun.range.clone());
+                            mask_draws = mask_draws.saturating_add(1);
+                            draw_calls = draw_calls.saturating_add(1);
+                        }
+                    }
+
+                    let split_ground = use_oblique_depth || shadow_resolve.is_some();
+                    if !split_ground {
+                        if !prepared.is_empty() && !bound_sprite_vbos {
+                            rp.set_vertex_buffer(0, quad_vbo)?;
+                            rp.set_vertex_buffer(1, mat_vbo)?;
+                        }
+                        for run in &prepared {
+                            rp.set_pipeline(run.pipe)?;
+                            if let Some(sref) = run.stencil_ref {
+                                rp.set_stencil_reference(sref);
+                            }
+                            rp.set_bind_group(0, view_bg)?;
+                            rp.set_bind_group(1, run.tex_bg)?;
+                            rp.set_bind_group(2, globals_bg)?;
+                            rp.set_bind_group(3, run.mask_bg)?;
+                            rp.draw(0..4, run.range.clone());
+                            draw_calls = draw_calls.saturating_add(1);
+                        }
+                    } else {
+                        // Phase 1: Ground sprites (`layer < cutoff_layer`) drawn before shadow resolve & oblique meshes:
+                        for run in prepared.iter().filter(|r| !r.above_ground) {
+                            if !bound_sprite_vbos {
+                                rp.set_vertex_buffer(0, quad_vbo)?;
+                                rp.set_vertex_buffer(1, mat_vbo)?;
+                                bound_sprite_vbos = true;
+                            }
+                            rp.set_pipeline(run.pipe)?;
+                            if let Some(sref) = run.stencil_ref {
+                                rp.set_stencil_reference(sref);
+                            }
+                            rp.set_bind_group(0, view_bg)?;
+                            rp.set_bind_group(1, run.tex_bg)?;
+                            rp.set_bind_group(2, globals_bg)?;
+                            rp.set_bind_group(3, run.mask_bg)?;
+                            rp.draw(0..4, run.range.clone());
+                            draw_calls = draw_calls.saturating_add(1);
+                        }
+                        // Phase 1.5: Optional in-pass 2D/ProxyMask shadow resolve over ground receivers:
+                        if let Some(sr) = shadow_resolve {
+                            let res_pipe = if depth_format.is_some() {
+                                sr.pipeline_depth24s8.unwrap_or(sr.pipeline_no_depth)
+                            } else {
+                                sr.pipeline_no_depth
+                            };
+                            rp.set_pipeline(res_pipe)?;
+                            rp.set_bind_group(0, sr.bind_group)?;
+                            rp.draw(0..3, 0..1);
+                            draw_calls = draw_calls.saturating_add(1);
+                            bound_sprite_vbos = false;
+                        }
+                        // Phase 2: Oblique 2.5D lit meshes (`depth_write: true`, `(Y + H)` Z-buffer):
+                        if !prepared_meshes.is_empty() {
+                            rp.set_vertex_buffer(0, mesh_vbo)?;
+                            for mrun in &prepared_meshes {
+                                rp.set_pipeline(mrun.pipe)?;
+                                rp.set_bind_group(0, mesh_cam_bg)?;
+                                rp.set_bind_group(1, mrun.tex_bg)?;
+                                rp.set_bind_group(2, globals_bg)?;
+                                rp.draw(mrun.range.clone(), 0..1);
+                                draw_calls = draw_calls.saturating_add(1);
+                            }
+                            bound_sprite_vbos = false;
+                        }
+                        // Phase 3: Crossing actor/foreground sprites (`layer >= RenderLayer2d::ACTORS`,
+                        // testing per-pixel reconstructed `(Y + H)` `@builtin(frag_depth) <= mesh_depth`):
+                        for run in prepared.iter().filter(|r| r.above_ground) {
+                            if !bound_sprite_vbos {
+                                rp.set_vertex_buffer(0, quad_vbo)?;
+                                rp.set_vertex_buffer(1, mat_vbo)?;
+                                bound_sprite_vbos = true;
+                            }
+                            rp.set_pipeline(run.pipe)?;
+                            if let Some(sref) = run.stencil_ref {
+                                rp.set_stencil_reference(sref);
+                            }
+                            rp.set_bind_group(0, view_bg)?;
+                            rp.set_bind_group(1, run.tex_bg)?;
+                            rp.set_bind_group(2, globals_bg)?;
+                            rp.set_bind_group(3, run.mask_bg)?;
+                            rp.draw(0..4, run.range.clone());
+                            draw_calls = draw_calls.saturating_add(1);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        };
 
         for bg in temp_bgs {
             let _ = gpu.destroy_bind_group(bg);

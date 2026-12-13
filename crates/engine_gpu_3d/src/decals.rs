@@ -459,6 +459,19 @@ impl Decal3d {
     /// Packs this decal into its 192-byte GPU record [`DecalGpu3d`] for `camera` and `view`.
     #[must_use]
     pub fn to_gpu(&self, camera: &Camera3d, view: Mat4) -> DecalGpu3d {
+        self.to_gpu_with_inv_basis(camera, view, view)
+    }
+
+    /// Packs this decal into its 192-byte GPU record [`DecalGpu3d`], using `inv_space_matrix`
+    /// (`view` on `Perspective` / `Orthographic`, `view_proj` on `Oblique2p5d`) for `inv_mv` while
+    /// keeping `view` for view-space normal-angle fading.
+    #[must_use]
+    pub fn to_gpu_with_inv_basis(
+        &self,
+        camera: &Camera3d,
+        view: Mat4,
+        inv_space_matrix: Mat4,
+    ) -> DecalGpu3d {
         let clean_pos = |v: f32, hi: f32, fallback: f32| -> f32 {
             if v.is_finite() {
                 v.clamp(0.0, hi)
@@ -510,7 +523,7 @@ impl Decal3d {
             let inv_rot_d = glam::DMat4::from_quat(q_d.conjugate());
             let inv_trans_d = glam::DMat4::from_translation(-rel_d);
             let inv_model_d = inv_scale_d * inv_rot_d * inv_trans_d;
-            let view_cols = view.to_cols_array();
+            let view_cols = inv_space_matrix.to_cols_array();
             if view_cols.iter().all(|v| v.is_finite()) {
                 let view_d = glam::DMat4::from_cols_array(&view_cols.map(f64::from));
                 let det_v = view_d.determinant();
@@ -852,10 +865,12 @@ fn eval_decal(in: DecalVsOut) -> vec4<f32> {
     let linear_z = d_norm * decal_pass.inv_wh_far_scale.z;
     let ndc_x = screen_uv.x * 2.0 - 1.0;
     let ndc_y = 1.0 - screen_uv.y * 2.0;
+    let xy_depth = select(linear_z, 1.0, frame.debug_params.y > 0.5);
+    let z_coord = select(-linear_z, d_norm, frame.debug_params.y > 1.5);
     let p_view = vec3<f32>(
-        ndc_x * decal_pass.tan_xy_amb_rg.x * linear_z,
-        ndc_y * decal_pass.tan_xy_amb_rg.y * linear_z,
-        -linear_z,
+        ndc_x * decal_pass.tan_xy_amb_rg.x * xy_depth,
+        ndc_y * decal_pass.tan_xy_amb_rg.y * xy_depth,
+        z_coord,
     );
     let p_local = (d.inv_mv * vec4<f32>(p_view, 1.0)).xyz;
     let uv = p_local.xz * 0.5 + vec2<f32>(0.5);

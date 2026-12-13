@@ -187,9 +187,9 @@ pub use renderer3d::{
     MAX_OBJECTS_3D, Material3d, MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d,
     ObjectTable3d, ObjectUniform3d, PostFx3dSettings, Renderer3d, Renderer3dConfig,
     SHADOW_CUTOUT_BINDING_ARRAY_WGSL, SHADOW_CUTOUT_BOUNDED_WGSL, SKY_WGSL, Scene3d,
-    ShadingStyle3d, ShadowCascadeUniform3d, SkyUniform3d, TargetLoadOp3d, Tonemap3dFeature,
-    TonemapMode, TonemapUniform3d, Transform3dOverride, cross_width_golden_digest,
-    is_model_mirrored_3d,
+    ShadingStyle3d, ShadowCascadeUniform3d, SharedDepthPhase3d, SharedDepthTarget3d, SkyUniform3d,
+    TargetLoadOp3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d, Transform3dOverride,
+    cross_width_golden_digest, is_model_mirrored_3d,
 };
 pub use selection3d::{
     GpuObjectPick3d, OBJECT_ID_3D_WGSL, OBJECT_ID_BINDING_ARRAY_3D_WGSL, ObjectIdPassUniform3d,

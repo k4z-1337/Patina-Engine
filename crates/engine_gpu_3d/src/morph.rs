@@ -145,13 +145,15 @@ impl MorphMesh3d {
         out_vertices.clear();
         out_vertices.extend_from_slice(&self.base_mesh.vertices);
 
-        let active_targets: Vec<(usize, f32)> = self
+        let max_targets = usize::try_from(MAX_MORPH_TARGETS_3D).unwrap_or(64);
+        let active_targets: Vec<(usize, f64)> = self
             .targets
             .iter()
+            .take(max_targets)
             .enumerate()
             .filter_map(|(k, _)| {
                 let w = weights.get(k).copied().unwrap_or(0.0);
-                (w.is_finite() && w.abs() > 1e-7).then_some((k, w))
+                (w.is_finite() && w.abs() > 1e-7).then_some((k, f64::from(w)))
             })
             .collect();
 
@@ -159,46 +161,51 @@ impl MorphMesh3d {
             return;
         }
 
-        let mut any_normal_or_tangent_delta = false;
-        let wd_of = |w: f32| f64::from(w);
-        let add_delta = |dst: &mut f32, delta: f32, w: f32| {
-            if dst.is_finite() && delta.is_finite() {
-                let next = f64::from(*dst) + f64::from(delta) * wd_of(w);
-                #[allow(clippy::cast_possible_truncation)]
-                let next_f = next.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
-                if next_f.is_finite() {
-                    *dst = next_f;
-                }
+        let any_normal_or_tangent_delta = active_targets.iter().any(|&(k, _)| {
+            let t = &self.targets[k];
+            !t.normal_deltas.is_empty() || !t.tangent_deltas.is_empty()
+        });
+        let round_f32 = |base: f32, acc_d: f64| -> f32 {
+            if !base.is_finite() {
+                return base;
             }
+            let sum = f64::from(base) + acc_d;
+            #[allow(clippy::cast_possible_truncation)]
+            let f = sum.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+            if f.is_finite() { f } else { base }
         };
-        for &(k, w) in &active_targets {
-            let target = &self.targets[k];
-            for (vi, dp) in target.position_deltas.iter().enumerate() {
-                if let Some(v) = out_vertices.get_mut(vi) {
-                    add_delta(&mut v.position[0], dp[0], w);
-                    add_delta(&mut v.position[1], dp[1], w);
-                    add_delta(&mut v.position[2], dp[2], w);
+        for (vi, v) in out_vertices.iter_mut().enumerate() {
+            let mut dp_acc = [0.0_f64; 3];
+            let mut dn_acc = [0.0_f64; 3];
+            let mut dt_acc = [0.0_f64; 3];
+            for &(k, wd) in &active_targets {
+                let target = &self.targets[k];
+                if let Some(dp) = target.position_deltas.get(vi) {
+                    for c in 0..3 {
+                        if dp[c].is_finite() {
+                            dp_acc[c] += f64::from(dp[c]) * wd;
+                        }
+                    }
                 }
-            }
-            if !target.normal_deltas.is_empty() {
-                any_normal_or_tangent_delta = true;
-                for (vi, dn) in target.normal_deltas.iter().enumerate() {
-                    if let Some(v) = out_vertices.get_mut(vi) {
-                        add_delta(&mut v.normal[0], dn[0], w);
-                        add_delta(&mut v.normal[1], dn[1], w);
-                        add_delta(&mut v.normal[2], dn[2], w);
+                if let Some(dn) = target.normal_deltas.get(vi) {
+                    for c in 0..3 {
+                        if dn[c].is_finite() {
+                            dn_acc[c] += f64::from(dn[c]) * wd;
+                        }
+                    }
+                }
+                if let Some(dt) = target.tangent_deltas.get(vi) {
+                    for c in 0..3 {
+                        if dt[c].is_finite() {
+                            dt_acc[c] += f64::from(dt[c]) * wd;
+                        }
                     }
                 }
             }
-            if !target.tangent_deltas.is_empty() {
-                any_normal_or_tangent_delta = true;
-                for (vi, dt) in target.tangent_deltas.iter().enumerate() {
-                    if let Some(v) = out_vertices.get_mut(vi) {
-                        add_delta(&mut v.tangent[0], dt[0], w);
-                        add_delta(&mut v.tangent[1], dt[1], w);
-                        add_delta(&mut v.tangent[2], dt[2], w);
-                    }
-                }
+            for c in 0..3 {
+                v.position[c] = round_f32(v.position[c], dp_acc[c]);
+                v.normal[c] = round_f32(v.normal[c], dn_acc[c]);
+                v.tangent[c] = round_f32(v.tangent[c], dt_acc[c]);
             }
         }
 
@@ -208,9 +215,14 @@ impl MorphMesh3d {
                     return fallback;
                 }
                 let dv = glam::DVec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
-                let len = dv.length();
-                if len.is_finite() && len > 1e-12 {
-                    dv / len
+                let max_abs = dv.abs().max_element();
+                if !max_abs.is_finite() || max_abs <= 1e-30 {
+                    return fallback;
+                }
+                let scaled = dv / max_abs;
+                let len = scaled.length();
+                if len.is_finite() && len > 0.0 {
+                    scaled / len
                 } else {
                     fallback
                 }
@@ -351,6 +363,10 @@ impl MorphClip3d {
     /// Samples linearly interpolated morph target weights at `time_s` (seconds).
     #[must_use]
     pub fn sample_weights(&self, time_s: f32, looping: bool) -> Vec<f32> {
+        self.sample_weights_f64(f64::from(time_s), looping)
+    }
+
+    fn sample_weights_f64(&self, time_s: f64, looping: bool) -> Vec<f32> {
         let count = usize::try_from(self.target_count.min(MAX_MORPH_TARGETS_3D)).unwrap_or(0);
         if count == 0 || self.keyframes.is_empty() {
             return vec![0.0; count];
@@ -366,9 +382,11 @@ impl MorphClip3d {
         sorted_kfs.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
 
         let clean_w = |w: f32| if w.is_finite() { w } else { 0.0 };
-        let max_kf_time = sorted_kfs.last().map_or(0.0, |kf| kf.time_s.max(0.0));
+        let max_kf_time = sorted_kfs
+            .last()
+            .map_or(0.0_f64, |kf| f64::from(kf.time_s.max(0.0)));
         let duration = if self.duration_s.is_finite() {
-            self.duration_s.max(0.0)
+            f64::from(self.duration_s.max(0.0))
         } else {
             max_kf_time
         };
@@ -382,20 +400,20 @@ impl MorphClip3d {
         } else {
             0.0
         };
-        if sorted_kfs.len() == 1 || t <= sorted_kfs[0].time_s {
+        if sorted_kfs.len() == 1 || t <= f64::from(sorted_kfs[0].time_s) {
             return (0..count)
                 .map(|i| clean_w(sorted_kfs[0].weights.get(i).copied().unwrap_or(0.0)))
                 .collect();
         }
         let last = sorted_kfs[sorted_kfs.len() - 1];
-        if t >= last.time_s {
+        if t >= f64::from(last.time_s) {
             return (0..count)
                 .map(|i| clean_w(last.weights.get(i).copied().unwrap_or(0.0)))
                 .collect();
         }
         let mut idx = 0usize;
         for w in sorted_kfs.windows(2) {
-            if t >= w[0].time_s && t <= w[1].time_s {
+            if t >= f64::from(w[0].time_s) && t <= f64::from(w[1].time_s) {
                 break;
             }
             idx += 1;
@@ -405,7 +423,7 @@ impl MorphClip3d {
         let t0 = f64::from(k0.time_s);
         let t1 = f64::from(k1.time_s);
         let span = (t1 - t0).max(1e-6);
-        let raw_alpha = (f64::from(t) - t0) / span;
+        let raw_alpha = (t - t0) / span;
         let alpha = if raw_alpha.is_finite() {
             raw_alpha.clamp(0.0, 1.0)
         } else {
@@ -456,9 +474,7 @@ impl MorphClip3d {
             let raw = (whole_ticks as f64) + sub_s;
             raw
         };
-        #[allow(clippy::cast_possible_truncation)]
-        let time_s = time_f64.clamp(0.0, f64::from(f32::MAX)) as f32;
-        self.sample_weights(time_s, false)
+        self.sample_weights_f64(time_f64, false)
     }
 }
 

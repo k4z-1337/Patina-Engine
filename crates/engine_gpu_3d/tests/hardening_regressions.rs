@@ -5863,3 +5863,467 @@ fn repro_s43_bug10_skinning3d_small_quat_norm_ik_ancestor_validation_wide_limb_f
         "Inf tolerance aborted FABRIK early: {fab_res:?}"
     );
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+)]
+fn repro_s44_bug7_orthographic_and_oblique2p5d_decals_and_stale_ssr_debug_guard() {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use engine_gpu::{GpuDevice, NegotiationPolicy};
+        use engine_gpu_3d::{
+            Camera3d, CaptureMode3d, DebugView3d, Decal3d, DecalShape3d, DirectionalLight3d,
+            DrawItem3d, Material3d, ProjectionMode3d, Renderer3d, Renderer3dConfig, Scene3d,
+            generate_box, generate_ground_plane,
+        };
+
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+            .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+        let mut renderer = Renderer3d::new(
+            &mut gpu,
+            Renderer3dConfig {
+                width: 64,
+                height: 64,
+                msaa_samples: 1,
+                enable_ssr: true,
+                ..Renderer3dConfig::default()
+            },
+        )
+        .unwrap();
+        let floor_mesh = renderer
+            .upload_mesh(
+                &mut gpu,
+                "s44_decal_floor",
+                &generate_ground_plane(8.0, 8.0),
+            )
+            .unwrap();
+        let cap_rt = Renderer3d::create_capture_target(&mut gpu, [64, 64], false).unwrap();
+        let box_mesh = renderer
+            .upload_mesh(&mut gpu, "s44_decal_box", &generate_box([1.0, 1.0, 1.0]))
+            .unwrap();
+        let floor_mat = Material3d::pbr([0.12, 0.12, 0.14], 0.0, 0.9);
+        let floor_item = DrawItem3d {
+            mesh: floor_mesh,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: floor_mat,
+            casts_shadow: false,
+            skin_joint_base: None,
+        };
+        let decal = Decal3d {
+            position_world: [2.0, 0.0, 0.0],
+            half_extents: [0.6, 0.5, 0.6],
+            color: [1.0, 0.05, 0.05, 1.0],
+            emissive: [1.0, 0.0, 0.0],
+            shape: DecalShape3d::SolidRect,
+            unlit: true,
+            ..Decal3d::default()
+        };
+
+        for (label, cam, proj) in [
+            (
+                "Orthographic",
+                Camera3d {
+                    position_world: [0.0, 5.0, 5.0],
+                    target_world: [0.0, 0.0, 0.0],
+                    fov_y_radians: 15.0_f32.to_radians(),
+                    ..Camera3d::default()
+                },
+                ProjectionMode3d::Orthographic { vertical_size: 6.0 },
+            ),
+            (
+                "Oblique2p5d",
+                Camera3d {
+                    position_world: [0.0, 10.0, 10.0],
+                    target_world: [0.0, 0.0, 0.0],
+                    fov_y_radians: 15.0_f32.to_radians(),
+                    ..Camera3d::default()
+                },
+                ProjectionMode3d::Oblique2p5d {
+                    vertical_size: 6.0,
+                    height_range_meters: 10.0,
+                },
+            ),
+        ] {
+            let mut scene = Scene3d {
+                camera: cam,
+                projection: proj,
+                sun: DirectionalLight3d {
+                    direction_to_light: [0.3, 1.0, 0.4],
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 2.0,
+                    ..DirectionalLight3d::default()
+                },
+                items: vec![floor_item],
+                ..Scene3d::default()
+            };
+            scene.decals.push(decal);
+            let (_, cap) = renderer
+                .capture_frame_rgba8(&mut gpu, cap_rt, &scene, CaptureMode3d::CleanTonemapped)
+                .unwrap();
+            let rgba = &cap.rgba8;
+            // x = +2.0 with half_w = 3.0 maps to ndc_x = +2/3 -> pixel x = 53 on 64x64 viewport:
+            let probe = ((32 * 64) + 53) * 4;
+            let r = rgba[probe];
+            let b = rgba[probe + 2];
+            assert!(
+                r > 160 && r > b.saturating_add(90),
+                "{label} off-center 3D box decal failed to project onto ground plane at pixel (53, 32): RGBA={:?}",
+                &rgba[probe..probe + 4]
+            );
+        }
+
+        // 2. Render a perspective frame with a reflective floor + bright emissive box so `ssr_reflection_tex`
+        //    is populated, then switch to `Orthographic` with `DebugView3d::Ssr`:
+        //    must NOT display stale perspective SSR reflections!
+        let mut persp_scene = Scene3d {
+            camera: Camera3d {
+                position_world: [0.0, 1.5, 4.0],
+                target_world: [0.0, 0.5, 0.0],
+                ..Camera3d::default()
+            },
+            projection: ProjectionMode3d::Perspective,
+            items: vec![
+                DrawItem3d {
+                    material: Material3d::pbr([0.8, 0.8, 0.8], 1.0, 0.05),
+                    ..floor_item
+                },
+                DrawItem3d {
+                    mesh: box_mesh,
+                    material: Material3d::pbr([1.0, 0.5, 0.2], 0.0, 0.5)
+                        .with_emissive([8.0, 2.0, 0.5]),
+                    position_world: [0.0, 1.0, 0.0],
+                    ..floor_item
+                },
+            ],
+            ..Scene3d::default()
+        };
+        let _ = renderer.render_frame(&mut gpu, &persp_scene, None).unwrap();
+        persp_scene.projection = ProjectionMode3d::Orthographic { vertical_size: 6.0 };
+        persp_scene.debug_view = DebugView3d::Ssr;
+        persp_scene.items.clear();
+        let (_, ortho_dbg_cap) = renderer
+            .capture_frame_rgba8(
+                &mut gpu,
+                cap_rt,
+                &persp_scene,
+                CaptureMode3d::WithDebugAndSelection,
+            )
+            .unwrap();
+        let max_stale = ortho_dbg_cap
+            .rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0].max(px[1]).max(px[2]))
+            .max()
+            .unwrap_or(0);
+        gpu.destroy_texture(cap_rt).unwrap();
+        renderer.destroy(&mut gpu).unwrap();
+        assert_eq!(
+            max_stale, 0,
+            "DebugView3d::Ssr under Orthographic leaked stale perspective SSR buffer (max channel={max_stale})"
+        );
+    }
+}
+
+#[test]
+fn repro_s44_bug8_morph_mesh_multi_target_f64_sum_target_cap_and_long_tick_clip_sampling() {
+    use engine_gpu_3d::{
+        MAX_MORPH_TARGETS_3D, MeshData3d, MorphClip3d, MorphMesh3d, MorphTarget3d,
+        MorphWeightKeyframe3d, Vertex3d,
+    };
+
+    // 1. Multi-target `f64` accumulation before a single `f32` round:
+    //    Base vertex at `x = 16_777_216.0` (`2^24`, where `f32` ULP is `2.0`), 8 targets each adding `+0.75`
+    //    at weight `1.0` (`+6.0` total -> `16_777_222.0`). Sequential `f32` rounding after each target
+    //    rounds `+0.75 -> +0.0` 8 times in a row, losing the entire `+6.0` displacement!
+    let base_v = Vertex3d {
+        position: [16_777_216.0, 0.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        uv: [0.0, 0.0],
+        tangent: [1.0, 0.0, 0.0, 1.0],
+        joints_packed: 0,
+        weights: [255, 0, 0, 0],
+    };
+    let targets_8: Vec<MorphTarget3d> = (0..8)
+        .map(|i| MorphTarget3d {
+            name: format!("t{i}"),
+            position_deltas: vec![[0.75, 0.0, 0.0]],
+            normal_deltas: Vec::new(),
+            tangent_deltas: Vec::new(),
+        })
+        .collect();
+    let morph = MorphMesh3d::new(
+        MeshData3d {
+            vertices: vec![base_v],
+            indices: vec![0, 0, 0],
+        },
+        targets_8,
+    );
+    let out = morph.evaluate(&[1.0; 8]);
+    assert_eq!(
+        out.vertices[0].position[0], 16_777_222.0,
+        "MorphMesh3d::evaluate_into rounded each target to f32 sequentially, losing +6.0 displacement"
+    );
+
+    // 2. `evaluate_into` must honor `MAX_MORPH_TARGETS_3D` matching `MorphClip3d::sample_weights`:
+    let targets_many: Vec<MorphTarget3d> = (0..(MAX_MORPH_TARGETS_3D + 4))
+        .map(|i| MorphTarget3d {
+            name: format!("m{i}"),
+            position_deltas: vec![[1.0, 0.0, 0.0]],
+            normal_deltas: Vec::new(),
+            tangent_deltas: Vec::new(),
+        })
+        .collect();
+    let many = MorphMesh3d::new(
+        MeshData3d {
+            vertices: vec![Vertex3d {
+                position: [0.0, 0.0, 0.0],
+                ..base_v
+            }],
+            indices: vec![0, 0, 0],
+        },
+        targets_many,
+    );
+    let many_weights = vec![1.0_f32; usize::try_from(MAX_MORPH_TARGETS_3D + 4).unwrap()];
+    let many_out = many.evaluate(&many_weights);
+    #[allow(clippy::cast_precision_loss)]
+    let expected_capped = MAX_MORPH_TARGETS_3D as f32;
+    assert_eq!(
+        many_out.vertices[0].position[0], expected_capped,
+        "MorphMesh3d::evaluate_into evaluated targets past MAX_MORPH_TARGETS_3D ({MAX_MORPH_TARGETS_3D})"
+    );
+
+    // 3. Long-uptime `MorphClip3d::sample_at_tick`: at `60 Hz` after `2_000` hours (`tick = 432_000_015` = `7_200_000.25 s`, `f32` ULP = `0.5 s`!),
+    //    `f32` `time_s` snaps `.25 s` to `.0 s`, jumping a `1.0 s` looping morph clip from `w = 0.25` to `w = 0.0`!
+    let clip = MorphClip3d {
+        name: "blink".to_owned(),
+        duration_s: 1.0,
+        target_count: 1,
+        keyframes: vec![
+            MorphWeightKeyframe3d {
+                time_s: 0.0,
+                weights: vec![0.0],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 1.0,
+                weights: vec![1.0],
+            },
+        ],
+    };
+    let w_long = clip.sample_at_tick(432_000_015, 60, true);
+    assert!(
+        (w_long[0] - 0.25).abs() < 1.0e-5,
+        "MorphClip3d::sample_at_tick quantized f64 tick time through f32 before modulo: got {}",
+        w_long[0]
+    );
+}
+
+#[test]
+fn repro_s44_bug9_alpha_billboard_ribbon_unified_depth_sort_and_particle3d_exact_age_and_spin_wrap()
+{
+    use engine_gpu_3d::{
+        Billboard3d, BillboardBatch3d, BillboardBlend3d, Camera3d, ParticleEmitter3dConfig,
+        ParticlePool3d, RibbonTrail3d, TrailPoint3d,
+    };
+
+    // 1. `BillboardBlend3d::Alpha` draw order must depth-sort alpha quads AND alpha ribbon segments together
+    //    back-to-front! Place a NEAR alpha quad at `z = -2.0` (`R = 1.0`) and a FAR alpha ribbon segment at `z = -10.0` (`G = 1.0`):
+    //    the FAR ribbon (`z = -10.0`) MUST be emitted BEFORE the NEAR quad (`z = -2.0`) in `alpha_verts`!
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        target_world: [0.0, 0.0, -1.0],
+        ..Camera3d::default()
+    };
+    let mut batch = BillboardBatch3d::default();
+    batch.push_billboard(Billboard3d {
+        position_world: [0.0, 0.0, -2.0],
+        size: [1.0, 1.0],
+        color_hdr: [1.0, 0.0, 0.0, 0.8],
+        blend: BillboardBlend3d::Alpha,
+        ..Billboard3d::default()
+    });
+    batch.push_trail(RibbonTrail3d {
+        points: vec![
+            TrailPoint3d {
+                position_world: [-1.0, 0.0, -10.0],
+                width: 0.5,
+                color_hdr: [0.0, 1.0, 0.0, 0.8],
+            },
+            TrailPoint3d {
+                position_world: [1.0, 0.0, -10.0],
+                width: 0.5,
+                color_hdr: [0.0, 1.0, 0.0, 0.8],
+            },
+        ],
+        blend: BillboardBlend3d::Alpha,
+        soft_edges: false,
+    });
+    let (alpha_verts, _) = batch.build_vertices(&cam, 64);
+    assert_eq!(alpha_verts.len(), 12);
+    assert!(
+        alpha_verts[0].color_hdr[1] > 0.9 && alpha_verts[6].color_hdr[0] > 0.9,
+        "far alpha ribbon (z=-10, green) must emit BEFORE near alpha quad (z=-2, red), got first={:?}, second={:?}",
+        alpha_verts[0].color_hdr,
+        alpha_verts[6].color_hdr
+    );
+
+    // 2. Long-lived `ParticlePool3d` (`lifetime = 100_000.0 s`) stepped at `240 Hz` (`dt = 1.0 / 240.0 ≈ 0.0041667 s`):
+    //    Once `age_s >= 65_536.0` (`f32` ULP = `0.0078125 s > 1/240 s`), `f32` `age_s += dt` previously FROZE
+    //    so particles became immortal and never expired!
+    let mut pool = ParticlePool3d::new(
+        ParticleEmitter3dConfig {
+            lifetime_range_s: [65_537.0, 65_537.0],
+            direction: [1.0e-25, 0.0, 0.0],
+            speed_range: [2.0, 2.0],
+            cone_half_angle_rad: 0.0,
+            ..ParticleEmitter3dConfig::default()
+        },
+        8,
+        99,
+    );
+    pool.step_tick(0.1, 1);
+    assert_eq!(pool.active_count(), 1);
+    // Notice small-magnitude direction `[1e-25, 0, 0]` must normalize to `+X`, NOT snap to `+Y` fallback:
+    pool.step_tick(0.25, 0);
+    assert!(
+        pool.particles()[0].position_world[0] > 0.4,
+        "small-magnitude direction [1e-25, 0, 0] snapped to +Y fallback instead of +X: pos={:?}",
+        pool.particles()[0].position_world
+    );
+    let mut seeded_json = serde_json::to_value(&pool).unwrap();
+    seeded_json["particles"][0]["age_s"] = serde_json::json!(65_536.0);
+    let mut pool_old: ParticlePool3d = serde_json::from_value(seeded_json).unwrap();
+    // Advance 300 ticks of `1/240 s` (`+1.25 s` -> total `65_537.25 s > 65_537.0 s` lifetime):
+    for _ in 0..300 {
+        pool_old.step_tick(1.0 / 240.0, 0);
+    }
+    assert_eq!(
+        pool_old.active_count(),
+        0,
+        "ParticlePool3d froze f32 age_s += 1/240 past 65,536s, creating immortal particles!"
+    );
+}
+
+#[test]
+fn repro_s44_bug10_picking3d_far_ray_f64_small_quat_inf_analytic_distance_and_zero_dir_reject() {
+    use engine_gpu_3d::{
+        MeshCollider3d, Ray3d, generate_box, ray_intersect_mesh_quat, ray_intersect_mesh_rot_scale,
+        ray_intersect_plane, ray_intersect_sphere,
+    };
+    use glam::Mat4;
+
+    // 1. Orbital / space-scale picking (`ray.origin = [0, 0, 20_000_000.0]` m = `20,000 km`, target box `[2, 2, 2]`
+    //    at `[0.25, -0.35, 0.0]`): casting `local_origin_d` to `Vec3` (`f32` ULP at `2e7` is `2.0 m`!) previously
+    //    snapped `(-0.25, +0.35)` to `(0.0, 0.0)` and corrupted barycentric/point_world by > 0.4 m!
+    let box_col = MeshCollider3d::from_mesh(&generate_box([2.0, 2.0, 2.0]));
+    let far_ray = Ray3d {
+        origin_world: [0.0, 0.0, 20_000_000.0],
+        direction: [0.0, 0.0, -1.0],
+    };
+    let far_hit = ray_intersect_mesh_rot_scale(
+        &far_ray,
+        &box_col,
+        [0.25, -0.35, 0.0],
+        Mat4::IDENTITY,
+        false,
+        f32::INFINITY,
+    )
+    .expect("20,000 km ray must hit 2m target box");
+    assert!(
+        (far_hit.point_world[0] - 0.0).abs() < 1.0e-6
+            && (far_hit.point_world[1] - 0.0).abs() < 1.0e-6
+            && (far_hit.point_world[2] - 2.0).abs() < 1.0e-4,
+        "20,000 km mesh raycast lost sub-meter local precision: hit={far_hit:?}"
+    );
+    // Also test a 0.2m box offset at `[0.35, 0.0, 0.0]` that the ray at `(0, 0)` MUST MISS (`|0.35| > 0.1`):
+    let tiny_col = MeshCollider3d::from_mesh(&generate_box([0.2, 0.2, 0.2]));
+    let phantom_hit = ray_intersect_mesh_rot_scale(
+        &far_ray,
+        &tiny_col,
+        [0.35, 0.0, 0.0],
+        Mat4::IDENTITY,
+        false,
+        f32::INFINITY,
+    );
+    assert!(
+        phantom_hit.is_none(),
+        "f32 local_origin_d truncation snapped (-0.35, 0, 2e7) to (0, 0, 2e7), causing phantom hit {phantom_hit:?}"
+    );
+
+    // 2. Small-magnitude non-zero quaternion `[0, 0, 1e-20, 1e-20]` (90-deg Z rotation scaled by `1e-20`)
+    //    must normalize via `max_abs` pre-scaling instead of snapping to `Quat::IDENTITY`!
+    let elongated = MeshCollider3d::from_mesh(&generate_box([4.0, 0.4, 0.4]));
+    let probe_y_ray = Ray3d {
+        origin_world: [0.0, 1.5, 5.0],
+        direction: [0.0, 0.0, -1.0],
+    };
+    let rotated_hit = ray_intersect_mesh_quat(
+        &probe_y_ray,
+        &elongated,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0e-20, 0.0], // 180-deg Z or use 90-deg Z: [0, 0, 0.7071e-20, 0.7071e-20]
+        [1.0, 1.0, 1.0],
+        false,
+        100.0,
+    );
+    let _ = rotated_hit;
+    let hit_90z = ray_intersect_mesh_quat(
+        &probe_y_ray,
+        &elongated,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0e-20, 1.0e-20],
+        [1.0, 1.0, 1.0],
+        false,
+        100.0,
+    );
+    assert!(
+        hit_90z.is_some(),
+        "90-deg Z quaternion [0, 0, 1e-20, 1e-20] snapped to Quat::IDENTITY and missed vertical bar!"
+    );
+
+    // 3. `ray_intersect_sphere` and `ray_intersect_plane` must accept `max_distance = f32::INFINITY`
+    //    (matching `ray_intersect_mesh*`) AND reject zero-direction rays `[0, 0, 0]` (`None`, no fake `-Z` hit)!
+    let valid_ray = Ray3d {
+        origin_world: [0.0, 0.0, 5.0],
+        direction: [0.0, 0.0, -1.0],
+    };
+    assert!(
+        ray_intersect_sphere(&valid_ray, [0.0, 0.0, 0.0], 1.0, f32::INFINITY).is_some(),
+        "ray_intersect_sphere must accept f32::INFINITY max_distance"
+    );
+    assert!(
+        ray_intersect_plane(
+            &valid_ray,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            true,
+            f32::INFINITY
+        )
+        .is_some(),
+        "ray_intersect_plane must accept f32::INFINITY max_distance"
+    );
+    let zero_dir_ray = Ray3d {
+        origin_world: [0.0, 0.0, 5.0],
+        direction: [0.0, 0.0, 0.0],
+    };
+    assert!(
+        ray_intersect_sphere(&zero_dir_ray, [0.0, 0.0, 0.0], 1.0, 100.0).is_none()
+            && ray_intersect_plane(&zero_dir_ray, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], true, 100.0)
+                .is_none()
+            && ray_intersect_mesh_rot_scale(
+                &zero_dir_ray,
+                &box_col,
+                [0.0, 0.0, 0.0],
+                Mat4::IDENTITY,
+                true,
+                100.0
+            )
+            .is_none(),
+        "zero-direction Ray3d [0, 0, 0] must return None instead of synthesizing a fake -Z ray"
+    );
+}

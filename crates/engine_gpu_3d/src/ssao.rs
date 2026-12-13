@@ -248,8 +248,13 @@ fn vs_ssao_prepass(
     var out: SsaoPrepassOut;
     out.clip_pos = frame.view_proj * rel_world;
     out.view_normal = view_n;
-    // Keep signed linear view depth unclamped in VS so near-plane clipping stays affine.
-    out.view_depth = -view_pos.z;
+    // Keep signed linear view depth unclamped in VS on Perspective/Orthographic; on Oblique2p5d
+    // (`frame.debug_params.y > 1.5`), store hardware clip Z scaled by `far` so `d_norm == clip_pos.z`.
+    out.view_depth = select(
+        -view_pos.z,
+        out.clip_pos.z * max(frame.sky_zenith_far.w, 1.0),
+        frame.debug_params.y > 1.5,
+    );
     return out;
 }
 

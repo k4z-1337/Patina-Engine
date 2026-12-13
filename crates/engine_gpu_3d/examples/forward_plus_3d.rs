@@ -576,6 +576,100 @@ mod wasm_entry {
                 gpu.destroy_texture(ext_tex)
                     .map_err(|e| format!("destroy ext_tex {fmt:?}: {e}"))?;
             }
+
+            // Slice 44 Route A1 browser preflight: `encode_oblique_shared_depth` into
+            // `(Rgba8Unorm, Some(R8Unorm lamp_share), Depth24PlusStencil8)` at +100 km on WebGPU & WebGL2!
+            let sd_color = gpu
+                .create_texture(&engine_gpu::TextureDesc {
+                    label: "browser_s44_shared_color".to_owned(),
+                    width: 66,
+                    height: 38,
+                    format: engine_gpu::TextureFormat::Rgba8Unorm,
+                    usage: engine_gpu::TextureUsage::RENDER_ATTACHMENT
+                        | engine_gpu::TextureUsage::SAMPLED,
+                    ..engine_gpu::TextureDesc::default()
+                })
+                .map_err(|e| format!("sd_color: {e}"))?;
+            let sd_share = gpu
+                .create_texture(&engine_gpu::TextureDesc {
+                    label: "browser_s44_shared_share".to_owned(),
+                    width: 66,
+                    height: 38,
+                    format: engine_gpu::TextureFormat::R8Unorm,
+                    usage: engine_gpu::TextureUsage::RENDER_ATTACHMENT
+                        | engine_gpu::TextureUsage::SAMPLED,
+                    ..engine_gpu::TextureDesc::default()
+                })
+                .map_err(|e| format!("sd_share: {e}"))?;
+            let sd_ds = gpu
+                .create_texture(&engine_gpu::TextureDesc {
+                    label: "browser_s44_shared_ds".to_owned(),
+                    width: 66,
+                    height: 38,
+                    format: engine_gpu::TextureFormat::Depth24PlusStencil8,
+                    usage: engine_gpu::TextureUsage::RENDER_ATTACHMENT,
+                    ..engine_gpu::TextureDesc::default()
+                })
+                .map_err(|e| format!("sd_ds: {e}"))?;
+            let (sd_cam, sd_proj) = ppm.oblique_camera_for_scene_target_2d(
+                [66, 38],
+                [3_200_000 - 33, 3_200_000 - 19],
+                1,
+                1,
+            );
+            let mut sd_scene = bridge_scene.clone();
+            sd_scene.camera = sd_cam;
+            sd_scene.projection = sd_proj;
+            let mut sd_enc = gpu.create_encoder("browser_s44_shared_depth_enc");
+            let op_st = renderer
+                .encode_oblique_shared_depth(
+                    &mut gpu,
+                    &mut sd_enc,
+                    &sd_scene,
+                    engine_gpu_3d::SharedDepthTarget3d {
+                        color: sd_color,
+                        lamp_share: Some(sd_share),
+                        depth_stencil: sd_ds,
+                        target_size_px: [66, 38],
+                        viewport_rect_px: None,
+                        scissor_rect_px: None,
+                        clear_color: Some(engine_gpu::ClearColor::BLACK),
+                        clear_depth: Some(1.0),
+                    },
+                    engine_gpu_3d::SharedDepthPhase3d::OpaqueAndMask,
+                )
+                .map_err(|e| format!("encode_oblique_shared_depth(OpaqueAndMask): {e}"))?;
+            let tr_st = renderer
+                .encode_oblique_shared_depth(
+                    &mut gpu,
+                    &mut sd_enc,
+                    &sd_scene,
+                    engine_gpu_3d::SharedDepthTarget3d {
+                        color: sd_color,
+                        lamp_share: Some(sd_share),
+                        depth_stencil: sd_ds,
+                        target_size_px: [66, 38],
+                        viewport_rect_px: None,
+                        scissor_rect_px: None,
+                        clear_color: None,
+                        clear_depth: None,
+                    },
+                    engine_gpu_3d::SharedDepthPhase3d::Transparent,
+                )
+                .map_err(|e| format!("encode_oblique_shared_depth(Transparent): {e}"))?;
+            gpu.try_submit(sd_enc)
+                .map_err(|e| format!("submit(shared_depth): {e}"))?;
+            if op_st.forward_draws == 0 || tr_st.shadow_draws != 0 {
+                return Err(format!(
+                    "Slice 44 shared_depth stats mismatch: op={op_st:?}, tr={tr_st:?}"
+                ));
+            }
+            gpu.destroy_texture(sd_ds)
+                .map_err(|e| format!("destroy sd_ds: {e}"))?;
+            gpu.destroy_texture(sd_share)
+                .map_err(|e| format!("destroy sd_share: {e}"))?;
+            gpu.destroy_texture(sd_color)
+                .map_err(|e| format!("destroy sd_color: {e}"))?;
         }
         let _ = canvas.set_attribute("data-patina-3d-bridge", "verified");
 

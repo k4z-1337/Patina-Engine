@@ -120,18 +120,38 @@ impl From<ParticlePool2dWire> for ParticlePool2d {
     fn from(wire: ParticlePool2dWire) -> Self {
         let capped_max = wire.max_particles.min(MAX_PARTICLES_2D);
         let cap_usize = usize::try_from(capped_max).unwrap_or(64);
-        let particles: Vec<Particle2d> = wire
-            .particles
-            .into_iter()
-            .filter(|p| {
-                p.pos_px[0].is_finite()
-                    && p.pos_px[1].is_finite()
-                    && p.vel_px[0].is_finite()
-                    && p.vel_px[1].is_finite()
-                    && p.rotation_rad.is_finite()
-            })
-            .take(cap_usize)
-            .collect();
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut max_seen_id = 0_u64;
+        let mut particles = Vec::with_capacity(wire.particles.len().min(cap_usize));
+        let mut pos_exact_px = Vec::with_capacity(wire.particles.len().min(cap_usize));
+        for mut p in wire.particles {
+            if particles.len() >= cap_usize {
+                break;
+            }
+            if !p.pos_px[0].is_finite()
+                || !p.pos_px[1].is_finite()
+                || !p.vel_px[0].is_finite()
+                || !p.vel_px[1].is_finite()
+                || !p.rotation_rad.is_finite()
+                || p.max_ticks == 0
+                || p.age_ticks >= p.max_ticks
+                || !seen_ids.insert(p.id)
+            {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                p.rotation_rad = f64::from(p.rotation_rad).rem_euclid(std::f64::consts::TAU) as f32;
+            }
+            max_seen_id = max_seen_id.max(p.id);
+            pos_exact_px.push([f64::from(p.pos_px[0]), f64::from(p.pos_px[1])]);
+            particles.push(p);
+        }
+        let min_next = if seen_ids.is_empty() {
+            1
+        } else {
+            max_seen_id.saturating_add(1)
+        };
         Self {
             config: wire.config,
             max_particles: capped_max,
@@ -140,14 +160,15 @@ impl From<ParticlePool2dWire> for ParticlePool2d {
             } else {
                 wire.rng_state
             },
-            next_id: wire.next_id.max(1),
+            next_id: wire.next_id.max(min_next),
             particles,
+            pos_exact_px,
         }
     }
 }
 
 /// Deterministic fixed-tick 2D particle pool with bounded capacity and `u64` Xorshift64* PRNG.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "ParticlePool2dWire")]
 pub struct ParticlePool2d {
     /// Emitter physics & visual configuration.
@@ -157,6 +178,18 @@ pub struct ParticlePool2d {
     rng_state: u64,
     next_id: u64,
     particles: Vec<Particle2d>,
+    #[serde(skip)]
+    pos_exact_px: Vec<[f64; 2]>,
+}
+
+impl PartialEq for ParticlePool2d {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self.max_particles == other.max_particles
+            && self.rng_state == other.rng_state
+            && self.next_id == other.next_id
+            && self.particles == other.particles
+    }
 }
 
 impl ParticlePool2d {
@@ -175,6 +208,7 @@ impl ParticlePool2d {
             },
             next_id: 1,
             particles: Vec::with_capacity(cap),
+            pos_exact_px: Vec::with_capacity(cap),
         }
     }
 
@@ -231,10 +265,26 @@ impl ParticlePool2d {
             let rot = self.next_unit_f32() * std::f32::consts::TAU;
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
-            let px = finite_or_2d(ox + jx, ox);
-            let py = finite_or_2d(oy + jy, oy);
+            let px_d = f64::from(ox) + f64::from(jx);
+            let py_d = f64::from(oy) + f64::from(jy);
+            #[allow(clippy::cast_possible_truncation)]
+            let px = finite_or_2d(px_d as f32, ox);
+            #[allow(clippy::cast_possible_truncation)]
+            let py = finite_or_2d(py_d as f32, oy);
             let svx = finite_or_2d(vx, bvx);
             let svy = finite_or_2d(vy, bvy);
+            self.pos_exact_px.push([
+                if px_d.is_finite() {
+                    px_d
+                } else {
+                    f64::from(px)
+                },
+                if py_d.is_finite() {
+                    py_d
+                } else {
+                    f64::from(py)
+                },
+            ]);
             self.particles.push(Particle2d {
                 pos_px: [px, py],
                 vel_px: [svx, svy],
@@ -253,22 +303,60 @@ impl ParticlePool2d {
         let drag = finite_clamp_2d(self.config.drag_per_tick, 0.0, 1.0, 1.0);
         let spin = finite_or_2d(self.config.spin_rad_per_tick, 0.0);
 
-        self.particles.retain_mut(|p| {
+        if self.pos_exact_px.len() != self.particles.len() {
+            self.pos_exact_px = self
+                .particles
+                .iter()
+                .map(|p| [f64::from(p.pos_px[0]), f64::from(p.pos_px[1])])
+                .collect();
+        }
+        let mut write = 0usize;
+        for read in 0..self.particles.len() {
+            let mut p = self.particles[read];
+            let mut pos_d = self.pos_exact_px[read];
             p.age_ticks = p.age_ticks.saturating_add(1);
             if p.age_ticks >= p.max_ticks {
-                return false;
+                continue;
             }
             p.vel_px[0] = (p.vel_px[0] + gx) * drag;
             p.vel_px[1] = (p.vel_px[1] + gy) * drag;
-            p.pos_px[0] += p.vel_px[0];
-            p.pos_px[1] += p.vel_px[1];
-            p.rotation_rad += spin;
-            p.pos_px[0].is_finite()
+            for ((pos_f, vel_f), pd) in p.pos_px.iter_mut().zip(p.vel_px).zip(&mut pos_d) {
+                if pd.abs() <= 65_536.0 {
+                    let next_f = *pos_f + vel_f;
+                    *pos_f = next_f;
+                    *pd = f64::from(next_f);
+                } else {
+                    *pd += f64::from(vel_f);
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        *pos_f = pd.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+                    }
+                }
+            }
+            let next_rot_d = f64::from(p.rotation_rad) + f64::from(spin);
+            if next_rot_d.abs() <= 16.0 {
+                p.rotation_rad += spin;
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    p.rotation_rad = next_rot_d.rem_euclid(std::f64::consts::TAU) as f32;
+                }
+            }
+            if pos_d[0].is_finite()
+                && pos_d[1].is_finite()
+                && p.pos_px[0].is_finite()
                 && p.pos_px[1].is_finite()
                 && p.vel_px[0].is_finite()
                 && p.vel_px[1].is_finite()
                 && p.rotation_rad.is_finite()
-        });
+            {
+                self.particles[write] = p;
+                self.pos_exact_px[write] = pos_d;
+                write += 1;
+            }
+        }
+        self.particles.truncate(write);
+        self.pos_exact_px.truncate(write);
     }
 
     /// Number of currently active particles.

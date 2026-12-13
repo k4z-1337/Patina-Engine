@@ -266,6 +266,7 @@ impl Spline2d {
             return None;
         }
         let x_f64 = f64::from(x_px);
+        let mut best: Option<(f64, [f32; 2])> = None;
         for pair in samples.windows(2) {
             let a = pair[0];
             let b = pair[1];
@@ -287,14 +288,20 @@ impl Spline2d {
                 };
                 let y =
                     f64::from(a.pos_px[1]) + (f64::from(b.pos_px[1]) - f64::from(a.pos_px[1])) * t;
-                let n = normalize_or_f64(
+                let mut n = normalize_or_f64(
                     lerp_2d_f64(clean_pt_f64(a.normal), clean_pt_f64(b.normal), t),
                     [0.0, -1.0],
                 );
-                return Some((f64_to_finite_f32(y), n));
+                // Orient ground normal upward (-Y in Y-down 2D coordinates) even on right-to-left splines.
+                if n[1] > 0.0 {
+                    n = [-n[0], -n[1]];
+                }
+                if best.is_none_or(|(best_y, _)| y < best_y) {
+                    best = Some((y, n));
+                }
             }
         }
-        None
+        best.map(|(y, n)| (f64_to_finite_f32(y), n))
     }
 
     /// Extracts up to `max_segments` 2D raycast shadow occluders along the sampled spline polyline.
@@ -549,8 +556,14 @@ pub fn emit_spline_terrain_sprites(
         && style.fill_bottom_y_px.is_finite()
     {
         let span = max_x - min_x;
+        // Account for the `f32` ULP spacing at `max(|min_x|, |max_x|)` so `+100 km` terrain columns
+        // never snap onto an 8-px `f32` grid with narrower 2.5-px widths (leaving 5.5-px holes)!
+        let max_abs_x = f64_to_finite_f32(min_x.abs().max(max_x.abs()));
+        let x_ulp =
+            f64::from(f32::from_bits(max_abs_x.to_bits().saturating_add(1)) - max_abs_x).max(0.0);
         let col_w_f64 = f64::from(col_w).max(span / 4096.0);
         let col_w_eff = f64_to_finite_f32(col_w_f64).max(1.0);
+        let col_render_w = (f64::from(col_w_eff) + 0.5).max(x_ulp + 0.5);
         let mut col_idx = 0u64;
         while col_idx < 4096 {
             #[allow(clippy::cast_precision_loss)]
@@ -568,10 +581,7 @@ pub fn emit_spline_terrain_sprites(
                         texture: style.fill_texture,
                         normal_texture: None,
                         pos_px: [x, surf_y],
-                        size_px: [
-                            f64_to_finite_f32(f64::from(col_w_eff) + 0.5),
-                            f64_to_finite_f32(h),
-                        ],
+                        size_px: [f64_to_finite_f32(col_render_w), f64_to_finite_f32(h)],
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
                         tint: clean_fill_tint,
                         layer: style.layer,
@@ -597,6 +607,18 @@ pub fn emit_spline_terrain_sprites(
         }
     }
 
+    let cap_sort_y = {
+        let cand = clean_sort_y + 0.01;
+        if cand > clean_sort_y {
+            cand
+        } else if (0.0..f32::MAX).contains(&clean_sort_y) {
+            f32::from_bits(clean_sort_y.to_bits().saturating_add(1))
+        } else if clean_sort_y < 0.0 {
+            f32::from_bits(clean_sort_y.to_bits().saturating_sub(1))
+        } else {
+            clean_sort_y
+        }
+    };
     let cap_emitted = emit_spline_ribbon_sprites(
         samples,
         &SplineRibbonStyle2d {
@@ -606,7 +628,7 @@ pub fn emit_spline_terrain_sprites(
             tint: style.cap_tint,
             layer: style.layer,
             blend: BlendMode::AlphaBlend,
-            sort_y: clean_sort_y + 0.01,
+            sort_y: cap_sort_y,
         },
         stable_id_base.saturating_add(10_000),
         out,

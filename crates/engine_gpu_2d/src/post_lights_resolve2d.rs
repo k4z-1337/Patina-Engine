@@ -185,35 +185,43 @@ pub fn post_texel_to_pixel_2d(u: &PostViewUniform2d, t: [f32; 2]) -> [f32; 2] {
 /// Converts `SceneTarget` texel coordinate `t` into world pixels (`engine_render::post::post_texel_to_world` parity).
 #[must_use]
 pub fn post_texel_to_world_2d(u: &PostViewUniform2d, t: [f32; 2]) -> [f32; 2] {
-    let z = u.safe_zoom();
+    let z = f64::from(u.safe_zoom());
     let ox = if u.scene_origin[0].is_finite() {
-        u.scene_origin[0]
+        f64::from(u.scene_origin[0])
     } else {
         0.0
     };
     let oy = if u.scene_origin[1].is_finite() {
-        u.scene_origin[1]
+        f64::from(u.scene_origin[1])
     } else {
         0.0
     };
-    [(ox + t[0]) / z, (oy + t[1]) / z]
+    #[allow(clippy::cast_possible_truncation)]
+    [
+        ((ox + f64::from(t[0])) / z) as f32,
+        ((oy + f64::from(t[1])) / z) as f32,
+    ]
 }
 
 /// Converts world pixel coordinate `w` into `SceneTarget` texel coordinates (`engine_render::post::post_world_to_texel` parity).
 #[must_use]
 pub fn post_world_to_texel_2d(u: &PostViewUniform2d, w: [f32; 2]) -> [f32; 2] {
-    let z = u.safe_zoom();
+    let z = f64::from(u.safe_zoom());
     let ox = if u.scene_origin[0].is_finite() {
-        u.scene_origin[0]
+        f64::from(u.scene_origin[0])
     } else {
         0.0
     };
     let oy = if u.scene_origin[1].is_finite() {
-        u.scene_origin[1]
+        f64::from(u.scene_origin[1])
     } else {
         0.0
     };
-    [w[0] * z - ox, w[1] * z - oy]
+    #[allow(clippy::cast_possible_truncation)]
+    [
+        (f64::from(w[0]) * z - ox) as f32,
+        (f64::from(w[1]) * z - oy) as f32,
+    ]
 }
 
 /// `[min, max)` in output surface pixels of `aperture ∩ output` (`engine_render::post::post_visible_rect` parity).
@@ -254,23 +262,26 @@ pub fn post_is_visible_2d(u: &PostViewUniform2d, p: [i32; 2]) -> bool {
 #[must_use]
 pub fn post_logical_px_from_edge_2d(u: &PostViewUniform2d, p: [i32; 2]) -> f32 {
     let (lo, hi_excl) = post_visible_rect_2d(u);
-    let hi = [hi_excl[0] - 1, hi_excl[1] - 1];
-    let dx = (p[0] - lo[0]).min(hi[0] - p[0]);
-    let dy = (p[1] - lo[1]).min(hi[1] - p[1]);
+    let hi_x = i64::from(hi_excl[0]) - 1;
+    let hi_y = i64::from(hi_excl[1]) - 1;
+    let px = i64::from(p[0]);
+    let py = i64::from(p[1]);
+    let dx = (px - i64::from(lo[0])).min(hi_x - px);
+    let dy = (py - i64::from(lo[1])).min(hi_y - py);
     let px_lx = if u.px_per_logical[0].is_finite() && u.px_per_logical[0] > 1e-4 {
-        u.px_per_logical[0]
+        f64::from(u.px_per_logical[0])
     } else {
         1.0
     };
     let px_ly = if u.px_per_logical[1].is_finite() && u.px_per_logical[1] > 1e-4 {
-        u.px_per_logical[1]
+        f64::from(u.px_per_logical[1])
     } else {
         1.0
     };
-    #[allow(clippy::cast_precision_loss)]
-    let lx = ((dx as f32) / px_lx).floor();
-    #[allow(clippy::cast_precision_loss)]
-    let ly = ((dy as f32) / px_ly).floor();
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let lx = ((dx as f64) / px_lx).floor() as f32;
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let ly = ((dy as f64) / px_ly).floor() as f32;
     lx.min(ly)
 }
 
@@ -330,7 +341,7 @@ pub fn build_post_light_instances_2d(
     if !global_intensity.is_finite() || global_intensity <= 0.0 {
         return;
     }
-    let z = view.safe_zoom();
+    let z = f64::from(view.safe_zoom());
     let sw = if view.scene_size[0].is_finite() {
         view.scene_size[0].max(0.0)
     } else {
@@ -341,8 +352,21 @@ pub fn build_post_light_instances_2d(
     } else {
         0.0
     };
-    let w_min = post_texel_to_world_2d(view, [0.0, 0.0]);
-    let w_max = post_texel_to_world_2d(view, [sw + 2.0, sh + 2.0]);
+    let ox_d = if view.scene_origin[0].is_finite() {
+        f64::from(view.scene_origin[0])
+    } else {
+        0.0
+    };
+    let oy_d = if view.scene_origin[1].is_finite() {
+        f64::from(view.scene_origin[1])
+    } else {
+        0.0
+    };
+    let w_min = [ox_d / z, oy_d / z];
+    let w_max = [
+        (ox_d + f64::from(sw) + 2.0) / z,
+        (oy_d + f64::from(sh) + 2.0) / z,
+    ];
     let min_x = w_min[0].min(w_max[0]);
     let max_x = w_min[0].max(w_max[0]);
     let min_y = w_min[1].min(w_max[1]);
@@ -359,13 +383,20 @@ pub fn build_post_light_instances_2d(
         {
             continue;
         }
-        let cx = (l.position[0] * z + 0.5).floor() / z;
-        let cy = (l.position[1] * z + 0.5).floor() / z;
-        let reach = l.radius + 1.0 / z;
-        if cx + reach <= min_x || cx - reach >= max_x || cy + reach <= min_y || cy - reach >= max_y
+        let cx_d = (f64::from(l.position[0]) * z + 0.5).floor() / z;
+        let cy_d = (f64::from(l.position[1]) * z + 0.5).floor() / z;
+        let reach_d = f64::from(l.radius) + 1.0 / z;
+        if cx_d + reach_d <= min_x
+            || cx_d - reach_d >= max_x
+            || cy_d + reach_d <= min_y
+            || cy_d - reach_d >= max_y
         {
             continue;
         }
+        #[allow(clippy::cast_possible_truncation)]
+        let cx = cx_d as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let cy = cy_d as f32;
         #[allow(clippy::cast_precision_loss)]
         let bands_f = l.bands.clamp(1, 4096) as f32;
         let clean_c = l
@@ -412,13 +443,24 @@ pub fn post_lights_cpu_2d(
     if lo[0] >= hi[0] || lo[1] >= hi[1] {
         return;
     }
-    let z = view.safe_zoom();
+    let z = f64::from(view.safe_zoom());
+    let ox_d = if view.scene_origin[0].is_finite() {
+        f64::from(view.scene_origin[0])
+    } else {
+        0.0
+    };
+    let oy_d = if view.scene_origin[1].is_finite() {
+        f64::from(view.scene_origin[1])
+    } else {
+        0.0
+    };
 
     for py in lo[1]..hi[1] {
         for px in lo[0]..hi[0] {
             let st = post_scene_texel_2d(view, [px, py]);
-            let art_world =
-                post_texel_to_world_2d(view, [st[0].floor() + 0.5, st[1].floor() + 0.5]);
+            let art_texel_x = f64::from(st[0].floor()) + 0.5;
+            let art_texel_y = f64::from(st[1].floor()) + 0.5;
+            let art_world_d = [(ox_d + art_texel_x) / z, (oy_d + art_texel_y) / z];
             let idx = usize::try_from(
                 (u64::try_from(py).unwrap_or(0) * u64::from(surface_size[0])
                     + u64::try_from(px).unwrap_or(0))
@@ -433,16 +475,22 @@ pub fn post_lights_cpu_2d(
                 {
                     continue;
                 }
-                // Match quad rasterization bounds `center ± (radius + 1 / zoom)` in pixel space.
-                let reach = inst.radius + 1.0 / z;
-                let p_min = post_texel_to_pixel_2d(
-                    view,
-                    post_world_to_texel_2d(view, [inst.center[0] - reach, inst.center[1] - reach]),
-                );
-                let p_max = post_texel_to_pixel_2d(
-                    view,
-                    post_world_to_texel_2d(view, [inst.center[0] + reach, inst.center[1] + reach]),
-                );
+                // Match quad rasterization bounds `center ± (radius + 1 / zoom)` in `f64` camera-relative texel space.
+                let reach_d = f64::from(inst.radius) + 1.0 / z;
+                let cx_d = f64::from(inst.center[0]);
+                let cy_d = f64::from(inst.center[1]);
+                #[allow(clippy::cast_possible_truncation)]
+                let t_min = [
+                    ((cx_d - reach_d) * z - ox_d) as f32,
+                    ((cy_d - reach_d) * z - oy_d) as f32,
+                ];
+                #[allow(clippy::cast_possible_truncation)]
+                let t_max = [
+                    ((cx_d + reach_d) * z - ox_d) as f32,
+                    ((cy_d + reach_d) * z - oy_d) as f32,
+                ];
+                let p_min = post_texel_to_pixel_2d(view, t_min);
+                let p_max = post_texel_to_pixel_2d(view, t_max);
                 #[allow(clippy::cast_precision_loss)]
                 let fpx = px as f32 + 0.5;
                 #[allow(clippy::cast_precision_loss)]
@@ -450,9 +498,10 @@ pub fn post_lights_cpu_2d(
                 if fpx < p_min[0] || fpx >= p_max[0] || fpy < p_min[1] || fpy >= p_max[1] {
                     continue;
                 }
-                let dx = art_world[0] - inst.center[0];
-                let dy = art_world[1] - inst.center[1];
-                let dist = (dx * dx + dy * dy).sqrt();
+                let dx_d = art_world_d[0] - cx_d;
+                let dy_d = art_world_d[1] - cy_d;
+                #[allow(clippy::cast_possible_truncation)]
+                let dist = dx_d.hypot(dy_d) as f32;
                 let t = (1.0 - dist / inst.radius.max(1e-4)).clamp(0.0, 1.0);
                 let b = if inst.bands.is_finite() {
                     inst.bands.max(1.0)
@@ -1051,8 +1100,16 @@ pub fn post_resolve_cpu_with_zoom_2d(
                     } else {
                         0.0
                     };
-                    let lx = (s[0] + b_off_x) / dens;
-                    let ly = (s[1] + b_off_y) / dens;
+                    let native_bloom_space =
+                        resolve.bloom_params[2].is_finite() && resolve.bloom_params[2] > 0.5;
+                    let s_bloom = if native_bloom_space {
+                        #[allow(clippy::cast_precision_loss)]
+                        [p_i[0] as f32 + 0.5, p_i[1] as f32 + 0.5]
+                    } else {
+                        s
+                    };
+                    let lx = (s_bloom[0] + b_off_x) / dens;
+                    let ly = (s_bloom[1] + b_off_y) / dens;
                     let g = bloom_sample_cpu_2d(glow, l0_sz, [lx, ly]);
                     let gain = if resolve.bloom_params[1].is_finite() {
                         resolve.bloom_params[1].max(0.0)
@@ -1251,7 +1308,8 @@ fn fs_post_resolve(in: VsOut) -> @location(0) vec4<f32> {
         if (resolve.flags.y != 0u) {
             let dens = max(resolve.bloom_params.x, 1.0);
             let l0_sz = max(resolve.bloom_l0.xy, vec2<f32>(1.0));
-            let l = (s + resolve.bloom_l0.zw) / dens;
+            let s_bloom = select(s, vec2<f32>(p) + vec2<f32>(0.5), resolve.bloom_params.z > 0.5);
+            let l = (s_bloom + resolve.bloom_l0.zw) / dens;
             let glow = textureSampleLevel(bloom_glow, bloom_linear, l / l0_sz, 0.0).rgb;
             c = min(c + glow * max(resolve.bloom_params.y, 0.0), vec3<f32>(1.0));
         }

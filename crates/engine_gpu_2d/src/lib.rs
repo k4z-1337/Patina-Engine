@@ -170,6 +170,7 @@ pub use lit_pass2d::{
     LIT_WORLD_PALETTE_2D_WGSL, LIT_WORLD_RGBA_2D_WGSL, LightReference2d, Lit2dPass, LitFrame2d,
     LitMaterialInstance2d, LitPassStats2d, LitQuadInstance2d, LitSpriteInput2d,
     LitSpriteMaskInput2d, LitViewUniform2d, MAX_LIT_INSTANCES_2D, MAX_LIT_MATERIAL_WORDS_2D,
+    ObliqueSharedDepthContext2d, ObliqueSharedDepthEncodeFn2d, ObliqueSharedDepthStage2d,
     RigUniform2d, SkyLight2d,
 };
 pub use look_passes2d::{
