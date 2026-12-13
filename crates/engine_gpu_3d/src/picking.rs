@@ -33,11 +33,26 @@ pub struct Ray3d {
     pub direction: [f32; 3],
 }
 
+#[inline]
+fn normalize_vec3_f64_or_picking(raw: [f32; 3], fallback: Vec3) -> Vec3 {
+    if !raw.iter().all(|c| c.is_finite()) {
+        return fallback;
+    }
+    let dv = glam::DVec3::new(f64::from(raw[0]), f64::from(raw[1]), f64::from(raw[2]));
+    let len = dv.length();
+    if !len.is_finite() || len <= 1e-12 {
+        return fallback;
+    }
+    let dn = dv / len;
+    #[allow(clippy::cast_possible_truncation)]
+    Vec3::new(dn.x as f32, dn.y as f32, dn.z as f32)
+}
+
 impl Ray3d {
     /// Constructs a [`Ray3d`] and normalizes `direction` (falling back to `-Z` if degenerate).
     #[must_use]
     pub fn new(origin_world: [f64; 3], direction: [f32; 3]) -> Self {
-        let dir = Vec3::from_array(direction).normalize_or(Vec3::NEG_Z);
+        let dir = normalize_vec3_f64_or_picking(direction, Vec3::NEG_Z);
         Self {
             origin_world,
             direction: dir.to_array(),
@@ -59,7 +74,7 @@ impl Ray3d {
     pub fn to_camera_relative(&self, camera: &Camera3d) -> (Vec3, Vec3) {
         (
             camera.relative_position(self.origin_world),
-            Vec3::from_array(self.direction).normalize_or(Vec3::NEG_Z),
+            normalize_vec3_f64_or_picking(self.direction, Vec3::NEG_Z),
         )
     }
 }
@@ -494,41 +509,52 @@ pub fn ray_intersect_sphere(
     {
         return None;
     }
-    let r = radius;
-    let dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
-    // Subtract in f64 before narrowing to f32 for bit-exact +100 km invariance.
-    let oc = Vec3::new(
-        f64_to_f32_camera_rel(ray.origin_world[0] - center_world[0]),
-        f64_to_f32_camera_rel(ray.origin_world[1] - center_world[1]),
-        f64_to_f32_camera_rel(ray.origin_world[2] - center_world[2]),
+    let dir = normalize_vec3_f64_or_picking(ray.direction, Vec3::NEG_Z);
+    let dir_d = glam::DVec3::new(f64::from(dir.x), f64::from(dir.y), f64::from(dir.z)).normalize();
+    // Hearn-Baker orthogonal projection in `f64` eliminates `b^2 - c` catastrophic cancellation
+    // when `|origin - center| >> radius` (e.g., 32 km..100 km) while staying bit-identical across shifts.
+    let oc_d = glam::DVec3::new(
+        ray.origin_world[0] - center_world[0],
+        ray.origin_world[1] - center_world[1],
+        ray.origin_world[2] - center_world[2],
     );
-    let b = oc.dot(dir);
-    let c = oc.length_squared() - r * r;
-    let disc = b * b - c;
-    if disc < 0.0 {
+    let r_d = f64::from(radius);
+    let b = oc_d.dot(dir_d);
+    let perp_d = oc_d - dir_d * b;
+    let disc = r_d * r_d - perp_d.length_squared();
+    if !disc.is_finite() || disc < 0.0 {
         return None;
     }
     let sqrt_d = disc.sqrt();
     let t_near = -b - sqrt_d;
     let t_far = -b + sqrt_d;
-    let (t, back_face) = if t_near >= 0.0 {
+    let (t_d, back_face) = if t_near >= 0.0 {
         (t_near, false)
     } else if t_far >= 0.0 {
         (t_far, true)
     } else {
         return None;
     };
-    if t > max_distance {
+    if !t_d.is_finite() || t_d > f64::from(max_distance) {
         return None;
     }
-    let rel_hit = oc + dir * t;
-    let mut normal = rel_hit.normalize_or(-dir);
+    #[allow(clippy::cast_possible_truncation)]
+    let t = t_d as f32;
+    let rel_hit_d = oc_d + dir_d * t_d;
+    let hit_len = rel_hit_d.length();
+    let mut normal = if hit_len.is_finite() && hit_len > 1e-12 {
+        let nd = rel_hit_d / hit_len;
+        #[allow(clippy::cast_possible_truncation)]
+        Vec3::new(nd.x as f32, nd.y as f32, nd.z as f32)
+    } else {
+        -dir
+    };
     if back_face {
         normal = -normal;
     }
     Some(RayHit3d {
         distance: t,
-        point_world: ray.point_at(f64::from(t)),
+        point_world: ray.point_at(t_d),
         normal_world: normal.to_array(),
         triangle_index: ANALYTIC_TRIANGLE_INDEX,
         barycentric: [0.0, 0.0],
@@ -554,8 +580,8 @@ pub fn ray_intersect_plane(
     {
         return None;
     }
-    let dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
-    let n = Vec3::from_array(plane_normal).normalize_or(Vec3::Y);
+    let dir = normalize_vec3_f64_or_picking(ray.direction, Vec3::NEG_Z);
+    let n = normalize_vec3_f64_or_picking(plane_normal, Vec3::Y);
     let denom = dir.dot(n);
     if denom.abs() < 1e-7 {
         return None;
@@ -723,7 +749,7 @@ pub fn ray_intersect_mesh_rot_scale(
     {
         return None;
     }
-    let world_dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
+    let world_dir = normalize_vec3_f64_or_picking(ray.direction, Vec3::NEG_Z);
     // Subtract ray origin and object position in f64 before entering local f32 space.
     let rel_origin = Vec3::new(
         f64_to_f32_camera_rel(ray.origin_world[0] - position_world[0]),

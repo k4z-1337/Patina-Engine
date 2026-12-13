@@ -214,15 +214,20 @@ impl PackedAtlas2d {
             mix(&r.w.to_le_bytes());
             mix(&r.h.to_le_bytes());
         }
+        mix(&u64::try_from(self.names.len()).unwrap_or(0).to_le_bytes());
+        for (name, &idx) in &self.names {
+            mix(&u64::try_from(name.len()).unwrap_or(0).to_le_bytes());
+            mix(name.as_bytes());
+            mix(&idx.to_le_bytes());
+        }
         mix(&self.rgba8);
         h
     }
 }
 
-fn next_pow2_clamped(v: u32, max_v: u32) -> u32 {
-    let clamped = v.max(1).min(max_v);
-    let pow2 = clamped.checked_next_power_of_two().unwrap_or(max_v);
-    pow2.min(max_v)
+fn next_pow2_within(v: u32, max_v: u32) -> Option<u32> {
+    let pow2 = v.max(1).checked_next_power_of_two()?;
+    (pow2 <= max_v).then_some(pow2)
 }
 
 /// Deterministically packs `inputs` into a single edge-extruded RGBA8 sprite atlas.
@@ -335,12 +340,24 @@ pub fn pack_sprite_atlas(
     }
 
     let atlas_w = if config.power_of_two {
-        next_pow2_clamped(used_w, max_w)
+        next_pow2_within(used_w, max_w).ok_or_else(|| AtlasError::DoesNotFit {
+            name: "atlas_power_of_two_width".to_owned(),
+            width: used_w,
+            height: used_h,
+            max_width: max_w,
+            max_height: max_h,
+        })?
     } else {
         used_w.max(1)
     };
     let atlas_h = if config.power_of_two {
-        next_pow2_clamped(used_h, max_h)
+        next_pow2_within(used_h, max_h).ok_or_else(|| AtlasError::DoesNotFit {
+            name: "atlas_power_of_two_height".to_owned(),
+            width: used_w,
+            height: used_h,
+            max_width: max_w,
+            max_height: max_h,
+        })?
     } else {
         used_h.max(1)
     };

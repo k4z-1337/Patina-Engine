@@ -30,6 +30,7 @@ pub mod material2d;
 pub mod mesh2d;
 pub mod oblique;
 pub mod particles;
+pub mod post_lights_resolve2d;
 pub mod postfx;
 pub mod psd;
 pub mod renderer;
@@ -158,6 +159,14 @@ pub use oblique::{
     ObliqueSprite2d, ObliqueVertex2d, rasterize_oblique_scene_cpu_2d,
 };
 pub use particles::{MAX_PARTICLES_2D, Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
+pub use post_lights_resolve2d::{
+    ExtractedPostLight2d, FOG_FLAT_2D, FOG_NOISE_2D, FOG_OFF_2D, LightInstance2d,
+    MAX_POST_LIGHTS_2D, POST_LIGHTS_2D_WGSL, POST_RESOLVE_2D_WGSL, PostLights2dPass,
+    PostResolve2dPass, PostResolveUniform2d, PostViewUniform2d, build_post_light_instances_2d,
+    post_is_visible_2d, post_light_band_2d, post_lights_cpu_2d, post_logical_px_from_edge_2d,
+    post_pixel_to_texel_2d, post_resolve_cpu_2d, post_scene_texel_2d, post_texel_to_pixel_2d,
+    post_texel_to_world_2d, post_visible_rect_2d, post_world_to_texel_2d,
+};
 pub use postfx::{
     COLOR_LUT_DIM_2D, COLOR_LUT_STRIP_BYTES_2D, COLOR_LUT_STRIP_HEIGHT_2D,
     COLOR_LUT_STRIP_WIDTH_2D, ColorLut2d, ColorLutError2d, ColorLutPreset2d, GpuBloom2dUniform,

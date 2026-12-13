@@ -11956,3 +11956,331 @@ fn live_2d_post_contact_shadows_and_ground_focus_dof_gpu_cpu_parity() {
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D PostLights + fused PostResolve + 18-mode Aseprite proof"
+)]
+fn live_2d_post_lights_and_fused_post_resolve_gpu_cpu_parity_and_aseprite_18_modes() {
+    use engine_gpu::{TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        ExtractedPostLight2d, FOG_NOISE_2D, PostResolveUniform2d, PostViewUniform2d,
+        build_post_light_instances_2d, fog_noise_value_2d, post_lights_cpu_2d, post_resolve_cpu_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            clear_rgba8: [18, 22, 30, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    assert!(!renderer.has_post_lights_gpu_resources());
+    assert!(!renderer.has_post_resolve_gpu_resources());
+
+    // 1. Verify all 18 W3C/Aseprite blend modes round-trip through `.aseprite` binary & composite cleanly!
+    let all_modes = [
+        AseBlendMode::Normal,
+        AseBlendMode::Multiply,
+        AseBlendMode::Screen,
+        AseBlendMode::Overlay,
+        AseBlendMode::Darken,
+        AseBlendMode::Lighten,
+        AseBlendMode::ColorDodge,
+        AseBlendMode::ColorBurn,
+        AseBlendMode::HardLight,
+        AseBlendMode::SoftLight,
+        AseBlendMode::Difference,
+        AseBlendMode::Exclusion,
+        AseBlendMode::Hue,
+        AseBlendMode::Saturation,
+        AseBlendMode::Color,
+        AseBlendMode::Luminosity,
+        AseBlendMode::Addition,
+        AseBlendMode::Subtract,
+        AseBlendMode::Divide,
+    ];
+    for mode in all_modes {
+        let doc = AsepriteDoc2d {
+            width: 2,
+            height: 2,
+            color_depth: AseColorDepth::Rgba32,
+            transparent_index: 0,
+            palette: Vec::new(),
+            layers: vec![
+                AseLayer2d {
+                    index: 0,
+                    name: "back".to_owned(),
+                    visible: true,
+                    is_group: false,
+                    blend_mode: AseBlendMode::Normal,
+                    opacity: 255,
+                },
+                AseLayer2d {
+                    index: 1,
+                    name: "front".to_owned(),
+                    visible: true,
+                    is_group: false,
+                    blend_mode: mode,
+                    opacity: 200,
+                },
+            ],
+            frames: vec![AseFrame2d {
+                duration_ms: 100,
+                cels: vec![
+                    AseCel2d {
+                        layer_index: 0,
+                        x: 0,
+                        y: 0,
+                        opacity: 255,
+                        z_index: 0,
+                        width: 2,
+                        height: 2,
+                        rgba8: [120_u8, 80, 180, 255].repeat(4),
+                    },
+                    AseCel2d {
+                        layer_index: 1,
+                        x: 0,
+                        y: 0,
+                        opacity: 255,
+                        z_index: 0,
+                        width: 2,
+                        height: 2,
+                        rgba8: [220_u8, 160, 60, 255].repeat(4),
+                    },
+                ],
+            }],
+            tags: Vec::new(),
+            slices: Vec::new(),
+        };
+        let bytes = encode_aseprite(&doc, true);
+        let parsed = parse_aseprite(&bytes).unwrap();
+        assert_eq!(parsed.layers[1].blend_mode, mode);
+        let comp = parsed.composite_frame(0).unwrap();
+        assert_eq!(comp.len(), 16);
+        assert_eq!(comp[3], 255);
+    }
+
+    // 2. Native-resolution `64x64` `PostTarget` (`2x` integer upscale of a `32x24` scene inside
+    //    letterboxed aperture `dst_origin = [0, 8], dst_size = [64, 48]`, top/bottom 8px bars `[6, 8, 12, 255]`).
+    let post_target = gpu
+        .create_texture(&TextureDesc {
+            label: "s30_post_target_64x64".to_owned(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_DST
+                | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let mut initial_post = vec![0_u8; 64 * 64 * 4];
+    for y in 0..64_u32 {
+        for x in 0..64_u32 {
+            let i = usize::try_from((y * 64 + x) * 4).unwrap();
+            if !(8..56).contains(&y) {
+                initial_post[i..i + 4].copy_from_slice(&[6, 8, 12, 255]);
+            } else {
+                initial_post[i..i + 4].copy_from_slice(&[36, 48, 64, 255]);
+            }
+        }
+    }
+    gpu.write_texture_2d(post_target, &initial_post).unwrap();
+
+    let view = PostViewUniform2d {
+        surface_size: [64.0, 64.0],
+        px_per_logical: [2.0, 2.0],
+        dst_origin: [0, 8],
+        dst_size: [64, 48],
+        shift: [0, 0],
+        texel_upscale: 2,
+        zoom: 1.0,
+        scene_origin: [0.0, 0.0],
+        sub_texel_frac: [0.0, 0.0],
+        scene_size: [32.0, 24.0],
+        _pad: [0.0; 2],
+        globals: [0.0; 4],
+    };
+
+    // Empty lights must allocate 0 GPU resources!
+    assert_eq!(
+        renderer
+            .apply_post_lights_2d(&mut gpu, post_target, &view, &[])
+            .unwrap(),
+        0
+    );
+    assert!(!renderer.has_post_lights_gpu_resources());
+
+    let extracted = [
+        ExtractedPostLight2d {
+            position: [12.3, 12.7],
+            radius: 10.0,
+            bands: 4,
+            color: [0.85, 0.55, 0.20],
+        },
+        ExtractedPostLight2d {
+            position: [24.1, 14.2],
+            radius: 8.0,
+            bands: 3,
+            color: [0.20, 0.65, 0.90],
+        },
+        ExtractedPostLight2d {
+            position: [200.0, 200.0],
+            radius: 10.0,
+            bands: 4,
+            color: [1.0, 0.0, 1.0],
+        },
+    ];
+    let mut instances = Vec::new();
+    build_post_light_instances_2d(&extracted, 0.8, &view, &mut instances);
+    assert_eq!(instances.len(), 2, "off-screen light must be culled");
+
+    let drawn = renderer
+        .apply_post_lights_2d(&mut gpu, post_target, &view, &instances)
+        .unwrap();
+    assert_eq!(drawn, 2);
+    assert!(renderer.has_post_lights_gpu_resources());
+
+    let gpu_lit = gpu.readback_rgba8(post_target).unwrap();
+    let mut cpu_lit = initial_post.clone();
+    post_lights_cpu_2d(&mut cpu_lit, [64, 64], &view, &instances);
+
+    let max_light_diff = gpu_lit
+        .iter()
+        .zip(cpu_lit.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_light_diff <= 1,
+        "PostLights2dPass GPU vs CPU parity failed: max_diff={max_light_diff}"
+    );
+    // Top letterbox bar `(x=16, y=2)` must stay 0-LSB untouched `[6, 8, 12, 255]`!
+    let bar_i = (2 * 64 + 16) * 4;
+    assert_eq!(&gpu_lit[bar_i..bar_i + 4], &[6, 8, 12, 255]);
+    // 2x2 physical pixels covering the same art texel `(x=24..=25, y=32..=33)` must have IDENTICAL RGB!
+    let p00 = (32 * 64 + 24) * 4;
+    let p11 = (33 * 64 + 25) * 4;
+    assert_eq!(&gpu_lit[p00..p00 + 3], &gpu_lit[p11..p11 + 3]);
+
+    // 3. Fused `PostResolve2dPass`: bloom `L0` + tileable 2D drifting noise fog + edge vignette onto `output_tex`!
+    let l0_sz = [18_u32, 14];
+    let mut glow_l0 = vec![[0.0_f32; 3]; 18 * 14];
+    let mut glow_rgba8 = vec![0_u8; 18 * 14 * 4];
+    for y in 0..14_u32 {
+        for x in 0..18_u32 {
+            let idx = usize::try_from(y * 18 + x).unwrap();
+            let dx = f32::from(i16::try_from(x).unwrap() - 7);
+            let dy = f32::from(i16::try_from(y).unwrap() - 6);
+            let g = (1.0 - (dx * dx + dy * dy).sqrt() / 6.0).clamp(0.0, 1.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let gb = (g * 200.0).round() as u8;
+            glow_l0[idx] = [f32::from(gb) / 255.0, f32::from(gb / 2) / 255.0, 0.0];
+            glow_rgba8[idx * 4..idx * 4 + 4].copy_from_slice(&[gb, gb / 2, 0, 255]);
+        }
+    }
+    let bloom_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s30_bloom_l0_18x14".to_owned(),
+            width: l0_sz[0],
+            height: l0_sz[1],
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(bloom_tex, &glow_rgba8).unwrap();
+
+    let (nw, nh, noise_rgba8) = fog_noise_value_2d(16, 4, 0x51ce_302d);
+    assert_eq!((nw, nh), (16, 16));
+    let noise_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s30_fog_noise_16x16".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(noise_tex, &noise_rgba8).unwrap();
+
+    let resolved_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s30_resolved_64x64".to_owned(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let resolve_u = PostResolveUniform2d {
+        flags: [0, 1, FOG_NOISE_2D, 1],
+        bloom_l0: [18.0, 14.0, 1.0, 1.0],
+        bloom_params: [1.0, 0.45, 0.0, 0.0],
+        fog_color_opacity: [0.72, 0.80, 0.90, 0.35],
+        fog_params: [3.0, -2.0, 4.0, 0.0],
+        vignette_color_opacity: [0.05, 0.04, 0.08, 0.50],
+        vignette_params: [6.0, 0.0, 0.0, 0.0],
+    };
+    renderer
+        .apply_post_resolve_2d(
+            &mut gpu,
+            post_target,
+            resolved_tex,
+            TextureFormat::Rgba8Unorm,
+            &view,
+            &resolve_u,
+            Some(bloom_tex),
+            Some(noise_tex),
+        )
+        .unwrap();
+    assert!(renderer.has_post_resolve_gpu_resources());
+
+    let gpu_resolved = gpu.readback_rgba8(resolved_tex).unwrap();
+    let cpu_resolved = post_resolve_cpu_2d(
+        &gpu_lit,
+        [64, 64],
+        &view,
+        &resolve_u,
+        Some((&glow_l0, l0_sz)),
+        Some((&noise_rgba8, [16, 16])),
+    );
+
+    let max_resolve_diff = gpu_resolved
+        .iter()
+        .zip(cpu_resolved.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_resolve_diff <= 2,
+        "PostResolve2dPass GPU vs CPU parity failed: max_diff={max_resolve_diff}"
+    );
+    // Letterbox bar `(x=16, y=2)` must STILL pass through 0-LSB untouched `[6, 8, 12, 255]`!
+    assert_eq!(&gpu_resolved[bar_i..bar_i + 4], &[6, 8, 12, 255]);
+
+    gpu.destroy_texture(resolved_tex).unwrap();
+    gpu.destroy_texture(noise_tex).unwrap();
+    gpu.destroy_texture(bloom_tex).unwrap();
+    gpu.destroy_texture(post_target).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}

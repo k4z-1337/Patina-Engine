@@ -235,24 +235,67 @@ impl PsdDocument2d {
     }
 
     /// Uploads all visible non-empty layers into `renderer` and returns ready-to-draw layer handles.
+    ///
+    /// Pre-validates slot capacity and layer dimensions/byte sizes before allocating, and rolls
+    /// back any registered textures if a mid-batch upload fails.
     pub fn upload_visible_layers(
         &self,
         renderer: &mut Renderer2d,
         gpu: &mut GpuDevice,
         label_prefix: &str,
     ) -> Result<Vec<UploadedPsdLayer2d>, GpuError> {
-        let mut out = Vec::new();
+        let mut visible_count = 0_u32;
         for (i, layer) in self.layers.iter().enumerate() {
             if !layer.visible || layer.width == 0 || layer.height == 0 || layer.rgba8.is_empty() {
                 continue;
             }
-            let slot = renderer.register_rgba8_texture(
+            let (_, expected_bytes) = engine_gpu::checked_texture_byte_size(
+                &format!("{label_prefix}_{i}_{}", layer.name),
+                layer.width,
+                layer.height,
+                4,
+            )?;
+            let actual_bytes = u64::try_from(layer.rgba8.len()).unwrap_or(u64::MAX);
+            if actual_bytes != expected_bytes {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "PsdLayer2d.rgba8",
+                    detail: format!(
+                        "layer `{}` expected {expected_bytes} RGBA8 bytes for {}x{}, got {actual_bytes}",
+                        layer.name, layer.width, layer.height
+                    ),
+                });
+            }
+            visible_count = visible_count.saturating_add(1);
+        }
+        let avail = renderer.available_sprite_texture_slots();
+        if visible_count > avail {
+            return Err(GpuError::PoolExhausted {
+                kind: "texture_table",
+                capacity: avail,
+            });
+        }
+
+        let mut out: Vec<UploadedPsdLayer2d> =
+            Vec::with_capacity(usize::try_from(visible_count).unwrap_or(0));
+        for (i, layer) in self.layers.iter().enumerate() {
+            if !layer.visible || layer.width == 0 || layer.height == 0 || layer.rgba8.is_empty() {
+                continue;
+            }
+            let slot = match renderer.register_rgba8_texture(
                 gpu,
                 &format!("{label_prefix}_{i}_{}", layer.name),
                 layer.width,
                 layer.height,
                 &layer.rgba8,
-            )?;
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    for uploaded in out.into_iter().rev() {
+                        let _ = renderer.unregister_rgba8_texture(gpu, uploaded.texture);
+                    }
+                    return Err(err);
+                }
+            };
             out.push(UploadedPsdLayer2d {
                 name: layer.name.clone(),
                 texture: slot,

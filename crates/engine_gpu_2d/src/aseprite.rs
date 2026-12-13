@@ -142,7 +142,7 @@ impl AseColorDepth {
     }
 }
 
-/// Layer blend mode parsed from an Aseprite `0x2004` Layer Chunk.
+/// Layer blend mode parsed from an Aseprite `0x2004` Layer Chunk (`0..=18`, W3C Compositing and Blending Level 1).
 #[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AseBlendMode {
@@ -153,9 +153,39 @@ pub enum AseBlendMode {
     Multiply,
     /// Inverse-multiply screen brighten (`2`).
     Screen,
+    /// Hard-light with swapped backdrop/source (`3`).
+    Overlay,
+    /// Per-channel minimum (`4`).
+    Darken,
+    /// Per-channel maximum (`5`).
+    Lighten,
+    /// Color dodge brighten (`6`).
+    ColorDodge,
+    /// Color burn darken (`7`).
+    ColorBurn,
+    /// Hard light (`8`).
+    HardLight,
+    /// W3C soft light (`9`).
+    SoftLight,
+    /// Absolute difference (`10`).
+    Difference,
+    /// Low-contrast exclusion (`11`).
+    Exclusion,
+    /// W3C non-separable hue (`12`).
+    Hue,
+    /// W3C non-separable saturation (`13`).
+    Saturation,
+    /// W3C non-separable color (`14`).
+    Color,
+    /// W3C non-separable luminosity (`15`).
+    Luminosity,
     /// Additive glow (`16`).
     Addition,
-    /// Other Aseprite blend mode ID (composited as Normal fallback).
+    /// Saturating subtract (`17`).
+    Subtract,
+    /// Saturating divide (`18`).
+    Divide,
+    /// Unknown/future Aseprite blend mode ID (composited as Normal fallback).
     Other(u16),
 }
 
@@ -165,7 +195,22 @@ impl AseBlendMode {
             0 => Self::Normal,
             1 => Self::Multiply,
             2 => Self::Screen,
+            3 => Self::Overlay,
+            4 => Self::Darken,
+            5 => Self::Lighten,
+            6 => Self::ColorDodge,
+            7 => Self::ColorBurn,
+            8 => Self::HardLight,
+            9 => Self::SoftLight,
+            10 => Self::Difference,
+            11 => Self::Exclusion,
+            12 => Self::Hue,
+            13 => Self::Saturation,
+            14 => Self::Color,
+            15 => Self::Luminosity,
             16 => Self::Addition,
+            17 => Self::Subtract,
+            18 => Self::Divide,
             other => Self::Other(other),
         }
     }
@@ -175,7 +220,22 @@ impl AseBlendMode {
             Self::Normal => 0,
             Self::Multiply => 1,
             Self::Screen => 2,
+            Self::Overlay => 3,
+            Self::Darken => 4,
+            Self::Lighten => 5,
+            Self::ColorDodge => 6,
+            Self::ColorBurn => 7,
+            Self::HardLight => 8,
+            Self::SoftLight => 9,
+            Self::Difference => 10,
+            Self::Exclusion => 11,
+            Self::Hue => 12,
+            Self::Saturation => 13,
+            Self::Color => 14,
+            Self::Luminosity => 15,
             Self::Addition => 16,
+            Self::Subtract => 17,
+            Self::Divide => 18,
             Self::Other(v) => v,
         }
     }
@@ -190,15 +250,18 @@ pub enum AseTagDirection {
     Forward,
     /// Reverse `to_frame..=from_frame` (`1`).
     Reverse,
-    /// Ping-pong bounce (`2` or `3`).
+    /// Ping-pong bounce (`2`).
     PingPong,
+    /// Reverse ping-pong bounce (`3`).
+    PingPongReverse,
 }
 
 impl AseTagDirection {
     const fn from_raw(raw: u8) -> Self {
         match raw {
             1 => Self::Reverse,
-            2 | 3 => Self::PingPong,
+            2 => Self::PingPong,
+            3 => Self::PingPongReverse,
             _ => Self::Forward,
         }
     }
@@ -208,6 +271,7 @@ impl AseTagDirection {
             Self::Forward => 0,
             Self::Reverse => 1,
             Self::PingPong => 2,
+            Self::PingPongReverse => 3,
         }
     }
 }
@@ -342,9 +406,7 @@ impl AsepriteDoc2d {
                 .layers
                 .get(usize::from(cel.layer_index))
                 .map_or((255u8, AseBlendMode::Normal), |l| (l.opacity, l.blend_mode));
-            let combined_opacity =
-                u16::try_from((u32::from(layer_opacity) * u32::from(cel.opacity) + 127) / 255)
-                    .unwrap_or(255);
+            let combined_opacity = ase_mul_u8(layer_opacity, cel.opacity);
             if combined_opacity == 0 {
                 continue;
             }
@@ -357,6 +419,7 @@ impl AsepriteDoc2d {
             if cel.rgba8.len() < expected_cel_bytes {
                 continue;
             }
+            let raw_mode = blend.to_raw();
             for cy in 0..ch {
                 let dy = i32::from(cel.y) + i32::try_from(cy).unwrap_or(0);
                 if dy < 0 || dy >= i32::from(self.height) {
@@ -370,61 +433,24 @@ impl AsepriteDoc2d {
                     }
                     let dx_u = usize::try_from(dx).unwrap_or(0);
                     let src_off = (cy * cw + cx) * 4;
-                    let sr = cel.rgba8[src_off];
-                    let sg = cel.rgba8[src_off + 1];
-                    let sb = cel.rgba8[src_off + 2];
-                    let sa_raw = cel.rgba8[src_off + 3];
-                    let sa = u32::from(sa_raw) * u32::from(combined_opacity) / 255;
-                    if sa == 0 {
+                    let front = [
+                        cel.rgba8[src_off],
+                        cel.rgba8[src_off + 1],
+                        cel.rgba8[src_off + 2],
+                        cel.rgba8[src_off + 3],
+                    ];
+                    if ase_mul_u8(front[3], combined_opacity) == 0 {
                         continue;
                     }
                     let dst_off = (dy_u * w + dx_u) * 4;
-                    let dr = u32::from(out[dst_off]);
-                    let dg = u32::from(out[dst_off + 1]);
-                    let db = u32::from(out[dst_off + 2]);
-                    let da = u32::from(out[dst_off + 3]);
-
-                    let (br, bg, bb) = if da == 0 {
-                        (u32::from(sr), u32::from(sg), u32::from(sb))
-                    } else {
-                        match blend {
-                            AseBlendMode::Normal | AseBlendMode::Other(_) => {
-                                (u32::from(sr), u32::from(sg), u32::from(sb))
-                            }
-                            AseBlendMode::Multiply => (
-                                (u32::from(sr) * dr + 127) / 255,
-                                (u32::from(sg) * dg + 127) / 255,
-                                (u32::from(sb) * db + 127) / 255,
-                            ),
-                            AseBlendMode::Screen => (
-                                255 - ((255 - u32::from(sr)) * (255 - dr) + 127) / 255,
-                                255 - ((255 - u32::from(sg)) * (255 - dg) + 127) / 255,
-                                255 - ((255 - u32::from(sb)) * (255 - db) + 127) / 255,
-                            ),
-                            AseBlendMode::Addition => (
-                                (u32::from(sr) + dr).min(255),
-                                (u32::from(sg) + dg).min(255),
-                                (u32::from(sb) + db).min(255),
-                            ),
-                        }
-                    };
-
-                    // Standard straight-alpha Porter-Duff Source-Over in integer arithmetic.
-                    let inv_sa = 255 - sa;
-                    let out_a = sa + (da * inv_sa + 127) / 255;
-                    if out_a == 0 {
-                        continue;
-                    }
-                    let out_r =
-                        (br * sa * 255 + dr * da * inv_sa + (out_a * 255) / 2) / (out_a * 255);
-                    let out_g =
-                        (bg * sa * 255 + dg * da * inv_sa + (out_a * 255) / 2) / (out_a * 255);
-                    let out_b =
-                        (bb * sa * 255 + db * da * inv_sa + (out_a * 255) / 2) / (out_a * 255);
-                    out[dst_off] = u8::try_from(out_r.min(255)).unwrap_or(255);
-                    out[dst_off + 1] = u8::try_from(out_g.min(255)).unwrap_or(255);
-                    out[dst_off + 2] = u8::try_from(out_b.min(255)).unwrap_or(255);
-                    out[dst_off + 3] = u8::try_from(out_a.min(255)).unwrap_or(255);
+                    let back = [
+                        out[dst_off],
+                        out[dst_off + 1],
+                        out[dst_off + 2],
+                        out[dst_off + 3],
+                    ];
+                    let mixed = compose_ase_pixel(back, front, combined_opacity, raw_mode);
+                    out[dst_off..dst_off + 4].copy_from_slice(&mixed);
                 }
             }
         }
@@ -479,6 +505,10 @@ impl AsepriteDoc2d {
                     LoopMode2d::Loop
                 }
                 AseTagDirection::PingPong => LoopMode2d::PingPong,
+                AseTagDirection::PingPongReverse => {
+                    indices.reverse();
+                    LoopMode2d::PingPong
+                }
             };
             let frames = indices
                 .into_iter()
@@ -626,11 +656,207 @@ impl<'a> Cursor<'a> {
     }
 }
 
+#[inline]
+fn ase_mul_u8(x: u8, y: u8) -> u8 {
+    // `(255 * 255 + 127) / 255 == 255`, so narrowing to `u8` is lossless.
+    #[allow(clippy::cast_possible_truncation)]
+    let out = ((u32::from(x) * u32::from(y) + 127) / 255) as u8;
+    out
+}
+
+fn ase_over(back: [u8; 4], front: [u8; 4], alpha: u8) -> [u8; 4] {
+    if alpha == 0 {
+        return back;
+    }
+    if back[3] == 0 || alpha == 255 {
+        return [front[0], front[1], front[2], alpha];
+    }
+    let a = i32::from(alpha) + i32::from(back[3]) - i32::from(ase_mul_u8(alpha, back[3]));
+    let mut out = [0u8; 4];
+    for i in 0..3 {
+        let b = i32::from(back[i]);
+        let delta = i32::from(front[i]) - b;
+        out[i] = u8::try_from((b + delta * i32::from(alpha) / a).clamp(0, 255)).unwrap_or(0);
+    }
+    out[3] = u8::try_from(a.clamp(0, 255)).unwrap_or(0);
+    out
+}
+
+fn ase_mix(back: [u8; 4], front: [u8; 4], t: u8) -> [u8; 4] {
+    std::array::from_fn(|i| {
+        let delta = i32::from(front[i]) - i32::from(back[i]);
+        let weighted = delta * i32::from(t) + 128;
+        let v = i32::from(back[i]) + ((weighted + (weighted >> 8)) >> 8);
+        u8::try_from(v.clamp(0, 255)).unwrap_or(0)
+    })
+}
+
+#[inline]
+fn ase_screen(b: u8, s: u8) -> u8 {
+    u8::try_from((u16::from(b) + u16::from(s) - u16::from(ase_mul_u8(b, s))).min(255))
+        .unwrap_or(255)
+}
+
+#[inline]
+fn ase_hard_light(b: u8, s: u8) -> u8 {
+    if s < 128 {
+        ase_mul_u8(b, 2 * s)
+    } else {
+        ase_screen(b, 2 * (s - 128) + 1)
+    }
+}
+
+#[inline]
+fn ase_divide(b: u8, s: u8) -> u8 {
+    if b == 0 {
+        0
+    } else if b >= s {
+        255
+    } else {
+        u8::try_from(((u32::from(b) * 255 + u32::from(s) / 2) / u32::from(s)).min(255))
+            .unwrap_or(255)
+    }
+}
+
+fn ase_channel(mode: u16, b: u8, s: u8) -> u8 {
+    match mode {
+        1 => ase_mul_u8(b, s),
+        2 => ase_screen(b, s),
+        3 => ase_hard_light(s, b),
+        4 => b.min(s),
+        5 => b.max(s),
+        6 => ase_divide(b, 255 - s),
+        7 => 255 - ase_divide(255 - b, s),
+        8 => ase_hard_light(b, s),
+        9 => {
+            let bf = f64::from(b) / 255.0;
+            let sf = f64::from(s) / 255.0;
+            let d = if bf <= 0.25 {
+                ((16.0 * bf - 12.0) * bf + 4.0) * bf
+            } else {
+                bf.sqrt()
+            };
+            let res = if sf <= 0.5 {
+                bf - (1.0 - 2.0 * sf) * bf * (1.0 - bf)
+            } else {
+                bf + (2.0 * sf - 1.0) * (d - bf)
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let out = (res.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out
+        }
+        10 => b.abs_diff(s),
+        11 => u8::try_from(
+            (i32::from(b) + i32::from(s) - 2 * i32::from(ase_mul_u8(b, s))).clamp(0, 255),
+        )
+        .unwrap_or(0),
+        16 => b.saturating_add(s),
+        17 => b.saturating_sub(s),
+        18 => ase_divide(b, s),
+        _ => s,
+    }
+}
+
+fn ase_min_max(rgb: [f64; 3]) -> (f64, f64) {
+    (
+        rgb[0].min(rgb[1]).min(rgb[2]),
+        rgb[0].max(rgb[1]).max(rgb[2]),
+    )
+}
+
+fn ase_lum(rgb: [f64; 3]) -> f64 {
+    0.3 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2]
+}
+
+fn ase_sat(rgb: [f64; 3]) -> f64 {
+    let (lo, hi) = ase_min_max(rgb);
+    hi - lo
+}
+
+fn ase_set_sat(rgb: [f64; 3], s: f64) -> [f64; 3] {
+    let (lo, hi) = ase_min_max(rgb);
+    if (hi - lo).abs() <= 1e-12 {
+        [0.0; 3]
+    } else {
+        rgb.map(|c| (c - lo) * s / (hi - lo))
+    }
+}
+
+fn ase_set_lum(rgb: [f64; 3], l: f64) -> [f64; 3] {
+    let delta = l - ase_lum(rgb);
+    let mut res = rgb.map(|c| c + delta);
+    let l2 = ase_lum(res);
+    let (lo, hi) = ase_min_max(res);
+    if lo < 0.0 && (l2 - lo).abs() > 1e-12 {
+        res = res.map(|c| l2 + (c - l2) * l2 / (l2 - lo));
+    }
+    if hi > 1.0 && (hi - l2).abs() > 1e-12 {
+        res = res.map(|c| l2 + (c - l2) * (1.0 - l2) / (hi - l2));
+    }
+    res
+}
+
+fn compose_ase_pixel(back: [u8; 4], front: [u8; 4], weight: u8, mode: u16) -> [u8; 4] {
+    let alpha = ase_mul_u8(front[3], weight);
+    let normal = ase_over(back, front, alpha);
+    if mode == 0 || mode > 18 || back[3] == 0 || alpha == 0 {
+        return normal;
+    }
+    let mut blended = front;
+    if (12..=15).contains(&mode) {
+        let b = std::array::from_fn(|i| f64::from(back[i]) / 255.0);
+        let s = std::array::from_fn(|i| f64::from(front[i]) / 255.0);
+        let result = match mode {
+            12 => ase_set_lum(ase_set_sat(s, ase_sat(b)), ase_lum(b)),
+            13 => ase_set_lum(ase_set_sat(b, ase_sat(s)), ase_lum(b)),
+            14 => ase_set_lum(s, ase_lum(b)),
+            _ => ase_set_lum(b, ase_lum(s)),
+        };
+        for i in 0..3 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ch = (result[i].clamp(0.0, 1.0) * 255.0) as u8;
+            blended[i] = ch;
+        }
+    } else if matches!(mode, 1..=11 | 16..=18) {
+        for i in 0..3 {
+            blended[i] = ase_channel(mode, back[i], front[i]);
+        }
+    } else {
+        return normal;
+    }
+    let mixed = ase_over(back, blended, alpha);
+    if back[3] == 255 {
+        mixed
+    } else {
+        ase_mix(
+            ase_mix(normal, mixed, back[3]),
+            mixed,
+            ase_mul_u8(back[3], alpha),
+        )
+    }
+}
+
+fn clip_ase_rect_i32_u32(x: i32, y: i32, w: u32, h: u32) -> FrameRect2d {
+    let x_end = i64::from(x) + i64::from(w);
+    let y_end = i64::from(y) + i64::from(h);
+    let cx = x.max(0);
+    let cy = y.max(0);
+    let cw = u32::try_from((x_end - i64::from(cx)).max(0)).unwrap_or(0);
+    let ch = u32::try_from((y_end - i64::from(cy)).max(0)).unwrap_or(0);
+    FrameRect2d {
+        x: u32::try_from(cx).unwrap_or(0),
+        y: u32::try_from(cy).unwrap_or(0),
+        w: cw,
+        h: ch,
+    }
+}
+
 fn expand_cel_pixels_to_rgba8(
     raw: &[u8],
     depth: AseColorDepth,
     palette: &[[u8; 4]],
     transparent_index: u8,
+    is_background_layer: bool,
 ) -> Vec<u8> {
     match depth {
         AseColorDepth::Rgba32 => raw.to_vec(),
@@ -644,13 +870,16 @@ fn expand_cel_pixels_to_rgba8(
         AseColorDepth::Indexed8 => {
             let mut out = Vec::with_capacity(raw.len().saturating_mul(4));
             for &idx in raw {
-                if idx == transparent_index {
+                if !is_background_layer && idx == transparent_index {
                     out.extend_from_slice(&[0, 0, 0, 0]);
                 } else {
-                    let c = palette
+                    let mut c = palette
                         .get(usize::from(idx))
                         .copied()
                         .unwrap_or([idx, idx, idx, 255]);
+                    if is_background_layer && idx == transparent_index {
+                        c[3] = 255;
+                    }
                     out.extend_from_slice(&c);
                 }
             }
@@ -737,6 +966,8 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
     };
     let mut palette = vec![[0, 0, 0, 255]; initial_pal_len];
     let mut layers = Vec::<AseLayer2d>::new();
+    let mut layer_is_background = Vec::<bool>::new();
+    let mut group_visible_stack = Vec::<bool>::new();
     let mut tags = Vec::<AseTag2d>::new();
     let mut slices = Vec::<AseSlice2d>::new();
     let mut frames = Vec::<AseFrame2d>::with_capacity(usize::from(frame_count));
@@ -861,7 +1092,7 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                     }
                     let l_flags = cc.read_u16("layer_flags")?;
                     let l_type = cc.read_u16("layer_type")?;
-                    let _child_level = cc.read_u16("child_level")?;
+                    let child_level = usize::from(cc.read_u16("child_level")?);
                     let _def_w = cc.read_u16("def_w")?;
                     let _def_h = cc.read_u16("def_h")?;
                     let blend = AseBlendMode::from_raw(cc.read_u16("blend_mode")?);
@@ -869,11 +1100,27 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                     let opacity = if layer_opacity_valid { raw_op } else { 255 };
                     cc.skip(3, "layer_reserved")?;
                     let name = cc.read_string("layer_name")?;
+                    if group_visible_stack.len() > child_level {
+                        group_visible_stack.truncate(child_level);
+                    }
+                    let ancestors_visible = group_visible_stack.iter().all(|&v| v);
+                    let is_reference = (l_flags & 64) != 0;
+                    let is_background = (l_flags & 2) != 0;
+                    let self_visible = (l_flags & 1) != 0 && !is_reference;
+                    let effective_visible = self_visible && ancestors_visible;
+                    let is_group = l_type == 1;
+                    if is_group {
+                        while group_visible_stack.len() < child_level {
+                            group_visible_stack.push(true);
+                        }
+                        group_visible_stack.push(effective_visible);
+                    }
+                    layer_is_background.push(is_background);
                     layers.push(AseLayer2d {
                         index: u32::try_from(layers.len()).unwrap_or(0),
                         name,
-                        visible: (l_flags & 1) != 0,
-                        is_group: l_type == 1,
+                        visible: effective_visible,
+                        is_group,
                         blend_mode: blend,
                         opacity,
                     });
@@ -969,12 +1216,7 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                             let cy = cc.read_i32("slice_cy")?;
                             let cw = cc.read_u32("slice_cw")?;
                             let ch = cc.read_u32("slice_ch")?;
-                            Some(FrameRect2d {
-                                x: u32::try_from(cx.max(0)).unwrap_or(0),
-                                y: u32::try_from(cy.max(0)).unwrap_or(0),
-                                w: cw,
-                                h: ch,
-                            })
+                            Some(clip_ase_rect_i32_u32(cx, cy, cw, ch))
                         } else {
                             None
                         };
@@ -988,12 +1230,7 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                         if first_slice.is_none() {
                             first_slice = Some(AseSlice2d {
                                 name: name.clone(),
-                                bounds: FrameRect2d {
-                                    x: u32::try_from(sx.max(0)).unwrap_or(0),
-                                    y: u32::try_from(sy.max(0)).unwrap_or(0),
-                                    w: sw,
-                                    h: sh,
-                                },
+                                bounds: clip_ase_rect_i32_u32(sx, sy, sw, sh),
                                 nine_slice_center,
                                 pivot,
                             });
@@ -1122,8 +1359,17 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                     limit: MAX_ASE_TOTAL_CEL_BYTES,
                 });
             }
-            let rgba8 =
-                expand_cel_pixels_to_rgba8(&c.raw_pixels, color_depth, &palette, transparent_index);
+            let is_bg = layer_is_background
+                .get(usize::from(c.layer_index))
+                .copied()
+                .unwrap_or(false);
+            let rgba8 = expand_cel_pixels_to_rgba8(
+                &c.raw_pixels,
+                color_depth,
+                &palette,
+                transparent_index,
+                is_bg,
+            );
             frame_cels.push(AseCel2d {
                 layer_index: c.layer_index,
                 x: c.x,

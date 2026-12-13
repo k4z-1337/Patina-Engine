@@ -1016,7 +1016,7 @@ impl PrefilteredEnvMap3d {
         let z_col = Vec3::from_array(zenith);
         let h_col = Vec3::from_array(horizon);
         let g_col = Vec3::from_array(ground);
-        let s_dir = Vec3::from_array(sun_dir).normalize_or(Vec3::Y);
+        let s_dir = normalize_vec3_f64_or_ibl(Vec3::from_array(sun_dir), Vec3::Y);
         let s_col = Vec3::from_array(sun_color);
         let scale = intensity_scale.max(0.0);
 
@@ -1074,7 +1074,7 @@ impl PrefilteredEnvMap3d {
         let z_col = Vec3::from_array(zenith);
         let h_col = Vec3::from_array(horizon);
         let g_col = Vec3::from_array(ground);
-        let s_dir = Vec3::from_array(sun_dir).normalize_or(Vec3::Y);
+        let s_dir = normalize_vec3_f64_or_ibl(Vec3::from_array(sun_dir), Vec3::Y);
         let s_col = Vec3::from_array(sun_color);
         let scale = intensity_scale.max(0.0);
         Self::render_base_mip0_from_radiance(|dir| {
@@ -1182,10 +1182,15 @@ impl PrefilteredEnvMap3d {
         })
     }
 
-    /// Deterministic fixed-width 64-bit content digest over all 5 mip payloads.
+    /// Deterministic fixed-width 64-bit content digest over dimensions and all 5 mip payloads.
     #[must_use]
     pub fn content_digest_u64(&self) -> u64 {
-        let refs: Vec<&[u8]> = self.mips.iter().map(Vec::as_slice).collect();
+        let w_le = self.width.to_le_bytes();
+        let h_le = self.height.to_le_bytes();
+        let mut refs: Vec<&[u8]> = Vec::with_capacity(self.mips.len() + 2);
+        refs.push(&w_le);
+        refs.push(&h_le);
+        refs.extend(self.mips.iter().map(Vec::as_slice));
         fnv1a_64_slices(&refs)
     }
 }
@@ -1266,10 +1271,12 @@ impl BrdfLut3d {
         }
     }
 
-    /// Deterministic fixed-width 64-bit content digest of the LUT bytes.
+    /// Deterministic fixed-width 64-bit content digest of dimensions and LUT bytes.
     #[must_use]
     pub fn content_digest_u64(&self) -> u64 {
-        fnv1a_64_slices(&[&self.rgba8])
+        let w_le = self.width.to_le_bytes();
+        let h_le = self.height.to_le_bytes();
+        fnv1a_64_slices(&[&w_le, &h_le, &self.rgba8])
     }
 }
 

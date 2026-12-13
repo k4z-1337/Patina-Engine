@@ -351,8 +351,12 @@ impl ColorLut2d {
         Ok(Self::from_rgb_fn(title, |rgb| {
             let mut uvw = [0.0_f32; 3];
             for c in 0..3 {
-                let span = (domain_max[c] - domain_min[c]).max(1e-6);
-                uvw[c] = ((rgb[c] - domain_min[c]) / span).clamp(0.0, 1.0);
+                let d_min = f64::from(domain_min[c]);
+                let d_max = f64::from(domain_max[c]);
+                let span = (d_max - d_min).max(1e-12);
+                #[allow(clippy::cast_possible_truncation)]
+                let norm = ((f64::from(rgb[c]) - d_min) / span).clamp(0.0, 1.0) as f32;
+                uvw[c] = norm;
             }
             trilinear_sample_cube_2d(&entries, src_dim, uvw)
         }))
@@ -425,14 +429,19 @@ impl ColorLut2d {
         trilinear_sample_cube_2d(&cube, COLOR_LUT_DIM_2D, rgb)
     }
 
-    /// Deterministic cross-width FNV-1a 64-bit digest over the `256×16` strip bytes.
+    /// Deterministic cross-width FNV-1a 64-bit digest over title metadata and the `256×16` strip bytes.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in &self.rgba8_strip {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&u64::try_from(self.title.len()).unwrap_or(0).to_le_bytes());
+        mix(self.title.as_bytes());
+        mix(&self.rgba8_strip);
         h
     }
 }

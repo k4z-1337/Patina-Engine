@@ -2183,3 +2183,288 @@ fn repro_s29_bug5_spline2d_extreme_ghost_endpoints_f64_and_nan_distance_queries(
         "emit_spline_ribbon_sprites must never emit Inf/NaN Sprite2d quads"
     );
 }
+
+#[test]
+fn repro_s30_bug1_color_lut2d_wide_domain_f32_overflow_and_title_digest() {
+    use engine_gpu_2d::ColorLut2d;
+
+    let cube = "\
+TITLE \"WideDomainA\"\n\
+DOMAIN_MIN -2.0e38 0.0 0.0\n\
+DOMAIN_MAX 2.0e38 1.0 1.0\n\
+LUT_3D_SIZE 2\n\
+0 0 0\n1 0 0\n0 1 0\n1 1 0\n\
+0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let lut_a =
+        ColorLut2d::parse_cube(cube.as_bytes()).expect("valid wide-domain .cube must parse");
+    // At input R = 0.0 inside [-2e38, +2e38], normalized u = 0.5 -> output R ~= 0.5 (128), NOT 0!
+    assert!(
+        lut_a.strip_rgba8()[0].abs_diff(128) <= 1,
+        "wide-domain .cube R=0.0 midpoint must map to ~128 instead of overflowing f32 span to Inf -> 0, got {}",
+        lut_a.strip_rgba8()[0]
+    );
+
+    let lut_b =
+        ColorLut2d::parse_cube(cube.replace("WideDomainA", "WideDomainB").as_bytes()).unwrap();
+    assert_ne!(lut_a, lut_b);
+    assert_ne!(
+        lut_a.state_digest_u64(),
+        lut_b.state_digest_u64(),
+        "ColorLut2d::state_digest_u64 must include title metadata"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU Renderer2d partial-init rollback test"
+)]
+fn repro_s30_bug2_renderer2d_new_rolls_back_gpu_handles_on_mid_init_error() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{Renderer2d, Renderer2dConfig};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let before = gpu.resource_stats();
+    let res = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            max_sprites_per_frame: u32::MAX,
+            ..Renderer2dConfig::default()
+        },
+    );
+    assert!(
+        res.is_err(),
+        "Renderer2d::new with max_sprites_per_frame=u32::MAX must fail cleanly"
+    );
+    assert_eq!(
+        gpu.resource_stats(),
+        before,
+        "Renderer2d::new must roll back all allocated GPU handles on mid-init error"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU PsdDocument2d rollback test"
+)]
+fn repro_s30_bug3_psd_upload_visible_layers_rolls_back_textures_on_error() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{PsdBlendMode, PsdDocument2d, PsdLayer2d, Renderer2d, Renderer2dConfig};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 32,
+            height: 32,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 32 visible layers exceed the 31 available user sprite TextureTable slots (slot 0 is fallback).
+    let layers: Vec<PsdLayer2d> = (0..32_u32)
+        .map(|i| PsdLayer2d {
+            name: format!("layer_{i}"),
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            opacity: 255,
+            visible: true,
+            blend_mode: PsdBlendMode::Normal,
+            rgba8: vec![255, 0, 0, 255],
+        })
+        .collect();
+    let doc = PsdDocument2d {
+        width: 1,
+        height: 1,
+        layers,
+    };
+
+    let before = gpu.resource_stats();
+    assert!(
+        doc.upload_visible_layers(&mut renderer, &mut gpu, "psd_overflow")
+            .is_err(),
+        "32 visible PSD layers must fail when exceeding 31 sprite table slots"
+    );
+    assert_eq!(
+        gpu.resource_stats(),
+        before,
+        "PsdDocument2d::upload_visible_layers must unregister already-uploaded layers on error"
+    );
+    // And all 31 user slots must still be free for subsequent registrations!
+    let slot = renderer
+        .register_rgba8_texture(&mut gpu, "still_usable", 1, 1, &[0, 255, 0, 255])
+        .expect("sprite TextureTable slots must be restored after rollback");
+    renderer.unregister_rgba8_texture(&mut gpu, slot).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s30_bug4_aseprite_hidden_group_children_reference_layer_and_negative_slice_clip() {
+    use engine_gpu_2d::{
+        AseBlendMode, AseCel2d, AseColorDepth, AseFrame2d, AseLayer2d, AseSlice2d, AsepriteDoc2d,
+        FrameRect2d, encode_aseprite, parse_aseprite,
+    };
+
+    let doc = AsepriteDoc2d {
+        width: 4,
+        height: 4,
+        color_depth: AseColorDepth::Rgba32,
+        transparent_index: 0,
+        palette: Vec::new(),
+        layers: vec![
+            AseLayer2d {
+                index: 0,
+                name: "grp".to_owned(),
+                visible: false,
+                is_group: true,
+                blend_mode: AseBlendMode::Normal,
+                opacity: 255,
+            },
+            AseLayer2d {
+                index: 1,
+                name: "kid".to_owned(),
+                visible: true,
+                is_group: false,
+                blend_mode: AseBlendMode::Normal,
+                opacity: 255,
+            },
+        ],
+        frames: vec![AseFrame2d {
+            duration_ms: 100,
+            cels: vec![AseCel2d {
+                layer_index: 1,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                z_index: 0,
+                width: 4,
+                height: 4,
+                rgba8: [255, 0, 0, 255].repeat(16),
+            }],
+        }],
+        tags: Vec::new(),
+        slices: vec![AseSlice2d {
+            name: "neg".to_owned(),
+            bounds: FrameRect2d {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 8,
+            },
+            nine_slice_center: None,
+            pivot: None,
+        }],
+    };
+    let mut ase = encode_aseprite(&doc, false);
+    // Chunk 0 ("grp") starts at 144 (size 27); Chunk 1 ("kid") starts at 171:
+    assert_eq!(u16::from_le_bytes([ase[175], ase[176]]), 0x2004);
+    // Set Layer 1 `child_level = 1` (child of hidden Group Layer 0):
+    ase[181..183].copy_from_slice(&1_u16.to_le_bytes());
+    // Also patch the `CHUNK_SLICE` `sx` from `0` to `-4` (`w = 10` -> clipped `x = 0, w = 6`):
+    // Chunk 2 (`CHUNK_SLICE`, type `0x2022`) starts at `171 + 27 = 198`:
+    assert_eq!(u16::from_le_bytes([ase[202], ase[203]]), 0x2022);
+    // Inside `CHUNK_SLICE`: +6 num_keys(4), +10 flags(4), +14 reserved(4), +18 name_len(2)+"neg"(3), +23 frame_num(4), +27 sx(4):
+    ase[198 + 27..198 + 31].copy_from_slice(&(-4_i32).to_le_bytes());
+
+    let parsed = parse_aseprite(&ase).expect("valid group + negative slice .ase must parse");
+    let composited = parsed.composite_frame(0).unwrap();
+    assert_eq!(
+        composited,
+        vec![0_u8; 4 * 4 * 4],
+        "child layer inside hidden Aseprite Group folder must NOT render when parent group is hidden"
+    );
+    assert_eq!(
+        parsed.slices[0].bounds,
+        FrameRect2d {
+            x: 0,
+            y: 0,
+            w: 6,
+            h: 8,
+        },
+        "negative CHUNK_SLICE origin sx=-4, sw=10 must clip to x=0, w=6 instead of shifting unclipped w=10"
+    );
+}
+
+#[test]
+fn repro_s30_bug5_atlas_names_digest_pot_enforcement_and_distortion2d_nan_and_mask_parity() {
+    use engine_gpu_2d::{AtlasPackConfig2d, AtlasSpriteInput, Distortion2d, pack_sprite_atlas};
+
+    // 1. Unequal `PackedAtlas2d` sprite names must not collide in `atlas_digest_u64()`.
+    let px = [255_u8; 4 * 4 * 4];
+    let cfg_default = AtlasPackConfig2d::default();
+    let a = pack_sprite_atlas(
+        &[AtlasSpriteInput {
+            name: "hero",
+            width: 4,
+            height: 4,
+            rgba8: &px,
+        }],
+        &cfg_default,
+    )
+    .unwrap();
+    let b = pack_sprite_atlas(
+        &[AtlasSpriteInput {
+            name: "slime",
+            width: 4,
+            height: 4,
+            rgba8: &px,
+        }],
+        &cfg_default,
+    )
+    .unwrap();
+    assert_ne!(a, b);
+    assert_ne!(
+        a.atlas_digest_u64(),
+        b.atlas_digest_u64(),
+        "PackedAtlas2d::atlas_digest_u64 must hash sprite names"
+    );
+
+    // 2. `power_of_two: true` with `max_width: 100` and `width: 80` must NOT return an NPOT 100px atlas!
+    let wide = vec![255_u8; 80 * 4 * 4];
+    let pot_cfg = AtlasPackConfig2d {
+        max_width: 100,
+        max_height: 64,
+        padding_px: 0,
+        extrude_edges: false,
+        power_of_two: true,
+    };
+    let pot_res = pack_sprite_atlas(
+        &[AtlasSpriteInput {
+            name: "bar",
+            width: 80,
+            height: 4,
+            rgba8: &wide,
+        }],
+        &pot_cfg,
+    );
+    assert!(
+        pot_res.is_err() || pot_res.as_ref().unwrap().width.is_power_of_two(),
+        "power_of_two: true must never return a non-power-of-two width, got {:?}",
+        pot_res.map(|p| (p.width, p.height))
+    );
+
+    // 3. `Distortion2d::shockwave_ring` must sanitize NaN/Inf inputs, and `evaluate_mask_local`
+    //    must match `DISTORTION_2D_WGSL`'s `smoothstep(0.75, 1.0, dist)` radial envelope!
+    let ring = Distortion2d::shockwave_ring([0.0, 0.0], f32::INFINITY, f32::NAN, f32::NAN);
+    assert!(
+        ring.ring_radius.is_finite()
+            && ring.half_size_px.iter().all(|v| v.is_finite())
+            && ring.strength_px.is_finite(),
+        "Distortion2d::shockwave_ring must sanitize non-finite inputs: {ring:?}"
+    );
+    let haze = Distortion2d::heat_haze([0.0, 0.0], [20.0, 20.0], 4.0, 0.0);
+    assert_eq!(
+        haze.evaluate_mask_local([0.70, 0.0]),
+        1.0,
+        "Distortion2d::evaluate_mask_local at dist=0.70 must match WGSL smoothstep(0.75, 1.0, dist) == 1.0"
+    );
+}

@@ -183,6 +183,8 @@ impl DepthOfField3dSettings {
         let mix_f32 = |state: &mut u64, v: f32| {
             let bits = if v == 0.0 {
                 0.0_f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000
             } else {
                 v.to_bits()
             };
@@ -282,6 +284,8 @@ impl Fxaa3dSettings {
         let mix_f32 = |state: &mut u64, v: f32| {
             let bits = if v == 0.0 {
                 0.0_f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000
             } else {
                 v.to_bits()
             };

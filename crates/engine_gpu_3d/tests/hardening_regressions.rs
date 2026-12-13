@@ -2694,3 +2694,173 @@ fn repro_s29_bug9_foliage3d_height_fog_uses_falloff_param_z_and_max_opacity_w() 
         renderer.destroy(&mut gpu).unwrap();
     }
 }
+
+#[test]
+fn repro_s30_bug6_ray_intersect_sphere_no_f32_quadratic_cancellation_at_32km() {
+    use engine_gpu_3d::{Ray3d, ray_intersect_sphere};
+
+    // 1. Dead-center ray from 32,768 m onto a 7.0 m radius sphere at origin:
+    //    true hit distance is `32_768.0 - 7.0 = 32_761.0` (naive `b^2 - c` rounded `r^2 = 49`
+    //    to 0 against `2^30`, returning `32_768.0` — off by the full 7.0 m radius!).
+    let ray_center = Ray3d::new([0.0, 0.0, 32_768.0], [0.0, 0.0, -1.0]);
+    let hit = ray_intersect_sphere(&ray_center, [0.0, 0.0, 0.0], 7.0, 50_000.0)
+        .expect("dead-center ray must hit 7m sphere at 32.7km");
+    assert!(
+        (hit.distance - 32_761.0).abs() < 1e-2,
+        "ray_intersect_sphere hit.distance must be 32_761.0 ± 0.01, got {}",
+        hit.distance
+    );
+
+    // 2. Chord ray passing 5.0 m from the center of the 7.0 m sphere (`5.0 < 7.0`):
+    //    naive `b^2 - c` produced `disc = -128.0 < 0` and falsely returned `None`!
+    let ray_chord = Ray3d::new([0.0, 0.0, 32_768.0], [0.0, 5.0 / 32_768.0, -1.0]);
+    let chord_hit = ray_intersect_sphere(&ray_chord, [0.0, 0.0, 0.0], 7.0, 50_000.0)
+        .expect("chord ray 5m from center of 7m sphere at 32.7km must NOT miss");
+    let expected_chord_d = 32_768.0_f64 - (49.0_f64 - 25.0_f64).sqrt();
+    assert!(
+        (f64::from(chord_hit.distance) - expected_chord_d).abs() < 5e-2,
+        "chord hit distance mismatch: got {}, expected {expected_chord_d}",
+        chord_hit.distance
+    );
+}
+
+#[test]
+fn repro_s30_bug7_large_finite_direction_vectors_do_not_overflow_to_90deg_fallback() {
+    use engine_gpu_3d::{PrefilteredEnvMap3d, Ray3d};
+
+    // `[1e20, 0, 0]` is finite `f32`, but `1e20^2` overflows `f32::MAX` inside `Vec3::normalize_or`!
+    let ray = Ray3d::new([0.0, 0.0, 0.0], [1.0e20, 0.0, 0.0]);
+    assert_eq!(
+        ray.direction,
+        [1.0, 0.0, 0.0],
+        "Ray3d::new([1e20, 0, 0]) must normalize to +X instead of overflowing f32 to fallback -Z"
+    );
+
+    let env_unit = PrefilteredEnvMap3d::from_sky(
+        [0.1, 0.1, 0.1],
+        [0.1, 0.1, 0.1],
+        [0.1, 0.1, 0.1],
+        [1.0, 0.0, 0.0],
+        [4.0, 2.0, 1.0],
+        1.0,
+    );
+    let env_scaled = PrefilteredEnvMap3d::from_sky(
+        [0.1, 0.1, 0.1],
+        [0.1, 0.1, 0.1],
+        [0.1, 0.1, 0.1],
+        [1.0e20, 0.0, 0.0],
+        [4.0, 2.0, 1.0],
+        1.0,
+    );
+    assert_eq!(
+        env_unit.content_digest_u64(),
+        env_scaled.content_digest_u64(),
+        "PrefilteredEnvMap3d::from_sky must normalize large finite sun_dir in f64 matching unit +X"
+    );
+}
+
+#[test]
+fn repro_s30_bug8_heightfield3d_state_digest_includes_origin_world_and_canonical_floats() {
+    use engine_gpu_3d::Heightfield3d;
+
+    let a = Heightfield3d::new(2, 2, 1.0, [0.0, 0.0, 0.0], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let b = Heightfield3d::new(
+        2,
+        2,
+        1.0,
+        [100_000.0, -50.0, 100_000.0],
+        vec![1.0, 2.0, 3.0, 4.0],
+    )
+    .unwrap();
+    assert_ne!(a, b);
+    assert_ne!(
+        a.state_digest_u64(),
+        b.state_digest_u64(),
+        "Heightfield3d::state_digest_u64 must include origin_world"
+    );
+
+    let neg_zero_origin =
+        Heightfield3d::new(2, 2, 1.0, [-0.0, -0.0, -0.0], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    assert_eq!(
+        a.state_digest_u64(),
+        neg_zero_origin.state_digest_u64(),
+        "Heightfield3d::state_digest_u64 must canonicalize -0.0 origin_world to +0.0"
+    );
+}
+
+#[test]
+fn repro_s30_bug9_volumetric_dof_and_fxaa_state_digest_canonicalize_nan_payloads() {
+    use engine_gpu_3d::{DepthOfField3dSettings, Fxaa3dSettings, VolumetricLight3dSettings};
+
+    let pos_qnan = f32::from_bits(0x7fc0_0000);
+    let neg_qnan = f32::from_bits(0xffc0_0000);
+
+    let mut vol_a = VolumetricLight3dSettings::golden_shafts();
+    let mut vol_b = VolumetricLight3dSettings::golden_shafts();
+    vol_a.density = pos_qnan;
+    vol_b.density = neg_qnan;
+    vol_a.height_base_world = f64::from_bits(0x7ff8_0000_0000_0000);
+    vol_b.height_base_world = f64::from_bits(0xfff8_0000_0000_0000);
+    assert_eq!(
+        vol_a.state_digest_u64(),
+        vol_b.state_digest_u64(),
+        "VolumetricLight3dSettings::state_digest_u64 must canonicalize NaN sign/payload bits"
+    );
+
+    let mut dof_a = DepthOfField3dSettings::cinematic(8.0, 2.0, 6.0);
+    let mut dof_b = DepthOfField3dSettings::cinematic(8.0, 2.0, 6.0);
+    dof_a.focus_distance = pos_qnan;
+    dof_b.focus_distance = neg_qnan;
+    assert_eq!(
+        dof_a.state_digest_u64(),
+        dof_b.state_digest_u64(),
+        "DepthOfField3dSettings::state_digest_u64 must canonicalize NaN sign/payload bits"
+    );
+
+    let mut fxaa_a = Fxaa3dSettings::high_quality();
+    let mut fxaa_b = Fxaa3dSettings::high_quality();
+    fxaa_a.edge_threshold = pos_qnan;
+    fxaa_b.edge_threshold = neg_qnan;
+    assert_eq!(
+        fxaa_a.state_digest_u64(),
+        fxaa_b.state_digest_u64(),
+        "Fxaa3dSettings::state_digest_u64 must canonicalize NaN sign/payload bits"
+    );
+}
+
+#[test]
+fn repro_s30_bug10_color_lut3d_title_and_ibl_dimensions_included_in_digests() {
+    use engine_gpu_3d::{BrdfLut3d, ColorLut3d};
+
+    let cube_a = "\
+TITLE \"CinemaA\"\n\
+LUT_3D_SIZE 2\n\
+0 0 0\n1 0 0\n0 1 0\n1 1 0\n\
+0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let cube_b = cube_a.replace("CinemaA", "CinemaB");
+    let lut_a = ColorLut3d::parse_cube(cube_a.as_bytes()).unwrap();
+    let lut_b = ColorLut3d::parse_cube(cube_b.as_bytes()).unwrap();
+    assert_ne!(lut_a, lut_b);
+    assert_ne!(
+        lut_a.state_digest_u64(),
+        lut_b.state_digest_u64(),
+        "ColorLut3d::state_digest_u64 must include title metadata"
+    );
+
+    let brdf_64x32 = BrdfLut3d {
+        width: 64,
+        height: 32,
+        rgba8: vec![128_u8; 64 * 32 * 4],
+    };
+    let brdf_32x64 = BrdfLut3d {
+        width: 32,
+        height: 64,
+        rgba8: vec![128_u8; 64 * 32 * 4],
+    };
+    assert_ne!(brdf_64x32, brdf_32x64);
+    assert_ne!(
+        brdf_64x32.content_digest_u64(),
+        brdf_32x64.content_digest_u64(),
+        "BrdfLut3d::content_digest_u64 must include width & height dimensions"
+    );
+}

@@ -448,14 +448,19 @@ impl ColorLut3d {
         trilinear_sample_cube(&cube, COLOR_LUT_DIM_3D, srgb)
     }
 
-    /// Deterministic cross-width FNV-1a 64-bit digest over the `16×16×16` strip bytes.
+    /// Deterministic cross-width FNV-1a 64-bit digest over title metadata and the `16×16×16` strip bytes.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in &self.rgba8_strip {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&u64::try_from(self.title.len()).unwrap_or(0).to_le_bytes());
+        mix(self.title.as_bytes());
+        mix(&self.rgba8_strip);
         h
     }
 }

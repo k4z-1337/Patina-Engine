@@ -80,6 +80,20 @@ impl Default for Distortion2d {
     }
 }
 
+#[inline]
+fn sanitize_distortion_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn sanitize_distortion_coord(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 impl Distortion2d {
     /// Creates an expanding circular shockwave ring centered at `center_px` with outer radius `radius_px`.
     ///
@@ -92,14 +106,14 @@ impl Distortion2d {
         progress_0_to_1: f32,
         strength_px: f32,
     ) -> Self {
-        let r = radius_px.max(1.0);
+        let r = sanitize_distortion_f32(radius_px, 1.0, 1.0e6, 16.0);
         Self {
-            center_px,
+            center_px: center_px.map(sanitize_distortion_coord),
             half_size_px: [r, r],
             shape: DistortionShape2d::ShockwaveRing,
-            strength_px,
+            strength_px: sanitize_distortion_f32(strength_px, -512.0, 512.0, 0.0),
             chromatic_aberration_px: 2.5,
-            ring_radius: progress_0_to_1.clamp(0.05, 0.92),
+            ring_radius: sanitize_distortion_f32(progress_0_to_1, 0.05, 0.92, 0.5),
             ring_thickness: 0.22,
             frequency: 1.0,
             speed: 1.0,
@@ -118,16 +132,19 @@ impl Distortion2d {
         time_secs: f32,
     ) -> Self {
         Self {
-            center_px,
-            half_size_px: [half_size_px[0].max(1.0), half_size_px[1].max(1.0)],
+            center_px: center_px.map(sanitize_distortion_coord),
+            half_size_px: [
+                sanitize_distortion_f32(half_size_px[0], 1.0, 1.0e6, 16.0),
+                sanitize_distortion_f32(half_size_px[1], 1.0, 1.0e6, 16.0),
+            ],
             shape: DistortionShape2d::HeatHaze,
-            strength_px,
+            strength_px: sanitize_distortion_f32(strength_px, -512.0, 512.0, 0.0),
             chromatic_aberration_px: 0.0,
             ring_radius: 0.5,
             ring_thickness: 0.5,
             frequency: 6.5,
             speed: 2.2,
-            time_secs,
+            time_secs: sanitize_distortion_coord(time_secs),
             rim_tint: [1.0, 0.62, 0.20],
             rim_strength: 0.0,
         }
@@ -141,18 +158,18 @@ impl Distortion2d {
         strength_px: f32,
         time_secs: f32,
     ) -> Self {
-        let r = radius_px.max(1.0);
+        let r = sanitize_distortion_f32(radius_px, 1.0, 1.0e6, 16.0);
         Self {
-            center_px,
+            center_px: center_px.map(sanitize_distortion_coord),
             half_size_px: [r, r],
             shape: DistortionShape2d::VortexSwirl,
-            strength_px,
+            strength_px: sanitize_distortion_f32(strength_px, -512.0, 512.0, 0.0),
             chromatic_aberration_px: 1.8,
             ring_radius: 0.45,
             ring_thickness: 0.45,
             frequency: 2.4,
             speed: 1.6,
-            time_secs,
+            time_secs: sanitize_distortion_coord(time_secs),
             rim_tint: [0.65, 0.40, 1.0],
             rim_strength: 0.16,
         }
@@ -166,18 +183,18 @@ impl Distortion2d {
         strength_px: f32,
         time_secs: f32,
     ) -> Self {
-        let r = radius_px.max(1.0);
+        let r = sanitize_distortion_f32(radius_px, 1.0, 1.0e6, 16.0);
         Self {
-            center_px,
+            center_px: center_px.map(sanitize_distortion_coord),
             half_size_px: [r, r],
             shape: DistortionShape2d::RippleWave,
-            strength_px,
+            strength_px: sanitize_distortion_f32(strength_px, -512.0, 512.0, 0.0),
             chromatic_aberration_px: 1.0,
             ring_radius: 0.5,
             ring_thickness: 0.5,
             frequency: 18.0,
             speed: 5.0,
-            time_secs,
+            time_secs: sanitize_distortion_coord(time_secs),
             rim_tint: [0.50, 0.90, 1.0],
             rim_strength: 0.08,
         }
@@ -262,7 +279,7 @@ impl Distortion2d {
             }
             DistortionShape2d::HeatHaze
             | DistortionShape2d::VortexSwirl
-            | DistortionShape2d::RippleWave => (1.0 - smoothstep(0.65, 1.0, dist)).clamp(0.0, 1.0),
+            | DistortionShape2d::RippleWave => (1.0 - smoothstep(0.75, 1.0, dist)).clamp(0.0, 1.0),
         }
     }
 

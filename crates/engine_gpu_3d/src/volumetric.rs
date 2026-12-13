@@ -216,6 +216,8 @@ impl VolumetricLight3dSettings {
         let mix_f32 = |state: &mut u64, v: f32| {
             let bits = if v == 0.0 {
                 0.0_f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000
             } else {
                 v.to_bits()
             };
@@ -240,6 +242,8 @@ impl VolumetricLight3dSettings {
         }
         let base_bits = if self.height_base_world == 0.0 {
             0.0_f64.to_bits()
+        } else if self.height_base_world.is_nan() {
+            0x7ff8_0000_0000_0000
         } else {
             self.height_base_world.to_bits()
         };

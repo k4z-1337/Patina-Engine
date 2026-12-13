@@ -653,7 +653,7 @@ impl Heightfield3d {
         }
     }
 
-    /// Pointer-width-independent 64-bit FNV-1a digest over terrain dimensions and height samples.
+    /// Pointer-width-independent 64-bit FNV-1a digest over terrain dimensions, world origin, and height samples.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -663,12 +663,36 @@ impl Heightfield3d {
                 *h = h.wrapping_mul(0x0100_0000_01b3);
             }
         };
+        let canon_f32 = |v: f32| -> u32 {
+            if v == 0.0 {
+                0u32
+            } else if v.is_nan() {
+                0x7fc0_0000
+            } else {
+                v.to_bits()
+            }
+        };
+        let canon_f64 = |v: f64| -> u64 {
+            if v == 0.0 {
+                0u64
+            } else if v.is_nan() {
+                0x7ff8_0000_0000_0000
+            } else {
+                v.to_bits()
+            }
+        };
         mix(&mut h, &self.width.to_le_bytes());
         mix(&mut h, &self.depth.to_le_bytes());
-        mix(&mut h, &self.cell_size.to_bits().to_le_bytes());
+        mix(&mut h, &canon_f32(self.cell_size).to_le_bytes());
+        for &coord in &self.origin_world {
+            mix(&mut h, &canon_f64(coord).to_le_bytes());
+        }
+        mix(
+            &mut h,
+            &u64::try_from(self.heights.len()).unwrap_or(0).to_le_bytes(),
+        );
         for &val in &self.heights {
-            let bits = if val == 0.0 { 0u32 } else { val.to_bits() };
-            mix(&mut h, &bits.to_le_bytes());
+            mix(&mut h, &canon_f32(val).to_le_bytes());
         }
         h
     }
