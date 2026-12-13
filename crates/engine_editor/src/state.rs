@@ -3423,6 +3423,11 @@ impl StudioState {
                 ));
             }
             self.clear_project_documents();
+            // The other project's prefabs start from the built-in pack alone, as a fresh
+            // session's do; none of this project's stay registered.
+            let mut prefabs = PrefabRegistry::new();
+            register_studio_sample_pack(&mut self.registry, &mut prefabs);
+            self.prefabs = prefabs;
             self.files = ProjectExplorerState::new_with_sample();
             self.files.open_tabs.clear();
             self.files.entries.retain(|_, entry| {
@@ -6019,10 +6024,9 @@ end
         let loaded = engine_scene::document::load_map(&scene_to_open)?;
         self.clear_project_documents();
         // A new project starts with its own asset catalog. Legacy sample projects list the
-        // built-in library and prefabs, and keep them when opened after an empty project. Files
-        // start from the built-in folders, and a sample project's from the built-in entries, as
-        // a fresh session's do: no entry or folder listed for the project opened before is kept.
-        // (Its prefabs stay registered in a sample-assets project.)
+        // built-in library and prefabs. Files start from the built-in folders, and a sample
+        // project's from the built-in entries, and its prefabs from the built-in pack, as a fresh
+        // session's do: no entry, folder or prefab of the project opened before is kept.
         let built_in = ProjectExplorerState::new_with_sample();
         self.files.folders = built_in.folders;
         self.files.expanded_folders = built_in.expanded_folders;
@@ -6031,9 +6035,9 @@ end
             self.prefabs = PrefabRegistry::new();
         } else {
             self.files.entries = built_in.entries;
-            if self.prefabs.get("player.spawn").is_none() {
-                register_studio_sample_pack(&mut self.registry, &mut self.prefabs);
-            }
+            let mut prefabs = PrefabRegistry::new();
+            register_studio_sample_pack(&mut self.registry, &mut prefabs);
+            self.prefabs = prefabs;
         }
         self.files.scan_project_directory(project_dir, &rel_scene);
         for note in self.files.scan_notes.clone() {

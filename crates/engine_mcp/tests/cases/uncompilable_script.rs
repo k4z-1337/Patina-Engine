@@ -2671,9 +2671,8 @@ fn after_open(s: &mut StudioState, root: &Path) -> Result<String, String> {
 /// after one of its own) list no stale entry, as before, and now equal a fresh open (they kept
 /// the folder row); script entries are never carried; an entry or
 /// script subfolder the new project has (a sprite and a prefab at the previous project's paths,
-/// the prefab with another id) is the new project's. Kept, named: the previous project's prefabs
-/// stay in Studio's prefab registry (the Place browser lists them), a separate carry-over. Unix
-/// only: the unreadable previous project.
+/// the prefab with another id) is the new project's; the previous project's prefabs are not
+/// registered (see the next test). Unix only: the unreadable previous project.
 #[cfg(unix)]
 #[test]
 fn a_sample_assets_project_opened_second_lists_only_its_own_files() {
@@ -2851,8 +2850,8 @@ fn a_sample_assets_project_opened_second_lists_only_its_own_files() {
         ),
         "opening the first project's sprite path"
     );
-    // Kept, named: the first project's prefabs stay in the prefab registry.
-    assert!(s.prefabs.get("npc.a_only").is_some() && f.prefabs.get("npc.a_only").is_none());
+    // The first project's prefabs are not registered, as in a fresh session.
+    assert!(s.prefabs.get("npc.a_only").is_none() && f.prefabs.get("npc.a_only").is_none());
 
     // The neighbours keep their results.
     for (case, first_own, second_own) in [
@@ -2898,6 +2897,242 @@ fn a_sample_assets_project_opened_second_lists_only_its_own_files() {
             "{case}: folder"
         );
     }
+}
+
+/// A prefab file `id` whose behavior is the script `asset`, named `name`.
+fn prefab_using(id: &str, name: &str, asset: &str) -> Vec<u8> {
+    json!({
+        "schema_version": 1, "prefab_id": id, "display_name": name,
+        "category": "Characters", "thumbnail": null,
+        "components": {
+            "engine.name": {"value": name},
+            "patina.behavior": {"asset": asset}
+        }
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Studio's prefab registry, every prefab as its file would be written.
+fn registered(s: &StudioState) -> Vec<String> {
+    s.prefabs
+        .iter()
+        .map(|p| p.to_json_pretty().unwrap())
+        .collect()
+}
+
+/// Opening a different project leaves Studio's prefab registry exactly as a fresh session
+/// opening it does: the built-in pack and the project's own prefabs, for a sample-assets project,
+/// and the project's own alone for one of its own. A sample-assets project opened after another
+/// project used to keep that project's prefabs registered (Place lists the registry), and one
+/// after a sample-assets one that redefined a built-in prefab kept that version (opening a scene
+/// of another project kept them too). So the second project's map resolved a
+/// prefab only the first defined: Studio reported that prefab's script missing (and listed it in
+/// Files with its subfolder row) instead of the missing prefab MCP and a fresh open report, and
+/// its built-in `npc.ranger` used the first project's version. Now the registry, Files, scene,
+/// problems, banner and the open's log lines equal a fresh open's; placing the first project's
+/// prefab then ends as it does in a fresh session (the existing unknown-prefab refusal); for a
+/// sample-assets project MCP's problems equal Studio's (MCP always registers the built-in pack,
+/// so for a project of its own they differ, as for a fresh open). The result does not depend on reading the first project (unreadable
+/// for that open, where this user cannot read it anyway), and none of its bytes change.
+/// The neighbours keep their results: the second project's own prefab at the first project's
+/// path and id is the second project's; a project of its own opened after either kind has only
+/// its own prefabs; going back to a project opened before ends as a fresh open of it. Unix only:
+/// the unreadable first project.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_second_registers_only_its_own_prefabs() {
+    use super::meadowbrook::meadowbrook_copy;
+    use std::os::unix::fs::PermissionsExt;
+    const A_SCRIPT: &str = "behaviors/a_sub/x.pscript";
+    let own = |root: &Path| {
+        std::fs::write(
+            root.join("patina.project.json"),
+            json!({"name": "Own", "include_sample_assets": false}).to_string(),
+        )
+        .unwrap();
+    };
+    // The first project: Meadowbrook with prefabs of its own, one redefining `npc.ranger`.
+    let first = |kind: &str| {
+        let (q, a) = with_prefabs();
+        std::fs::write(
+            a.join("prefabs/a_only.prefab.json"),
+            prefab_using("npc.a_only", "A Only", A_SCRIPT),
+        )
+        .unwrap();
+        std::fs::write(
+            a.join("prefabs/ranger.prefab.json"),
+            prefab_using("npc.ranger", "A's Ranger", GUIDE),
+        )
+        .unwrap();
+        if kind == "its own" {
+            own(&a);
+        }
+        (q, a)
+    };
+    // The second project: its map names `npc.a_only` and the built-in `npc.ranger`, and it has
+    // its own `npc.guide_kit` at the first project's path.
+    let second = |kind: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        let mut map: Value =
+            serde_json::from_str(&std::fs::read_to_string(b.join(MAIN)).unwrap()).unwrap();
+        map["entities"]["40"] = json!({"id": 40, "prefab": "npc.a_only",
+            "components": {"engine.transform": {"xy": [0.0, 0.0]}}});
+        map["next_entity_id"] = json!(41);
+        std::fs::write(b.join(MAIN), serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        std::fs::create_dir_all(b.join("prefabs")).unwrap();
+        std::fs::write(
+            b.join("prefabs/guide_kit.prefab.json"),
+            prefab_using("npc.guide_kit", "B's Kit", GUIDE),
+        )
+        .unwrap();
+        if kind == "its own" {
+            own(&b);
+        }
+        (q, b)
+    };
+    let fresh = |b: &Path| {
+        let mut f = StudioState::new_with_sample();
+        let end = after_open(&mut f, b).unwrap();
+        (f, end)
+    };
+    let display = |s: &StudioState, id: &str| s.prefabs.get(id).map(|p| p.display_name.clone());
+
+    for (case, first_kind, second_kind) in [
+        (
+            "sample assets after sample assets",
+            "sample assets",
+            "sample assets",
+        ),
+        ("sample assets after its own", "its own", "sample assets"),
+        ("its own after sample assets", "sample assets", "its own"),
+        ("its own after its own", "its own", "its own"),
+    ] {
+        let (_qa, a) = first(first_kind);
+        let (_qb, b) = second(second_kind);
+        let (mut f, expected) = fresh(&b);
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        let a_files = files(&a);
+        // The first project, unreadable for the second open; its mode is restored however it ends.
+        struct Readable<'a>(&'a Path);
+        impl Drop for Readable<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let guard = Readable(&a);
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&a).is_err();
+        let end = after_open(&mut s, &b);
+        drop(guard);
+        eprintln!("{case}: the first project unreadable for the second open: {unreadable}");
+        assert_eq!(
+            files(&a),
+            a_files,
+            "{case}: nothing of the first project changed"
+        );
+        assert_eq!(
+            registered(&s),
+            registered(&f),
+            "{case}: the prefab registry"
+        );
+        assert_eq!(end.unwrap(), expected, "{case}: as a fresh open");
+        // What a fresh open has, named.
+        let sample = second_kind == "sample assets";
+        assert_eq!(display(&s, "npc.a_only"), None, "{case}");
+        assert_eq!(
+            display(&s, "player.spawn").is_some(),
+            sample,
+            "{case}: the built-in pack"
+        );
+        let ranger = display(&s, "npc.ranger");
+        assert_eq!(ranger.is_some(), sample, "{case}: the built-in ranger");
+        assert_ne!(ranger.as_deref(), Some("A's Ranger"), "{case}");
+        assert_eq!(
+            display(&s, "npc.guide_kit").as_deref(),
+            Some("B's Kit"),
+            "{case}"
+        );
+        assert_eq!(studio_listed(&s, A_SCRIPT), None, "{case}: no Files entry");
+        assert!(
+            !s.files.folders.iter().any(|f| f == "Scripts/a_sub"),
+            "{case}: no row"
+        );
+        // MCP always registers the built-in pack, so a project of its own differs there (as a
+        // fresh open does); for a sample-assets project its problems equal Studio's.
+        if sample {
+            let mut c = open(&b, false);
+            assert_eq!(
+                studio_problems(&s),
+                mcp_problems(&mut c),
+                "{case}: Problems equal MCP's"
+            );
+        }
+        // Placing the first project's prefab ends as it does in a fresh session.
+        let place = |t: &mut StudioState| {
+            let r = t
+                .place_prefab_at("npc.a_only", glam::Vec2::ZERO)
+                .map_err(|e| e.to_string());
+            (r, t.doc.entities.len(), t.last_error_banner.clone())
+        };
+        let placed = place(&mut s);
+        assert!(placed.0.is_err(), "{case}: {placed:?}");
+        assert_eq!(
+            placed,
+            place(&mut f),
+            "{case}: placing the first project's prefab"
+        );
+    }
+
+    // Opening a scene of another project (Open Scene, desktop `--scene`) registers that
+    // project's prefabs as a fresh session opening the same scene does.
+    for first_kind in ["sample assets", "its own"] {
+        let (_qa, a) = first(first_kind);
+        let (_qb, b) = second("sample assets");
+        let mut f = StudioState::new_with_sample();
+        f.open_scene_from(&b.join(MAIN)).unwrap();
+        let mut s = StudioState::new_with_sample();
+        s.open_project_directory(&a).unwrap();
+        s.open_scene_from(&b.join(MAIN)).unwrap();
+        let case = format!("a scene of another project, after {first_kind}");
+        assert_eq!(
+            registered(&s),
+            registered(&f),
+            "{case}: the prefab registry"
+        );
+        assert_eq!(display(&s, "npc.a_only"), None, "{case}");
+        assert!(
+            display(&s, "player.spawn").is_some(),
+            "{case}: the built-in pack"
+        );
+        assert_eq!(
+            display(&s, "npc.guide_kit").as_deref(),
+            Some("B's Kit"),
+            "{case}"
+        );
+        assert_eq!(studio_problems(&s), studio_problems(&f), "{case}: problems");
+        assert_eq!(studio_listed(&s, A_SCRIPT), None, "{case}: no Files entry");
+    }
+
+    // Back to a project opened before, through another one, as a fresh open of it.
+    let (_qa, a) = first("sample assets");
+    let (_qb, b) = second("sample assets");
+    let (f, expected) = fresh(&b);
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &b).unwrap();
+    after_open(&mut s, &a).unwrap();
+    assert_eq!(
+        after_open(&mut s, &b).unwrap(),
+        expected,
+        "back to the second project"
+    );
+    assert_eq!(
+        registered(&s),
+        registered(&f),
+        "back to the second project: the registry"
+    );
 }
 
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
