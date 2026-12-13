@@ -12,8 +12,8 @@
 //! copy's path, and opens a copy Studio holds as held. A refused "Open beside Map" leaves the
 //! layout as it was. The Inspector opens a backslash-separated path as the script its `/` path
 //! names, and a script fixed outside Studio with the file's own text; its behavior card judges
-//! a backslash-separated asset as that script. Play refuses a backslash-separated asset in
-//! validation's words, never as missing.
+//! a backslash-separated asset as that script. Play refuses every asset validation refuses
+//! (backslashes, absolute, outside the project, ...) in validation's words, never as missing.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -459,13 +459,163 @@ fn play_refuses_a_backslash_asset_in_validations_words() {
     }
 }
 
-/// Play's neighbours keep their words: a missing, empty or outside-project script is missing to
-/// Play, a script that does not compile names its line, a valid one starts, and a good copy
+/// Play refuses every behavior asset the component's own validation refuses, in validation's
+/// words (the invalid `patina.behavior.asset` Problems and MCP's `scene_validate` report, and
+/// export refuses), never as missing: an absolute path and a `..` path each naming a valid
+/// script that exists outside the project, `.` and empty segments naming the project's own
+/// script, a drive letter and a colon written with `/`, a control character, and an over-long
+/// path. It used to call each "missing". No session starts, so the outside script is never run
+/// (Studio holds no copy of it); the banner is said and logged; the tabs, selection and held
+/// copies are kept; nothing is written, inside the project or out. The neighbours keep their
+/// results: an empty asset (which that validation accepts) is missing, as validation's "no
+/// script" says; an asset that is not a string is refused in validation's words, as before; a
+/// behavior with no asset plays the guide it falls back to, as before.
+#[test]
+fn play_refuses_every_asset_validation_refuses_in_its_words() {
+    const OUTSIDE: &str =
+        "object Outside\n  on interact(player)\n    say \"outside\" to player\n  end\nend\n";
+    let set_asset = |root: &Path, asset: Option<Value>| {
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+        let behavior = &mut v["entities"]["2"]["components"]["patina.behavior"];
+        match asset {
+            Some(asset) => behavior["asset"] = asset,
+            None => drop(behavior.as_object_mut().unwrap().remove("asset")),
+        }
+        std::fs::write(root.join(MAIN), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    };
+    for case in [
+        "absolute, naming a script outside the project",
+        "`..`, naming a script outside the project",
+        "a `.` segment",
+        "an empty segment",
+        "a drive letter",
+        "a colon",
+        "a control character",
+        "over-long",
+    ] {
+        let (_q, root) = with_prefabs();
+        let outside = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        std::fs::write(outside.path().join("outside.pscript"), OUTSIDE).unwrap();
+        let sibling = outside.path().file_name().unwrap().to_str().unwrap();
+        let asset = match case {
+            "absolute, naming a script outside the project" => {
+                format!("{}/outside.pscript", outside.path().display())
+            }
+            "`..`, naming a script outside the project" => format!("../{sibling}/outside.pscript"),
+            "a `.` segment" => format!("./{GUIDE}"),
+            "an empty segment" => GUIDE.replace('/', "//"),
+            "a drive letter" => format!("C:/project/{GUIDE}"),
+            "a colon" => GUIDE.replace("guide", "gu:ide"),
+            "a control character" => GUIDE.replace("guide", "guide\u{7}"),
+            _ => format!("behaviors/{}.pscript", "x".repeat(1100)),
+        };
+        set_asset(&root, Some(json!(asset)));
+        let mut s = studio(&root);
+        let behavior = &s.doc.entities[&SceneEntityId(2)].components["patina.behavior"];
+        assert_eq!(
+            behavior["asset"],
+            json!(asset),
+            "{case}: the scene's spelling"
+        );
+        let mut c = open(&root, true);
+        let mcp = mcp_problems(&mut c);
+        assert_eq!(studio_problems(&s), mcp, "{case}");
+        let invalid: Vec<&Value> = mcp.iter().filter(|p| p["entity"] == "2").collect();
+        assert_eq!(invalid.len(), 1, "{case}: {mcp:?}");
+        let reason = invalid[0]["message"].as_str().unwrap().to_owned();
+        assert!(
+            reason.starts_with("Invalid value for `patina.behavior.asset`: "),
+            "{reason}"
+        );
+        let export = export_error(&mut c).unwrap();
+        assert!(
+            export.contains("invalid sprite asset path"),
+            "{case}: {export}"
+        );
+
+        s.open_project_file(OTHER);
+        let held = |s: &StudioState| -> Vec<(String, String, bool)> {
+            s.scripts
+                .documents
+                .iter()
+                .map(|(k, d)| (k.clone(), d.source.clone(), d.is_dirty()))
+                .collect()
+        };
+        let layout = |s: &StudioState| {
+            let tabs = (s.files.open_tabs.clone(), s.files.active_tab);
+            (tabs, s.scripts.active_script.clone(), s.selected_entity)
+        };
+        let (held_before, layout_before) = (held(&s), layout(&s));
+        let before = (files(&root), files(outside.path()));
+        let play = s.start_play().unwrap_err().to_string();
+        assert_eq!(play, reason, "{case}: validation's words");
+        assert!(!play.contains("missing"), "{case}: {play}");
+        let banner = format!("Play didn't start: {reason}");
+        assert_eq!(s.last_error_banner.as_deref(), Some(banner.as_str()));
+        assert_eq!(
+            s.scripts.blocked_play_banner.as_deref(),
+            Some(banner.as_str())
+        );
+        assert!(
+            s.console
+                .iter()
+                .any(|e| format!("{:?}", e.level) == "Error" && e.text == banner),
+            "{case}: logged"
+        );
+        assert!(s.pie.is_none(), "{case}: no session, nothing run");
+        assert!(
+            s.scripts
+                .documents
+                .values()
+                .all(|d| !d.source.contains("Outside")),
+            "{case}: no copy of the outside script"
+        );
+        assert_eq!(held(&s), held_before, "{case}: held copies kept");
+        assert_eq!(layout(&s), layout_before, "{case}: tabs and selection kept");
+        let after = (files(&root), files(outside.path()));
+        assert!(after == before, "{case}: nothing written, inside or out");
+        assert_eq!(studio_problems(&s), mcp, "{case}: validation unchanged");
+        assert_eq!(
+            export_error(&mut c).unwrap(),
+            export,
+            "{case}: export unchanged"
+        );
+    }
+
+    // An empty asset is missing, as validation says it has no script.
+    let (_q, root) = with_prefabs();
+    set_asset(&root, Some(json!("")));
+    let mut s = studio(&root);
+    let mcp = mcp_problems(&mut open(&root, true));
+    assert_eq!(mcp[0]["code"], json!("scene.script_missing"), "{mcp:?}");
+    assert_eq!(studio_problems(&s), mcp);
+    let play = s.start_play().unwrap_err().to_string();
+    assert!(play.ends_with("`` (attached to #2) is missing."), "{play}");
+    // An asset that is not a string is refused in validation's words, as before.
+    let (_q, root) = with_prefabs();
+    set_asset(&root, Some(json!(5)));
+    let mut s = studio(&root);
+    let mcp = mcp_problems(&mut open(&root, true));
+    assert_eq!(studio_problems(&s), mcp);
+    let play = s.start_play().unwrap_err().to_string();
+    assert_eq!(json!(play), mcp[0]["message"], "{mcp:?}");
+    // A behavior with no asset plays the guide it falls back to, as before.
+    let (_q, root) = with_prefabs();
+    set_asset(&root, None);
+    let mut s = studio(&root);
+    assert_eq!(mcp_problems(&mut open(&root, true)), Vec::<Value>::new());
+    s.start_play().unwrap();
+}
+
+/// Play's neighbours keep their words: a missing or empty script is missing to Play (an
+/// outside-project path is refused in validation's words since item 125), a script that does
+/// not compile names its line, a valid one starts, and a good copy
 /// Studio holds over a file that is not text starts Play (judged by the copy, as before), while
 /// MCP and export judge the file.
 #[test]
 fn play_keeps_its_words_for_missing_uncompilable_valid_and_held_scripts() {
-    for asset in ["behaviors/missing.pscript", "", "../outside.pscript"] {
+    for asset in ["behaviors/missing.pscript", ""] {
         let (_p, root) = with_prefabs();
         let mut v: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
