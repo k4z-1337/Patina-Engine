@@ -1,7 +1,6 @@
 use crate::schema::{self, Access};
 use engine_scene::{
-    ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
-    TILE_CHUNK_SIDE, UndoStack,
+    ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError, UndoStack,
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -135,20 +134,6 @@ struct Recover {
 /// What MCP says of a launched scene changed on disk since the session opened or saved it: its
 /// contents, or a link in its path now leading elsewhere.
 const CHANGED_ON_DISK: &str = "The launched scene on disk changed since opening or saving";
-/// Refuses a map whose tile chunks are not `TILE_CHUNK_SIDE` squared: the session never holds
-/// one, whether opened or recovered.
-fn check_tile_chunks(doc: &SceneDocument) -> Result<(), String> {
-    let side = usize::try_from(TILE_CHUNK_SIDE).map_err(|e| e.to_string())?;
-    match doc.tile_layers.iter().find(|layer| {
-        layer
-            .chunks
-            .values()
-            .any(|chunk| chunk.len() != side * side)
-    }) {
-        Some(layer) => Err(format!("invalid tile chunk length in {}", layer.name)),
-        None => Ok(()),
-    }
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Transaction {
@@ -246,7 +231,8 @@ impl Session {
         };
         let baseline = read_scene(&path)?;
         let doc = SceneDocument::from_json(&baseline)?;
-        check_tile_chunks(&doc)?;
+        // The shared judgement Studio opens maps with; its words, as a plain message.
+        engine_scene::document::check_tile_chunks(&doc).map_err(|e| e.to_string())?;
         let mut prefabs = PrefabRegistry::new();
         // Studio's starter components, prefabs and script behaviors, so starter scenes such as
         // Meadowbrook resolve here exactly as they do in Studio.
@@ -292,9 +278,9 @@ impl Session {
     }
     /// The open map's crash-recovery copy as `scene_recover` would judge it: `null` when there is
     /// none, else its project path, whether it is offered and, when it is not, the refusal
-    /// recovering it gives. That is Studio's judgement (the read and parse of
-    /// [`engine_scene::document::load_map_recovery`]) plus the tile-chunk check MCP opens and
-    /// recovers maps with, so the offer and the recovery agree. The copy is the one beside the
+    /// recovering it gives. That is Studio's judgement ([`engine_scene::document::load_map_recovery`]:
+    /// the read, the parse and the tile-chunk check every host opens maps with), so the offer
+    /// and the recovery agree. The copy is the one beside the
     /// map as opened, as Studio's is: a link's own copy, never its target's. Read only: nothing
     /// is recovered, written or removed.
     fn recovery(&self) -> Value {
@@ -304,12 +290,11 @@ impl Session {
         if !self.opened_unchanged() {
             return json!({"copy": copy, "offered": false, "reason": CHANGED_ON_DISK});
         }
-        let judged = engine_scene::document::load_map_recovery(&self.opened)
-            .map_err(|err| err.to_string())
-            .and_then(|doc| doc.as_ref().map(check_tile_chunks).transpose());
+        let judged =
+            engine_scene::document::load_map_recovery(&self.opened).map_err(|err| err.to_string());
         match judged {
             Ok(None) => Value::Null,
-            Ok(Some(())) => json!({"copy": copy, "offered": true}),
+            Ok(Some(_)) => json!({"copy": copy, "offered": true}),
             Err(reason) => json!({"copy": copy, "offered": false, "reason": reason}),
         }
     }
@@ -979,7 +964,6 @@ impl Session {
         }
         let recovered = engine_scene::document::recover_map(&self.opened)
             .map_err(|e| refused(e.to_string()))?;
-        check_tile_chunks(&recovered).map_err(refused)?;
         if a.dry_run {
             return Ok(
                 json!({"dry_run":true,"revision":self.history.revision().to_string(),"copy":copy}),

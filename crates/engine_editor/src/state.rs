@@ -3306,7 +3306,7 @@ impl StudioState {
             self.scripts.surface = WorkspaceSurface::Map;
             return Ok(());
         }
-        let loaded = match SceneDocument::load_from_path(path) {
+        let loaded = match engine_scene::document::load_map(path) {
             Ok(d) => d,
             Err(err) => {
                 let msg = format!("Failed to open `{}`: {err}", path.display());
@@ -5140,7 +5140,7 @@ end
                     .project_root
                     .as_ref()
                     .map_or_else(|| PathBuf::from(rel), |root| root.join(rel));
-                let doc = SceneDocument::load_from_path(&path)?;
+                let doc = engine_scene::document::load_map(&path)?;
                 let referenced = self.referenced_scripts(&doc);
                 let root = self
                     .files
@@ -5426,7 +5426,7 @@ end
     #[cfg(not(target_family = "wasm"))]
     fn discard_map_document(&mut self) -> Result<(), SceneSdkError> {
         // Reopen only scene data. Loading the whole project would replace sibling script drafts.
-        let saved = SceneDocument::load_from_path(&self.scene_path).map_err(|err| {
+        let saved = engine_scene::document::load_map(&self.scene_path).map_err(|err| {
             SceneSdkError::Io(format!(
                 "Failed restoring map `{}`: {err}",
                 self.scene_path.display()
@@ -5726,7 +5726,7 @@ end
                 "Save or discard the current project's edits before opening another project.",
             ));
         }
-        let loaded = SceneDocument::load_from_path(&scene_to_open)?;
+        let loaded = engine_scene::document::load_map(&scene_to_open)?;
         self.clear_project_documents();
         // A new project starts with its own asset catalog. Legacy sample projects keep
         // the built-in library and prefabs when opened after an empty project.

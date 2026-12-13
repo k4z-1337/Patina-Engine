@@ -143,7 +143,7 @@ fn mcp_recovers_a_map_copy_as_studio_does_as_one_undoable_entry() {
 /// nothing changes: not the unsaved edit and its history, not the map file, not the copy (byte
 /// for byte; a folder and a FIFO by type, length and time). Also a copy that was offered and
 /// then changed, which recovery reads again; and one whose tile chunks are not 16 by 16, which
-/// MCP refuses as it refuses to open such a map, though Studio recovers it. session_info's
+/// Studio and MCP both refuse, as both refuse to open such a map. session_info's
 /// `recovery` reports each refusal in the same words, so it never offers what MCP refuses.
 #[cfg(unix)]
 #[test]
@@ -251,7 +251,8 @@ fn mcp_refuses_a_copy_recovery_refuses_and_changes_nothing() {
                 let mut studio = StudioState::new_with_sample();
                 studio.open_project_directory(root).unwrap();
                 studio.open_project_file(MAIN);
-                studio.recover_autosave().unwrap();
+                let refused = studio.recover_autosave().unwrap_err();
+                assert_eq!(refused.to_string(), reason, "Studio refuses it too");
             }
         }
         let state = |p: &Path| {

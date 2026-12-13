@@ -432,3 +432,5 @@ mod save_unknown_keys;
 mod scene_recover;
 #[path = "cases/scene_save_recovery.rs"]
 mod scene_save_recovery;
+#[path = "cases/tile_chunks.rs"]
+mod tile_chunks;

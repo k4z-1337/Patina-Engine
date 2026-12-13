@@ -829,15 +829,49 @@ pub fn read_map_recovery(scene: &Path) -> Result<Option<String>, String> {
     read_regular_text(&autosave_path_for(scene), MAX_MAP_RECOVERY_BYTES)
 }
 
-/// Map `scene`'s recovery copy as Studio recovers it: read with [`read_map_recovery`], then
-/// parsed with [`SceneDocument::from_json`]. `None` when there is none. Studio recovers the copy
-/// with this, and offers it only while this accepts it, so a copy recovery would refuse is never
-/// offered. It never writes or removes anything.
+/// Refuses a map with a tile chunk that is not [`TILE_CHUNK_SIDE`] squared cells, naming the
+/// first such layer: tile code reads and writes a chunk's cells by index, so no host opens or
+/// recovers such a map (Studio and MCP alike). Nothing is padded, truncated or repaired.
+pub fn check_tile_chunks(doc: &SceneDocument) -> Result<(), SceneSdkError> {
+    let side = usize::try_from(TILE_CHUNK_SIDE).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+    let cells = side.checked_mul(side).ok_or_else(|| {
+        SceneSdkError::Io("tile chunk side squared does not fit this platform".into())
+    })?;
+    match doc
+        .tile_layers
+        .iter()
+        .find(|layer| layer.chunks.values().any(|chunk| chunk.len() != cells))
+    {
+        Some(layer) => Err(SceneSdkError::TileChunkLength(layer.name.clone())),
+        None => Ok(()),
+    }
+}
+
+/// A map read from `path` as a host opens it: [`SceneDocument::load_from_path`], then refused
+/// when its tile chunks are not [`TILE_CHUNK_SIDE`] squared ([`check_tile_chunks`]). Studio opens
+/// maps with this, as MCP's session does with the same check.
+#[cfg(not(target_family = "wasm"))]
+pub fn load_map(path: &Path) -> Result<SceneDocument, SceneSdkError> {
+    let doc = SceneDocument::load_from_path(path)?;
+    check_tile_chunks(&doc)?;
+    Ok(doc)
+}
+
+/// Map `scene`'s recovery copy as Studio recovers it: read with [`read_map_recovery`], parsed
+/// with [`SceneDocument::from_json`], then refused when its tile chunks are not
+/// [`TILE_CHUNK_SIDE`] squared ([`check_tile_chunks`]), as opening such a map is. `None` when
+/// there is none. Studio and MCP recover the copy with this, and offer it only while this
+/// accepts it, so a copy recovery would refuse is never offered. It never writes or removes
+/// anything.
 #[cfg(not(target_family = "wasm"))]
 pub fn load_map_recovery(scene: &Path) -> Result<Option<SceneDocument>, SceneSdkError> {
     read_map_recovery(scene)
         .map_err(SceneSdkError::Io)?
-        .map(|text| SceneDocument::from_json(&text))
+        .map(|text| {
+            let doc = SceneDocument::from_json(&text)?;
+            check_tile_chunks(&doc)?;
+            Ok(doc)
+        })
         .transpose()
 }
 
