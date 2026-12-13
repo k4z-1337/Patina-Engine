@@ -1345,20 +1345,21 @@ impl StudioState {
     /// give validation's reason ([`engine_sprite::project_checks::project_script`]), and no draft
     /// is made up in its place, so Play never runs one and Save never writes one over the file.
     /// A copy Studio holds, and a script with no file (which opening creates), are not refused.
-    /// The Files panel and the Inspector both open scripts through this.
+    /// The Files panel, the Inspector's Edit script and its starter templates all go through
+    /// this. Returns the reason when refused.
     #[cfg(not(target_family = "wasm"))]
-    fn refuse_unloadable_script(&mut self, rel: &str) -> bool {
+    fn refuse_unloadable_script(&mut self, rel: &str) -> Result<(), String> {
         if self.scripts.documents.contains_key(rel) {
-            return false;
+            return Ok(());
         }
         let root = self.validation_root();
         let Err(reason) = engine_sprite::project_checks::project_script(root.as_deref(), rel)
         else {
-            return false;
+            return Ok(());
         };
         self.last_error_banner = Some(reason.clone());
-        self.log(LogLevel::Error, reason);
-        true
+        self.log(LogLevel::Error, reason.clone());
+        Err(reason)
     }
 
     /// The project validation reads files from, and Play reads a script Studio does not hold.
@@ -4641,6 +4642,19 @@ impl StudioState {
         } else {
             Some(format!("entity_{}", entity_id.0))
         };
+        // A file already at the template's path that Studio could not load is refused, attaching
+        // nothing, rather than held as the template, which Play would run and Save would write.
+        #[cfg(not(target_family = "wasm"))]
+        self.refuse_unloadable_script(
+            &self
+                .scripts
+                .template_script_path(template, slug_opt.as_deref()),
+        )
+        .map_err(|reason| SceneSdkError::ValidationFailed {
+            component: "patina.behavior".to_owned(),
+            field: "asset".to_owned(),
+            reason,
+        })?;
         let path = self
             .scripts
             .ensure_template_script(template, slug_opt.as_deref());
@@ -4702,7 +4716,10 @@ impl StudioState {
             return;
         }
         #[cfg(not(target_family = "wasm"))]
-        if self.refuse_unloadable_script(&asset_path.replace('\\', "/")) {
+        if self
+            .refuse_unloadable_script(&asset_path.replace('\\', "/"))
+            .is_err()
+        {
             return;
         }
         self.secondary_selection.clear();
@@ -5374,7 +5391,7 @@ end
                 }
                 ProjectItemKind::Script => {
                     #[cfg(not(target_family = "wasm"))]
-                    if self.refuse_unloadable_script(&norm) {
+                    if self.refuse_unloadable_script(&norm).is_err() {
                         return;
                     }
                     self.files.open_or_focus_tab(OpenTabKind::Script {

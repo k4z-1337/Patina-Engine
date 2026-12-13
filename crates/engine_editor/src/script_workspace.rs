@@ -815,6 +815,20 @@ impl ScriptWorkspaceState {
         }
     }
 
+    /// The `asset_path` [`Self::ensure_template_script`] uses for `template`.
+    pub fn template_script_path(
+        &self,
+        template: BehaviorTemplateKind,
+        preferred_slug: Option<&str>,
+    ) -> String {
+        match (template, preferred_slug) {
+            (BehaviorTemplateKind::TalkingCharacter, Some(slug)) if !slug.is_empty() => {
+                format!("behaviors/{slug}.pscript")
+            }
+            _ => template.default_asset_path().to_owned(),
+        }
+    }
+
     /// Ensures a `.pscript` document exists for `template` (allocating a fresh path if needed when
     /// `EmptyScript` or `ToggleMarker` is chosen) and returns its `asset_path`.
     pub fn ensure_template_script(
@@ -822,13 +836,7 @@ impl ScriptWorkspaceState {
         template: BehaviorTemplateKind,
         preferred_slug: Option<&str>,
     ) -> String {
-        let base_path = match (template, preferred_slug) {
-            (BehaviorTemplateKind::TalkingCharacter, Some(slug)) if !slug.is_empty() => {
-                format!("behaviors/{slug}.pscript")
-            }
-            _ => template.default_asset_path().to_owned(),
-        };
-
+        let base_path = self.template_script_path(template, preferred_slug);
         if !self.documents.contains_key(&base_path) {
             let doc = ScriptDocument::new(
                 base_path.clone(),

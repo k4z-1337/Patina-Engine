@@ -4,12 +4,12 @@
 //! project's file, as export does. Validation reports; it refuses and writes nothing. Studio's
 //! Play refuses a script file it could not load (one that is not UTF-8 text) in validation's
 //! and export's words, never as missing, and its Files panel lists such a file as present, as
-//! MCP's `project_files` does. Opening such a file, from the Files panel or the Inspector,
-//! refuses in validation's words and makes up no draft.
+//! MCP's `project_files` does. Opening such a file, from the Files panel or the Inspector, or
+//! adding a starter template over it, refuses in validation's words and makes up no draft.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
-use engine_editor::StudioState;
+use engine_editor::{BehaviorTemplateKind, StudioState};
 use engine_scene::SceneEntityId;
 use engine_scene::preview::{SCRIPT_UNCOMPILABLE, ValidationProblem};
 use serde_json::{Value, json};
@@ -631,6 +631,191 @@ fn the_inspector_keeps_its_results_for_other_scripts() {
     s.open_script_for_entity(SceneEntityId(2), GUIDE);
     assert_eq!(s.last_error_banner, None, "held copy opens");
     assert_eq!(s.scripts.documents[GUIDE].source, held);
+}
+
+/// The first entity in the map at `root` with a transform and no script.
+fn unscripted_entity(root: &Path) -> SceneEntityId {
+    let map: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+    let (id, _) = map["entities"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, e)| {
+            e["components"].get("patina.behavior").is_none()
+                && e["components"].get("engine.transform").is_some()
+        })
+        .unwrap();
+    SceneEntityId(id.parse().unwrap())
+}
+
+/// The Inspector's "+ Add behavior" starter template (`attach_behavior_template`) refuses when
+/// a script file is already at the template's path but Studio could not load it, as a Files or
+/// Edit-script open does: validation's reason as the banner and the error, no draft, no tab,
+/// and the map unchanged. It used to hold the template there and attach it, so Play ran the
+/// template (for every entity using that path) and Save All wrote it over the file. Validation
+/// and Play are unchanged, nothing is written, and fixing the file and reopening the project
+/// attaches the real script. The Inspector's menu opens the script only when attaching succeeds
+/// (`script_ui`), so it opens no tab either; the test drives that sequence. MCP has no starter-template verb; it reports the file as present with the same
+/// problem.
+#[test]
+fn a_starter_template_over_a_script_studio_could_not_load_is_refused() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        let (_p, root) = with_prefabs();
+        let good = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+        let entity = unscripted_entity(&root);
+        std::fs::write(root.join(GUIDE), &bytes).unwrap();
+        if unreadable && !make_unreadable(&root.join(GUIDE)) {
+            eprintln!("skipped {case}: this user can read a file with no permissions");
+            continue;
+        }
+        let before = files_metadata(&root);
+        let bytes_before = (!unreadable).then(|| files(&root));
+
+        let mut c = open(&root, true);
+        let mcp = mcp_problems(&mut c);
+        assert_eq!(mcp_listed(&mut c, GUIDE), Some(false), "{case}");
+        let reason = mcp[0]["diagnostic"]["title"].as_str().unwrap().to_owned();
+        let mut s = studio(&root);
+        let (doc, tabs, undo) = (s.doc.clone(), s.files.open_tabs.clone(), s.undo.undo_len());
+        let err = match s.attach_behavior_template(
+            entity,
+            BehaviorTemplateKind::TalkingCharacter,
+            true,
+        ) {
+            Ok(path) => {
+                s.open_script_for_entity(entity, &path);
+                panic!("{case}: attached {path}")
+            }
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, engine_scene::SceneSdkError::ValidationFailed { component, field, reason: r }
+                if component == "patina.behavior" && field == "asset" && *r == reason),
+            "{case}: {err:?}"
+        );
+        assert_eq!(
+            s.last_error_banner.as_deref(),
+            Some(reason.as_str()),
+            "{case}"
+        );
+        assert!(
+            s.console
+                .iter()
+                .any(|e| format!("{:?}", e.level) == "Error" && e.text == reason),
+            "{case}: logged"
+        );
+        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert_eq!(s.files.open_tabs, tabs, "{case}: no tab");
+        assert!(!script_tab_open(&s, GUIDE), "{case}: no tab");
+        assert!(s.doc == doc, "{case}: the map is unchanged");
+        assert_eq!(s.undo.undo_len(), undo, "{case}: nothing to undo");
+        assert_eq!(studio_listed(&s, GUIDE), Some(false), "{case}");
+        let play = s.start_play().unwrap_err().to_string();
+        assert!(play.ends_with(&reason), "{case}: {play}");
+        assert_eq!(studio_problems(&s), mcp, "{case}");
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(files_metadata(&root), before, "{case}: nothing written");
+        if let Some(bytes) = &bytes_before {
+            assert_eq!(&files(&root), bytes, "{case}: nothing written");
+        }
+
+        drop((s, c));
+        if unreadable {
+            restore_permissions(&root.join(GUIDE));
+        }
+        std::fs::write(root.join(GUIDE), &good).unwrap();
+        let mut s = studio(&root);
+        s.last_error_banner = None;
+        let path = s
+            .attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
+            .unwrap();
+        assert_eq!(
+            (path.as_str(), s.last_error_banner.as_deref()),
+            (GUIDE, None)
+        );
+        s.open_script_for_entity(entity, &path);
+        assert!(script_tab_open(&s, GUIDE), "{case}: fixed");
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (good.as_str(), false)
+        );
+        assert_eq!(
+            behavior_asset(&s, entity).as_deref(),
+            Some(GUIDE),
+            "{case}: fixed"
+        );
+    }
+}
+
+/// Add behavior's neighbours keep their results: with no file at the template's path it
+/// attaches a new template draft, which Save creates; over a valid or uncompilable script it
+/// attaches that script and keeps its file; over a copy Studio holds of a file that is no
+/// longer text, or is gone, it attaches the held copy.
+#[test]
+fn a_starter_template_keeps_its_results_for_other_scripts() {
+    for text in [None, Some(BROKEN)] {
+        let (_p, root) = with_prefabs();
+        if let Some(text) = text {
+            std::fs::write(root.join(GUIDE), text).unwrap();
+        }
+        let file = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+        let entity = unscripted_entity(&root);
+        let mut s = studio(&root);
+        s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
+            .unwrap();
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (file.as_str(), false)
+        );
+        assert_eq!(behavior_asset(&s, entity).as_deref(), Some(GUIDE));
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(std::fs::read_to_string(root.join(GUIDE)).unwrap(), file);
+    }
+
+    let (_p, root) = with_prefabs();
+    std::fs::remove_file(root.join(GUIDE)).unwrap();
+    let entity = unscripted_entity(&root);
+    let mut s = studio(&root);
+    s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
+        .unwrap();
+    assert!(s.scripts.documents[GUIDE].is_dirty(), "a new draft");
+    assert_eq!(behavior_asset(&s, entity).as_deref(), Some(GUIDE));
+    s.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert!(root.join(GUIDE).is_file(), "Save creates it");
+
+    for gone in [false, true] {
+        let (_q, root) = with_prefabs();
+        let entity = unscripted_entity(&root);
+        let mut s = studio(&root);
+        let held = s.scripts.documents[GUIDE].source.clone();
+        if gone {
+            std::fs::remove_file(root.join(GUIDE)).unwrap();
+        } else {
+            std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+        }
+        s.last_error_banner = None;
+        s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
+            .unwrap();
+        assert_eq!(s.last_error_banner, None, "held copy attaches");
+        assert_eq!(s.scripts.documents[GUIDE].source, held);
+        assert_eq!(behavior_asset(&s, entity).as_deref(), Some(GUIDE));
+    }
+}
+
+/// The script entity `id` has in Studio's map.
+fn behavior_asset(s: &StudioState, id: SceneEntityId) -> Option<String> {
+    let component = s.doc.entities.get(&id)?.components.get("patina.behavior")?;
+    component["asset"].as_str().map(str::to_owned)
 }
 
 /// Every file under `root` with its length and permissions, but the MCP session's own lock,
