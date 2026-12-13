@@ -490,21 +490,77 @@ impl Camera3d {
     }
 }
 
-/// Computes the exact column-major `3x3` normal matrix (`inverse(transpose(upper3x3(model)))`).
+/// Computes the exact column-major `3x3` normal matrix (`inverse(transpose(upper3x3(model)))`)
+/// in `f64` so wide finite scales (`> 1.5e13`) never overflow `f32` determinants to `+Inf` or
+/// collapse columns to `[0, 0, 0]` / `NaN`.
 #[must_use]
 pub fn normal_matrix_from_model(model: Mat4) -> [[f32; 3]; 3] {
     let upper = Mat3::from_mat4(model);
-    let det = upper.determinant();
-    let n = if det.abs() > 1e-8 {
-        upper.inverse().transpose()
+    if !upper.is_finite() {
+        return Mat3::IDENTITY.to_cols_array_2d();
+    }
+    let cols = upper.to_cols_array_2d();
+    let max_abs = cols
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, &v| acc.max(f64::from(v).abs()));
+    if !(max_abs > 1e-35 && max_abs.is_finite()) {
+        return Mat3::IDENTITY.to_cols_array_2d();
+    }
+    // Pre-scale only when magnitudes would otherwise overflow/underflow f32 inverse representation.
+    let pre_scale = if !(1e-20..=1e20).contains(&max_abs) {
+        1.0 / max_abs
     } else {
-        Mat3::IDENTITY
+        1.0
     };
-    [
-        n.x_axis.to_array(),
-        n.y_axis.to_array(),
-        n.z_axis.to_array(),
-    ]
+    let d_upper = glam::DMat3::from_cols_array_2d(&[
+        [
+            f64::from(cols[0][0]) * pre_scale,
+            f64::from(cols[0][1]) * pre_scale,
+            f64::from(cols[0][2]) * pre_scale,
+        ],
+        [
+            f64::from(cols[1][0]) * pre_scale,
+            f64::from(cols[1][1]) * pre_scale,
+            f64::from(cols[1][2]) * pre_scale,
+        ],
+        [
+            f64::from(cols[2][0]) * pre_scale,
+            f64::from(cols[2][1]) * pre_scale,
+            f64::from(cols[2][2]) * pre_scale,
+        ],
+    ]);
+    let det = d_upper.determinant();
+    if !det.is_finite() || det.abs() <= 1e-18 {
+        return Mat3::IDENTITY.to_cols_array_2d();
+    }
+    let mut inv_t = d_upper.inverse().transpose().to_cols_array_2d();
+    let inv_max = inv_t
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if !inv_max.is_finite() || inv_max == 0.0 {
+        return Mat3::IDENTITY.to_cols_array_2d();
+    }
+    if !(1e-25..=1e25).contains(&inv_max) {
+        let s = 1.0 / inv_max;
+        for col in &mut inv_t {
+            for lane in col {
+                *lane *= s;
+            }
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let out = [
+        [inv_t[0][0] as f32, inv_t[0][1] as f32, inv_t[0][2] as f32],
+        [inv_t[1][0] as f32, inv_t[1][1] as f32, inv_t[1][2] as f32],
+        [inv_t[2][0] as f32, inv_t[2][1] as f32, inv_t[2][2] as f32],
+    ];
+    if out.iter().flatten().all(|v| v.is_finite()) {
+        out
+    } else {
+        Mat3::IDENTITY.to_cols_array_2d()
+    }
 }
 
 /// Primary directional light (sun/moon) with 2-cascade texel-snapped orthographic CSM settings.

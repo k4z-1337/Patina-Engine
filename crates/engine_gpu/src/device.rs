@@ -1038,6 +1038,129 @@ impl GpuDevice {
         }
     }
 
+    /// Executes `init_fn` transactionally: if `init_fn` returns `Err`, every GPU resource handle
+    /// newly allocated during `init_fn` (and still live on `self`) is automatically destroyed in
+    /// reverse dependency order (`compute_pipelines`, `render_pipelines`, `bind_groups`,
+    /// `bind_group_layouts`, `shaders`, `samplers`, `textures`, `buffers`), leaving pre-existing
+    /// handles untouched.
+    pub fn run_transactional<T, F>(&mut self, init_fn: F) -> Result<T, GpuError>
+    where
+        F: FnOnce(&mut Self) -> Result<T, GpuError>,
+    {
+        use std::collections::BTreeSet;
+
+        let before_cp: BTreeSet<(u32, u32)> = self
+            .compute_pipelines
+            .iter_live()
+            .map(|(i, g, _)| (i, g))
+            .collect();
+        let before_rp: BTreeSet<(u32, u32)> = self
+            .render_pipelines
+            .iter_live()
+            .map(|(i, g, _)| (i, g))
+            .collect();
+        let before_bg: BTreeSet<(u32, u32)> = self
+            .bind_groups
+            .iter_live()
+            .map(|(i, g, _)| (i, g))
+            .collect();
+        let before_bgl: BTreeSet<(u32, u32)> = self
+            .bind_group_layouts
+            .iter_live()
+            .map(|(i, g, _)| (i, g))
+            .collect();
+        let before_sh: BTreeSet<(u32, u32)> =
+            self.shaders.iter_live().map(|(i, g, _)| (i, g)).collect();
+        let before_sa: BTreeSet<(u32, u32)> =
+            self.samplers.iter_live().map(|(i, g, _)| (i, g)).collect();
+        let before_tx: BTreeSet<(u32, u32)> =
+            self.textures.iter_live().map(|(i, g, _)| (i, g)).collect();
+        let before_bf: BTreeSet<(u32, u32)> =
+            self.buffers.iter_live().map(|(i, g, _)| (i, g)).collect();
+
+        match init_fn(self) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                let new_cp: Vec<(u32, u32)> = self
+                    .compute_pipelines
+                    .iter_live()
+                    .map(|(i, g, _)| (i, g))
+                    .filter(|h| !before_cp.contains(h))
+                    .collect();
+                for (i, g) in new_cp.into_iter().rev() {
+                    let _ =
+                        self.destroy_compute_pipeline(ComputePipelineHandle::from_raw_parts(i, g));
+                }
+                let new_rp: Vec<(u32, u32)> = self
+                    .render_pipelines
+                    .iter_live()
+                    .map(|(i, g, _)| (i, g))
+                    .filter(|h| !before_rp.contains(h))
+                    .collect();
+                for (i, g) in new_rp.into_iter().rev() {
+                    let _ =
+                        self.destroy_render_pipeline(RenderPipelineHandle::from_raw_parts(i, g));
+                }
+                let new_bg: Vec<(u32, u32)> = self
+                    .bind_groups
+                    .iter_live()
+                    .map(|(i, g, _)| (i, g))
+                    .filter(|h| !before_bg.contains(h))
+                    .collect();
+                for (i, g) in new_bg.into_iter().rev() {
+                    let _ = self.destroy_bind_group(BindGroupHandle::from_raw_parts(i, g));
+                }
+                let new_bgl: Vec<(u32, u32)> = self
+                    .bind_group_layouts
+                    .iter_live()
+                    .map(|(i, g, _)| (i, g))
+                    .filter(|h| !before_bgl.contains(h))
+                    .collect();
+                for (i, g) in new_bgl.into_iter().rev() {
+                    let _ =
+                        self.destroy_bind_group_layout(BindGroupLayoutHandle::from_raw_parts(i, g));
+                }
+                let new_sh: Vec<(u32, u32)> = self
+                    .shaders
+                    .iter_live()
+                    .map(|(i, g, _)| (i, g))
+                    .filter(|h| !before_sh.contains(h))
+                    .collect();
+                for (i, g) in new_sh.into_iter().rev() {
+                    let _ = self.destroy_shader(ShaderHandle::from_raw_parts(i, g));
+                }
+                let new_sa: Vec<(u32, u32)> = self
+                    .samplers
+                    .iter_live()
+                    .map(|(i, g, _)| (i, g))
+                    .filter(|h| !before_sa.contains(h))
+                    .collect();
+                for (i, g) in new_sa.into_iter().rev() {
+                    let _ = self.destroy_sampler(SamplerHandle::from_raw_parts(i, g));
+                }
+                let new_tx: Vec<(u32, u32)> = self
+                    .textures
+                    .iter_live()
+                    .map(|(i, g, _)| (i, g))
+                    .filter(|h| !before_tx.contains(h))
+                    .collect();
+                for (i, g) in new_tx.into_iter().rev() {
+                    let _ = self.destroy_texture(TextureHandle::from_raw_parts(i, g));
+                }
+                let new_bf: Vec<(u32, u32)> = self
+                    .buffers
+                    .iter_live()
+                    .map(|(i, g, _)| (i, g))
+                    .filter(|h| !before_bf.contains(h))
+                    .collect();
+                for (i, g) in new_bf.into_iter().rev() {
+                    let _ = self.destroy_buffer(BufferHandle::from_raw_parts(i, g));
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn validate_buffer_desc(
         capabilities: &GpuCapabilities,
         desc: &BufferDesc,
@@ -1370,10 +1493,13 @@ impl GpuDevice {
             view_formats: &[],
         });
         let view = raw.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut stored_desc = desc.clone();
+        stored_desc.mip_levels = mip_levels;
+        stored_desc.sample_count = desc.sample_count.max(1);
         let (idx, generation) = self.textures.insert(TextureEntry {
             raw,
             view,
-            desc: desc.clone(),
+            desc: stored_desc,
             retained_mips: Vec::new(),
         })?;
         Ok(TextureHandle::from_raw_parts(idx, generation))
@@ -3579,7 +3705,7 @@ impl FrameEncoder {
                             &entry.view,
                             entry.desc.width,
                             entry.desc.height,
-                            entry.desc.sample_count,
+                            entry.desc.sample_count.max(1),
                             entry.desc.format.to_wgpu(),
                         ))
                     }
@@ -3690,7 +3816,11 @@ impl FrameEncoder {
                     ),
                 });
             }
-            let (dw, dh, ds) = (entry.desc.width, entry.desc.height, entry.desc.sample_count);
+            let (dw, dh, ds) = (
+                entry.desc.width,
+                entry.desc.height,
+                entry.desc.sample_count.max(1),
+            );
             if let Some((pw, ph, ps)) = pass_extent {
                 if (dw, dh) != (pw, ph) || ds != ps {
                     return Err(GpuError::InvalidDescriptor {

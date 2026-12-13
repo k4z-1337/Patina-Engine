@@ -263,17 +263,20 @@ impl MorphMesh3d {
         self.evaluate(&self.default_weights)
     }
 
-    /// Pointer-width-independent 64-bit FNV-1a digest of the evaluated morphed vertex stream.
+    /// Pointer-width-independent 64-bit FNV-1a digest of the evaluated morphed vertex & index stream.
     #[must_use]
     pub fn state_digest_u64(&self, weights: &[f32]) -> u64 {
         let mut vertices = Vec::with_capacity(self.base_mesh.vertices.len());
         self.evaluate_into(weights, &mut vertices);
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |state: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *state ^= u64::from(b);
+                *state = state.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
         let count_u64 = u64::try_from(vertices.len()).unwrap_or(0);
-        for b in count_u64.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+        mix(&mut h, &count_u64.to_le_bytes());
         for v in &vertices {
             for f in [
                 v.position[0],
@@ -282,18 +285,30 @@ impl MorphMesh3d {
                 v.normal[0],
                 v.normal[1],
                 v.normal[2],
+                v.uv[0],
+                v.uv[1],
                 v.tangent[0],
                 v.tangent[1],
                 v.tangent[2],
                 v.tangent[3],
             ] {
-                // Canonicalize -0.0 to +0.0 for deterministic cross-target digests.
-                let bits = if f == 0.0 { 0u32 } else { f.to_bits() };
-                for b in bits.to_le_bytes() {
-                    h ^= u64::from(b);
-                    h = h.wrapping_mul(0x0100_0000_01b3);
-                }
+                // Canonicalize -0.0 and NaN payloads for deterministic cross-target digests.
+                let bits = if f.is_nan() {
+                    0x7fc0_0000_u32
+                } else if f == 0.0 {
+                    0_u32
+                } else {
+                    f.to_bits()
+                };
+                mix(&mut h, &bits.to_le_bytes());
             }
+            mix(&mut h, &v.joints_packed.to_le_bytes());
+            mix(&mut h, &v.weights);
+        }
+        let idx_len = u64::try_from(self.base_mesh.indices.len()).unwrap_or(0);
+        mix(&mut h, &idx_len.to_le_bytes());
+        for &idx in &self.base_mesh.indices {
+            mix(&mut h, &idx.to_le_bytes());
         }
         h
     }

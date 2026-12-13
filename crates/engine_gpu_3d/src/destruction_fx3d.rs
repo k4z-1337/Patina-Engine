@@ -1091,6 +1091,18 @@ impl CosmeticFxPool3d {
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h = Fnv64::new();
+        h.u8(u8::from(self.budget.enabled));
+        for cap in [
+            self.budget.max_shards,
+            self.budget.max_dust,
+            self.budget.max_sparks,
+            self.budget.max_scorch,
+            self.budget.shard_lifetime_ticks,
+            self.budget.dust_lifetime_ticks,
+            self.budget.spark_lifetime_ticks,
+        ] {
+            h.u32(cap);
+        }
         h.u64(self.tick);
         h.u64(self.events_ingested);
         for len in [
@@ -1109,7 +1121,14 @@ impl CosmeticFxPool3d {
             for v in s.offset {
                 h.f64(v);
             }
-            for v in s.vel.iter().chain(&s.rot).chain(&s.spin).chain(&s.scale) {
+            for v in s
+                .vel
+                .iter()
+                .chain(&s.rot)
+                .chain(&s.spin)
+                .chain(&s.scale)
+                .chain(&s.tint)
+            {
                 h.f32(*v);
             }
         }
@@ -1120,7 +1139,13 @@ impl CosmeticFxPool3d {
             for v in p.offset {
                 h.f64(v);
             }
-            for v in p.vel.iter().chain(&p.size).chain(&p.color) {
+            for v in p
+                .vel
+                .iter()
+                .chain(&p.size)
+                .chain(&p.color)
+                .chain(std::iter::once(&p.roll))
+            {
                 h.f32(*v);
             }
         }
@@ -1310,7 +1335,7 @@ impl CosmeticFxPool3d {
 }
 
 /// Golden digest of [`cosmetic_fx_golden_digest`], pinned identical on 64-bit native and `wasm32`.
-pub const EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D: u64 = 0xd8a4_6035_2a55_48c3;
+pub const EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D: u64 = 0x99b6_0c2f_2ed1_2a00;
 
 /// Runs a fixed journal script through a desktop-budget pool for 45 ticks and returns its digest
 /// (used to prove cross-width determinism natively and in the browser).
@@ -1512,11 +1537,23 @@ impl Fnv64 {
         self.bytes(&v.to_le_bytes());
     }
     fn f32(&mut self, v: f32) {
-        let bits = if v == 0.0 { 0 } else { v.to_bits() };
+        let bits = if v.is_nan() {
+            0x7fc0_0000
+        } else if v == 0.0 {
+            0
+        } else {
+            v.to_bits()
+        };
         self.u32(bits);
     }
     fn f64(&mut self, v: f64) {
-        let bits = if v == 0.0 { 0 } else { v.to_bits() };
+        let bits = if v.is_nan() {
+            0x7ff8_0000_0000_0000
+        } else if v == 0.0 {
+            0
+        } else {
+            v.to_bits()
+        };
         self.u64(bits);
     }
     const fn finish(&self) -> u64 {

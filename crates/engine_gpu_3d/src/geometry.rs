@@ -86,50 +86,57 @@ impl MeshData3d {
     /// (`> 1e19`) never overflow `f32` squared distance to `+Inf`.
     #[must_use]
     pub fn bounding_sphere(&self) -> ([f32; 3], f32) {
-        if self.vertices.is_empty() {
-            return ([0.0, 0.0, 0.0], 0.0);
-        }
-        let mut min_p = glam::DVec3::splat(f64::INFINITY);
-        let mut max_p = glam::DVec3::splat(f64::NEG_INFINITY);
-        let mut any_finite = false;
-        for v in &self.vertices {
-            if v.position.iter().all(|c| c.is_finite()) {
-                let p = glam::DVec3::new(
-                    f64::from(v.position[0]),
-                    f64::from(v.position[1]),
-                    f64::from(v.position[2]),
-                );
-                min_p = min_p.min(p);
-                max_p = max_p.max(p);
-                any_finite = true;
-            }
-        }
-        if !any_finite {
-            return ([0.0, 0.0, 0.0], 0.0);
-        }
-        let center = min_p * 0.5 + max_p * 0.5;
-        let mut radius_sq = 0.0_f64;
-        for v in &self.vertices {
-            if v.position.iter().all(|c| c.is_finite()) {
-                let p = glam::DVec3::new(
-                    f64::from(v.position[0]),
-                    f64::from(v.position[1]),
-                    f64::from(v.position[2]),
-                );
-                radius_sq = radius_sq.max((p - center).length_squared());
-            }
-        }
-        let radius = radius_sq.sqrt().clamp(0.0, f64::from(f32::MAX));
-        #[allow(clippy::cast_possible_truncation)]
-        (
-            [
-                center.x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
-                center.y.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
-                center.z.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
-            ],
-            radius as f32,
-        )
+        compute_vertices_bounding_sphere_3d(&self.vertices)
     }
+}
+
+/// Evaluates a conservative `(center, radius)` local bounding sphere over `vertices` in `f64`,
+/// skipping any non-finite vertex positions and clamping extreme spans cleanly to finite `f32`.
+#[must_use]
+pub fn compute_vertices_bounding_sphere_3d(vertices: &[Vertex3d]) -> ([f32; 3], f32) {
+    if vertices.is_empty() {
+        return ([0.0, 0.0, 0.0], 0.0);
+    }
+    let mut min_p = glam::DVec3::splat(f64::INFINITY);
+    let mut max_p = glam::DVec3::splat(f64::NEG_INFINITY);
+    let mut any_finite = false;
+    for v in vertices {
+        if v.position.iter().all(|c| c.is_finite()) {
+            let p = glam::DVec3::new(
+                f64::from(v.position[0]),
+                f64::from(v.position[1]),
+                f64::from(v.position[2]),
+            );
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+            any_finite = true;
+        }
+    }
+    if !any_finite {
+        return ([0.0, 0.0, 0.0], 0.0);
+    }
+    let center = min_p * 0.5 + max_p * 0.5;
+    let mut radius_sq = 0.0_f64;
+    for v in vertices {
+        if v.position.iter().all(|c| c.is_finite()) {
+            let p = glam::DVec3::new(
+                f64::from(v.position[0]),
+                f64::from(v.position[1]),
+                f64::from(v.position[2]),
+            );
+            radius_sq = radius_sq.max((p - center).length_squared());
+        }
+    }
+    let radius = radius_sq.sqrt().clamp(0.0, f64::from(f32::MAX));
+    #[allow(clippy::cast_possible_truncation)]
+    (
+        [
+            center.x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+            center.y.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+            center.z.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+        ],
+        radius as f32,
+    )
 }
 
 /// Generates a smooth UV sphere centered at the origin with outward CCW triangles and exact tangents.
@@ -303,8 +310,16 @@ pub fn generate_box(half_extents: [f32; 3]) -> MeshData3d {
 /// Generates a horizontal XZ ground plane at `y = 0` facing `+Y` with outward CCW winding and tangents.
 #[must_use]
 pub fn generate_ground_plane(half_x: f32, half_z: f32) -> MeshData3d {
-    let hx = half_x.max(0.1);
-    let hz = half_z.max(0.1);
+    let hx = if half_x.is_finite() {
+        half_x.clamp(0.1, 1.0e6)
+    } else {
+        1.0
+    };
+    let hz = if half_z.is_finite() {
+        half_z.clamp(0.1, 1.0e6)
+    } else {
+        1.0
+    };
     let n = [0.0, 1.0, 0.0];
     let corners = [
         [-hx, 0.0, hz],

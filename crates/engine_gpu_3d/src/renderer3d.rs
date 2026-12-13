@@ -4312,7 +4312,11 @@ pub struct Renderer3d {
 
 impl Renderer3d {
     /// Creates a new Clustered Forward+ 3D renderer configured for the active `GpuDevice` tier.
-    pub fn new(gpu: &mut GpuDevice, mut config: Renderer3dConfig) -> Result<Self, GpuError> {
+    pub fn new(gpu: &mut GpuDevice, config: Renderer3dConfig) -> Result<Self, GpuError> {
+        gpu.run_transactional(|gpu| Self::new_inner(gpu, config))
+    }
+
+    fn new_inner(gpu: &mut GpuDevice, mut config: Renderer3dConfig) -> Result<Self, GpuError> {
         let max_dim = gpu.capabilities().max_texture_dimension_2d.max(64);
         config.width = config.width.clamp(16, max_dim);
         config.height = config.height.clamp(16, max_dim);
@@ -7646,21 +7650,9 @@ impl Renderer3d {
             });
         }
         gpu.write_buffer(mesh.vertex_buf, 0, bytemuck::cast_slice(vertices))?;
-        // Recompute conservative local bounding sphere from updated positions.
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for v in vertices {
-            let p = Vec3::from_array(v.position);
-            min = min.min(p);
-            max = max.max(p);
-        }
-        let center = (min + max) * 0.5;
-        let mut radius_sq = 0.0_f32;
-        for v in vertices {
-            radius_sq = radius_sq.max(Vec3::from_array(v.position).distance_squared(center));
-        }
-        mesh.local_bound_center = center.to_array();
-        mesh.local_bound_radius = radius_sq.sqrt().max(0.05);
+        let (center, radius) = crate::geometry::compute_vertices_bounding_sphere_3d(vertices);
+        mesh.local_bound_center = center;
+        mesh.local_bound_radius = radius.max(0.05);
         Ok(())
     }
 

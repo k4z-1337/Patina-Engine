@@ -1566,6 +1566,54 @@ fn fs_main() -> @location(0) vec4<f32> {
         gpu.destroy_texture(color_32).unwrap();
         gpu.destroy_texture(color_64).unwrap();
     }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn repro_s32_bug1_render_pass_normalizes_zero_sample_count_textures_to_1x() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let color_0 = gpu
+            .create_texture(&TextureDesc {
+                label: "color_sample_count_0".to_owned(),
+                width: 16,
+                height: 16,
+                sample_count: 0,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let depth_1 = gpu
+            .create_texture(&TextureDesc {
+                label: "depth_sample_count_1".to_owned(),
+                width: 16,
+                height: 16,
+                sample_count: 1,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+
+        let mut enc = gpu.create_encoder("s32_bug1_sample_count_0");
+        enc.render_pass(
+            &gpu,
+            None,
+            &RenderPassDesc {
+                label: "sample_0_plus_depth_1".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(color_0, ClearColor::BLACK)],
+                depth_attachment: Some(DepthAttachment::clear(depth_1, 1.0)),
+            },
+            |_| Ok(()),
+        )
+        .expect("TextureDesc { sample_count: 0 } normalized to 1x at creation must match 1x depth attachment in render_pass");
+        gpu.try_submit(enc).unwrap();
+
+        gpu.destroy_texture(depth_1).unwrap();
+        gpu.destroy_texture(color_0).unwrap();
+    }
 }
 
 #[test]

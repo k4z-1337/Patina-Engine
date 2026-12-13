@@ -3110,3 +3110,391 @@ fn repro_s31_bug10_debug_lines3d_sanitizes_infinite_radii_spacings_and_non_finit
         );
     }
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn repro_s32_bug3_renderer3d_new_rolls_back_allocated_gpu_handles_on_mid_init_error() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{Renderer3d, Renderer3dConfig};
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    // `max_requested_buffer_bytes: 128` allows `GpuDevice` + 15 textures + 4 samplers + `TextureTable`
+    // to allocate inside `Renderer3d::new`, then fails at the first uniform/ring buffer allocation!
+    let policy = NegotiationPolicy {
+        max_requested_buffer_bytes: 128,
+        ..NegotiationPolicy::default()
+    };
+    let mut gpu = GpuDevice::new_headless_blocking(&policy).unwrap();
+    let baseline = gpu.resource_stats();
+
+    let res = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 32,
+            height: 32,
+            enable_shadows: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    );
+    assert!(res.is_err());
+    assert_eq!(
+        gpu.resource_stats(),
+        baseline,
+        "Renderer3d::new must roll back all allocated textures, samplers, bind groups, and layouts on mid-init error"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn repro_s32_bug4_update_mesh_vertices_computes_f64_bounding_sphere_without_inf_or_nan_cull() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        Camera3d, DirectionalLight3d, InstancedBatch3d, Material3d, MeshData3d, MeshInstance3d,
+        Renderer3d, Renderer3dConfig, Scene3d, Vertex3d,
+    };
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 32,
+            height: 32,
+            enable_shadows: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mk_v = |p: [f32; 3]| Vertex3d {
+        position: p,
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.0, 0.0],
+        tangent: [1.0, 0.0, 0.0, 1.0],
+        joints_packed: 0,
+        weights: [255, 0, 0, 0],
+    };
+    let base_mesh = MeshData3d {
+        vertices: vec![
+            mk_v([-0.5, -0.5, 0.0]),
+            mk_v([0.5, -0.5, 0.0]),
+            mk_v([0.0, 0.5, 0.0]),
+            mk_v([0.0, 0.0, 0.0]),
+        ],
+        indices: vec![0, 1, 2],
+    };
+    let handle = renderer
+        .upload_mesh(&mut gpu, "dyn_tri_wide_x", &base_mesh)
+        .unwrap();
+
+    // Update vertices with wide finite span `[-1e20, 1e20]` along X (crossing `x = 0` right in front of
+    // camera): `MeshData3d::bounding_sphere()` evaluates radius in `f64` (`1e20`, finite!), whereas old
+    // `update_mesh_vertices` overflowed `f32` `distance_squared` (`1e40 = +Inf`), poisoning
+    // `local_bound_radius = +Inf` so `FrustumPlanes3d::sphere_visible` falsely culled the batch (`0` drawn)!
+    let mut updated = base_mesh.vertices.clone();
+    updated[0].position = [-1.0e20, -0.5, 0.0];
+    updated[1].position = [1.0e20, -0.5, 0.0];
+    updated[2].position = [0.0, 0.5, 0.0];
+    renderer
+        .update_mesh_vertices(&mut gpu, handle, &updated)
+        .unwrap();
+
+    let scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 0.0, 3.0],
+            target_world: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 60.0_f32.to_radians(),
+            near: 0.1,
+            far: 50.0,
+        },
+        sun: DirectionalLight3d::default(),
+        instanced_batches: vec![InstancedBatch3d {
+            mesh: handle,
+            material: Material3d::pbr([0.9, 0.2, 0.2], 0.0, 0.5),
+            casts_shadow: false,
+            instances: vec![MeshInstance3d {
+                position_world: [0.0, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                tint: [1.0, 1.0, 1.0],
+            }],
+        }],
+        ..Scene3d::default()
+    };
+    let (stats, _) = renderer.render_frame(&mut gpu, &scene, None).unwrap();
+    assert_eq!(
+        stats.instanced_instances_drawn, 1,
+        "update_mesh_vertices must match MeshData3d::bounding_sphere() f64/NaN-safe bounds instead of overflowing local_bound_radius to +Inf and falsely culling the mesh (stats={stats:?})"
+    );
+}
+
+#[test]
+fn repro_s32_bug5_normal_matrix_from_model_never_emits_nan_or_zero_on_extreme_finite_scales() {
+    use engine_gpu_3d::normal_matrix_from_model;
+
+    for s in [2.0e13_f32, 2.0e20_f32] {
+        let nm = normal_matrix_from_model(glam::Mat4::from_scale(glam::Vec3::splat(s)));
+        assert!(
+            nm.iter().flatten().all(|v| v.is_finite()),
+            "normal_matrix_from_model must emit finite lanes on scale={s:e}, got {nm:?}"
+        );
+        let len0 = glam::Vec3::from_array(nm[0]).length();
+        assert!(
+            len0 > 1e-30 || nm == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "normal_matrix_from_model must not collapse to all-zeros on f32 determinant overflow (scale={s:e}, nm={nm:?})"
+        );
+    }
+}
+
+#[test]
+fn repro_s32_bug6_foliage_field3d_state_digest_preserves_nan_origin_and_full_f64_relative_positions()
+ {
+    use engine_gpu_3d::{FoliageField3d, FoliageInstance3d};
+
+    let mut meadow_valid = FoliageField3d::meadow([0.0, 0.0, 0.0]);
+    meadow_valid.instances.push(FoliageInstance3d {
+        position_world: [10.0, 0.0, 10.0],
+        yaw_radians: 0.0,
+        scale: 1.0,
+        height_scale: 1.0,
+        tint: [1.0, 1.0, 1.0],
+        stiffness: 0.5,
+    });
+    let mut meadow_nan_origin = meadow_valid.clone();
+    meadow_nan_origin.origin_world = [f64::NAN, 0.0, 0.0];
+    assert_ne!(
+        meadow_valid.state_digest_u64(),
+        meadow_nan_origin.state_digest_u64(),
+        "FoliageField3d::state_digest_u64 must not silently replace NaN origin_world with 0.0"
+    );
+
+    let mut field_1 = FoliageField3d::meadow([0.0, 0.0, 0.0]);
+    field_1.instances.push(FoliageInstance3d {
+        position_world: [100_000.0, 0.0, 0.0],
+        yaw_radians: 0.0,
+        scale: 1.0,
+        height_scale: 1.0,
+        tint: [1.0, 1.0, 1.0],
+        stiffness: 0.5,
+    });
+    let mut field_2 = field_1.clone();
+    field_2.instances[0].position_world = [100_000.003, 0.0, 0.0];
+    assert_ne!(
+        field_1.state_digest_u64(),
+        field_2.state_digest_u64(),
+        "FoliageField3d::state_digest_u64 must preserve full f64 relative position precision instead of narrowing to f32"
+    );
+}
+
+#[test]
+fn repro_s32_bug7_cosmetic_fx_pool3d_canonicalizes_nan_seeds_and_hashes_shard_tint_and_budget() {
+    use engine_gpu_3d::{
+        CosmeticFxBudget3d, CosmeticFxPool3d, DamageKind3d, FxEventContext3d, FxJournalEvent3d,
+        MaterialPreset3d,
+    };
+
+    let ev_nan_a = FxJournalEvent3d::Damage {
+        tick: 1,
+        structure: 42,
+        piece: 7,
+        kind: DamageKind3d::Impact,
+        amount: f32::from_bits(0x7fc0_0001),
+        position: [0.0, 1.0, 0.0],
+        direction: [0.0, 0.0, 1.0],
+        source: 9,
+    };
+    let ev_nan_b = FxJournalEvent3d::Damage {
+        tick: 1,
+        structure: 42,
+        piece: 7,
+        kind: DamageKind3d::Impact,
+        amount: f32::from_bits(0xffc0_0042),
+        position: [0.0, 1.0, 0.0],
+        direction: [0.0, 0.0, 1.0],
+        source: 9,
+    };
+    assert_eq!(
+        ev_nan_a.seed_u64(),
+        ev_nan_b.seed_u64(),
+        "FxJournalEvent3d::seed_u64 must canonicalize NaN sign/payload bits"
+    );
+
+    let mut pool_brick = CosmeticFxPool3d::new(CosmeticFxBudget3d::webgl2_compat());
+    let mut pool_concrete = CosmeticFxPool3d::new(CosmeticFxBudget3d::webgl2_compat());
+    let ev_break = FxJournalEvent3d::Damage {
+        tick: 2,
+        structure: 10,
+        piece: 1,
+        kind: DamageKind3d::Explosive,
+        amount: 25.0,
+        position: [0.0, 1.0, 0.0],
+        direction: [0.0, 1.0, 0.0],
+        source: 1,
+    };
+    pool_brick.ingest(
+        &ev_break,
+        &FxEventContext3d {
+            origin_world: [0.0, 0.0, 0.0],
+            material: MaterialPreset3d::Brick,
+            material_slot: 0,
+            anchor_local: None,
+        },
+    );
+    pool_concrete.ingest(
+        &ev_break,
+        &FxEventContext3d {
+            origin_world: [0.0, 0.0, 0.0],
+            material: MaterialPreset3d::Concrete,
+            material_slot: 0,
+            anchor_local: None,
+        },
+    );
+    assert_ne!(
+        pool_brick.state_digest_u64(),
+        pool_concrete.state_digest_u64(),
+        "CosmeticFxPool3d::state_digest_u64 must include shard tint & puff roll"
+    );
+}
+
+#[test]
+fn repro_s32_bug8_morph_mesh3d_and_selection_outline3d_state_digests_cover_indices_uvs_and_disabled_lists()
+ {
+    use engine_gpu_3d::{MorphMesh3d, SelectionOutline3dSettings, generate_box};
+
+    let mesh_ccw = generate_box([0.5, 0.5, 0.5]);
+    let mut mesh_cw = mesh_ccw.clone();
+    mesh_cw.indices.swap(0, 1);
+
+    let morph_ccw = MorphMesh3d {
+        base_mesh: mesh_ccw,
+        targets: Vec::new(),
+        default_weights: Vec::new(),
+    };
+    let morph_cw = MorphMesh3d {
+        base_mesh: mesh_cw,
+        targets: Vec::new(),
+        default_weights: Vec::new(),
+    };
+    assert_ne!(
+        morph_ccw.state_digest_u64(&[]),
+        morph_cw.state_digest_u64(&[]),
+        "MorphMesh3d::state_digest_u64 must include triangle indices, UVs, and skinning attributes"
+    );
+
+    let sel_empty = SelectionOutline3dSettings {
+        enabled: false,
+        ..SelectionOutline3dSettings::default()
+    };
+    let sel_with_items = SelectionOutline3dSettings {
+        enabled: false,
+        selected_items: vec![1, 5, 90],
+        ..SelectionOutline3dSettings::default()
+    };
+    assert_ne!(
+        sel_empty.state_digest_u64(),
+        sel_with_items.state_digest_u64(),
+        "SelectionOutline3dSettings::state_digest_u64 must include selected_items even when enabled == false or item >= 64"
+    );
+}
+
+#[test]
+fn repro_s32_bug9_debris_cpu_ray_picking_matches_gpu_scale_and_quaternion_sanitization() {
+    use engine_gpu_3d::{
+        Camera3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
+        DebrisMaterialEntry3d, FrustumPlanes3d, Material3d, MeshCollider3d, MeshHandle3d, PieceKey,
+        Ray3d, Scene3d, generate_box, pick_scene_with_debris_3d,
+    };
+
+    let box_mesh = generate_box([0.5, 0.5, 0.5]);
+    let collider = MeshCollider3d::from_mesh(&box_mesh);
+    let dummy_handle: MeshHandle3d = serde_json::from_str("1").unwrap();
+    let mat_entry = DebrisMaterialEntry3d {
+        lod0_mesh: dummy_handle,
+        lod1_mesh: dummy_handle,
+        material: Material3d::pbr([0.7, 0.7, 0.7], 0.0, 0.6),
+    };
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 5.0],
+        target_world: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_radians: 60.0_f32.to_radians(),
+        near: 0.1,
+        far: 100.0,
+    };
+    let frustum = FrustumPlanes3d::from_view_proj(cam.view_proj_camera_relative(1.0));
+    let chunks = [DebrisChunkInput3d {
+        key: Some(PieceKey {
+            structure: 1,
+            piece: 10,
+        }),
+        class: DebrisClass3d::StructuralPiece,
+        material_slot: 0,
+        position_world: [0.0, 0.0, 0.0],
+        rotation_quat: [1.0e20, 0.0, 0.0, 1.0e20],
+        scale: [f32::INFINITY, 1.0, 1.0],
+        tint: [1.0, 1.0, 1.0],
+        bounding_radius_local: 0.9,
+    }];
+    let mut pool = DebrisBatchPool3d::with_capacity(64);
+    pool.prepare_frame(
+        &cam,
+        &frustum,
+        1,
+        &chunks,
+        &DebrisBudget3d::desktop_webgpu(),
+        0,
+    );
+    assert_eq!(pool.accepted_count(), 1);
+
+    let ray = Ray3d::new([0.35, 0.0, 5.0], [0.0, 0.0, -1.0]);
+    let hit = pick_scene_with_debris_3d(
+        &ray,
+        &Scene3d::default(),
+        Some((&pool, std::slice::from_ref(&mat_entry), &chunks)),
+        |_| Some(&collider),
+        50.0,
+    );
+    assert!(
+        hit.is_some(),
+        "pick_scene_with_debris_3d must match GPU DebrisBatchPool3d scale/quaternion sanitization instead of returning None"
+    );
+}
+
+#[test]
+fn repro_s32_bug10_heightfield_to_normal_rgba8_f64_normalization_and_ground_plane_finiteness() {
+    use engine_gpu_3d::{generate_ground_plane, heightfield_to_normal_rgba8};
+
+    let normals = heightfield_to_normal_rgba8(2, 2, &[0.0, 1.0, 0.0, 1.0], 1.0e20);
+    // Pixel 0 has nonzero X slope (`dx != 0`), so encoded normal must NOT collapse to `[128, 128, 128, 255]` (`(0,0,0)` zero vector)!
+    assert_ne!(
+        &normals[0..4],
+        &[128, 128, 128, 255],
+        "heightfield_to_normal_rgba8 must normalize Sobel gradients in f64 instead of overflowing f32 to zero-vector [128, 128, 128, 255]"
+    );
+
+    let plane = generate_ground_plane(f32::INFINITY, f32::NAN);
+    assert!(
+        plane
+            .vertices
+            .iter()
+            .all(|v| v.position.iter().all(|c| c.is_finite())
+                && v.tangent.iter().all(|c| c.is_finite())),
+        "generate_ground_plane must sanitize non-finite extents: {:?}",
+        plane.vertices
+    );
+}

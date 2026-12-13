@@ -212,6 +212,28 @@ impl Rig2d {
     ) -> Vec<BoneWorld2d> {
         let count = self.bones.len();
         let root_scale_x = if flip_x { -1.0f32 } else { 1.0f32 };
+        let clean_pos = |p: [f32; 2]| -> [f32; 2] {
+            [
+                if p[0].is_finite() { p[0] } else { 0.0 },
+                if p[1].is_finite() { p[1] } else { 0.0 },
+            ]
+        };
+        let clean_rot = |r: f32| -> f32 { if r.is_finite() { r } else { 0.0 } };
+        let clean_scale = |s: [f32; 2]| -> [f32; 2] {
+            [
+                if s[0].is_finite() {
+                    s[0].clamp(-1.0e6, 1.0e6)
+                } else {
+                    1.0
+                },
+                if s[1].is_finite() {
+                    s[1].clamp(-1.0e6, 1.0e6)
+                } else {
+                    1.0
+                },
+            ]
+        };
+        let safe_root_pos = clean_pos(root_pos_px);
         let mut resolved: Vec<Option<BoneWorld2d>> = vec![None; count];
         let mut stack = Vec::new();
 
@@ -239,39 +261,40 @@ impl Rig2d {
             }
 
             while let Some(idx) = stack.pop() {
-                let local = local_poses
+                let raw_local = local_poses
                     .get(idx)
                     .copied()
                     .unwrap_or(self.bones[idx].rest_local);
+                let l_pos = clean_pos(raw_local.pos_px);
+                let l_rot = clean_rot(raw_local.rotation_rad);
+                let l_scale = clean_scale(raw_local.scale);
                 let parent_w = self.bones[idx]
                     .parent
                     .and_then(|p| usize::try_from(p).ok())
                     .and_then(|p| resolved.get(p).copied().flatten())
                     .unwrap_or(BoneWorld2d {
-                        origin_px: root_pos_px,
+                        origin_px: safe_root_pos,
                         rotation_rad: 0.0,
                         scale: [root_scale_x, 1.0],
                     });
-                let scaled_offset = [
-                    local.pos_px[0] * parent_w.scale[0],
-                    local.pos_px[1] * parent_w.scale[1],
-                ];
-                let rot_offset = rotate_2d(scaled_offset, parent_w.rotation_rad);
+                let scaled_offset =
+                    clean_pos([l_pos[0] * parent_w.scale[0], l_pos[1] * parent_w.scale[1]]);
+                let rot_offset = clean_pos(rotate_2d(scaled_offset, parent_w.rotation_rad));
                 let handedness = if (parent_w.scale[0] * parent_w.scale[1]) < 0.0 {
                     -1.0
                 } else {
                     1.0
                 };
                 resolved[idx] = Some(BoneWorld2d {
-                    origin_px: [
+                    origin_px: clean_pos([
                         parent_w.origin_px[0] + rot_offset[0],
                         parent_w.origin_px[1] + rot_offset[1],
-                    ],
-                    rotation_rad: parent_w.rotation_rad + local.rotation_rad * handedness,
-                    scale: [
-                        parent_w.scale[0] * local.scale[0],
-                        parent_w.scale[1] * local.scale[1],
-                    ],
+                    ]),
+                    rotation_rad: clean_rot(parent_w.rotation_rad + l_rot * handedness),
+                    scale: clean_scale([
+                        parent_w.scale[0] * l_scale[0],
+                        parent_w.scale[1] * l_scale[1],
+                    ]),
                 });
             }
         }
@@ -280,7 +303,7 @@ impl Rig2d {
             .into_iter()
             .map(|b| {
                 b.unwrap_or(BoneWorld2d {
-                    origin_px: root_pos_px,
+                    origin_px: safe_root_pos,
                     rotation_rad: 0.0,
                     scale: [root_scale_x, 1.0],
                 })

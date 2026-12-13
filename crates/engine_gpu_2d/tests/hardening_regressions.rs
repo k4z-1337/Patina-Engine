@@ -2671,3 +2671,135 @@ fn repro_s31_bug5_pixel_font2d_preserves_whitespace_only_lines_and_sanitizes_nan
         "PixelFont2d::emit_sprites must never emit NaN glyph positions on NaN max_width_px / extra_line_spacing_px"
     );
 }
+
+#[test]
+fn repro_s32_bug2_skinned_mesh2d_mesh2d_custom_blend_ribbon_uv_and_rig2d_nan_sanitization() {
+    use engine_gpu::{BlendComponent, BlendFactor, BlendMode, BlendOperation, BlendState};
+    use engine_gpu_2d::{
+        Bone2d, BoneTransform2d, Layer2d, Mesh2d, RibbonTrail2d, Rig2d, SkinnedMesh2d,
+        SkinnedVertex2d,
+    };
+
+    // 1. `SkinnedMesh2d::deformed_digest_u64` must include triangle `indices` (e.g. `flip_x` winding
+    //    reversal on an X-symmetric triangle) and vertex `color`!
+    let rig = Rig2d {
+        bones: vec![Bone2d {
+            name: "root".to_owned(),
+            parent: None,
+            length_px: 10.0,
+            rest_local: BoneTransform2d::default(),
+        }],
+        attachments: Vec::new(),
+    };
+    let sym_mesh = SkinnedMesh2d {
+        slot_name: "cape".to_owned(),
+        vertices: vec![
+            SkinnedVertex2d {
+                bind_pos_px: [-4.0, 0.0],
+                uv: [0.5, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                bone_indices: [0, 0, 0, 0],
+                bone_weights: [1.0, 0.0, 0.0, 0.0],
+            },
+            SkinnedVertex2d {
+                bind_pos_px: [4.0, 0.0],
+                uv: [0.5, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                bone_indices: [0, 0, 0, 0],
+                bone_weights: [1.0, 0.0, 0.0, 0.0],
+            },
+            SkinnedVertex2d {
+                bind_pos_px: [0.0, 6.0],
+                uv: [0.5, 1.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                bone_indices: [0, 0, 0, 0],
+                bone_weights: [1.0, 0.0, 0.0, 0.0],
+            },
+        ],
+        indices: vec![0, 1, 2],
+        texture: None,
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        blend: BlendMode::AlphaBlend,
+        layer: Layer2d::ACTORS,
+        sort_y_offset: 0.0,
+        stable_id: 1,
+        inverse_bind_poses: vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]],
+    };
+    let mut tinted_mesh = sym_mesh.clone();
+    tinted_mesh.vertices[0].color = [1.0, 0.0, 0.0, 1.0];
+    assert_ne!(
+        sym_mesh.deformed_digest_u64(&rig, &[], [0.0, 0.0], false),
+        tinted_mesh.deformed_digest_u64(&rig, &[], [0.0, 0.0], false),
+        "SkinnedMesh2d::deformed_digest_u64 must include vertex colors"
+    );
+    let mut reversed_mesh = sym_mesh.clone();
+    reversed_mesh.indices = vec![0, 2, 1];
+    assert_ne!(
+        sym_mesh.deformed_digest_u64(&rig, &[], [0.0, 0.0], false),
+        reversed_mesh.deformed_digest_u64(&rig, &[], [0.0, 0.0], false),
+        "SkinnedMesh2d::deformed_digest_u64 must include triangle winding indices"
+    );
+
+    // 2. `Mesh2d::state_digest_u64` must distinguish distinct `BlendMode::Custom(BlendState)` blends!
+    let over = BlendComponent {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::OneMinusSrcAlpha,
+        operation: BlendOperation::Add,
+    };
+    let max_comp = BlendComponent {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Max,
+    };
+    let mut m_over = Mesh2d::solid_polygon(
+        &[[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]],
+        [1.0; 4],
+        Layer2d::ACTORS,
+    );
+    m_over.blend = BlendMode::Custom(BlendState {
+        color: over,
+        alpha: over,
+    });
+    let mut m_max = m_over.clone();
+    m_max.blend = BlendMode::Custom(BlendState {
+        color: max_comp,
+        alpha: over,
+    });
+    assert_ne!(
+        m_over.state_digest_u64(),
+        m_max.state_digest_u64(),
+        "Mesh2d::state_digest_u64 must hash Custom(BlendState) factors and operations"
+    );
+
+    // 3. `RibbonTrail2d::build_mesh` with infinite `uv_repeat_x` (`0.0 * Inf = NaN` at vertex 0!)
+    //    and `Rig2d::evaluate_world_bones` with infinite rotation/scale must emit strictly finite outputs!
+    let ribbon = RibbonTrail2d {
+        points_px: vec![[0.0, 0.0], [10.0, 0.0]],
+        uv_repeat_x: f32::INFINITY,
+        ..RibbonTrail2d::default()
+    };
+    let r_mesh = ribbon.build_mesh();
+    assert!(
+        r_mesh
+            .vertices
+            .iter()
+            .all(|v| v.pos_px.iter().all(|c| c.is_finite()) && v.uv.iter().all(|c| c.is_finite())),
+        "RibbonTrail2d::build_mesh must sanitize infinite uv_repeat_x (0.0 * Inf = NaN): {:?}",
+        r_mesh.vertices
+    );
+
+    let bad_pose = [BoneTransform2d {
+        pos_px: [0.0, 0.0],
+        rotation_rad: f32::INFINITY,
+        scale: [f32::INFINITY, 1.0],
+    }];
+    let world_bones = rig.evaluate_world_bones([f32::NAN, 0.0], false, &bad_pose);
+    assert!(
+        world_bones.iter().all(|b| {
+            b.origin_px.iter().all(|c| c.is_finite())
+                && b.rotation_rad.is_finite()
+                && b.scale.iter().all(|c| c.is_finite())
+        }),
+        "Rig2d::evaluate_world_bones must sanitize non-finite root/local poses: {world_bones:?}"
+    );
+}

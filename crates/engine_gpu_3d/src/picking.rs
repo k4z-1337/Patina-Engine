@@ -705,9 +705,21 @@ pub fn ray_intersect_mesh_quat(
     if !scale.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let q = Quat::from_array(rotation_quat);
-    let q_norm = if q.length_squared() > 1e-8 && q.is_finite() {
-        q.normalize()
+    let q_norm = if rotation_quat.iter().all(|v| v.is_finite()) {
+        let dq = glam::DVec4::new(
+            f64::from(rotation_quat[0]),
+            f64::from(rotation_quat[1]),
+            f64::from(rotation_quat[2]),
+            f64::from(rotation_quat[3]),
+        );
+        let len = dq.length();
+        if len.is_finite() && len > 1e-12 {
+            let dn = dq / len;
+            #[allow(clippy::cast_possible_truncation)]
+            Quat::from_xyzw(dn.x as f32, dn.y as f32, dn.z as f32, dn.w as f32)
+        } else {
+            Quat::IDENTITY
+        }
     } else {
         Quat::IDENTITY
     };
@@ -967,10 +979,17 @@ pub fn pick_scene_with_debris_3d<'a>(
             let Some(collider) = colliders(mesh) else {
                 continue;
             };
+            let clean_s = |s: f32| -> f32 {
+                if s.is_finite() {
+                    s.clamp(0.01, 1.0e4)
+                } else {
+                    1.0
+                }
+            };
             let scale = [
-                chunk.scale[0].max(0.01),
-                chunk.scale[1].max(0.01),
-                chunk.scale[2].max(0.01),
+                clean_s(chunk.scale[0]),
+                clean_s(chunk.scale[1]),
+                clean_s(chunk.scale[2]),
             ];
             if let Some(hit) = ray_intersect_mesh_quat(
                 ray,
@@ -1113,10 +1132,17 @@ pub fn pick_scene_all_with_debris_3d<'a>(
             let Some(collider) = colliders(mesh) else {
                 continue;
             };
+            let clean_s = |s: f32| -> f32 {
+                if s.is_finite() {
+                    s.clamp(0.01, 1.0e4)
+                } else {
+                    1.0
+                }
+            };
             let scale = [
-                chunk.scale[0].max(0.01),
-                chunk.scale[1].max(0.01),
-                chunk.scale[2].max(0.01),
+                clean_s(chunk.scale[0]),
+                clean_s(chunk.scale[1]),
+                clean_s(chunk.scale[2]),
             ];
             if let Some(hit) = ray_intersect_mesh_quat(
                 ray,

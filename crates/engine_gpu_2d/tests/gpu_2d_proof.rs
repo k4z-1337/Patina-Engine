@@ -12542,3 +12542,334 @@ fn live_2d_dual_grid_wang_corners_and_blob47_autotiler_chunk_delta_and_wall_occl
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_adr0007_contact_occlusion_and_receive_25d_lighting_and_passthrough() {
+    use engine_gpu_2d::{
+        ContactGeometry2d, ContactMaskCpu2d, CpuCaster2d, CpuEmissive2d, DirectionalRigLight2d,
+        EmissiveRect2d, ExitGroup2d, ExitSets2d, IRect2d, LightHeight2d, LightingSettings2d,
+        LitFrameCpu2d, MapBuild2d, OcclusionMapCpu2d, PaintedLightingRig2d, PartShape2d,
+        ProxyPart2d, ReceiverMode2d, ReferenceRig2d, SkyRig2d, SpotLampRig2d, SpriteAlpha2d,
+        SpriteEmissive2d, SpriteReceiver2d, bake_lit_sprite_rgba8_2d, contact_from_footprint_2d,
+        footprint_x_2d, light_ground_cpu_2d, occlusion_map_rect_2d,
+    };
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [10, 14, 20, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Painted lantern sprite (24x32, pivot [12, 28]): post [-3..3, -4..0, 0..18] + cap [-6..6, -6..2, 18..24]
+    // sharing ExitGroup2d(0), plus a warm emissive lantern glass rect [-2..2, -23..-19].
+    const SW: u32 = 24;
+    const SH: u32 = 32;
+    let mut lantern_src = vec![0_u8; (SW * SH * 4) as usize];
+    let mut lantern_alpha = vec![0_u8; (SW * SH) as usize];
+    for row in 4..28_u32 {
+        let half_w = if row < 10 { 6_i32 } else { 3_i32 };
+        for col in 0..SW {
+            let dx = (col as i32) - 12;
+            if dx >= -half_w && dx < half_w {
+                let ti = (row * SW + col) as usize;
+                let base = ti * 4;
+                let rgb = if (5..9).contains(&row) && (-2..2).contains(&dx) {
+                    [210, 175, 110]
+                } else {
+                    [156, 162, 174]
+                };
+                lantern_src[base] = rgb[0];
+                lantern_src[base + 1] = rgb[1];
+                lantern_src[base + 2] = rgb[2];
+                lantern_src[base + 3] = 255;
+                lantern_alpha[ti] = 255;
+            }
+        }
+    }
+
+    let lantern_parts = [
+        ProxyPart2d::new(PartShape2d::Box {
+            min: [-3.0, -4.0, 0.0],
+            max: [3.0, 0.0, 18.0],
+        })
+        .in_exit_group(ExitGroup2d(0)),
+        ProxyPart2d::new(PartShape2d::Box {
+            min: [-6.0, -6.0, 18.0],
+            max: [6.0, 2.0, 24.0],
+        })
+        .in_exit_group(ExitGroup2d(0)),
+    ];
+    let lantern_exits = ExitSets2d::new(&lantern_parts);
+    let emissive = SpriteEmissive2d::new(vec![EmissiveRect2d::new([-2, -23], [2, -19])])
+        .with_strength(1.0)
+        .with_tint_srgb([255, 196, 110]);
+    let cpu_emis = CpuEmissive2d::from_emissive(&emissive);
+
+    let sun = DirectionalRigLight2d {
+        l: [-0.6, 0.0, 0.8],
+        d: [0.75, 0.0],
+        ci: [0.68, 0.66, 0.60],
+    };
+    let ref_sky = SkyRig2d {
+        sky: [0.32, 0.34, 0.40],
+        bounce: [0.16, 0.16, 0.18],
+    };
+    let reference = ReferenceRig2d {
+        lights: vec![sun],
+        sky: ref_sky,
+    };
+    let settings = LightingSettings2d {
+        enabled: true,
+        ..LightingSettings2d::default()
+    };
+
+    let view_rect = IRect2d::new(0, 0, W as i32, H as i32);
+    let map_rect = occlusion_map_rect_2d(sun.d, 24.0, view_rect);
+    let lantern_foot = [36, 44];
+    let lantern_caster = CpuCaster2d {
+        foot: lantern_foot,
+        group: 1,
+        parts: &lantern_parts,
+        alpha: SpriteAlpha2d {
+            alpha: &lantern_alpha,
+            width: SW,
+            height: SH,
+            pivot: [12, 28],
+        },
+        alpha_cutoff: 0.03,
+    };
+
+    // 1. Reference-hour structural byte passthrough: lantern alone with empty contact mask -> 0-LSB exact!
+    let ref_rig = PaintedLightingRig2d {
+        lights: vec![sun],
+        sky: ref_sky,
+        lamp_scale: 0.0,
+        exposure: 1.0,
+        is_reference: true,
+        reference: reference.clone(),
+    };
+    let ref_map =
+        OcclusionMapCpu2d::build(&[lantern_caster], sun.d, map_rect, &MapBuild2d::default());
+    let empty_contact = ContactMaskCpu2d::new(&[], view_rect);
+    let ref_maps = [Some(&ref_map)];
+    let ref_frame = LitFrameCpu2d {
+        rig: &ref_rig,
+        maps: &ref_maps,
+        perturbed: &[],
+        contact: &empty_contact,
+        lamps: &[],
+        spot_lamps: &[],
+        settings: &settings,
+    };
+    let lantern_recv = SpriteReceiver2d {
+        foot: lantern_foot,
+        pivot: [12, 28],
+        width: SW,
+        height: SH,
+        group: 1,
+        mode: ReceiverMode2d::Proxy,
+        parts: &lantern_parts,
+        exits: &lantern_exits,
+        mask: None,
+        normal_strength: 0.5,
+        wrap: 0.5,
+        readability_floor: 0.0,
+        emissive: Some(cpu_emis),
+    };
+    let baked_ref = bake_lit_sprite_rgba8_2d(&lantern_recv, &lantern_src, &ref_frame);
+    assert_eq!(
+        baked_ref, lantern_src,
+        "reference-hour ExitGroup2d lantern must preserve painted bytes with 0-LSB drift"
+    );
+
+    let cam = Camera2d {
+        center: [32.0, 32.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let unlit_tex = renderer
+        .register_rgba8_texture(&mut gpu, "lantern_unlit", SW, SH, &lantern_src)
+        .unwrap();
+    let ref_tex = renderer
+        .register_rgba8_texture(&mut gpu, "lantern_ref", SW, SH, &baked_ref)
+        .unwrap();
+    let sprite_pos = [(lantern_foot[0] - 12) as f32, (lantern_foot[1] - 28) as f32];
+    let (out_unlit, _) = renderer
+        .render(
+            &mut gpu,
+            &cam,
+            &[Sprite2d::new(unlit_tex, sprite_pos, [SW as f32, SH as f32])],
+            None,
+        )
+        .unwrap();
+    let gpu_unlit = gpu.readback_rgba8(out_unlit).unwrap();
+    let (out_ref, _) = renderer
+        .render(
+            &mut gpu,
+            &cam,
+            &[Sprite2d::new(ref_tex, sprite_pos, [SW as f32, SH as f32])],
+            None,
+        )
+        .unwrap();
+    let gpu_ref = gpu.readback_rgba8(out_ref).unwrap();
+    assert_eq!(
+        gpu_unlit, gpu_ref,
+        "GPU-rendered reference-hour 2.5D lantern must match unlit painted sprite bit-for-bit"
+    );
+
+    // 2. External stone wall (group 2, height 15 px at foot [24, 44]) casts a 2.5D directional shadow
+    // onto the ground AND the lower lantern post (`h < 15`), while leaving the upper lantern cap (`h >= 18`)
+    // unshadowed, plus ContactMaskCpu2d sky-AO & SpotLampRig2d cone illumination at dusk!
+    let wall_parts = [ProxyPart2d::new(PartShape2d::Box {
+        min: [-3.0, -6.0, 0.0],
+        max: [3.0, 2.0, 15.0],
+    })];
+    let wall_alpha = [255_u8];
+    let wall_caster = CpuCaster2d {
+        foot: [24, 44],
+        group: 2,
+        parts: &wall_parts,
+        alpha: SpriteAlpha2d {
+            alpha: &wall_alpha,
+            width: 1,
+            height: 1,
+            pivot: [0, 0],
+        },
+        alpha_cutoff: 0.03,
+    };
+    let dusk_map = OcclusionMapCpu2d::build(
+        &[wall_caster, lantern_caster],
+        sun.d,
+        map_rect,
+        &MapBuild2d::default(),
+    );
+    let packed_occ = dusk_map.pack_rgba8_2d();
+    assert_eq!(
+        packed_occ.len(),
+        (map_rect.width() * map_rect.height() * 4) as usize
+    );
+
+    let fp = footprint_x_2d(&lantern_parts).unwrap();
+    let contact_spec = contact_from_footprint_2d(fp, lantern_foot, &ContactGeometry2d::REFERENCE);
+    let contact_mask = ContactMaskCpu2d::new(&[contact_spec], view_rect);
+    assert_eq!(contact_mask.get(36, 43), Some(true));
+
+    let spot_center = LightHeight2d::ground(14.0).center([52.0, 14.0]);
+    let spot = SpotLampRig2d::from_degrees(
+        spot_center,
+        [0.0, 0.0, -1.0],
+        [1.0, 0.85, 0.55],
+        1.2,
+        24.0,
+        4,
+        [12.0, 26.0],
+    );
+    let dusk_rig = PaintedLightingRig2d {
+        lights: vec![DirectionalRigLight2d {
+            ci: [0.30, 0.28, 0.34],
+            ..sun
+        }],
+        sky: SkyRig2d {
+            sky: [0.14, 0.16, 0.24],
+            bounce: [0.06, 0.06, 0.09],
+        },
+        lamp_scale: 1.0,
+        exposure: 1.0,
+        is_reference: false,
+        reference,
+    };
+    let dusk_maps = [Some(&dusk_map)];
+    let spots = [spot];
+    let dusk_frame = LitFrameCpu2d {
+        rig: &dusk_rig,
+        maps: &dusk_maps,
+        perturbed: &[],
+        contact: &contact_mask,
+        lamps: &[],
+        spot_lamps: &spots,
+        settings: &settings,
+    };
+
+    let ground_albedo = vec![[132_u8, 146, 118]; (W * H) as usize];
+    let lit_ground = light_ground_cpu_2d(&ground_albedo, view_rect, &dusk_frame);
+    let mut ground_rgba = Vec::with_capacity((W * H * 4) as usize);
+    for gt in &lit_ground {
+        ground_rgba.extend_from_slice(&[gt.shade.out[0], gt.shade.out[1], gt.shade.out[2], 255]);
+    }
+    let baked_dusk_lantern = bake_lit_sprite_rgba8_2d(&lantern_recv, &lantern_src, &dusk_frame);
+
+    let ground_tex = renderer
+        .register_rgba8_texture(&mut gpu, "dusk_ground_25d", W, H, &ground_rgba)
+        .unwrap();
+    let dusk_lantern_tex = renderer
+        .register_rgba8_texture(&mut gpu, "dusk_lantern_25d", SW, SH, &baked_dusk_lantern)
+        .unwrap();
+    let mut ground_spr = Sprite2d::new(ground_tex, [0.0, 0.0], [W as f32, H as f32]);
+    ground_spr.layer = Layer2d::GROUND;
+    ground_spr.stable_id = 1;
+    let mut lantern_spr = Sprite2d::new(dusk_lantern_tex, sprite_pos, [SW as f32, SH as f32]);
+    lantern_spr.layer = Layer2d::ACTORS;
+    lantern_spr.stable_id = 2;
+
+    let (out_dusk, _) = renderer
+        .render(&mut gpu, &cam, &[ground_spr, lantern_spr], None)
+        .unwrap();
+    let gpu_dusk = gpu.readback_rgba8(out_dusk).unwrap();
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // Ground behind wall shadow `(30, 42)` is shadowed and darker than unshadowed ground `(10, 10)`,
+    // while ground directly under the spotlight `(52, 14)` is brighter than unshadowed dusk ground!
+    let unshadowed_ground = px(&gpu_dusk, 10, 10);
+    let shadowed_ground = px(&gpu_dusk, 30, 42);
+    let spot_lit_ground = px(&gpu_dusk, 52, 14);
+    assert!(
+        shadowed_ground[1] < unshadowed_ground[1],
+        "wall shadow must darken ground at (30, 42): shadowed={shadowed_ground:?} vs unshadowed={unshadowed_ground:?}"
+    );
+    assert!(
+        spot_lit_ground[0] > unshadowed_ground[0],
+        "SpotLampRig2d cone must illuminate ground at (52, 14): spot={spot_lit_ground:?} vs base={unshadowed_ground:?}"
+    );
+
+    // Lower lantern post `(36, 38)` (`h ≈ 6 < wall 15`) is shadowed by the wall, whereas the emissive
+    // lantern glass `(36, 23)` (`h >= 18`) glows warmly above the wall shadow!
+    let lower_post_px = px(&gpu_dusk, 36, 38);
+    let upper_cap_metal_px = px(&gpu_dusk, 33, 21);
+    let emissive_glass_px = px(&gpu_dusk, 36, 23);
+    assert!(
+        lower_post_px[1] < upper_cap_metal_px[1],
+        "wall must shadow lower post (h < 15) while leaving upper cap (h >= 18) lit: post={lower_post_px:?} vs cap={upper_cap_metal_px:?}"
+    );
+    assert!(
+        emissive_glass_px[0] > upper_cap_metal_px[0] && emissive_glass_px[0] > emissive_glass_px[2],
+        "tinted SpriteEmissive2d glass must glow warm amber at dusk: glass={emissive_glass_px:?}"
+    );
+
+    for slot in [unlit_tex, ref_tex, ground_tex, dusk_lantern_tex] {
+        renderer.unregister_rgba8_texture(&mut gpu, slot).unwrap();
+    }
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}

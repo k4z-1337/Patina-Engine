@@ -278,14 +278,27 @@ impl Mesh2d {
             }
             None => mix(&mut h, &[0u8]),
         }
-        let blend_tag: u8 = match self.blend {
-            BlendMode::Opaque => 0,
-            BlendMode::AlphaBlend => 1,
-            BlendMode::PremultipliedAlpha => 2,
-            BlendMode::Additive => 3,
-            _ => 255,
-        };
-        mix(&mut h, &[blend_tag]);
+        match self.blend {
+            BlendMode::Opaque => mix(&mut h, &[0u8]),
+            BlendMode::AlphaBlend => mix(&mut h, &[1u8]),
+            BlendMode::PremultipliedAlpha => mix(&mut h, &[2u8]),
+            BlendMode::Additive => mix(&mut h, &[3u8]),
+            BlendMode::Custom(bs) => {
+                mix(
+                    &mut h,
+                    &[
+                        255u8,
+                        bs.color.src_factor as u8,
+                        bs.color.dst_factor as u8,
+                        bs.color.operation as u8,
+                        bs.alpha.src_factor as u8,
+                        bs.alpha.dst_factor as u8,
+                        bs.alpha.operation as u8,
+                    ],
+                );
+            }
+            _ => mix(&mut h, &[254u8]),
+        }
         mix(&mut h, &self.layer.0.to_le_bytes());
         mix(&mut h, &canon_f32(self.sort_y));
         match self.clip_rect_px {
@@ -437,18 +450,32 @@ impl RibbonTrail2d {
                 let nu = u64::try_from(n - 1).unwrap_or(1).max(1);
                 ((iu as f64 / nu as f64).clamp(0.0, 1.0)) as f32
             };
-            let half_w =
-                0.5 * (self.tail_width_px + (self.head_width_px - self.tail_width_px) * t).max(0.0);
-            let col = lerp_rgba(self.tail_color, self.head_color, t);
-            let u = t * self.uv_repeat_x + self.uv_scroll_x;
+            let clean_f =
+                |v: f32, fallback: f32| -> f32 { if v.is_finite() { v } else { fallback } };
+            let clean_p = [clean_f(p[0], 0.0), clean_f(p[1], 0.0)];
+            let tw = clean_f(self.tail_width_px, 1.0).clamp(0.0, 1.0e6);
+            let hw = clean_f(self.head_width_px, 1.0).clamp(0.0, 1.0e6);
+            let half_w = 0.5 * (tw + (hw - tw) * t).max(0.0);
+            let clean_rgba = |c: [f32; 4]| -> [f32; 4] {
+                [
+                    clean_f(c[0], 0.0),
+                    clean_f(c[1], 0.0),
+                    clean_f(c[2], 0.0),
+                    clean_f(c[3], 1.0),
+                ]
+            };
+            let col = lerp_rgba(clean_rgba(self.tail_color), clean_rgba(self.head_color), t);
+            let uv_rep = clean_f(self.uv_repeat_x, 1.0).clamp(-1.0e6, 1.0e6);
+            let uv_scr = clean_f(self.uv_scroll_x, 0.0).clamp(-1.0e6, 1.0e6);
+            let u = t * uv_rep + uv_scr;
 
             vertices.push(Vertex2d {
-                pos_px: [p[0] - perp[0] * half_w, p[1] - perp[1] * half_w],
+                pos_px: [clean_p[0] - perp[0] * half_w, clean_p[1] - perp[1] * half_w],
                 uv: [u, 0.0],
                 color: col,
             });
             vertices.push(Vertex2d {
-                pos_px: [p[0] + perp[0] * half_w, p[1] + perp[1] * half_w],
+                pos_px: [clean_p[0] + perp[0] * half_w, clean_p[1] + perp[1] * half_w],
                 uv: [u, 1.0],
                 color: col,
             });

@@ -26,6 +26,7 @@ pub mod destruction_fx2d;
 pub mod distortion;
 pub mod light_proxy2d;
 pub mod lighting;
+pub mod lighting_25d;
 pub mod look2d;
 pub mod material2d;
 pub mod mesh2d;
@@ -138,6 +139,19 @@ pub use lighting::{
     generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d, pack_raw_lights,
     pack_raw_lights_with_normal_height, preprocess_lights_cpu, segment_occludes_ray_2d,
     segment_penumbra_occlusion_2d, spot_cone_attenuation_2d,
+};
+pub use lighting_25d::{
+    ContactGeometry2d, ContactMaskCpu2d, ContactSpec2d, CpuCaster2d, CpuEmissive2d, EmissiveRect2d,
+    ExitSets2d, IRect2d, LightAnchor2d, LightGlow2d, LightGroup2d, LightHeight2d, LitFrameCpu2d,
+    LitMode2d, LitSurface2d, LitTexel2d, MAX_OCCLUSION_MAP_CELLS_2D, MapBuild2d, MapSample2d,
+    N_CHORD_2D, OcclusionMapCpu2d, ReceiverMaskCpu2d, ReceiverMode2d, ShadeMargins2d,
+    SpotLampRig2d, SpriteAlpha2d, SpriteEmissive2d, SpriteReceiver2d, TIE_EPS_BAND_2D,
+    TIE_EPS_GEOM_PX_2D, TexelMargins2d, ZMAX_STEPS_PER_PX_2D, bake_lit_sprite_rgba8_2d,
+    band_margin_2d, carve_ok_2d, contact_from_bbox_2d, contact_from_footprint_2d, encode_margin_2d,
+    footprint_parts_2d, footprint_x_2d, ground_zmax_2d, is_unit_normal_2d, light_band_margin_2d,
+    light_ground_cpu_2d, light_sprite_cpu_2d, occlusion_map_rect_2d, part_cover_raw_2d,
+    part_cutoff_2d, part_shadow_bbox_2d, proxy_mask_cpu_2d, quantise_zmax_2d,
+    reconstruction_tie_2d, round_margin_2d, shade_painted_art_with_margins_2d, touches_ground_2d,
 };
 pub use look2d::{
     FLASH_MIN_ONSET_INTERVAL_NS_2D, FOG_VIGNETTE_2D_WGSL, FlashLimiter2d, FogCpuInput2d,

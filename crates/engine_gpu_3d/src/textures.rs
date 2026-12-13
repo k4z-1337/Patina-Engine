@@ -86,18 +86,31 @@ pub fn heightfield_to_normal_rgba8(
             let b = sample(x, yp);
             let br = sample(xp, yp);
 
-            let dx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
-            let dy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+            let dx = f64::from(tr) + 2.0 * f64::from(r) + f64::from(br)
+                - (f64::from(tl) + 2.0 * f64::from(l) + f64::from(bl));
+            let dy = f64::from(bl) + 2.0 * f64::from(b) + f64::from(br)
+                - (f64::from(tl) + 2.0 * f64::from(t) + f64::from(tr));
 
-            let nx = -dx * clean_strength;
-            let ny = -dy * clean_strength;
-            let nz = 1.0_f32;
+            let s_f64 = f64::from(clean_strength);
+            let mut nx = -dx * s_f64;
+            let mut ny = -dy * s_f64;
+            let mut nz = 1.0_f64;
+            let max_abs = nx.abs().max(ny.abs()).max(1.0);
+            if max_abs > 1.0e100 {
+                let inv_m = 1.0 / max_abs;
+                nx *= inv_m;
+                ny *= inv_m;
+                nz *= inv_m;
+            }
             let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
 
             let base = (y * w + x) * 4;
-            out[base] = f32_to_u8_clamped(nx * inv_len * 0.5 + 0.5);
-            out[base + 1] = f32_to_u8_clamped(ny * inv_len * 0.5 + 0.5);
-            out[base + 2] = f32_to_u8_clamped(nz * inv_len * 0.5 + 0.5);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                out[base] = f32_to_u8_clamped((nx * inv_len * 0.5 + 0.5) as f32);
+                out[base + 1] = f32_to_u8_clamped((ny * inv_len * 0.5 + 0.5) as f32);
+                out[base + 2] = f32_to_u8_clamped((nz * inv_len * 0.5 + 0.5) as f32);
+            }
             out[base + 3] = 255;
         }
     }

@@ -490,7 +490,8 @@ impl SkinnedMesh2d {
         }
     }
 
-    /// Fixed-width cross-platform FNV-1a 64-bit digest over deformed vertex positions.
+    /// Fixed-width cross-platform FNV-1a 64-bit digest over deformed vertices (`pos_px`, `uv`,
+    /// `color`) and triangle `indices`.
     #[must_use]
     pub fn deformed_digest_u64(
         &self,
@@ -501,15 +502,42 @@ impl SkinnedMesh2d {
     ) -> u64 {
         let mesh = self.deform(rig, local_poses, root_pos_px, flip_x, None, 0.0);
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let v_len = u64::try_from(mesh.vertices.len()).unwrap_or(0);
-        h ^= v_len;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        for v in &mesh.vertices {
-            for val in [v.pos_px[0], v.pos_px[1], v.uv[0], v.uv[1]] {
-                let bits = if val == 0.0 { 0u32 } else { val.to_bits() };
-                h ^= u64::from(bits);
-                h = h.wrapping_mul(0x0100_0000_01b3);
+        let mix = |state: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *state ^= u64::from(b);
+                *state = state.wrapping_mul(0x0100_0000_01b3);
             }
+        };
+        let canon_f32 = |val: f32| -> [u8; 4] {
+            let bits = if val.is_nan() {
+                0x7fc0_0000_u32
+            } else if val == 0.0 {
+                0_u32
+            } else {
+                val.to_bits()
+            };
+            bits.to_le_bytes()
+        };
+        let v_len = u64::try_from(mesh.vertices.len()).unwrap_or(0);
+        mix(&mut h, &v_len.to_le_bytes());
+        for v in &mesh.vertices {
+            for val in [
+                v.pos_px[0],
+                v.pos_px[1],
+                v.uv[0],
+                v.uv[1],
+                v.color[0],
+                v.color[1],
+                v.color[2],
+                v.color[3],
+            ] {
+                mix(&mut h, &canon_f32(val));
+            }
+        }
+        let i_len = u64::try_from(mesh.indices.len()).unwrap_or(0);
+        mix(&mut h, &i_len.to_le_bytes());
+        for &idx in &mesh.indices {
+            mix(&mut h, &idx.to_le_bytes());
         }
         h
     }

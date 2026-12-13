@@ -607,25 +607,23 @@ impl FoliageField3d {
             };
             mix(state, &bits.to_le_bytes());
         };
+        let mix_rel_f64 = |state: &mut u64, d: f64| {
+            if d.is_finite() && d.abs() <= 1.0e18 {
+                let cell_f = (d / 1024.0).round_ties_even();
+                #[allow(clippy::cast_possible_truncation)]
+                let cell = cell_f as i64;
+                #[allow(clippy::cast_possible_truncation)]
+                let rem = (d - cell_f * 1024.0) as f32;
+                mix(state, &[1]);
+                mix(state, &cell.to_le_bytes());
+                mix_f32(state, rem);
+            } else {
+                mix(state, &[0]);
+                mix_f64(state, d);
+            }
+        };
         let count_u64 = u64::try_from(self.instances.len()).unwrap_or(0);
         mix(&mut h, &count_u64.to_le_bytes());
-        let safe_orig = [
-            if self.origin_world[0].is_finite() {
-                self.origin_world[0]
-            } else {
-                0.0
-            },
-            if self.origin_world[1].is_finite() {
-                self.origin_world[1]
-            } else {
-                0.0
-            },
-            if self.origin_world[2].is_finite() {
-                self.origin_world[2]
-            } else {
-                0.0
-            },
-        ];
         for v in [
             self.wind_direction_xz[0],
             self.wind_direction_xz[1],
@@ -652,15 +650,15 @@ impl FoliageField3d {
         match self.trample_world {
             Some(tp) => {
                 mix(&mut h, &[1]);
-                for (&t, &o) in tp.iter().zip(safe_orig.iter()) {
-                    mix_f64(&mut h, t - o);
+                for (&t, &o) in tp.iter().zip(self.origin_world.iter()) {
+                    mix_rel_f64(&mut h, t - o);
                 }
             }
             None => mix(&mut h, &[0]),
         }
         for inst in &self.instances {
-            for (&p, &o) in inst.position_world.iter().zip(safe_orig.iter()) {
-                mix_f32(&mut h, f64_to_f32_camera_rel(p - o));
+            for (&p, &o) in inst.position_world.iter().zip(self.origin_world.iter()) {
+                mix_rel_f64(&mut h, p - o);
             }
             mix_f32(&mut h, inst.yaw_radians);
             mix_f32(&mut h, inst.scale);

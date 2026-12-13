@@ -285,8 +285,32 @@ impl SelectionOutline3dSettings {
             .chain(self.fill_tint.iter())
             .chain(std::iter::once(&self.outline_width_px))
         {
-            let bits = if *v == 0.0 { 0u32 } else { v.to_bits() };
+            let bits = if v.is_nan() {
+                0x7fc0_0000_u32
+            } else if *v == 0.0 {
+                0_u32
+            } else {
+                v.to_bits()
+            };
             mix(&mut h, &bits.to_le_bytes());
+        }
+        mix(
+            &mut h,
+            &u64::try_from(self.selected_items.len())
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        for &item in &self.selected_items {
+            mix(&mut h, &item.to_le_bytes());
+        }
+        mix(
+            &mut h,
+            &u64::try_from(self.selected_batches.len())
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        for &batch in &self.selected_batches {
+            mix(&mut h, &batch.to_le_bytes());
         }
         mix(
             &mut h,
