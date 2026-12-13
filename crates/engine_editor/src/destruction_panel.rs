@@ -399,4 +399,58 @@ mod tests {
         out.textures_delta.clear();
         assert!(panel.report().unwrap().is_err());
     }
+
+    /// The check is kept by revision, so it must not read as current for a map recovered at the
+    /// revision it was made at. Recovery advances the revision (hub #2730); it used to reset it to
+    /// 0, the revision of a map just opened, and the panel kept the old map's check.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_check_made_before_recovery_is_not_read_as_current_for_the_recovered_map() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.doc = SceneDocument::new_template("House", 16);
+        studio.scene_path = project.path().join("house.scene.json");
+        studio.files.project_root = Some(project.path().to_owned());
+        let id = studio.doc.allocate_entity_id();
+        studio.doc.entities.insert(
+            id,
+            EntityRecord {
+                extra: Default::default(),
+                id,
+                prefab: None,
+                components: Default::default(),
+            },
+        );
+        let opened = studio.doc.clone();
+        // The recovery copy: the same map with a destructible wall.
+        studio
+            .set_entity_property(
+                id,
+                engine_scene::destruction::COMPONENT,
+                "recipe",
+                recipe("brick_wall"),
+                None,
+            )
+            .unwrap();
+        studio.doc.write_autosave(&studio.scene_path).unwrap();
+        // The map as just opened: revision 0, clean.
+        studio.doc = opened;
+        studio.undo = engine_scene::UndoStack::new();
+        let draw = |panel: &mut Panel, studio: &mut StudioState| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| panel.draw(ui, studio, id));
+            out.textures_delta.clear();
+        };
+        let mut panel = Panel::default();
+        draw(&mut panel, &mut studio);
+        assert!(panel.report().unwrap().is_err(), "not destructible yet");
+
+        studio.recover_autosave().unwrap();
+        assert_eq!(studio.undo.revision(), 1);
+        draw(&mut panel, &mut studio);
+        let Some(Ok(wall)) = panel.report() else {
+            panic!("the recovered map's check: {:?}", panel.report());
+        };
+        assert!(wall.findings.is_empty(), "{:?}", wall.findings);
+    }
 }

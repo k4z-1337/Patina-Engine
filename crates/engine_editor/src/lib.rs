@@ -406,7 +406,12 @@ mod tests {
             case.studio.confirm_save_and_continue().unwrap();
             assert_eq!(case.studio.doc, case.recovered);
             assert!(case.studio.undo.is_dirty());
-            assert_eq!(case.studio.undo.undo_len(), 0);
+            // One undoable entry on top of the working edit (hub #2730).
+            assert_eq!(case.studio.undo.undo_len(), 2);
+            assert_eq!(
+                case.studio.undo.history_labels().last(),
+                Some(&engine_scene::RecoverMapCommand::LABEL)
+            );
             assert_eq!(
                 SceneDocument::load_from_path(&case.scene).unwrap(),
                 case.working
@@ -445,7 +450,12 @@ mod tests {
             case.studio.confirm_discard_and_continue().unwrap();
             assert_eq!(case.studio.doc, case.recovered);
             assert!(case.studio.undo.is_dirty());
-            assert_eq!(case.studio.undo.undo_len(), 0);
+            // One undoable entry on top of the working edit (hub #2730).
+            assert_eq!(case.studio.undo.undo_len(), 2);
+            assert_eq!(
+                case.studio.undo.history_labels().last(),
+                Some(&engine_scene::RecoverMapCommand::LABEL)
+            );
             assert_eq!(
                 SceneDocument::load_from_path(&case.scene).unwrap(),
                 case.original
@@ -674,7 +684,12 @@ mod tests {
             case.studio.confirm_discard_and_continue().unwrap();
             assert_eq!(case.studio.doc, case.recovered);
             assert!(case.studio.undo.is_dirty());
-            assert_eq!(case.studio.undo.undo_len(), 0);
+            // One undoable entry on top of the working edit (hub #2730).
+            assert_eq!(case.studio.undo.undo_len(), 2);
+            assert_eq!(
+                case.studio.undo.history_labels().last(),
+                Some(&engine_scene::RecoverMapCommand::LABEL)
+            );
             assert_eq!(
                 SceneDocument::load_from_path(&case.sidecar).unwrap(),
                 case.recovered
@@ -693,6 +708,98 @@ mod tests {
             case.request();
             case.studio.confirm_discard_and_continue().unwrap();
             assert_eq!(case.studio.doc, case.recovered);
+        }
+
+        /// Recovering is one undoable entry on the ordinary history (hub #2730), through each
+        /// way Studio reaches it: the prompt's Save (the working map written first, then
+        /// saved), its Discard, its Cancel (nothing happens), and a clean map with no prompt.
+        /// The copy is installed and the revision advances; undo brings back the map as it
+        /// was, and the history before it; redo installs the copy again. No revision is ever
+        /// used twice, and the copy, and the map except on Save, stay byte for byte.
+        #[test]
+        fn recovery_is_one_undoable_entry_and_never_reuses_a_revision() {
+            for path in ["save", "discard", "cancel", "clean"] {
+                let mut case = Case::new(&format!("undoable-{path}"));
+                if path == "clean" {
+                    case.studio.save_scene().unwrap();
+                    case.recovered.write_autosave(&case.scene).unwrap();
+                }
+                let copy = fs::read(&case.sidecar).unwrap();
+                let map = fs::read(&case.scene).unwrap();
+                let before = case.studio.doc.clone();
+                let undo_len = case.studio.undo.undo_len();
+                let mut revisions = vec![case.studio.undo.revision()];
+                if path == "clean" {
+                    assert!(!case.studio.undo.is_dirty());
+                    case.studio.request_recover_autosave().unwrap();
+                    assert!(case.studio.modal.is_none(), "a clean map has no prompt");
+                } else {
+                    case.request();
+                    match path {
+                        "save" => case.studio.confirm_save_and_continue().unwrap(),
+                        "discard" => case.studio.confirm_discard_and_continue().unwrap(),
+                        _ => case.studio.cancel_modal(),
+                    }
+                }
+                assert_eq!(
+                    fs::read(&case.sidecar).unwrap(),
+                    copy,
+                    "{path}: the copy stays"
+                );
+                if path == "cancel" {
+                    assert_eq!(case.studio.doc, before, "cancel: nothing happens");
+                    assert_eq!(case.studio.undo.revision(), revisions[0]);
+                    assert_eq!(case.studio.undo.undo_len(), undo_len);
+                    assert_eq!(fs::read(&case.scene).unwrap(), map);
+                    continue;
+                }
+                if path == "save" {
+                    assert_eq!(SceneDocument::load_from_path(&case.scene).unwrap(), before);
+                } else {
+                    assert_eq!(fs::read(&case.scene).unwrap(), map, "{path}: the map stays");
+                }
+                assert_eq!(case.studio.doc, case.recovered, "{path}: recovered");
+                assert!(case.studio.undo.is_dirty());
+                assert_eq!(case.studio.undo.undo_len(), undo_len + 1);
+                assert_eq!(
+                    case.studio.undo.history_labels().last(),
+                    Some(&engine_scene::RecoverMapCommand::LABEL)
+                );
+                revisions.push(case.studio.undo.revision());
+
+                assert_eq!(
+                    case.studio.undo().unwrap().as_deref(),
+                    Some(engine_scene::RecoverMapCommand::LABEL)
+                );
+                assert_eq!(case.studio.doc, before, "{path}: undo brings the map back");
+                // On Save the working map is on disk, so it is clean again; else as it was.
+                assert_eq!(case.studio.undo.is_dirty(), path == "discard", "{path}");
+                revisions.push(case.studio.undo.revision());
+                if path != "clean" {
+                    // The edit before recovery is still there to undo, and to redo.
+                    case.studio.undo().unwrap().unwrap();
+                    assert_eq!(case.studio.doc, case.original, "{path}: earlier history");
+                    revisions.push(case.studio.undo.revision());
+                    case.studio.redo().unwrap().unwrap();
+                    assert_eq!(case.studio.doc, before);
+                    revisions.push(case.studio.undo.revision());
+                }
+                case.studio.redo().unwrap().unwrap();
+                assert_eq!(
+                    case.studio.doc, case.recovered,
+                    "{path}: redo recovers again"
+                );
+                revisions.push(case.studio.undo.revision());
+                assert!(
+                    revisions.windows(2).all(|w| w[0] < w[1]),
+                    "{path}: revisions only advance: {revisions:?}"
+                );
+                assert_eq!(
+                    fs::read(&case.sidecar).unwrap(),
+                    copy,
+                    "{path}: the copy stays"
+                );
+            }
         }
 
         #[test]

@@ -1692,8 +1692,9 @@ impl StudioState {
                 return Err(err);
             }
             self.e1_progress.saved_scene = true;
-            self.install_recovery(recovered);
-            return Ok(());
+            // The working map is what is on disk now, so undoing the recovery leaves it clean.
+            self.undo.mark_saved();
+            return self.install_recovery(recovered);
         }
         if let Err(err) = self.save_all_documents() {
             let msg = format!(
@@ -3185,6 +3186,10 @@ impl StudioState {
             .undo
             .undo(&mut self.doc, &self.registry, &self.prefabs)?;
         if let Some(ref label) = res {
+            #[cfg(not(target_family = "wasm"))]
+            if label == engine_scene::RecoverMapCommand::LABEL {
+                self.adopt_replaced_map();
+            }
             if let Some(sel) = self.selected_entity
                 && !self.doc.entities.contains_key(&sel)
             {
@@ -3214,6 +3219,10 @@ impl StudioState {
             .undo
             .redo(&mut self.doc, &self.registry, &self.prefabs)?;
         if let Some(ref label) = res {
+            #[cfg(not(target_family = "wasm"))]
+            if label == engine_scene::RecoverMapCommand::LABEL {
+                self.adopt_replaced_map();
+            }
             self.e1_progress.used_undo_redo = true;
             self.last_error_banner = None;
             self.refresh_validation();
@@ -3466,39 +3475,44 @@ impl StudioState {
         format!("Failed to recover `{}`: {err}", autosave.display())
     }
 
-    /// Recovers the `<scene>.autosave.json` sidecar into `self.doc` as dirty unsaved state.
+    /// Recovers the `<scene>.autosave.json` sidecar into `self.doc` as dirty unsaved state: one
+    /// undoable entry ([`engine_scene::RecoverMapCommand`]), so undo brings back the map as it
+    /// was.
     #[cfg(not(target_family = "wasm"))]
     pub fn recover_autosave(&mut self) -> Result<(), SceneSdkError> {
         let recovered = self.read_recovery()?;
-        self.install_recovery(recovered);
-        Ok(())
+        self.install_recovery(recovered)
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn read_recovery(&mut self) -> Result<SceneDocument, SceneSdkError> {
         // Bounded, and only a regular file: never a folder, a symlink or a FIFO.
-        engine_scene::document::load_map_recovery(&self.scene_path)
-            .and_then(|doc| doc.ok_or_else(|| SceneSdkError::Io("it no longer exists".to_owned())))
-            .inspect_err(|err| {
-                let message = self.recovery_refusal(err);
-                self.last_error_banner = Some(message.clone());
-                self.log(LogLevel::Error, message);
-            })
+        engine_scene::document::recover_map(&self.scene_path).inspect_err(|err| {
+            let message = self.recovery_refusal(err);
+            self.last_error_banner = Some(message.clone());
+            self.log(LogLevel::Error, message);
+        })
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn install_recovery(&mut self, recovered: SceneDocument) {
+    fn install_recovery(&mut self, recovered: SceneDocument) -> Result<(), SceneSdkError> {
         if self.pie.is_some() {
             self.stop_play();
         }
-        self.doc = recovered;
-        self.sync_layer_visibility();
-        self.undo = UndoStack::default(); // default has saved_depth = None -> marked dirty!
-        self.secondary_selection.clear();
-        self.selected_entity = self
-            .selected_entity
-            .filter(|id| self.doc.entities.contains_key(id))
-            .or_else(|| self.doc.entities.keys().next().copied());
+        // One entry on the ordinary history: the revision advances, and the map as it was (with
+        // its own history) comes back on undo.
+        if let Err(err) = self.undo.execute(
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            engine_scene::RecoverMapCommand::new(recovered),
+        ) {
+            let message = self.recovery_refusal(&err);
+            self.last_error_banner = Some(message.clone());
+            self.log(LogLevel::Error, message);
+            return Err(err);
+        }
+        self.adopt_replaced_map();
         self.autosave_timer_secs = 0.0;
         self.last_error_banner = None;
         self.modal = None;
@@ -3510,6 +3524,19 @@ impl StudioState {
                 self.scene_path.display()
             ),
         );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    /// Fits Studio's view state to a map replaced whole (recovered, or its recovery undone or
+    /// redone): every layer shown and unlocked as on opening, and a selection that exists.
+    fn adopt_replaced_map(&mut self) {
+        self.sync_layer_visibility();
+        self.secondary_selection.clear();
+        self.selected_entity = self
+            .selected_entity
+            .filter(|id| self.doc.entities.contains_key(id))
+            .or_else(|| self.doc.entities.keys().next().copied());
     }
 
     /// Write a crash-recovery file for every unsaved script, prefab and loop draft in the
