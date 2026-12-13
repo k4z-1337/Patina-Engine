@@ -20,6 +20,7 @@ use std::path::Path;
 
 const HOUSE: &str = include_str!("../../../../testdata/destruction/dollhouse.structure.json");
 const ONE: &str = include_str!("../../../../testdata/destruction/one_pillar.structure.json");
+const FOUR: &str = include_str!("../../../../testdata/destruction/four_pillars.structure.json");
 const WALL: &str = "structures/wall.structure.json";
 const DESTRUCTIBLE: &str = "engine.destructible";
 
@@ -359,7 +360,10 @@ fn a_kept_check_is_redone_when_the_file_or_the_settings_change() {
         assert_eq!(studio_problems(&s).len(), 1);
         assert_eq!(mcp_problems(&mut c).len(), 1);
     }
-    // A cover is not checked for standing under its own weight, so the same file is usable.
+    // A cover is not checked for standing under its own weight, so that finding goes; the
+    // pillar has no shapes, so it still cannot stand, and that is found instead (item 94).
+    let code = |p: Vec<Value>| p[0]["finding"]["code"].as_str().unwrap().to_owned();
+    assert_eq!(code(studio_problems(&s)), "destruction.overloaded_at_rest");
     s.set_entity_property(
         SceneEntityId(4),
         DESTRUCTIBLE,
@@ -368,7 +372,7 @@ fn a_kept_check_is_redone_when_the_file_or_the_settings_change() {
         None,
     )
     .unwrap();
-    assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    assert_eq!(code(studio_problems(&s)), "destruction.shapeless_piece");
     c.call(
         "transaction_apply",
         json!({"expected_revision":"0","label":"Make it cover","dry_run":false,"edits":[{
@@ -376,7 +380,7 @@ fn a_kept_check_is_redone_when_the_file_or_the_settings_change() {
             "field":"preset","value":"cover"}]}),
         true,
     );
-    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(code(mcp_problems(&mut c)), "destruction.shapeless_piece");
     s.undo().unwrap();
     c.call("undo", json!({"expected_revision":"1"}), true);
     assert_eq!(studio_problems(&s).len(), 1);
@@ -968,4 +972,132 @@ fn giving_it_a_transform_clears_both_hosts_and_shows_what_comes_next() {
     }
     assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
     assert_eq!(studio_problems(&s), Vec::<Value>::new());
+}
+
+/// The dollhouse with structural piece `i`'s shape removed.
+fn unshaped(i: usize) -> String {
+    let mut v: Value = serde_json::from_str(HOUSE).unwrap();
+    v["pieces"][i].as_object_mut().unwrap().remove("shape");
+    v.to_string()
+}
+
+/// A structure the check accepts whose structural pieces have no shape stands in neither side
+/// view, so Play skips it. Both hosts report it alike, the destruction tool reports the same
+/// finding, export refuses with it, and Play logs it: four pillars with no shapes at all, the
+/// dollhouse with one structural piece unshaped, and four pillars as a cover.
+#[test]
+fn a_structure_whose_structural_pieces_have_no_shape_is_reported_alike() {
+    let cases: [(&str, String, &str, usize); 3] = [
+        ("four pillars", FOUR.into(), "structural", 1),
+        ("one piece unshaped", unshaped(5), "structural", 5),
+        ("a cover", FOUR.into(), "cover", 1),
+    ];
+    for (what, text, preset, piece) in cases {
+        let (_p, root) = fixture(Some(&text));
+        edit_json(&root, MAIN, |m| {
+            m["entities"]["4"]["components"][DESTRUCTIBLE]["preset"] = json!(preset);
+        });
+        let mut c = open(&root, true);
+        let finding = tool_finding(&mut c, 4);
+        let want = json!({
+            "code": "destruction.shapeless_piece",
+            "path": format!("{WALL}#pieces[{piece}].shape"),
+            "expected": "a shape on every structural piece",
+            "got": "none",
+            "hint": "Recook the structure; recipes give every piece a shape.",
+        });
+        assert_eq!(finding, want, "{what}");
+        assert_eq!(mcp_problems(&mut c), [problem(4, WALL, &finding)], "{what}");
+        assert_eq!(export_error(&mut c), Some(refusal(4, &finding)), "{what}");
+        let real = super::file_caps::export_for_real(&mut c);
+        assert_eq!(
+            real,
+            Some(refusal(4, &finding)),
+            "{what}: the real export refuses alike"
+        );
+        assert_eq!(
+            studio_problems(&studio(&root)),
+            [problem(4, WALL, &finding)],
+            "{what}"
+        );
+        // Play still starts, and still does not stand it, saying why in the same words.
+        let log = play_log(&root);
+        let said = format!(
+            "Destructible 4 does not stand in Play: destruction.shapeless_piece at {WALL}#pieces[{piece}].shape (expected a shape on every structural piece, got none). Recook the structure; recipes give every piece a shape."
+        );
+        assert_eq!(log, [said], "{what}");
+    }
+}
+
+/// Pieces that are not structural need no shape: the dollhouse, whose anchor has none, stands,
+/// is clean and exports. A structure that does not stand under its own weight is still
+/// reported for that first, once.
+#[test]
+fn only_structural_pieces_need_a_shape() {
+    let house: Value = serde_json::from_str(HOUSE).unwrap();
+    assert_eq!(house["pieces"][0]["role"], "anchor");
+    assert!(house["pieces"][0].get("shape").is_none());
+    let (_p, root) = fixture(Some(HOUSE));
+    let mut c = open(&root, true);
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(export_error(&mut c), None);
+    assert_eq!(studio_problems(&studio(&root)), Vec::<Value>::new());
+    assert_eq!(play_log(&root), Vec::<String>::new());
+    drop(c);
+    // One pillar, shapeless too, is reported for its weight, as before, and only that.
+    let (_q, root) = fixture(Some(ONE));
+    let mut c = open(&root, true);
+    let problems = mcp_problems(&mut c);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(
+        problems[0]["finding"]["code"],
+        "destruction.overloaded_at_rest"
+    );
+}
+
+/// A prefab's shapeless structure is reported on its instance (#12) alike, and an instance
+/// override naming a structure that stands is clean.
+#[test]
+fn a_prefab_structure_with_no_shapes_is_reported_on_its_instance() {
+    let (_p, root) = fixture(Some(HOUSE));
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["4"]["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove(DESTRUCTIBLE);
+    });
+    std::fs::write(root.join("structures/kit.structure.json"), FOUR).unwrap();
+    edit_json(&root, KIT, |k| {
+        k["components"][DESTRUCTIBLE] = cooked("structures/kit.structure.json");
+    });
+    let mut c = open(&root, true);
+    let finding = tool_finding(&mut c, 12);
+    assert_eq!(finding["code"], "destruction.shapeless_piece");
+    let want = [problem(12, "structures/kit.structure.json", &finding)];
+    assert_eq!(mcp_problems(&mut c), want);
+    assert_eq!(export_error(&mut c), Some(refusal(12, &finding)));
+    assert_eq!(studio_problems(&studio(&root)), want);
+    drop(c);
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["12"]["components"][DESTRUCTIBLE] = cooked(WALL);
+    });
+    let mut c = open(&root, true);
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(studio_problems(&studio(&root)), Vec::<Value>::new());
+}
+
+/// Recooking a shapeless structure with shapes clears both hosts, and Play stands it.
+#[test]
+fn recooking_a_shapeless_structure_clears_both_hosts() {
+    let (_p, root) = fixture(Some(FOUR));
+    let mut c = open(&root, true);
+    let mut s = studio(&root);
+    assert_eq!(mcp_problems(&mut c).len(), 1);
+    assert_eq!(studio_problems(&s).len(), 1);
+    std::fs::write(root.join(WALL), HOUSE).unwrap();
+    s.refresh_validation();
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    assert_eq!(export_error(&mut c), None);
+    assert_eq!(play_log(&root), Vec::<String>::new());
 }

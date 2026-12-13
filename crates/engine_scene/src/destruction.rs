@@ -435,6 +435,25 @@ fn check_full(
     if !data_ok {
         return (report, None);
     }
+    // A structure that cannot stand in a world for want of shapes is still analysed (and can
+    // be previewed), but every stand of it is refused with this, in Play and export alike.
+    // Judged last, as the side views judge it after this check: a structure refused for
+    // anything else is refused for that alone.
+    let refused = report
+        .findings
+        .iter()
+        .any(|f| f.severity == Severity::Error);
+    if !refused && let Some(i) = def.shapeless() {
+        report.findings.push(Finding {
+            severity: Severity::Error,
+            code: i.code,
+            entity: entity.clone(),
+            path: format!("{source}#{}", i.path),
+            expected: i.expected,
+            got: i.got,
+            hint: i.hint,
+        });
+    }
     let Ok(structure) = Structure::new(&def) else {
         return (report, None);
     };

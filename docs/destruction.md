@@ -227,7 +227,8 @@ The counts were taken on Vulkan llvmpipe (Mesa 26.2.4, LLVM 22.1.2). The game re
 - **Checks:** `engine_scene::destruction::inspect` runs for every destructible entity, or for one. It reads the cooked file inside the project (bounded at `MAX_STRUCTURE_BYTES`), runs the data checks and, for structural presets, the load checks, then analyses the structure at rest. Findings are `{ severity, code, entity, path, expected, got, hint }`. `path` names the component field (`scene/entities/<id>/components/engine.destructible/structure`) or a value in the cooked file (`house.structure.json#bonds[3].area_m2`). Codes:
   - `destruction.not_cooked`, a warning;
   - `destruction.structure_path`, `destruction.structure_missing`, `destruction.structure_too_large`, `destruction.structure_invalid`, `destruction.no_project` and `destruction.component_invalid`;
-  - every `StructureDef` issue code (`destruction.no_anchor`, `destruction.overloaded_at_rest`, and so on).
+  - every `StructureDef` issue code (`destruction.no_anchor`, `destruction.overloaded_at_rest`, and so on);
+  - `destruction.shapeless_piece` (`<file>#pieces[i].shape`), last and only when nothing else is wrong: a structural piece with no shape (`StructureDef::shapeless`), which neither side view, 2D or 3D, can stand. Anchors need none. The structure is still analysed and can be previewed, but Play does not stand it, validation reports it (`scene.structure_unusable`) and export refuses it, all with this finding.
 - **Preview:** `engine_scene::destruction::preview` applies up to 64 hits to a sandbox copy at ticks 1, 2, and so on, then analyses within the preset's budget. It returns the journal, bonds broken, pieces loose and the analysis afterwards. It never changes the scene. MCP `destruction` with `operation: "preview"` and Studio's **Test hit** call it.
 - **MCP:** one read-tier `destruction` tool, keeping tools/list inside its 32 KiB budget, with `operation`:
   - `validate` returns `{ ok, destructibles, errors, warnings, findings }`;
@@ -417,6 +418,7 @@ Studio's **File → Export game…** and MCP's `scene_export` call the same `pre
     - uncooked (`destruction.not_cooked`, the component's defaults);
     - a recipe that does not cook;
     - overloaded at rest (`destruction.overloaded_at_rest`);
+    - a structural piece with no shape (`destruction.shapeless_piece`), which no side view can stand;
     - recipe and file both set (`destruction.source_conflict`);
     - no `engine.transform`;
     - for a file: missing (`destruction.structure_missing`), not a cooked structure (`destruction.structure_invalid`), over 64 MiB (`destruction.structure_too_large`), or not a `*.structure.json` inside the project, including a link out of it (`destruction.structure_path`).

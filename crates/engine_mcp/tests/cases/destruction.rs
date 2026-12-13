@@ -181,21 +181,23 @@ fn destructible_component_and_checks_discover_edit_validate_undo_over_stdio_and_
         0
     );
 
-    // Make it destructible on four pillars: valid, with the support numbers to show for it.
+    // Make it destructible on four pillars: it holds, with the support numbers to show for it,
+    // but its pieces have no shapes, so it cannot stand in a world (item 94).
     c.call("transaction_apply", set(0, &h, &make, false), true);
     let got = c.call("entity_get", json!({"entity":h}), true)["components"]["engine.destructible"]
         .clone();
     assert_eq!(got["structure"], FOUR);
-    let ok = c.call("destruction", json!({"operation":"validate",}), true);
+    let four = c.call("destruction", json!({"operation":"validate",}), true);
     assert_eq!(
         (
-            ok["ok"].clone(),
-            ok["destructibles"].clone(),
-            ok["errors"].clone()
+            four["ok"].clone(),
+            four["destructibles"].clone(),
+            four["errors"].clone()
         ),
-        (json!(true), json!(1), json!(0)),
-        "{ok}"
+        (json!(false), json!(1), json!(1)),
+        "{four}"
     );
+    assert_eq!(codes(&four["findings"]), ["destruction.shapeless_piece"]);
     let report = c.call(
         "destruction",
         json!({"operation":"report","entity":h}),
@@ -240,13 +242,13 @@ fn destructible_component_and_checks_discover_edit_validate_undo_over_stdio_and_
     // Undo and redo move the check with the scene.
     c.call("undo", revision(2), true);
     assert_eq!(
-        c.call("destruction", json!({"operation":"validate",}), true)["ok"],
-        true
+        codes(&c.call("destruction", json!({"operation":"validate",}), true)["findings"]),
+        ["destruction.shapeless_piece"]
     );
     c.call("redo", revision(3), true);
     assert_eq!(
-        c.call("destruction", json!({"operation":"validate",}), true)["ok"],
-        false
+        codes(&c.call("destruction", json!({"operation":"validate",}), true)["findings"]),
+        ["destruction.overloaded_at_rest"]
     );
 
     // A missing file and an uncooked destructible are distinct, structured findings.
