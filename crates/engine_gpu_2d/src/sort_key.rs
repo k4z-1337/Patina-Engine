@@ -176,6 +176,20 @@ pub fn ordered_f32_bits(value: f32) -> u32 {
     }
 }
 
+/// Order-preserving `f64 -> u64` bijection canonicalizing `-0.0` and non-finite values (`NaN`, `±Inf`)
+/// to `0.0` (`0x8000_0000_0000_0000`) so `+100 km` (`1.0e8 px`) Y-sort keys never suffer `f32` ULP collapse.
+#[inline]
+#[must_use]
+pub fn ordered_f64_bits(value: f64) -> u64 {
+    let v = if value.is_finite() { value + 0.0 } else { 0.0 };
+    let bits = v.to_bits();
+    if (bits & 0x8000_0000_0000_0000) != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000_0000_0000
+    }
+}
+
 #[inline]
 const fn blend_bucket(blend: BlendMode) -> u8 {
     match blend {
@@ -192,12 +206,12 @@ pub struct SortKey2d {
     outer_layer: i16,
     outer_blend: u8,
     outer_elevation: u32,
-    outer_foot_y: u32,
+    outer_foot_y: u64,
     outer_z_bias: i16,
     group_token: u64,
     inner_layer: i16,
     inner_elevation: u32,
-    inner_foot_y: u32,
+    inner_foot_y: u64,
     inner_z_bias: i16,
     inner_blend: u8,
     texture_bucket: u16,
@@ -257,16 +271,12 @@ impl SortKey2d {
                 0.0
             }
         });
+        let foot_y_f64 = f64::from(wy) + f64::from(fy_off);
         #[allow(clippy::cast_possible_truncation)]
-        let foot_y = if world_y.is_finite() {
-            (f64::from(wy) + f64::from(fy_off)).clamp(f64::from(f32::MIN), f64::from(f32::MAX))
-                as f32
-        } else {
-            0.0
-        };
+        let foot_y_f32 = foot_y_f64.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
         let z_bias = ysort.map_or(0, |y| y.z_bias);
         let u8_layer = u8::try_from((i32::from(layer.0) + 96).clamp(0, 255)).unwrap_or(96);
-        let quantized = quantize_sort_y(foot_y);
+        let quantized = quantize_sort_y(foot_y_f32);
         let raw_legacy = (u64::from(u8_layer) << 56)
             | (u64::from(b_bucket) << 53)
             | (u64::from(quantized) << 32)
@@ -276,7 +286,7 @@ impl SortKey2d {
             outer_layer: layer.0,
             outer_blend: b_bucket,
             outer_elevation: ordered_f32_bits(elev),
-            outer_foot_y: ordered_f32_bits(foot_y),
+            outer_foot_y: ordered_f64_bits(foot_y_f64),
             outer_z_bias: z_bias,
             group_token: 0,
             inner_layer: 0,
@@ -325,12 +335,10 @@ impl SortKey2d {
 }
 
 fn quantize_sort_y(y: f32) -> u32 {
-    if !y.is_finite() {
-        return 0;
-    }
-    let shifted = ((y + SortKey2d::ORDER_BIAS) * SortKey2d::ORDER_SCALE).round();
-    #[allow(clippy::cast_precision_loss)]
-    let max_f = SortKey2d::ORDER_MAX as f32;
+    let clean_y = if y.is_finite() { f64::from(y) } else { 0.0 };
+    let shifted =
+        ((clean_y + f64::from(SortKey2d::ORDER_BIAS)) * f64::from(SortKey2d::ORDER_SCALE)).round();
+    let max_f = f64::from(SortKey2d::ORDER_MAX);
     let clamped = shifted.clamp(0.0, max_f);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let out = clamped as u32;

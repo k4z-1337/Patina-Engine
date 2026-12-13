@@ -2824,6 +2824,14 @@ impl GpuDevice {
         Ok(())
     }
 
+    /// Returns `true` when `handle` resolves to a currently live bind group on this device.
+    #[must_use]
+    pub fn is_bind_group_alive(&self, handle: BindGroupHandle) -> bool {
+        self.bind_groups
+            .get(handle.index(), handle.generation())
+            .is_ok()
+    }
+
     /// Creates a graphics render pipeline from generational handles.
     pub fn create_render_pipeline(
         &mut self,

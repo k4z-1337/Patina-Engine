@@ -5308,3 +5308,214 @@ fn repro_s41_bug10_particle_pool3d_zero_capacity_and_ribbon_trail_duplicate_poin
         add_verts[1].position
     );
 }
+
+#[test]
+fn repro_s42_bug7_decal3d_to_gpu_f64_analytic_inv_mv_never_teleports_to_camera_and_antiparallel_surface_quat()
+ {
+    use engine_gpu_3d::{Camera3d, Decal3d, DecalShape3d};
+    use glam::{Mat4, Vec4};
+
+    // 1. Large-extent distant decal (`ext = 1000`, `x = 1e34`): true `inv_mv` maps view origin `(0,0,0,1)`
+    //    to local `x = -1e31` (far outside `[-1, 1]^3`), NOT `Mat4::IDENTITY` (`local = (0,0,0)` on camera!).
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        target_world: [0.0, 0.0, -1.0],
+        ..Camera3d::default()
+    };
+    let view = cam.view_matrix_camera_relative();
+    let far_decal = Decal3d {
+        position_world: [1.0e34, 0.0, 0.0],
+        half_extents: [1_000.0, 1_000.0, 1_000.0],
+        ..Decal3d::default()
+    };
+    let gpu_decal = far_decal.to_gpu(&cam, view);
+    let inv_mv = Mat4::from_cols_array_2d(&gpu_decal.inv_mv);
+    let cam_origin_in_decal = (inv_mv * Vec4::new(0.0, 0.0, 0.0, 1.0)).truncate();
+    assert!(
+        cam_origin_in_decal
+            .max_element()
+            .max((-cam_origin_in_decal).max_element())
+            > 1.0e6,
+        "distant decal inv_model_view overflowed f32 cofactors to Mat4::IDENTITY at camera origin: {cam_origin_in_decal:?}"
+    );
+
+    // 2. Near-ceiling normal `[2.0e-4, -1.0, 0.0]`: `1.0_f32 + n.y` loses virtually all mantissa bits
+    //    in `f32` `from_rotation_arc`, whereas `f64` `DQuat` preserves the exact tilt `[2e-4, -1, 0]`.
+    let raw_n = [2.0e-4_f32, -1.0, 0.0];
+    let ceiling = Decal3d::on_surface(
+        [0.0, 3.0, 0.0],
+        raw_n,
+        0.35,
+        [0.5, 0.2, 0.5],
+        DecalShape3d::SoftCircle,
+        [1.0; 4],
+    );
+    let expected_n = glam::DVec3::new(f64::from(raw_n[0]), f64::from(raw_n[1]), 0.0).normalize();
+    let q = ceiling.unit_rotation();
+    let q_d = glam::DQuat::from_xyzw(
+        f64::from(q.x),
+        f64::from(q.y),
+        f64::from(q.z),
+        f64::from(q.w),
+    )
+    .normalize();
+    let actual_n = q_d * glam::DVec3::Y;
+    assert!(
+        (actual_n.x - expected_n.x).abs() < 1.0e-6 && (actual_n.y - expected_n.y).abs() < 1.0e-6,
+        "Decal3d::on_surface lost near-antiparallel ceiling normal tilt: actual={actual_n:?} vs expected={expected_n:?}"
+    );
+}
+
+#[test]
+fn repro_s42_bug8_ibl_cube_face_cameras_1e17_step_non_positive_aspect_and_miniature_oct_dirs() {
+    use engine_gpu_3d::{cube_face_cameras_3d, oct_decode_dir, oct_encode_dir};
+    use glam::Vec3;
+
+    // 1. At `origin_world = [1.0e17, 0.0, 0.0]` (`f64` ULP = 16 m), `+X` (face 0) and `-X` (face 1)
+    //    probe cameras must still look along `+X` and `-X`, NOT collapse `1e17 ± 1.0 == 1e17` to `-Z`!
+    let (cams_far, _) = cube_face_cameras_3d([1.0e17, 0.0, 0.0], 1.0, 0.1, 100.0);
+    let (_, _, fwd_pos_x) = cams_far[0].basis_vectors();
+    let (_, _, fwd_neg_x) = cams_far[1].basis_vectors();
+    assert!(
+        (fwd_pos_x - Vec3::X).length() < 1.0e-4 && (fwd_neg_x - Vec3::NEG_X).length() < 1.0e-4,
+        "cube_face_cameras_3d collapsed +X/-X directions at 1e17m: +X={fwd_pos_x:?}, -X={fwd_neg_x:?}"
+    );
+
+    // 2. Non-positive `viewport_aspect` (`0.0` or `-1.0`) must fall back to square `1.0` (`[0.5, 0.5]`),
+    //    matching `NaN` fallback instead of distorting to `0.25` (`152 deg` FOV, `[0.5, 0.125]`).
+    let (cams_zero_asp, uv_zero_asp) = cube_face_cameras_3d([0.0; 3], 0.0, 0.1, 100.0);
+    let (_, uv_neg_asp) = cube_face_cameras_3d([0.0; 3], -1.5, 0.1, 100.0);
+    assert_eq!(uv_zero_asp, [0.5, 0.5]);
+    assert_eq!(uv_neg_asp, [0.5, 0.5]);
+    assert!((cams_zero_asp[0].fov_y_radians - std::f32::consts::FRAC_PI_2).abs() < 1.0e-5);
+
+    // 3. Miniature normal-f32 direction `[1e-20, 0, 0]` must encode as `+X` `[1.0, 0.5]`, and
+    //    out-of-range finite UV `[f32::MAX, 0.5]` in `oct_decode_dir` must clamp to `[1.0, 0.5]` (`+X`).
+    let uv_tiny = oct_encode_dir(Vec3::new(1.0e-20, 0.0, 0.0));
+    assert!(
+        (uv_tiny[0] - 1.0).abs() < 1.0e-4 && (uv_tiny[1] - 0.5).abs() < 1.0e-4,
+        "oct_encode_dir([1e-20, 0, 0]) collapsed to +Y zenith: {uv_tiny:?}"
+    );
+    let dir_clamped = oct_decode_dir([f32::MAX, 0.5]);
+    assert!(
+        (dir_clamped - Vec3::X).length() < 1.0e-4,
+        "oct_decode_dir([f32::MAX, 0.5]) overflowed uv*2 to Inf -> +Y instead of clamping to +X: {dir_clamped:?}"
+    );
+}
+
+#[test]
+fn repro_s42_bug9_color_lut3d_cube_f64_trilinear_no_overflow_blackout_narrow_domain_and_strict_headers()
+ {
+    use engine_gpu_3d::ColorLut3d;
+
+    // 1. Wide finite RGB values (`-1e38` at R=0, `+3e38` at R=1; midpoint R>1/3 is `> 0 -> >= 1.0`):
+    //    `trilinear_sample_cube` must interpolate in `f64` so `b - a` never overflows `f32` to `+Inf -> 0u8`!
+    let wide_rgb_cube = b"\
+LUT_3D_SIZE 2
+-1.0e38 0.0 0.0
+3.0e38 0.0 0.0
+-1.0e38 0.0 0.0
+3.0e38 0.0 0.0
+-1.0e38 0.0 0.0
+3.0e38 0.0 0.0
+-1.0e38 0.0 0.0
+3.0e38 0.0 0.0
+";
+    let lut_wide = ColorLut3d::parse_cube(wide_rgb_cube).unwrap();
+    let idx_mid = 8usize * 4;
+    assert_eq!(
+        lut_wide.strip_rgba8()[idx_mid],
+        255,
+        "wide finite .cube entry overflowed f32 lerp to +Inf -> 0 black instead of 255 white"
+    );
+
+    // 2. Valid narrow domain (`DOMAIN_MIN 0 0 0`, `DOMAIN_MAX 1e-15 1 1`): at R=15 (`r_norm = 1.0`,
+    //    `val = domain_max = 1e-15`), `uvw[0]` must reach `1.0` (R=1 corner `255`), not `0.001` (`0`)!
+    let narrow_domain_cube = b"\
+LUT_3D_SIZE 2
+DOMAIN_MIN 0.0 0.0 0.0
+DOMAIN_MAX 1.0e-15 1.0 1.0
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 0.0 0.0
+1.0 0.0 0.0
+";
+    let lut_narrow = ColorLut3d::parse_cube(narrow_domain_cube).unwrap();
+    let idx_r_max = 15usize * 4;
+    assert_eq!(
+        lut_narrow.strip_rgba8()[idx_r_max],
+        255,
+        "narrow valid DOMAIN_MAX 1e-15 was clamped to span 1e-12, collapsing R=max from 255 to {}",
+        lut_narrow.strip_rgba8()[idx_r_max]
+    );
+
+    // 3. Unterminated quote or trailing garbage on `TITLE`, and duplicate `DOMAIN_MIN`, must error.
+    let unclosed_title = b"TITLE \"unclosed\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let trailing_title = b"TITLE \"ok\" extra\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let dup_domain = b"LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MIN 0 0 0\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    assert!(ColorLut3d::parse_cube(unclosed_title).is_err());
+    assert!(ColorLut3d::parse_cube(trailing_title).is_err());
+    assert!(ColorLut3d::parse_cube(dup_domain).is_err());
+}
+
+#[test]
+fn repro_s42_bug10_water3d_continuous_time_across_zero_and_86400s_unclamped_f64_world_query_and_miniature_dir()
+ {
+    use engine_gpu_3d::{Camera3d, WaterPlane3d, WaterWave3d};
+
+    // 1. Wave height & GPU prewrapped phase must be continuous across `t = 0.0` (`-0.001 -> +0.001`)
+    //    and across `t = 86_400.0` (`86_399.9921875 -> 86_400.0078125`, 1/64 s apart)!
+    let mut w = WaterPlane3d {
+        time_sec: -0.001,
+        ..WaterPlane3d::default()
+    };
+    let (y_neg, _) = w.sample_height_and_normal_world(0.0, 0.0);
+    w.time_sec = 0.001;
+    let (y_pos, _) = w.sample_height_and_normal_world(0.0, 0.0);
+    assert!(
+        (y_pos - y_neg).abs() < 0.01,
+        "Gerstner water height jumped discontinuously across t=0 due to rem_euclid(86400): y(-1ms)={y_neg}, y(+1ms)={y_pos}"
+    );
+
+    w.time_sec = 86_400.0 - (1.0 / 128.0);
+    let (y_before_day, _) = w.sample_height_and_normal_world(0.0, 0.0);
+    let u_before_day = w.to_uniform(&Camera3d::default(), 64, 64, 100.0, 1.0);
+    w.time_sec = 86_400.0 + (1.0 / 128.0);
+    let (y_after_day, _) = w.sample_height_and_normal_world(0.0, 0.0);
+    let u_after_day = w.to_uniform(&Camera3d::default(), 64, 64, 100.0, 1.0);
+    let gpu_y_after = u_after_day.wave_geom[0][2] * u_after_day.wave_kin[0][2].sin()
+        + u_after_day.wave_geom[1][2] * u_after_day.wave_kin[1][2].sin()
+        + u_after_day.wave_geom[2][2] * u_after_day.wave_kin[2][2].sin()
+        + u_after_day.wave_geom[3][2] * u_after_day.wave_kin[3][2].sin();
+    let _ = u_before_day;
+    assert!(
+        (y_after_day - y_before_day).abs() < 0.03
+            && (f64::from(gpu_y_after) - y_after_day).abs() < 1.0e-4,
+        "Gerstner water height jumped discontinuously across t=86400s: before={y_before_day}, after={y_after_day}, gpu={gpu_y_after}"
+    );
+
+    // 2. `sample_height_and_normal_world` must evaluate `(wx - cx, wz - cz)` directly in `f64`
+    //    without freezing beyond `1.0e6 m` or quantizing `lx` to `f32`!
+    w.time_sec = 0.0;
+    let (y_far_a, _) = w.sample_height_and_normal_world(1_500_000.0, 0.0);
+    let (y_far_b, _) = w.sample_height_and_normal_world(1_500_001.3, 0.0);
+    assert!(
+        (y_far_b - y_far_a).abs() > 0.02,
+        "sample_height_and_normal_world clamped world query to 1e6m, freezing ocean flat: {y_far_a} vs {y_far_b}"
+    );
+
+    // 3. `WaterWave3d::normalized_dir` must preserve valid miniature normal-f32 `+Z` `[0.0, 1.0e-20]`.
+    let wave_z = WaterWave3d {
+        direction_xz: [0.0, 1.0e-20],
+        amplitude_m: 0.2,
+        wavelength_m: 2.0,
+        steepness: 0.2,
+        speed_scale: 1.0,
+        phase_offset: 0.0,
+    };
+    assert_eq!(wave_z.normalized_dir(), [0.0, 1.0]);
+}

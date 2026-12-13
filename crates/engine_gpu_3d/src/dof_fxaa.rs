@@ -339,7 +339,7 @@ pub struct DofUniform3d {
 pub struct FxaaUniform3d {
     /// `[1.0 / width, 1.0 / height, edge_threshold, edge_threshold_min]`.
     pub inv_wh_thresh_min: [f32; 4],
-    /// `[subpix_quality, 0.0, 0.0, 0.0]`.
+    /// `[subpix_quality, output_is_srgb, 0.0, 0.0]`.
     pub subpix_pad: [f32; 4],
 }
 
@@ -495,6 +495,26 @@ fn fxaa_luma(rgb: vec3<f32>) -> f32 {
     return dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
 }
 
+fn fxaa_srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn fxaa_encode_output(srgb_rgba: vec4<f32>) -> vec4<f32> {
+    if (fxaa.subpix_pad.y > 0.5) {
+        return vec4<f32>(
+            fxaa_srgb_to_linear_channel(srgb_rgba.r),
+            fxaa_srgb_to_linear_channel(srgb_rgba.g),
+            fxaa_srgb_to_linear_channel(srgb_rgba.b),
+            srgb_rgba.a,
+        );
+    }
+    return srgb_rgba;
+}
+
 @fragment
 fn fs_fxaa(in: FxaaVsOut) -> @location(0) vec4<f32> {
     let inv = fxaa.inv_wh_thresh_min.xy;
@@ -520,7 +540,7 @@ fn fs_fxaa(in: FxaaVsOut) -> @location(0) vec4<f32> {
 
     // Early exit: flat interiors & low-contrast gradients stay 100% bit-identical!
     if (luma_range < max(edge_thresh_min, luma_max * edge_thresh)) {
-        return rgba_m;
+        return fxaa_encode_output(rgba_m);
     }
 
     let luma_nw = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>(-inv.x, -inv.y), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb);
@@ -611,7 +631,7 @@ fn fs_fxaa(in: FxaaVsOut) -> @location(0) vec4<f32> {
         clamp(final_uv, vec2<f32>(0.0005), vec2<f32>(0.9995)),
         0.0,
     ).rgb;
-    return vec4<f32>(final_rgb, rgba_m.a);
+    return fxaa_encode_output(vec4<f32>(final_rgb, rgba_m.a));
 }
 "#;
 

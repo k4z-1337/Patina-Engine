@@ -5363,3 +5363,356 @@ fn repro_s41_bug6_aseprite_indexed8_linked_cel_palette_cycle_and_utf8_string_bou
     );
     assert_eq!(roundtrip.layers[0].name.len(), 65_534);
 }
+
+#[test]
+fn repro_s42_bug3_rig2d_ik_parent_handedness_shortest_arc_wrap_and_100km_precision() {
+    use engine_gpu_2d::{
+        Bone2d, BoneTransform2d, FabrikIk2d, Rig2d, TwoBoneIk2d, lerp_angle_rad,
+        solve_fabrik_ik_2d, solve_two_bone_ik_2d,
+    };
+
+    // 1. `lerp_angle_rad` at `t = 1.0` must wrap along the shortest arc continuously with `t -> 1.0-`.
+    let wrapped = lerp_angle_rad(0.0, 5.6, 1.0);
+    let near_one = lerp_angle_rad(0.0, 5.6, 0.9999);
+    assert!(
+        (wrapped - (5.6 - std::f32::consts::TAU)).abs() < 1.0e-5
+            && (wrapped - near_one).abs() < 1.0e-3,
+        "lerp_angle_rad(0.0, 5.6, 1.0) must wrap shortest-arc to -0.6831853, got {wrapped} (near_one={near_one})"
+    );
+
+    // 2. Local negative scale on root IK bone (`pose[1].scale = [-1.0, 1.0]`, parent scale `[1.0, 1.0]`):
+    //    rotation handedness comes from PARENT world scale, not bone 1's own scale!
+    let rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "pelvis".to_owned(),
+                parent: None,
+                length_px: 10.0,
+                rest_local: BoneTransform2d::default(),
+            },
+            Bone2d {
+                name: "thigh".to_owned(),
+                parent: Some(0),
+                length_px: 12.0,
+                rest_local: BoneTransform2d::default(),
+            },
+            Bone2d {
+                name: "shin".to_owned(),
+                parent: Some(1),
+                length_px: 10.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [-12.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "foot".to_owned(),
+                parent: Some(2),
+                length_px: 4.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [-10.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+        ],
+        attachments: Vec::new(),
+    };
+    let mut pose = rig.rest_pose();
+    pose[1].scale = [-1.0, 1.0];
+    let res_ik = solve_two_bone_ik_2d(
+        &rig,
+        [0.0, 0.0],
+        false,
+        &mut pose,
+        TwoBoneIk2d {
+            root_bone: 1,
+            mid_bone: 2,
+            end_bone: 3,
+            target_world_px: [12.0, 14.0],
+            bend_clockwise: false,
+            weight: 1.0,
+        },
+    );
+    assert!(
+        res_ik.solved && res_ik.residual_error_px < 0.05,
+        "solve_two_bone_ik_2d with negative local root-bone scale must converge: got {res_ik:?}"
+    );
+
+    // 3. +100 km (`1.0e8 px`) world position with 3.0 px bones (`f32` ULP at 1e8 is 8.0 px!):
+    let micro_rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "b0".to_owned(),
+                parent: None,
+                length_px: 3.0,
+                rest_local: BoneTransform2d::default(),
+            },
+            Bone2d {
+                name: "b1".to_owned(),
+                parent: Some(0),
+                length_px: 3.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [3.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "b2".to_owned(),
+                parent: Some(1),
+                length_px: 3.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [3.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+        ],
+        attachments: Vec::new(),
+    };
+    let mut pose_far = micro_rig.rest_pose();
+    let res_far = solve_two_bone_ik_2d(
+        &micro_rig,
+        [1.0e8, 0.0],
+        false,
+        &mut pose_far,
+        TwoBoneIk2d {
+            root_bone: 0,
+            mid_bone: 1,
+            end_bone: 2,
+            target_world_px: [1.0e8 + 3.0, 4.0],
+            bend_clockwise: true,
+            weight: 1.0,
+        },
+    );
+    let mut pose_fab = micro_rig.rest_pose();
+    let res_fab = solve_fabrik_ik_2d(
+        &micro_rig,
+        [1.0e8, 0.0],
+        false,
+        &mut pose_fab,
+        &FabrikIk2d {
+            chain_bones: vec![0, 1, 2],
+            target_world_px: [1.0e8 + 3.0, 4.0],
+            bend_hint_clockwise: Some(true),
+            max_iterations: 24,
+            tolerance_px: 0.02,
+            weight: 1.0,
+        },
+    );
+    assert!(
+        res_far.solved && res_far.residual_error_px < 0.05,
+        "solve_two_bone_ik_2d collapsed 3px bones at +100km (1e8 px): {res_far:?}"
+    );
+    assert!(
+        res_fab.solved && res_fab.residual_error_px < 0.1,
+        "solve_fabrik_ik_2d collapsed 3px bones at +100km (1e8 px): {res_fab:?}"
+    );
+}
+
+#[test]
+fn repro_s42_bug4_sort_key2d_f64_ysort_at_100km_nan_world_y_foot_offset_and_canonical_quantize() {
+    use engine_gpu::BlendMode;
+    use engine_gpu_2d::{Layer2d, RenderLayer2d, SortKey2d, YSort2d};
+
+    // 1. At +100 km (`world_y = 1.0e8`, f32 ULP = 8.0 px), foot_y = 1e8 - 3 vs 1e8 + 3 (6 px apart)
+    //    must sort strictly by true foot Y (`upper < lower`), regardless of submission `sequence`!
+    let upper_submitted_second = SortKey2d::from_ysort(
+        RenderLayer2d::ACTORS,
+        BlendMode::AlphaBlend,
+        Some(YSort2d {
+            elevation: 0.0,
+            foot_offset_y: -3.0,
+            z_bias: 0,
+        }),
+        1.0e8,
+        0,
+        1,
+    );
+    let lower_submitted_first = SortKey2d::from_ysort(
+        RenderLayer2d::ACTORS,
+        BlendMode::AlphaBlend,
+        Some(YSort2d {
+            elevation: 0.0,
+            foot_offset_y: 3.0,
+            z_bias: 0,
+        }),
+        1.0e8,
+        0,
+        0,
+    );
+    assert!(
+        upper_submitted_second < lower_submitted_first,
+        "6px Y-sort delta at +100km (1e8 px) must not collapse to identical f32 key and invert order"
+    );
+
+    // 2. Non-finite `world_y` sanitized to `0.0` must still honor valid finite `YSort2d::foot_offset_y`
+    //    (matching `YSort2d::sort_key(f32::NAN)`).
+    let nan_wy_pos_foot = SortKey2d::from_ysort(
+        RenderLayer2d::ACTORS,
+        BlendMode::AlphaBlend,
+        Some(YSort2d {
+            elevation: 0.0,
+            foot_offset_y: 12.0,
+            z_bias: 0,
+        }),
+        f32::NAN,
+        0,
+        0,
+    );
+    let zero_wy_zero_foot = SortKey2d::from_ysort(
+        RenderLayer2d::ACTORS,
+        BlendMode::AlphaBlend,
+        Some(YSort2d {
+            elevation: 0.0,
+            foot_offset_y: 0.0,
+            z_bias: 0,
+        }),
+        0.0,
+        0,
+        1,
+    );
+    assert!(
+        zero_wy_zero_foot < nan_wy_pos_foot,
+        "from_ysort(NaN, foot=+12) must sort at y=+12 (after y=0), matching YSort2d::sort_key"
+    );
+
+    // 3. `SortKey2d::new` must canonicalize non-finite `sort_y` (`NaN`) to `0.0` (after `-100.0`),
+    //    not bucket `0` (`-16_384.0`)!
+    let key_neg = SortKey2d::new(Layer2d::ACTORS, BlendMode::AlphaBlend, -100.0, 0, 0);
+    let key_nan = SortKey2d::new(Layer2d::ACTORS, BlendMode::AlphaBlend, f32::NAN, 0, 0);
+    let key_zero = SortKey2d::new(Layer2d::ACTORS, BlendMode::AlphaBlend, 0.0, 0, 0);
+    assert_eq!(key_nan, key_zero);
+    assert!(key_neg < key_nan);
+}
+
+#[test]
+fn repro_s42_bug5_ribbon_trail_and_lightning_arc_sanitize_sort_y_nan_points_and_100km_f64_extrusion()
+ {
+    use engine_gpu_2d::{Layer2d, LightningArc2d, RibbonTrail2d};
+
+    // 1. `RibbonTrail2d::build_mesh` must sanitize non-finite `sort_y` and skip corrupted `NaN`
+    //    sample points instead of spiking to `x = 0.0` and poisoning `u` coordinates with `NaN`.
+    let ribbon = RibbonTrail2d {
+        points_px: vec![[100.0, 10.0], [f32::NAN, 30.0], [100.0, 50.0]],
+        head_width_px: 4.0,
+        tail_width_px: 4.0,
+        sort_y: f32::NAN,
+        layer: Layer2d::FX,
+        ..RibbonTrail2d::default()
+    }
+    .build_mesh();
+    assert!(
+        ribbon.sort_y.is_finite(),
+        "RibbonTrail2d::build_mesh must sanitize non-finite sort_y, got {}",
+        ribbon.sort_y
+    );
+    assert_eq!(ribbon.vertices.len(), 4);
+    assert!(
+        ribbon
+            .vertices
+            .iter()
+            .all(|v| (v.pos_px[0] - 100.0).abs() <= 2.1),
+        "corrupted NaN point must be filtered out rather than spiking to x=0: {:?}",
+        ribbon.vertices
+    );
+    assert!(
+        (ribbon.vertices[2].uv[0] - 1.0).abs() < 1.0e-4,
+        "tail UV u must reach 1.0 instead of NaN-collapsing to 0.0: {:?}",
+        ribbon.vertices[2].uv
+    );
+
+    // 2. `LightningArc2d::build_mesh` at +100 km (`1.0e8 px`, f32 ULP = 8.0 px) with `jitter = 0`
+    //    along an exact 45-degree 16px bolt (`1e8 + 16.0` is exact in f32; `segments = 16`, 1px step):
+    //    segment normals in `f64` must stay 45-degree (`[-1/sqrt(2), +1/sqrt(2)]`, so
+    //    `y_left - y_right = glow_width / sqrt(2)`), NOT axis-aligned vertical (`y_left == y_right`)
+    //    from `f32` intermediate point snapping!
+    let arc = LightningArc2d {
+        start_px: [1.0e8, 0.0],
+        end_px: [1.0e8 + 16.0, 16.0],
+        segments: 16,
+        jitter_px: 0.0,
+        core_width_px: 4.0,
+        glow_width_px: 8.0,
+        sort_y: f32::INFINITY,
+        ..LightningArc2d::default()
+    }
+    .build_mesh();
+    assert!(arc.sort_y.is_finite());
+    let head_dy = (arc.vertices[0].pos_px[1] - arc.vertices[1].pos_px[1]).abs();
+    assert!(
+        (head_dy - 8.0 * std::f32::consts::FRAC_1_SQRT_2).abs() < 0.25,
+        "LightningArc2d at +100km snapped f64 bolt points to f32 before extrusion: head_dy={head_dy}"
+    );
+}
+
+#[test]
+fn repro_s42_bug6_foliage_sway2d_100km_time_phase_wide_miniature_shear_and_strip_nan_guard() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        Sprite2d, SwayClock2d, apply_sway_shear_2d, strip_sway_shear_2d, sway_offset_2d,
+    };
+
+    // 1. At +100 km (`world_x = 1.0e8`), advancing `time_secs` by `0.7s` (`0.7 * 1.0 = 0.7 rad`)
+    //    must animate `sway_offset_2d` instead of being absorbed into `f32` `world_x * spatial_freq`!
+    let c0 = SwayClock2d {
+        time_secs: 0.0,
+        frequency: 1.0,
+        spatial_frequency: 0.25,
+        texel_zoom: 4.0,
+    };
+    let c1 = SwayClock2d {
+        time_secs: 0.7,
+        ..c0
+    };
+    let off0 = sway_offset_2d(10.0, 1.0e8, c0);
+    let off1 = sway_offset_2d(10.0, 1.0e8, c1);
+    assert!(
+        (off1 - off0).abs() >= 1.0,
+        "sway_offset_2d froze over time at +100km (1e8 px): off0={off0}, off1={off1}"
+    );
+
+    // 2. `apply_sway_shear_2d` must cancel `ax_x` cleanly (`new_ay_x = -dx / pivot_y` in f64)
+    //    without overflowing `pivot_y * ax_x` on `1e20` or underflowing to `0` on `1e-25`.
+    let wide = apply_sway_shear_2d([[1.0e20, 0.0], [0.0, 1.0e20]], [0.0, 1.0e20], false, 1.0e20)
+        .expect("wide 1e20 shear must succeed");
+    assert!(
+        (wide[1][0] - (-1.0)).abs() < 1.0e-5,
+        "wide shear expected new_ay_x = -1.0, got {wide:?}"
+    );
+    let tiny = apply_sway_shear_2d(
+        [[1.0e-25, 0.0], [0.0, 1.0e-25]],
+        [0.0, 1.0e-25],
+        false,
+        1.0e-25,
+    )
+    .expect("miniature 1e-25 shear must not underflow pivot_y * ax_x to 0");
+    assert!(
+        (tiny[1][0] - (-1.0)).abs() < 1.0e-5,
+        "miniature shear expected new_ay_x = -1.0, got {tiny:?}"
+    );
+
+    // 3. `strip_sway_shear_2d` must return `None` when shear lane `linear[1][0]` is NaN/Inf.
+    assert_eq!(
+        strip_sway_shear_2d([[16.0, 0.0], [f32::NAN, 16.0]]),
+        None,
+        "strip_sway_shear_2d must reject NaN shear component"
+    );
+    assert_eq!(
+        strip_sway_shear_2d([[16.0, 0.0], [f32::INFINITY, 16.0]]),
+        None,
+        "strip_sway_shear_2d must reject Inf shear component"
+    );
+
+    // 4. `Sprite2d::apply_foliage_sway` must not corrupt `pos_px[0]` via `f32` `pos * zt` quantization!
+    let mut sp = Sprite2d::new(
+        TextureSlotHandle::invalid(),
+        [10_000_001.0, 50.0],
+        [16.0, 32.0],
+    );
+    sp.pivot_uv = [0.5, 1.0];
+    sp.apply_foliage_sway(10.0, c1);
+    assert!(
+        (sp.pos_px[0] - 10_000_001.0).abs() <= 0.25,
+        "apply_foliage_sway snapped pos_px[0] by f32 ULP: got {}",
+        sp.pos_px[0]
+    );
+}

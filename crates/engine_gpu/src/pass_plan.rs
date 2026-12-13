@@ -414,8 +414,10 @@ impl PassPlan {
 
         // Reconcile `SubstitutedByFallback`: if a pass's terminal fallback did not execute
         // (e.g. an optional fallback chain skipped on a lower tier), report `SkippedUnsupported`
-        // rather than claiming substitution by a pass that never ran.
+        // rather than claiming substitution by a pass that never ran; if a multi-hop chain did
+        // resolve to an executing terminal fallback, point `fallback` directly at that active pass.
         let mut stale_substitutions = Vec::new();
+        let mut transitive_substitutions = Vec::new();
         for (idx, pass) in self.passes.iter().enumerate() {
             if let Some(ResolvedPassStatus::SubstitutedByFallback { reason, .. }) =
                 statuses.get(pass.name.as_str())
@@ -434,19 +436,37 @@ impl PassPlan {
                 }
                 if !will_run[cur_idx] {
                     stale_substitutions.push((pass.name.clone(), reason.clone()));
+                } else if cur_idx != idx {
+                    transitive_substitutions.push((
+                        pass.name.clone(),
+                        self.passes[cur_idx].name.clone(),
+                        reason.clone(),
+                    ));
                 }
             }
         }
         for (name, reason) in stale_substitutions {
             statuses.insert(name, ResolvedPassStatus::SkippedUnsupported { reason });
         }
+        for (name, terminal_fb, reason) in transitive_substitutions {
+            statuses.insert(
+                name,
+                ResolvedPassStatus::SubstitutedByFallback {
+                    fallback: terminal_fb,
+                    reason,
+                },
+            );
+        }
 
         // Verify deterministic read-after-write ordering across active passes, substituting any
-        // activated fallback pass into the execution slot of the primary pass that triggered it.
+        // activated fallback pass into the execution slot of the primary pass that triggered it,
+        // and cascade-skipping optional downstream passes whose upstream optional producer was
+        // disabled or skipped on this capability tier.
         let mut produced: BTreeSet<&str> = target_external
             .iter()
             .filter_map(|(&name, &external)| external.then_some(name))
             .collect();
+        let mut inactive_outputs: BTreeMap<&str, ResolvedPassStatus> = BTreeMap::new();
         let mut emitted: BTreeSet<usize> = BTreeSet::new();
         let mut active_passes = Vec::new();
         for (root_idx, root_pass) in self.passes.iter().enumerate() {
@@ -459,17 +479,65 @@ impl PassPlan {
             {
                 cur_idx = pass_index[fallback.as_str()];
             }
-            if !will_run[cur_idx] || !emitted.insert(cur_idx) {
+            if !will_run[cur_idx] {
+                if let Some(st) = statuses.get(self.passes[cur_idx].name.as_str()).cloned() {
+                    for output in &self.passes[cur_idx].outputs {
+                        inactive_outputs
+                            .entry(output.as_str())
+                            .or_insert_with(|| st.clone());
+                    }
+                    for output in &root_pass.outputs {
+                        inactive_outputs
+                            .entry(output.as_str())
+                            .or_insert_with(|| st.clone());
+                    }
+                }
+                continue;
+            }
+            if !emitted.insert(cur_idx) {
                 continue;
             }
             let pass = &self.passes[cur_idx];
+            let mut cascaded_skip: Option<ResolvedPassStatus> = None;
             for input in &pass.inputs {
                 if !produced.contains(input.as_str()) {
+                    if !must_run[cur_idx]
+                        && let Some(up_st) = inactive_outputs.get(input.as_str())
+                    {
+                        let st = match up_st {
+                            ResolvedPassStatus::Disabled => ResolvedPassStatus::Disabled,
+                            ResolvedPassStatus::SkippedUnsupported { reason } => {
+                                ResolvedPassStatus::SkippedUnsupported {
+                                    reason: format!(
+                                        "upstream producer of `{input}` skipped ({reason})"
+                                    ),
+                                }
+                            }
+                            _ => ResolvedPassStatus::SkippedUnsupported {
+                                reason: format!("upstream producer of `{input}` inactive"),
+                            },
+                        };
+                        cascaded_skip = Some(st);
+                        break;
+                    }
                     return Err(PassValidationError::UninitializedRead {
                         pass: pass.name.clone(),
                         target: input.clone(),
                     });
                 }
+            }
+            if let Some(cascade_st) = cascaded_skip {
+                will_run[cur_idx] = false;
+                statuses.insert(pass.name.clone(), cascade_st.clone());
+                if cur_idx != root_idx {
+                    statuses.insert(root_pass.name.clone(), cascade_st.clone());
+                }
+                for output in &pass.outputs {
+                    inactive_outputs
+                        .entry(output.as_str())
+                        .or_insert_with(|| cascade_st.clone());
+                }
+                continue;
             }
             for output in &pass.outputs {
                 produced.insert(output.as_str());

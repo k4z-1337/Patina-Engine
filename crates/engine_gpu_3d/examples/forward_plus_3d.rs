@@ -362,6 +362,7 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
         ],
         item_transforms: Vec::new(),
         batch_instance_transforms: Vec::new(),
+        ..Scene3d::default()
     }
 }
 
@@ -509,6 +510,74 @@ mod wasm_entry {
             .render_frame(&mut gpu, &scene, Some(&frame))
             .map_err(|e| e.to_string())?;
         gpu.present(frame);
+
+        // Exercise `encode_to_target` sub-viewport `LoadOp::Load`, `*Srgb` external target pipelines
+        // (Tonemap, FXAA, SelectionOutline), `StylizedBanded`, and `bridge25d` on real browser WebGPU & WebGL2.
+        {
+            let ppm = engine_gpu_3d::PixelsPerMeter3d::DEFAULT_32;
+            let (cam_25d, proj_25d) =
+                ppm.oblique_camera_from_2d_view([3_200_000.0, 3_200_000.0], 0.0, 36, 1.0);
+            let mut bridge_scene = scene.clone();
+            bridge_scene.camera = cam_25d;
+            bridge_scene.projection = proj_25d;
+            bridge_scene.global_lamp_scale = 1.25;
+            if let Some(first) = bridge_scene.items.first_mut() {
+                first.position_world = ppm.xyh_px_to_yup_meters([3_200_000.0, 3_200_000.0, 16.0]);
+                first.material =
+                    engine_gpu_3d::Material3d::stylized_banded([0.85, 0.36, 0.24], 4, 0.25, 0.4);
+            }
+            for fmt in [
+                engine_gpu::TextureFormat::Rgba8Unorm,
+                engine_gpu::TextureFormat::Rgba8UnormSrgb,
+            ] {
+                let ext_tex = gpu
+                    .create_texture(&engine_gpu::TextureDesc {
+                        label: format!("browser_ext_bridge_{fmt:?}"),
+                        width: 66,
+                        height: 38,
+                        mip_levels: 1,
+                        format: fmt,
+                        usage: engine_gpu::TextureUsage::RENDER_ATTACHMENT
+                            | engine_gpu::TextureUsage::SAMPLED,
+                        ..engine_gpu::TextureDesc::default()
+                    })
+                    .map_err(|e| format!("ext_tex {fmt:?}: {e}"))?;
+                for mode in 0..3_u8 {
+                    let mut mode_scene = bridge_scene.clone();
+                    mode_scene.fxaa.enabled = mode >= 1;
+                    mode_scene.selection.enabled = mode == 2;
+                    if mode == 2 {
+                        mode_scene.selection.selected_items = vec![0];
+                    }
+                    let mut enc = gpu.create_encoder("browser_ext_bridge_enc");
+                    renderer
+                        .encode_to_target(
+                            &mut gpu,
+                            &mut enc,
+                            &mode_scene,
+                            engine_gpu_3d::ExternalTarget3d {
+                                texture: ext_tex,
+                                format: fmt,
+                                target_size_px: [66, 38],
+                                viewport_rect_px: [1, 1, 64, 36],
+                                load_op: if mode == 0 {
+                                    engine_gpu_3d::TargetLoadOp3d::Clear(
+                                        engine_gpu::ClearColor::BLACK,
+                                    )
+                                } else {
+                                    engine_gpu_3d::TargetLoadOp3d::Load
+                                },
+                            },
+                        )
+                        .map_err(|e| format!("encode_to_target({fmt:?}, mode={mode}): {e}"))?;
+                    gpu.try_submit(enc)
+                        .map_err(|e| format!("submit({fmt:?}, mode={mode}): {e}"))?;
+                }
+                gpu.destroy_texture(ext_tex)
+                    .map_err(|e| format!("destroy ext_tex {fmt:?}: {e}"))?;
+            }
+        }
+        let _ = canvas.set_attribute("data-patina-3d-bridge", "verified");
 
         let stats_json = serde_json::to_string(&stats).map_err(|e| e.to_string())?;
         let report_json =

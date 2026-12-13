@@ -390,6 +390,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                             stats3d: c.getAttribute('data-patina-3d-stats'),
                             debris: c.getAttribute('data-patina-debris-proof'),
                             golden32: c.getAttribute('data-patina-32bit-golden'),
+                            bridge3d: c.getAttribute('data-patina-3d-bridge'),
                             report: c.getAttribute('data-patina-gpu-report'),
                         };
                     })()""",
@@ -432,6 +433,10 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         if scene == "forward_plus_3d":
             if not (golden32 and "ptr_bits=32:" in golden32 and "big_off=4294967296" in golden32):
                 raise RuntimeError(f"expected verified 32-bit Wasm golden proof, got {golden32!r}")
+            if ready_state.get("bridge3d") != "verified":
+                raise RuntimeError(
+                    f"expected verified 3D encode_to_target + StylizedBanded + bridge25d proof, got {ready_state.get('bridge3d')!r}"
+                )
         if scene == "debris_3d":
             if not (debris and debris.get("fx_golden_exact") and debris.get("fx_digest") == "99b60c2f2ed12a00"):
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm cosmetic FX golden digest, got {debris}")

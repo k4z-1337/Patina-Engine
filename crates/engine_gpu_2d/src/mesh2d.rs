@@ -431,13 +431,33 @@ impl RibbonTrail2d {
     /// miter-clamped perpendicular normals, width tapering, and RGBA gradient interpolation.
     #[must_use]
     pub fn build_mesh(&self) -> Mesh2d {
-        let n = self.points_px.len();
+        let pts_f64: Vec<[f64; 2]> = self
+            .points_px
+            .iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .map(|p| {
+                [
+                    f64::from(p[0]).clamp(f64::from(f32::MIN) * 0.5, f64::from(f32::MAX) * 0.5),
+                    f64::from(p[1]).clamp(f64::from(f32::MIN) * 0.5, f64::from(f32::MAX) * 0.5),
+                ]
+            })
+            .collect();
+        self.build_mesh_from_f64_points(&pts_f64)
+    }
+
+    fn build_mesh_from_f64_points(&self, pts: &[[f64; 2]]) -> Mesh2d {
+        let clean_sort_y = if self.sort_y.is_finite() {
+            self.sort_y
+        } else {
+            0.0
+        };
+        let n = pts.len();
         if n < 2 {
             return Mesh2d {
                 texture: self.texture,
                 blend: self.blend,
                 layer: self.layer,
-                sort_y: self.sort_y,
+                sort_y: clean_sort_y,
                 stable_id: self.stable_id,
                 ..Mesh2d::default()
             };
@@ -448,8 +468,8 @@ impl RibbonTrail2d {
         cum_len.push(0.0_f64);
         let mut total_len = 0.0_f64;
         for i in 1..n {
-            let dx = f64::from(self.points_px[i][0]) - f64::from(self.points_px[i - 1][0]);
-            let dy = f64::from(self.points_px[i][1]) - f64::from(self.points_px[i - 1][1]);
+            let dx = pts[i][0] - pts[i - 1][0];
+            let dy = pts[i][1] - pts[i - 1][1];
             let seg = dx.hypot(dy);
             if seg.is_finite() {
                 total_len += seg;
@@ -465,38 +485,14 @@ impl RibbonTrail2d {
         let mut vertices = Vec::with_capacity(n * 2);
         let mut indices = Vec::with_capacity((n - 1) * 6);
 
-        for (i, (&p_raw, &dist_i)) in self.points_px.iter().zip(cum_len.iter()).enumerate() {
-            let p = [
-                if p_raw[0].is_finite() {
-                    p_raw[0].clamp(f32::MIN * 0.5, f32::MAX * 0.5)
-                } else {
-                    0.0
-                },
-                if p_raw[1].is_finite() {
-                    p_raw[1].clamp(f32::MIN * 0.5, f32::MAX * 0.5)
-                } else {
-                    0.0
-                },
-            ];
+        for (i, (&p_d, &dist_i)) in pts.iter().zip(cum_len.iter()).enumerate() {
             let dir = if i == 0 {
-                norm2_f64(
-                    f64::from(self.points_px[1][0]) - f64::from(p_raw[0]),
-                    f64::from(self.points_px[1][1]) - f64::from(p_raw[1]),
-                )
+                norm2_f64(pts[1][0] - p_d[0], pts[1][1] - p_d[1])
             } else if i + 1 == n {
-                norm2_f64(
-                    f64::from(p_raw[0]) - f64::from(self.points_px[i - 1][0]),
-                    f64::from(p_raw[1]) - f64::from(self.points_px[i - 1][1]),
-                )
+                norm2_f64(p_d[0] - pts[i - 1][0], p_d[1] - pts[i - 1][1])
             } else {
-                let d0 = norm2_f64(
-                    f64::from(p_raw[0]) - f64::from(self.points_px[i - 1][0]),
-                    f64::from(p_raw[1]) - f64::from(self.points_px[i - 1][1]),
-                );
-                let d1 = norm2_f64(
-                    f64::from(self.points_px[i + 1][0]) - f64::from(p_raw[0]),
-                    f64::from(self.points_px[i + 1][1]) - f64::from(p_raw[1]),
-                );
+                let d0 = norm2_f64(p_d[0] - pts[i - 1][0], p_d[1] - pts[i - 1][1]);
+                let d1 = norm2_f64(pts[i + 1][0] - p_d[0], pts[i + 1][1] - p_d[1]);
                 let avg = [d0[0] + d1[0], d0[1] + d1[1]];
                 if f64::from(avg[0]).hypot(f64::from(avg[1])) > 1e-3 {
                     norm2(avg)
@@ -515,10 +511,9 @@ impl RibbonTrail2d {
             };
             let clean_f =
                 |v: f32, fallback: f32| -> f32 { if v.is_finite() { v } else { fallback } };
-            let clean_p = [clean_f(p[0], 0.0), clean_f(p[1], 0.0)];
             let tw = clean_f(self.tail_width_px, 1.0).clamp(0.0, 1.0e6);
             let hw = clean_f(self.head_width_px, 1.0).clamp(0.0, 1.0e6);
-            let half_w = 0.5 * (tw + (hw - tw) * t).max(0.0);
+            let half_w = f64::from(0.5 * (tw + (hw - tw) * t).max(0.0));
             let clean_rgba = |c: [f32; 4]| -> [f32; 4] {
                 [
                     clean_f(c[0], 0.0),
@@ -532,13 +527,26 @@ impl RibbonTrail2d {
             let uv_scr = clean_f(self.uv_scroll_x, 0.0).clamp(-1.0e6, 1.0e6);
             let u = t * uv_rep + uv_scr;
 
+            let px_d = f64::from(perp[0]) * half_w;
+            let py_d = f64::from(perp[1]) * half_w;
+            #[allow(clippy::cast_possible_truncation)]
+            let pos0 = [
+                clean_f((p_d[0] - px_d) as f32, 0.0),
+                clean_f((p_d[1] - py_d) as f32, 0.0),
+            ];
+            #[allow(clippy::cast_possible_truncation)]
+            let pos1 = [
+                clean_f((p_d[0] + px_d) as f32, 0.0),
+                clean_f((p_d[1] + py_d) as f32, 0.0),
+            ];
+
             vertices.push(Vertex2d {
-                pos_px: [clean_p[0] - perp[0] * half_w, clean_p[1] - perp[1] * half_w],
+                pos_px: pos0,
                 uv: [u, 0.0],
                 color: col,
             });
             vertices.push(Vertex2d {
-                pos_px: [clean_p[0] + perp[0] * half_w, clean_p[1] + perp[1] * half_w],
+                pos_px: pos1,
                 uv: [u, 1.0],
                 color: col,
             });
@@ -555,7 +563,7 @@ impl RibbonTrail2d {
             texture: self.texture,
             blend: self.blend,
             layer: self.layer,
-            sort_y: self.sort_y,
+            sort_y: clean_sort_y,
             clip_rect_px: None,
             stable_id: self.stable_id,
         }
@@ -614,6 +622,11 @@ impl LightningArc2d {
     /// Generates a combined outer-glow + hot-core `BlendMode::Additive` [`Mesh2d`] bolt in 1 draw call.
     #[must_use]
     pub fn build_mesh(&self) -> Mesh2d {
+        let clean_sort_y = if self.sort_y.is_finite() {
+            self.sort_y
+        } else {
+            0.0
+        };
         let segs = self.segments.clamp(2, 64);
         let sx = if self.start_px[0].is_finite() {
             f64::from(self.start_px[0])
@@ -672,37 +685,36 @@ impl LightningArc2d {
                 .clamp(f64::from(f32::MIN) * 0.5, f64::from(f32::MAX) * 0.5);
             let py = ((1.0 - td) * sy + td * ey + f64::from(perp[1]) * offset)
                 .clamp(f64::from(f32::MIN) * 0.5, f64::from(f32::MAX) * 0.5);
-            #[allow(clippy::cast_possible_truncation)]
-            pts.push([px as f32, py as f32]);
+            pts.push([px, py]);
         }
 
         let glow = RibbonTrail2d {
-            points_px: pts.clone(),
+            points_px: Vec::new(),
             tail_width_px: self.glow_width_px,
             head_width_px: self.glow_width_px,
             tail_color: self.glow_color,
             head_color: self.glow_color,
             blend: BlendMode::Additive,
             layer: self.layer,
-            sort_y: self.sort_y,
+            sort_y: clean_sort_y,
             stable_id: self.stable_id,
             ..RibbonTrail2d::default()
         }
-        .build_mesh();
+        .build_mesh_from_f64_points(&pts);
 
         let core = RibbonTrail2d {
-            points_px: pts,
+            points_px: Vec::new(),
             tail_width_px: self.core_width_px,
             head_width_px: self.core_width_px,
             tail_color: self.core_color,
             head_color: self.core_color,
             blend: BlendMode::Additive,
             layer: self.layer,
-            sort_y: self.sort_y,
+            sort_y: clean_sort_y,
             stable_id: self.stable_id,
             ..RibbonTrail2d::default()
         }
-        .build_mesh();
+        .build_mesh_from_f64_points(&pts);
 
         let base_v = u32::try_from(glow.vertices.len()).unwrap_or(0);
         let mut vertices = glow.vertices;
@@ -716,7 +728,7 @@ impl LightningArc2d {
             texture: None,
             blend: BlendMode::Additive,
             layer: self.layer,
-            sort_y: self.sort_y,
+            sort_y: clean_sort_y,
             clip_rect_px: None,
             stable_id: self.stable_id,
         }

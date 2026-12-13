@@ -572,19 +572,28 @@ impl Sprite2d {
             return false;
         }
         let [pu, pv] = self.effective_pivot_uv();
-        let anchor_x = self.pos_px[0] + pu * self.size_px[0];
-        let dx = sway_offset_2d(amplitude_px, anchor_x, clock);
+        let dx = sway_offset_2d_f64(
+            amplitude_px,
+            f64::from(self.pos_px[0]) + f64::from(pu) * f64::from(self.size_px[0]),
+            clock,
+        );
         let pivot_px = [pu * self.size_px[0], pv * self.size_px[1]];
         let linear = [[1.0, 0.0], [self.sway_shear_x, 1.0]];
         let Some(sheared) = apply_sway_shear_2d(linear, pivot_px, self.flip_y, dx) else {
             return false;
         };
         let zt = if clock.texel_zoom.is_finite() {
-            clock.texel_zoom.max(1.0)
+            f64::from(clock.texel_zoom.max(1.0))
         } else {
             1.0
         };
-        self.pos_px[0] = (self.pos_px[0] * zt + 0.5).floor() / zt;
+        let qx = (f64::from(self.pos_px[0]) * zt + 0.5).floor() / zt;
+        if qx.is_finite() && qx.abs() <= f64::from(f32::MAX) {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.pos_px[0] = qx as f32;
+            }
+        }
         self.sway_shear_x = sheared[1][0];
         true
     }
@@ -713,10 +722,7 @@ impl Default for SwayClock2d {
     }
 }
 
-/// Computes the deterministic whole-texel horizontal sway offset in world pixels at `world_x`
-/// (`engine_render::sway::sway_offset` parity; `0.0` on non-finite inputs).
-#[must_use]
-pub fn sway_offset_2d(amplitude_px: f32, world_x: f32, clock: SwayClock2d) -> f32 {
+fn sway_offset_2d_f64(amplitude_px: f32, world_x: f64, clock: SwayClock2d) -> f32 {
     if !amplitude_px.is_finite()
         || !world_x.is_finite()
         || !clock.time_secs.is_finite()
@@ -726,17 +732,29 @@ pub fn sway_offset_2d(amplitude_px: f32, world_x: f32, clock: SwayClock2d) -> f3
     {
         return 0.0;
     }
-    let zt = clock.texel_zoom.max(1.0);
-    let phase = clock.time_secs * clock.frequency + world_x * clock.spatial_frequency;
+    let zt = f64::from(clock.texel_zoom.max(1.0));
+    let t_phase =
+        (f64::from(clock.time_secs) * f64::from(clock.frequency)).rem_euclid(std::f64::consts::TAU);
+    let x_phase = (world_x * f64::from(clock.spatial_frequency)).rem_euclid(std::f64::consts::TAU);
+    let phase = t_phase + x_phase;
     if !phase.is_finite() {
         return 0.0;
     }
-    let raw = (amplitude_px * phase.sin() * zt).round() / zt;
+    let raw_d = (f64::from(amplitude_px) * phase.sin() * zt).round() / zt;
+    #[allow(clippy::cast_possible_truncation)]
+    let raw = raw_d as f32;
     if raw == 0.0 || !raw.is_finite() {
         0.0
     } else {
         raw
     }
+}
+
+/// Computes the deterministic whole-texel horizontal sway offset in world pixels at `world_x`
+/// (`engine_render::sway::sway_offset` parity; `0.0` on non-finite inputs).
+#[must_use]
+pub fn sway_offset_2d(amplitude_px: f32, world_x: f32, clock: SwayClock2d) -> f32 {
+    sway_offset_2d_f64(amplitude_px, f64::from(world_x), clock)
 }
 
 /// Shears column-major `2×2` basis `linear = [x_axis, y_axis]` so frame row `0` moves `dx` world
@@ -768,8 +786,12 @@ pub fn apply_sway_shear_2d(
     {
         return None;
     }
-    let s = -dx / (pivot_px[1] * ax_x);
-    let new_ay_x = ax_x * s;
+    let new_ay_x_d = -f64::from(dx) / f64::from(pivot_px[1]);
+    if !new_ay_x_d.is_finite() || new_ay_x_d.abs() > f64::from(f32::MAX) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let new_ay_x = new_ay_x_d as f32;
     new_ay_x
         .is_finite()
         .then_some([[ax_x, 0.0], [new_ay_x, ay_y]])
@@ -779,8 +801,13 @@ pub fn apply_sway_shear_2d(
 /// (`engine_render::sway::strip_sway_shear` parity; returns `None` when rotated or non-finite).
 #[must_use]
 pub fn strip_sway_shear_2d(linear: [[f32; 2]; 2]) -> Option<[[f32; 2]; 2]> {
-    (linear[0][1] == 0.0 && linear[0][0].is_finite() && linear[1][1].is_finite())
-        .then_some([linear[0], [0.0, linear[1][1]]])
+    (linear[0][1] == 0.0
+        && linear[0][0] != 0.0
+        && linear[1][1] > 0.0
+        && linear[0][0].is_finite()
+        && linear[1][0].is_finite()
+        && linear[1][1].is_finite())
+    .then_some([linear[0], [0.0, linear[1][1]]])
 }
 
 /// Whole-texel horizontal shift of rasterized frame row `row` relative to its unswayed column for
@@ -788,11 +815,13 @@ pub fn strip_sway_shear_2d(linear: [[f32; 2]; 2]) -> Option<[[f32; 2]; 2]> {
 /// (`engine_render::sway::sway_row_shift_texels` parity).
 #[must_use]
 pub fn sway_row_shift_texels_2d(row: u32, pivot_rows: u32, dx_texels: i32) -> i32 {
-    #[allow(clippy::cast_precision_loss)]
-    let shift = (dx_texels as f32) * (1.0 - ((row as f32) + 0.5) / (pivot_rows.max(1) as f32));
+    let shift =
+        f64::from(dx_texels) * (1.0 - (f64::from(row) + 0.5) / f64::from(pivot_rows.max(1)));
     #[allow(clippy::cast_possible_truncation)]
     {
-        (shift - 0.5).ceil() as i32
+        (shift - 0.5)
+            .ceil()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
     }
 }
 
@@ -1241,19 +1270,28 @@ impl IndexedSprite2d {
             return false;
         }
         let [pu, pv] = self.effective_pivot_uv();
-        let anchor_x = self.pos_px[0] + pu * self.size_px[0];
-        let dx = sway_offset_2d(amplitude_px, anchor_x, clock);
+        let dx = sway_offset_2d_f64(
+            amplitude_px,
+            f64::from(self.pos_px[0]) + f64::from(pu) * f64::from(self.size_px[0]),
+            clock,
+        );
         let pivot_px = [pu * self.size_px[0], pv * self.size_px[1]];
         let linear = [[1.0, 0.0], [self.sway_shear_x, 1.0]];
         let Some(sheared) = apply_sway_shear_2d(linear, pivot_px, self.flip_y, dx) else {
             return false;
         };
         let zt = if clock.texel_zoom.is_finite() {
-            clock.texel_zoom.max(1.0)
+            f64::from(clock.texel_zoom.max(1.0))
         } else {
             1.0
         };
-        self.pos_px[0] = (self.pos_px[0] * zt + 0.5).floor() / zt;
+        let qx = (f64::from(self.pos_px[0]) * zt + 0.5).floor() / zt;
+        if qx.is_finite() && qx.abs() <= f64::from(f32::MAX) {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.pos_px[0] = qx as f32;
+            }
+        }
         self.sway_shear_x = sheared[1][0];
         true
     }

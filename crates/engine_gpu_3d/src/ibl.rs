@@ -121,7 +121,7 @@ pub fn cube_face_cameras_3d(
     near: f32,
     far: f32,
 ) -> ([Camera3d; 6], [f32; 2]) {
-    let raw_aspect = if viewport_aspect.is_finite() {
+    let raw_aspect = if viewport_aspect.is_finite() && viewport_aspect > 0.0 {
         viewport_aspect
     } else {
         1.0
@@ -143,21 +143,27 @@ pub fn cube_face_cameras_3d(
     ];
     let clean_orig = [
         if origin_world[0].is_finite() {
-            origin_world[0]
+            origin_world[0].clamp(-1.0e300, 1.0e300)
         } else {
             0.0
         },
         if origin_world[1].is_finite() {
-            origin_world[1]
+            origin_world[1].clamp(-1.0e300, 1.0e300)
         } else {
             0.0
         },
         if origin_world[2].is_finite() {
-            origin_world[2]
+            origin_world[2].clamp(-1.0e300, 1.0e300)
         } else {
             0.0
         },
     ];
+    let step = (clean_orig[0]
+        .abs()
+        .max(clean_orig[1].abs())
+        .max(clean_orig[2].abs())
+        * 1.0e-12)
+        .max(1.0);
     let safe_near = if near.is_finite() {
         near.clamp(0.05, 1.0e4)
     } else {
@@ -171,9 +177,9 @@ pub fn cube_face_cameras_3d(
     let cameras = dirs_ups.map(|(dir, up)| Camera3d {
         position_world: clean_orig,
         target_world: [
-            clean_orig[0] + dir[0],
-            clean_orig[1] + dir[1],
-            clean_orig[2] + dir[2],
+            clean_orig[0] + dir[0] * step,
+            clean_orig[1] + dir[1] * step,
+            clean_orig[2] + dir[2] * step,
         ],
         up,
         fov_y_radians,
@@ -789,9 +795,14 @@ fn normalize_vec3_f64_or_ibl(v: Vec3, fallback: Vec3) -> Vec3 {
     if !v.is_finite() {
         return fallback;
     }
-    let dv = glam::DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+    let (vx, vy, vz) = (f64::from(v.x), f64::from(v.y), f64::from(v.z));
+    let max_abs = vx.abs().max(vy.abs()).max(vz.abs());
+    if max_abs <= 0.0 {
+        return fallback;
+    }
+    let dv = glam::DVec3::new(vx / max_abs, vy / max_abs, vz / max_abs);
     let len = dv.length();
-    if !len.is_finite() || len <= 1e-12 {
+    if !len.is_finite() || len <= 0.0 {
         return fallback;
     }
     let dn = dv / len;
@@ -822,8 +833,10 @@ pub fn oct_decode_dir(uv: [f32; 2]) -> Vec3 {
     if !uv[0].is_finite() || !uv[1].is_finite() {
         return Vec3::Y;
     }
-    let fx = uv[0] * 2.0 - 1.0;
-    let fz = uv[1] * 2.0 - 1.0;
+    let u = uv[0].clamp(0.0, 1.0);
+    let v = uv[1].clamp(0.0, 1.0);
+    let fx = u * 2.0 - 1.0;
+    let fz = v * 2.0 - 1.0;
     let y = 1.0 - fx.abs() - fz.abs();
     let (x, z) = if y < 0.0 {
         let sx = if fx >= 0.0 { 1.0 } else { -1.0 };

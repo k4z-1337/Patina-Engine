@@ -34,6 +34,7 @@
     clippy::cast_lossless
 )]
 
+pub mod bridge25d;
 pub mod camera3d;
 pub mod cluster;
 pub mod culling;
@@ -64,6 +65,10 @@ pub mod textures;
 pub mod volumetric;
 pub mod water3d;
 
+pub use bridge25d::{
+    PixelsPerMeter3d, XYH_YUP_REFLECTION_MATRIX_3D, directional_light_from_2d_az_el,
+    quat_xyh_to_yup, quat_yup_to_xyh,
+};
 pub use camera3d::{
     Camera3d, DirectionalLight3d, Fog3dSettings, OBLIQUE_HEIGHT_RANGE_3D, PointLight3d,
     ProjectionMode3d, SpotLight3d, normal_matrix_from_model, oblique_view_proj_xyh,
@@ -171,14 +176,15 @@ pub use point_shadows::{
 pub use renderer3d::{
     AlphaMode3d, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL,
     CelOutline3dFeature, CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature,
-    DrawItem3d, EXPECTED_CROSS_WIDTH_DIGEST, EmissiveTextureMap3d, FORWARD_PLUS_BINDING_ARRAY_WGSL,
-    FORWARD_PLUS_STORAGE_WGSL, FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d,
-    HdrBloom3dFeature, InstanceGpu3d, InstancedBatch3d, MAX_OBJECTS_3D, Material3d,
-    MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d, ObjectTable3d, ObjectUniform3d,
-    PostFx3dSettings, Renderer3d, Renderer3dConfig, SHADOW_CUTOUT_BINDING_ARRAY_WGSL,
-    SHADOW_CUTOUT_BOUNDED_WGSL, SKY_WGSL, Scene3d, ShadingStyle3d, ShadowCascadeUniform3d,
-    SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d, Transform3dOverride,
-    cross_width_golden_digest, is_model_mirrored_3d,
+    DrawItem3d, EXPECTED_CROSS_WIDTH_DIGEST, EmissiveTextureMap3d, ExternalTarget3d,
+    FORWARD_PLUS_BINDING_ARRAY_WGSL, FORWARD_PLUS_STORAGE_WGSL, FORWARD_PLUS_UNIFORM_WGSL,
+    Frame3dStats, FrameUniform3d, HdrBloom3dFeature, InstanceGpu3d, InstancedBatch3d,
+    MAX_OBJECTS_3D, Material3d, MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d,
+    ObjectTable3d, ObjectUniform3d, PostFx3dSettings, Renderer3d, Renderer3dConfig,
+    SHADOW_CUTOUT_BINDING_ARRAY_WGSL, SHADOW_CUTOUT_BOUNDED_WGSL, SKY_WGSL, Scene3d,
+    ShadingStyle3d, ShadowCascadeUniform3d, SkyUniform3d, TargetLoadOp3d, Tonemap3dFeature,
+    TonemapMode, TonemapUniform3d, Transform3dOverride, cross_width_golden_digest,
+    is_model_mirrored_3d,
 };
 pub use selection3d::{
     GpuObjectPick3d, OBJECT_ID_3D_WGSL, OBJECT_ID_BINDING_ARRAY_3D_WGSL, ObjectIdPassUniform3d,

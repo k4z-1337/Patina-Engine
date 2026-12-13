@@ -604,11 +604,28 @@ impl TextureTable {
     }
 
     fn flush(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        self.retired_bind_groups
+            .retain(|&(bg, _)| gpu.is_bind_group_alive(bg));
         let mut superseded_bgs: Vec<BindGroupHandle> = Vec::new();
         match self.mode {
             ResourceTableMode::CompatBatched | ResourceTableMode::WebGpuBounded => {
                 for (idx, slot) in self.slots.iter_mut().enumerate() {
-                    if !slot.dirty {
+                    let is_active_slot = idx == 0 || slot.texture.is_some();
+                    if !is_active_slot {
+                        slot.dirty = false;
+                        continue;
+                    }
+                    let tex_dead = !slot.dirty
+                        && slot
+                            .texture
+                            .is_some_and(|th| gpu.texture_format(th).is_err());
+                    if tex_dead {
+                        slot.texture = Some(self.error_texture);
+                    }
+                    let bg_dead = slot
+                        .bind_group
+                        .is_none_or(|bg| !gpu.is_bind_group_alive(bg));
+                    if !slot.dirty && !tex_dead && !bg_dead {
                         continue;
                     }
                     let Some(tex) = slot.texture else {
@@ -629,29 +646,41 @@ impl TextureTable {
                             },
                         ],
                     })?;
-                    if let Some(old_bg) = slot.bind_group.replace(new_bg) {
+                    if let Some(old_bg) = slot.bind_group.replace(new_bg)
+                        && gpu.is_bind_group_alive(old_bg)
+                    {
                         superseded_bgs.push(old_bg);
                     }
                     slot.dirty = false;
                 }
             }
             ResourceTableMode::NativeBindingArray => {
-                if !self.array_dirty {
+                let any_dead_tex = self.slots.iter().any(|s| {
+                    !s.dirty && s.texture.is_some_and(|th| gpu.texture_format(th).is_err())
+                });
+                let bg_dead = self
+                    .array_bind_group
+                    .is_none_or(|bg| !gpu.is_bind_group_alive(bg));
+                if !self.array_dirty && !any_dead_tex && !bg_dead {
                     return Ok(());
                 }
-                let handles: Vec<TextureHandle> = self
-                    .slots
-                    .iter()
-                    .map(|s| {
-                        if s.dirty {
-                            s.texture.unwrap_or(self.error_texture)
-                        } else {
-                            s.texture
-                                .filter(|&th| gpu.texture_format(th).is_ok())
-                                .unwrap_or(self.error_texture)
-                        }
-                    })
-                    .collect();
+                let mut handles = Vec::with_capacity(self.slots.len());
+                for s in &mut self.slots {
+                    if !s.dirty
+                        && let Some(th) = s.texture
+                        && gpu.texture_format(th).is_err()
+                    {
+                        s.texture = Some(self.error_texture);
+                    }
+                    let th = if s.dirty {
+                        s.texture.unwrap_or(self.error_texture)
+                    } else {
+                        s.texture
+                            .filter(|&h| gpu.texture_format(h).is_ok())
+                            .unwrap_or(self.error_texture)
+                    };
+                    handles.push(th);
+                }
                 let new_bg = gpu.create_bind_group(&BindGroupDesc {
                     label: format!("{}_array_bg", self.label),
                     layout: self.layout,
@@ -666,7 +695,9 @@ impl TextureTable {
                         },
                     ],
                 })?;
-                if let Some(old_bg) = self.array_bind_group.replace(new_bg) {
+                if let Some(old_bg) = self.array_bind_group.replace(new_bg)
+                    && gpu.is_bind_group_alive(old_bg)
+                {
                     superseded_bgs.push(old_bg);
                 }
                 for slot in &mut self.slots {
@@ -692,15 +723,20 @@ impl TextureTable {
                 first_err = Some(err);
             }
         };
+        let mut destroy_bg_if_alive = |gpu: &mut GpuDevice, bg: BindGroupHandle| {
+            if gpu.is_bind_group_alive(bg) {
+                record(gpu.destroy_bind_group(bg));
+            }
+        };
         for (bg, _) in self.retired_bind_groups.drain(..) {
-            record(gpu.destroy_bind_group(bg));
+            destroy_bg_if_alive(gpu, bg);
         }
         if let Some(bg) = self.array_bind_group.take() {
-            record(gpu.destroy_bind_group(bg));
+            destroy_bg_if_alive(gpu, bg);
         }
         for slot in &mut self.slots {
             if let Some(bg) = slot.bind_group.take() {
-                record(gpu.destroy_bind_group(bg));
+                destroy_bg_if_alive(gpu, bg);
             }
         }
         record(gpu.destroy_bind_group_layout(self.layout));

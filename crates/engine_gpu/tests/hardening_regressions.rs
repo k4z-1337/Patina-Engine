@@ -3492,3 +3492,303 @@ fn repro_s41_bug2_webgl2_shader_contract_rejects_non_core_glsl_extensions_and_en
         "validate_contract must reject WGSL modules with zero entry points, got {entryless_res:?}"
     );
 }
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+)]
+fn repro_s42_bug1_texture_table_rebuilds_orphaned_bind_groups_after_recovery_and_destroys_cleanly()
+{
+    use engine_gpu::{
+        ClearColor, ColorAttachment, ColorTargetState, GpuDevice, NegotiationPolicy,
+        RenderPassDesc, RenderPipelineDesc, ResourceTableMode, ShaderDesc, TextureDesc,
+        TextureFormat, TextureSlotHandle, TextureTable, TextureTableDesc, TextureUsage,
+    };
+
+    for policy in [
+        NegotiationPolicy {
+            force_tier0_compat: true,
+            ..NegotiationPolicy::default()
+        },
+        NegotiationPolicy::default(),
+    ] {
+        let Ok(mut gpu) = GpuDevice::new_headless_blocking(&policy) else {
+            return;
+        };
+        let baseline = gpu.resource_stats();
+        let mut table = TextureTable::new(
+            &mut gpu,
+            &TextureTableDesc {
+                label: "s42_bug1_table".to_owned(),
+                max_slots: 5,
+                retirement_frames: 2,
+                ..TextureTableDesc::default()
+            },
+        )
+        .unwrap();
+        let mk_tex = |gpu: &mut GpuDevice, label: &str| {
+            gpu.create_texture(&TextureDesc {
+                label: label.to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap()
+        };
+        let tex_a = mk_tex(&mut gpu, "s42_tex_a");
+        let tex_b = mk_tex(&mut gpu, "s42_tex_b");
+        let tex_c = mk_tex(&mut gpu, "s42_tex_c");
+        let rt = gpu
+            .create_texture(&TextureDesc {
+                label: "s42_rt".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+
+        let wgsl = if table.mode() == ResourceTableMode::NativeBindingArray {
+            r#"
+enable wgpu_binding_array;
+@group(0) @binding(0) var t_arr: binding_array<texture_2d<f32>, 5>;
+@group(0) @binding(1) var s_def: sampler;
+@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(v & 1u) * 4 - 1);
+    let y = f32(i32(v & 2u) * 2 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return textureSample(t_arr[1], s_def, vec2<f32>(0.5, 0.5));
+}
+"#
+        } else {
+            r#"
+@group(0) @binding(0) var t_tex: texture_2d<f32>;
+@group(0) @binding(1) var s_def: sampler;
+@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(v & 1u) * 4 - 1);
+    let y = f32(i32(v & 2u) * 2 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return textureSample(t_tex, s_def, vec2<f32>(0.5, 0.5));
+}
+"#
+        };
+        let sh = gpu
+            .create_shader(&ShaderDesc {
+                label: "s42_bug1_sh".to_owned(),
+                wgsl: wgsl.to_owned(),
+            })
+            .unwrap();
+        let pipe = gpu
+            .create_render_pipeline(&RenderPipelineDesc {
+                label: "s42_bug1_pipe".to_owned(),
+                shader: sh,
+                vertex_entry: "vs".to_owned(),
+                fragment_entry: Some("fs".to_owned()),
+                bind_group_layouts: vec![table.bind_group_layout()],
+                color_targets: vec![ColorTargetState::default()],
+                ..RenderPipelineDesc::default()
+            })
+            .unwrap();
+
+        let slot_a = table.insert(&mut gpu, tex_a).unwrap();
+        let slot_b = table.insert(&mut gpu, tex_b).unwrap();
+
+        // Destroy tex_b while still in slot_b, then recover device WITHOUT touching table first!
+        gpu.destroy_texture(tex_b).unwrap();
+        gpu.recreate_device_blocking().unwrap();
+        table.begin_frame(&mut gpu).unwrap();
+
+        let err_tex = table.texture_or_error(TextureSlotHandle::invalid());
+        assert_eq!(
+            table.texture_or_error(slot_b),
+            err_tex,
+            "slot whose user texture was destroyed must fall back to error_texture after begin_frame"
+        );
+
+        let bg_a = table.resolve(slot_a).unwrap().bind_group;
+        let bg_b = table.resolve_or_error(slot_b).bind_group;
+        let mut enc = gpu.create_encoder("s42_bug1_enc");
+        enc.render_pass(
+            &gpu,
+            None,
+            &RenderPassDesc {
+                label: "s42_bug1_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(rt, ClearColor::BLACK)],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.set_bind_group(0, bg_a)?;
+                rp.draw(0..3, 0..1);
+                rp.set_bind_group(0, bg_b)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )
+        .expect("begin_frame must rebuild bind groups orphaned by device recovery");
+        gpu.try_submit(enc).unwrap();
+
+        // Now queue a retired bind group referencing tex_a, destroy tex_a, recover device, and
+        // immediately destroy the table before retirement_frames elapse.
+        table.replace(&mut gpu, slot_a, tex_c).unwrap();
+        gpu.destroy_texture(tex_a).unwrap();
+        gpu.recreate_device_blocking().unwrap();
+
+        table.destroy(&mut gpu).expect(
+            "TextureTable::destroy must tolerate bind groups pruned during device recovery",
+        );
+        gpu.destroy_render_pipeline(pipe).unwrap();
+        gpu.destroy_shader(sh).unwrap();
+        gpu.destroy_texture(rt).unwrap();
+        gpu.destroy_texture(tex_c).unwrap();
+        assert_eq!(gpu.resource_stats(), baseline);
+    }
+}
+
+#[test]
+fn repro_s42_bug2_pass_plan_resolves_transitive_fallback_target_and_cascades_optional_multi_pass_skip()
+ {
+    use engine_gpu::{
+        DeclaredPass, DeclaredTarget, FeatureManifest, FeatureStatus, GpuTier, PassKind, PassPlan,
+        PassValidationError, RenderFeature, RenderFeatureRegistry, ResolvedPassStatus,
+        TextureFormat,
+    };
+
+    let tier0_caps = synthetic_caps(GpuTier::Tier0WebGl2Compat);
+
+    // 1. 2-hop fallback chain A (Tier2) -> B (Tier1) -> C (Tier0) on Tier0:
+    //    `statuses["pass_a"]` must report `SubstitutedByFallback { fallback: "pass_c", .. }` (the pass
+    //    actually in `active_passes`), NOT the non-executing intermediate `"pass_b"`.
+    let mut chain_plan = PassPlan::new();
+    chain_plan.add_target(DeclaredTarget {
+        name: "out".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    });
+    chain_plan.add_pass(DeclaredPass {
+        name: "pass_a".to_owned(),
+        kind: PassKind::Compute,
+        required_tier: GpuTier::Tier2WebGpuEnhanced,
+        outputs: vec!["out".to_owned()],
+        fallback_pass: Some("pass_b".to_owned()),
+        ..DeclaredPass::default()
+    });
+    chain_plan.add_pass(DeclaredPass {
+        name: "pass_b".to_owned(),
+        kind: PassKind::Render,
+        required_tier: GpuTier::Tier1WebGpuCore,
+        outputs: vec!["out".to_owned()],
+        fallback_pass: Some("pass_c".to_owned()),
+        ..DeclaredPass::default()
+    });
+    chain_plan.add_pass(DeclaredPass {
+        name: "pass_c".to_owned(),
+        kind: PassKind::Render,
+        required_tier: GpuTier::Tier0WebGl2Compat,
+        outputs: vec!["out".to_owned()],
+        ..DeclaredPass::default()
+    });
+    let resolved_chain = chain_plan.resolve(&tier0_caps).unwrap();
+    assert_eq!(resolved_chain.active_passes, vec!["pass_c".to_owned()]);
+    assert!(
+        matches!(
+            resolved_chain.statuses.get("pass_a"),
+            Some(ResolvedPassStatus::SubstitutedByFallback { fallback, .. }) if fallback == "pass_c"
+        ),
+        "2-hop fallback status for pass_a must point to terminal active pass_c, got {:?}",
+        resolved_chain.statuses.get("pass_a")
+    );
+
+    // 2. Multi-pass optional feature where pass 1 is Compute (skipped on Tier0) and pass 2 is an
+    //    optional Render pass consuming pass 1's output: `compile_plan(&tier0_caps)` must cascade
+    //    `SkippedUnsupported` to pass 2 rather than failing with `UninitializedRead`!
+    struct OptionalComputeThenBlurFeature;
+    impl RenderFeature for OptionalComputeThenBlurFeature {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "opt_compute_ao".to_owned(),
+                optional: true,
+                declared_targets: vec![
+                    DeclaredTarget {
+                        name: "ao_raw".to_owned(),
+                        format: TextureFormat::Rgba8Unorm,
+                        external: false,
+                    },
+                    DeclaredTarget {
+                        name: "ao_blur".to_owned(),
+                        format: TextureFormat::Rgba8Unorm,
+                        external: false,
+                    },
+                ],
+                declared_passes: vec![
+                    DeclaredPass {
+                        name: "ao_compute_cs".to_owned(),
+                        kind: PassKind::Compute,
+                        optional: true,
+                        outputs: vec!["ao_raw".to_owned()],
+                        ..DeclaredPass::default()
+                    },
+                    DeclaredPass {
+                        name: "ao_blur_fs".to_owned(),
+                        kind: PassKind::Render,
+                        optional: true,
+                        inputs: vec!["ao_raw".to_owned()],
+                        outputs: vec!["ao_blur".to_owned()],
+                        ..DeclaredPass::default()
+                    },
+                ],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+    let mut reg = RenderFeatureRegistry::new();
+    reg.register(Box::new(OptionalComputeThenBlurFeature))
+        .unwrap();
+    let compiled = reg.compile_plan(&tier0_caps).expect(
+        "optional downstream pass reading skipped optional producer must cascade-skip on Tier0",
+    );
+    assert!(compiled.pass_plan.active_passes.is_empty());
+    assert!(matches!(
+        compiled.pass_plan.statuses.get("ao_blur_fs"),
+        Some(ResolvedPassStatus::SkippedUnsupported { .. })
+    ));
+    assert!(matches!(
+        compiled.feature_statuses.get("opt_compute_ao"),
+        Some(FeatureStatus::SkippedUnsupported { .. })
+    ));
+
+    // Guard: a genuinely unproduced target (no earlier inactive producer) on an optional pass
+    // MUST STILL fail with `UninitializedRead`!
+    let mut bogus_plan = PassPlan::new();
+    bogus_plan.add_target(DeclaredTarget {
+        name: "never_written".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    });
+    bogus_plan.add_target(DeclaredTarget {
+        name: "bogus_out".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    });
+    bogus_plan.add_pass(DeclaredPass {
+        name: "opt_reader".to_owned(),
+        kind: PassKind::Render,
+        optional: true,
+        inputs: vec!["never_written".to_owned()],
+        outputs: vec!["bogus_out".to_owned()],
+        ..DeclaredPass::default()
+    });
+    assert!(matches!(
+        bogus_plan.resolve(&tier0_caps),
+        Err(PassValidationError::UninitializedRead { .. })
+    ));
+}

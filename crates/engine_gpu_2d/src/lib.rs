@@ -278,7 +278,9 @@ pub use shapes::{
 pub use skinned_mesh::{
     MAX_MESH_CAGE_CELLS_2D, MAX_SKINNED_GRID_SUBDIV_2D, MeshCage2d, SkinnedMesh2d, SkinnedVertex2d,
 };
-pub use sort_key::{Layer2d, RenderLayer2d, SortKey2d, SortingGroup2d, YSort2d, ordered_f32_bits};
+pub use sort_key::{
+    Layer2d, RenderLayer2d, SortKey2d, SortingGroup2d, YSort2d, ordered_f32_bits, ordered_f64_bits,
+};
 pub use spline::{
     Spline2d, SplineRibbonStyle2d, SplineSample2d, SplineTerrainStyle2d,
     emit_spline_ribbon_sprites, emit_spline_terrain_sprites,

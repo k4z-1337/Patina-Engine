@@ -11,13 +11,13 @@ use engine_gpu::{
     BufferUsage, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, CompareOp,
     CompiledFeaturePlan, ComputePipelineDesc, ComputePipelineHandle, CullMode, DeclaredPass,
     DeclaredTarget, DepthAttachment, DepthBias, DepthState, DynamicBufferRing, FeatureManifest,
-    FeatureStatus, FilterMode, FrameTimings, FrontFace, GpuDevice, GpuError, GpuTier, IndexFormat,
-    LoadOp, MipFilterMode, PassKind, PrimitiveTopology, RenderFeature, RenderFeatureRegistry,
-    RenderPassDesc, RenderPipelineDesc, RenderPipelineExt, RenderPipelineHandle, ResourceTableMode,
-    SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, SurfaceFrame,
-    TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle, TextureTable, TextureTableDesc,
-    TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
-    generate_rgba8_mip_chain,
+    FeatureStatus, FilterMode, FrameEncoder, FrameTimings, FrontFace, GpuDevice, GpuError, GpuTier,
+    IndexFormat, LoadOp, MipFilterMode, PassKind, PrimitiveTopology, RenderFeature,
+    RenderFeatureRegistry, RenderPassDesc, RenderPipelineDesc, RenderPipelineExt,
+    RenderPipelineHandle, ResourceTableMode, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
+    ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureFormat, TextureHandle,
+    TextureSlotHandle, TextureTable, TextureTableDesc, TextureUsage, VertexAttribute,
+    VertexBufferLayout, VertexFormat, VertexStepMode, generate_rgba8_mip_chain,
 };
 use glam::{DVec4, Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -381,6 +381,16 @@ pub enum ShadingStyle3d {
     Cel,
     /// Unlit shading (`KHR_materials_unlit`: `albedo + emissive`, bypassing direct/IBL/SSAO lighting).
     Unlit,
+    /// Stylized painted-art banded shading (`ADR-0007` / `ADR-0010` 2D/3D coexistence parity):
+    /// half-Lambert wrapped diffuse quantized into discrete `bands` (`0` = smooth, `1..=16` = stepped),
+    /// normalized by [`Scene3d::stylized_ref_ratio`] and clamped to [`Scene3d::stylized_max_gain`]
+    /// so painted base colors hold their authored value while cast shadows enter before banding.
+    StylizedBanded {
+        /// Discrete illumination band count (`0` = smooth unquantized, `1..=16` = stepped bands).
+        bands: u32,
+        /// Half-Lambert diffuse wrap in thousandths (`0..=1000`, where `250` = `0.25` wrap).
+        wrap_milli: u16,
+    },
 }
 
 /// Tonemapping operator applied by the declared `TonemapPass`.
@@ -580,6 +590,38 @@ impl Material3d {
         let mut mat = Self::pbr(base_color, 0.0, 1.0);
         mat.style = ShadingStyle3d::Unlit;
         mat
+    }
+
+    /// Stylized painted-art banded material preset (`ADR-0007` / `ADR-0010` 2D/3D coexistence parity).
+    ///
+    /// `bands = 0` evaluates smooth reference-normalized diffuse; `bands = 1..=16` quantizes sun
+    /// and clustered local lamps into discrete steps with cast shadows entering before banding.
+    #[must_use]
+    pub fn stylized_banded(base_color: [f32; 3], bands: u32, wrap: f32, rim_strength: f32) -> Self {
+        let clean_wrap = if wrap.is_finite() {
+            wrap.clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let wrap_milli = ((clean_wrap * 1000.0 + 0.5) as u16).min(1000);
+        let mut mat = Self::pbr(base_color, 0.0, 0.65);
+        mat.style = ShadingStyle3d::StylizedBanded {
+            bands: bands.min(16),
+            wrap_milli,
+        };
+        mat.rim_strength = if rim_strength.is_finite() {
+            rim_strength.max(0.0)
+        } else {
+            0.0
+        };
+        mat.tonemap_influence = 0.25;
+        mat
+    }
+
+    #[inline]
+    pub(crate) fn has_cel_outline(&self) -> bool {
+        !matches!(self.style, ShadingStyle3d::StylizedBanded { .. }) && self.outline_width > 0.0
     }
 
     /// Enables or disables two-sided rendering (`CullMode::None` + back-face normal flip).
@@ -1052,6 +1094,42 @@ pub struct Scene3d {
     /// parallel with [`Self::instanced_batches`] (`empty` or `None` uses
     /// `MeshInstance3d::rotation_y_radians` + `scale`).
     pub batch_instance_transforms: Vec<Vec<Option<Transform3dOverride>>>,
+    /// Global multiplier applied to local point lights, spotlights, and self-emissive materials
+    /// (`1.0` default; `0.0` extinguishes local lamps while keeping directional sun/sky intact).
+    pub global_lamp_scale: f32,
+    /// Reference daylight illumination ratio normalizing [`ShadingStyle3d::StylizedBanded`]
+    /// surfaces so painted base colors read at their authored value (`0.78` default).
+    pub stylized_ref_ratio: f32,
+    /// Maximum pre-tonemap illumination gain on [`ShadingStyle3d::StylizedBanded`] surfaces so
+    /// stacked local lamps never blow painted palettes out to white (`2.5` default).
+    pub stylized_max_gain: f32,
+}
+
+/// Attachment load policy when [`Renderer3d::encode_to_target`] resolves its terminal LDR pass
+/// into an external texture target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TargetLoadOp3d {
+    /// Clears the entire external target texture to `ClearColor` before rendering into `viewport_rect_px`.
+    Clear(ClearColor),
+    /// Preserves all existing pixels in the external target outside `viewport_rect_px`
+    /// (required for `SceneTarget` `1 px` scroll margins and letterboxed native sub-viewports).
+    Load,
+}
+
+/// Caller-owned destination texture and sub-viewport rectangle for [`Renderer3d::encode_to_target`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExternalTarget3d {
+    /// Destination color attachment texture (`TextureUsage::RENDER_ATTACHMENT`).
+    pub texture: TextureHandle,
+    /// Expected texture format of `texture` (validated against `gpu.texture_format(texture)`).
+    pub format: TextureFormat,
+    /// Full pixel dimensions `[width, height]` of `texture` (validated against `gpu.texture_dimensions(texture)`).
+    pub target_size_px: [u32; 2],
+    /// Sub-viewport `[x, y, width, height]` in destination pixels (`width > 0`, `height > 0`,
+    /// and `x + width <= target_size_px[0]`, `y + height <= target_size_px[1]` checked in `u64`).
+    pub viewport_rect_px: [u32; 4],
+    /// Whether the terminal resolve pass clears `texture` or preserves pixels outside `viewport_rect_px`.
+    pub load_op: TargetLoadOp3d,
 }
 
 impl Default for Scene3d {
@@ -1094,6 +1172,9 @@ impl Default for Scene3d {
             items: Vec::new(),
             item_transforms: Vec::new(),
             batch_instance_transforms: Vec::new(),
+            global_lamp_scale: 1.0,
+            stylized_ref_ratio: 0.78,
+            stylized_max_gain: 2.5,
         }
     }
 }
@@ -1650,7 +1731,7 @@ pub struct TonemapUniform3d {
     pub color_filter_sat: [f32; 4],
     /// `[contrast, temperature, tint, vignette_intensity]`.
     pub grade_params: [f32; 4],
-    /// `[vignette_smoothness, chromatic_aberration, 0.0, 0.0]`.
+    /// `[vignette_smoothness, chromatic_aberration, output_is_srgb, 0.0]`.
     pub lens_params: [f32; 4],
 }
 
@@ -2512,6 +2593,15 @@ fn cel_band(x: f32, floor_band: f32) -> f32 {
     return mix(floor_band, mix(0.58, 1.0, b2), b1);
 }
 
+fn quantize_stylized_band_3d(val: f32, bands_f: f32) -> f32 {
+    let v = max(val, 0.0);
+    if (bands_f < 0.5) {
+        return v;
+    }
+    let b = max(floor(bands_f + 0.5), 1.0);
+    return floor(v * b + 0.5) / b;
+}
+
 fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
     let res = frame.sh_irradiance[0].xyz
         + frame.sh_irradiance[1].xyz * n.y
@@ -2903,8 +2993,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         0.0,
         1.0,
     );
-    let is_unlit = obj.emissive_style.w > 1.5;
-    let is_cel = !is_unlit && obj.emissive_style.w > 0.5;
+    let is_stylized = obj.emissive_style.w > 2.5;
+    let is_unlit = !is_stylized && obj.emissive_style.w > 1.5;
+    let is_cel = !is_stylized && !is_unlit && obj.emissive_style.w > 0.5;
     let csm_eval = sample_csm_shadow_pcf(in.rel_world_pos, in.view_pos);
     let shadow = csm_eval.x;
     let cascade_t = csm_eval.y;
@@ -2921,6 +3012,57 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         let emissive_tex_lin = pow(max(raw_emissive_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
         let emissive_hdr = obj.emissive_style.xyz * emissive_tex_lin;
         color = max(albedo + emissive_hdr, vec3<f32>(0.0));
+    } else if (is_stylized) {
+        // --- Stylized Painted-Art Banded Shading (`ADR-0007` / `ADR-0010` 2D/3D coexistence) ---
+        let inv_ref = max(obj.outline_color_pad.x, 0.05);
+        let wrap_w = clamp(obj.outline_color_pad.y, 0.0, 1.0);
+        let max_gain = max(obj.outline_color_pad.z, 0.25);
+        let bands_f = obj.cel_params.w;
+
+        let amb_illum = eval_sh_irradiance(n) * (ao * ssao_factor);
+        let sun_wrapped = clamp((dot(n, sun_l) + wrap_w) / (1.0 + wrap_w), 0.0, 1.0) * shadow;
+        let sun_band = quantize_stylized_band_3d(sun_wrapped, bands_f);
+        var total_illum = amb_illum + sun_rad * sun_band;
+
+        let light_count = min(frame.counts.x, 32u);
+        for (var i: u32 = 0u; i < light_count; i = i + 1u) {
+            if ((cluster_mask & (1u << i)) == 0u) {
+                continue;
+            }
+            let lp = light_table.items[i];
+            let to_light = lp.rel_pos_radius.xyz - in.rel_world_pos;
+            let dist = length(to_light);
+            let radius = max(lp.rel_pos_radius.w, 0.01);
+            if (dist < radius) {
+                let ratio = dist / radius;
+                let window = max(1.0 - ratio * ratio, 0.0);
+                let l_dir = to_light / max(dist, 1e-4);
+                var cone: f32 = 1.0;
+                var local_vis_i: f32 = 1.0;
+                if (lp.spot_dir_cos_outer.w > -1.5) {
+                    let cos_theta = dot(-l_dir, lp.spot_dir_cos_outer.xyz);
+                    let t_cone = clamp((cos_theta - lp.spot_dir_cos_outer.w) * lp.spot_params.x, 0.0, 1.0);
+                    cone = t_cone * t_cone * (3.0 - 2.0 * t_cone);
+                    local_vis_i = eval_spot_shadow_slot(lp.spot_params.z, spot_vis);
+                } else {
+                    local_vis_i = eval_point_shadow_slot(lp.spot_params.z, point_vis);
+                }
+                let atten = ((window * window) / (dist * dist + 0.25)) * cone * local_vis_i;
+                if (atten > 1e-5) {
+                    let local_wrapped = clamp((dot(n, l_dir) + wrap_w) / (1.0 + wrap_w), 0.0, 1.0);
+                    let local_band = quantize_stylized_band_3d(local_wrapped, bands_f);
+                    total_illum = total_illum + lp.color_intensity.xyz * (lp.color_intensity.w * atten * local_band);
+                }
+            }
+        }
+
+        let gain = clamp(total_illum * inv_ref, vec3<f32>(0.0), vec3<f32>(max_gain));
+        let rim_pow = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 2.4);
+        let rim_step = select(rim_pow, smoothstep(0.42, 0.50, rim_pow), bands_f >= 1.5) * obj.cel_params.x;
+        let rim_col = mix(sun_rad * 0.35 + amb_illum, vec3<f32>(1.0), 0.25) * (rim_step * shadow);
+        let emissive_tex_lin = pow(max(raw_emissive_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
+        let emissive_hdr = obj.emissive_style.xyz * emissive_tex_lin;
+        color = max(albedo * gain + albedo * rim_col + emissive_hdr, vec3<f32>(0.0));
     } else if (!is_cel) {
         // --- Clean Metallic-Roughness PBR (Cook-Torrance GGX + SH Diffuse + Split-Sum Specular IBL) ---
         let irradiance = eval_sh_irradiance(n);
@@ -3407,7 +3549,8 @@ fn vs_outline(
     let rel_world = (active_model * skinned_pos).xyz;
     let world_n = normalize(nmat * skinned_norm);
     let dist = length(rel_world);
-    let width = max(obj.cel_params.w, 0.0) * clamp(dist * 0.16, 0.55, 2.2);
+    let raw_w = select(obj.cel_params.w, 0.0, obj.emissive_style.w > 2.5);
+    let width = max(raw_w, 0.0) * clamp(dist * 0.16, 0.55, 2.2);
     let extruded = rel_world + world_n * width;
 
     var out: OutlineVsOut;
@@ -3619,6 +3762,26 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn tonemap_encode_output(srgb_rgba: vec4<f32>) -> vec4<f32> {
+    if (params.lens_params.z > 0.5) {
+        return vec4<f32>(
+            srgb_to_linear_channel(srgb_rgba.r),
+            srgb_to_linear_channel(srgb_rgba.g),
+            srgb_to_linear_channel(srgb_rgba.b),
+            srgb_rgba.a,
+        );
+    }
+    return srgb_rgba;
+}
+
 fn sample_color_lut_3d(srgb_in: vec3<f32>) -> vec3<f32> {
     let c = clamp(srgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
     let blue_f = c.b * 15.0;
@@ -3649,7 +3812,7 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
             linear_to_srgb_channel(raw_ssr.g),
             linear_to_srgb_channel(raw_ssr.b),
         );
-        return vec4<f32>(srgb_ssr, 1.0);
+        return tonemap_encode_output(vec4<f32>(srgb_ssr, 1.0));
     }
 
     if (params.debug_bypass > 0.5) {
@@ -3659,7 +3822,7 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
             linear_to_srgb_channel(raw_dbg.g),
             linear_to_srgb_channel(raw_dbg.b),
         );
-        return vec4<f32>(srgb_dbg, 1.0);
+        return tonemap_encode_output(vec4<f32>(srgb_dbg, 1.0));
     }
 
     var base_hdr = max(sample_rgba.rgb * params.hdr_decode_scale, vec3<f32>(0.0));
@@ -3740,7 +3903,7 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
         let graded = sample_color_lut_3d(srgb);
         srgb = clamp(mix(srgb, graded, lut_w), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    return vec4<f32>(srgb, 1.0);
+    return tonemap_encode_output(vec4<f32>(srgb, 1.0));
 }
 "#;
 
@@ -3760,6 +3923,22 @@ fn dim_u32_to_f32_3d(dim: u32) -> f32 {
     {
         (f64::from(dim.max(1)) as f32).max(1.0)
     }
+}
+
+#[inline]
+fn coord_u32_to_f32_3d(coord: u32) -> f32 {
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        (f64::from(coord) as f32).max(0.0)
+    }
+}
+
+#[inline]
+fn scene_stylized_params_3d(scene: &Scene3d) -> (f32, f32, f32) {
+    let lamp_scale = clean_f32_3d(scene.global_lamp_scale, 1.0, 0.0, 64.0);
+    let ref_ratio = clean_f32_3d(scene.stylized_ref_ratio, 0.78, 0.10, 16.0);
+    let max_gain = clean_f32_3d(scene.stylized_max_gain, 2.5, 0.25, 16.0);
+    (lamp_scale, 1.0 / ref_ratio, max_gain)
 }
 
 #[derive(Default)]
@@ -4072,6 +4251,7 @@ struct Fxaa3dResources {
     fxaa_shader: ShaderHandle,
     fxaa_ldr_pipeline: RenderPipelineHandle,
     fxaa_present_pipeline: Option<RenderPipelineHandle>,
+    fxaa_ext_pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
 }
 
 #[derive(Debug)]
@@ -4093,6 +4273,7 @@ struct SelectionId3dResources {
     outline_shader: ShaderHandle,
     outline_ldr_pipeline: RenderPipelineHandle,
     outline_present_pipeline: Option<RenderPipelineHandle>,
+    outline_ext_pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
 }
 
 #[derive(Debug)]
@@ -4336,6 +4517,7 @@ pub struct Renderer3d {
     tonemap_shader: ShaderHandle,
     tonemap_ldr_pipeline: RenderPipelineHandle,
     tonemap_present_pipeline: Option<RenderPipelineHandle>,
+    tonemap_ext_pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
 
     compute_clusters: Option<ComputeClusterResources>,
     compute_frustum_cull: Option<ComputeFrustumCullResources>,
@@ -7594,6 +7776,7 @@ impl Renderer3d {
             tonemap_shader,
             tonemap_ldr_pipeline,
             tonemap_present_pipeline,
+            tonemap_ext_pipelines: Vec::new(),
             compute_clusters,
             compute_frustum_cull,
             hiz_build,
@@ -11380,6 +11563,7 @@ impl Renderer3d {
                 fxaa_shader,
                 fxaa_ldr_pipeline,
                 fxaa_present_pipeline,
+                fxaa_ext_pipelines: Vec::new(),
             })
         })();
         match built {
@@ -11747,6 +11931,7 @@ impl Renderer3d {
                 outline_shader,
                 outline_ldr_pipeline,
                 outline_present_pipeline,
+                outline_ext_pipelines: Vec::new(),
             })
         })();
         match built {
@@ -11822,6 +12007,7 @@ impl Renderer3d {
 
         let max_objs = usize::try_from(MAX_OBJECTS_3D).unwrap_or(64);
         let active_item_count = scene.items.len().min(max_objs);
+        let stylized_params = scene_stylized_params_3d(scene);
         let mut object_table = ObjectTable3d::default();
         let mut regular_instances = Vec::with_capacity(active_item_count);
         let mut item_mirrored = Vec::with_capacity(active_item_count);
@@ -11840,6 +12026,7 @@ impl Renderer3d {
                 item.material,
                 item.skin_joint_base,
                 scene.camera.position_world,
+                stylized_params,
             );
             regular_instances.push(InstanceGpu3d::regular(u32::try_from(i).unwrap_or(0)));
         }
@@ -11881,6 +12068,7 @@ impl Renderer3d {
                 batch.material,
                 None,
                 scene.camera.position_world,
+                stylized_params,
             );
             next_obj_slot += 1;
 
@@ -11990,6 +12178,7 @@ impl Renderer3d {
                         entry.material,
                         None,
                         scene.camera.position_world,
+                        stylized_params,
                     );
                 }
 
@@ -12551,12 +12740,22 @@ impl Renderer3d {
         mat: Material3d,
         skin_joint_base: Option<u32>,
         cam_world: [f64; 3],
+        stylized_params: (f32, f32, f32),
     ) -> ObjectUniform3d {
+        let (lamp_scale, inv_ref_ratio, stylized_max_gain) = stylized_params;
         let nmat = normal_matrix_from_model(model);
         let style_f = match mat.style {
             ShadingStyle3d::Pbr => 0.0,
             ShadingStyle3d::Cel => 1.0,
             ShadingStyle3d::Unlit => 2.0,
+            ShadingStyle3d::StylizedBanded { .. } => 3.0,
+        };
+        let scale_emissive = |c: f32| -> f32 { if lamp_scale == 1.0 { c } else { c * lamp_scale } };
+        let emissive_xyz = match mat.style {
+            ShadingStyle3d::Cel => mat.emissive_or_rim,
+            ShadingStyle3d::Pbr | ShadingStyle3d::Unlit | ShadingStyle3d::StylizedBanded { .. } => {
+                mat.emissive_or_rim.map(scale_emissive)
+            }
         };
         let mat_set = self
             .material_sets
@@ -12621,24 +12820,32 @@ impl Renderer3d {
                 mat.base_color[2],
                 mat.tonemap_influence,
             ],
-            emissive_style: [
-                mat.emissive_or_rim[0],
-                mat.emissive_or_rim[1],
-                mat.emissive_or_rim[2],
-                style_f,
-            ],
+            emissive_style: [emissive_xyz[0], emissive_xyz[1], emissive_xyz[2], style_f],
             cel_params: [
                 mat.rim_strength,
                 uv_offset_xy[0],
                 uv_offset_xy[1],
-                mat.outline_width.max(0.0),
+                match mat.style {
+                    ShadingStyle3d::StylizedBanded { bands, .. } => {
+                        f32::from(u16::try_from(bands.min(16)).unwrap_or(0))
+                    }
+                    _ => mat.outline_width.max(0.0),
+                },
             ],
-            outline_color_pad: [
-                mat.outline_color[0],
-                mat.outline_color[1],
-                mat.outline_color[2],
-                mat.opacity.clamp(0.0, 1.0),
-            ],
+            outline_color_pad: match mat.style {
+                ShadingStyle3d::StylizedBanded { wrap_milli, .. } => [
+                    inv_ref_ratio,
+                    f32::from(wrap_milli.min(1000)) * 0.001,
+                    stylized_max_gain,
+                    mat.opacity.clamp(0.0, 1.0),
+                ],
+                _ => [
+                    mat.outline_color[0],
+                    mat.outline_color[1],
+                    mat.outline_color[2],
+                    mat.opacity.clamp(0.0, 1.0),
+                ],
+            },
             texture_slots: [
                 alb_idx,
                 nrm_idx,
@@ -12954,6 +13161,256 @@ impl Renderer3d {
         self.render_frame_internal(gpu, scene, surface, Some((pool, materials, chunks, budget)))
     }
 
+    /// Encodes all 3D passes for `scene` onto caller-owned `encoder`, resolving the terminal LDR
+    /// pass (`SelectionOutline` > `FXAA` > `Tonemap`) directly into `target.texture` inside
+    /// `target.viewport_rect_px` using `target.load_op` without submitting `encoder`.
+    ///
+    /// Automatically resizes internal 3D viewport targets to `target.viewport_rect_px[2..4]` and
+    /// linearizes sRGB output when `target.format.is_srgb()` so `Rgba8Unorm` and `*Srgb` targets
+    /// produce matching visual output without double-gamma.
+    pub fn encode_to_target(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        scene: &Scene3d,
+        target: ExternalTarget3d,
+    ) -> Result<Frame3dStats, GpuError> {
+        self.encode_to_target_internal(gpu, encoder, scene, target, None)
+    }
+
+    /// Encodes `scene` together with optional solver-independent hardware-instanced 3D destruction
+    /// debris batches onto caller-owned `encoder`, resolving directly into `target` without submitting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_to_target_with_debris(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        scene: &Scene3d,
+        target: ExternalTarget3d,
+        pool: &mut DebrisBatchPool3d,
+        materials: &[DebrisMaterialEntry3d],
+        chunks: &[DebrisChunkInput3d],
+        budget: &DebrisBudget3d,
+    ) -> Result<Frame3dStats, GpuError> {
+        self.encode_to_target_internal(
+            gpu,
+            encoder,
+            scene,
+            target,
+            Some((pool, materials, chunks, budget)),
+        )
+    }
+
+    fn validate_external_target(
+        gpu: &GpuDevice,
+        target: ExternalTarget3d,
+    ) -> Result<(u32, u32), GpuError> {
+        if !matches!(
+            target.format,
+            TextureFormat::Rgba8Unorm
+                | TextureFormat::Rgba8UnormSrgb
+                | TextureFormat::Bgra8Unorm
+                | TextureFormat::Bgra8UnormSrgb
+                | TextureFormat::Rgba16Float
+        ) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "ExternalTarget3d.format",
+                detail: format!(
+                    "external 3D resolve target requires a renderable color format, got {:?}",
+                    target.format
+                ),
+            });
+        }
+        let actual_fmt = gpu.texture_format(target.texture)?;
+        if actual_fmt != target.format {
+            return Err(GpuError::InvalidDescriptor {
+                field: "ExternalTarget3d.format",
+                detail: format!("expected {:?}, got {:?}", target.format, actual_fmt),
+            });
+        }
+        let (actual_w, actual_h) = gpu.texture_dimensions(target.texture)?;
+        if [actual_w, actual_h] != target.target_size_px {
+            return Err(GpuError::InvalidDescriptor {
+                field: "ExternalTarget3d.target_size_px",
+                detail: format!(
+                    "expected {}x{}, got {}x{}",
+                    target.target_size_px[0], target.target_size_px[1], actual_w, actual_h
+                ),
+            });
+        }
+        let [vp_x, vp_y, vp_w, vp_h] = target.viewport_rect_px;
+        if vp_w == 0 || vp_h == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "ExternalTarget3d.viewport_rect_px",
+                detail: format!("viewport width and height must be > 0, got {vp_w}x{vp_h}"),
+            });
+        }
+        let end_x =
+            u64::from(vp_x)
+                .checked_add(u64::from(vp_w))
+                .ok_or(GpuError::ArithmeticOverflow {
+                    context: "ExternalTarget3d::viewport_rect_px.x",
+                })?;
+        let end_y =
+            u64::from(vp_y)
+                .checked_add(u64::from(vp_h))
+                .ok_or(GpuError::ArithmeticOverflow {
+                    context: "ExternalTarget3d::viewport_rect_px.y",
+                })?;
+        if end_x > u64::from(actual_w) || end_y > u64::from(actual_h) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "ExternalTarget3d.viewport_rect_px",
+                detail: format!(
+                    "viewport [{vp_x}, {vp_y}, {vp_w}, {vp_h}] exceeds target {actual_w}x{actual_h}"
+                ),
+            });
+        }
+        Ok((vp_w, vp_h))
+    }
+
+    fn ensure_tonemap_ext_pipeline(
+        &mut self,
+        gpu: &mut GpuDevice,
+        format: TextureFormat,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        if format == TextureFormat::Rgba8Unorm {
+            return Ok(self.tonemap_ldr_pipeline);
+        }
+        if self.config.present_format == Some(format)
+            && let Some(p) = self.tonemap_present_pipeline
+        {
+            return Ok(p);
+        }
+        if let Some(&(_, p)) = self
+            .tonemap_ext_pipelines
+            .iter()
+            .find(|&&(f, _)| f == format)
+        {
+            return Ok(p);
+        }
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: format!("tonemap_ext_{format:?}_pipeline_3d"),
+            shader: self.tonemap_shader,
+            vertex_entry: "vs_tonemap".to_owned(),
+            fragment_entry: Some("fs_tonemap".to_owned()),
+            bind_group_layouts: vec![self.tonemap_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        self.tonemap_ext_pipelines.push((format, pipe));
+        Ok(pipe)
+    }
+
+    fn ensure_fxaa_ext_pipeline(
+        &mut self,
+        gpu: &mut GpuDevice,
+        format: TextureFormat,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        self.ensure_fxaa_resources(gpu)?;
+        let present_fmt = self.config.present_format;
+        let fxaa = self.fxaa.as_mut().expect("fxaa resources initialized");
+        if format == TextureFormat::Rgba8Unorm {
+            return Ok(fxaa.fxaa_ldr_pipeline);
+        }
+        if present_fmt == Some(format)
+            && let Some(p) = fxaa.fxaa_present_pipeline
+        {
+            return Ok(p);
+        }
+        if let Some(&(_, p)) = fxaa.fxaa_ext_pipelines.iter().find(|&&(f, _)| f == format) {
+            return Ok(p);
+        }
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: format!("fxaa_ext_{format:?}_pipeline_3d"),
+            shader: fxaa.fxaa_shader,
+            vertex_entry: "vs_fxaa".to_owned(),
+            fragment_entry: Some("fs_fxaa".to_owned()),
+            bind_group_layouts: vec![fxaa.fxaa_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        fxaa.fxaa_ext_pipelines.push((format, pipe));
+        Ok(pipe)
+    }
+
+    fn ensure_selection_outline_ext_pipeline(
+        &mut self,
+        gpu: &mut GpuDevice,
+        format: TextureFormat,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        self.ensure_selection_id_resources(gpu)?;
+        let present_fmt = self.config.present_format;
+        let sel = self
+            .selection_id
+            .as_mut()
+            .expect("selection_id resources initialized");
+        if format == TextureFormat::Rgba8Unorm {
+            return Ok(sel.outline_ldr_pipeline);
+        }
+        if present_fmt == Some(format)
+            && let Some(p) = sel.outline_present_pipeline
+        {
+            return Ok(p);
+        }
+        if let Some(&(_, p)) = sel
+            .outline_ext_pipelines
+            .iter()
+            .find(|&&(f, _)| f == format)
+        {
+            return Ok(p);
+        }
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: format!("selection_outline_ext_{format:?}_pipeline_3d"),
+            shader: sel.outline_shader,
+            vertex_entry: "vs_selection_outline".to_owned(),
+            fragment_entry: Some("fs_selection_outline".to_owned()),
+            bind_group_layouts: vec![sel.outline_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        sel.outline_ext_pipelines.push((format, pipe));
+        Ok(pipe)
+    }
+
+    fn encode_to_target_internal(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        scene: &Scene3d,
+        target: ExternalTarget3d,
+        debris: Option<(
+            &mut DebrisBatchPool3d,
+            &[DebrisMaterialEntry3d],
+            &[DebrisChunkInput3d],
+            &DebrisBudget3d,
+        )>,
+    ) -> Result<Frame3dStats, GpuError> {
+        let (vp_w, vp_h) = Self::validate_external_target(gpu, target)?;
+        self.resize(gpu, vp_w, vp_h)?;
+        self.encode_frame_passes_internal(gpu, encoder, scene, None, Some(target), debris)
+    }
+
     fn render_frame_internal(
         &mut self,
         gpu: &mut GpuDevice,
@@ -12966,6 +13423,36 @@ impl Renderer3d {
             &DebrisBudget3d,
         )>,
     ) -> Result<(Frame3dStats, Option<FrameTimings>), GpuError> {
+        let mut enc = gpu.create_encoder("renderer3d_frame");
+        let stats =
+            self.encode_frame_passes_internal(gpu, &mut enc, scene, surface, None, debris)?;
+        let ts_sub = enc.resolve_timestamps(gpu);
+        gpu.try_submit(enc)?;
+
+        #[cfg(not(target_family = "wasm"))]
+        let timings = Some(gpu.readback_timings(&ts_sub)?);
+        #[cfg(target_family = "wasm")]
+        let timings = {
+            let _ = ts_sub;
+            None
+        };
+        Ok((stats, timings))
+    }
+
+    fn encode_frame_passes_internal(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        scene: &Scene3d,
+        surface: Option<&SurfaceFrame>,
+        external_target: Option<ExternalTarget3d>,
+        debris: Option<(
+            &mut DebrisBatchPool3d,
+            &[DebrisMaterialEntry3d],
+            &[DebrisChunkInput3d],
+            &DebrisBudget3d,
+        )>,
+    ) -> Result<Frame3dStats, GpuError> {
         #[allow(clippy::cast_possible_truncation)]
         let width_f = (f64::from(self.config.width.max(1)) as f32).max(1.0);
         #[allow(clippy::cast_possible_truncation)]
@@ -12982,6 +13469,10 @@ impl Renderer3d {
             .sun
             .csm_4_view_projs_camera_relative(&scene.camera, self.shadow_tile_dim);
 
+        let stylized_params = scene_stylized_params_3d(scene);
+        let lamp_scale = stylized_params.0;
+        let scale_lamp = |v: f32| -> f32 { if lamp_scale == 1.0 { v } else { v * lamp_scale } };
+
         // 1. Pack local point lights + spotlights in camera-relative world coordinates (up to 32).
         let mut light_table = PointLightTable3d::default();
         let max_lights = usize::try_from(MAX_POINT_LIGHTS_3D).unwrap_or(32);
@@ -12996,8 +13487,12 @@ impl Renderer3d {
                 break;
             }
             let rel = scene.camera.relative_position(pl.position_world);
-            let mut packed =
-                PointLightGpu3d::point([rel.x, rel.y, rel.z], pl.radius, pl.color, pl.intensity);
+            let mut packed = PointLightGpu3d::point(
+                [rel.x, rel.y, rel.z],
+                pl.radius,
+                pl.color,
+                scale_lamp(pl.intensity),
+            );
             if pl.casts_shadow && point_shadow_slots_used < max_point_shadows {
                 let slot = point_shadow_slots_used;
                 let (p_near, p_far) = point_light_shadow_clip_planes(pl.radius);
@@ -13048,7 +13543,7 @@ impl Renderer3d {
                 sl.direction,
                 sl.range,
                 sl.color,
-                sl.intensity,
+                scale_lamp(sl.intensity),
                 sl.inner_angle_rad,
                 sl.outer_angle_rad,
             );
@@ -13107,7 +13602,7 @@ impl Renderer3d {
                     item.skin_joint_base.is_some(),
                 ),
                 index_count: mesh.index_count,
-                has_outline: u32::from(item.material.outline_width > 0.0),
+                has_outline: u32::from(item.material.has_cel_outline()),
                 _pad0: 0,
                 _pad1: 0,
             };
@@ -13116,6 +13611,7 @@ impl Renderer3d {
                 item.material,
                 item.skin_joint_base,
                 scene.camera.position_world,
+                stylized_params,
             );
             regular_instances.push(InstanceGpu3d::regular(u32::try_from(i).unwrap_or(0)));
         }
@@ -13162,6 +13658,7 @@ impl Renderer3d {
                 batch.material,
                 None,
                 scene.camera.position_world,
+                stylized_params,
             );
             next_obj_slot += 1;
 
@@ -13332,6 +13829,7 @@ impl Renderer3d {
                         entry.material,
                         None,
                         scene.camera.position_world,
+                        stylized_params,
                     );
                 }
                 next_obj_slot += mat_count;
@@ -13728,6 +14226,15 @@ impl Renderer3d {
         gpu.write_buffer(self.sky_uniform_buf, 0, bytemuck::bytes_of(&sky_u))?;
 
         let ssr_debug = matches!(scene.debug_view, DebugView3d::Ssr);
+        let fxaa_enabled = scene.fxaa.enabled && !scene.debug_view.is_diagnostic();
+        let selection_outline_enabled =
+            scene.selection.is_active() && !scene.debug_view.is_diagnostic();
+        let ext_tonemap_terminal =
+            external_target.is_some() && !fxaa_enabled && !selection_outline_enabled;
+        let ext_fxaa_terminal =
+            external_target.is_some() && fxaa_enabled && !selection_outline_enabled;
+        let ext_sel_terminal = external_target.is_some() && selection_outline_enabled;
+        let ext_is_srgb = external_target.is_some_and(|t| t.format.is_srgb());
         let pfx = scene.post_fx;
         let tm_u = TonemapUniform3d {
             exposure: clean_f32_3d(scene.exposure, 1.0, 0.01, 1.0e4),
@@ -13765,7 +14272,11 @@ impl Renderer3d {
             lens_params: [
                 clean_f32_3d(pfx.vignette_smoothness, 0.5, 0.05, 1.0),
                 clean_f32_3d(pfx.chromatic_aberration, 0.0, 0.0, 0.05),
-                0.0,
+                if ext_tonemap_terminal && ext_is_srgb {
+                    1.0
+                } else {
+                    0.0
+                },
                 0.0,
             ],
         };
@@ -13991,27 +14502,41 @@ impl Renderer3d {
                 gpu.write_buffer(dof.dof_ubo, 0, bytemuck::bytes_of(&dof_u))?;
             }
         }
-        let fxaa_enabled = scene.fxaa.enabled && !scene.debug_view.is_diagnostic();
         if fxaa_enabled {
             self.ensure_fxaa_resources(gpu)?;
             if let Some(fxaa) = &self.fxaa {
-                let fxaa_u = scene.fxaa.to_uniform(self.config.width, self.config.height);
+                let mut fxaa_u = scene.fxaa.to_uniform(self.config.width, self.config.height);
+                if ext_fxaa_terminal && ext_is_srgb {
+                    fxaa_u.subpix_pad[1] = 1.0;
+                }
                 gpu.write_buffer(fxaa.fxaa_ubo, 0, bytemuck::bytes_of(&fxaa_u))?;
             }
         }
-        let selection_outline_enabled =
-            scene.selection.is_active() && !scene.debug_view.is_diagnostic();
         if selection_outline_enabled {
             self.ensure_selection_id_resources(gpu)?;
             if let Some(sel) = &self.selection_id {
                 let id_u = scene.selection.to_id_pass_uniform();
-                let out_u = scene
+                let mut out_u = scene
                     .selection
                     .to_outline_uniform(self.config.width, self.config.height);
+                if ext_sel_terminal && ext_is_srgb {
+                    out_u.inv_wh_width_pad[3] = 1.0;
+                }
                 gpu.write_buffer(sel.id_pass_ubo, 0, bytemuck::bytes_of(&id_u))?;
                 gpu.write_buffer(sel.outline_ubo, 0, bytemuck::bytes_of(&out_u))?;
             }
         }
+        let ext_terminal_pipe = if let Some(ext) = external_target {
+            if ext_sel_terminal {
+                Some(self.ensure_selection_outline_ext_pipeline(gpu, ext.format)?)
+            } else if ext_fxaa_terminal {
+                Some(self.ensure_fxaa_ext_pipeline(gpu, ext.format)?)
+            } else {
+                Some(self.ensure_tonemap_ext_pipeline(gpu, ext.format)?)
+            }
+        } else {
+            None
+        };
 
         // 4g. Prepare camera-relative GPU wind-animated 3D foliage meadows (lazy GPU init).
         let mut foliage_ranges: Vec<(usize, u32, u32)> = Vec::new();
@@ -14072,7 +14597,6 @@ impl Renderer3d {
         }
 
         // 5. Record GPU passes
-        let mut enc = gpu.create_encoder("renderer3d_frame");
         let mut shadow_draws = 0u32;
         let mut spot_shadow_draws = 0u32;
         let mut point_shadow_draws = 0u32;
@@ -15220,7 +15744,7 @@ impl Renderer3d {
             // Removable CelOutline3dFeature: inverted-hull CullMode::Front outlines for meshes with outline_width > 0
             let has_outline_batches = prepared_batches
                 .iter()
-                .any(|b| b.material.outline_width > 0.0 && b.visible_count > 0);
+                .any(|b| b.material.has_cel_outline() && b.visible_count > 0);
             if cel_outlines_enabled
                 && let Some(outline) = &self.cel_outline
                 && (instance_slice.is_some() || has_outline_batches)
@@ -15231,7 +15755,7 @@ impl Renderer3d {
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
                     for (i, item) in scene.items[..active_item_count].iter().enumerate() {
-                        if item.material.outline_width <= 0.0 {
+                        if !item.material.has_cel_outline() {
                             continue;
                         }
                         if let Some(cpu_batch) = &cpu_cull_batch
@@ -15282,7 +15806,7 @@ impl Renderer3d {
                     }
                 }
                 for batch in &prepared_batches {
-                    if batch.material.outline_width <= 0.0 || batch.visible_count == 0 {
+                    if !batch.material.has_cel_outline() || batch.visible_count == 0 {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
@@ -16260,23 +16784,59 @@ impl Renderer3d {
             })?;
         }
 
-        // Pass D: Declared TonemapPass -> offscreen LDR
-        let tonemap_desc = RenderPassDesc {
-            label: "tonemap_ldr_3d".to_owned(),
-            color_attachments: vec![ColorAttachment::clear_texture(
-                self.ldr_color_tex,
-                ClearColor::BLACK,
-            )],
-            depth_attachment: None,
+        let ext_attachment = |ext: ExternalTarget3d| ColorAttachment {
+            target: ColorTarget::Texture(ext.texture),
+            resolve_target: None,
+            load: match ext.load_op {
+                TargetLoadOp3d::Clear(c) => LoadOp::Clear(c),
+                TargetLoadOp3d::Load => LoadOp::Load,
+            },
+            store: StoreOp::Store,
         };
-        enc.render_pass(gpu, None, &tonemap_desc, |pass| {
-            pass.set_pipeline(self.tonemap_ldr_pipeline)?;
-            pass.set_bind_group(0, self.tonemap_bg)?;
-            pass.draw(0..3, 0..1);
-            Ok(())
-        })?;
 
-        // Optional FXAA 3.11 pass on tonemapped LDR
+        // Pass D: Declared TonemapPass -> offscreen LDR (or external target when Tonemap is terminal)
+        if let (true, Some(ext), Some(ext_pipe)) =
+            (ext_tonemap_terminal, external_target, ext_terminal_pipe)
+        {
+            let [vp_x, vp_y, vp_w, vp_h] = ext.viewport_rect_px;
+            let tonemap_desc = RenderPassDesc {
+                label: "tonemap_ext_3d".to_owned(),
+                color_attachments: vec![ext_attachment(ext)],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &tonemap_desc, |pass| {
+                pass.set_viewport(
+                    coord_u32_to_f32_3d(vp_x),
+                    coord_u32_to_f32_3d(vp_y),
+                    dim_u32_to_f32_3d(vp_w),
+                    dim_u32_to_f32_3d(vp_h),
+                    0.0,
+                    1.0,
+                );
+                pass.set_scissor_rect(vp_x, vp_y, vp_w, vp_h);
+                pass.set_pipeline(ext_pipe)?;
+                pass.set_bind_group(0, self.tonemap_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+        } else {
+            let tonemap_desc = RenderPassDesc {
+                label: "tonemap_ldr_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    self.ldr_color_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &tonemap_desc, |pass| {
+                pass.set_pipeline(self.tonemap_ldr_pipeline)?;
+                pass.set_bind_group(0, self.tonemap_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+        }
+
+        // Optional FXAA 3.11 pass on tonemapped LDR (or external target when FXAA is terminal)
         if fxaa_enabled && let Some(fxaa) = &self.fxaa {
             enc.copy_texture_to_texture_mip(
                 gpu,
@@ -16287,20 +16847,46 @@ impl Renderer3d {
                 self.config.width,
                 self.config.height,
             )?;
-            let fxaa_desc = RenderPassDesc {
-                label: "fxaa_ldr_3d".to_owned(),
-                color_attachments: vec![ColorAttachment::clear_texture(
-                    self.ldr_color_tex,
-                    ClearColor::BLACK,
-                )],
-                depth_attachment: None,
-            };
-            enc.render_pass(gpu, None, &fxaa_desc, |pass| {
-                pass.set_pipeline(fxaa.fxaa_ldr_pipeline)?;
-                pass.set_bind_group(0, fxaa.fxaa_bg)?;
-                pass.draw(0..3, 0..1);
-                Ok(())
-            })?;
+            if let (true, Some(ext), Some(ext_pipe)) =
+                (ext_fxaa_terminal, external_target, ext_terminal_pipe)
+            {
+                let [vp_x, vp_y, vp_w, vp_h] = ext.viewport_rect_px;
+                let fxaa_desc = RenderPassDesc {
+                    label: "fxaa_ext_3d".to_owned(),
+                    color_attachments: vec![ext_attachment(ext)],
+                    depth_attachment: None,
+                };
+                enc.render_pass(gpu, None, &fxaa_desc, |pass| {
+                    pass.set_viewport(
+                        coord_u32_to_f32_3d(vp_x),
+                        coord_u32_to_f32_3d(vp_y),
+                        dim_u32_to_f32_3d(vp_w),
+                        dim_u32_to_f32_3d(vp_h),
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(vp_x, vp_y, vp_w, vp_h);
+                    pass.set_pipeline(ext_pipe)?;
+                    pass.set_bind_group(0, fxaa.fxaa_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                })?;
+            } else {
+                let fxaa_desc = RenderPassDesc {
+                    label: "fxaa_ldr_3d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        self.ldr_color_tex,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                };
+                enc.render_pass(gpu, None, &fxaa_desc, |pass| {
+                    pass.set_pipeline(fxaa.fxaa_ldr_pipeline)?;
+                    pass.set_bind_group(0, fxaa.fxaa_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                })?;
+            }
         }
 
         // Optional GPU Object/Instance-ID + Screen-Space 3D Entity Selection Silhouette Outline Pass
@@ -16474,20 +17060,46 @@ impl Renderer3d {
                 self.config.width,
                 self.config.height,
             )?;
-            let sel_desc = RenderPassDesc {
-                label: "selection_outline_ldr_3d".to_owned(),
-                color_attachments: vec![ColorAttachment::clear_texture(
-                    self.ldr_color_tex,
-                    ClearColor::BLACK,
-                )],
-                depth_attachment: None,
-            };
-            enc.render_pass(gpu, None, &sel_desc, |pass| {
-                pass.set_pipeline(sel.outline_ldr_pipeline)?;
-                pass.set_bind_group(0, sel.outline_bg)?;
-                pass.draw(0..3, 0..1);
-                Ok(())
-            })?;
+            if let (true, Some(ext), Some(ext_pipe)) =
+                (ext_sel_terminal, external_target, ext_terminal_pipe)
+            {
+                let [vp_x, vp_y, vp_w, vp_h] = ext.viewport_rect_px;
+                let sel_desc = RenderPassDesc {
+                    label: "selection_outline_ext_3d".to_owned(),
+                    color_attachments: vec![ext_attachment(ext)],
+                    depth_attachment: None,
+                };
+                enc.render_pass(gpu, None, &sel_desc, |pass| {
+                    pass.set_viewport(
+                        coord_u32_to_f32_3d(vp_x),
+                        coord_u32_to_f32_3d(vp_y),
+                        dim_u32_to_f32_3d(vp_w),
+                        dim_u32_to_f32_3d(vp_h),
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(vp_x, vp_y, vp_w, vp_h);
+                    pass.set_pipeline(ext_pipe)?;
+                    pass.set_bind_group(0, sel.outline_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                })?;
+            } else {
+                let sel_desc = RenderPassDesc {
+                    label: "selection_outline_ldr_3d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        self.ldr_color_tex,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                };
+                enc.render_pass(gpu, None, &sel_desc, |pass| {
+                    pass.set_pipeline(sel.outline_ldr_pipeline)?;
+                    pass.set_bind_group(0, sel.outline_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                })?;
+            }
         }
 
         // Present the final post-LDR stage (Selection Outline > FXAA > Tonemap) to swapchain surface once.
@@ -16537,17 +17149,6 @@ impl Renderer3d {
             }
         }
 
-        let ts_sub = enc.resolve_timestamps(gpu);
-        gpu.try_submit(enc)?;
-
-        #[cfg(not(target_family = "wasm"))]
-        let timings = Some(gpu.readback_timings(&ts_sub)?);
-        #[cfg(target_family = "wasm")]
-        let timings = {
-            let _ = ts_sub;
-            None
-        };
-
         let active_features = self
             .compiled_plan
             .feature_statuses
@@ -16557,59 +17158,56 @@ impl Renderer3d {
             })
             .collect();
 
-        Ok((
-            Frame3dStats {
-                tier: gpu.capabilities().tier,
-                resource_table_mode: self.texture_table.mode(),
-                msaa_samples: self.active_msaa_samples,
-                used_compute_clusters: self.use_compute_clusters,
-                used_gpu_frustum_culling: self.compute_frustum_cull.is_some(),
-                used_gpu_hiz_occlusion,
-                cpu_culled_items,
-                shadows_enabled,
-                ssao_enabled,
-                ssr_enabled,
-                cel_outlines_enabled,
-                bloom_enabled,
-                used_hdr_float: self.used_hdr_float,
-                cluster_count: CLUSTER_COUNT,
-                active_point_lights,
-                shadow_draws,
-                spot_shadow_lights_active,
-                spot_shadow_draws,
-                point_shadow_lights_active,
-                point_shadow_draws,
-                forward_draws,
-                transparent_draws,
-                outline_draws,
-                instanced_batches_drawn,
-                instanced_instances_drawn,
-                instanced_instances_culled,
-                debug_line_segments_drawn,
-                billboard_quads_drawn,
-                decals_drawn,
-                water_planes_drawn,
-                volumetric_light_enabled,
-                dof_enabled,
-                fxaa_enabled,
-                selection_outline_enabled,
-                color_lut_active: !scene.debug_view.is_diagnostic() && pfx.lut_intensity > 0.0001,
-                foliage_instances_drawn,
-                foliage_instances_culled,
-                debris_structural_drawn: debris_report.structural_drawn,
-                debris_rubble_drawn: debris_report.rubble_drawn,
-                debris_cosmetic_drawn: debris_report.cosmetic_drawn,
-                debris_cosmetic_dropped: debris_report.cosmetic_dropped,
-                debris_frustum_culled: debris_report.frustum_culled,
-                debris_forward_draws,
-                debris_shadow_draws,
-                debris_lod0_drawn: debris_report.lod0_drawn,
-                debris_lod1_drawn: debris_report.lod1_drawn,
-                material_bind_group_switches,
-                active_features,
-            },
-            timings,
-        ))
+        Ok(Frame3dStats {
+            tier: gpu.capabilities().tier,
+            resource_table_mode: self.texture_table.mode(),
+            msaa_samples: self.active_msaa_samples,
+            used_compute_clusters: self.use_compute_clusters,
+            used_gpu_frustum_culling: self.compute_frustum_cull.is_some(),
+            used_gpu_hiz_occlusion,
+            cpu_culled_items,
+            shadows_enabled,
+            ssao_enabled,
+            ssr_enabled,
+            cel_outlines_enabled,
+            bloom_enabled,
+            used_hdr_float: self.used_hdr_float,
+            cluster_count: CLUSTER_COUNT,
+            active_point_lights,
+            shadow_draws,
+            spot_shadow_lights_active,
+            spot_shadow_draws,
+            point_shadow_lights_active,
+            point_shadow_draws,
+            forward_draws,
+            transparent_draws,
+            outline_draws,
+            instanced_batches_drawn,
+            instanced_instances_drawn,
+            instanced_instances_culled,
+            debug_line_segments_drawn,
+            billboard_quads_drawn,
+            decals_drawn,
+            water_planes_drawn,
+            volumetric_light_enabled,
+            dof_enabled,
+            fxaa_enabled,
+            selection_outline_enabled,
+            color_lut_active: !scene.debug_view.is_diagnostic() && pfx.lut_intensity > 0.0001,
+            foliage_instances_drawn,
+            foliage_instances_culled,
+            debris_structural_drawn: debris_report.structural_drawn,
+            debris_rubble_drawn: debris_report.rubble_drawn,
+            debris_cosmetic_drawn: debris_report.cosmetic_drawn,
+            debris_cosmetic_dropped: debris_report.cosmetic_dropped,
+            debris_frustum_culled: debris_report.frustum_culled,
+            debris_forward_draws,
+            debris_shadow_draws,
+            debris_lod0_drawn: debris_report.lod0_drawn,
+            debris_lod1_drawn: debris_report.lod1_drawn,
+            material_bind_group_switches,
+            active_features,
+        })
     }
 
     /// Destroys all GPU handles owned by this renderer cleanly.
@@ -16678,6 +17276,9 @@ impl Renderer3d {
             gpu.destroy_buffer(fol.tuft_vtx_buf)?;
         }
         if let Some(sel) = self.selection_id.take() {
+            for (_, p) in sel.outline_ext_pipelines {
+                gpu.destroy_render_pipeline(p)?;
+            }
             if let Some(p) = sel.outline_present_pipeline {
                 gpu.destroy_render_pipeline(p)?;
             }
@@ -16699,6 +17300,9 @@ impl Renderer3d {
             gpu.destroy_texture(sel.object_id_tex)?;
         }
         if let Some(fxaa) = self.fxaa.take() {
+            for (_, p) in fxaa.fxaa_ext_pipelines {
+                gpu.destroy_render_pipeline(p)?;
+            }
             if let Some(p) = fxaa.fxaa_present_pipeline {
                 gpu.destroy_render_pipeline(p)?;
             }
@@ -16912,6 +17516,9 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.debug_line_bg)?;
         gpu.destroy_bind_group_layout(self.debug_line_bgl)?;
 
+        for (_, p) in self.tonemap_ext_pipelines.drain(..) {
+            gpu.destroy_render_pipeline(p)?;
+        }
         if let Some(p) = self.tonemap_present_pipeline.take() {
             gpu.destroy_render_pipeline(p)?;
         }

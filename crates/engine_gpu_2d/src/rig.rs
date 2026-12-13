@@ -25,9 +25,6 @@ pub fn lerp_angle_rad(a: f32, b: f32, t: f32) -> f32 {
     if w <= 0.0 || !b.is_finite() {
         return a_clean;
     }
-    if w >= 1.0 {
-        return b;
-    }
     let delta_f64 = (f64::from(b) - f64::from(a_clean)).rem_euclid(std::f64::consts::TAU);
     let signed_delta = if delta_f64 > std::f64::consts::PI {
         delta_f64 - std::f64::consts::TAU
@@ -202,39 +199,47 @@ impl Rig2d {
         self.bones.iter().map(|b| b.rest_local).collect()
     }
 
-    /// Evaluates world-space transforms for every bone safely (cycle-guarded and parent-order agnostic).
-    #[must_use]
-    pub fn evaluate_world_bones(
+    /// Evaluates rig-root-relative `f64` bone transforms `(rel_origin_px, rotation_rad, scale, parent_handedness)`
+    /// so `+100 km` (`1.0e8 px`) world offsets never lose sub-pixel bone lengths in IK or world evaluation.
+    fn evaluate_rel_bones_f64(
         &self,
-        root_pos_px: [f32; 2],
         flip_x: bool,
         local_poses: &[BoneTransform2d],
-    ) -> Vec<BoneWorld2d> {
+    ) -> Vec<([f64; 2], f64, [f64; 2], f32)> {
         let count = self.bones.len();
-        let root_scale_x = if flip_x { -1.0f32 } else { 1.0f32 };
-        let clean_pos = |p: [f32; 2]| -> [f32; 2] {
+        let root_scale_x = if flip_x { -1.0_f64 } else { 1.0_f64 };
+        let clean_pos = |p: [f32; 2]| -> [f64; 2] {
             [
-                if p[0].is_finite() { p[0] } else { 0.0 },
-                if p[1].is_finite() { p[1] } else { 0.0 },
+                if p[0].is_finite() {
+                    f64::from(p[0])
+                } else {
+                    0.0
+                },
+                if p[1].is_finite() {
+                    f64::from(p[1])
+                } else {
+                    0.0
+                },
             ]
         };
-        let clean_rot = |r: f32| -> f32 { if r.is_finite() { r } else { 0.0 } };
-        let clean_scale = |s: [f32; 2]| -> [f32; 2] {
+        let clean_rot = |r: f32| -> f64 { if r.is_finite() { f64::from(r) } else { 0.0 } };
+        let clean_scale = |s: [f32; 2]| -> [f64; 2] {
             [
                 if s[0].is_finite() {
-                    s[0].clamp(-1.0e6, 1.0e6)
+                    f64::from(s[0].clamp(-1.0e6, 1.0e6))
                 } else {
                     1.0
                 },
                 if s[1].is_finite() {
-                    s[1].clamp(-1.0e6, 1.0e6)
+                    f64::from(s[1].clamp(-1.0e6, 1.0e6))
                 } else {
                     1.0
                 },
             ]
         };
-        let safe_root_pos = clean_pos(root_pos_px);
-        let mut resolved: Vec<Option<BoneWorld2d>> = vec![None; count];
+        type RelBoneStateF64 = ([f64; 2], f64, [f64; 2], f32);
+        let clamp_f64 = |v: f64, fb: f64| -> f64 { if v.is_finite() { v } else { fb } };
+        let mut resolved: Vec<Option<RelBoneStateF64>> = vec![None; count];
         let mut stack = Vec::new();
 
         for start in 0..count {
@@ -268,45 +273,78 @@ impl Rig2d {
                 let l_pos = clean_pos(raw_local.pos_px);
                 let l_rot = clean_rot(raw_local.rotation_rad);
                 let l_scale = clean_scale(raw_local.scale);
-                let parent_w = self.bones[idx]
+                let (p_orig, p_rot, p_scale) = self.bones[idx]
                     .parent
                     .and_then(|p| usize::try_from(p).ok())
                     .and_then(|p| resolved.get(p).copied().flatten())
-                    .unwrap_or(BoneWorld2d {
-                        origin_px: safe_root_pos,
-                        rotation_rad: 0.0,
-                        scale: [root_scale_x, 1.0],
+                    .map_or(([0.0, 0.0], 0.0, [root_scale_x, 1.0]), |(o, r, s, _)| {
+                        (o, r, s)
                     });
-                let scaled_offset =
-                    clean_pos([l_pos[0] * parent_w.scale[0], l_pos[1] * parent_w.scale[1]]);
-                let rot_offset = clean_pos(rotate_2d(scaled_offset, parent_w.rotation_rad));
-                let handedness = if (parent_w.scale[0] * parent_w.scale[1]) < 0.0 {
-                    -1.0
+                let sx = clamp_f64(l_pos[0] * p_scale[0], 0.0);
+                let sy = clamp_f64(l_pos[1] * p_scale[1], 0.0);
+                let (sin_r, cos_r) = p_rot.rem_euclid(std::f64::consts::TAU).sin_cos();
+                let rx = clamp_f64(sx * cos_r - sy * sin_r, 0.0);
+                let ry = clamp_f64(sx * sin_r + sy * cos_r, 0.0);
+                let parent_handed = if (p_scale[0] * p_scale[1]) < 0.0 {
+                    -1.0_f32
                 } else {
-                    1.0
+                    1.0_f32
                 };
-                resolved[idx] = Some(BoneWorld2d {
-                    origin_px: clean_pos([
-                        parent_w.origin_px[0] + rot_offset[0],
-                        parent_w.origin_px[1] + rot_offset[1],
-                    ]),
-                    rotation_rad: clean_rot(parent_w.rotation_rad + l_rot * handedness),
-                    scale: clean_scale([
-                        parent_w.scale[0] * l_scale[0],
-                        parent_w.scale[1] * l_scale[1],
-                    ]),
-                });
+                let next_scale = [
+                    clamp_f64(p_scale[0] * l_scale[0], 1.0).clamp(-1.0e12, 1.0e12),
+                    clamp_f64(p_scale[1] * l_scale[1], 1.0).clamp(-1.0e12, 1.0e12),
+                ];
+                resolved[idx] = Some((
+                    [
+                        clamp_f64(p_orig[0] + rx, 0.0),
+                        clamp_f64(p_orig[1] + ry, 0.0),
+                    ],
+                    clamp_f64(p_rot + l_rot * f64::from(parent_handed), 0.0),
+                    next_scale,
+                    parent_handed,
+                ));
             }
         }
 
+        let root_handed = if flip_x { -1.0_f32 } else { 1.0_f32 };
         resolved
             .into_iter()
-            .map(|b| {
-                b.unwrap_or(BoneWorld2d {
-                    origin_px: safe_root_pos,
-                    rotation_rad: 0.0,
-                    scale: [root_scale_x, 1.0],
-                })
+            .map(|b| b.unwrap_or(([0.0, 0.0], 0.0, [root_scale_x, 1.0], root_handed)))
+            .collect()
+    }
+
+    /// Evaluates world-space transforms for every bone safely (cycle-guarded and parent-order agnostic).
+    #[must_use]
+    pub fn evaluate_world_bones(
+        &self,
+        root_pos_px: [f32; 2],
+        flip_x: bool,
+        local_poses: &[BoneTransform2d],
+    ) -> Vec<BoneWorld2d> {
+        let rx = if root_pos_px[0].is_finite() {
+            f64::from(root_pos_px[0])
+        } else {
+            0.0
+        };
+        let ry = if root_pos_px[1].is_finite() {
+            f64::from(root_pos_px[1])
+        } else {
+            0.0
+        };
+        let fin_f32 = |v: f64, fb: f32| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            let c = v as f32;
+            if c.is_finite() { c } else { fb }
+        };
+        self.evaluate_rel_bones_f64(flip_x, local_poses)
+            .into_iter()
+            .map(|(rel, rot, sc, _)| BoneWorld2d {
+                origin_px: [fin_f32(rx + rel[0], 0.0), fin_f32(ry + rel[1], 0.0)],
+                rotation_rad: fin_f32(rot, 0.0),
+                scale: [
+                    fin_f32(sc[0].clamp(-1.0e6, 1.0e6), 1.0),
+                    fin_f32(sc[1].clamp(-1.0e6, 1.0e6), 1.0),
+                ],
             })
             .collect()
     }
@@ -773,16 +811,44 @@ pub fn solve_two_bone_ik_2d(
         };
     }
 
-    let worlds_0 = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
-    let p_root = worlds_0[root_i].origin_px;
-    let p_mid = worlds_0[mid_i].origin_px;
-    let p_end = worlds_0[end_i].origin_px;
+    let root_world_f64 = [
+        if root_pos_px[0].is_finite() {
+            f64::from(root_pos_px[0])
+        } else {
+            0.0
+        },
+        if root_pos_px[1].is_finite() {
+            f64::from(root_pos_px[1])
+        } else {
+            0.0
+        },
+    ];
+    let target_rel = [
+        f64::from(params.target_world_px[0]) - root_world_f64[0],
+        f64::from(params.target_world_px[1]) - root_world_f64[1],
+    ];
+    let to_world_f32 = |rel: [f64; 2]| -> [f32; 2] {
+        #[allow(clippy::cast_possible_truncation)]
+        let wx = (root_world_f64[0] + rel[0]) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let wy = (root_world_f64[1] + rel[1]) as f32;
+        [
+            if wx.is_finite() { wx } else { 0.0 },
+            if wy.is_finite() { wy } else { 0.0 },
+        ]
+    };
+    let rel_0 = rig.evaluate_rel_bones_f64(flip_x, local_poses);
+    let p_root = rel_0[root_i].0;
+    let p_mid = rel_0[mid_i].0;
+    let p_end = rel_0[end_i].0;
     if !p_root[0].is_finite()
         || !p_root[1].is_finite()
         || !p_mid[0].is_finite()
         || !p_mid[1].is_finite()
         || !p_end[0].is_finite()
         || !p_end[1].is_finite()
+        || !target_rel[0].is_finite()
+        || !target_rel[1].is_finite()
     {
         return TwoBoneIkResult2d {
             solved: false,
@@ -791,10 +857,8 @@ pub fn solve_two_bone_ik_2d(
         };
     }
 
-    let dist_2d_f64 = |a: [f32; 2], b: [f32; 2]| -> f64 {
-        (f64::from(b[0]) - f64::from(a[0])).hypot(f64::from(b[1]) - f64::from(a[1]))
-    };
-    let safe_err_f32 = |a: [f32; 2], b: [f32; 2]| -> f32 {
+    let dist_2d_f64 = |a: [f64; 2], b: [f64; 2]| -> f64 { (b[0] - a[0]).hypot(b[1] - a[1]) };
+    let safe_err_f32 = |a: [f64; 2], b: [f64; 2]| -> f32 {
         #[allow(clippy::cast_possible_truncation)]
         let d = (dist_2d_f64(a, b) as f32).min(f32::MAX);
         if d.is_finite() { d } else { f32::MAX }
@@ -802,8 +866,8 @@ pub fn solve_two_bone_ik_2d(
     if weight <= 0.0 {
         return TwoBoneIkResult2d {
             solved: true,
-            end_pos_px: p_end,
-            residual_error_px: safe_err_f32(p_end, params.target_world_px),
+            end_pos_px: to_world_f32(p_end),
+            residual_error_px: safe_err_f32(p_end, target_rel),
         };
     }
 
@@ -812,13 +876,13 @@ pub fn solve_two_bone_ik_2d(
     if !l1.is_finite() || !l2.is_finite() || l1 < 1e-4 || l2 < 1e-4 {
         return TwoBoneIkResult2d {
             solved: false,
-            end_pos_px: p_end,
-            residual_error_px: safe_err_f32(p_end, params.target_world_px),
+            end_pos_px: to_world_f32(p_end),
+            residual_error_px: safe_err_f32(p_end, target_rel),
         };
     }
 
-    let dx = f64::from(params.target_world_px[0]) - f64::from(p_root[0]);
-    let dy = f64::from(params.target_world_px[1]) - f64::from(p_root[1]);
+    let dx = target_rel[0] - p_root[0];
+    let dy = target_rel[1] - p_root[1];
     let raw_d = dx.hypot(dy);
     let min_d = (l1 - l2).abs() + 1e-3;
     let max_d = (l1 + l2 - 1e-3).max(min_d);
@@ -826,16 +890,15 @@ pub fn solve_two_bone_ik_2d(
     let base_angle = if raw_d > 1e-5 {
         dy.atan2(dx)
     } else {
-        (f64::from(p_mid[1]) - f64::from(p_root[1]))
-            .atan2(f64::from(p_mid[0]) - f64::from(p_root[0]))
+        (p_mid[1] - p_root[1]).atan2(p_mid[0] - p_root[0])
     };
 
     let denom = 2.0 * l1 * d;
     if !denom.is_finite() || denom <= 1e-12 {
         return TwoBoneIkResult2d {
             solved: false,
-            end_pos_px: p_end,
-            residual_error_px: safe_err_f32(p_end, params.target_world_px),
+            end_pos_px: to_world_f32(p_end),
+            residual_error_px: safe_err_f32(p_end, target_rel),
         };
     }
     let cos_alpha = ((l1 * l1 + d * d - l2 * l2) / denom).clamp(-1.0, 1.0);
@@ -848,13 +911,8 @@ pub fn solve_two_bone_ik_2d(
     let desired_upper_world_angle = base_angle + bend_sign * alpha;
 
     // 1. Update `root_bone` local rotation so the upper bone points along `desired_upper_world_angle`.
-    let cur_upper_world_angle = (f64::from(p_mid[1]) - f64::from(p_root[1]))
-        .atan2(f64::from(p_mid[0]) - f64::from(p_root[0]));
-    let root_handed = if (worlds_0[root_i].scale[0] * worlds_0[root_i].scale[1]) < 0.0 {
-        -1.0f32
-    } else {
-        1.0f32
-    };
+    let cur_upper_world_angle = (p_mid[1] - p_root[1]).atan2(p_mid[0] - p_root[0]);
+    let root_handed = rel_0[root_i].3;
     #[allow(clippy::cast_possible_truncation)]
     let raw_delta_root = (desired_upper_world_angle - cur_upper_world_angle) as f32;
     let delta_root_world = lerp_angle_rad(0.0, raw_delta_root, 1.0);
@@ -869,27 +927,21 @@ pub fn solve_two_bone_ik_2d(
     }
 
     // 2. Re-evaluate chain, then rotate `mid_bone` so the lower bone points to `desired_end`.
-    let worlds_1 = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
-    let p_mid1 = worlds_1[mid_i].origin_px;
-    let p_end1 = worlds_1[end_i].origin_px;
+    let rel_1 = rig.evaluate_rel_bones_f64(flip_x, local_poses);
+    let p_mid1 = rel_1[mid_i].0;
+    let p_end1 = rel_1[end_i].0;
     if p_mid1[0].is_finite()
         && p_mid1[1].is_finite()
         && p_end1[0].is_finite()
         && p_end1[1].is_finite()
     {
         let desired_end = [
-            f64::from(p_root[0]) + base_angle.cos() * d,
-            f64::from(p_root[1]) + base_angle.sin() * d,
+            p_root[0] + base_angle.cos() * d,
+            p_root[1] + base_angle.sin() * d,
         ];
-        let cur_lower_world_angle = (f64::from(p_end1[1]) - f64::from(p_mid1[1]))
-            .atan2(f64::from(p_end1[0]) - f64::from(p_mid1[0]));
-        let des_lower_world_angle =
-            (desired_end[1] - f64::from(p_mid1[1])).atan2(desired_end[0] - f64::from(p_mid1[0]));
-        let mid_handed = if (worlds_1[mid_i].scale[0] * worlds_1[mid_i].scale[1]) < 0.0 {
-            -1.0f32
-        } else {
-            1.0f32
-        };
+        let cur_lower_world_angle = (p_end1[1] - p_mid1[1]).atan2(p_end1[0] - p_mid1[0]);
+        let des_lower_world_angle = (desired_end[1] - p_mid1[1]).atan2(desired_end[0] - p_mid1[0]);
+        let mid_handed = rel_1[mid_i].3;
         #[allow(clippy::cast_possible_truncation)]
         let raw_delta_mid = (des_lower_world_angle - cur_lower_world_angle) as f32;
         let delta_mid_world = lerp_angle_rad(0.0, raw_delta_mid, 1.0);
@@ -904,12 +956,12 @@ pub fn solve_two_bone_ik_2d(
         }
     }
 
-    let worlds_final = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
-    let final_end = worlds_final[end_i].origin_px;
+    let rel_final = rig.evaluate_rel_bones_f64(flip_x, local_poses);
+    let final_end_rel = rel_final[end_i].0;
     TwoBoneIkResult2d {
         solved: true,
-        end_pos_px: final_end,
-        residual_error_px: safe_err_f32(final_end, params.target_world_px),
+        end_pos_px: to_world_f32(final_end_rel),
+        residual_error_px: safe_err_f32(final_end_rel, target_rel),
     }
 }
 
@@ -1008,12 +1060,40 @@ pub fn solve_fabrik_ik_2d(
         chain.push(idx);
     }
 
-    let worlds_0 = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
+    let root_world_f64 = [
+        if root_pos_px[0].is_finite() {
+            f64::from(root_pos_px[0])
+        } else {
+            0.0
+        },
+        if root_pos_px[1].is_finite() {
+            f64::from(root_pos_px[1])
+        } else {
+            0.0
+        },
+    ];
+    let to_world_f32 = |rel: [f64; 2]| -> [f32; 2] {
+        #[allow(clippy::cast_possible_truncation)]
+        let wx = (root_world_f64[0] + rel[0]) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let wy = (root_world_f64[1] + rel[1]) as f32;
+        [
+            if wx.is_finite() { wx } else { 0.0 },
+            if wy.is_finite() { wy } else { 0.0 },
+        ]
+    };
+    let rel_0 = rig.evaluate_rel_bones_f64(flip_x, local_poses);
     let n = chain.len();
-    let orig_pts: Vec<[f32; 2]> = chain.iter().map(|&idx| worlds_0[idx].origin_px).collect();
+    let orig_pts: Vec<[f64; 2]> = chain.iter().map(|&idx| rel_0[idx].0).collect();
+    let target_f64 = [
+        f64::from(params.target_world_px[0]) - root_world_f64[0],
+        f64::from(params.target_world_px[1]) - root_world_f64[1],
+    ];
     if !orig_pts
         .iter()
         .all(|p| p[0].is_finite() && p[1].is_finite())
+        || !target_f64[0].is_finite()
+        || !target_f64[1].is_finite()
     {
         return FabrikIkResult2d {
             solved: false,
@@ -1022,23 +1102,12 @@ pub fn solve_fabrik_ik_2d(
             residual_error_px: 0.0,
         };
     }
-    let mut pts: Vec<[f64; 2]> = orig_pts
-        .iter()
-        .map(|p| [f64::from(p[0]), f64::from(p[1])])
-        .collect();
+    let mut pts: Vec<[f64; 2]> = orig_pts.clone();
     let root_origin = pts[0];
-    let target_f64 = [
-        f64::from(params.target_world_px[0]),
-        f64::from(params.target_world_px[1]),
-    ];
     let dist_2d = |a: [f64; 2], b: [f64; 2]| -> f64 { (b[0] - a[0]).hypot(b[1] - a[1]) };
-    let safe_err_f32 = |a: [f32; 2], b: [f32; 2]| -> f32 {
+    let safe_err_f32 = |a: [f64; 2], b: [f64; 2]| -> f32 {
         #[allow(clippy::cast_possible_truncation)]
-        let d = (dist_2d(
-            [f64::from(a[0]), f64::from(a[1])],
-            [f64::from(b[0]), f64::from(b[1])],
-        ) as f32)
-            .min(f32::MAX);
+        let d = (dist_2d(a, b) as f32).min(f32::MAX);
         if d.is_finite() { d } else { f32::MAX }
     };
 
@@ -1046,8 +1115,8 @@ pub fn solve_fabrik_ik_2d(
         return FabrikIkResult2d {
             solved: true,
             iterations_used: 0,
-            end_pos_px: orig_pts[n - 1],
-            residual_error_px: safe_err_f32(orig_pts[n - 1], params.target_world_px),
+            end_pos_px: to_world_f32(orig_pts[n - 1]),
+            residual_error_px: safe_err_f32(orig_pts[n - 1], target_f64),
         };
     }
 
@@ -1059,8 +1128,8 @@ pub fn solve_fabrik_ik_2d(
             return FabrikIkResult2d {
                 solved: false,
                 iterations_used: 0,
-                end_pos_px: orig_pts[n - 1],
-                residual_error_px: safe_err_f32(orig_pts[n - 1], params.target_world_px),
+                end_pos_px: to_world_f32(orig_pts[n - 1]),
+                residual_error_px: safe_err_f32(orig_pts[n - 1], target_f64),
             };
         }
         lengths.push(len);
@@ -1070,8 +1139,8 @@ pub fn solve_fabrik_ik_2d(
         return FabrikIkResult2d {
             solved: false,
             iterations_used: 0,
-            end_pos_px: orig_pts[n - 1],
-            residual_error_px: safe_err_f32(orig_pts[n - 1], params.target_world_px),
+            end_pos_px: to_world_f32(orig_pts[n - 1]),
+            residual_error_px: safe_err_f32(orig_pts[n - 1], target_f64),
         };
     }
 
@@ -1178,9 +1247,9 @@ pub fn solve_fabrik_ik_2d(
     for i in 0..(n - 1) {
         let b_idx = chain[i];
         let next_idx = chain[i + 1];
-        let worlds_cur = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
-        let p_cur = worlds_cur[b_idx].origin_px;
-        let p_next = worlds_cur[next_idx].origin_px;
+        let rel_cur = rig.evaluate_rel_bones_f64(flip_x, local_poses);
+        let p_cur = rel_cur[b_idx].0;
+        let p_next = rel_cur[next_idx].0;
         if !p_cur[0].is_finite()
             || !p_cur[1].is_finite()
             || !p_next[0].is_finite()
@@ -1192,14 +1261,9 @@ pub fn solve_fabrik_ik_2d(
         {
             continue;
         }
-        let cur_ang = (f64::from(p_next[1]) - f64::from(p_cur[1]))
-            .atan2(f64::from(p_next[0]) - f64::from(p_cur[0]));
+        let cur_ang = (p_next[1] - p_cur[1]).atan2(p_next[0] - p_cur[0]);
         let des_ang = (pts[i + 1][1] - pts[i][1]).atan2(pts[i + 1][0] - pts[i][0]);
-        let handed = if (worlds_cur[b_idx].scale[0] * worlds_cur[b_idx].scale[1]) < 0.0 {
-            -1.0_f32
-        } else {
-            1.0_f32
-        };
+        let handed = rel_cur[b_idx].3;
         #[allow(clippy::cast_possible_truncation)]
         let raw_delta = (des_ang - cur_ang) as f32;
         let delta_world = lerp_angle_rad(0.0, raw_delta, 1.0);
@@ -1214,13 +1278,13 @@ pub fn solve_fabrik_ik_2d(
         }
     }
 
-    let worlds_final = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
-    let final_end = worlds_final[chain[n - 1]].origin_px;
+    let rel_final = rig.evaluate_rel_bones_f64(flip_x, local_poses);
+    let final_end_rel = rel_final[chain[n - 1]].0;
     FabrikIkResult2d {
         solved: true,
         iterations_used,
-        end_pos_px: final_end,
-        residual_error_px: safe_err_f32(final_end, params.target_world_px),
+        end_pos_px: to_world_f32(final_end_rel),
+        residual_error_px: safe_err_f32(final_end_rel, target_f64),
     }
 }
 

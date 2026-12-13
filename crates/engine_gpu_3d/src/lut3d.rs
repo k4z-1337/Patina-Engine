@@ -253,6 +253,9 @@ impl ColorLut3d {
         let text = std::str::from_utf8(bytes).map_err(|_| ColorLutError3d::InvalidUtf8)?;
 
         let mut title = String::from("ImportedCubeLut");
+        let mut seen_title = false;
+        let mut seen_domain_min = false;
+        let mut seen_domain_max = false;
         let mut dim: Option<u32> = None;
         let mut domain_min = [0.0_f32; 3];
         let mut domain_max = [1.0_f32; 3];
@@ -276,13 +279,38 @@ impl ColorLut3d {
                             .to_owned(),
                     });
                 }
+                if seen_title {
+                    return Err(ColorLutError3d::MalformedEntry {
+                        line: line_no,
+                        detail: "duplicate TITLE directive".to_owned(),
+                    });
+                }
+                seen_title = true;
                 let rest = rest_raw.trim_start();
                 let extracted = if let Some(after_open) = rest.strip_prefix('"') {
-                    after_open
-                        .find('"')
-                        .map_or_else(|| after_open.trim(), |end_q| after_open[..end_q].trim())
+                    let Some(end_q) = after_open.find('"') else {
+                        return Err(ColorLutError3d::MalformedEntry {
+                            line: line_no,
+                            detail: "unterminated quote in TITLE directive".to_owned(),
+                        });
+                    };
+                    let trailing = after_open[end_q + 1..].trim();
+                    if !trailing.is_empty() && !trailing.starts_with('#') {
+                        return Err(ColorLutError3d::MalformedEntry {
+                            line: line_no,
+                            detail: "unexpected trailing tokens after quoted TITLE".to_owned(),
+                        });
+                    }
+                    after_open[..end_q].trim()
                 } else {
-                    rest.split('#').next().unwrap_or("").trim()
+                    let unquoted = rest.split('#').next().unwrap_or("").trim();
+                    if unquoted.is_empty() || unquoted.contains('"') {
+                        return Err(ColorLutError3d::MalformedEntry {
+                            line: line_no,
+                            detail: "malformed or empty TITLE directive".to_owned(),
+                        });
+                    }
+                    unquoted
                 };
                 if !extracted.is_empty() {
                     title = extracted.to_owned();
@@ -345,6 +373,13 @@ impl ColorLut3d {
                             .to_owned(),
                     });
                 }
+                if seen_domain_min {
+                    return Err(ColorLutError3d::MalformedEntry {
+                        line: line_no,
+                        detail: "duplicate DOMAIN_MIN directive".to_owned(),
+                    });
+                }
+                seen_domain_min = true;
                 domain_min = parse_rgb_triple(rest, line_no)?;
                 continue;
             }
@@ -358,6 +393,13 @@ impl ColorLut3d {
                             .to_owned(),
                     });
                 }
+                if seen_domain_max {
+                    return Err(ColorLutError3d::MalformedEntry {
+                        line: line_no,
+                        detail: "duplicate DOMAIN_MAX directive".to_owned(),
+                    });
+                }
+                seen_domain_max = true;
                 domain_max = parse_rgb_triple(rest, line_no)?;
                 continue;
             }
@@ -410,7 +452,7 @@ impl ColorLut3d {
             for c in 0..3 {
                 let lo = f64::from(domain_min[c]);
                 let hi = f64::from(domain_max[c]);
-                let span = (hi - lo).max(1e-12);
+                let span = hi - lo;
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     uvw[c] = ((f64::from(rgb_in[c]) - lo) / span).clamp(0.0, 1.0) as f32;
@@ -562,16 +604,18 @@ fn trilinear_sample_cube(entries: &[[f32; 3]], dim: u32, uvw_in: [f32; 3]) -> [f
     let (g0, g1, fg) = axis(uvw_in[1]);
     let (b0, b1, fb) = axis(uvw_in[2]);
 
-    let at = |r: u32, g: u32, b: u32| -> [f32; 3] {
+    let at = |r: u32, g: u32, b: u32| -> [f64; 3] {
         let idx = usize::try_from((b * dim + g) * dim + r).expect("cube index fits usize");
-        entries[idx]
+        let e = entries[idx];
+        [f64::from(e[0]), f64::from(e[1]), f64::from(e[2])]
     };
 
-    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+    let lerp3 = |a: [f64; 3], b: [f64; 3], t: f32| -> [f64; 3] {
+        let td = f64::from(t);
         [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
+            a[0] * (1.0 - td) + b[0] * td,
+            a[1] * (1.0 - td) + b[1] * td,
+            a[2] * (1.0 - td) + b[2] * td,
         ]
     };
 
@@ -591,7 +635,13 @@ fn trilinear_sample_cube(entries: &[[f32; 3]], dim: u32, uvw_in: [f32; 3]) -> [f
 
     let c0 = lerp3(c00, c10, fg);
     let c1 = lerp3(c01, c11, fg);
-    lerp3(c0, c1, fb)
+    let out = lerp3(c0, c1, fb);
+    #[allow(clippy::cast_possible_truncation)]
+    [
+        out[0].clamp(0.0, 1.0) as f32,
+        out[1].clamp(0.0, 1.0) as f32,
+        out[2].clamp(0.0, 1.0) as f32,
+    ]
 }
 
 #[cfg(test)]

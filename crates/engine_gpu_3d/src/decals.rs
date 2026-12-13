@@ -312,7 +312,7 @@ impl Decal3d {
                 0.0
             },
         ];
-        let n = if surface_normal.iter().all(|v| v.is_finite()) {
+        let n_d = if surface_normal.iter().all(|v| v.is_finite()) {
             let nx = f64::from(surface_normal[0]);
             let ny = f64::from(surface_normal[1]);
             let nz = f64::from(surface_normal[2]);
@@ -321,26 +321,32 @@ impl Decal3d {
                 let (sx, sy, sz) = (nx / max_abs, ny / max_abs, nz / max_abs);
                 let len = (sx * sx + sy * sy + sz * sz).sqrt();
                 if len.is_finite() && len > 0.0 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    Vec3::new((sx / len) as f32, (sy / len) as f32, (sz / len) as f32)
+                    glam::DVec3::new(sx / len, sy / len, sz / len)
                 } else {
-                    Vec3::Y
+                    glam::DVec3::Y
                 }
             } else {
-                Vec3::Y
+                glam::DVec3::Y
             }
         } else {
-            Vec3::Y
+            glam::DVec3::Y
         };
-        let align = Quat::from_rotation_arc(Vec3::Y, n);
-        #[allow(clippy::cast_possible_truncation)]
+        let align = if n_d.y < -0.999_999_999_999 {
+            glam::DQuat::from_axis_angle(glam::DVec3::X, std::f64::consts::PI)
+        } else {
+            let half = (glam::DVec3::Y + n_d).normalize();
+            let cr = glam::DVec3::Y.cross(half);
+            glam::DQuat::from_xyzw(cr.x, cr.y, cr.z, glam::DVec3::Y.dot(half)).normalize()
+        };
         let clean_yaw = if yaw_radians.is_finite() {
-            f64::from(yaw_radians).rem_euclid(std::f64::consts::TAU) as f32
+            f64::from(yaw_radians).rem_euclid(std::f64::consts::TAU)
         } else {
             0.0
         };
-        let spin = Quat::from_axis_angle(n, clean_yaw);
-        let q = (spin * align).normalize();
+        let spin = glam::DQuat::from_axis_angle(n_d, clean_yaw);
+        let q_d = (spin * align).normalize();
+        #[allow(clippy::cast_possible_truncation)]
+        let q = Quat::from_xyzw(q_d.x as f32, q_d.y as f32, q_d.z as f32, q_d.w as f32);
         let clean_ext = |v: f32| -> f32 {
             if v.is_finite() {
                 v.clamp(0.02, 1_000.0)
@@ -468,12 +474,66 @@ impl Decal3d {
             }
         };
         let model = self.model_matrix_camera_relative(camera);
-        let mv = view * model;
-        let inv_mv_raw = mv.inverse();
-        let inv_mv = if inv_mv_raw.is_finite() {
-            inv_mv_raw
-        } else {
-            Mat4::IDENTITY
+        let cull_safe_inv = Mat4::from_translation(Vec3::splat(1.0e9));
+        let inv_mv = {
+            let rel_d = glam::DVec3::new(
+                if self.position_world[0].is_finite() && camera.position_world[0].is_finite() {
+                    self.position_world[0] - camera.position_world[0]
+                } else {
+                    0.0
+                },
+                if self.position_world[1].is_finite() && camera.position_world[1].is_finite() {
+                    self.position_world[1] - camera.position_world[1]
+                } else {
+                    0.0
+                },
+                if self.position_world[2].is_finite() && camera.position_world[2].is_finite() {
+                    self.position_world[2] - camera.position_world[2]
+                } else {
+                    0.0
+                },
+            );
+            let q = self.unit_rotation();
+            let q_d = glam::DQuat::from_xyzw(
+                f64::from(q.x),
+                f64::from(q.y),
+                f64::from(q.z),
+                f64::from(q.w),
+            )
+            .normalize();
+            let ext = self.safe_half_extents();
+            let inv_scale_d = glam::DMat4::from_scale(glam::DVec3::new(
+                1.0 / f64::from(ext.x),
+                1.0 / f64::from(ext.y),
+                1.0 / f64::from(ext.z),
+            ));
+            let inv_rot_d = glam::DMat4::from_quat(q_d.conjugate());
+            let inv_trans_d = glam::DMat4::from_translation(-rel_d);
+            let inv_model_d = inv_scale_d * inv_rot_d * inv_trans_d;
+            let view_cols = view.to_cols_array();
+            if view_cols.iter().all(|v| v.is_finite()) {
+                let view_d = glam::DMat4::from_cols_array(&view_cols.map(f64::from));
+                let det_v = view_d.determinant();
+                if det_v.is_finite() && det_v.abs() > 1.0e-24 {
+                    let inv_mv_d = inv_model_d * view_d.inverse();
+                    let cols_d = inv_mv_d.to_cols_array();
+                    if cols_d.iter().all(|v| v.is_finite()) {
+                        let clamp_f32 = |v: f64| -> f32 {
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                v.clamp(f64::from(f32::MIN) * 0.5, f64::from(f32::MAX) * 0.5) as f32
+                            }
+                        };
+                        Mat4::from_cols_array(&cols_d.map(clamp_f32))
+                    } else {
+                        cull_safe_inv
+                    }
+                } else {
+                    cull_safe_inv
+                }
+            } else {
+                cull_safe_inv
+            }
         };
         let axis_world = self.unit_rotation() * Vec3::Y;
         let raw_av = view.transform_vector3(axis_world);

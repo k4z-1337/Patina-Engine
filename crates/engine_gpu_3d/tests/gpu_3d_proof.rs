@@ -404,6 +404,7 @@ fn build_showcase_scene(
         ],
         item_transforms: Vec::new(),
         batch_instance_transforms: Vec::new(),
+        ..Scene3d::default()
     }
 }
 
@@ -10768,6 +10769,442 @@ fn live_3d_analytical_height_fog_cpu_parity_100km_and_npot_alpha_weighted_cutout
         "minified NPOT 6x6 alpha-cutout texture must preserve pure vivid green without black fringe bleed, got {leaf_center:?}"
     );
 
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}
+
+#[test]
+fn live_3d_gpu_encode_to_target_subviewport_load_margin_srgb_parity_stylized_banded_and_25d_bridge()
+{
+    if !gpu_tests_enabled() {
+        return;
+    }
+    use engine_gpu::{
+        ClearColor, ColorAttachment, GpuError, RenderPassDesc, TextureDesc, TextureUsage,
+    };
+    use engine_gpu_3d::{
+        ExternalTarget3d, PixelsPerMeter3d, ShadingStyle3d, TargetLoadOp3d,
+        directional_light_from_2d_az_el,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 80,
+            height: 60,
+            shadow_map_size: 256,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: true,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            enable_hiz_occlusion: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new for encode_to_target proof");
+
+    let sphere = renderer
+        .upload_mesh(
+            &mut gpu,
+            "stylized_sphere",
+            &generate_uv_sphere(1.2, 24, 16),
+        )
+        .unwrap();
+    let ground = renderer
+        .upload_mesh(&mut gpu, "stylized_ground", &generate_box([6.0, 0.15, 6.0]))
+        .unwrap();
+
+    // 1. Route A2 `(64 + 2) x (36 + 2)` `SceneTarget` with `1 px` scroll margin (`TargetLoadOp3d::Load`):
+    //    Pre-fill with exact sentinel `[17, 29, 43, 255]`, encode 3D into `[1, 1, 64, 36]`, and prove
+    //    every single `1 px` outer border texel stays `[17, 29, 43, 255]` bit-identically while the
+    //    interior 3D sphere renders lit!
+    let a2_w = 66_u32;
+    let a2_h = 38_u32;
+    let a2_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "route_a2_scene_target".to_owned(),
+            width: a2_w,
+            height: a2_h,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::COPY_DST
+                | TextureUsage::COPY_SRC
+                | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let sentinel = [17_u8, 29, 43, 255];
+    let sentinel_buf = sentinel.repeat(usize::try_from(a2_w * a2_h).unwrap());
+    gpu.write_texture_2d(a2_tex, &sentinel_buf).unwrap();
+
+    // Structured error validation on mismatched format and OOB viewport:
+    let mut bad_enc = gpu.create_encoder("bad_target_checks");
+    let err_fmt = renderer
+        .encode_to_target(
+            &mut gpu,
+            &mut bad_enc,
+            &Scene3d::default(),
+            ExternalTarget3d {
+                texture: a2_tex,
+                format: TextureFormat::Rgba8UnormSrgb,
+                target_size_px: [a2_w, a2_h],
+                viewport_rect_px: [1, 1, 64, 36],
+                load_op: TargetLoadOp3d::Load,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_fmt,
+            GpuError::InvalidDescriptor {
+                field: "ExternalTarget3d.format",
+                ..
+            }
+        ),
+        "expected ExternalTarget3d.format error, got {err_fmt:?}"
+    );
+    let err_oob = renderer
+        .encode_to_target(
+            &mut gpu,
+            &mut bad_enc,
+            &Scene3d::default(),
+            ExternalTarget3d {
+                texture: a2_tex,
+                format: TextureFormat::Rgba8Unorm,
+                target_size_px: [a2_w, a2_h],
+                viewport_rect_px: [3, 1, 64, 36],
+                load_op: TargetLoadOp3d::Load,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_oob,
+            GpuError::InvalidDescriptor {
+                field: "ExternalTarget3d.viewport_rect_px",
+                ..
+            }
+        ),
+        "expected ExternalTarget3d.viewport_rect_px error, got {err_oob:?}"
+    );
+    gpu.try_submit(bad_enc).unwrap();
+
+    let ppm = PixelsPerMeter3d::DEFAULT_32;
+    let build_25d_scene = |offset_xy_px: [f64; 2], lamp_scale: f32| -> Scene3d {
+        let (cam, proj) = ppm.oblique_camera_from_2d_view(offset_xy_px, 0.0, 36, 1.0);
+        let focus_m = ppm.xyh_px_to_yup_meters([offset_xy_px[0], offset_xy_px[1], 0.0]);
+        let mut sun =
+            directional_light_from_2d_az_el(225.0, 52.0, [1.0, 0.96, 0.90], 1.15, focus_m);
+        sun.stabilize_texels = false;
+        let lamp = ppm.point_light_from_xyh_px(
+            [offset_xy_px[0] + 24.0, offset_xy_px[1] + 20.0, 44.0],
+            160.0,
+            [1.0, 0.55, 0.18],
+            6.0,
+            false,
+        );
+        let mut sphere_mat = Material3d::stylized_banded([0.78, 0.34, 0.26], 4, 0.25, 0.35);
+        assert!(matches!(
+            sphere_mat.style,
+            ShadingStyle3d::StylizedBanded {
+                bands: 4,
+                wrap_milli: 250
+            }
+        ));
+        sphere_mat.emissive_or_rim = [0.06, 0.02, 0.01];
+        Scene3d {
+            camera: cam,
+            projection: proj,
+            sun,
+            sky_horizon: [0.08, 0.10, 0.16],
+            sky_zenith: [0.04, 0.06, 0.12],
+            ground_ambient: [0.08, 0.09, 0.12],
+            tonemap_mode: TonemapMode::StylizedCel,
+            exposure: 1.0,
+            point_lights: vec![lamp],
+            global_lamp_scale: lamp_scale,
+            stylized_ref_ratio: 0.78,
+            stylized_max_gain: 2.5,
+            items: vec![
+                DrawItem3d {
+                    mesh: sphere,
+                    position_world: ppm.xyh_px_to_yup_meters([
+                        offset_xy_px[0],
+                        offset_xy_px[1],
+                        38.0,
+                    ]),
+                    rotation_y_radians: 0.0,
+                    scale: [0.42, 0.42, 0.42],
+                    material: sphere_mat,
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: ground,
+                    position_world: ppm.xyh_px_to_yup_meters([
+                        offset_xy_px[0],
+                        offset_xy_px[1],
+                        -5.0,
+                    ]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::stylized_banded([0.28, 0.42, 0.32], 3, 0.20, 0.0),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    let scene_origin = build_25d_scene([0.0, 0.0], 1.0);
+    let mut enc_a2 = gpu.create_encoder("route_a2_encode");
+    let stats_a2 = renderer
+        .encode_to_target(
+            &mut gpu,
+            &mut enc_a2,
+            &scene_origin,
+            ExternalTarget3d {
+                texture: a2_tex,
+                format: TextureFormat::Rgba8Unorm,
+                target_size_px: [a2_w, a2_h],
+                viewport_rect_px: [1, 1, 64, 36],
+                load_op: TargetLoadOp3d::Load,
+            },
+        )
+        .unwrap();
+    assert!(stats_a2.forward_draws >= 2);
+    gpu.try_submit(enc_a2).unwrap();
+
+    let a2_rgba = gpu.readback_rgba8(a2_tex).unwrap();
+    for y in 0..a2_h {
+        for x in 0..a2_w {
+            let is_border = x == 0 || x + 1 == a2_w || y == 0 || y + 1 == a2_h;
+            let idx = usize::try_from((y * a2_w + x) * 4).unwrap();
+            let px = [
+                a2_rgba[idx],
+                a2_rgba[idx + 1],
+                a2_rgba[idx + 2],
+                a2_rgba[idx + 3],
+            ];
+            if is_border {
+                assert_eq!(
+                    px, sentinel,
+                    "Route A2 1 px margin texel ({x}, {y}) must stay untouched under TargetLoadOp3d::Load"
+                );
+            }
+        }
+    }
+    let center_idx = usize::try_from(((1 + 18) * a2_w + (1 + 32)) * 4).unwrap();
+    assert_ne!(
+        &a2_rgba[center_idx..center_idx + 4],
+        &sentinel,
+        "Route A2 interior must contain rendered 3D scene"
+    );
+
+    // +100 km (`3_200_000 px` at `32 ppm`) 2.5D bridge camera-relative invariance:
+    let scene_100km = build_25d_scene([3_200_000.0, -3_200_000.0], 1.0);
+    gpu.write_texture_2d(a2_tex, &sentinel_buf).unwrap();
+    let mut enc_far = gpu.create_encoder("route_a2_encode_100km");
+    renderer
+        .encode_to_target(
+            &mut gpu,
+            &mut enc_far,
+            &scene_100km,
+            ExternalTarget3d {
+                texture: a2_tex,
+                format: TextureFormat::Rgba8Unorm,
+                target_size_px: [a2_w, a2_h],
+                viewport_rect_px: [1, 1, 64, 36],
+                load_op: TargetLoadOp3d::Load,
+            },
+        )
+        .unwrap();
+    gpu.try_submit(enc_far).unwrap();
+    let a2_far_rgba = gpu.readback_rgba8(a2_tex).unwrap();
+    assert_eq!(
+        a2_rgba, a2_far_rgba,
+        "2.5D bridge + StylizedBanded encode_to_target must be bit-identical at +100 km (3.2e6 px)"
+    );
+
+    // Prove `global_lamp_scale` (`0.0` vs `1.0` vs `2.0`) modulates local lamp + emissive energy monotonically:
+    let eval_luma_sum = |lamp_scale: f32, renderer: &mut Renderer3d, gpu: &mut GpuDevice| -> u64 {
+        let sc = build_25d_scene([0.0, 0.0], lamp_scale);
+        let mut e = gpu.create_encoder("lamp_scale_eval");
+        renderer
+            .encode_to_target(
+                gpu,
+                &mut e,
+                &sc,
+                ExternalTarget3d {
+                    texture: a2_tex,
+                    format: TextureFormat::Rgba8Unorm,
+                    target_size_px: [a2_w, a2_h],
+                    viewport_rect_px: [1, 1, 64, 36],
+                    load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+                },
+            )
+            .unwrap();
+        gpu.try_submit(e).unwrap();
+        let bytes = gpu.readback_rgba8(a2_tex).unwrap();
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+            .sum()
+    };
+    let luma_g0 = eval_luma_sum(0.0, &mut renderer, &mut gpu);
+    let luma_g1 = eval_luma_sum(1.0, &mut renderer, &mut gpu);
+    let luma_g2 = eval_luma_sum(2.0, &mut renderer, &mut gpu);
+    assert!(
+        luma_g0 < luma_g1 && luma_g1 < luma_g2,
+        "global_lamp_scale must monotonically increase local lamp + emissive energy: g0={luma_g0}, g1={luma_g1}, g2={luma_g2}"
+    );
+    gpu.destroy_texture(a2_tex).unwrap();
+
+    // 2. Route B `96 x 72` letterbox target (`viewport_rect_px = [0, 10, 96, 52]`, `TargetLoadOp3d::Load`)
+    //    across `Rgba8Unorm` vs hardware `Rgba8UnormSrgb` for all 3 terminal passes:
+    //    (a) Tonemap-only, (b) FXAA, and (c) SelectionOutline!
+    let rb_w = 96_u32;
+    let rb_h = 72_u32;
+    let tex_unorm = gpu
+        .create_texture(&TextureDesc {
+            label: "route_b_unorm".to_owned(),
+            width: rb_w,
+            height: rb_h,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let tex_srgb = gpu
+        .create_texture(&TextureDesc {
+            label: "route_b_srgb".to_owned(),
+            width: rb_w,
+            height: rb_h,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    for (mode_name, use_fxaa, use_selection) in [
+        ("tonemap_terminal", false, false),
+        ("fxaa_terminal", true, false),
+        ("selection_outline_terminal", true, true),
+    ] {
+        let mut mode_scene = build_25d_scene([0.0, 0.0], 1.0);
+        mode_scene.fxaa.enabled = use_fxaa;
+        mode_scene.selection.enabled = use_selection;
+        if use_selection {
+            mode_scene.selection.selected_items = vec![0];
+            mode_scene.selection.outline_color = [1.0, 0.78, 0.15, 1.0];
+        }
+
+        let mut enc_b = gpu.create_encoder("route_b_pair");
+        // Clear both targets to pure black letterbox bars first, then encode sub-viewport with `Load`!
+        for (lbl, tex) in [("clear_unorm", tex_unorm), ("clear_srgb", tex_srgb)] {
+            let clear_desc = RenderPassDesc {
+                label: lbl.to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(tex, ClearColor::BLACK)],
+                depth_attachment: None,
+            };
+            enc_b
+                .render_pass(&gpu, None, &clear_desc, |_| Ok(()))
+                .unwrap();
+        }
+        gpu.try_submit(enc_b).unwrap();
+
+        for (tex, fmt) in [
+            (tex_unorm, TextureFormat::Rgba8Unorm),
+            (tex_srgb, TextureFormat::Rgba8UnormSrgb),
+        ] {
+            let mut e = gpu.create_encoder(mode_name);
+            renderer
+                .encode_to_target(
+                    &mut gpu,
+                    &mut e,
+                    &mode_scene,
+                    ExternalTarget3d {
+                        texture: tex,
+                        format: fmt,
+                        target_size_px: [rb_w, rb_h],
+                        viewport_rect_px: [0, 10, 96, 52],
+                        load_op: TargetLoadOp3d::Load,
+                    },
+                )
+                .unwrap();
+            gpu.try_submit(e).unwrap();
+        }
+
+        let px_unorm = gpu.readback_rgba8(tex_unorm).unwrap();
+        let px_srgb = gpu.readback_rgba8(tex_srgb).unwrap();
+
+        let mut max_diff = 0_u8;
+        let mut lit_interior_pixels = 0_u32;
+        for y in 0..rb_h {
+            for x in 0..rb_w {
+                let idx = usize::try_from((y * rb_w + x) * 4).unwrap();
+                let u_px = [
+                    px_unorm[idx],
+                    px_unorm[idx + 1],
+                    px_unorm[idx + 2],
+                    px_unorm[idx + 3],
+                ];
+                let s_px = [
+                    px_srgb[idx],
+                    px_srgb[idx + 1],
+                    px_srgb[idx + 2],
+                    px_srgb[idx + 3],
+                ];
+                if !(10..62).contains(&y) {
+                    assert_eq!(
+                        u_px,
+                        [0, 0, 0, 255],
+                        "{mode_name}: Route B letterbox bar at ({x}, {y}) must stay black (unorm)"
+                    );
+                    assert_eq!(
+                        s_px,
+                        [0, 0, 0, 255],
+                        "{mode_name}: Route B letterbox bar at ({x}, {y}) must stay black (srgb)"
+                    );
+                } else {
+                    if u_px[0] > 40 || u_px[1] > 40 || u_px[2] > 40 {
+                        lit_interior_pixels += 1;
+                    }
+                    for c in 0..4 {
+                        max_diff = max_diff.max(u_px[c].abs_diff(s_px[c]));
+                    }
+                }
+            }
+        }
+        assert!(
+            lit_interior_pixels >= 100,
+            "{mode_name}: interior must contain lit 3D pixels, got {lit_interior_pixels}"
+        );
+        assert!(
+            max_diff <= 2,
+            "{mode_name}: Rgba8Unorm vs Rgba8UnormSrgb must match within <= 2/255 (no double-gamma), got max_diff={max_diff}"
+        );
+    }
+
+    gpu.destroy_texture(tex_unorm).unwrap();
+    gpu.destroy_texture(tex_srgb).unwrap();
     renderer.destroy(&mut gpu).unwrap();
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.textures, 0);

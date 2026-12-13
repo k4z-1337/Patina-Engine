@@ -46,10 +46,16 @@ impl WaterWave3d {
         if !x.is_finite() || !z.is_finite() {
             return [1.0, 0.0];
         }
-        let len = f64::from(x).hypot(f64::from(z));
-        if len > 1e-12 {
+        let (xd, zd) = (f64::from(x), f64::from(z));
+        let max_abs = xd.abs().max(zd.abs());
+        if max_abs <= 0.0 {
+            return [1.0, 0.0];
+        }
+        let (sx, sz) = (xd / max_abs, zd / max_abs);
+        let len = sx.hypot(sz);
+        if len.is_finite() && len > 0.0 {
             #[allow(clippy::cast_possible_truncation)]
-            [(f64::from(x) / len) as f32, (f64::from(z) / len) as f32]
+            [(sx / len) as f32, (sz / len) as f32]
         } else {
             [1.0, 0.0]
         }
@@ -188,11 +194,9 @@ impl WaterPlane3d {
         };
         let wx = if world_x.is_finite() { world_x } else { cx };
         let wz = if world_z.is_finite() { world_z } else { cz };
-        #[allow(clippy::cast_possible_truncation)]
-        let lx = (wx - cx).clamp(-1.0e6, 1.0e6) as f32;
-        #[allow(clippy::cast_possible_truncation)]
-        let lz = (wz - cz).clamp(-1.0e6, 1.0e6) as f32;
-        let (disp, normal) = self.evaluate_gerstner_local(lx, lz);
+        let lx = wx - cx;
+        let lz = wz - cz;
+        let (disp, normal) = self.evaluate_gerstner_local_f64(lx, lz);
         (cy + f64::from(disp.y), normal.to_array())
     }
 
@@ -201,17 +205,23 @@ impl WaterPlane3d {
     #[must_use]
     pub fn evaluate_gerstner_local(&self, local_x: f32, local_z: f32) -> (Vec3, Vec3) {
         let lx = if local_x.is_finite() {
-            local_x.clamp(-1.0e6, 1.0e6)
+            f64::from(local_x.clamp(-1.0e6, 1.0e6))
         } else {
             0.0
         };
         let lz = if local_z.is_finite() {
-            local_z.clamp(-1.0e6, 1.0e6)
+            f64::from(local_z.clamp(-1.0e6, 1.0e6))
         } else {
             0.0
         };
+        self.evaluate_gerstner_local_f64(lx, lz)
+    }
+
+    fn evaluate_gerstner_local_f64(&self, local_x: f64, local_z: f64) -> (Vec3, Vec3) {
+        let lx = if local_x.is_finite() { local_x } else { 0.0 };
+        let lz = if local_z.is_finite() { local_z } else { 0.0 };
         let clean_time_f64 = if self.time_sec.is_finite() {
-            f64::from(self.time_sec).rem_euclid(86_400.0)
+            f64::from(self.time_sec)
         } else {
             0.0
         };
@@ -279,11 +289,17 @@ impl WaterPlane3d {
             } else {
                 0.0
             };
-            let phase = (f64::from(k)
-                * (f64::from(dir[0]) * f64::from(lx) + f64::from(dir[1]) * f64::from(lz))
-                - f64::from(omega) * clean_time_f64
-                + ph_off)
-                .rem_euclid(std::f64::consts::TAU);
+            let k_d = f64::from(k);
+            let wl_d = (std::f64::consts::TAU / k_d).max(0.25);
+            let lx_mod = lx.rem_euclid(wl_d * 1024.0);
+            let lz_mod = lz.rem_euclid(wl_d * 1024.0);
+            let spatial = (k_d
+                * (f64::from(dir[0]) * (if lx.abs() > 1.0e200 { lx_mod } else { lx })
+                    + f64::from(dir[1]) * (if lz.abs() > 1.0e200 { lz_mod } else { lz })))
+            .rem_euclid(std::f64::consts::TAU);
+            let temporal =
+                (-f64::from(omega) * clean_time_f64 + ph_off).rem_euclid(std::f64::consts::TAU);
+            let phase = (spatial + temporal).rem_euclid(std::f64::consts::TAU);
             #[allow(clippy::cast_possible_truncation)]
             let (s, c) = (phase as f32).sin_cos();
 
@@ -352,7 +368,7 @@ impl WaterPlane3d {
         #[allow(clippy::cast_precision_loss)]
         let hf = (height.max(1)) as f32;
         let clean_time_f64 = if self.time_sec.is_finite() {
-            f64::from(self.time_sec).rem_euclid(86_400.0)
+            f64::from(self.time_sec)
         } else {
             0.0
         };
