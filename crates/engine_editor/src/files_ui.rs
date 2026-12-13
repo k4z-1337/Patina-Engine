@@ -1528,4 +1528,42 @@ mod tests {
         );
         assert!(!studio.files.request_filter_focus, "used up");
     }
+
+    /// Opening a different project leaves the Files tree without keyboard focus when the panel
+    /// next shows, as in a fresh session opening it, even after Toggle Project Files asked for
+    /// it in the previous project while the panel was not drawn (Project Files collapsed in the
+    /// Advanced layout). It used to take focus there. Within one project, Toggle Project Files
+    /// still focuses the tree the next time the panel draws, and the request is used up.
+    #[test]
+    fn the_tree_takes_no_focus_in_a_project_opened_after_toggle_project_files() {
+        let tree = Id::unique("patina_files_tree_keyboard_host");
+        let (a, b) = (meadowbrook(), meadowbrook());
+        let fresh_ctx = egui::Context::default();
+        let mut fresh = StudioState::new_with_sample();
+        fresh.open_project_directory(b.path()).unwrap();
+        let fresh_focus = draw_files(&fresh_ctx, &mut fresh);
+        assert_ne!(fresh_focus, Some(tree), "a fresh open");
+
+        let ctx = egui::Context::default();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(a.path()).unwrap();
+        studio.execute_command_action(crate::CommandAction::ToggleProjectFiles);
+        // The panel does not draw before the next project opens.
+        studio.open_project_directory(b.path()).unwrap();
+        assert_eq!(
+            draw_files(&ctx, &mut studio),
+            fresh_focus,
+            "as a fresh open"
+        );
+        assert!(!studio.files.request_tree_focus, "nothing left to use up");
+
+        // Within one project the request focuses the tree when the panel draws.
+        studio.execute_command_action(crate::CommandAction::ToggleProjectFiles);
+        assert_eq!(
+            draw_files(&ctx, &mut studio),
+            Some(tree),
+            "within one project"
+        );
+        assert!(!studio.files.request_tree_focus, "used up");
+    }
 }
