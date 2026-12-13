@@ -150,8 +150,9 @@ pub use particles3d::{
 pub use picking::{
     ANALYTIC_TRIANGLE_INDEX, Aabb3d, MeshCollider3d, PickTarget3d, Ray3d, RayHit3d, ScenePickHit3d,
     pick_scene_3d, pick_scene_all_3d, pick_scene_all_with_debris_3d, pick_scene_with_debris_3d,
-    ray_intersect_aabb_local, ray_intersect_mesh, ray_intersect_mesh_quat, ray_intersect_plane,
-    ray_intersect_sphere, ray_intersect_triangle_local,
+    ray_intersect_aabb_local, ray_intersect_mesh, ray_intersect_mesh_quat,
+    ray_intersect_mesh_rot_scale, ray_intersect_plane, ray_intersect_sphere,
+    ray_intersect_triangle_local,
 };
 pub use point_shadows::{
     MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_ATLAS_HEIGHT_3D, POINT_SHADOW_ATLAS_WIDTH_3D,
@@ -162,13 +163,13 @@ pub use point_shadows::{
 pub use renderer3d::{
     AlphaMode3d, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL,
     CelOutline3dFeature, CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature,
-    DrawItem3d, EXPECTED_CROSS_WIDTH_DIGEST, FORWARD_PLUS_BINDING_ARRAY_WGSL,
+    DrawItem3d, EXPECTED_CROSS_WIDTH_DIGEST, EmissiveTextureMap3d, FORWARD_PLUS_BINDING_ARRAY_WGSL,
     FORWARD_PLUS_STORAGE_WGSL, FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d,
     HdrBloom3dFeature, InstanceGpu3d, InstancedBatch3d, MAX_OBJECTS_3D, Material3d,
     MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d, ObjectTable3d, ObjectUniform3d,
     PostFx3dSettings, Renderer3d, Renderer3dConfig, SKY_WGSL, Scene3d, ShadingStyle3d,
     ShadowCascadeUniform3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
-    cross_width_golden_digest,
+    Transform3dOverride, cross_width_golden_digest, is_model_mirrored_3d,
 };
 pub use selection3d::{
     GpuObjectPick3d, OBJECT_ID_3D_WGSL, ObjectIdPassUniform3d, SELECTION_OUTLINE_3D_WGSL,

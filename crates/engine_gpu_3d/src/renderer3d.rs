@@ -11,14 +11,15 @@ use engine_gpu::{
     BufferUsage, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, CompareOp,
     CompiledFeaturePlan, ComputePipelineDesc, ComputePipelineHandle, CullMode, DeclaredPass,
     DeclaredTarget, DepthAttachment, DepthBias, DepthState, DynamicBufferRing, FeatureManifest,
-    FeatureStatus, FilterMode, FrameTimings, GpuDevice, GpuError, GpuTier, IndexFormat, LoadOp,
-    MipFilterMode, PassKind, PrimitiveTopology, RenderFeature, RenderFeatureRegistry,
-    RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, ResourceTableMode, SamplerDesc,
-    SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, SurfaceFrame, TextureDesc,
-    TextureFormat, TextureHandle, TextureSlotHandle, TextureTable, TextureTableDesc, TextureUsage,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, generate_rgba8_mip_chain,
+    FeatureStatus, FilterMode, FrameTimings, FrontFace, GpuDevice, GpuError, GpuTier, IndexFormat,
+    LoadOp, MipFilterMode, PassKind, PrimitiveTopology, RenderFeature, RenderFeatureRegistry,
+    RenderPassDesc, RenderPipelineDesc, RenderPipelineExt, RenderPipelineHandle, ResourceTableMode,
+    SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, SurfaceFrame,
+    TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle, TextureTable, TextureTableDesc,
+    TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    generate_rgba8_mip_chain,
 };
-use glam::{Mat4, Vec3};
+use glam::{DVec4, Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::camera3d::{
@@ -57,6 +58,7 @@ use crate::foliage3d::{
     MAX_FOLIAGE_INSTANCES_3D, generate_grass_tuft_mesh_3d,
 };
 use crate::geometry::{MeshData3d, Vertex3d};
+use crate::gltf_glb::{GlbAsset3d, GlbImageRgba8};
 use crate::ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,
     PREFILTER_ENV_FRAG_WGSL, PREFILTER_ENV_MIP_LEVELS, PREFILTER_ENV_ROW_STRIDE_TEXELS,
@@ -602,6 +604,134 @@ impl Material3d {
         self.subsurface = subsurface;
         self
     }
+
+    /// Sets the linear RGB emissive multiplier (for `ShadingStyle3d::Pbr`) or Fresnel rim tint
+    /// (for `ShadingStyle3d::Cel`).
+    #[must_use]
+    pub const fn with_emissive(mut self, emissive_linear_rgb: [f32; 3]) -> Self {
+        self.emissive_or_rim = emissive_linear_rgb;
+        self
+    }
+}
+
+/// Borrowed sRGB RGBA8 emissive texture descriptor passed to
+/// [`Renderer3d::upload_pbr_texture_set_with_emissive`] or [`Renderer3d::upload_emissive_texture_set`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmissiveTextureMap3d<'a> {
+    /// Emissive texture width in texels (`>= 1`).
+    pub width: u32,
+    /// Emissive texture height in texels (`>= 1`).
+    pub height: u32,
+    /// sRGB RGBA8 texel bytes (`width * height * 4`; RGB decoded to linear in shader and
+    /// multiplied by `Material3d::emissive_or_rim`).
+    pub rgba8: &'a [u8],
+}
+
+impl<'a> From<&'a GlbImageRgba8> for EmissiveTextureMap3d<'a> {
+    fn from(img: &'a GlbImageRgba8) -> Self {
+        Self {
+            width: img.width,
+            height: img.height,
+            rgba8: &img.rgba8,
+        }
+    }
+}
+
+/// Optional full 3D orientation or `3×3` linear basis override paired with camera-relative `f64`
+/// `position_world` on [`Scene3d::item_transforms`] or [`Scene3d::batch_instance_transforms`].
+///
+/// Preserves existing [`DrawItem3d`] and [`MeshInstance3d`] struct literals untouched while
+/// enabling arbitrary 3D quaternion rotations, composed glTF 2.0 parent-child `world_matrix`
+/// bases (including hierarchy shear), and negative-determinant mirrored scales (`det < 0.0` ->
+/// `FrontFace::Cw`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Transform3dOverride {
+    /// Unit quaternion `[x, y, z, w]` composed with the item/instance `scale: [f32; 3]`.
+    /// Non-finite, zero-length, or extreme-magnitude quaternions are normalized safely in `f64`
+    /// (falling back to identity rotation if degenerate).
+    Quat([f32; 4]),
+    /// Exact column-major `3×3` linear basis (`[col0, col1, col2]` = `upper3x3(world_matrix)`),
+    /// replacing `rotation_y_radians` and `scale` while keeping `f64` `position_world`.
+    /// Non-finite entries safely fall back to the item/instance `rotation_y_radians` + `scale`.
+    Linear3x3([[f32; 3]; 3]),
+}
+
+impl Transform3dOverride {
+    /// Extracts the upper-left column-major `3×3` linear basis from a `4×4` column-major matrix
+    /// (such as [`crate::GlbSceneInstance3d::world_matrix`]).
+    #[must_use]
+    pub const fn from_world_matrix_cols(m: &[[f32; 4]; 4]) -> Self {
+        Self::Linear3x3([
+            [m[0][0], m[0][1], m[0][2]],
+            [m[1][0], m[1][1], m[1][2]],
+            [m[2][0], m[2][1], m[2][2]],
+        ])
+    }
+
+    /// Resolves `(opt, rotation_y_radians, scale)` into a finite `4×4` rotation-scale/linear matrix
+    /// (zero translation).
+    #[must_use]
+    pub fn resolve_rot_scale_mat4(
+        opt: Option<Self>,
+        rotation_y_radians: f32,
+        scale: [f32; 3],
+    ) -> Mat4 {
+        let clean_ry = if rotation_y_radians.is_finite() {
+            rotation_y_radians
+        } else {
+            0.0
+        };
+        let clean_scale = Vec3::new(
+            if scale[0].is_finite() { scale[0] } else { 1.0 },
+            if scale[1].is_finite() { scale[1] } else { 1.0 },
+            if scale[2].is_finite() { scale[2] } else { 1.0 },
+        );
+        match opt {
+            None => Mat4::from_rotation_y(clean_ry) * Mat4::from_scale(clean_scale),
+            Some(Self::Quat(q)) => {
+                let dq = DVec4::new(
+                    f64::from(q[0]),
+                    f64::from(q[1]),
+                    f64::from(q[2]),
+                    f64::from(q[3]),
+                );
+                let len_sq = dq.length_squared();
+                let unit_q = if len_sq.is_finite() && len_sq > 1e-24 {
+                    let inv = 1.0 / len_sq.sqrt();
+                    #[allow(clippy::cast_possible_truncation)]
+                    let qf = Quat::from_xyzw(
+                        (dq.x * inv) as f32,
+                        (dq.y * inv) as f32,
+                        (dq.z * inv) as f32,
+                        (dq.w * inv) as f32,
+                    );
+                    if qf.is_finite() { qf } else { Quat::IDENTITY }
+                } else {
+                    Quat::IDENTITY
+                };
+                Mat4::from_quat(unit_q) * Mat4::from_scale(clean_scale)
+            }
+            Some(Self::Linear3x3(cols)) => {
+                let all_finite = cols
+                    .iter()
+                    .all(|col| col[0].is_finite() && col[1].is_finite() && col[2].is_finite());
+                if all_finite {
+                    Mat4::from_mat3(Mat3::from_cols_array_2d(&cols))
+                } else {
+                    Mat4::from_rotation_y(clean_ry) * Mat4::from_scale(clean_scale)
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when `model`'s upper-left `3×3` linear basis reverses 3D triangle winding
+/// (`det(M_3x3) < 0.0`, requiring `FrontFace::Cw` rasterization).
+#[must_use]
+#[inline]
+pub fn is_model_mirrored_3d(model: Mat4) -> bool {
+    let det = Mat3::from_mat4(model).determinant();
+    det.is_finite() && det < 0.0
 }
 
 /// Stable index handle to an uploaded 3D mesh in [`Renderer3d`].
@@ -811,6 +941,14 @@ pub struct Scene3d {
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
     pub items: Vec<DrawItem3d>,
+    /// Optional per-item 3D orientation / `3×3` linear basis overrides indexed in parallel with
+    /// [`Self::items`] (`empty` or `None` uses `DrawItem3d::rotation_y_radians` + `scale` with
+    /// zero floating-point drift).
+    pub item_transforms: Vec<Option<Transform3dOverride>>,
+    /// Optional per-batch, per-instance 3D orientation / `3×3` linear basis overrides indexed in
+    /// parallel with [`Self::instanced_batches`] (`empty` or `None` uses
+    /// `MeshInstance3d::rotation_y_radians` + `scale`).
+    pub batch_instance_transforms: Vec<Vec<Option<Transform3dOverride>>>,
 }
 
 impl Default for Scene3d {
@@ -850,6 +988,120 @@ impl Default for Scene3d {
             foliage_fields: Vec::new(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
+            item_transforms: Vec::new(),
+            batch_instance_transforms: Vec::new(),
+        }
+    }
+}
+
+impl Scene3d {
+    /// Returns the optional [`Transform3dOverride`] associated with `self.items[item_index]`.
+    #[must_use]
+    #[inline]
+    pub fn item_transform_override(&self, item_index: usize) -> Option<Transform3dOverride> {
+        self.item_transforms.get(item_index).copied().flatten()
+    }
+
+    /// Returns the optional [`Transform3dOverride`] associated with
+    /// `self.instanced_batches[batch_index].instances[instance_index]`.
+    #[must_use]
+    #[inline]
+    pub fn batch_instance_transform_override(
+        &self,
+        batch_index: usize,
+        instance_index: usize,
+    ) -> Option<Transform3dOverride> {
+        self.batch_instance_transforms
+            .get(batch_index)
+            .and_then(|v| v.get(instance_index))
+            .copied()
+            .flatten()
+    }
+
+    /// Resolves the `4×4` rotation-scale/linear matrix (zero translation) for `self.items[item_index]`.
+    #[must_use]
+    pub fn item_rot_scale_mat4(&self, item_index: usize) -> Mat4 {
+        let Some(item) = self.items.get(item_index) else {
+            return Mat4::IDENTITY;
+        };
+        Transform3dOverride::resolve_rot_scale_mat4(
+            self.item_transform_override(item_index),
+            item.rotation_y_radians,
+            item.scale,
+        )
+    }
+
+    /// Resolves the camera-relative `4×4` model matrix for `self.items[item_index]` (`0`-ULP
+    /// identical to [`Camera3d::model_matrix_camera_relative`] when no [`Transform3dOverride`] is set).
+    #[must_use]
+    pub fn item_model_matrix_camera_relative(&self, item_index: usize) -> Mat4 {
+        let Some(item) = self.items.get(item_index) else {
+            return Mat4::IDENTITY;
+        };
+        if let Some(ov) = self.item_transform_override(item_index) {
+            let rel = self.camera.relative_position(item.position_world);
+            Mat4::from_translation(rel)
+                * Transform3dOverride::resolve_rot_scale_mat4(
+                    Some(ov),
+                    item.rotation_y_radians,
+                    item.scale,
+                )
+        } else {
+            self.camera.model_matrix_camera_relative(
+                item.position_world,
+                item.rotation_y_radians,
+                item.scale,
+            )
+        }
+    }
+
+    /// Resolves the `4×4` rotation-scale/linear matrix (zero translation) for
+    /// `self.instanced_batches[batch_index].instances[instance_index]`.
+    #[must_use]
+    pub fn batch_instance_rot_scale_mat4(&self, batch_index: usize, instance_index: usize) -> Mat4 {
+        let Some(inst) = self
+            .instanced_batches
+            .get(batch_index)
+            .and_then(|b| b.instances.get(instance_index))
+        else {
+            return Mat4::IDENTITY;
+        };
+        Transform3dOverride::resolve_rot_scale_mat4(
+            self.batch_instance_transform_override(batch_index, instance_index),
+            inst.rotation_y_radians,
+            inst.scale,
+        )
+    }
+
+    /// Resolves the camera-relative `4×4` model matrix for
+    /// `self.instanced_batches[batch_index].instances[instance_index]`.
+    #[must_use]
+    pub fn batch_instance_model_matrix_camera_relative(
+        &self,
+        batch_index: usize,
+        instance_index: usize,
+    ) -> Mat4 {
+        let Some(inst) = self
+            .instanced_batches
+            .get(batch_index)
+            .and_then(|b| b.instances.get(instance_index))
+        else {
+            return Mat4::IDENTITY;
+        };
+        if let Some(ov) = self.batch_instance_transform_override(batch_index, instance_index) {
+            let rel = self.camera.relative_position(inst.position_world);
+            Mat4::from_translation(rel)
+                * Transform3dOverride::resolve_rot_scale_mat4(
+                    Some(ov),
+                    inst.rotation_y_radians,
+                    inst.scale,
+                )
+        } else {
+            self.camera.model_matrix_camera_relative(
+                inst.position_world,
+                inst.rotation_y_radians,
+                inst.scale,
+            )
         }
     }
 }
@@ -1771,13 +2023,23 @@ fn vs_forward(in: VsIn3d) -> VsOut3d {
         let c0 = in.inst_c0.xyz;
         let c1 = in.inst_c1.xyz;
         let c2 = in.inst_c2.xyz;
-        nmat = mat3x3<f32>(
-            c0 / max(dot(c0, c0), 1e-6),
-            c1 / max(dot(c1, c1), 1e-6),
-            c2 / max(dot(c2, c2), 1e-6),
-        );
+        let cof0 = cross(c1, c2);
+        let cof1 = cross(c2, c0);
+        let cof2 = cross(c0, c1);
+        let det_inst = dot(c0, cof0);
+        let inv_det = select(1.0, 1.0 / det_inst, abs(det_inst) > 1e-8);
+        nmat = mat3x3<f32>(cof0 * inv_det, cof1 * inv_det, cof2 * inv_det);
         inst_rgb = in.inst_tint.xyz;
     }
+    let m3 = mat3x3<f32>(active_model[0].xyz, active_model[1].xyz, active_model[2].xyz);
+    let det_m = dot(m3[0], cross(m3[1], m3[2]));
+    let det_sign = select(1.0, -1.0, det_m < 0.0);
+    let world_t_raw = m3 * skinned_tan;
+    let world_t = select(
+        vec3<f32>(1.0, 0.0, 0.0),
+        normalize(world_t_raw),
+        dot(world_t_raw, world_t_raw) > 1e-12,
+    );
     let rel_world = active_model * skinned_pos;
     var out: VsOut3d;
     out.clip_pos = frame.view_proj * rel_world;
@@ -1786,7 +2048,7 @@ fn vs_forward(in: VsIn3d) -> VsOut3d {
     out.uv = in.uv;
     out.view_pos = (frame.view * rel_world).xyz;
     out.object_index = idx;
-    out.world_tangent = vec4<f32>(normalize(nmat * skinned_tan), in.tangent.w);
+    out.world_tangent = vec4<f32>(world_t, in.tangent.w * det_sign);
     out.instance_tint = inst_rgb;
     return out;
 }
@@ -2195,21 +2457,25 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
     let n_geom = normalize(in.world_normal) * face_sign;
     let n_strength = max(obj.uv_normal_params.y, 0.0);
 
+    let emissive_slot = (obj.texture_slots.w >> 16u) & 0xFFFFu;
+    let cutoff_milli = obj.texture_slots.w & 0xFFFFu;
+
     var raw_albedo_rgba = sample_mat_albedo(tex_uv, obj.texture_slots.x);
     let raw_normal_uv = sample_mat_normal(tex_uv, obj.texture_slots.y);
     var raw_orm_tex = sample_mat_orm(tex_uv, obj.texture_slots.z);
+    var raw_emissive_tex = sample_mat_emissive(tex_uv, emissive_slot);
 
     // Gram-Schmidt tangent-space normal mapping (identity when normal_strength == 0.0 or flat map),
-    // with glTF 2.0 double-sided back-face normal flip via @builtin(front_facing).
+    // with Khronos glTF 2.0 doubleSided (-T, -B, -N) back-face normal flip via @builtin(front_facing).
     let t_raw = in.world_tangent.xyz;
     let t_proj = t_raw - n_geom * dot(n_geom, t_raw);
     let t_ortho = normalize(select(vec3<f32>(1.0, 0.0, 0.0), t_proj, dot(t_proj, t_proj) > 1e-6));
     let b_ortho = cross(n_geom, t_ortho) * in.world_tangent.w;
     let ts_raw = raw_normal_uv * 2.0 - vec3<f32>(1.0);
     let ts_n = normalize(vec3<f32>(ts_raw.xy * n_strength, max(ts_raw.z, 0.05)));
-    var n = normalize(t_ortho * ts_n.x + b_ortho * ts_n.y + n_geom * ts_n.z);
+    var n = normalize(t_ortho * (ts_n.x * face_sign) + b_ortho * ts_n.y + n_geom * ts_n.z);
 
-    // Seamless camera-relative-f64 world-locked triplanar projection (Albedo + Whiteout Normal + ORM)
+    // Seamless camera-relative-f64 world-locked triplanar projection (Albedo + Whiteout Normal + ORM + Emissive)
     // when obj.pbr_ext.z (triplanar_scale) > 0.0. Uses explicit LOD 0 so control flow stays WebGL2-clean.
     let tri_scale = obj.pbr_ext.z;
     if (tri_scale > 0.0001) {
@@ -2227,6 +2493,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         raw_orm_tex = sample_mat_orm_lod0(uv_x, obj.texture_slots.z) * bw.x
             + sample_mat_orm_lod0(uv_y, obj.texture_slots.z) * bw.y
             + sample_mat_orm_lod0(uv_z, obj.texture_slots.z) * bw.z;
+        raw_emissive_tex = sample_mat_emissive_lod0(uv_x, emissive_slot) * bw.x
+            + sample_mat_emissive_lod0(uv_y, emissive_slot) * bw.y
+            + sample_mat_emissive_lod0(uv_z, emissive_slot) * bw.z;
 
         let tnx_raw = sample_mat_normal_lod0(uv_x, obj.texture_slots.y) * 2.0 - vec3<f32>(1.0);
         let tny_raw = sample_mat_normal_lod0(uv_y, obj.texture_slots.y) * 2.0 - vec3<f32>(1.0);
@@ -2245,8 +2514,8 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
     let raw_albedo_tex = raw_albedo_rgba.rgb;
 
     let base_alpha = clamp(raw_albedo_rgba.a * obj.outline_color_pad.w, 0.0, 1.0);
-    if (obj.texture_slots.w > 0u) {
-        let cutoff = f32(obj.texture_slots.w) * 0.001;
+    if (cutoff_milli > 0u) {
+        let cutoff = f32(cutoff_milli) * 0.001;
         if (base_alpha < cutoff) {
             discard;
         }
@@ -2381,6 +2650,8 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
             }
         }
 
+        let emissive_tex_lin = pow(max(raw_emissive_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
+        let emissive_hdr = obj.emissive_style.xyz * emissive_tex_lin;
         if (clearcoat > 0.001) {
             let n_dot_v_coat = max(dot(n_geom, v), 1e-4);
             let t_c = clamp(1.0 - n_dot_v_coat, 0.0, 1.0);
@@ -2399,9 +2670,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
             ).rg;
             let coat_ibl = coat_env * (0.04 * coat_brdf.x + coat_brdf.y) * clearcoat * (ao * ssao_factor);
             env_spec_dbg = env_spec_dbg * coat_atten + coat_ibl;
-            color = base_lit * coat_atten + coat_ibl + coat_direct + obj.emissive_style.xyz;
+            color = base_lit * coat_atten + coat_ibl + coat_direct + emissive_hdr;
         } else {
-            color = base_lit + obj.emissive_style.xyz;
+            color = base_lit + emissive_hdr;
         }
     } else {
         // --- Stylized Cel-Banded Shading (shadows enter BEFORE banding!) ---
@@ -2574,6 +2845,9 @@ fn sample_mat_normal(uv: vec2<f32>, slot: u32) -> vec3<f32> {
 fn sample_mat_orm(uv: vec2<f32>, slot: u32) -> vec3<f32> {
     return textureSample(mat_textures[min(slot, 31u)], mat_sampler, uv).rgb;
 }
+fn sample_mat_emissive(uv: vec2<f32>, slot: u32) -> vec3<f32> {
+    return textureSample(mat_textures[min(slot, 31u)], mat_sampler, uv).rgb;
+}
 fn sample_mat_albedo_lod0(uv: vec2<f32>, slot: u32) -> vec4<f32> {
     return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0);
 }
@@ -2583,6 +2857,9 @@ fn sample_mat_normal_lod0(uv: vec2<f32>, slot: u32) -> vec3<f32> {
 fn sample_mat_orm_lod0(uv: vec2<f32>, slot: u32) -> vec3<f32> {
     return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0).rgb;
 }
+fn sample_mat_emissive_lod0(uv: vec2<f32>, slot: u32) -> vec3<f32> {
+    return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0).rgb;
+}
 "#
 );
 
@@ -2590,7 +2867,7 @@ fn sample_mat_orm_lod0(uv: vec2<f32>, slot: u32) -> vec3<f32> {
 pub const FORWARD_PLUS_STORAGE_WGSL: &str = forward_plus_wgsl!(
     "",
     "@group(0) @binding(2) var<storage, read> clusters: ClusterMasks3d;",
-    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;",
+    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;\n@group(2) @binding(4) var emissive_tex: texture_2d<f32>;",
     r#"
 fn sample_mat_albedo(uv: vec2<f32>, _slot: u32) -> vec4<f32> {
     return textureSample(albedo_tex, mat_sampler, uv);
@@ -2601,6 +2878,9 @@ fn sample_mat_normal(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
 fn sample_mat_orm(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
     return textureSample(orm_tex, mat_sampler, uv).rgb;
 }
+fn sample_mat_emissive(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSample(emissive_tex, mat_sampler, uv).rgb;
+}
 fn sample_mat_albedo_lod0(uv: vec2<f32>, _slot: u32) -> vec4<f32> {
     return textureSampleLevel(albedo_tex, mat_sampler, uv, 0.0);
 }
@@ -2609,6 +2889,9 @@ fn sample_mat_normal_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
 }
 fn sample_mat_orm_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
     return textureSampleLevel(orm_tex, mat_sampler, uv, 0.0).rgb;
+}
+fn sample_mat_emissive_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSampleLevel(emissive_tex, mat_sampler, uv, 0.0).rgb;
 }
 "#
 );
@@ -2617,7 +2900,7 @@ fn sample_mat_orm_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
 pub const FORWARD_PLUS_UNIFORM_WGSL: &str = forward_plus_wgsl!(
     "",
     "@group(0) @binding(2) var<uniform> clusters: ClusterMasks3d;",
-    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;",
+    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;\n@group(2) @binding(4) var emissive_tex: texture_2d<f32>;",
     r#"
 fn sample_mat_albedo(uv: vec2<f32>, _slot: u32) -> vec4<f32> {
     return textureSample(albedo_tex, mat_sampler, uv);
@@ -2628,6 +2911,9 @@ fn sample_mat_normal(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
 fn sample_mat_orm(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
     return textureSample(orm_tex, mat_sampler, uv).rgb;
 }
+fn sample_mat_emissive(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSample(emissive_tex, mat_sampler, uv).rgb;
+}
 fn sample_mat_albedo_lod0(uv: vec2<f32>, _slot: u32) -> vec4<f32> {
     return textureSampleLevel(albedo_tex, mat_sampler, uv, 0.0);
 }
@@ -2636,6 +2922,9 @@ fn sample_mat_normal_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
 }
 fn sample_mat_orm_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
     return textureSampleLevel(orm_tex, mat_sampler, uv, 0.0).rgb;
+}
+fn sample_mat_emissive_lod0(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSampleLevel(emissive_tex, mat_sampler, uv, 0.0).rgb;
 }
 "#
 );
@@ -2746,11 +3035,12 @@ fn vs_outline(
         let c0 = inst_c0.xyz;
         let c1 = inst_c1.xyz;
         let c2 = inst_c2.xyz;
-        nmat = mat3x3<f32>(
-            c0 / max(dot(c0, c0), 1e-6),
-            c1 / max(dot(c1, c1), 1e-6),
-            c2 / max(dot(c2, c2), 1e-6),
-        );
+        let cof0 = cross(c1, c2);
+        let cof1 = cross(c2, c0);
+        let cof2 = cross(c0, c1);
+        let det_inst = dot(c0, cof0);
+        let inv_det = select(1.0, 1.0 / det_inst, abs(det_inst) > 1e-8);
+        nmat = mat3x3<f32>(cof0 * inv_det, cof1 * inv_det, cof2 * inv_det);
     }
     let rel_world = (active_model * skinned_pos).xyz;
     let world_n = normalize(nmat * skinned_norm);
@@ -3101,8 +3391,57 @@ struct MaterialTextureSetEntry {
     albedo_slot: TextureSlotHandle,
     normal_slot: TextureSlotHandle,
     orm_slot: TextureSlotHandle,
+    emissive_slot: TextureSlotHandle,
     /// Per-set `@group(2)` bind group used by `CompatBatched` / `WebGpuBounded` lowerings.
     bounded_bg: Option<BindGroupHandle>,
+}
+
+#[inline]
+fn create_cw_pipeline(
+    gpu: &mut GpuDevice,
+    desc: &RenderPipelineDesc,
+) -> Result<RenderPipelineHandle, GpuError> {
+    gpu.create_render_pipeline_ext(
+        desc,
+        &RenderPipelineExt {
+            front_face: FrontFace::Cw,
+            ..RenderPipelineExt::default()
+        },
+    )
+}
+
+#[inline]
+const fn select_4way_pipeline(
+    ccw_back: RenderPipelineHandle,
+    ccw_none: RenderPipelineHandle,
+    cw_back: RenderPipelineHandle,
+    cw_none: RenderPipelineHandle,
+    double_sided: bool,
+    mirrored: bool,
+) -> RenderPipelineHandle {
+    match (double_sided, mirrored) {
+        (false, false) => ccw_back,
+        (true, false) => ccw_none,
+        (false, true) => cw_back,
+        (true, true) => cw_none,
+    }
+}
+
+#[inline]
+const fn select_3way_cull_pipeline(
+    ccw_back: RenderPipelineHandle,
+    ds_none: RenderPipelineHandle,
+    cw_back: RenderPipelineHandle,
+    double_sided: bool,
+    mirrored: bool,
+) -> RenderPipelineHandle {
+    if double_sided {
+        ds_none
+    } else if mirrored {
+        cw_back
+    } else {
+        ccw_back
+    }
 }
 
 #[derive(Debug)]
@@ -3135,6 +3474,8 @@ struct HiZBuildResources {
     prepass_shader: ShaderHandle,
     prepass_pipeline: RenderPipelineHandle,
     prepass_double_sided_pipeline: RenderPipelineHandle,
+    prepass_cw_pipeline: RenderPipelineHandle,
+    prepass_double_sided_cw_pipeline: RenderPipelineHandle,
     level_ubos: [BufferHandle; 7],
     build_bgl: engine_gpu::BindGroupLayoutHandle,
     level_bgs: [BindGroupHandle; 7],
@@ -3151,6 +3492,8 @@ struct DecalResources {
     prepass_shader: ShaderHandle,
     prepass_pipeline: RenderPipelineHandle,
     prepass_double_sided_pipeline: RenderPipelineHandle,
+    prepass_cw_pipeline: RenderPipelineHandle,
+    prepass_double_sided_cw_pipeline: RenderPipelineHandle,
     nearest_sampler: SamplerHandle,
     cube_vtx_buf: BufferHandle,
     cube_idx_buf: BufferHandle,
@@ -3176,6 +3519,8 @@ struct Water3dResources {
     prepass_shader: ShaderHandle,
     prepass_pipeline: RenderPipelineHandle,
     prepass_double_sided_pipeline: RenderPipelineHandle,
+    prepass_cw_pipeline: RenderPipelineHandle,
+    prepass_double_sided_cw_pipeline: RenderPipelineHandle,
     nearest_sampler: SamplerHandle,
     grid_vtx_buf: BufferHandle,
     grid_idx_buf: BufferHandle,
@@ -3199,6 +3544,8 @@ struct Volumetric3dResources {
     prepass_shader: ShaderHandle,
     prepass_pipeline: RenderPipelineHandle,
     prepass_double_sided_pipeline: RenderPipelineHandle,
+    prepass_cw_pipeline: RenderPipelineHandle,
+    prepass_double_sided_cw_pipeline: RenderPipelineHandle,
     nearest_sampler: SamplerHandle,
     raymarch_ubo: BufferHandle,
     raymarch_bgl: engine_gpu::BindGroupLayoutHandle,
@@ -3222,6 +3569,8 @@ struct Dof3dResources {
     prepass_shader: ShaderHandle,
     prepass_pipeline: RenderPipelineHandle,
     prepass_double_sided_pipeline: RenderPipelineHandle,
+    prepass_cw_pipeline: RenderPipelineHandle,
+    prepass_double_sided_cw_pipeline: RenderPipelineHandle,
     nearest_sampler: SamplerHandle,
     dof_ubo: BufferHandle,
     dof_bgl: engine_gpu::BindGroupLayoutHandle,
@@ -3254,6 +3603,7 @@ struct SelectionId3dResources {
     id_shader: ShaderHandle,
     id_pipeline: RenderPipelineHandle,
     id_double_sided_pipeline: RenderPipelineHandle,
+    id_cw_pipeline: RenderPipelineHandle,
     outline_bgl: engine_gpu::BindGroupLayoutHandle,
     outline_bg: BindGroupHandle,
     outline_shader: ShaderHandle,
@@ -3316,6 +3666,7 @@ struct CelOutlineResources {
     frame_bg: BindGroupHandle,
     shader: ShaderHandle,
     pipeline: RenderPipelineHandle,
+    cw_pipeline: RenderPipelineHandle,
 }
 
 #[derive(Debug)]
@@ -3335,6 +3686,8 @@ struct SsaoResources {
     prepass_shader: ShaderHandle,
     prepass_pipeline: RenderPipelineHandle,
     prepass_double_sided_pipeline: RenderPipelineHandle,
+    prepass_cw_pipeline: RenderPipelineHandle,
+    prepass_double_sided_cw_pipeline: RenderPipelineHandle,
     quad_bgl: engine_gpu::BindGroupLayoutHandle,
     occ_bg: BindGroupHandle,
     blur_h_bg: BindGroupHandle,
@@ -3360,6 +3713,8 @@ struct SsrResources {
     prepass_shader: ShaderHandle,
     prepass_pipeline: RenderPipelineHandle,
     prepass_double_sided_pipeline: RenderPipelineHandle,
+    prepass_cw_pipeline: RenderPipelineHandle,
+    prepass_double_sided_cw_pipeline: RenderPipelineHandle,
     trace_bgl: engine_gpu::BindGroupLayoutHandle,
     trace_bg: BindGroupHandle,
     trace_shader: ShaderHandle,
@@ -3448,15 +3803,18 @@ pub struct Renderer3d {
     shadow_shader: ShaderHandle,
     shadow_pipeline: RenderPipelineHandle,
     shadow_double_sided_pipeline: RenderPipelineHandle,
+    shadow_cw_pipeline: RenderPipelineHandle,
     spot_shadow_bgs: [BindGroupHandle; 4],
     spot_shadow_shader: ShaderHandle,
     spot_shadow_pipeline: RenderPipelineHandle,
     spot_shadow_double_sided_pipeline: RenderPipelineHandle,
+    spot_shadow_cw_pipeline: RenderPipelineHandle,
     point_shadow_bgl: engine_gpu::BindGroupLayoutHandle,
     point_shadow_bgs: [BindGroupHandle; POINT_SHADOW_TOTAL_TILES_3D],
     point_shadow_shader: ShaderHandle,
     point_shadow_pipeline: RenderPipelineHandle,
     point_shadow_double_sided_pipeline: RenderPipelineHandle,
+    point_shadow_cw_pipeline: RenderPipelineHandle,
 
     sky_bgl: engine_gpu::BindGroupLayoutHandle,
     sky_bg: BindGroupHandle,
@@ -3468,8 +3826,12 @@ pub struct Renderer3d {
     forward_shader: ShaderHandle,
     forward_pipeline: RenderPipelineHandle,
     forward_double_sided_pipeline: RenderPipelineHandle,
+    forward_cw_pipeline: RenderPipelineHandle,
+    forward_double_sided_cw_pipeline: RenderPipelineHandle,
     forward_transparent_pipeline: RenderPipelineHandle,
     forward_transparent_double_sided_pipeline: RenderPipelineHandle,
+    forward_transparent_cw_pipeline: RenderPipelineHandle,
+    forward_transparent_double_sided_cw_pipeline: RenderPipelineHandle,
 
     ssao: Option<SsaoResources>,
     ssr: Option<SsrResources>,
@@ -3778,6 +4140,12 @@ impl Renderer3d {
                         kind: BindingKind::Sampler,
                         array_count: None,
                     },
+                    BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
                 ],
             })?)
         } else {
@@ -3850,6 +4218,12 @@ impl Renderer3d {
                         binding: 3,
                         resource: BindingResource::Sampler(texture_table.default_sampler()),
                     },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(
+                            texture_table.texture_or_error(def_white_slot),
+                        ),
+                    },
                 ],
             })?)
         } else {
@@ -3859,6 +4233,7 @@ impl Renderer3d {
             albedo_slot: def_white_slot,
             normal_slot: def_normal_slot,
             orm_slot: def_orm_slot,
+            emissive_slot: def_white_slot,
             bounded_bg: def_bounded_bg,
         }];
 
@@ -4172,7 +4547,7 @@ impl Renderer3d {
                 },
             ],
         };
-        let shadow_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let shadow_desc_back = RenderPipelineDesc {
             label: "shadow_depth_pipeline_3d".to_owned(),
             shader: shadow_shader,
             vertex_entry: "vs_shadow".to_owned(),
@@ -4189,7 +4564,15 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: 1,
-        })?;
+        };
+        let shadow_pipeline = gpu.create_render_pipeline(&shadow_desc_back)?;
+        let shadow_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "shadow_depth_cw_pipeline_3d".to_owned(),
+                ..shadow_desc_back
+            },
+        )?;
         let shadow_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
             label: "shadow_depth_double_sided_pipeline_3d".to_owned(),
             shader: shadow_shader,
@@ -4242,7 +4625,7 @@ impl Renderer3d {
             label: "spot_shadow_depth_3d".to_owned(),
             wgsl: SPOT_SHADOW_DEPTH_WGSL.to_owned(),
         })?;
-        let spot_shadow_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let spot_shadow_desc_back = RenderPipelineDesc {
             label: "spot_shadow_depth_pipeline_3d".to_owned(),
             shader: spot_shadow_shader,
             vertex_entry: "vs_spot_shadow".to_owned(),
@@ -4259,7 +4642,15 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: 1,
-        })?;
+        };
+        let spot_shadow_pipeline = gpu.create_render_pipeline(&spot_shadow_desc_back)?;
+        let spot_shadow_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "spot_shadow_depth_cw_pipeline_3d".to_owned(),
+                ..spot_shadow_desc_back
+            },
+        )?;
         let spot_shadow_double_sided_pipeline =
             gpu.create_render_pipeline(&RenderPipelineDesc {
                 label: "spot_shadow_depth_double_sided_pipeline_3d".to_owned(),
@@ -4310,7 +4701,7 @@ impl Renderer3d {
             label: "point_shadow_depth_3d".to_owned(),
             wgsl: POINT_SHADOW_DEPTH_WGSL.to_owned(),
         })?;
-        let point_shadow_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let point_shadow_desc_back = RenderPipelineDesc {
             label: "point_shadow_depth_pipeline_3d".to_owned(),
             shader: point_shadow_shader,
             vertex_entry: "vs_point_shadow".to_owned(),
@@ -4327,7 +4718,15 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: 1,
-        })?;
+        };
+        let point_shadow_pipeline = gpu.create_render_pipeline(&point_shadow_desc_back)?;
+        let point_shadow_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "point_shadow_depth_cw_pipeline_3d".to_owned(),
+                ..point_shadow_desc_back
+            },
+        )?;
         let point_shadow_double_sided_pipeline =
             gpu.create_render_pipeline(&RenderPipelineDesc {
                 label: "point_shadow_depth_double_sided_pipeline_3d".to_owned(),
@@ -4513,7 +4912,7 @@ impl Renderer3d {
                     },
                 ],
             };
-            let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            let ssao_desc_back = RenderPipelineDesc {
                 label: "ssao_prepass_pipeline_3d".to_owned(),
                 shader: prepass_shader,
                 vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -4533,29 +4932,44 @@ impl Renderer3d {
                 topology: PrimitiveTopology::TriangleList,
                 cull_mode: CullMode::Back,
                 sample_count: 1,
-            })?;
-            let prepass_double_sided_pipeline =
-                gpu.create_render_pipeline(&RenderPipelineDesc {
-                    label: "ssao_prepass_double_sided_pipeline_3d".to_owned(),
-                    shader: prepass_shader,
-                    vertex_entry: "vs_ssao_prepass".to_owned(),
-                    fragment_entry: Some("fs_ssao_prepass".to_owned()),
-                    bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
-                    vertex_buffers: vec![prepass_vtx_layout, instance_idx_layout.clone()],
-                    color_targets: vec![ColorTargetState {
-                        format: TextureFormat::Rgba8Unorm,
-                        blend: BlendMode::Opaque,
-                    }],
-                    depth: Some(DepthState {
-                        format: TextureFormat::Depth24Plus,
-                        depth_write: true,
-                        depth_compare: CompareOp::LessEqual,
-                        ..DepthState::default()
-                    }),
-                    topology: PrimitiveTopology::TriangleList,
-                    cull_mode: CullMode::None,
-                    sample_count: 1,
-                })?;
+            };
+            let prepass_pipeline = gpu.create_render_pipeline(&ssao_desc_back)?;
+            let prepass_cw_pipeline = create_cw_pipeline(
+                gpu,
+                &RenderPipelineDesc {
+                    label: "ssao_prepass_cw_pipeline_3d".to_owned(),
+                    ..ssao_desc_back
+                },
+            )?;
+            let ssao_desc_ds = RenderPipelineDesc {
+                label: "ssao_prepass_double_sided_pipeline_3d".to_owned(),
+                shader: prepass_shader,
+                vertex_entry: "vs_ssao_prepass".to_owned(),
+                fragment_entry: Some("fs_ssao_prepass".to_owned()),
+                bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                vertex_buffers: vec![prepass_vtx_layout, instance_idx_layout.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    ..DepthState::default()
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            };
+            let prepass_double_sided_pipeline = gpu.create_render_pipeline(&ssao_desc_ds)?;
+            let prepass_double_sided_cw_pipeline = create_cw_pipeline(
+                gpu,
+                &RenderPipelineDesc {
+                    label: "ssao_prepass_double_sided_cw_pipeline_3d".to_owned(),
+                    ..ssao_desc_ds
+                },
+            )?;
             let quad_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
                 label: "ssao_quad_bgl_3d".to_owned(),
                 entries: vec![
@@ -4701,6 +5115,8 @@ impl Renderer3d {
                 prepass_shader,
                 prepass_pipeline,
                 prepass_double_sided_pipeline,
+                prepass_cw_pipeline,
+                prepass_double_sided_cw_pipeline,
                 quad_bgl,
                 occ_bg,
                 blur_h_bg,
@@ -4903,7 +5319,7 @@ impl Renderer3d {
         } else {
             material_bounded_bgl.expect("bounded material bgl present when not binding-array")
         };
-        let forward_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let fwd_desc_back = RenderPipelineDesc {
             label: "forward_plus_pipeline_3d".to_owned(),
             shader: forward_shader,
             vertex_entry: "vs_forward".to_owned(),
@@ -4923,8 +5339,16 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: active_msaa_samples,
-        })?;
-        let forward_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        };
+        let forward_pipeline = gpu.create_render_pipeline(&fwd_desc_back)?;
+        let forward_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "forward_plus_cw_pipeline_3d".to_owned(),
+                ..fwd_desc_back
+            },
+        )?;
+        let fwd_desc_ds = RenderPipelineDesc {
             label: "forward_plus_double_sided_pipeline_3d".to_owned(),
             shader: forward_shader,
             vertex_entry: "vs_forward".to_owned(),
@@ -4944,8 +5368,16 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,
             sample_count: active_msaa_samples,
-        })?;
-        let forward_transparent_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        };
+        let forward_double_sided_pipeline = gpu.create_render_pipeline(&fwd_desc_ds)?;
+        let forward_double_sided_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "forward_plus_double_sided_cw_pipeline_3d".to_owned(),
+                ..fwd_desc_ds
+            },
+        )?;
+        let fwd_trans_desc_back = RenderPipelineDesc {
             label: "forward_plus_transparent_pipeline_3d".to_owned(),
             shader: forward_shader,
             vertex_entry: "vs_forward".to_owned(),
@@ -4965,29 +5397,45 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: active_msaa_samples,
-        })?;
+        };
+        let forward_transparent_pipeline = gpu.create_render_pipeline(&fwd_trans_desc_back)?;
+        let forward_transparent_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "forward_plus_transparent_cw_pipeline_3d".to_owned(),
+                ..fwd_trans_desc_back
+            },
+        )?;
+        let fwd_trans_desc_ds = RenderPipelineDesc {
+            label: "forward_plus_transparent_double_sided_pipeline_3d".to_owned(),
+            shader: forward_shader,
+            vertex_entry: "vs_forward".to_owned(),
+            fragment_entry: Some("fs_forward_transparent".to_owned()),
+            bind_group_layouts: vec![forward_bgl_scene, object_bgl, forward_mat_bgl],
+            vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout.clone()],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: false,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: active_msaa_samples,
+        };
         let forward_transparent_double_sided_pipeline =
-            gpu.create_render_pipeline(&RenderPipelineDesc {
-                label: "forward_plus_transparent_double_sided_pipeline_3d".to_owned(),
-                shader: forward_shader,
-                vertex_entry: "vs_forward".to_owned(),
-                fragment_entry: Some("fs_forward_transparent".to_owned()),
-                bind_group_layouts: vec![forward_bgl_scene, object_bgl, forward_mat_bgl],
-                vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout.clone()],
-                color_targets: vec![ColorTargetState {
-                    format: hdr_format,
-                    blend: BlendMode::AlphaBlend,
-                }],
-                depth: Some(DepthState {
-                    format: TextureFormat::Depth24Plus,
-                    depth_write: false,
-                    depth_compare: CompareOp::LessEqual,
-                    ..DepthState::default()
-                }),
-                topology: PrimitiveTopology::TriangleList,
-                cull_mode: CullMode::None,
-                sample_count: active_msaa_samples,
-            })?;
+            gpu.create_render_pipeline(&fwd_trans_desc_ds)?;
+        let forward_transparent_double_sided_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "forward_plus_transparent_double_sided_cw_pipeline_3d".to_owned(),
+                ..fwd_trans_desc_ds
+            },
+        )?;
 
         // 7b. Removable CelOutline3dFeature pipeline (CullMode::Front inverted hull)
         let cel_outline = if config.enable_cel_outlines {
@@ -5042,7 +5490,7 @@ impl Renderer3d {
                     },
                 ],
             };
-            let pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            let outline_desc = RenderPipelineDesc {
                 label: "cel_outline_pipeline_3d".to_owned(),
                 shader,
                 vertex_entry: "vs_outline".to_owned(),
@@ -5062,12 +5510,21 @@ impl Renderer3d {
                 topology: PrimitiveTopology::TriangleList,
                 cull_mode: CullMode::Front,
                 sample_count: active_msaa_samples,
-            })?;
+            };
+            let pipeline = gpu.create_render_pipeline(&outline_desc)?;
+            let cw_pipeline = create_cw_pipeline(
+                gpu,
+                &RenderPipelineDesc {
+                    label: "cel_outline_cw_pipeline_3d".to_owned(),
+                    ..outline_desc
+                },
+            )?;
             Some(CelOutlineResources {
                 frame_bgl,
                 frame_bg,
                 shader,
                 pipeline,
+                cw_pipeline,
             })
         } else {
             None
@@ -5184,7 +5641,7 @@ impl Renderer3d {
                     blend: BlendMode::Opaque,
                 },
             ];
-            let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            let ssr_desc_back = RenderPipelineDesc {
                 label: "ssr_prepass_pipeline_3d".to_owned(),
                 shader: prepass_shader,
                 vertex_entry: "vs_ssr_prepass".to_owned(),
@@ -5201,26 +5658,41 @@ impl Renderer3d {
                 topology: PrimitiveTopology::TriangleList,
                 cull_mode: CullMode::Back,
                 sample_count: 1,
-            })?;
-            let prepass_double_sided_pipeline =
-                gpu.create_render_pipeline(&RenderPipelineDesc {
-                    label: "ssr_prepass_double_sided_pipeline_3d".to_owned(),
-                    shader: prepass_shader,
-                    vertex_entry: "vs_ssr_prepass".to_owned(),
-                    fragment_entry: Some("fs_ssr_prepass".to_owned()),
-                    bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
-                    vertex_buffers: vec![ssr_vtx_layout, instance_idx_layout.clone()],
-                    color_targets: ssr_targets,
-                    depth: Some(DepthState {
-                        format: TextureFormat::Depth24Plus,
-                        depth_write: true,
-                        depth_compare: CompareOp::LessEqual,
-                        ..DepthState::default()
-                    }),
-                    topology: PrimitiveTopology::TriangleList,
-                    cull_mode: CullMode::None,
-                    sample_count: 1,
-                })?;
+            };
+            let prepass_pipeline = gpu.create_render_pipeline(&ssr_desc_back)?;
+            let prepass_cw_pipeline = create_cw_pipeline(
+                gpu,
+                &RenderPipelineDesc {
+                    label: "ssr_prepass_cw_pipeline_3d".to_owned(),
+                    ..ssr_desc_back
+                },
+            )?;
+            let ssr_desc_ds = RenderPipelineDesc {
+                label: "ssr_prepass_double_sided_pipeline_3d".to_owned(),
+                shader: prepass_shader,
+                vertex_entry: "vs_ssr_prepass".to_owned(),
+                fragment_entry: Some("fs_ssr_prepass".to_owned()),
+                bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                vertex_buffers: vec![ssr_vtx_layout, instance_idx_layout.clone()],
+                color_targets: ssr_targets,
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    ..DepthState::default()
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            };
+            let prepass_double_sided_pipeline = gpu.create_render_pipeline(&ssr_desc_ds)?;
+            let prepass_double_sided_cw_pipeline = create_cw_pipeline(
+                gpu,
+                &RenderPipelineDesc {
+                    label: "ssr_prepass_double_sided_cw_pipeline_3d".to_owned(),
+                    ..ssr_desc_ds
+                },
+            )?;
             let trace_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
                 label: "ssr_trace_bgl_3d".to_owned(),
                 entries: vec![
@@ -5330,6 +5802,8 @@ impl Renderer3d {
                 prepass_shader,
                 prepass_pipeline,
                 prepass_double_sided_pipeline,
+                prepass_cw_pipeline,
+                prepass_double_sided_cw_pipeline,
                 trace_bgl,
                 trace_bg,
                 trace_shader,
@@ -5791,7 +6265,7 @@ impl Renderer3d {
                         },
                     ],
                 };
-                let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                let hiz_desc_back = RenderPipelineDesc {
                     label: "hiz_prepass_pipeline_3d".to_owned(),
                     shader: prepass_shader,
                     vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -5811,29 +6285,44 @@ impl Renderer3d {
                     topology: PrimitiveTopology::TriangleList,
                     cull_mode: CullMode::Back,
                     sample_count: 1,
-                })?;
-                let prepass_double_sided_pipeline =
-                    gpu.create_render_pipeline(&RenderPipelineDesc {
-                        label: "hiz_prepass_double_sided_pipeline_3d".to_owned(),
-                        shader: prepass_shader,
-                        vertex_entry: "vs_ssao_prepass".to_owned(),
-                        fragment_entry: Some("fs_ssao_prepass".to_owned()),
-                        bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
-                        vertex_buffers: vec![hiz_vtx_layout, instance_idx_layout],
-                        color_targets: vec![ColorTargetState {
-                            format: TextureFormat::Rgba8Unorm,
-                            blend: BlendMode::Opaque,
-                        }],
-                        depth: Some(DepthState {
-                            format: TextureFormat::Depth24Plus,
-                            depth_write: true,
-                            depth_compare: CompareOp::LessEqual,
-                            ..DepthState::default()
-                        }),
-                        topology: PrimitiveTopology::TriangleList,
-                        cull_mode: CullMode::None,
-                        sample_count: 1,
-                    })?;
+                };
+                let prepass_pipeline = gpu.create_render_pipeline(&hiz_desc_back)?;
+                let prepass_cw_pipeline = create_cw_pipeline(
+                    gpu,
+                    &RenderPipelineDesc {
+                        label: "hiz_prepass_cw_pipeline_3d".to_owned(),
+                        ..hiz_desc_back
+                    },
+                )?;
+                let hiz_desc_ds = RenderPipelineDesc {
+                    label: "hiz_prepass_double_sided_pipeline_3d".to_owned(),
+                    shader: prepass_shader,
+                    vertex_entry: "vs_ssao_prepass".to_owned(),
+                    fragment_entry: Some("fs_ssao_prepass".to_owned()),
+                    bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                    vertex_buffers: vec![hiz_vtx_layout, instance_idx_layout],
+                    color_targets: vec![ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: BlendMode::Opaque,
+                    }],
+                    depth: Some(DepthState {
+                        format: TextureFormat::Depth24Plus,
+                        depth_write: true,
+                        depth_compare: CompareOp::LessEqual,
+                        ..DepthState::default()
+                    }),
+                    topology: PrimitiveTopology::TriangleList,
+                    cull_mode: CullMode::None,
+                    sample_count: 1,
+                };
+                let prepass_double_sided_pipeline = gpu.create_render_pipeline(&hiz_desc_ds)?;
+                let prepass_double_sided_cw_pipeline = create_cw_pipeline(
+                    gpu,
+                    &RenderPipelineDesc {
+                        label: "hiz_prepass_double_sided_cw_pipeline_3d".to_owned(),
+                        ..hiz_desc_ds
+                    },
+                )?;
 
                 let build_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
                     label: "hiz_build_bgl_3d".to_owned(),
@@ -5950,6 +6439,8 @@ impl Renderer3d {
                     prepass_shader,
                     prepass_pipeline,
                     prepass_double_sided_pipeline,
+                    prepass_cw_pipeline,
+                    prepass_double_sided_cw_pipeline,
                     level_ubos,
                     build_bgl,
                     level_bgs,
@@ -6568,15 +7059,18 @@ impl Renderer3d {
             shadow_shader,
             shadow_pipeline,
             shadow_double_sided_pipeline,
+            shadow_cw_pipeline,
             spot_shadow_bgs,
             spot_shadow_shader,
             spot_shadow_pipeline,
             spot_shadow_double_sided_pipeline,
+            spot_shadow_cw_pipeline,
             point_shadow_bgl,
             point_shadow_bgs,
             point_shadow_shader,
             point_shadow_pipeline,
             point_shadow_double_sided_pipeline,
+            point_shadow_cw_pipeline,
             sky_bgl,
             sky_bg,
             sky_shader,
@@ -6586,8 +7080,12 @@ impl Renderer3d {
             forward_shader,
             forward_pipeline,
             forward_double_sided_pipeline,
+            forward_cw_pipeline,
+            forward_double_sided_cw_pipeline,
             forward_transparent_pipeline,
             forward_transparent_double_sided_pipeline,
+            forward_transparent_cw_pipeline,
+            forward_transparent_double_sided_cw_pipeline,
             ssao,
             ssr,
             cel_outline,
@@ -6723,11 +7221,31 @@ impl Renderer3d {
 
     /// Uploads a 3-map PBR texture bundle (Albedo + Tangent-Space Normal + ORM) into the
     /// renderer's [`TextureTable`] and returns its [`MaterialTexturesHandle3d`].
+    ///
+    /// Reuses the default `1×1` white texture slot (`0` extra [`TextureTable`] slots) for the
+    /// emissive channel so untextured emissive factors continue to fit all 9 standard 3-map user
+    /// sets inside the 32-slot table.
     pub fn upload_pbr_texture_set(
         &mut self,
         gpu: &mut GpuDevice,
         label: &str,
         set: &PbrTextureSet,
+    ) -> Result<MaterialTexturesHandle3d, GpuError> {
+        self.upload_pbr_texture_set_with_emissive(gpu, label, set, None)
+    }
+
+    /// Uploads a 3-map PBR texture bundle (Albedo + Tangent-Space Normal + ORM) plus an optional
+    /// sRGB RGBA8 [`EmissiveTextureMap3d`] into the renderer's [`TextureTable`] across all 3
+    /// lowerings (`NativeBindingArray`, `WebGpuBounded`, and `CompatBatched`).
+    ///
+    /// When `emissive` is `None`, reuses the default `1×1` white texture slot (`0` additional
+    /// [`TextureTable`] slots allocated).
+    pub fn upload_pbr_texture_set_with_emissive(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        set: &PbrTextureSet,
+        emissive: Option<EmissiveTextureMap3d<'_>>,
     ) -> Result<MaterialTexturesHandle3d, GpuError> {
         let (_, expected_u64) =
             engine_gpu::checked_texture_byte_size(label, set.width, set.height, 4)?;
@@ -6752,35 +7270,55 @@ impl Renderer3d {
                 });
             }
         }
+        if let Some(em) = emissive {
+            let (_, em_expected_u64) =
+                engine_gpu::checked_texture_byte_size(label, em.width, em.height, 4)?;
+            let em_expected_len =
+                usize::try_from(em_expected_u64).map_err(|_| GpuError::ArithmeticOverflow {
+                    context: "upload_pbr_texture_set_with_emissive::emissive_byte_size",
+                })?;
+            if em.rgba8.len() != em_expected_len {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "EmissiveTextureMap3d",
+                    detail: format!(
+                        "`{label}`.emissive_rgba8 expected {em_expected_len} bytes for {}x{} RGBA8, got {}",
+                        em.width,
+                        em.height,
+                        em.rgba8.len()
+                    ),
+                });
+            }
+        }
         let slot =
             u32::try_from(self.material_sets.len()).map_err(|_| GpuError::ArithmeticOverflow {
                 context: "upload_pbr_texture_set::slot",
             })?;
-        let use_mips = set.width.is_power_of_two() && set.height.is_power_of_two();
-        let upload_map = |gpu: &mut GpuDevice,
-                          suffix: &str,
-                          bytes: &[u8],
-                          filter: MipFilterMode|
+        let upload_rgba_map = |gpu: &mut GpuDevice,
+                               w: u32,
+                               h: u32,
+                               suffix: &str,
+                               bytes: &[u8],
+                               filter: MipFilterMode|
          -> Result<TextureHandle, GpuError> {
+            let use_mips = w.is_power_of_two() && h.is_power_of_two();
             let chain = if use_mips {
-                generate_rgba8_mip_chain(set.width, set.height, bytes, filter)
+                generate_rgba8_mip_chain(w, h, bytes, filter)
             } else {
-                vec![(set.width, set.height, bytes.to_vec())]
+                vec![(w, h, bytes.to_vec())]
             };
             if chain.is_empty() {
                 return Err(GpuError::InvalidDescriptor {
                     field: "PbrTextureSet",
                     detail: format!(
-                        "`{label}_{suffix}` mip chain generation rejected {}x{} dimensions",
-                        set.width, set.height
+                        "`{label}_{suffix}` mip chain generation rejected {w}x{h} dimensions",
                     ),
                 });
             }
             let mip_levels = u32::try_from(chain.len()).unwrap_or(1).max(1);
             let tex = gpu.create_texture(&TextureDesc {
                 label: format!("{label}_{suffix}"),
-                width: set.width,
-                height: set.height,
+                width: w,
+                height: h,
                 mip_levels,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
@@ -6796,9 +7334,18 @@ impl Renderer3d {
             }
             Ok(tex)
         };
-        let albedo_tex = upload_map(gpu, "albedo", &set.albedo_rgba8, MipFilterMode::SrgbColor)?;
-        let normal_tex = match upload_map(
+        let albedo_tex = upload_rgba_map(
             gpu,
+            set.width,
+            set.height,
+            "albedo",
+            &set.albedo_rgba8,
+            MipFilterMode::SrgbColor,
+        )?;
+        let normal_tex = match upload_rgba_map(
+            gpu,
+            set.width,
+            set.height,
             "normal",
             &set.normal_rgba8,
             MipFilterMode::TangentNormal,
@@ -6809,7 +7356,14 @@ impl Renderer3d {
                 return Err(err);
             }
         };
-        let orm_tex = match upload_map(gpu, "orm", &set.orm_rgba8, MipFilterMode::LinearData) {
+        let orm_tex = match upload_rgba_map(
+            gpu,
+            set.width,
+            set.height,
+            "orm",
+            &set.orm_rgba8,
+            MipFilterMode::LinearData,
+        ) {
             Ok(t) => t,
             Err(err) => {
                 let _ = gpu.destroy_texture(normal_tex);
@@ -6817,8 +7371,31 @@ impl Renderer3d {
                 return Err(err);
             }
         };
+        let emissive_tex = if let Some(em) = emissive {
+            match upload_rgba_map(
+                gpu,
+                em.width,
+                em.height,
+                "emissive",
+                em.rgba8,
+                MipFilterMode::SrgbColor,
+            ) {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    let _ = gpu.destroy_texture(orm_tex);
+                    let _ = gpu.destroy_texture(normal_tex);
+                    let _ = gpu.destroy_texture(albedo_tex);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
 
         let destroy_all_tex = |gpu: &mut GpuDevice| {
+            if let Some(etex) = emissive_tex {
+                let _ = gpu.destroy_texture(etex);
+            }
             let _ = gpu.destroy_texture(orm_tex);
             let _ = gpu.destroy_texture(normal_tex);
             let _ = gpu.destroy_texture(albedo_tex);
@@ -6848,6 +7425,20 @@ impl Renderer3d {
                 return Err(err);
             }
         };
+        let (emissive_slot, owns_emissive_slot) = if let Some(etex) = emissive_tex {
+            match self.texture_table.insert(gpu, etex) {
+                Ok(s) => (s, true),
+                Err(err) => {
+                    let _ = self.texture_table.remove(gpu, orm_slot);
+                    let _ = self.texture_table.remove(gpu, normal_slot);
+                    let _ = self.texture_table.remove(gpu, albedo_slot);
+                    destroy_all_tex(gpu);
+                    return Err(err);
+                }
+            }
+        } else {
+            (self.material_sets[0].albedo_slot, false)
+        };
 
         let bounded_bg = if let Some(bgl) = self.material_bounded_bgl {
             match gpu.create_bind_group(&BindGroupDesc {
@@ -6876,10 +7467,19 @@ impl Renderer3d {
                         binding: 3,
                         resource: BindingResource::Sampler(self.texture_table.default_sampler()),
                     },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(
+                            self.texture_table.texture_or_error(emissive_slot),
+                        ),
+                    },
                 ],
             }) {
                 Ok(bg) => Some(bg),
                 Err(err) => {
+                    if owns_emissive_slot {
+                        let _ = self.texture_table.remove(gpu, emissive_slot);
+                    }
                     let _ = self.texture_table.remove(gpu, orm_slot);
                     let _ = self.texture_table.remove(gpu, normal_slot);
                     let _ = self.texture_table.remove(gpu, albedo_slot);
@@ -6894,13 +7494,175 @@ impl Renderer3d {
         self.owned_textures.push(albedo_tex);
         self.owned_textures.push(normal_tex);
         self.owned_textures.push(orm_tex);
+        if let Some(etex) = emissive_tex {
+            self.owned_textures.push(etex);
+        }
         self.material_sets.push(MaterialTextureSetEntry {
             albedo_slot,
             normal_slot,
             orm_slot,
+            emissive_slot,
             bounded_bg,
         });
         Ok(MaterialTexturesHandle3d(slot))
+    }
+
+    /// Uploads a standalone sRGB RGBA8 [`EmissiveTextureMap3d`] while reusing the default `1×1`
+    /// white Albedo, flat Normal, and white ORM slots (consuming only `1` [`TextureTable`] slot).
+    pub fn upload_emissive_texture_set(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        emissive: EmissiveTextureMap3d<'_>,
+    ) -> Result<MaterialTexturesHandle3d, GpuError> {
+        let (_, expected_u64) =
+            engine_gpu::checked_texture_byte_size(label, emissive.width, emissive.height, 4)?;
+        let expected_len =
+            usize::try_from(expected_u64).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "upload_emissive_texture_set::byte_size",
+            })?;
+        if emissive.rgba8.len() != expected_len {
+            return Err(GpuError::InvalidDescriptor {
+                field: "EmissiveTextureMap3d",
+                detail: format!(
+                    "`{label}`.emissive_rgba8 expected {expected_len} bytes for {}x{} RGBA8, got {}",
+                    emissive.width,
+                    emissive.height,
+                    emissive.rgba8.len()
+                ),
+            });
+        }
+        let slot =
+            u32::try_from(self.material_sets.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "upload_emissive_texture_set::slot",
+            })?;
+        let use_mips = emissive.width.is_power_of_two() && emissive.height.is_power_of_two();
+        let chain = if use_mips {
+            generate_rgba8_mip_chain(
+                emissive.width,
+                emissive.height,
+                emissive.rgba8,
+                MipFilterMode::SrgbColor,
+            )
+        } else {
+            vec![(emissive.width, emissive.height, emissive.rgba8.to_vec())]
+        };
+        if chain.is_empty() {
+            return Err(GpuError::InvalidDescriptor {
+                field: "EmissiveTextureMap3d",
+                detail: format!(
+                    "`{label}_emissive` mip chain generation rejected {}x{} dimensions",
+                    emissive.width, emissive.height
+                ),
+            });
+        }
+        let mip_levels = u32::try_from(chain.len()).unwrap_or(1).max(1);
+        let emissive_tex = gpu.create_texture(&TextureDesc {
+            label: format!("{label}_emissive"),
+            width: emissive.width,
+            height: emissive.height,
+            mip_levels,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        for (lvl, (_, _, mip_bytes)) in chain.iter().enumerate() {
+            if let Err(err) =
+                gpu.write_texture_2d_mip(emissive_tex, u32::try_from(lvl).unwrap_or(0), mip_bytes)
+            {
+                let _ = gpu.destroy_texture(emissive_tex);
+                return Err(err);
+            }
+        }
+        let emissive_slot = match self.texture_table.insert(gpu, emissive_tex) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = gpu.destroy_texture(emissive_tex);
+                return Err(err);
+            }
+        };
+        let def = &self.material_sets[0];
+        let albedo_slot = def.albedo_slot;
+        let normal_slot = def.normal_slot;
+        let orm_slot = def.orm_slot;
+        let bounded_bg = if let Some(bgl) = self.material_bounded_bgl {
+            match gpu.create_bind_group(&BindGroupDesc {
+                label: format!("{label}_emissive_only_bounded_mat_bg"),
+                layout: bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(
+                            self.texture_table.texture_or_error(albedo_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(
+                            self.texture_table.texture_or_error(normal_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(
+                            self.texture_table.texture_or_error(orm_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(self.texture_table.default_sampler()),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(
+                            self.texture_table.texture_or_error(emissive_slot),
+                        ),
+                    },
+                ],
+            }) {
+                Ok(bg) => Some(bg),
+                Err(err) => {
+                    let _ = self.texture_table.remove(gpu, emissive_slot);
+                    let _ = gpu.destroy_texture(emissive_tex);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        self.owned_textures.push(emissive_tex);
+        self.material_sets.push(MaterialTextureSetEntry {
+            albedo_slot,
+            normal_slot,
+            orm_slot,
+            emissive_slot,
+            bounded_bg,
+        });
+        Ok(MaterialTexturesHandle3d(slot))
+    }
+
+    /// Uploads all embedded textures (Albedo/Normal/ORM + optional `emissiveTexture`, or
+    /// standalone `emissiveTexture`) bound to `asset.primitives[prim_index]`.
+    ///
+    /// Returns `Ok(None)` if the primitive references no embedded textures.
+    pub fn upload_glb_primitive_textures(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        asset: &GlbAsset3d,
+        prim_index: usize,
+    ) -> Result<Option<MaterialTexturesHandle3d>, GpuError> {
+        let pbr = asset.build_pbr_texture_set(prim_index);
+        let emi = asset
+            .build_emissive_image(prim_index)
+            .map(EmissiveTextureMap3d::from);
+        match (pbr, emi) {
+            (Some(set), em) => Ok(Some(
+                self.upload_pbr_texture_set_with_emissive(gpu, label, &set, em)?,
+            )),
+            (None, Some(em)) => Ok(Some(self.upload_emissive_texture_set(gpu, label, em)?)),
+            (None, None) => Ok(None),
+        }
     }
 
     /// Returns the active render target dimensions `(width, height)` in physical pixels.
@@ -8097,6 +8859,9 @@ impl Renderer3d {
             for idx in skip.into_iter().rev() {
                 if idx < probe_scene.items.len() {
                     probe_scene.items.remove(idx);
+                    if idx < probe_scene.item_transforms.len() {
+                        probe_scene.item_transforms.remove(idx);
+                    }
                 }
             }
         }
@@ -8416,7 +9181,7 @@ impl Renderer3d {
                 },
             ],
         };
-        let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let decal_desc_back = RenderPipelineDesc {
             label: "decal_prepass_pipeline_3d".to_owned(),
             shader: prepass_shader,
             vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -8436,8 +9201,16 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: 1,
-        })?;
-        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        };
+        let prepass_pipeline = gpu.create_render_pipeline(&decal_desc_back)?;
+        let prepass_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "decal_prepass_cw_pipeline_3d".to_owned(),
+                ..decal_desc_back
+            },
+        )?;
+        let decal_desc_ds = RenderPipelineDesc {
             label: "decal_prepass_double_sided_pipeline_3d".to_owned(),
             shader: prepass_shader,
             vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -8457,7 +9230,15 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,
             sample_count: 1,
-        })?;
+        };
+        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&decal_desc_ds)?;
+        let prepass_double_sided_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "decal_prepass_double_sided_cw_pipeline_3d".to_owned(),
+                ..decal_desc_ds
+            },
+        )?;
 
         let nearest_sampler = gpu.create_sampler(&SamplerDesc {
             label: "decal_nearest_sampler_3d".to_owned(),
@@ -8661,6 +9442,8 @@ impl Renderer3d {
             prepass_shader,
             prepass_pipeline,
             prepass_double_sided_pipeline,
+            prepass_cw_pipeline,
+            prepass_double_sided_cw_pipeline,
             nearest_sampler,
             cube_vtx_buf,
             cube_idx_buf,
@@ -8791,7 +9574,7 @@ impl Renderer3d {
                 },
             ],
         };
-        let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let water_desc_back = RenderPipelineDesc {
             label: "water3d_prepass_pipeline_3d".to_owned(),
             shader: prepass_shader,
             vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -8811,8 +9594,16 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: 1,
-        })?;
-        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        };
+        let prepass_pipeline = gpu.create_render_pipeline(&water_desc_back)?;
+        let prepass_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "water3d_prepass_cw_pipeline_3d".to_owned(),
+                ..water_desc_back
+            },
+        )?;
+        let water_desc_ds = RenderPipelineDesc {
             label: "water3d_prepass_double_sided_pipeline_3d".to_owned(),
             shader: prepass_shader,
             vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -8832,7 +9623,15 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,
             sample_count: 1,
-        })?;
+        };
+        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&water_desc_ds)?;
+        let prepass_double_sided_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "water3d_prepass_double_sided_cw_pipeline_3d".to_owned(),
+                ..water_desc_ds
+            },
+        )?;
 
         let nearest_sampler = gpu.create_sampler(&SamplerDesc {
             label: "water3d_nearest_sampler_3d".to_owned(),
@@ -9000,6 +9799,8 @@ impl Renderer3d {
             prepass_shader,
             prepass_pipeline,
             prepass_double_sided_pipeline,
+            prepass_cw_pipeline,
+            prepass_double_sided_cw_pipeline,
             nearest_sampler,
             grid_vtx_buf,
             grid_idx_buf,
@@ -9135,7 +9936,7 @@ impl Renderer3d {
                 },
             ],
         };
-        let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let vol_desc_back = RenderPipelineDesc {
             label: "volumetric_prepass_pipeline_3d".to_owned(),
             shader: prepass_shader,
             vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -9155,8 +9956,16 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: 1,
-        })?;
-        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        };
+        let prepass_pipeline = gpu.create_render_pipeline(&vol_desc_back)?;
+        let prepass_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "volumetric_prepass_cw_pipeline_3d".to_owned(),
+                ..vol_desc_back
+            },
+        )?;
+        let vol_desc_ds = RenderPipelineDesc {
             label: "volumetric_prepass_ds_pipeline_3d".to_owned(),
             shader: prepass_shader,
             vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -9176,7 +9985,15 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,
             sample_count: 1,
-        })?;
+        };
+        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&vol_desc_ds)?;
+        let prepass_double_sided_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "volumetric_prepass_ds_cw_pipeline_3d".to_owned(),
+                ..vol_desc_ds
+            },
+        )?;
         let nearest_sampler = gpu.create_sampler(&SamplerDesc {
             label: "volumetric_nearest_sampler_3d".to_owned(),
             mag_filter: FilterMode::Nearest,
@@ -9393,6 +10210,8 @@ impl Renderer3d {
             prepass_shader,
             prepass_pipeline,
             prepass_double_sided_pipeline,
+            prepass_cw_pipeline,
+            prepass_double_sided_cw_pipeline,
             nearest_sampler,
             raymarch_ubo,
             raymarch_bgl,
@@ -9528,7 +10347,7 @@ impl Renderer3d {
                 },
             ],
         };
-        let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let dof_desc_back = RenderPipelineDesc {
             label: "dof_prepass_pipeline_3d".to_owned(),
             shader: prepass_shader,
             vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -9548,8 +10367,16 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: 1,
-        })?;
-        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        };
+        let prepass_pipeline = gpu.create_render_pipeline(&dof_desc_back)?;
+        let prepass_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "dof_prepass_cw_pipeline_3d".to_owned(),
+                ..dof_desc_back
+            },
+        )?;
+        let dof_desc_ds = RenderPipelineDesc {
             label: "dof_prepass_ds_pipeline_3d".to_owned(),
             shader: prepass_shader,
             vertex_entry: "vs_ssao_prepass".to_owned(),
@@ -9569,7 +10396,15 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,
             sample_count: 1,
-        })?;
+        };
+        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&dof_desc_ds)?;
+        let prepass_double_sided_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "dof_prepass_ds_cw_pipeline_3d".to_owned(),
+                ..dof_desc_ds
+            },
+        )?;
         let nearest_sampler = gpu.create_sampler(&SamplerDesc {
             label: "dof_nearest_sampler_3d".to_owned(),
             mag_filter: FilterMode::Nearest,
@@ -9679,6 +10514,8 @@ impl Renderer3d {
             prepass_shader,
             prepass_pipeline,
             prepass_double_sided_pipeline,
+            prepass_cw_pipeline,
+            prepass_double_sided_cw_pipeline,
             nearest_sampler,
             dof_ubo,
             dof_bgl,
@@ -9961,7 +10798,7 @@ impl Renderer3d {
                 },
             ],
         };
-        let id_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+        let id_desc_back = RenderPipelineDesc {
             label: "object_id_pipeline_3d".to_owned(),
             shader: id_shader,
             vertex_entry: "vs_object_id".to_owned(),
@@ -9981,7 +10818,15 @@ impl Renderer3d {
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
             sample_count: 1,
-        })?;
+        };
+        let id_pipeline = gpu.create_render_pipeline(&id_desc_back)?;
+        let id_cw_pipeline = create_cw_pipeline(
+            gpu,
+            &RenderPipelineDesc {
+                label: "object_id_cw_pipeline_3d".to_owned(),
+                ..id_desc_back
+            },
+        )?;
         let id_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
             label: "object_id_ds_pipeline_3d".to_owned(),
             shader: id_shader,
@@ -10110,6 +10955,7 @@ impl Renderer3d {
             id_shader,
             id_pipeline,
             id_double_sided_pipeline,
+            id_cw_pipeline,
             outline_bgl,
             outline_bg,
             outline_shader,
@@ -10178,6 +11024,7 @@ impl Renderer3d {
         let active_item_count = scene.items.len().min(max_objs);
         let mut object_table = ObjectTable3d::default();
         let mut regular_instances = Vec::with_capacity(active_item_count);
+        let mut item_mirrored = Vec::with_capacity(active_item_count);
         for (i, item) in scene.items[..active_item_count].iter().enumerate() {
             let _mesh = self
                 .meshes
@@ -10186,11 +11033,8 @@ impl Renderer3d {
                     field: "DrawItem3d.mesh",
                     detail: format!("unknown MeshHandle3d({})", item.mesh.0),
                 })?;
-            let model = scene.camera.model_matrix_camera_relative(
-                item.position_world,
-                item.rotation_y_radians,
-                item.scale,
-            );
+            let model = scene.item_model_matrix_camera_relative(i);
+            item_mirrored.push(is_model_mirrored_3d(model));
             object_table.items[i] = self.pack_object_uniform(
                 model,
                 item.material,
@@ -10213,6 +11057,7 @@ impl Renderer3d {
         struct PickBatch {
             mesh_index: usize,
             double_sided: bool,
+            mirrored: bool,
             visible_slice: engine_gpu::RingSlice,
             visible_count: u32,
         }
@@ -10240,13 +11085,10 @@ impl Renderer3d {
             next_obj_slot += 1;
 
             let batch_idx_u32 = u32::try_from(batch_idx).unwrap_or(0);
-            let mut visible_records = Vec::with_capacity(batch.instances.len());
+            let mut visible_ccw = Vec::with_capacity(batch.instances.len());
+            let mut visible_cw = Vec::new();
             for (inst_idx, inst) in batch.instances.iter().enumerate() {
-                let model = scene.camera.model_matrix_camera_relative(
-                    inst.position_world,
-                    inst.rotation_y_radians,
-                    inst.scale,
-                );
+                let model = scene.batch_instance_model_matrix_camera_relative(batch_idx, inst_idx);
                 let sphere = world_bounding_sphere_from_model(
                     mesh.local_bound_center,
                     mesh.local_bound_radius,
@@ -10258,24 +11100,43 @@ impl Renderer3d {
                     let inst_sel = scene
                         .selection
                         .is_instance_selected(batch_idx_u32, inst_idx_u32);
-                    visible_records.push(InstanceGpu3d::batched_with_pick_id_and_selection(
+                    let rec = InstanceGpu3d::batched_with_pick_id_and_selection(
                         obj_slot_u32,
                         batch_idx_u32,
                         inst_idx_u32,
                         model,
                         inst.tint,
                         inst_sel,
-                    ));
+                    );
+                    if !batch.material.double_sided && is_model_mirrored_3d(model) {
+                        visible_cw.push(rec);
+                    } else {
+                        visible_ccw.push(rec);
+                    }
                 }
             }
-            if !visible_records.is_empty() {
-                let visible_count = u32::try_from(visible_records.len()).unwrap_or(0);
+            if !visible_ccw.is_empty() {
+                let visible_count = u32::try_from(visible_ccw.len()).unwrap_or(0);
                 let visible_slice = self
                     .instance_ring
-                    .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?;
+                    .write_bytes(gpu, bytemuck::cast_slice(&visible_ccw))?;
                 pick_batches.push(PickBatch {
                     mesh_index,
                     double_sided: batch.material.double_sided,
+                    mirrored: false,
+                    visible_slice,
+                    visible_count,
+                });
+            }
+            if !visible_cw.is_empty() {
+                let visible_count = u32::try_from(visible_cw.len()).unwrap_or(0);
+                let visible_slice = self
+                    .instance_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&visible_cw))?;
+                pick_batches.push(PickBatch {
+                    mesh_index,
+                    double_sided: batch.material.double_sided,
+                    mirrored: true,
                     visible_slice,
                     visible_count,
                 });
@@ -10379,7 +11240,7 @@ impl Renderer3d {
         )?;
 
         let id_u = scene.selection.to_id_pass_uniform();
-        let (object_id_tex, object_id_depth_tex, id_pass_bg, id_pipe, id_ds_pipe) = {
+        let (object_id_tex, object_id_depth_tex, id_pass_bg, id_pipe, id_ds_pipe, id_cw_pipe) = {
             let sel = self
                 .selection_id
                 .as_ref()
@@ -10394,6 +11255,7 @@ impl Renderer3d {
                 sel.id_pass_bg,
                 sel.id_pipeline,
                 sel.id_double_sided_pipeline,
+                sel.id_cw_pipeline,
             )
         };
 
@@ -10407,15 +11269,22 @@ impl Renderer3d {
             depth_attachment: Some(DepthAttachment::clear(object_id_depth_tex, 1.0)),
         };
         enc.render_pass(gpu, None, &id_desc, |pass| {
-            let mut cur_ds = false;
-            pass.set_pipeline(id_pipe)?;
+            let mut active_pipe = id_pipe;
+            pass.set_pipeline(active_pipe)?;
             pass.set_bind_group(0, id_pass_bg)?;
             pass.set_bind_group(1, self.object_bg)?;
             if let Some(ring_slice) = instance_slice {
                 for (i, item) in scene.items[..active_item_count].iter().enumerate() {
-                    if item.material.double_sided != cur_ds {
-                        cur_ds = item.material.double_sided;
-                        pass.set_pipeline(if cur_ds { id_ds_pipe } else { id_pipe })?;
+                    let target_pipe = select_3way_cull_pipeline(
+                        id_pipe,
+                        id_ds_pipe,
+                        id_cw_pipe,
+                        item.material.double_sided,
+                        item_mirrored[i],
+                    );
+                    if target_pipe != active_pipe {
+                        active_pipe = target_pipe;
+                        pass.set_pipeline(target_pipe)?;
                     }
                     let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
                     let inst_off = ring_slice
@@ -10440,9 +11309,16 @@ impl Renderer3d {
                 }
             }
             for pb in &pick_batches {
-                if pb.double_sided != cur_ds {
-                    cur_ds = pb.double_sided;
-                    pass.set_pipeline(if cur_ds { id_ds_pipe } else { id_pipe })?;
+                let target_pipe = select_3way_cull_pipeline(
+                    id_pipe,
+                    id_ds_pipe,
+                    id_cw_pipe,
+                    pb.double_sided,
+                    pb.mirrored,
+                );
+                if target_pipe != active_pipe {
+                    active_pipe = target_pipe;
+                    pass.set_pipeline(target_pipe)?;
                 }
                 let mesh = &self.meshes[pb.mesh_index];
                 pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -10465,9 +11341,10 @@ impl Renderer3d {
                         continue;
                     }
                     let ds = dplan.mat_double_sided[m_idx];
-                    if ds != cur_ds {
-                        cur_ds = ds;
-                        pass.set_pipeline(if cur_ds { id_ds_pipe } else { id_pipe })?;
+                    let target_pipe = if ds { id_ds_pipe } else { id_pipe };
+                    if target_pipe != active_pipe {
+                        active_pipe = target_pipe;
+                        pass.set_pipeline(target_pipe)?;
                     }
                     let mesh_idx = if bucket.lod == 0 {
                         dplan.mat_lod0_mesh[m_idx]
@@ -10824,6 +11701,10 @@ impl Renderer3d {
             .texture_table
             .resolve_or_error(mat_set.orm_slot)
             .shader_index;
+        let emi_idx = self
+            .texture_table
+            .resolve_or_error(mat_set.emissive_slot)
+            .shader_index;
         let cutoff_u32 = match mat.alpha_mode {
             AlphaMode3d::Mask { cutoff } => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -10832,6 +11713,7 @@ impl Renderer3d {
             }
             _ => 0,
         };
+        let packed_cutoff_emissive = (cutoff_u32 & 0xFFFF) | ((emi_idx & 0xFFFF) << 16);
         let tri_scale = mat.triplanar_scale.max(0.0);
         let tri_phase = if tri_scale > 0.0 {
             let s64 = f64::from(tri_scale);
@@ -10867,7 +11749,7 @@ impl Renderer3d {
                 mat.outline_color[2],
                 mat.opacity.clamp(0.0, 1.0),
             ],
-            texture_slots: [alb_idx, nrm_idx, orm_idx, cutoff_u32],
+            texture_slots: [alb_idx, nrm_idx, orm_idx, packed_cutoff_emissive],
             uv_normal_params: [
                 mat.uv_scale.max(0.01),
                 mat.normal_strength.max(0.0),
@@ -11053,6 +11935,7 @@ impl Renderer3d {
         let mut object_table = ObjectTable3d::default();
         let mut cull_objects = CullObjectTable3d::default();
         let mut regular_instances = Vec::with_capacity(active_item_count);
+        let mut item_mirrored = Vec::with_capacity(active_item_count);
         for (i, item) in scene.items[..active_item_count].iter().enumerate() {
             let mesh = self
                 .meshes
@@ -11061,11 +11944,8 @@ impl Renderer3d {
                     field: "DrawItem3d.mesh",
                     detail: format!("unknown MeshHandle3d({})", item.mesh.0),
                 })?;
-            let model: Mat4 = scene.camera.model_matrix_camera_relative(
-                item.position_world,
-                item.rotation_y_radians,
-                item.scale,
-            );
+            let model: Mat4 = scene.item_model_matrix_camera_relative(i);
+            item_mirrored.push(is_model_mirrored_3d(model));
             cull_objects.items[i] = CullObjectGpu3d {
                 sphere_center_radius: world_bounding_sphere_from_model(
                     mesh.local_bound_center,
@@ -11090,6 +11970,7 @@ impl Renderer3d {
         struct PreparedInstancedBatch {
             mesh_index: usize,
             material: Material3d,
+            mirrored: bool,
             casts_shadow: bool,
             shadow_slice: Option<engine_gpu::RingSlice>,
             shadow_count: u32,
@@ -11133,19 +12014,18 @@ impl Renderer3d {
 
             let batch_idx_u32 = u32::try_from(batch_idx).unwrap_or(0);
             let is_transparent = matches!(batch.material.alpha_mode, AlphaMode3d::Blend);
-            let mut shadow_records: Vec<InstanceGpu3d> = if batch.casts_shadow {
+            let mut shadow_ccw: Vec<InstanceGpu3d> = if batch.casts_shadow {
                 Vec::with_capacity(batch.instances.len())
             } else {
                 Vec::new()
             };
-            let mut visible_with_dist: Vec<(InstanceGpu3d, f32)> =
+            let mut shadow_cw: Vec<InstanceGpu3d> = Vec::new();
+            let mut visible_ccw_with_dist: Vec<(InstanceGpu3d, f32)> =
                 Vec::with_capacity(batch.instances.len());
+            let mut visible_cw_with_dist: Vec<(InstanceGpu3d, f32)> = Vec::new();
             for (inst_idx, inst) in batch.instances.iter().enumerate() {
-                let model = scene.camera.model_matrix_camera_relative(
-                    inst.position_world,
-                    inst.rotation_y_radians,
-                    inst.scale,
-                );
+                let model = scene.batch_instance_model_matrix_camera_relative(batch_idx, inst_idx);
+                let mirrored = is_model_mirrored_3d(model);
                 let inst_idx_u32 = u32::try_from(inst_idx).unwrap_or(0);
                 let inst_sel = scene
                     .selection
@@ -11159,7 +12039,11 @@ impl Renderer3d {
                     inst_sel,
                 );
                 if batch.casts_shadow {
-                    shadow_records.push(rec);
+                    if mirrored {
+                        shadow_cw.push(rec);
+                    } else {
+                        shadow_ccw.push(rec);
+                    }
                 }
                 let sphere = world_bounding_sphere_from_model(
                     mesh.local_bound_center,
@@ -11176,58 +12060,71 @@ impl Renderer3d {
                     } else {
                         0.0
                     };
-                    visible_with_dist.push((rec, dist_sq));
+                    if mirrored {
+                        visible_cw_with_dist.push((rec, dist_sq));
+                    } else {
+                        visible_ccw_with_dist.push((rec, dist_sq));
+                    }
                 } else {
                     instanced_instances_culled = instanced_instances_culled.saturating_add(1);
                 }
             }
 
-            if is_transparent && visible_with_dist.len() > 1 {
-                visible_with_dist.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (mirrored, mut vis_dist, shd_recs) in [
+                (false, visible_ccw_with_dist, shadow_ccw),
+                (true, visible_cw_with_dist, shadow_cw),
+            ] {
+                if vis_dist.is_empty() && shd_recs.is_empty() {
+                    continue;
+                }
+                if is_transparent && vis_dist.len() > 1 {
+                    vis_dist.sort_by(|a, b| b.1.total_cmp(&a.1));
+                }
+                let visible_records: Vec<InstanceGpu3d> =
+                    vis_dist.into_iter().map(|(r, _)| r).collect();
+                let visible_count = u32::try_from(visible_records.len()).unwrap_or(0);
+                let shadow_count = u32::try_from(shd_recs.len()).unwrap_or(0);
+
+                let (visible_slice, shadow_slice) = if batch.casts_shadow
+                    && !is_transparent
+                    && shd_recs.len() == visible_records.len()
+                    && !visible_records.is_empty()
+                {
+                    let shared = self
+                        .instance_ring
+                        .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?;
+                    (Some(shared), Some(shared))
+                } else {
+                    let vis = if !visible_records.is_empty() {
+                        Some(
+                            self.instance_ring
+                                .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let shd = if batch.casts_shadow && !shd_recs.is_empty() {
+                        Some(
+                            self.instance_ring
+                                .write_bytes(gpu, bytemuck::cast_slice(&shd_recs))?,
+                        )
+                    } else {
+                        None
+                    };
+                    (vis, shd)
+                };
+
+                prepared_batches.push(PreparedInstancedBatch {
+                    mesh_index,
+                    material: batch.material,
+                    mirrored,
+                    casts_shadow: batch.casts_shadow,
+                    shadow_slice,
+                    shadow_count,
+                    visible_slice,
+                    visible_count,
+                });
             }
-            let visible_records: Vec<InstanceGpu3d> =
-                visible_with_dist.into_iter().map(|(r, _)| r).collect();
-            let visible_count = u32::try_from(visible_records.len()).unwrap_or(0);
-            let shadow_count = u32::try_from(shadow_records.len()).unwrap_or(0);
-
-            let (visible_slice, shadow_slice) = if batch.casts_shadow
-                && !is_transparent
-                && shadow_records.len() == visible_records.len()
-                && !visible_records.is_empty()
-            {
-                let shared = self
-                    .instance_ring
-                    .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?;
-                (Some(shared), Some(shared))
-            } else {
-                let vis = if !visible_records.is_empty() {
-                    Some(
-                        self.instance_ring
-                            .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?,
-                    )
-                } else {
-                    None
-                };
-                let shd = if batch.casts_shadow && !shadow_records.is_empty() {
-                    Some(
-                        self.instance_ring
-                            .write_bytes(gpu, bytemuck::cast_slice(&shadow_records))?,
-                    )
-                } else {
-                    None
-                };
-                (vis, shd)
-            };
-
-            prepared_batches.push(PreparedInstancedBatch {
-                mesh_index,
-                material: batch.material,
-                casts_shadow: batch.casts_shadow,
-                shadow_slice,
-                shadow_count,
-                visible_slice,
-                visible_count,
-            });
         }
 
         // 2a. Optional solver-independent hardware-instanced 3D destruction debris batches
@@ -11970,8 +12867,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(self.shadow_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &shadow_desc, |pass| {
-                let mut shadow_is_ds = false;
-                pass.set_pipeline(self.shadow_pipeline)?;
+                let mut active_pipe = self.shadow_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 for (cascade_idx, cascade_bg) in self.shadow_bgs.into_iter().enumerate() {
                     let col_u = u32::try_from(cascade_idx & 1).unwrap_or(0);
@@ -11988,13 +12885,16 @@ impl Renderer3d {
                             if !item.casts_shadow {
                                 continue;
                             }
-                            if item.material.double_sided != shadow_is_ds {
-                                shadow_is_ds = item.material.double_sided;
-                                pass.set_pipeline(if shadow_is_ds {
-                                    self.shadow_double_sided_pipeline
-                                } else {
-                                    self.shadow_pipeline
-                                })?;
+                            let target_pipe = select_3way_cull_pipeline(
+                                self.shadow_pipeline,
+                                self.shadow_double_sided_pipeline,
+                                self.shadow_cw_pipeline,
+                                item.material.double_sided,
+                                item_mirrored[i],
+                            );
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
                             }
                             let mesh = self
                                 .meshes
@@ -12030,13 +12930,16 @@ impl Renderer3d {
                             continue;
                         }
                         if let Some(slice) = batch.shadow_slice {
-                            if batch.material.double_sided != shadow_is_ds {
-                                shadow_is_ds = batch.material.double_sided;
-                                pass.set_pipeline(if shadow_is_ds {
-                                    self.shadow_double_sided_pipeline
-                                } else {
-                                    self.shadow_pipeline
-                                })?;
+                            let target_pipe = select_3way_cull_pipeline(
+                                self.shadow_pipeline,
+                                self.shadow_double_sided_pipeline,
+                                self.shadow_cw_pipeline,
+                                batch.material.double_sided,
+                                batch.mirrored,
+                            );
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
                             }
                             let mesh = &self.meshes[batch.mesh_index];
                             pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -12063,13 +12966,14 @@ impl Renderer3d {
                                 continue;
                             }
                             let mat = dplan.mat_materials[m_idx];
-                            if mat.double_sided != shadow_is_ds {
-                                shadow_is_ds = mat.double_sided;
-                                pass.set_pipeline(if shadow_is_ds {
-                                    self.shadow_double_sided_pipeline
-                                } else {
-                                    self.shadow_pipeline
-                                })?;
+                            let target_pipe = if mat.double_sided {
+                                self.shadow_double_sided_pipeline
+                            } else {
+                                self.shadow_pipeline
+                            };
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
                             }
                             let mesh_idx = if bucket.lod == 0 {
                                 dplan.mat_lod0_mesh[m_idx]
@@ -12116,8 +13020,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(self.spot_shadow_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &spot_shadow_desc, |pass| {
-                let mut sp_is_ds = false;
-                pass.set_pipeline(self.spot_shadow_pipeline)?;
+                let mut active_pipe = self.spot_shadow_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 for (slot_idx, &slot_bg) in self.spot_shadow_bgs[..active_slots].iter().enumerate()
                 {
@@ -12137,13 +13041,16 @@ impl Renderer3d {
                             {
                                 continue;
                             }
-                            if item.material.double_sided != sp_is_ds {
-                                sp_is_ds = item.material.double_sided;
-                                pass.set_pipeline(if sp_is_ds {
-                                    self.spot_shadow_double_sided_pipeline
-                                } else {
-                                    self.spot_shadow_pipeline
-                                })?;
+                            let target_pipe = select_3way_cull_pipeline(
+                                self.spot_shadow_pipeline,
+                                self.spot_shadow_double_sided_pipeline,
+                                self.spot_shadow_cw_pipeline,
+                                item.material.double_sided,
+                                item_mirrored[i],
+                            );
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
                             }
                             let mesh = self
                                 .meshes
@@ -12181,13 +13088,16 @@ impl Renderer3d {
                             continue;
                         }
                         if let Some(slice) = batch.shadow_slice {
-                            if batch.material.double_sided != sp_is_ds {
-                                sp_is_ds = batch.material.double_sided;
-                                pass.set_pipeline(if sp_is_ds {
-                                    self.spot_shadow_double_sided_pipeline
-                                } else {
-                                    self.spot_shadow_pipeline
-                                })?;
+                            let target_pipe = select_3way_cull_pipeline(
+                                self.spot_shadow_pipeline,
+                                self.spot_shadow_double_sided_pipeline,
+                                self.spot_shadow_cw_pipeline,
+                                batch.material.double_sided,
+                                batch.mirrored,
+                            );
+                            if target_pipe != active_pipe {
+                                active_pipe = target_pipe;
+                                pass.set_pipeline(target_pipe)?;
                             }
                             let mesh = &self.meshes[batch.mesh_index];
                             pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -12219,8 +13129,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(self.point_shadow_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &point_shadow_desc, |pass| {
-                let mut pt_is_ds = false;
-                pass.set_pipeline(self.point_shadow_pipeline)?;
+                let mut active_pipe = self.point_shadow_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 for slot_idx in 0..active_slots {
                     for face_idx in 0..6usize {
@@ -12241,13 +13151,16 @@ impl Renderer3d {
                                 {
                                     continue;
                                 }
-                                if item.material.double_sided != pt_is_ds {
-                                    pt_is_ds = item.material.double_sided;
-                                    pass.set_pipeline(if pt_is_ds {
-                                        self.point_shadow_double_sided_pipeline
-                                    } else {
-                                        self.point_shadow_pipeline
-                                    })?;
+                                let target_pipe = select_3way_cull_pipeline(
+                                    self.point_shadow_pipeline,
+                                    self.point_shadow_double_sided_pipeline,
+                                    self.point_shadow_cw_pipeline,
+                                    item.material.double_sided,
+                                    item_mirrored[i],
+                                );
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
                                 }
                                 let mesh = self
                                     .meshes
@@ -12285,13 +13198,16 @@ impl Renderer3d {
                                 continue;
                             }
                             if let Some(slice) = batch.shadow_slice {
-                                if batch.material.double_sided != pt_is_ds {
-                                    pt_is_ds = batch.material.double_sided;
-                                    pass.set_pipeline(if pt_is_ds {
-                                        self.point_shadow_double_sided_pipeline
-                                    } else {
-                                        self.point_shadow_pipeline
-                                    })?;
+                                let target_pipe = select_3way_cull_pipeline(
+                                    self.point_shadow_pipeline,
+                                    self.point_shadow_double_sided_pipeline,
+                                    self.point_shadow_cw_pipeline,
+                                    batch.material.double_sided,
+                                    batch.mirrored,
+                                );
+                                if target_pipe != active_pipe {
+                                    active_pipe = target_pipe;
+                                    pass.set_pipeline(target_pipe)?;
                                 }
                                 let mesh = &self.meshes[batch.mesh_index];
                                 pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -12338,8 +13254,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(hiz.prepass_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &hiz_prepass_desc, |pass| {
-                let mut hiz_is_ds = false;
-                pass.set_pipeline(hiz.prepass_pipeline)?;
+                let mut active_pipe = hiz.prepass_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, hiz.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
@@ -12353,13 +13269,17 @@ impl Renderer3d {
                         if !frustum_planes.sphere_visible([sph[0], sph[1], sph[2]], sph[3]) {
                             continue;
                         }
-                        if item.material.double_sided != hiz_is_ds {
-                            hiz_is_ds = item.material.double_sided;
-                            pass.set_pipeline(if hiz_is_ds {
-                                hiz.prepass_double_sided_pipeline
-                            } else {
-                                hiz.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            hiz.prepass_pipeline,
+                            hiz.prepass_double_sided_pipeline,
+                            hiz.prepass_cw_pipeline,
+                            hiz.prepass_double_sided_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = self
                             .meshes
@@ -12393,13 +13313,17 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
-                        if batch.material.double_sided != hiz_is_ds {
-                            hiz_is_ds = batch.material.double_sided;
-                            pass.set_pipeline(if hiz_is_ds {
-                                hiz.prepass_double_sided_pipeline
-                            } else {
-                                hiz.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            hiz.prepass_pipeline,
+                            hiz.prepass_double_sided_pipeline,
+                            hiz.prepass_cw_pipeline,
+                            hiz.prepass_double_sided_cw_pipeline,
+                            batch.material.double_sided,
+                            batch.mirrored,
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -12457,8 +13381,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(ssao.prepass_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &prepass_desc, |pass| {
-                let mut ssao_is_ds = false;
-                pass.set_pipeline(ssao.prepass_pipeline)?;
+                let mut active_pipe = ssao.prepass_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, ssao.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
@@ -12473,13 +13397,17 @@ impl Renderer3d {
                         {
                             continue;
                         }
-                        if item.material.double_sided != ssao_is_ds {
-                            ssao_is_ds = item.material.double_sided;
-                            pass.set_pipeline(if ssao_is_ds {
-                                ssao.prepass_double_sided_pipeline
-                            } else {
-                                ssao.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            ssao.prepass_pipeline,
+                            ssao.prepass_double_sided_pipeline,
+                            ssao.prepass_cw_pipeline,
+                            ssao.prepass_double_sided_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = self
                             .meshes
@@ -12520,13 +13448,17 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
-                        if batch.material.double_sided != ssao_is_ds {
-                            ssao_is_ds = batch.material.double_sided;
-                            pass.set_pipeline(if ssao_is_ds {
-                                ssao.prepass_double_sided_pipeline
-                            } else {
-                                ssao.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            ssao.prepass_pipeline,
+                            ssao.prepass_double_sided_pipeline,
+                            ssao.prepass_cw_pipeline,
+                            ssao.prepass_double_sided_cw_pipeline,
+                            batch.material.double_sided,
+                            batch.mirrored,
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -12622,8 +13554,8 @@ impl Renderer3d {
             pass.draw(0..3, 0..1);
 
             // Opaque textured PBR + Cel meshes
-            let mut fwd_is_ds = false;
-            pass.set_pipeline(self.forward_pipeline)?;
+            let mut active_pipe = self.forward_pipeline;
+            pass.set_pipeline(active_pipe)?;
             pass.set_bind_group(0, self.forward_bg_scene)?;
             pass.set_bind_group(1, self.object_bg)?;
             let mut bound_mat_bg: Option<BindGroupHandle> = None;
@@ -12643,13 +13575,17 @@ impl Renderer3d {
                     {
                         continue;
                     }
-                    if item.material.double_sided != fwd_is_ds {
-                        fwd_is_ds = item.material.double_sided;
-                        pass.set_pipeline(if fwd_is_ds {
-                            self.forward_double_sided_pipeline
-                        } else {
-                            self.forward_pipeline
-                        })?;
+                    let target_pipe = select_4way_pipeline(
+                        self.forward_pipeline,
+                        self.forward_double_sided_pipeline,
+                        self.forward_cw_pipeline,
+                        self.forward_double_sided_cw_pipeline,
+                        item.material.double_sided,
+                        item_mirrored[i],
+                    );
+                    if target_pipe != active_pipe {
+                        active_pipe = target_pipe;
+                        pass.set_pipeline(target_pipe)?;
                     }
                     if !self.use_binding_array_materials {
                         let mat_set = self
@@ -12705,13 +13641,17 @@ impl Renderer3d {
                     continue;
                 }
                 if let Some(slice) = batch.visible_slice {
-                    if batch.material.double_sided != fwd_is_ds {
-                        fwd_is_ds = batch.material.double_sided;
-                        pass.set_pipeline(if fwd_is_ds {
-                            self.forward_double_sided_pipeline
-                        } else {
-                            self.forward_pipeline
-                        })?;
+                    let target_pipe = select_4way_pipeline(
+                        self.forward_pipeline,
+                        self.forward_double_sided_pipeline,
+                        self.forward_cw_pipeline,
+                        self.forward_double_sided_cw_pipeline,
+                        batch.material.double_sided,
+                        batch.mirrored,
+                    );
+                    if target_pipe != active_pipe {
+                        active_pipe = target_pipe;
+                        pass.set_pipeline(target_pipe)?;
                     }
                     if !self.use_binding_array_materials {
                         let mat_set = self
@@ -12753,13 +13693,14 @@ impl Renderer3d {
                         continue;
                     }
                     let mat = dplan.mat_materials[m_idx];
-                    if mat.double_sided != fwd_is_ds {
-                        fwd_is_ds = mat.double_sided;
-                        pass.set_pipeline(if fwd_is_ds {
-                            self.forward_double_sided_pipeline
-                        } else {
-                            self.forward_pipeline
-                        })?;
+                    let target_pipe = if mat.double_sided {
+                        self.forward_double_sided_pipeline
+                    } else {
+                        self.forward_pipeline
+                    };
+                    if target_pipe != active_pipe {
+                        active_pipe = target_pipe;
+                        pass.set_pipeline(target_pipe)?;
                     }
                     if !self.use_binding_array_materials {
                         let mat_set = self
@@ -12808,7 +13749,8 @@ impl Renderer3d {
                 && let Some(outline) = &self.cel_outline
                 && (instance_slice.is_some() || has_outline_batches)
             {
-                pass.set_pipeline(outline.pipeline)?;
+                let mut active_outline_pipe = outline.pipeline;
+                pass.set_pipeline(active_outline_pipe)?;
                 pass.set_bind_group(0, outline.frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
@@ -12820,6 +13762,15 @@ impl Renderer3d {
                             && cpu_batch.outline[i].instance_count == 0
                         {
                             continue;
+                        }
+                        let target_pipe = if item_mirrored[i] {
+                            outline.cw_pipeline
+                        } else {
+                            outline.pipeline
+                        };
+                        if target_pipe != active_outline_pipe {
+                            active_outline_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = self
                             .meshes
@@ -12859,6 +13810,15 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
+                        let target_pipe = if batch.mirrored {
+                            outline.cw_pipeline
+                        } else {
+                            outline.pipeline
+                        };
+                        if target_pipe != active_outline_pipe {
+                            active_outline_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
+                        }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
                         pass.set_vertex_buffer_slice(
@@ -12895,8 +13855,8 @@ impl Renderer3d {
             if (!transparent_order.is_empty() && instance_slice.is_some())
                 || has_transparent_batches
             {
-                let mut trans_is_ds = false;
-                pass.set_pipeline(self.forward_transparent_pipeline)?;
+                let mut active_trans_pipe = self.forward_transparent_pipeline;
+                pass.set_pipeline(active_trans_pipe)?;
                 pass.set_bind_group(0, self.forward_bg_scene)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 let mut t_bound_mat_bg: Option<BindGroupHandle> = None;
@@ -12913,13 +13873,17 @@ impl Renderer3d {
                             continue;
                         }
                         let item = &scene.items[i];
-                        if item.material.double_sided != trans_is_ds {
-                            trans_is_ds = item.material.double_sided;
-                            pass.set_pipeline(if trans_is_ds {
-                                self.forward_transparent_double_sided_pipeline
-                            } else {
-                                self.forward_transparent_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            self.forward_transparent_pipeline,
+                            self.forward_transparent_double_sided_pipeline,
+                            self.forward_transparent_cw_pipeline,
+                            self.forward_transparent_double_sided_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_trans_pipe {
+                            active_trans_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         if !self.use_binding_array_materials {
                             let mat_set = self
@@ -12975,13 +13939,17 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
-                        if batch.material.double_sided != trans_is_ds {
-                            trans_is_ds = batch.material.double_sided;
-                            pass.set_pipeline(if trans_is_ds {
-                                self.forward_transparent_double_sided_pipeline
-                            } else {
-                                self.forward_transparent_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            self.forward_transparent_pipeline,
+                            self.forward_transparent_double_sided_pipeline,
+                            self.forward_transparent_cw_pipeline,
+                            self.forward_transparent_double_sided_cw_pipeline,
+                            batch.material.double_sided,
+                            batch.mirrored,
+                        );
+                        if target_pipe != active_trans_pipe {
+                            active_trans_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         if !self.use_binding_array_materials {
                             let mat_set = self
@@ -13085,8 +14053,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(dres.prepass_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &decal_prepass_desc, |pass| {
-                let mut dec_is_ds = false;
-                pass.set_pipeline(dres.prepass_pipeline)?;
+                let mut active_pipe = dres.prepass_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, dres.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
@@ -13099,13 +14067,17 @@ impl Renderer3d {
                         {
                             continue;
                         }
-                        if item.material.double_sided != dec_is_ds {
-                            dec_is_ds = item.material.double_sided;
-                            pass.set_pipeline(if dec_is_ds {
-                                dres.prepass_double_sided_pipeline
-                            } else {
-                                dres.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            dres.prepass_pipeline,
+                            dres.prepass_double_sided_pipeline,
+                            dres.prepass_cw_pipeline,
+                            dres.prepass_double_sided_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = self
                             .meshes
@@ -13146,13 +14118,17 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
-                        if batch.material.double_sided != dec_is_ds {
-                            dec_is_ds = batch.material.double_sided;
-                            pass.set_pipeline(if dec_is_ds {
-                                dres.prepass_double_sided_pipeline
-                            } else {
-                                dres.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            dres.prepass_pipeline,
+                            dres.prepass_double_sided_pipeline,
+                            dres.prepass_cw_pipeline,
+                            dres.prepass_double_sided_cw_pipeline,
+                            batch.material.double_sided,
+                            batch.mirrored,
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -13231,8 +14207,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(w3d.prepass_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &water_prepass_desc, |pass| {
-                let mut w_is_ds = false;
-                pass.set_pipeline(w3d.prepass_pipeline)?;
+                let mut active_pipe = w3d.prepass_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, w3d.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
@@ -13245,13 +14221,17 @@ impl Renderer3d {
                         {
                             continue;
                         }
-                        if item.material.double_sided != w_is_ds {
-                            w_is_ds = item.material.double_sided;
-                            pass.set_pipeline(if w_is_ds {
-                                w3d.prepass_double_sided_pipeline
-                            } else {
-                                w3d.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            w3d.prepass_pipeline,
+                            w3d.prepass_double_sided_pipeline,
+                            w3d.prepass_cw_pipeline,
+                            w3d.prepass_double_sided_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = self
                             .meshes
@@ -13292,13 +14272,17 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
-                        if batch.material.double_sided != w_is_ds {
-                            w_is_ds = batch.material.double_sided;
-                            pass.set_pipeline(if w_is_ds {
-                                w3d.prepass_double_sided_pipeline
-                            } else {
-                                w3d.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            w3d.prepass_pipeline,
+                            w3d.prepass_double_sided_pipeline,
+                            w3d.prepass_cw_pipeline,
+                            w3d.prepass_double_sided_cw_pipeline,
+                            batch.material.double_sided,
+                            batch.mirrored,
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -13354,8 +14338,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(vol.prepass_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &vol_prepass_desc, |pass| {
-                let mut v_is_ds = false;
-                pass.set_pipeline(vol.prepass_pipeline)?;
+                let mut active_pipe = vol.prepass_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, vol.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
@@ -13368,13 +14352,17 @@ impl Renderer3d {
                         {
                             continue;
                         }
-                        if item.material.double_sided != v_is_ds {
-                            v_is_ds = item.material.double_sided;
-                            pass.set_pipeline(if v_is_ds {
-                                vol.prepass_double_sided_pipeline
-                            } else {
-                                vol.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            vol.prepass_pipeline,
+                            vol.prepass_double_sided_pipeline,
+                            vol.prepass_cw_pipeline,
+                            vol.prepass_double_sided_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = self
                             .meshes
@@ -13415,13 +14403,17 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
-                        if batch.material.double_sided != v_is_ds {
-                            v_is_ds = batch.material.double_sided;
-                            pass.set_pipeline(if v_is_ds {
-                                vol.prepass_double_sided_pipeline
-                            } else {
-                                vol.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            vol.prepass_pipeline,
+                            vol.prepass_double_sided_pipeline,
+                            vol.prepass_cw_pipeline,
+                            vol.prepass_double_sided_cw_pipeline,
+                            batch.material.double_sided,
+                            batch.mirrored,
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -13498,8 +14490,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(ssr.gbuf_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &ssr_prepass_desc, |pass| {
-                let mut ssr_is_ds = false;
-                pass.set_pipeline(ssr.prepass_pipeline)?;
+                let mut active_pipe = ssr.prepass_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, ssr.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
@@ -13512,13 +14504,17 @@ impl Renderer3d {
                         {
                             continue;
                         }
-                        if item.material.double_sided != ssr_is_ds {
-                            ssr_is_ds = item.material.double_sided;
-                            pass.set_pipeline(if ssr_is_ds {
-                                ssr.prepass_double_sided_pipeline
-                            } else {
-                                ssr.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            ssr.prepass_pipeline,
+                            ssr.prepass_double_sided_pipeline,
+                            ssr.prepass_cw_pipeline,
+                            ssr.prepass_double_sided_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = self
                             .meshes
@@ -13559,13 +14555,17 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
-                        if batch.material.double_sided != ssr_is_ds {
-                            ssr_is_ds = batch.material.double_sided;
-                            pass.set_pipeline(if ssr_is_ds {
-                                ssr.prepass_double_sided_pipeline
-                            } else {
-                                ssr.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            ssr.prepass_pipeline,
+                            ssr.prepass_double_sided_pipeline,
+                            ssr.prepass_cw_pipeline,
+                            ssr.prepass_double_sided_cw_pipeline,
+                            batch.material.double_sided,
+                            batch.mirrored,
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -13619,8 +14619,8 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(dof.prepass_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &dof_prepass_desc, |pass| {
-                let mut d_is_ds = false;
-                pass.set_pipeline(dof.prepass_pipeline)?;
+                let mut active_pipe = dof.prepass_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, dof.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
@@ -13633,13 +14633,17 @@ impl Renderer3d {
                         {
                             continue;
                         }
-                        if item.material.double_sided != d_is_ds {
-                            d_is_ds = item.material.double_sided;
-                            pass.set_pipeline(if d_is_ds {
-                                dof.prepass_double_sided_pipeline
-                            } else {
-                                dof.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            dof.prepass_pipeline,
+                            dof.prepass_double_sided_pipeline,
+                            dof.prepass_cw_pipeline,
+                            dof.prepass_double_sided_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = self
                             .meshes
@@ -13680,13 +14684,17 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
-                        if batch.material.double_sided != d_is_ds {
-                            d_is_ds = batch.material.double_sided;
-                            pass.set_pipeline(if d_is_ds {
-                                dof.prepass_double_sided_pipeline
-                            } else {
-                                dof.prepass_pipeline
-                            })?;
+                        let target_pipe = select_4way_pipeline(
+                            dof.prepass_pipeline,
+                            dof.prepass_double_sided_pipeline,
+                            dof.prepass_cw_pipeline,
+                            dof.prepass_double_sided_cw_pipeline,
+                            batch.material.double_sided,
+                            batch.mirrored,
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -13830,19 +14838,22 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(sel.object_id_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &id_desc, |pass| {
-                let mut cur_ds = false;
-                pass.set_pipeline(sel.id_pipeline)?;
+                let mut active_pipe = sel.id_pipeline;
+                pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, sel.id_pass_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
                     for (i, item) in scene.items[..active_item_count].iter().enumerate() {
-                        if item.material.double_sided != cur_ds {
-                            cur_ds = item.material.double_sided;
-                            pass.set_pipeline(if cur_ds {
-                                sel.id_double_sided_pipeline
-                            } else {
-                                sel.id_pipeline
-                            })?;
+                        let target_pipe = select_3way_cull_pipeline(
+                            sel.id_pipeline,
+                            sel.id_double_sided_pipeline,
+                            sel.id_cw_pipeline,
+                            item.material.double_sided,
+                            item_mirrored[i],
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
                         let inst_off = ring_slice
@@ -13868,13 +14879,16 @@ impl Renderer3d {
                 }
                 for pb in &prepared_batches {
                     if let Some(vis_slice) = pb.visible_slice {
-                        if pb.material.double_sided != cur_ds {
-                            cur_ds = pb.material.double_sided;
-                            pass.set_pipeline(if cur_ds {
-                                sel.id_double_sided_pipeline
-                            } else {
-                                sel.id_pipeline
-                            })?;
+                        let target_pipe = select_3way_cull_pipeline(
+                            sel.id_pipeline,
+                            sel.id_double_sided_pipeline,
+                            sel.id_cw_pipeline,
+                            pb.material.double_sided,
+                            pb.mirrored,
+                        );
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh = &self.meshes[pb.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -13898,13 +14912,14 @@ impl Renderer3d {
                             continue;
                         }
                         let ds = dplan.mat_materials[m_idx].double_sided;
-                        if ds != cur_ds {
-                            cur_ds = ds;
-                            pass.set_pipeline(if cur_ds {
-                                sel.id_double_sided_pipeline
-                            } else {
-                                sel.id_pipeline
-                            })?;
+                        let target_pipe = if ds {
+                            sel.id_double_sided_pipeline
+                        } else {
+                            sel.id_pipeline
+                        };
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
                         }
                         let mesh_idx = if bucket.lod == 0 {
                             dplan.mat_lod0_mesh[m_idx]
@@ -14156,6 +15171,7 @@ impl Renderer3d {
             gpu.destroy_shader(sel.outline_shader)?;
             gpu.destroy_bind_group(sel.outline_bg)?;
             gpu.destroy_bind_group_layout(sel.outline_bgl)?;
+            gpu.destroy_render_pipeline(sel.id_cw_pipeline)?;
             gpu.destroy_render_pipeline(sel.id_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(sel.id_pipeline)?;
             gpu.destroy_shader(sel.id_shader)?;
@@ -14186,6 +15202,8 @@ impl Renderer3d {
             gpu.destroy_bind_group_layout(dof.dof_bgl)?;
             gpu.destroy_buffer(dof.dof_ubo)?;
             gpu.destroy_sampler(dof.nearest_sampler)?;
+            gpu.destroy_render_pipeline(dof.prepass_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(dof.prepass_cw_pipeline)?;
             gpu.destroy_render_pipeline(dof.prepass_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(dof.prepass_pipeline)?;
             gpu.destroy_shader(dof.prepass_shader)?;
@@ -14207,6 +15225,8 @@ impl Renderer3d {
             gpu.destroy_bind_group_layout(v.raymarch_bgl)?;
             gpu.destroy_buffer(v.raymarch_ubo)?;
             gpu.destroy_sampler(v.nearest_sampler)?;
+            gpu.destroy_render_pipeline(v.prepass_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(v.prepass_cw_pipeline)?;
             gpu.destroy_render_pipeline(v.prepass_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(v.prepass_pipeline)?;
             gpu.destroy_shader(v.prepass_shader)?;
@@ -14229,6 +15249,8 @@ impl Renderer3d {
             gpu.destroy_buffer(w.grid_idx_buf)?;
             gpu.destroy_buffer(w.grid_vtx_buf)?;
             gpu.destroy_sampler(w.nearest_sampler)?;
+            gpu.destroy_render_pipeline(w.prepass_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(w.prepass_cw_pipeline)?;
             gpu.destroy_render_pipeline(w.prepass_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(w.prepass_pipeline)?;
             gpu.destroy_shader(w.prepass_shader)?;
@@ -14254,6 +15276,8 @@ impl Renderer3d {
             gpu.destroy_buffer(d.cube_idx_buf)?;
             gpu.destroy_buffer(d.cube_vtx_buf)?;
             gpu.destroy_sampler(d.nearest_sampler)?;
+            gpu.destroy_render_pipeline(d.prepass_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(d.prepass_cw_pipeline)?;
             gpu.destroy_render_pipeline(d.prepass_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(d.prepass_pipeline)?;
             gpu.destroy_shader(d.prepass_shader)?;
@@ -14272,6 +15296,8 @@ impl Renderer3d {
             for ubo in hiz.level_ubos {
                 gpu.destroy_buffer(ubo)?;
             }
+            gpu.destroy_render_pipeline(hiz.prepass_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(hiz.prepass_cw_pipeline)?;
             gpu.destroy_render_pipeline(hiz.prepass_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(hiz.prepass_pipeline)?;
             gpu.destroy_shader(hiz.prepass_shader)?;
@@ -14317,6 +15343,8 @@ impl Renderer3d {
             gpu.destroy_shader(r.trace_shader)?;
             gpu.destroy_bind_group(r.trace_bg)?;
             gpu.destroy_bind_group_layout(r.trace_bgl)?;
+            gpu.destroy_render_pipeline(r.prepass_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(r.prepass_cw_pipeline)?;
             gpu.destroy_render_pipeline(r.prepass_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(r.prepass_pipeline)?;
             gpu.destroy_shader(r.prepass_shader)?;
@@ -14330,6 +15358,7 @@ impl Renderer3d {
             gpu.destroy_sampler(r.nearest_sampler)?;
         }
         if let Some(o) = self.cel_outline.take() {
+            gpu.destroy_render_pipeline(o.cw_pipeline)?;
             gpu.destroy_render_pipeline(o.pipeline)?;
             gpu.destroy_shader(o.shader)?;
             gpu.destroy_bind_group(o.frame_bg)?;
@@ -14344,6 +15373,8 @@ impl Renderer3d {
             gpu.destroy_bind_group(s.blur_h_bg)?;
             gpu.destroy_bind_group(s.occ_bg)?;
             gpu.destroy_bind_group_layout(s.quad_bgl)?;
+            gpu.destroy_render_pipeline(s.prepass_double_sided_cw_pipeline)?;
+            gpu.destroy_render_pipeline(s.prepass_cw_pipeline)?;
             gpu.destroy_render_pipeline(s.prepass_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(s.prepass_pipeline)?;
             gpu.destroy_shader(s.prepass_shader)?;
@@ -14375,8 +15406,12 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.tonemap_bg)?;
         gpu.destroy_bind_group_layout(self.tonemap_bgl)?;
 
+        gpu.destroy_render_pipeline(self.forward_transparent_double_sided_cw_pipeline)?;
+        gpu.destroy_render_pipeline(self.forward_transparent_cw_pipeline)?;
         gpu.destroy_render_pipeline(self.forward_transparent_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.forward_transparent_pipeline)?;
+        gpu.destroy_render_pipeline(self.forward_double_sided_cw_pipeline)?;
+        gpu.destroy_render_pipeline(self.forward_cw_pipeline)?;
         gpu.destroy_render_pipeline(self.forward_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.forward_pipeline)?;
         gpu.destroy_shader(self.forward_shader)?;
@@ -14388,6 +15423,7 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.sky_bg)?;
         gpu.destroy_bind_group_layout(self.sky_bgl)?;
 
+        gpu.destroy_render_pipeline(self.point_shadow_cw_pipeline)?;
         gpu.destroy_render_pipeline(self.point_shadow_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.point_shadow_pipeline)?;
         gpu.destroy_shader(self.point_shadow_shader)?;
@@ -14396,12 +15432,14 @@ impl Renderer3d {
         }
         gpu.destroy_bind_group_layout(self.point_shadow_bgl)?;
 
+        gpu.destroy_render_pipeline(self.spot_shadow_cw_pipeline)?;
         gpu.destroy_render_pipeline(self.spot_shadow_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.spot_shadow_pipeline)?;
         gpu.destroy_shader(self.spot_shadow_shader)?;
         for bg in self.spot_shadow_bgs.into_iter().rev() {
             gpu.destroy_bind_group(bg)?;
         }
+        gpu.destroy_render_pipeline(self.shadow_cw_pipeline)?;
         gpu.destroy_render_pipeline(self.shadow_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.shadow_pipeline)?;
         gpu.destroy_shader(self.shadow_shader)?;

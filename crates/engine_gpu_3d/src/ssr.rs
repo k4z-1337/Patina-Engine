@@ -210,11 +210,12 @@ fn vs_ssr_prepass(
         let c0 = inst_c0.xyz;
         let c1 = inst_c1.xyz;
         let c2 = inst_c2.xyz;
-        nmat = mat3x3<f32>(
-            c0 / max(dot(c0, c0), 1e-6),
-            c1 / max(dot(c1, c1), 1e-6),
-            c2 / max(dot(c2, c2), 1e-6),
-        );
+        let cof0 = cross(c1, c2);
+        let cof1 = cross(c2, c0);
+        let cof2 = cross(c0, c1);
+        let det_inst = dot(c0, cof0);
+        let inv_det = select(1.0, 1.0 / det_inst, abs(det_inst) > 1e-8);
+        nmat = mat3x3<f32>(cof0 * inv_det, cof1 * inv_det, cof2 * inv_det);
     }
     let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
     let world_n = normalize(nmat * (skin_mat3 * normal));

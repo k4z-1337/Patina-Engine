@@ -359,6 +359,8 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
                 skin_joint_base: None,
             },
         ],
+        item_transforms: Vec::new(),
+        batch_instance_transforms: Vec::new(),
     }
 }
 

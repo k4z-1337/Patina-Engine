@@ -401,6 +401,8 @@ fn build_showcase_scene(
                 skin_joint_base: None,
             },
         ],
+        item_transforms: Vec::new(),
+        batch_instance_transforms: Vec::new(),
     }
 }
 
@@ -9283,4 +9285,719 @@ fn live_3d_ssao_prepass_honors_nonzero_skin_joint_base() {
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.textures, 0);
     assert_eq!(leaked.buffers, 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
+fn live_3d_gpu_emissive_texture_maps_glb_roundtrip_bloom_triplanar_and_recovery() {
+    use engine_gpu_3d::{
+        EmissiveTextureMap3d, GlbImageRgba8, encode_glb_with_pbr_and_emissive_textures,
+        generate_brushed_stone_textures, parse_glb,
+    };
+
+    const W: u32 = 96;
+    const H: u32 = 64;
+
+    // Build an 8x8 emissive PNG map whose left half (x < 4) is pitch black [0, 0, 0, 255]
+    // and right half (x >= 4) is bright fiery neon orange [255, 84, 16, 255].
+    let mut em_rgba = vec![0u8; 8 * 8 * 4];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let i = (y * 8 + x) * 4;
+            if x >= 4 {
+                em_rgba[i..i + 4].copy_from_slice(&[255, 84, 16, 255]);
+            } else {
+                em_rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    let em_img = GlbImageRgba8 {
+        name: "emissive".to_owned(),
+        width: 8,
+        height: 8,
+        rgba8: em_rgba.clone(),
+    };
+    let box_mesh = generate_box([0.75, 0.70, 0.15]);
+    let authored_mat = Material3d::pbr([0.08, 0.08, 0.10], 0.1, 0.7).with_emissive([2.8, 2.8, 2.8]);
+
+    // 1. Round-trip BOTH PBR + emissiveTexture AND standalone emissiveTexture through `.glb`!
+    let pbr_set = generate_brushed_stone_textures(16);
+    let glb_pbr_emi = encode_glb_with_pbr_and_emissive_textures(
+        "emissive_panel",
+        &box_mesh,
+        &authored_mat,
+        Some(&pbr_set),
+        Some(&em_img),
+        None,
+        None,
+    );
+    let parsed_pbr_emi = parse_glb(&glb_pbr_emi).unwrap();
+    let glb_only_emi = encode_glb_with_pbr_and_emissive_textures(
+        "emissive_beacon",
+        &box_mesh,
+        &Material3d::pbr([0.05, 0.05, 0.05], 0.0, 0.8).with_emissive([0.4, 2.4, 2.8]),
+        None,
+        Some(&em_img),
+        None,
+        None,
+    );
+    let parsed_only_emi = parse_glb(&glb_only_emi).unwrap();
+    assert!(parsed_only_emi.build_pbr_texture_set(0).is_none());
+    assert!(parsed_only_emi.build_emissive_image(0).is_some());
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: W,
+            height: H,
+            msaa_samples: 1,
+            enable_ssao: false,
+            enable_bloom: true,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Malformed emissive byte length must fail cleanly with 0 slot/texture leaks.
+    assert!(
+        renderer
+            .upload_emissive_texture_set(
+                &mut gpu,
+                "bad_emissive",
+                EmissiveTextureMap3d {
+                    width: 4,
+                    height: 4,
+                    rgba8: &[255; 8],
+                },
+            )
+            .is_err()
+    );
+
+    let panel_mesh = renderer
+        .upload_mesh(
+            &mut gpu,
+            "glb_emissive_panel",
+            &parsed_pbr_emi.primitives[0].mesh,
+        )
+        .unwrap();
+    let panel_tex = renderer
+        .upload_glb_primitive_textures(&mut gpu, "panel_tex", &parsed_pbr_emi, 0)
+        .unwrap()
+        .expect("PBR + emissive texture set uploaded");
+    let beacon_tex = renderer
+        .upload_glb_primitive_textures(&mut gpu, "beacon_tex", &parsed_only_emi, 0)
+        .unwrap()
+        .expect("standalone emissive texture set uploaded");
+
+    let build_dark_emissive_scene = |offset: [f64; 3], triplanar_scale: f32| -> Scene3d {
+        let mut mat_left_panel = parsed_pbr_emi.primitives[0]
+            .material
+            .with_textures(panel_tex, 1.0, 0.5, true);
+        let mut mat_right_beacon = parsed_only_emi.primitives[0]
+            .material
+            .with_textures(beacon_tex, 1.0, 0.0, false);
+        if triplanar_scale > 0.0 {
+            mat_left_panel = mat_left_panel.with_triplanar(triplanar_scale, 4.0);
+            mat_right_beacon = mat_right_beacon.with_triplanar(triplanar_scale, 4.0);
+        }
+        Scene3d {
+            camera: Camera3d {
+                position_world: [offset[0], offset[1], offset[2] + 3.6],
+                target_world: offset,
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.1,
+                far: 40.0,
+            },
+            sun: DirectionalLight3d {
+                intensity: 0.0,
+                shadow_focus_world: offset,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.0, 0.0, 0.0],
+            sky_zenith: [0.0, 0.0, 0.0],
+            ground_ambient: [0.0, 0.0, 0.0],
+            bloom_threshold: 0.65,
+            bloom_intensity: 0.55,
+            items: vec![
+                DrawItem3d {
+                    mesh: panel_mesh,
+                    position_world: [offset[0] - 1.05, offset[1], offset[2]],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: mat_left_panel,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: panel_mesh,
+                    position_world: [offset[0] + 1.05, offset[1], offset[2]],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: mat_right_beacon,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. First render with `bloom_intensity = 0.0` so the unlit left half is uncontaminated by
+    //    half-res horizontal bloom bleed from the 2.8x HDR right half:
+    let mut no_bloom_scene = build_dark_emissive_scene([0.0; 3], 0.0);
+    no_bloom_scene.bloom_intensity = 0.0;
+    let _ = renderer
+        .render_frame(&mut gpu, &no_bloom_scene, None)
+        .unwrap();
+    let no_bloom_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let cam_check = no_bloom_scene.camera;
+    let px_of = |wx: f64, wy: f64| -> (u32, u32) {
+        let [sx, sy, _] = cam_check
+            .project_world_to_screen([wx, wy, 0.15], W, H)
+            .unwrap();
+        (
+            (sx.floor() as u32).min(W - 1),
+            (sy.floor() as u32).min(H - 1),
+        )
+    };
+    let (dl_x, dl_y) = px_of(-1.45, 0.0);
+    let (ol_x, ol_y) = px_of(-0.65, 0.0);
+    let (dr_x, dr_y) = px_of(0.65, 0.0);
+    let (or_x, or_y) = px_of(1.45, 0.0);
+    let dark_half_clean = rgb_at(&no_bloom_rgba, W, dl_x, dl_y);
+    let orange_half_clean = rgb_at(&no_bloom_rgba, W, ol_x, ol_y);
+    let beacon_dark_clean = rgb_at(&no_bloom_rgba, W, dr_x, dr_y);
+    let beacon_lit_clean = rgb_at(&no_bloom_rgba, W, or_x, or_y);
+    assert!(
+        dark_half_clean[0] < 20 && dark_half_clean[1] < 20 && dark_half_clean[2] < 24,
+        "expected unlit dark left half of emissive panel (bloom off), got {dark_half_clean:?}"
+    );
+    assert!(
+        orange_half_clean[0] > 210
+            && orange_half_clean[0] > orange_half_clean[1]
+            && orange_half_clean[1] > orange_half_clean[2].saturating_mul(4),
+        "expected bright HDR orange right half on PBR+emissive panel, got {orange_half_clean:?}"
+    );
+    assert!(
+        beacon_dark_clean[0] < 20 && beacon_dark_clean[1] < 20,
+        "expected dark left half on standalone emissive beacon (bloom off), got {beacon_dark_clean:?}"
+    );
+    assert!(
+        beacon_lit_clean[0] > 120 && beacon_lit_clean[1] > 120,
+        "expected bright emissive right half on standalone emissive beacon, got {beacon_lit_clean:?}"
+    );
+
+    // 2. Now render with `bloom_intensity = 0.55` to prove HDR emissive texels feed HDR Bloom!
+    let _ = renderer
+        .render_frame(&mut gpu, &build_dark_emissive_scene([0.0; 3], 0.0), None)
+        .unwrap();
+    let origin_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // HDR Bloom halo outside top silhouette (`wy = 0.86 > 0.70` panel top) above glowing vs dark half:
+    let (glow_sky_x, glow_sky_y) = px_of(-0.65, 0.86);
+    let (dark_sky_x, dark_sky_y) = px_of(-1.55, 0.86);
+    let sky_above_glow = rgb_at(&origin_rgba, W, glow_sky_x, glow_sky_y);
+    let sky_above_dark = rgb_at(&origin_rgba, W, dark_sky_x, dark_sky_y);
+    assert!(
+        sky_above_glow[0] > sky_above_dark[0],
+        "HDR emissive map must feed bloom halo above glowing half: glow={sky_above_glow:?} vs dark={sky_above_dark:?}"
+    );
+
+    // `+100 km` camera-relative f64 invariance (both UV and world-locked triplanar emissive!):
+    let shift = [100_000.0, -5_000.0, 100_000.0];
+    let _ = renderer
+        .render_frame(&mut gpu, &build_dark_emissive_scene(shift, 0.0), None)
+        .unwrap();
+    let shifted_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        origin_rgba, shifted_rgba,
+        "GPU emissive texture map shading + bloom must be bit-identical at +100 km"
+    );
+
+    let _ = renderer
+        .render_frame(&mut gpu, &build_dark_emissive_scene([0.0; 3], 0.5), None)
+        .unwrap();
+    let tri_origin = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let _ = renderer
+        .render_frame(&mut gpu, &build_dark_emissive_scene(shift, 0.5), None)
+        .unwrap();
+    let tri_shifted = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        tri_origin, tri_shifted,
+        "triplanar GPU emissive texture projection must be bit-identical at +100 km"
+    );
+
+    // Live device-loss recovery (`recreate_device_blocking`) must preserve emissive mip chains & slots!
+    gpu.recreate_device_blocking().unwrap();
+    let _ = renderer
+        .render_frame(&mut gpu, &build_dark_emissive_scene([0.0; 3], 0.0), None)
+        .unwrap();
+    let recovered_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        origin_rgba, recovered_rgba,
+        "GPU emissive texture sets must survive device-loss recovery bit-identically"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
+fn live_3d_mirrored_negative_scale_frontface_cw_normal_maps_shadows_picking_and_transforms() {
+    use engine_gpu_3d::{
+        GlbSceneMeshInput, GlbSceneNodeInput, GpuObjectPick3d, InstancedBatch3d, MeshCollider3d,
+        MeshData3d, MeshInstance3d, PickTarget3d, PointLight3d, SpotLight3d, Transform3dOverride,
+        Vertex3d, encode_glb_scene, is_model_mirrored_3d, parse_glb, pick_scene_3d,
+    };
+
+    const W: u32 = 128;
+    const H: u32 = 80;
+
+    // Single-face +Z quad (CCW when unmirrored, CW when mirrored with scale [-1, 1, 1]!)
+    // so if FrontFace::Cw were missing, single-sided (`double_sided = false`) would cull 100% of it!
+    let single_face_quad = MeshData3d {
+        vertices: vec![
+            Vertex3d {
+                position: [-0.8, -0.8, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+            Vertex3d {
+                position: [0.8, -0.8, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+            Vertex3d {
+                position: [0.8, 0.8, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+            Vertex3d {
+                position: [-0.8, 0.8, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+    };
+    let quad_collider = MeshCollider3d::from_mesh(&single_face_quad);
+    let box_data = generate_box([0.42, 0.65, 0.42]);
+    let box_collider = MeshCollider3d::from_mesh(&box_data);
+    let floor_data = generate_ground_plane(10.0, 2.0);
+    let floor_collider = MeshCollider3d::from_mesh(&floor_data);
+
+    // Uniform tangent-space normal map tilted strongly along +V (`ts.y > 0`, `ts.x = 0`, `ts.z > 0`):
+    // note that `single_face_quad` has `v = 1` at `y = -0.8` and `v = 0` at `y = +0.8`, so
+    // `b_ortho = cross((0,0,1), (1,0,0)) * (+1) = (0, +1, 0)` on the unmirrored quad!
+    // Under X-mirror `[-1, 1, 1]`, Y is NOT flipped, so a uniform `+ts.y` normal map MUST STILL
+    // produce `+Y` (`G > 150`) in `DebugView3d::WorldNormal` (would invert to `G < 105` without `in.tangent.w * det_sign`!).
+    let mut slope_normal = Vec::with_capacity(8 * 8 * 4);
+    for _ in 0..64 {
+        slope_normal.extend_from_slice(&[128, 224, 180, 255]);
+    }
+    let slope_pbr = engine_gpu_3d::PbrTextureSet {
+        width: 8,
+        height: 8,
+        albedo_rgba8: vec![255; 8 * 8 * 4],
+        normal_rgba8: slope_normal,
+        orm_rgba8: vec![255; 8 * 8 * 4],
+    };
+
+    // Composed glTF 2.0 sheared + mirrored parent-child hierarchy:
+    // Parent node has negative non-uniform scale `[-1.5, 0.8, 1.0]` (`det < 0`), child has 35-deg Z rotation -> shear + mirror!
+    let child_q = glam::Quat::from_rotation_z(35.0_f32.to_radians()).to_array();
+    let glb_hier = encode_glb_scene(
+        &[GlbSceneMeshInput {
+            name: "mirrored_box",
+            mesh: &box_data,
+            material: &Material3d::cel([0.24, 0.82, 0.96], [0.9, 0.98, 1.0], 0.9),
+        }],
+        &[
+            GlbSceneNodeInput {
+                name: "mirror_parent",
+                mesh_index: None,
+                parent: None,
+                translation: [1.6, 0.85, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [-1.35, 0.85, 1.0],
+            },
+            GlbSceneNodeInput {
+                name: "rotated_child",
+                mesh_index: Some(0),
+                parent: Some(0),
+                translation: [0.0, 0.0, 0.0],
+                rotation: child_q,
+                scale: [1.0, 1.0, 1.0],
+            },
+        ],
+    );
+    let parsed_hier = parse_glb(&glb_hier).unwrap();
+    let resolved_insts = parsed_hier.resolve_scene_instances().unwrap();
+    assert_eq!(resolved_insts.len(), 1);
+    assert!(resolved_insts[0].is_mirrored_winding);
+    let hier_wm = resolved_insts[0].world_matrix;
+    let hier_override = Transform3dOverride::from_world_matrix_cols(&hier_wm);
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: W,
+            height: H,
+            msaa_samples: 1,
+            enable_shadows: true,
+            enable_ssao: true,
+            enable_ssr: true,
+            enable_cel_outlines: true,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let quad_h = renderer
+        .upload_mesh(&mut gpu, "single_face_quad", &single_face_quad)
+        .unwrap();
+    let box_h = renderer
+        .upload_mesh(&mut gpu, "mirrored_box_mesh", &box_data)
+        .unwrap();
+    let floor_h = renderer
+        .upload_mesh(&mut gpu, "floor_mesh", &floor_data)
+        .unwrap();
+    let slope_tex = renderer
+        .upload_pbr_texture_set(&mut gpu, "slope_normal_set", &slope_pbr)
+        .unwrap();
+
+    // 1. Verify `DebugView3d::WorldNormal` parity across:
+    //    - Item 0 (`x = -2.0`): unmirrored `[1, 1, 1]` single-sided quad (`FrontFace::Ccw`)
+    //    - Item 1 (`x =  0.0`): mirrored `[-1, 1, 1]` single-sided quad (`FrontFace::Cw`, NOT culled!)
+    //    - Item 2 (`x = +2.0`): mirrored `[-1, 1, 1]` double-sided quad (`CullMode::None` + `FrontFace::Cw`,
+    //      so outward +Z face still gets `front_facing == true` -> `B > 180` and `+Y` slope `G > 155`!)
+    let slope_mat_ss =
+        Material3d::pbr([0.9, 0.9, 0.9], 0.0, 0.5).with_textures(slope_tex, 1.0, 1.0, false);
+    let slope_mat_ds = slope_mat_ss.with_double_sided(true);
+    let normal_scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 0.0, 4.4],
+            target_world: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 46.0_f32.to_radians(),
+            near: 0.1,
+            far: 30.0,
+        },
+        debug_view: DebugView3d::WorldNormal,
+        items: vec![
+            DrawItem3d {
+                mesh: quad_h,
+                position_world: [-2.0, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: slope_mat_ss,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            DrawItem3d {
+                mesh: quad_h,
+                position_world: [0.0, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [-1.0, 1.0, 1.0],
+                material: slope_mat_ss,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            DrawItem3d {
+                mesh: quad_h,
+                position_world: [2.0, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [-1.0, 1.0, 1.0],
+                material: slope_mat_ds,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+        ],
+        ..Scene3d::default()
+    };
+    assert!(!is_model_mirrored_3d(
+        normal_scene.item_model_matrix_camera_relative(0)
+    ));
+    assert!(is_model_mirrored_3d(
+        normal_scene.item_model_matrix_camera_relative(1)
+    ));
+    assert!(is_model_mirrored_3d(
+        normal_scene.item_model_matrix_camera_relative(2)
+    ));
+
+    let _ = renderer
+        .render_frame(&mut gpu, &normal_scene, None)
+        .unwrap();
+    let n_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let n_ccw = rgb_at(&n_rgba, W, 24, H / 2);
+    let n_cw_ss = rgb_at(&n_rgba, W, W / 2, H / 2);
+    let n_cw_ds = rgb_at(&n_rgba, W, W - 24, H / 2);
+    for (label, px) in [
+        ("ccw_single_sided", n_ccw),
+        ("cw_mirrored_single_sided", n_cw_ss),
+        ("cw_mirrored_double_sided", n_cw_ds),
+    ] {
+        assert!(
+            px[1] > 165 && px[2] > 165,
+            "{label} must NOT be culled and must preserve outward +Z normal & +Y tangent-space bitangent slope, got {px:?}"
+        );
+    }
+    assert!(
+        n_ccw[1].abs_diff(n_cw_ss[1]) <= 2 && n_ccw[2].abs_diff(n_cw_ss[2]) <= 2,
+        "mirrored single-sided WorldNormal {n_cw_ss:?} must match unmirrored {n_ccw:?}"
+    );
+    assert!(
+        n_ccw[1].abs_diff(n_cw_ds[1]) <= 2 && n_ccw[2].abs_diff(n_cw_ds[2]) <= 2,
+        "mirrored double-sided WorldNormal {n_cw_ds:?} must match unmirrored {n_ccw:?}"
+    );
+
+    // 2. Full lit scene with:
+    //    - Mirrored single-sided quad (`item 1`, `scale = [-1, 1, 1]`) casting CSM, spot, and point shadows!
+    //    - Sheared + mirrored glTF child (`item 2`, `Transform3dOverride::Linear3x3` + Cel outline)!
+    //    - Mixed-chirality `InstancedBatch3d` (`instance 0` `Quat` tilted CCW, `instance 1` mirrored `[-1, 1, 1]` CW)
+    //      verifying exact pre-cull `instance_index` preservation across GPU & CPU picking and `+100 km` invariance!
+    let tilted_quat = glam::Quat::from_euler(glam::EulerRot::XYZ, 0.25, -0.35, 0.20).to_array();
+    let build_lit_scene = |off: [f64; 3]| -> Scene3d {
+        let s = |p: [f64; 3]| [p[0] + off[0], p[1] + off[1], p[2] + off[2]];
+        Scene3d {
+            camera: Camera3d {
+                position_world: s([0.0, 2.1, 5.8]),
+                target_world: s([0.0, 0.7, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.15,
+                far: 60.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.0, 0.75, 0.66],
+                intensity: 2.4,
+                shadow_focus_world: s([0.0, 0.5, 0.0]),
+                stabilize_texels: false,
+                ..DirectionalLight3d::default()
+            },
+            spot_lights: vec![SpotLight3d {
+                position_world: s([-1.6, 2.6, 2.8]),
+                direction: [0.0, -0.65, -0.76],
+                range: 12.0,
+                color: [1.0, 0.9, 0.75],
+                intensity: 14.0,
+                inner_angle_rad: 18.0_f32.to_radians(),
+                outer_angle_rad: 34.0_f32.to_radians(),
+                casts_shadow: true,
+                shadow_bias: 0.003,
+            }],
+            point_lights: vec![PointLight3d {
+                position_world: s([0.0, 2.4, 2.2]),
+                color: [0.85, 0.92, 1.0],
+                intensity: 8.0,
+                radius: 9.0,
+                casts_shadow: true,
+                shadow_bias: 0.003,
+            }],
+            items: vec![
+                DrawItem3d {
+                    mesh: floor_h,
+                    position_world: s([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.75, 0.77, 0.80], 0.05, 0.45),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: quad_h,
+                    position_world: s([-1.55, 0.9, 0.2]),
+                    rotation_y_radians: 0.0,
+                    scale: [-1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.92, 0.30, 0.24], 0.1, 0.45),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: box_h,
+                    position_world: s([
+                        f64::from(hier_wm[3][0]),
+                        f64::from(hier_wm[3][1]),
+                        f64::from(hier_wm[3][2]),
+                    ]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::cel([0.24, 0.82, 0.96], [0.9, 0.98, 1.0], 0.9),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+            ],
+            item_transforms: vec![None, None, Some(hier_override)],
+            instanced_batches: vec![InstancedBatch3d {
+                mesh: quad_h,
+                material: Material3d::pbr([0.28, 0.88, 0.44], 0.1, 0.5),
+                casts_shadow: true,
+                instances: vec![
+                    MeshInstance3d {
+                        position_world: s([-0.35, 0.9, -0.3]),
+                        rotation_y_radians: 0.0,
+                        scale: [0.55, 0.55, 0.55],
+                        tint: [1.0, 1.0, 1.0],
+                    },
+                    MeshInstance3d {
+                        position_world: s([0.45, 0.9, 0.25]),
+                        rotation_y_radians: 0.0,
+                        scale: [-0.55, 0.55, 0.55],
+                        tint: [1.0, 0.85, 0.35],
+                    },
+                ],
+            }],
+            batch_instance_transforms: vec![vec![
+                Some(Transform3dOverride::Quat(tilted_quat)),
+                None,
+            ]],
+            ..Scene3d::default()
+        }
+    };
+
+    let scene0 = build_lit_scene([0.0; 3]);
+    let (stats0, _) = renderer.render_frame(&mut gpu, &scene0, None).unwrap();
+    assert!(stats0.shadow_draws > 0);
+    assert!(stats0.spot_shadow_draws > 0);
+    assert!(stats0.point_shadow_draws > 0);
+    assert!(stats0.outline_draws > 0);
+    let lit0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // Verify the mirrored single-sided quad (`item 1`) actually casts a dark shadow on the floor behind it
+    // (compare against a scene where `item 1` has `casts_shadow = false`)!
+    let mut scene_no_mirror_shadow = scene0.clone();
+    scene_no_mirror_shadow.items[1].casts_shadow = false;
+    let _ = renderer
+        .render_frame(&mut gpu, &scene_no_mirror_shadow, None)
+        .unwrap();
+    let lit_unshadowed = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_ne!(
+        lit0, lit_unshadowed,
+        "mirrored single-sided DrawItem3d (scale=[-1,1,1]) must cast directional/spot/point shadows via FrontFace::Cw"
+    );
+
+    // Verify GPU `pick_object_at_pixel` AND CPU `pick_scene_3d` agree on:
+    //  - `item 1` (mirrored single-sided quad at `[-1.55, 0.9, 0.2]`)
+    //  - `item 2` (sheared + mirrored glTF `Linear3x3` box at `[1.6, 0.85, 0.0]`)
+    //  - `InstancedBatch3d` `instance 0` (`Quat` override) AND `instance 1` (mirrored `[-0.55, 0.55, 0.55]`,
+    //    preserving exact pre-cull `instance_index == 1` even after CCW/CW batch partitioning!)
+    let colliders = |mh: engine_gpu_3d::MeshHandle3d| -> Option<&MeshCollider3d> {
+        if mh == quad_h {
+            Some(&quad_collider)
+        } else if mh == box_h {
+            Some(&box_collider)
+        } else if mh == floor_h {
+            Some(&floor_collider)
+        } else {
+            None
+        }
+    };
+    for (world_pt, expected_gpu, expected_cpu) in [
+        (
+            [-1.55, 0.9, 0.2],
+            GpuObjectPick3d::Item { item_index: 1 },
+            PickTarget3d::Item { item_index: 1 },
+        ),
+        (
+            [1.6, 0.85, 0.0],
+            GpuObjectPick3d::Item { item_index: 2 },
+            PickTarget3d::Item { item_index: 2 },
+        ),
+        (
+            [-0.35, 0.9, -0.3],
+            GpuObjectPick3d::Instance {
+                batch_index: 0,
+                instance_index: 0,
+            },
+            PickTarget3d::Instance {
+                batch_index: 0,
+                instance_index: 0,
+            },
+        ),
+        (
+            [0.45, 0.9, 0.25],
+            GpuObjectPick3d::Instance {
+                batch_index: 0,
+                instance_index: 1,
+            },
+            PickTarget3d::Instance {
+                batch_index: 0,
+                instance_index: 1,
+            },
+        ),
+    ] {
+        let [sx, sy, _] = scene0
+            .camera
+            .project_world_to_screen(world_pt, W, H)
+            .expect("target in front of camera");
+        let px_x = (sx.floor() as u32).min(W - 1);
+        let px_y = (sy.floor() as u32).min(H - 1);
+        let gpu_pick = renderer
+            .pick_object_at_pixel(&mut gpu, &scene0, px_x, px_y)
+            .unwrap();
+        assert_eq!(
+            gpu_pick,
+            Some(expected_gpu),
+            "GPU Object-ID pick mismatch at pixel ({px_x}, {px_y}) for world_pt={world_pt:?}"
+        );
+        let ray = scene0
+            .camera
+            .screen_pixel_to_ray(px_x as f32 + 0.5, px_y as f32 + 0.5, W, H);
+        let cpu_pick = pick_scene_3d(&ray, &scene0, colliders, 50.0).map(|h| h.target);
+        assert_eq!(
+            cpu_pick,
+            Some(expected_cpu),
+            "CPU pick_scene_3d mismatch at pixel ({px_x}, {px_y}) for world_pt={world_pt:?}"
+        );
+    }
+
+    // `+100 km` camera-relative f64 bit-identity + device-loss recovery!
+    let scene_100km = build_lit_scene([100_000.0, -5_000.0, 100_000.0]);
+    let _ = renderer.render_frame(&mut gpu, &scene_100km, None).unwrap();
+    let lit_100km = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        lit0, lit_100km,
+        "mirrored FrontFace::Cw + Transform3dOverride scene must render bit-identically at +100 km"
+    );
+
+    gpu.recreate_device_blocking().unwrap();
+    let _ = renderer.render_frame(&mut gpu, &scene0, None).unwrap();
+    let lit_recovered = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        lit0, lit_recovered,
+        "all FrontFace::Cw pipeline variants must survive device-loss recovery bit-identically"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
 }

@@ -674,7 +674,17 @@ pub fn ray_intersect_mesh_quat(
     )
 }
 
-fn ray_intersect_mesh_rot_scale(
+/// Exact ray-vs-linear-3x3-transformed-mesh intersection using `f64` relative translation
+/// (`+100 km` bit-identical), arbitrary `3x3` orientation/non-uniform-scale/shear/mirrored basis
+/// (`upper3x3(rot_scale)`), local AABB broad-phase culling, and Möller–Trumbore narrow-phase
+/// intersection.
+///
+/// When `det(upper3x3) < 0.0` (mirrored negative scale), transforming the ray by `upper3x3^-1`
+/// reflects world `FrontFace::Cw` triangles back into local `FrontFace::Ccw` `(p0, p1, p2)` order,
+/// matching [`crate::Renderer3d`]'s `FrontFace::Cw` pipeline selection and preserving exact
+/// `(tri[0], tri[1], tri[2])` barycentric coordinates.
+#[must_use]
+pub fn ray_intersect_mesh_rot_scale(
     ray: &Ray3d,
     collider: &MeshCollider3d,
     position_world: [f64; 3],
@@ -715,8 +725,9 @@ fn ray_intersect_mesh_rot_scale(
         return None;
     }
 
-    // Negative determinant (mirrored scale) flips triangle winding; handle cleanly when single-sided.
-    let flipped_winding = det < 0.0;
+    // Note: `inv_upper` already reflects mirrored (`det < 0.0`, world `FrontFace::Cw`) rays back
+    // into local `FrontFace::Ccw` `(p0, p1, p2)` winding; keeping `(p0, p1, p2)` unswapped matches
+    // GPU `FrontFace::Cw` back-face culling and preserves `(tri[0], tri[1], tri[2])` barycentrics.
     let mut best: Option<(f32, [f32; 2], Vec3, u32, bool)> = None;
     for (tri_i, tri) in collider.indices.as_chunks::<3>().0.iter().enumerate() {
         let Some(&p0) = collider
@@ -737,19 +748,9 @@ fn ray_intersect_mesh_rot_scale(
         else {
             continue;
         };
-        let (v0, v1, v2) = if flipped_winding {
-            (
-                Vec3::from_array(p0),
-                Vec3::from_array(p2),
-                Vec3::from_array(p1),
-            )
-        } else {
-            (
-                Vec3::from_array(p0),
-                Vec3::from_array(p1),
-                Vec3::from_array(p2),
-            )
-        };
+        let v0 = Vec3::from_array(p0);
+        let v1 = Vec3::from_array(p1);
+        let v2 = Vec3::from_array(p2);
         if let Some((t_local, bary, local_n, back_face)) = ray_intersect_triangle_local(
             local_origin,
             local_dir,
@@ -826,12 +827,12 @@ pub fn pick_scene_with_debris_3d<'a>(
         let Some(collider) = colliders(item.mesh) else {
             continue;
         };
-        if let Some(hit) = ray_intersect_mesh(
+        let rot_scale = scene.item_rot_scale_mat4(item_i);
+        if let Some(hit) = ray_intersect_mesh_rot_scale(
             ray,
             collider,
             item.position_world,
-            item.rotation_y_radians,
-            item.scale,
+            rot_scale,
             item.material.double_sided,
             best_dist,
         ) && hit.distance < best_dist
@@ -853,12 +854,12 @@ pub fn pick_scene_with_debris_3d<'a>(
         };
         let batch_u32 = u32::try_from(batch_i).unwrap_or(u32::MAX);
         for (inst_i, inst) in batch.instances.iter().enumerate() {
-            if let Some(hit) = ray_intersect_mesh(
+            let rot_scale = scene.batch_instance_rot_scale_mat4(batch_i, inst_i);
+            if let Some(hit) = ray_intersect_mesh_rot_scale(
                 ray,
                 collider,
                 inst.position_world,
-                inst.rotation_y_radians,
-                inst.scale,
+                rot_scale,
                 batch.material.double_sided,
                 best_dist,
             ) && hit.distance < best_dist
@@ -976,12 +977,12 @@ pub fn pick_scene_all_with_debris_3d<'a>(
         let Some(collider) = colliders(item.mesh) else {
             continue;
         };
-        if let Some(hit) = ray_intersect_mesh(
+        let rot_scale = scene.item_rot_scale_mat4(item_i);
+        if let Some(hit) = ray_intersect_mesh_rot_scale(
             ray,
             collider,
             item.position_world,
-            item.rotation_y_radians,
-            item.scale,
+            rot_scale,
             item.material.double_sided,
             limit,
         ) {
@@ -1001,12 +1002,12 @@ pub fn pick_scene_all_with_debris_3d<'a>(
         };
         let batch_u32 = u32::try_from(batch_i).unwrap_or(u32::MAX);
         for (inst_i, inst) in batch.instances.iter().enumerate() {
-            if let Some(hit) = ray_intersect_mesh(
+            let rot_scale = scene.batch_instance_rot_scale_mat4(batch_i, inst_i);
+            if let Some(hit) = ray_intersect_mesh_rot_scale(
                 ray,
                 collider,
                 inst.position_world,
-                inst.rotation_y_radians,
-                inst.scale,
+                rot_scale,
                 batch.material.double_sided,
                 limit,
             ) {
@@ -1522,5 +1523,92 @@ mod tests {
                 "point behind near plane must return None under {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn mirrored_negative_scale_mesh_picking_preserves_front_face_and_barycentrics() {
+        use crate::geometry::{MeshData3d, Vertex3d};
+
+        // Single +Z-facing triangle `(0,0,0), (2,0,0), (0,2,0)` (local CCW `+Z` front face).
+        let tri_mesh = MeshData3d {
+            vertices: vec![
+                Vertex3d {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                    joints_packed: 0,
+                    weights: [255, 0, 0, 0],
+                },
+                Vertex3d {
+                    position: [2.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [1.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                    joints_packed: 0,
+                    weights: [255, 0, 0, 0],
+                },
+                Vertex3d {
+                    position: [0.0, 2.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0, 1.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                    joints_packed: 0,
+                    weights: [255, 0, 0, 0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let collider = MeshCollider3d::from_mesh(&tri_mesh);
+
+        // Under X-mirror `[-1, 1, 1]`, local `(u=0.25, v=0.5)` -> local `(0.5, 1.0, 0.0)` -> world `(-0.5, 1.0, 0.0)`.
+        // Shooting from `+Z` (`[0, 0, -1]`) hits the `FrontFace::Cw` front face (`double_sided = false`),
+        // whereas shooting from `-Z` (`[0, 0, +1]`) hits the back face and MUST return `None` when `double_sided = false`!
+        let front_ray = Ray3d::new([-0.5, 1.0, 3.0], [0.0, 0.0, -1.0]);
+        let hit = ray_intersect_mesh(
+            &front_ray,
+            &collider,
+            [0.0, 0.0, 0.0],
+            0.0,
+            [-1.0, 1.0, 1.0],
+            false,
+            20.0,
+        )
+        .expect("single-sided mirrored [-1, 1, 1] front face must be pickable");
+        assert!(!hit.back_face);
+        assert!((hit.distance - 3.0).abs() < 1e-5);
+        assert!((hit.normal_world[2] - 1.0).abs() < 1e-5);
+        assert!(
+            (hit.barycentric[0] - 0.25).abs() < 1e-5 && (hit.barycentric[1] - 0.5).abs() < 1e-5,
+            "expected exact unswapped (u=0.25, v=0.5) barycentrics, got {:?}",
+            hit.barycentric
+        );
+
+        let back_ray = Ray3d::new([-0.5, 1.0, -3.0], [0.0, 0.0, 1.0]);
+        assert!(
+            ray_intersect_mesh(
+                &back_ray,
+                &collider,
+                [0.0, 0.0, 0.0],
+                0.0,
+                [-1.0, 1.0, 1.0],
+                false,
+                20.0,
+            )
+            .is_none(),
+            "single-sided mirrored [-1, 1, 1] back face must be culled"
+        );
+        let ds_back_hit = ray_intersect_mesh(
+            &back_ray,
+            &collider,
+            [0.0, 0.0, 0.0],
+            0.0,
+            [-1.0, 1.0, 1.0],
+            true,
+            20.0,
+        )
+        .expect("double-sided mirrored back face must hit");
+        assert!(ds_back_hit.back_face);
+        assert!((ds_back_hit.normal_world[2] + 1.0).abs() < 1e-5);
     }
 }
