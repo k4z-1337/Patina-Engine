@@ -79,10 +79,13 @@ pub use culling::{
     cull_objects_with_hiz_cpu, world_bounding_sphere_from_model,
 };
 pub use debris3d::{
-    DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d, DebrisDrawBucket3d,
-    DebrisMaterialEntry3d, DebrisPrepareReport3d, MAX_DEBRIS_BUCKETS_3D, MAX_DEBRIS_CHUNKS_3D,
-    MAX_DEBRIS_MATERIAL_SLOTS_3D, PieceKey, generate_fractured_chunk_lod0,
-    generate_fractured_chunk_lod1, generate_reference_collapse_chunks,
+    Chunk3Input3d, DEBRIS_PICK_BATCH_BASE_3D, DebrisBatchPool3d, DebrisBudget3d,
+    DebrisChunkInput3d, DebrisClass3d, DebrisDrawBucket3d, DebrisMaterialEntry3d,
+    DebrisPrepareReport3d, DestructionPreset3d, MAX_DEBRIS_BUCKETS_3D, MAX_DEBRIS_CHUNKS_3D,
+    MAX_DEBRIS_MATERIAL_SLOTS_3D, PieceKey, PieceState3d, SAG_DRAW_M_3D, debug_piece_colour_rgba8,
+    generate_fractured_chunk_lod0, generate_fractured_chunk_lod1,
+    generate_reference_collapse_chunks, srgb_u8_to_linear_f32, stress_tint_linear_rgb,
+    stress_tint_rgba8,
 };
 pub use debug_lines::{
     DEBUG_LINES_WGSL, DebugLine3d, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
@@ -134,8 +137,9 @@ pub use particles3d::{
 };
 pub use picking::{
     ANALYTIC_TRIANGLE_INDEX, Aabb3d, MeshCollider3d, PickTarget3d, Ray3d, RayHit3d, ScenePickHit3d,
-    pick_scene_3d, pick_scene_all_3d, ray_intersect_aabb_local, ray_intersect_mesh,
-    ray_intersect_plane, ray_intersect_sphere, ray_intersect_triangle_local,
+    pick_scene_3d, pick_scene_all_3d, pick_scene_all_with_debris_3d, pick_scene_with_debris_3d,
+    ray_intersect_aabb_local, ray_intersect_mesh, ray_intersect_mesh_quat, ray_intersect_plane,
+    ray_intersect_sphere, ray_intersect_triangle_local,
 };
 pub use point_shadows::{
     MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_ATLAS_HEIGHT_3D, POINT_SHADOW_ATLAS_WIDTH_3D,
@@ -157,7 +161,7 @@ pub use renderer3d::{
 pub use selection3d::{
     GpuObjectPick3d, OBJECT_ID_3D_WGSL, ObjectIdPassUniform3d, SELECTION_OUTLINE_3D_WGSL,
     SelectionOutline3dSettings, SelectionOutlineUniform3d, decode_object_id_rgba8,
-    encode_instance_id_rgba8, encode_item_id_rgba8,
+    encode_debris_id_rgba8, encode_instance_id_rgba8, encode_item_id_rgba8,
 };
 pub use skinning::{
     AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, FabrikIk3d,

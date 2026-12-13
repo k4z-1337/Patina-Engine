@@ -8103,3 +8103,557 @@ fn live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU proofs"
+)]
+fn live_3d_destruction_chunk3_cues_preset_budgets_and_piece_key_picking() {
+    use engine_gpu_3d::{
+        Chunk3Input3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
+        DebrisMaterialEntry3d, DestructionPreset3d, GpuObjectPick3d, PieceKey, PieceState3d,
+        SelectionOutline3dSettings, generate_fractured_chunk_lod0, generate_fractured_chunk_lod1,
+        generate_reference_collapse_chunks, pick_scene_with_debris_3d,
+    };
+
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 320u32;
+    let h = 180u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let pillar_mesh_data = generate_box([0.55, 1.8, 0.45]);
+    let lod0_mesh_data = generate_fractured_chunk_lod0([1.0, 1.0, 1.0]);
+    let lod1_mesh_data = generate_fractured_chunk_lod1([1.0, 1.0, 1.0]);
+    let pillar_col = MeshCollider3d::from_mesh(&pillar_mesh_data);
+    let lod0_col = MeshCollider3d::from_mesh(&lod0_mesh_data);
+    let lod1_col = MeshCollider3d::from_mesh(&lod1_mesh_data);
+
+    let pillar_mesh = renderer
+        .upload_mesh(&mut gpu, "pick_pillar", &pillar_mesh_data)
+        .unwrap();
+    let lod0_mesh = renderer
+        .upload_mesh(&mut gpu, "pick_chunk_lod0", &lod0_mesh_data)
+        .unwrap();
+    let lod1_mesh = renderer
+        .upload_mesh(&mut gpu, "pick_chunk_lod1", &lod1_mesh_data)
+        .unwrap();
+
+    let materials = [
+        DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.82, 0.80, 0.76], 0.0, 0.75),
+            lod0_mesh,
+            lod1_mesh,
+        },
+        DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.58, 0.50, 0.42], 0.0, 0.85),
+            lod0_mesh,
+            lod1_mesh,
+        },
+    ];
+
+    let build_scene = |off: [f64; 3], with_selection: bool| -> Scene3d {
+        let mut selection = SelectionOutline3dSettings::default();
+        if with_selection {
+            selection = SelectionOutline3dSettings::items(vec![0]);
+            selection.fill_tint = [0.10, 0.95, 0.20, 0.55];
+        }
+        Scene3d {
+            camera: Camera3d {
+                position_world: [off[0], off[1] + 1.6, off[2] + 6.4],
+                target_world: [off[0], off[1] + 1.5, off[2]],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.1,
+                far: 120.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.35, 0.85, 0.65],
+                color: [1.0, 0.98, 0.95],
+                intensity: 2.6,
+                shadow_focus_world: off,
+                stabilize_texels: false,
+                ..DirectionalLight3d::default()
+            },
+            items: vec![DrawItem3d {
+                mesh: pillar_mesh,
+                position_world: [off[0], off[1] + 1.6, off[2] - 1.8],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([0.35, 0.40, 0.52], 0.0, 0.8),
+                casts_shadow: true,
+                skin_joint_base: None,
+            }],
+            selection,
+            ..Scene3d::default()
+        }
+    };
+
+    let mut pool = DebrisBatchPool3d::with_capacity(512);
+    let scene_base = build_scene([0.0, 0.0, 0.0], false);
+
+    // 1. Disabled default budget allocates zero debris GPU resources even during pixel picking.
+    let disabled_budget = DebrisBudget3d::default();
+    let dummy_chunks = generate_reference_collapse_chunks(7, 10, 8, 8, 16, [0.0, 0.0, 0.0]);
+    let center_disabled_pick = renderer
+        .pick_object_at_pixel_with_debris(
+            &mut gpu,
+            &scene_base,
+            &mut pool,
+            &materials,
+            &dummy_chunks,
+            &disabled_budget,
+            w / 2,
+            h / 2,
+        )
+        .unwrap();
+    assert!(
+        !renderer.has_debris_gpu_resources(),
+        "disabled DebrisBudget3d must allocate zero debris GPU buffers during picking"
+    );
+    assert_eq!(
+        center_disabled_pick,
+        Some(GpuObjectPick3d::Item { item_index: 0 })
+    );
+
+    // 2. Chunk3Input3d: Gone omission + drawn-only 0.15 m sag & red stress tint cue vs game mode.
+    let cue_beam = Chunk3Input3d {
+        key: PieceKey::new(0x0001_0000_0000_0010, 3),
+        state: PieceState3d::Intact,
+        position_world: [0.0, 1.65, 0.4],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        half_m: [1.1, 0.32, 0.35],
+    };
+    let gone_piece = Chunk3Input3d {
+        key: PieceKey::new(0x0001_0000_0000_0010, 4),
+        state: PieceState3d::Gone,
+        position_world: [0.0, 1.65, 1.2],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        half_m: [0.8, 0.8, 0.8],
+    };
+    let chunks_no_cue: Vec<DebrisChunkInput3d> = [cue_beam, gone_piece]
+        .iter()
+        .filter_map(|c| c.to_unit_half_extent_debris_chunk(0, 1.0, 1.0, false))
+        .collect();
+    let chunks_with_cue: Vec<DebrisChunkInput3d> = [cue_beam, gone_piece]
+        .iter()
+        .filter_map(|c| c.to_unit_half_extent_debris_chunk(0, 1.0, 1.0, true))
+        .collect();
+    assert_eq!(chunks_no_cue.len(), 1, "PieceState3d::Gone must be omitted");
+    assert_eq!(chunks_with_cue.len(), 1);
+
+    let active_budget = DebrisBudget3d::desktop_webgpu();
+    let (stats_no_cue, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_base,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_no_cue,
+            &active_budget,
+        )
+        .unwrap();
+    assert_eq!(stats_no_cue.debris_structural_drawn, 1);
+    let rgba_no_cue = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let (stats_with_cue, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_base,
+            None,
+            &mut pool,
+            &materials,
+            &chunks_with_cue,
+            &active_budget,
+        )
+        .unwrap();
+    assert_eq!(stats_with_cue.debris_structural_drawn, 1);
+    let rgba_with_cue = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let sagged_px = scene_base
+        .camera
+        .project_world_to_screen([0.0, 1.50, 0.4], w, h)
+        .unwrap();
+    let cue_idx = ((sagged_px[1] as usize) * (w as usize) + (sagged_px[0] as usize)) * 4;
+    let px_plain = &rgba_no_cue[cue_idx..cue_idx + 4];
+    let px_tinted = &rgba_with_cue[cue_idx..cue_idx + 4];
+    assert!(
+        px_tinted[0] > px_tinted[1].saturating_add(45)
+            && px_plain[1] > px_tinted[1].saturating_add(30),
+        "Intact stress=1.0 cue must visibly tint the 3D chunk red: plain={px_plain:?}, tinted={px_tinted:?}"
+    );
+    let cue_diff_px = rgba_no_cue
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_with_cue.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        cue_diff_px > 200,
+        "0.15 m sag + red stress tint must visibly shift/tint pixels, diff_px={cue_diff_px}"
+    );
+
+    // 3. DestructionPreset3d active-body caps enforced cleanly on GPU.
+    let heavy_chunks = generate_reference_collapse_chunks(99, 18, 120, 120, 180, [0.0, 0.0, 0.0]);
+    let mp_weak_budget = DebrisBudget3d::for_preset_3d(DestructionPreset3d::MultiplayerSafe, true);
+    let (mp_stats, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_base,
+            None,
+            &mut pool,
+            &materials,
+            &heavy_chunks,
+            &mp_weak_budget,
+        )
+        .unwrap();
+    assert!(mp_stats.debris_structural_drawn <= 32 && mp_stats.debris_structural_drawn > 0);
+    assert!(mp_stats.debris_rubble_drawn <= 32 && mp_stats.debris_rubble_drawn > 0);
+    assert!(
+        mp_stats.debris_forward_draws + mp_stats.debris_shadow_draws <= 24,
+        "MultiplayerSafe weak budget must stay <= 24 draws"
+    );
+
+    let cosmetic_budget = DebrisBudget3d::for_preset_3d(DestructionPreset3d::Cosmetic, false);
+    let (cosm_stats, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_base,
+            None,
+            &mut pool,
+            &materials,
+            &heavy_chunks,
+            &cosmetic_budget,
+        )
+        .unwrap();
+    assert_eq!(cosm_stats.debris_structural_drawn, 0);
+    assert_eq!(cosm_stats.debris_rubble_drawn, 0);
+    assert!(cosm_stats.debris_cosmetic_drawn > 0);
+
+    // 4. GPU Object-ID vs CPU quaternion ray picking -> Option<PieceKey> + selection occlusion + 100 km!
+    let struct_key = PieceKey::new(0x0001_0000_0000_0001, 42);
+    let rubble_key = PieceKey::new(0x0002_0000_0000_0002, 7);
+    let q_tumbled = glam::Quat::from_euler(glam::EulerRot::YXZ, 0.62, -0.45, 0.88).to_array();
+    let q_rubble = glam::Quat::from_euler(glam::EulerRot::YXZ, -0.35, 0.22, 0.18).to_array();
+
+    let build_pick_chunks = |off: [f64; 3]| -> Vec<DebrisChunkInput3d> {
+        let structural = Chunk3Input3d {
+            key: struct_key,
+            state: PieceState3d::Falling,
+            position_world: [off[0] - 1.65, off[1] + 1.6, off[2] + 0.1],
+            rotation: q_tumbled,
+            half_m: [0.52, 0.44, 0.48],
+        }
+        .to_unit_half_extent_debris_chunk(0, 0.0, 0.0, false)
+        .unwrap();
+        let rubble = Chunk3Input3d {
+            key: rubble_key,
+            state: PieceState3d::Rubble,
+            // Positioned directly in front of DrawItem3d(0) to test foreground debris depth occlusion!
+            position_world: [off[0], off[1] + 1.35, off[2] + 0.3],
+            rotation: q_rubble,
+            half_m: [0.58, 0.46, 0.50],
+        }
+        .to_unit_half_extent_debris_chunk(1, 0.0, 0.0, false)
+        .unwrap();
+        let cosmetic = DebrisChunkInput3d {
+            key: None,
+            class: DebrisClass3d::CosmeticShard,
+            material_slot: 0,
+            position_world: [off[0] + 1.65, off[1] + 1.55, off[2] + 0.1],
+            rotation_quat: q_tumbled,
+            scale: [0.48, 0.44, 0.48],
+            tint: [0.9, 0.88, 0.84],
+            bounding_radius_local: 3.0_f32.sqrt(),
+        };
+        vec![cosmetic, rubble, structural]
+    };
+
+    let collider_lookup = |mh: MeshHandle3d| -> Option<&MeshCollider3d> {
+        if mh == pillar_mesh {
+            Some(&pillar_col)
+        } else if mh == lod0_mesh {
+            Some(&lod0_col)
+        } else if mh == lod1_mesh {
+            Some(&lod1_col)
+        } else {
+            None
+        }
+    };
+
+    let scene_sel_origin = build_scene([0.0, 0.0, 0.0], true);
+    let pick_chunks_origin = build_pick_chunks([0.0, 0.0, 0.0]);
+
+    // Render full scene with SelectionOutline3dSettings active on background pillar (item 0).
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_sel_origin,
+            None,
+            &mut pool,
+            &materials,
+            &pick_chunks_origin,
+            &active_budget,
+        )
+        .unwrap();
+    let ldr_sel_origin = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // Verify foreground rubble center is NOT green-tinted by occluded item 0's fill_tint!
+    let rubble_screen = scene_sel_origin
+        .camera
+        .project_world_to_screen([0.0, 1.35, 0.3], w, h)
+        .unwrap();
+    let rub_x = rubble_screen[0].floor() as u32;
+    let rub_y = rubble_screen[1].floor() as u32;
+    let rub_px_i = ((rub_y as usize) * (w as usize) + (rub_x as usize)) * 4;
+    let rub_ldr = &ldr_sel_origin[rub_px_i..rub_px_i + 4];
+    assert!(
+        rub_ldr[0] >= rub_ldr[1],
+        "foreground rubble occluding selected item 0 must not receive item 0 green fill_tint: {rub_ldr:?}"
+    );
+
+    // Probe 5 screen targets on BOTH GPU Object-ID buffer and CPU quaternion raycast:
+    //   1. Tumbled Falling structural chunk -> Some(struct_key)
+    //   2. Foreground Rubble chunk occluding Item 0 -> Some(rubble_key)
+    //   3. Tumbled CosmeticShard -> debris hit with PieceKey == None
+    //   4. Unoccluded top of background Pillar (Item 0) -> Item { item_index: 0 }, PieceKey == None
+    //   5. Empty sky corner (4, 4) -> None
+    let struct_screen = scene_sel_origin
+        .camera
+        .project_world_to_screen([-1.65, 1.6, 0.1], w, h)
+        .unwrap();
+    let cosm_screen = scene_sel_origin
+        .camera
+        .project_world_to_screen([1.65, 1.55, 0.1], w, h)
+        .unwrap();
+    let pillar_top_screen = scene_sel_origin
+        .camera
+        .project_world_to_screen([0.0, 2.95, -1.8], w, h)
+        .unwrap();
+
+    for (label, px_u, py_u, expect_debris, expect_key, expect_item0) in [
+        (
+            "structural_tumbled",
+            struct_screen[0].floor() as u32,
+            struct_screen[1].floor() as u32,
+            true,
+            Some(struct_key),
+            false,
+        ),
+        (
+            "rubble_occluder",
+            rub_x,
+            rub_y,
+            true,
+            Some(rubble_key),
+            false,
+        ),
+        (
+            "cosmetic_shard",
+            cosm_screen[0].floor() as u32,
+            cosm_screen[1].floor() as u32,
+            true,
+            None,
+            false,
+        ),
+        (
+            "background_pillar_top",
+            pillar_top_screen[0].floor() as u32,
+            pillar_top_screen[1].floor() as u32,
+            false,
+            None,
+            true,
+        ),
+    ] {
+        let gpu_pick = renderer
+            .pick_object_at_pixel_with_debris(
+                &mut gpu,
+                &scene_sel_origin,
+                &mut pool,
+                &materials,
+                &pick_chunks_origin,
+                &active_budget,
+                px_u,
+                py_u,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: expected GPU pick hit at ({px_u}, {py_u})"));
+        let ray = scene_sel_origin.camera.screen_pixel_to_ray(
+            (px_u as f32) + 0.5,
+            (py_u as f32) + 0.5,
+            w,
+            h,
+        );
+        let cpu_hit = pick_scene_with_debris_3d(
+            &ray,
+            &scene_sel_origin,
+            Some((&pool, &materials, &pick_chunks_origin)),
+            collider_lookup,
+            120.0,
+        )
+        .unwrap_or_else(|| panic!("{label}: expected CPU ray pick hit at ({px_u}, {py_u})"));
+
+        assert_eq!(gpu_pick.is_debris(), expect_debris, "{label} GPU is_debris");
+        assert_eq!(
+            cpu_hit.target.is_debris(),
+            expect_debris,
+            "{label} CPU is_debris"
+        );
+        assert_eq!(
+            pool.resolve_gpu_pick(gpu_pick),
+            expect_key,
+            "{label} GPU PieceKey"
+        );
+        assert_eq!(
+            pool.resolve_cpu_pick(cpu_hit.target),
+            expect_key,
+            "{label} CPU PieceKey"
+        );
+        if expect_debris {
+            match (gpu_pick, cpu_hit.target) {
+                (
+                    GpuObjectPick3d::Debris {
+                        bucket_index: gb,
+                        admitted_index: ga,
+                    },
+                    PickTarget3d::Debris {
+                        bucket_index: cb,
+                        admitted_index: ca,
+                    },
+                ) => {
+                    assert_eq!((gb, ga), (cb, ca), "{label} exact bucket & admitted index");
+                }
+                other => panic!("{label}: expected Debris variants, got {other:?}"),
+            }
+        } else if expect_item0 {
+            assert_eq!(gpu_pick, GpuObjectPick3d::Item { item_index: 0 });
+            assert_eq!(cpu_hit.target, PickTarget3d::Item { item_index: 0 });
+        }
+    }
+
+    // Empty sky corner returns None on both GPU and CPU.
+    let sky_gpu = renderer
+        .pick_object_at_pixel_with_debris(
+            &mut gpu,
+            &scene_sel_origin,
+            &mut pool,
+            &materials,
+            &pick_chunks_origin,
+            &active_budget,
+            4,
+            4,
+        )
+        .unwrap();
+    let sky_ray = scene_sel_origin.camera.screen_pixel_to_ray(4.5, 4.5, w, h);
+    let sky_cpu = pick_scene_with_debris_3d(
+        &sky_ray,
+        &scene_sel_origin,
+        Some((&pool, &materials, &pick_chunks_origin)),
+        collider_lookup,
+        120.0,
+    );
+    assert_eq!(sky_gpu, None);
+    assert_eq!(sky_cpu, None);
+
+    // +100 km camera-relative invariance for BOTH full Object-ID texture AND rendered LDR frame!
+    let id_tex_origin = renderer
+        .render_object_id_buffer_with_debris(
+            &mut gpu,
+            &scene_sel_origin,
+            &mut pool,
+            &materials,
+            &pick_chunks_origin,
+            &active_budget,
+        )
+        .unwrap();
+    let id_bytes_origin = gpu.readback_rgba8(id_tex_origin).unwrap();
+
+    let far_off = [100_000.0, -5_000.0, 100_000.0];
+    let scene_sel_far = build_scene(far_off, true);
+    let pick_chunks_far = build_pick_chunks(far_off);
+    let id_tex_far = renderer
+        .render_object_id_buffer_with_debris(
+            &mut gpu,
+            &scene_sel_far,
+            &mut pool,
+            &materials,
+            &pick_chunks_far,
+            &active_budget,
+        )
+        .unwrap();
+    let id_bytes_far = gpu.readback_rgba8(id_tex_far).unwrap();
+    let max_id_diff = id_bytes_origin
+        .iter()
+        .zip(id_bytes_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_id_diff, 0,
+        "GPU Object-ID buffer with 3D debris must be 100% bit-identical at +100 km (max_diff={max_id_diff})!"
+    );
+
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_sel_far,
+            None,
+            &mut pool,
+            &materials,
+            &pick_chunks_far,
+            &active_budget,
+        )
+        .unwrap();
+    let ldr_sel_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_ldr_diff = ldr_sel_origin
+        .iter()
+        .zip(ldr_sel_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_ldr_diff, 0,
+        "Selection-outlined 3D debris scene must render 100% bit-identically at +100 km (max_diff={max_ldr_diff})!"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_debris_piece_key_picking_ok: backend={:?} tier={:?} cue_diff_px={cue_diff_px} \
+         mp_weak=(struct={} rubble={} draws={}) cosm_only_drawn={} gpu_cpu_piece_key_parity=true 100km_id_exact=true",
+        gpu.capabilities().backend,
+        gpu.capabilities().tier,
+        mp_stats.debris_structural_drawn,
+        mp_stats.debris_rubble_drawn,
+        mp_stats.debris_forward_draws + mp_stats.debris_shadow_draws,
+        cosm_stats.debris_cosmetic_drawn,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

@@ -32,6 +32,25 @@ pub enum GpuObjectPick3d {
         /// Original pre-cull zero-based index into `batch.instances` (`0..65_536`).
         instance_index: u32,
     },
+    /// Hit a hardware-instanced 3D destruction debris chunk prepared by [`crate::DebrisBatchPool3d`].
+    ///
+    /// Pass this pick to [`crate::DebrisBatchPool3d::resolve_gpu_pick`] (or
+    /// `pool.accepted_piece_key(admitted_index)`) to obtain `Some(PieceKey)` for authoritative
+    /// structural/rubble chunks or `None` for local cosmetic shards.
+    Debris {
+        /// Zero-based debris draw bucket index (`(material_slot << 1) | lod`, `0..16`).
+        bucket_index: u32,
+        /// Admitted chunk index inside [`crate::DebrisBatchPool3d`] (`0..2_048`).
+        admitted_index: u32,
+    },
+}
+
+impl GpuObjectPick3d {
+    /// Returns `true` when this pixel hit belongs to a 3D destruction debris chunk.
+    #[must_use]
+    pub const fn is_debris(&self) -> bool {
+        matches!(self, Self::Debris { .. })
+    }
 }
 
 /// Studio / gameplay 3D selection silhouette outline settings on [`crate::Scene3d`].
@@ -228,6 +247,17 @@ pub fn encode_instance_id_rgba8(batch_index: u32, instance_index: u32, selected:
     [r, g, b, if selected { 255 } else { 128 }]
 }
 
+/// Encodes a hardware-instanced 3D destruction debris chunk (`bucket_index` in `0..63`,
+/// `admitted_index` in `0..65_536`) into `Rgba8Unorm` bytes (`R = 192..=254`).
+#[must_use]
+pub fn encode_debris_id_rgba8(bucket_index: u32, admitted_index: u32) -> [u8; 4] {
+    let r = u8::try_from(192 + bucket_index.min(62)).unwrap_or(254);
+    let inst = admitted_index.min(65_535);
+    let g = u8::try_from(inst & 0xFF).unwrap_or(0);
+    let b = u8::try_from((inst >> 8) & 0xFF).unwrap_or(0);
+    [r, g, b, 128]
+}
+
 /// Decodes an `Rgba8Unorm` pixel read back from `object_id_tex` into a [`GpuObjectPick3d`]
 /// (`None` for empty background / sky `[0, 0, 0, 0]`).
 #[must_use]
@@ -239,12 +269,19 @@ pub fn decode_object_id_rgba8(px: [u8; 4]) -> Option<GpuObjectPick3d> {
         Some(GpuObjectPick3d::Item {
             item_index: u32::from(px[0] - 1),
         })
-    } else {
+    } else if px[0] < 192 {
         let batch_index = u32::from(px[0] - 128);
         let instance_index = u32::from(px[1]) | (u32::from(px[2]) << 8);
         Some(GpuObjectPick3d::Instance {
             batch_index,
             instance_index,
+        })
+    } else {
+        let bucket_index = u32::from(px[0] - 192);
+        let admitted_index = u32::from(px[1]) | (u32::from(px[2]) << 8);
+        Some(GpuObjectPick3d::Debris {
+            bucket_index,
+            admitted_index,
         })
     }
 }
@@ -367,7 +404,7 @@ fn vs_object_id(
     var encoded = vec4<f32>(0.0);
     if (inst_tint.w > 0.5) {
         active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
-        let b_idx = min(pick_batch_id, 63u);
+        let b_idx = min(pick_batch_id, 126u);
         let i_idx = min(pick_inst_id, 65535u);
         let sel = bit_is_set(id_u.selected_batch_lo, id_u.selected_batch_hi, b_idx);
         let a_val = select(128.0 / 255.0, 1.0, sel);
@@ -495,6 +532,20 @@ mod tests {
                 assert_eq!(px[3] > 200, sel);
             }
         }
+        for bucket_idx in 0u32..16u32 {
+            for admitted_idx in [0u32, 1, 255, 256, 1023, 2047] {
+                let px = encode_debris_id_rgba8(bucket_idx, admitted_idx);
+                let decoded = decode_object_id_rgba8(px).expect("debris ID decodes");
+                assert!(decoded.is_debris());
+                assert_eq!(
+                    decoded,
+                    GpuObjectPick3d::Debris {
+                        bucket_index: bucket_idx,
+                        admitted_index: admitted_idx,
+                    }
+                );
+            }
+        }
         for (batch_idx, inst_idx) in [(0u32, 0u32), (0, 47), (5, 1024), (63, 65_535)] {
             for sel in [false, true] {
                 let px = encode_instance_id_rgba8(batch_idx, inst_idx, sel);
@@ -506,6 +557,20 @@ mod tests {
                     })
                 );
                 assert_eq!(px[3] > 200, sel);
+            }
+        }
+        for bucket_idx in 0u32..16u32 {
+            for admitted_idx in [0u32, 1, 255, 256, 1023, 2047] {
+                let px = encode_debris_id_rgba8(bucket_idx, admitted_idx);
+                let decoded = decode_object_id_rgba8(px).expect("debris ID decodes");
+                assert!(decoded.is_debris());
+                assert_eq!(
+                    decoded,
+                    GpuObjectPick3d::Debris {
+                        bucket_index: bucket_idx,
+                        admitted_index: admitted_idx,
+                    }
+                );
             }
         }
 

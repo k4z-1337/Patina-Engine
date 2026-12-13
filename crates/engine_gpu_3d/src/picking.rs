@@ -11,10 +11,11 @@
 //!   [`crate::DrawItem3d`] entries and [`crate::InstancedBatch3d`] instances while honoring
 //!   [`crate::Material3d::double_sided`] backface culling.
 
-use glam::{Mat3, Mat4, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 use crate::camera3d::{Camera3d, f64_to_f32_camera_rel, normal_matrix_from_model};
+use crate::debris3d::{DebrisBatchPool3d, DebrisChunkInput3d, DebrisMaterialEntry3d};
 use crate::geometry::MeshData3d;
 use crate::renderer3d::{MeshHandle3d, Scene3d};
 
@@ -210,6 +211,25 @@ pub enum PickTarget3d {
         /// Zero-based index into [`crate::InstancedBatch3d::instances`].
         instance_index: u32,
     },
+    /// Hardware-instanced 3D destruction debris chunk prepared by [`crate::DebrisBatchPool3d`].
+    ///
+    /// Pass this target to [`crate::DebrisBatchPool3d::resolve_cpu_pick`] (or
+    /// `pool.accepted_piece_key(admitted_index)`) to obtain `Some(PieceKey)` for authoritative
+    /// structural/rubble chunks or `None` for local cosmetic shards.
+    Debris {
+        /// Zero-based debris draw bucket index (`(material_slot << 1) | lod`, `0..16`).
+        bucket_index: u32,
+        /// Admitted chunk index inside [`crate::DebrisBatchPool3d`] (`0..2_048`).
+        admitted_index: u32,
+    },
+}
+
+impl PickTarget3d {
+    /// Returns `true` when this target belongs to a 3D destruction debris chunk.
+    #[must_use]
+    pub const fn is_debris(&self) -> bool {
+        matches!(self, Self::Debris { .. })
+    }
 }
 
 /// Result of picking a [`Scene3d`] object with a world-space [`Ray3d`].
@@ -483,6 +503,56 @@ pub fn ray_intersect_mesh(
     double_sided: bool,
     max_distance: f32,
 ) -> Option<RayHit3d> {
+    let rot_scale =
+        Mat4::from_rotation_y(rotation_y_radians) * Mat4::from_scale(Vec3::from_array(scale));
+    ray_intersect_mesh_rot_scale(
+        ray,
+        collider,
+        position_world,
+        rot_scale,
+        double_sided,
+        max_distance,
+    )
+}
+
+/// Exact ray-vs-quaternion-transformed-mesh intersection using `f64` relative translation
+/// (`+100 km` bit-identical), arbitrary 3D tumbling orientation `rotation_quat` (`[x, y, z, w]`),
+/// local AABB broad-phase culling, and Möller–Trumbore triangle narrow-phase intersection.
+#[must_use]
+pub fn ray_intersect_mesh_quat(
+    ray: &Ray3d,
+    collider: &MeshCollider3d,
+    position_world: [f64; 3],
+    rotation_quat: [f32; 4],
+    scale: [f32; 3],
+    double_sided: bool,
+    max_distance: f32,
+) -> Option<RayHit3d> {
+    let q = Quat::from_array(rotation_quat);
+    let q_norm = if q.length_squared() > 1e-8 && q.is_finite() {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let rot_scale = Mat4::from_quat(q_norm) * Mat4::from_scale(Vec3::from_array(scale));
+    ray_intersect_mesh_rot_scale(
+        ray,
+        collider,
+        position_world,
+        rot_scale,
+        double_sided,
+        max_distance,
+    )
+}
+
+fn ray_intersect_mesh_rot_scale(
+    ray: &Ray3d,
+    collider: &MeshCollider3d,
+    position_world: [f64; 3],
+    rot_scale: Mat4,
+    double_sided: bool,
+    max_distance: f32,
+) -> Option<RayHit3d> {
     if max_distance <= 0.0 || collider.indices.len() < 3 {
         return None;
     }
@@ -493,8 +563,6 @@ pub fn ray_intersect_mesh(
         f64_to_f32_camera_rel(ray.origin_world[1] - position_world[1]),
         f64_to_f32_camera_rel(ray.origin_world[2] - position_world[2]),
     );
-    let rot_scale =
-        Mat4::from_rotation_y(rotation_y_radians) * Mat4::from_scale(Vec3::from_array(scale));
     let upper = Mat3::from_mat4(rot_scale);
     let det = upper.determinant();
     if det.abs() < 1e-9 {
@@ -602,6 +670,26 @@ pub fn pick_scene_3d<'a>(
     colliders: impl Fn(MeshHandle3d) -> Option<&'a MeshCollider3d>,
     max_distance: f32,
 ) -> Option<ScenePickHit3d> {
+    pick_scene_with_debris_3d(ray, scene, None, colliders, max_distance)
+}
+
+/// Picks the closest struck [`Scene3d`] item, instanced batch element, or admitted 3D destruction
+/// debris chunk (`debris`) along `ray`.
+///
+/// Resolve debris hits to `Option<PieceKey>` via [`crate::DebrisBatchPool3d::resolve_cpu_pick`]
+/// (`Some(PieceKey)` for structural/rubble chunks, `None` for local cosmetic shards).
+#[must_use]
+pub fn pick_scene_with_debris_3d<'a>(
+    ray: &Ray3d,
+    scene: &Scene3d,
+    debris: Option<(
+        &DebrisBatchPool3d,
+        &[DebrisMaterialEntry3d],
+        &[DebrisChunkInput3d],
+    )>,
+    colliders: impl Fn(MeshHandle3d) -> Option<&'a MeshCollider3d>,
+    max_distance: f32,
+) -> Option<ScenePickHit3d> {
     let mut best: Option<ScenePickHit3d> = None;
     let mut best_dist = max_distance.max(0.0);
 
@@ -659,6 +747,67 @@ pub fn pick_scene_3d<'a>(
         }
     }
 
+    if let Some((pool, materials, chunks)) = debris {
+        let buckets = pool.buckets();
+        let admitted_len = u32::try_from(pool.accepted_count()).unwrap_or(0);
+        for admitted_idx in 0..admitted_len {
+            let Some(bucket_idx) = pool.accepted_bucket_index(admitted_idx) else {
+                continue;
+            };
+            let Ok(b_usize) = usize::try_from(bucket_idx) else {
+                continue;
+            };
+            let Some(bucket) = buckets.get(b_usize) else {
+                continue;
+            };
+            if bucket.visible_count == 0 {
+                continue;
+            }
+            let Some(entry) = materials.get(usize::from(bucket.material_slot)) else {
+                continue;
+            };
+            let Some(input_idx) = pool.accepted_input_index(admitted_idx) else {
+                continue;
+            };
+            let Some(chunk) = chunks.get(usize::try_from(input_idx).unwrap_or(usize::MAX)) else {
+                continue;
+            };
+            let mesh = if bucket.lod == 0 {
+                entry.lod0_mesh
+            } else {
+                entry.lod1_mesh
+            };
+            let Some(collider) = colliders(mesh) else {
+                continue;
+            };
+            let scale = [
+                chunk.scale[0].max(0.01),
+                chunk.scale[1].max(0.01),
+                chunk.scale[2].max(0.01),
+            ];
+            if let Some(hit) = ray_intersect_mesh_quat(
+                ray,
+                collider,
+                chunk.position_world,
+                chunk.rotation_quat,
+                scale,
+                entry.material.double_sided,
+                best_dist,
+            ) && hit.distance < best_dist
+            {
+                best_dist = hit.distance;
+                best = Some(ScenePickHit3d {
+                    target: PickTarget3d::Debris {
+                        bucket_index: bucket_idx,
+                        admitted_index: admitted_idx,
+                    },
+                    mesh,
+                    hit,
+                });
+            }
+        }
+    }
+
     best
 }
 
@@ -670,6 +819,24 @@ pub fn pick_scene_3d<'a>(
 pub fn pick_scene_all_3d<'a>(
     ray: &Ray3d,
     scene: &Scene3d,
+    colliders: impl Fn(MeshHandle3d) -> Option<&'a MeshCollider3d>,
+    max_distance: f32,
+) -> Vec<ScenePickHit3d> {
+    pick_scene_all_with_debris_3d(ray, scene, None, colliders, max_distance)
+}
+
+/// Returns **all** struck [`Scene3d`] items, instanced batch elements, and admitted 3D destruction
+/// debris chunks (`debris`) along `ray`, sorted deterministically nearest-first (`distance`, then
+/// [`PickTarget3d`]).
+#[must_use]
+pub fn pick_scene_all_with_debris_3d<'a>(
+    ray: &Ray3d,
+    scene: &Scene3d,
+    debris: Option<(
+        &DebrisBatchPool3d,
+        &[DebrisMaterialEntry3d],
+        &[DebrisChunkInput3d],
+    )>,
     colliders: impl Fn(MeshHandle3d) -> Option<&'a MeshCollider3d>,
     max_distance: f32,
 ) -> Vec<ScenePickHit3d> {
@@ -720,6 +887,65 @@ pub fn pick_scene_all_3d<'a>(
                         instance_index: u32::try_from(inst_i).unwrap_or(u32::MAX),
                     },
                     mesh: batch.mesh,
+                    hit,
+                });
+            }
+        }
+    }
+
+    if let Some((pool, materials, chunks)) = debris {
+        let buckets = pool.buckets();
+        let admitted_len = u32::try_from(pool.accepted_count()).unwrap_or(0);
+        for admitted_idx in 0..admitted_len {
+            let Some(bucket_idx) = pool.accepted_bucket_index(admitted_idx) else {
+                continue;
+            };
+            let Ok(b_usize) = usize::try_from(bucket_idx) else {
+                continue;
+            };
+            let Some(bucket) = buckets.get(b_usize) else {
+                continue;
+            };
+            if bucket.visible_count == 0 {
+                continue;
+            }
+            let Some(entry) = materials.get(usize::from(bucket.material_slot)) else {
+                continue;
+            };
+            let Some(input_idx) = pool.accepted_input_index(admitted_idx) else {
+                continue;
+            };
+            let Some(chunk) = chunks.get(usize::try_from(input_idx).unwrap_or(usize::MAX)) else {
+                continue;
+            };
+            let mesh = if bucket.lod == 0 {
+                entry.lod0_mesh
+            } else {
+                entry.lod1_mesh
+            };
+            let Some(collider) = colliders(mesh) else {
+                continue;
+            };
+            let scale = [
+                chunk.scale[0].max(0.01),
+                chunk.scale[1].max(0.01),
+                chunk.scale[2].max(0.01),
+            ];
+            if let Some(hit) = ray_intersect_mesh_quat(
+                ray,
+                collider,
+                chunk.position_world,
+                chunk.rotation_quat,
+                scale,
+                entry.material.double_sided,
+                limit,
+            ) {
+                hits.push(ScenePickHit3d {
+                    target: PickTarget3d::Debris {
+                        bucket_index: bucket_idx,
+                        admitted_index: admitted_idx,
+                    },
+                    mesh,
                     hit,
                 });
             }
@@ -958,5 +1184,140 @@ mod tests {
         assert_eq!(ds_under.target, PickTarget3d::Item { item_index: 1 });
         assert!(ds_under.hit.back_face);
         assert!(ds_under.hit.normal_world[1] < -0.99);
+    }
+
+    #[test]
+    fn quaternion_debris_ray_picking_resolves_piece_keys_and_is_100km_invariant() {
+        use crate::culling::FrustumPlanes3d;
+        use crate::debris3d::{
+            Chunk3Input3d, DebrisBudget3d, DebrisClass3d, DebrisMaterialEntry3d, PieceKey,
+            PieceState3d, generate_fractured_chunk_lod0, generate_fractured_chunk_lod1,
+        };
+
+        let lod0_col = MeshCollider3d::from_mesh(&generate_fractured_chunk_lod0([1.0, 1.0, 1.0]));
+        let lod1_col = MeshCollider3d::from_mesh(&generate_fractured_chunk_lod1([1.0, 1.0, 1.0]));
+        let h_lod0 = MeshHandle3d(10);
+        let h_lod1 = MeshHandle3d(11);
+        let lookup = |h: MeshHandle3d| -> Option<&MeshCollider3d> {
+            match h.0 {
+                10 => Some(&lod0_col),
+                11 => Some(&lod1_col),
+                _ => None,
+            }
+        };
+        let mats = [DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.8, 0.78, 0.72], 0.0, 0.8),
+            lod0_mesh: h_lod0,
+            lod1_mesh: h_lod1,
+        }];
+
+        let struct_key = PieceKey::new(0x0001_0000_0000_0001, 42);
+        let rubble_key = PieceKey::new(0x0002_0000_0000_0002, 7);
+        let q_tumbled = Quat::from_euler(glam::EulerRot::YXZ, 0.65, -0.48, 0.92).to_array();
+
+        let build_case = |off: [f64; 3]| {
+            let scene = Scene3d {
+                camera: Camera3d {
+                    position_world: [off[0], off[1] + 2.0, off[2] + 8.0],
+                    target_world: [off[0], off[1] + 1.5, off[2]],
+                    up: [0.0, 1.0, 0.0],
+                    fov_y_radians: 45.0_f32.to_radians(),
+                    near: 0.1,
+                    far: 200.0,
+                },
+                ..Scene3d::default()
+            };
+            let structural = Chunk3Input3d {
+                key: struct_key,
+                state: PieceState3d::Falling,
+                position_world: [off[0] - 1.6, off[1] + 1.8, off[2]],
+                rotation: q_tumbled,
+                half_m: [0.55, 0.45, 0.50],
+            }
+            .to_unit_half_extent_debris_chunk(0, 0.0, 0.0, false)
+            .expect("structural");
+            let rubble = Chunk3Input3d {
+                key: rubble_key,
+                state: PieceState3d::Rubble,
+                position_world: [off[0], off[1] + 0.7, off[2]],
+                rotation: Quat::from_rotation_y(0.37).to_array(),
+                half_m: [0.60, 0.40, 0.55],
+            }
+            .to_unit_half_extent_debris_chunk(0, 0.0, 0.0, false)
+            .expect("rubble");
+            let cosmetic = DebrisChunkInput3d {
+                key: None,
+                class: DebrisClass3d::CosmeticShard,
+                material_slot: 0,
+                position_world: [off[0] + 1.7, off[1] + 1.5, off[2]],
+                rotation_quat: q_tumbled,
+                scale: [0.50, 0.45, 0.50],
+                tint: [1.0, 1.0, 1.0],
+                bounding_radius_local: 3.0_f32.sqrt(),
+            };
+            let chunks = vec![cosmetic, rubble, structural];
+            let frustum =
+                FrustumPlanes3d::from_view_proj(scene.camera.view_proj_camera_relative(16.0 / 9.0));
+            let mut pool = DebrisBatchPool3d::with_capacity(64);
+            let budget = DebrisBudget3d::desktop_webgpu();
+            let _ = pool.prepare_frame(&scene.camera, &frustum, mats.len(), &chunks, &budget, 0);
+            (scene, pool, chunks)
+        };
+
+        let (near_scene, near_pool, near_chunks) = build_case([0.0, 0.0, 0.0]);
+        let (far_scene, far_pool, far_chunks) = build_case([100_000.0, -5_000.0, 100_000.0]);
+
+        for (target_near, target_far, expected_key) in [
+            (
+                [-1.6, 1.8, 0.0],
+                [99_998.4, -4_998.2, 100_000.0],
+                Some(struct_key),
+            ),
+            (
+                [0.0, 0.7, 0.0],
+                [100_000.0, -4_999.3, 100_000.0],
+                Some(rubble_key),
+            ),
+            ([1.7, 1.5, 0.0], [100_001.7, -4_998.5, 100_000.0], None),
+        ] {
+            let px_n = near_scene
+                .camera
+                .project_world_to_screen(target_near, 320, 180)
+                .expect("near screen");
+            let px_f = far_scene
+                .camera
+                .project_world_to_screen(target_far, 320, 180)
+                .expect("far screen");
+            let ray_n = near_scene
+                .camera
+                .screen_pixel_to_ray(px_n[0], px_n[1], 320, 180);
+            let ray_f = far_scene
+                .camera
+                .screen_pixel_to_ray(px_f[0], px_f[1], 320, 180);
+            let hit_n = pick_scene_with_debris_3d(
+                &ray_n,
+                &near_scene,
+                Some((&near_pool, &mats, &near_chunks)),
+                lookup,
+                100.0,
+            )
+            .expect("near debris hit");
+            let hit_f = pick_scene_with_debris_3d(
+                &ray_f,
+                &far_scene,
+                Some((&far_pool, &mats, &far_chunks)),
+                lookup,
+                100.0,
+            )
+            .expect("far debris hit");
+
+            assert!(hit_n.target.is_debris());
+            assert_eq!(hit_n.target, hit_f.target);
+            assert_eq!(near_pool.resolve_cpu_pick(hit_n.target), expected_key);
+            assert_eq!(far_pool.resolve_cpu_pick(hit_f.target), expected_key);
+            assert_eq!(hit_n.hit.distance.to_bits(), hit_f.hit.distance.to_bits());
+            assert_eq!(hit_n.hit.normal_world, hit_f.hit.normal_world);
+            assert_eq!(hit_n.hit.triangle_index, hit_f.hit.triangle_index);
+        }
     }
 }

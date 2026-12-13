@@ -3,11 +3,12 @@
 
 use engine_gpu::GpuTier;
 use engine_gpu_3d::{
-    Camera3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
-    DebrisMaterialEntry3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d, Material3d,
-    MeshHandle3d, PieceKey, Renderer3d, Renderer3dConfig, Scene3d, generate_brushed_stone_textures,
-    generate_fractured_chunk_lod0, generate_fractured_chunk_lod1, generate_ground_plane,
-    generate_reference_collapse_chunks, generate_riveted_metal_textures,
+    Camera3d, Chunk3Input3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
+    DebrisMaterialEntry3d, DestructionPreset3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d,
+    Material3d, MeshCollider3d, MeshHandle3d, PieceKey, PieceState3d, Renderer3d, Renderer3dConfig,
+    SAG_DRAW_M_3D, Scene3d, generate_brushed_stone_textures, generate_fractured_chunk_lod0,
+    generate_fractured_chunk_lod1, generate_ground_plane, generate_reference_collapse_chunks,
+    generate_riveted_metal_textures, pick_scene_with_debris_3d,
 };
 use serde::Serialize;
 
@@ -155,7 +156,11 @@ fn run_60_tick_steady_state_check(
     final_chunks
 }
 
-fn verify_piece_key_contract(scene: &Scene3d, chunks: &[DebrisChunkInput3d]) -> bool {
+fn verify_piece_key_contract(
+    scene: &Scene3d,
+    materials: &[DebrisMaterialEntry3d],
+    chunks: &[DebrisChunkInput3d],
+) -> bool {
     let vp = scene.camera.view_proj_camera_relative(320.0 / 180.0);
     let frustum = FrustumPlanes3d::from_view_proj(vp);
     let auth_ok = chunks
@@ -209,8 +214,67 @@ fn verify_piece_key_contract(scene: &Scene3d, chunks: &[DebrisChunkInput3d]) -> 
         &DebrisBudget3d::desktop_webgpu(),
         1,
     );
+    let cue_in = Chunk3Input3d {
+        key: k_a,
+        state: PieceState3d::Intact,
+        position_world: [0.0, 2.0, -2.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        half_m: [0.5, 0.5, 0.5],
+    };
+    let gone_in = Chunk3Input3d {
+        state: PieceState3d::Gone,
+        ..cue_in
+    };
+    let cue_ok = gone_in
+        .to_unit_half_extent_debris_chunk(0, 1.0, 1.0, true)
+        .is_none()
+        && cue_in
+            .to_unit_half_extent_debris_chunk(0, 1.0, 1.0, true)
+            .is_some_and(|c| {
+                (c.position_world[1] - (2.0 - SAG_DRAW_M_3D)).abs() < 1e-9 && c.tint[1] < 0.2
+            })
+        && DestructionPreset3d::FullCollapse.active_bodies_3d(false) == Some(1_024)
+        && DestructionPreset3d::MultiplayerSafe.active_bodies_3d(true) == Some(32);
+
+    let pick_col_lod0 =
+        MeshCollider3d::from_mesh(&generate_fractured_chunk_lod0([0.55, 0.48, 0.52]));
+    let pick_col_lod1 =
+        MeshCollider3d::from_mesh(&generate_fractured_chunk_lod1([0.50, 0.44, 0.48]));
+    let lod0_h = materials[0].lod0_mesh;
+    let lod1_h = materials[0].lod1_mesh;
+    let ray_a = scene.camera.screen_pixel_to_ray(
+        scene
+            .camera
+            .project_world_to_screen([-1.0, 2.0, -2.0], WIDTH, HEIGHT)
+            .map_or(160.0, |p| p[0]),
+        scene
+            .camera
+            .project_world_to_screen([-1.0, 2.0, -2.0], WIDTH, HEIGHT)
+            .map_or(90.0, |p| p[1]),
+        WIDTH,
+        HEIGHT,
+    );
+    let pick_ok = pick_scene_with_debris_3d(
+        &ray_a,
+        scene,
+        Some((&probe_pool, materials, &probe)),
+        |mh| {
+            if mh == lod0_h {
+                Some(&pick_col_lod0)
+            } else if mh == lod1_h {
+                Some(&pick_col_lod1)
+            } else {
+                None
+            }
+        },
+        120.0,
+    )
+    .is_some_and(|hit| probe_pool.resolve_cpu_pick(hit.target) == Some(k_a));
+
     auth_ok
         && cosm_ok
+        && cue_ok
+        && pick_ok
         && rep.structural_drawn == 2
         && rep.invalid_key_rejected == 1
         && rep.duplicate_key_rejected == 0
@@ -296,7 +360,7 @@ fn main() {
         total_debris_draws: stats.debris_forward_draws + stats.debris_shadow_draws,
         steady_state_reallocations: pool.steady_state_reallocations(),
         zero_cost_disabled_exact,
-        piece_key_contract_exact: verify_piece_key_contract(&scene, &chunks),
+        piece_key_contract_exact: verify_piece_key_contract(&scene, &assets.materials, &chunks),
         ptr_bits: usize::BITS,
     };
     println!(
@@ -452,7 +516,7 @@ mod wasm_entry {
             total_debris_draws: stats.debris_forward_draws + stats.debris_shadow_draws,
             steady_state_reallocations: pool.steady_state_reallocations(),
             zero_cost_disabled_exact,
-            piece_key_contract_exact: verify_piece_key_contract(&scene, &chunks),
+            piece_key_contract_exact: verify_piece_key_contract(&scene, &assets.materials, &chunks),
             ptr_bits: usize::BITS,
         };
 

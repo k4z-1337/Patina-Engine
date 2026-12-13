@@ -54,6 +54,13 @@ pub const MAX_DEBRIS_CHUNKS_3D: u32 = 2_048;
 pub const MAX_DEBRIS_MATERIAL_SLOTS_3D: u32 = 8;
 /// Total `(material_slot, lod)` instanced draw buckets (`8 × 2 = 16`).
 pub const MAX_DEBRIS_BUCKETS_3D: usize = 16;
+/// Maximum drawn-only vertical sag cue (`0.15` meters along `-Y`) applied to intact 3D structural
+/// pieces at peak strain (`strain = 1.0`), matching `engine_destruction_3d::SAG_DRAW_M`.
+pub const SAG_DRAW_M_3D: f64 = 0.15;
+/// Base `pick_batch_id` (`64`) assigned to debris buckets `0..16` (`64..80`) in [`OBJECT_ID_3D_WGSL`](crate::OBJECT_ID_3D_WGSL),
+/// encoding `R = 192..=207` so GPU pixel picking distinguishes regular items (`1..=64`),
+/// instanced batches (`128..=191`), and destruction debris chunks (`192..=207`) with zero extra buffers.
+pub const DEBRIS_PICK_BATCH_BASE_3D: u32 = 64;
 
 /// Three strictly separated destruction debris lifecycle classes (never merged into one pool).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -95,6 +102,239 @@ impl PieceKey {
 impl From<(u64, u32)> for PieceKey {
     fn from((structure, piece): (u64, u32)) -> Self {
         Self { structure, piece }
+    }
+}
+
+/// Lifecycle state of a cooked 3D destruction piece, mirroring `engine_destruction::PieceState`
+/// without linking `engine_destruction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PieceState3d {
+    /// Still attached to its supporting structure (`DebrisClass3d::StructuralPiece`).
+    Intact,
+    /// Support lost and queued to detach (`DebrisClass3d::StructuralPiece`).
+    Waiting,
+    /// Actively falling/tumbling (`DebrisClass3d::StructuralPiece`).
+    Falling,
+    /// Settled/frozen on the ground (`DebrisClass3d::SettledRubble`).
+    Rubble,
+    /// Removed or despawned (omitted from rendering).
+    Gone,
+}
+
+impl PieceState3d {
+    /// Maps this piece state onto its render lifecycle class (`None` when [`Self::Gone`]).
+    #[must_use]
+    pub const fn debris_class(self) -> Option<DebrisClass3d> {
+        match self {
+            Self::Intact | Self::Waiting | Self::Falling => Some(DebrisClass3d::StructuralPiece),
+            Self::Rubble => Some(DebrisClass3d::SettledRubble),
+            Self::Gone => None,
+        }
+    }
+
+    /// Untextured debug-box sRGB colour matching `engine_destruction::PieceState::debug_colour`.
+    #[must_use]
+    pub const fn debug_colour_rgba8(self) -> [u8; 4] {
+        match self {
+            Self::Intact => [168, 168, 160, 255],
+            Self::Waiting => [230, 180, 60, 255],
+            Self::Falling => [250, 120, 40, 255],
+            Self::Rubble => [130, 96, 64, 255],
+            Self::Gone => [0, 0, 0, 0],
+        }
+    }
+}
+
+/// Computes the Studio/debug sRGB red stress tint (`[255, gb, gb, 255]`) for `stress` in `[0.0, 1.0]`,
+/// matching `engine_destruction_2d::art::stress_tint` / `engine_destruction_3d`.
+///
+/// Below `0.5` returns pure neutral white `[255, 255, 255, 255]`; from `0.5` to `1.0` ramps
+/// green/blue linearly down to `89` (`[255, 89, 89, 255]`). Non-finite inputs return neutral white.
+#[must_use]
+pub fn stress_tint_rgba8(stress: f32) -> [u8; 4] {
+    if !stress.is_finite() || stress <= 0.5 {
+        return [255, 255, 255, 255];
+    }
+    let t = ((stress - 0.5) * 2.0).clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let gb = (255.0 - 166.0 * t).round().clamp(0.0, 255.0) as u8;
+    [255, gb, gb, 255]
+}
+
+/// Converts a single 8-bit sRGB channel (`0..=255`) to linear `[0.0, 1.0]`.
+#[must_use]
+pub fn srgb_u8_to_linear_f32(c: u8) -> f32 {
+    if c == 255 {
+        return 1.0;
+    }
+    if c == 0 {
+        return 0.0;
+    }
+    let s = f32::from(c) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Converts [`stress_tint_rgba8`] into linear RGB `[f32; 3]` suitable for [`DebrisChunkInput3d::tint`].
+#[must_use]
+pub fn stress_tint_linear_rgb(stress: f32) -> [f32; 3] {
+    let [r, g, b, _] = stress_tint_rgba8(stress);
+    [
+        srgb_u8_to_linear_f32(r),
+        srgb_u8_to_linear_f32(g),
+        srgb_u8_to_linear_f32(b),
+    ]
+}
+
+/// Computes the untextured debug-box sRGB colour for `state` modulated by `stress` on
+/// [`PieceState3d::Intact`] pieces.
+#[must_use]
+pub fn debug_piece_colour_rgba8(state: PieceState3d, stress: f32) -> [u8; 4] {
+    let base = state.debug_colour_rgba8();
+    if state != PieceState3d::Intact {
+        return base;
+    }
+    let tint = stress_tint_rgba8(stress);
+    let mul = |a: u8, b: u8| -> u8 {
+        u8::try_from((u16::from(a) * u16::from(b) + 127) / 255).unwrap_or(255)
+    };
+    [
+        mul(base[0], tint[0]),
+        mul(base[1], tint[1]),
+        mul(base[2], tint[2]),
+        base[3],
+    ]
+}
+
+/// Solver-independent 3D cooked/simulated piece snapshot mirroring `engine_destruction_3d::Chunk3`
+/// (`key`, `state`, `position`, `rotation`, `half_m`) with `f64` world coordinates for `+100 km`
+/// camera-relative precision.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Chunk3Input3d {
+    /// Authoritative piece key (`{ structure: u64, piece: u32 }`).
+    pub key: PieceKey,
+    /// Current piece lifecycle state ([`PieceState3d::Gone`] is omitted from rendering).
+    pub state: PieceState3d,
+    /// World-space piece center in `f64` meters (`+100 km` camera-relative safe).
+    pub position_world: [f64; 3],
+    /// Unit orientation quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    /// Half-extents `[hx, hy, hz]` in meters.
+    pub half_m: [f32; 3],
+}
+
+impl Chunk3Input3d {
+    /// Converts this 3D piece snapshot into a [`DebrisChunkInput3d`] for a mesh authored with
+    /// symmetric `mesh_half_extent` (`1.0` for `generate_fractured_chunk_lod0([1.0, 1.0, 1.0])`,
+    /// `0.5` for a `1 m` cube).
+    ///
+    /// - Returns `None` when `self.state == PieceState3d::Gone`.
+    /// - When `apply_cues` is `true` and `self.state == PieceState3d::Intact`, applies drawn-only
+    ///   vertical sag (`-strain.clamp(0.0, 1.0) * SAG_DRAW_M_3D` on `Y`, never mutating physics
+    ///   bodies) and [`stress_tint_linear_rgb`].
+    #[must_use]
+    pub fn to_debris_chunk(
+        &self,
+        material_slot: u16,
+        mesh_half_extent: f32,
+        stress: f32,
+        strain: f32,
+        apply_cues: bool,
+    ) -> Option<DebrisChunkInput3d> {
+        let class = self.state.debris_class()?;
+        let mhe = if mesh_half_extent.is_finite() && mesh_half_extent > 1e-4 {
+            mesh_half_extent
+        } else {
+            1.0
+        };
+        let hx = if self.half_m[0].is_finite() {
+            self.half_m[0].max(0.01)
+        } else {
+            0.05
+        };
+        let hy = if self.half_m[1].is_finite() {
+            self.half_m[1].max(0.01)
+        } else {
+            0.05
+        };
+        let hz = if self.half_m[2].is_finite() {
+            self.half_m[2].max(0.01)
+        } else {
+            0.05
+        };
+        let sag_m = if apply_cues && self.state == PieceState3d::Intact && strain.is_finite() {
+            f64::from(strain.clamp(0.0, 1.0)) * SAG_DRAW_M_3D
+        } else {
+            0.0
+        };
+        let tint = if apply_cues && self.state == PieceState3d::Intact {
+            stress_tint_linear_rgb(stress)
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        Some(DebrisChunkInput3d {
+            key: Some(self.key),
+            class,
+            material_slot,
+            position_world: [
+                self.position_world[0],
+                self.position_world[1] - sag_m,
+                self.position_world[2],
+            ],
+            rotation_quat: self.rotation,
+            scale: [hx / mhe, hy / mhe, hz / mhe],
+            tint,
+            bounding_radius_local: mhe * 3.0_f32.sqrt(),
+        })
+    }
+
+    /// Convenience wrapper around [`Self::to_debris_chunk`] for unit-half-extent meshes
+    /// (`mesh_half_extent = 1.0`, e.g. `generate_fractured_chunk_lod0([1.0, 1.0, 1.0])`).
+    #[must_use]
+    pub fn to_unit_half_extent_debris_chunk(
+        &self,
+        material_slot: u16,
+        stress: f32,
+        strain: f32,
+        apply_cues: bool,
+    ) -> Option<DebrisChunkInput3d> {
+        self.to_debris_chunk(material_slot, 1.0, stress, strain, apply_cues)
+    }
+}
+
+/// Named 3D destruction budget presets mirroring `engine_destruction::Preset` without linking
+/// `engine_destruction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DestructionPreset3d {
+    /// Local visual chips/shards only (`0` active structural/rubble bodies).
+    Cosmetic,
+    /// Destructible cover props (`128` active 3D bodies desktop/WebGPU, `64` weak/WebGL2).
+    Cover,
+    /// Multi-room structural breaches (`512` active 3D bodies desktop/WebGPU, `256` weak/WebGL2).
+    Structural,
+    /// Full-building collapse (`1,024` active 3D bodies desktop/WebGPU, `512` weak/WebGL2).
+    FullCollapse,
+    /// Bandwidth-bounded replicated destruction (`64` active 3D bodies desktop, `32` weak/WebGL2).
+    MultiplayerSafe,
+    /// Caller-supplied custom limits (`None` preset cap override).
+    Custom,
+}
+
+impl DestructionPreset3d {
+    /// Active 3D physics/render body cap matching `engine_destruction::Preset::budgets_3d(weak_device)`.
+    #[must_use]
+    pub const fn active_bodies_3d(self, weak_device: bool) -> Option<u32> {
+        match self {
+            Self::Cosmetic => Some(0),
+            Self::Cover => Some(if weak_device { 64 } else { 128 }),
+            Self::Structural => Some(if weak_device { 256 } else { 512 }),
+            Self::FullCollapse => Some(if weak_device { 512 } else { 1_024 }),
+            Self::MultiplayerSafe => Some(if weak_device { 32 } else { 64 }),
+            Self::Custom => None,
+        }
     }
 }
 
@@ -223,6 +463,64 @@ impl DebrisBudget3d {
             shadow_cascade_count: 1,
             shadow_cast_rubble: false,
             shadow_cast_cosmetic: false,
+        }
+    }
+
+    /// Builds an enabled [`DebrisBudget3d`] matching [`DestructionPreset3d`] and device tier
+    /// (`weak_device = true` for `Tier0WebGl2Compat` / weak mobile adapters).
+    ///
+    /// Note that [`DebrisBudget3d::default()`] remains `enabled: false` so scenes that do not opt
+    /// into destruction pay zero cost.
+    #[must_use]
+    pub const fn for_preset_3d(preset: DestructionPreset3d, weak_device: bool) -> Self {
+        let base = if weak_device {
+            Self::webgl2_compat()
+        } else {
+            Self::desktop_webgpu()
+        };
+        match preset {
+            DestructionPreset3d::Cosmetic => Self {
+                max_structural_chunks: 0,
+                max_rubble_chunks: 0,
+                max_cosmetic_chunks: if weak_device { 128 } else { 256 },
+                shadow_cascade_count: 0,
+                ..base
+            },
+            DestructionPreset3d::Cover => {
+                let cap = if weak_device { 64 } else { 128 };
+                Self {
+                    max_structural_chunks: cap,
+                    max_rubble_chunks: cap,
+                    max_cosmetic_chunks: if weak_device { 128 } else { 256 },
+                    ..base
+                }
+            }
+            DestructionPreset3d::Structural => {
+                let cap = if weak_device { 256 } else { 512 };
+                Self {
+                    max_structural_chunks: cap,
+                    max_rubble_chunks: cap,
+                    ..base
+                }
+            }
+            DestructionPreset3d::FullCollapse => {
+                let cap = if weak_device { 512 } else { 1_024 };
+                Self {
+                    max_structural_chunks: cap,
+                    max_rubble_chunks: cap,
+                    ..base
+                }
+            }
+            DestructionPreset3d::MultiplayerSafe => {
+                let cap = if weak_device { 32 } else { 64 };
+                Self {
+                    max_structural_chunks: cap,
+                    max_rubble_chunks: cap,
+                    max_cosmetic_chunks: if weak_device { 64 } else { 128 },
+                    ..base
+                }
+            }
+            DestructionPreset3d::Custom => base,
         }
     }
 }
@@ -359,6 +657,42 @@ impl DebrisBatchPool3d {
     pub fn accepted_input_index(&self, admitted_index: u32) -> Option<u32> {
         let idx = usize::try_from(admitted_index).ok()?;
         Some(self.accepted.get(idx)?.input_idx)
+    }
+
+    /// Resolves the `(material_slot << 1) | lod` draw bucket (`0..16`) for an admitted debris
+    /// `instance_index`.
+    #[must_use]
+    pub fn accepted_bucket_index(&self, admitted_index: u32) -> Option<u32> {
+        let idx = usize::try_from(admitted_index).ok()?;
+        Some(u32::from(self.accepted.get(idx)?.bucket_idx))
+    }
+
+    /// Resolves a GPU Object-ID pixel hit ([`crate::GpuObjectPick3d`]) to its authoritative
+    /// [`PieceKey`] (`Some(PieceKey)` for structural/rubble chunks, `None` for cosmetic shards or
+    /// non-debris scene items).
+    #[must_use]
+    pub fn resolve_gpu_pick(&self, pick: crate::selection3d::GpuObjectPick3d) -> Option<PieceKey> {
+        match pick {
+            crate::selection3d::GpuObjectPick3d::Debris { admitted_index, .. } => {
+                self.accepted_piece_key(admitted_index)
+            }
+            crate::selection3d::GpuObjectPick3d::Item { .. }
+            | crate::selection3d::GpuObjectPick3d::Instance { .. } => None,
+        }
+    }
+
+    /// Resolves a CPU raycast target ([`crate::PickTarget3d`]) to its authoritative [`PieceKey`]
+    /// (`Some(PieceKey)` for structural/rubble chunks, `None` for cosmetic shards or non-debris
+    /// scene items).
+    #[must_use]
+    pub fn resolve_cpu_pick(&self, target: crate::picking::PickTarget3d) -> Option<PieceKey> {
+        match target {
+            crate::picking::PickTarget3d::Debris { admitted_index, .. } => {
+                self.accepted_piece_key(admitted_index)
+            }
+            crate::picking::PickTarget3d::Item { .. }
+            | crate::picking::PickTarget3d::Instance { .. } => None,
+        }
     }
 
     /// Packed visible `InstanceGpu3d` records sorted contiguously by `(material_slot, lod)`.
@@ -699,10 +1033,12 @@ impl DebrisBatchPool3d {
             );
             let model = Mat4::from_scale_rotation_translation(s, q_norm, rel);
             let obj_slot = object_slot_base.saturating_add(u32::from(chunk.material_slot));
+            let pick_batch_id =
+                DEBRIS_PICK_BATCH_BASE_3D.saturating_add(u32::from(meta.bucket_idx));
             let pick_instance_id = u32::try_from(admitted_idx).unwrap_or(u32::MAX);
             let rec = InstanceGpu3d::batched_with_pick_id(
                 obj_slot,
-                u32::from(chunk.material_slot),
+                pick_batch_id,
                 pick_instance_id,
                 model,
                 chunk.tint,
@@ -1392,5 +1728,130 @@ mod tests {
                 "shadow GPU instance bytes must be 100% independent of authoritative submission order"
             );
         }
+    }
+
+    #[test]
+    fn chunk3_cues_gone_omission_and_preset_budgets_match_origin_main_contract() {
+        assert!(!DebrisBudget3d::default().enabled);
+
+        // Exact Preset::budgets_3d caps across normal and weak/WebGL2 tiers.
+        assert_eq!(
+            DestructionPreset3d::Cosmetic.active_bodies_3d(false),
+            Some(0)
+        );
+        assert_eq!(
+            DestructionPreset3d::Cosmetic.active_bodies_3d(true),
+            Some(0)
+        );
+        assert_eq!(
+            DestructionPreset3d::Cover.active_bodies_3d(false),
+            Some(128)
+        );
+        assert_eq!(DestructionPreset3d::Cover.active_bodies_3d(true), Some(64));
+        assert_eq!(
+            DestructionPreset3d::Structural.active_bodies_3d(false),
+            Some(512)
+        );
+        assert_eq!(
+            DestructionPreset3d::Structural.active_bodies_3d(true),
+            Some(256)
+        );
+        assert_eq!(
+            DestructionPreset3d::FullCollapse.active_bodies_3d(false),
+            Some(1_024)
+        );
+        assert_eq!(
+            DestructionPreset3d::FullCollapse.active_bodies_3d(true),
+            Some(512)
+        );
+        assert_eq!(
+            DestructionPreset3d::MultiplayerSafe.active_bodies_3d(false),
+            Some(64)
+        );
+        assert_eq!(
+            DestructionPreset3d::MultiplayerSafe.active_bodies_3d(true),
+            Some(32)
+        );
+        assert_eq!(DestructionPreset3d::Custom.active_bodies_3d(false), None);
+
+        let cosmetic_b = DebrisBudget3d::for_preset_3d(DestructionPreset3d::Cosmetic, false);
+        assert!(cosmetic_b.enabled);
+        assert_eq!(cosmetic_b.max_structural_chunks, 0);
+        assert_eq!(cosmetic_b.max_rubble_chunks, 0);
+        assert!(cosmetic_b.max_cosmetic_chunks > 0);
+
+        let mp_weak = DebrisBudget3d::for_preset_3d(DestructionPreset3d::MultiplayerSafe, true);
+        assert_eq!(mp_weak.max_structural_chunks, 32);
+        assert_eq!(mp_weak.max_rubble_chunks, 32);
+        assert_eq!(mp_weak.max_total_draws, 24);
+
+        let full_desk = DebrisBudget3d::for_preset_3d(DestructionPreset3d::FullCollapse, false);
+        assert_eq!(full_desk.max_structural_chunks, 1_024);
+        assert_eq!(full_desk.max_rubble_chunks, 1_024);
+        assert_eq!(full_desk.max_total_draws, 48);
+
+        // Stress tint & debug colours match origin/main ramps and guard NaN.
+        assert_eq!(stress_tint_rgba8(f32::NAN), [255, 255, 255, 255]);
+        assert_eq!(stress_tint_rgba8(0.5), [255, 255, 255, 255]);
+        assert_eq!(stress_tint_rgba8(0.75), [255, 172, 172, 255]);
+        assert_eq!(stress_tint_rgba8(1.0), [255, 89, 89, 255]);
+        assert_eq!(stress_tint_linear_rgb(0.4), [1.0, 1.0, 1.0]);
+        let peak_lin = stress_tint_linear_rgb(1.0);
+        assert!((peak_lin[0] - 1.0).abs() < 1e-6);
+        assert!(peak_lin[1] < 0.12 && peak_lin[1] > 0.08);
+        assert_eq!(peak_lin[1], peak_lin[2]);
+        assert_eq!(
+            debug_piece_colour_rgba8(PieceState3d::Intact, 0.0),
+            [168, 168, 160, 255]
+        );
+        assert_eq!(
+            debug_piece_colour_rgba8(PieceState3d::Rubble, 1.0),
+            [130, 96, 64, 255]
+        );
+
+        // Gone pieces are omitted; Intact pieces receive drawn-only 0.15 m sag & red tint only when apply_cues=true.
+        let key = PieceKey::new(0x0001_0000_0000_0042, 7);
+        let gone = Chunk3Input3d {
+            key,
+            state: PieceState3d::Gone,
+            position_world: [10.0, 4.0, -2.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            half_m: [0.4, 0.25, 0.3],
+        };
+        assert!(
+            gone.to_unit_half_extent_debris_chunk(0, 1.0, 1.0, true)
+                .is_none()
+        );
+
+        let intact = Chunk3Input3d {
+            state: PieceState3d::Intact,
+            ..gone
+        };
+        let game_chunk = intact
+            .to_unit_half_extent_debris_chunk(1, 1.0, 1.0, false)
+            .expect("intact chunk emitted");
+        assert_eq!(game_chunk.key, Some(key));
+        assert_eq!(game_chunk.class, DebrisClass3d::StructuralPiece);
+        assert_eq!(game_chunk.position_world, [10.0, 4.0, -2.0]);
+        assert_eq!(game_chunk.tint, [1.0, 1.0, 1.0]);
+
+        let cue_chunk = intact
+            .to_unit_half_extent_debris_chunk(1, 1.0, 1.0, true)
+            .expect("intact chunk with cues emitted");
+        assert!((cue_chunk.position_world[1] - (4.0 - SAG_DRAW_M_3D)).abs() < 1e-12);
+        assert_eq!(cue_chunk.tint, peak_lin);
+
+        // Falling & Rubble never receive Intact sag/stress tint even when apply_cues=true.
+        let rubble = Chunk3Input3d {
+            state: PieceState3d::Rubble,
+            ..gone
+        };
+        let rubble_chunk = rubble
+            .to_debris_chunk(2, 0.5, 1.0, 1.0, true)
+            .expect("rubble chunk emitted");
+        assert_eq!(rubble_chunk.class, DebrisClass3d::SettledRubble);
+        assert_eq!(rubble_chunk.position_world, [10.0, 4.0, -2.0]);
+        assert_eq!(rubble_chunk.tint, [1.0, 1.0, 1.0]);
+        assert_eq!(rubble_chunk.scale, [0.8, 0.5, 0.6]);
     }
 }

@@ -10027,6 +10027,42 @@ impl Renderer3d {
         gpu: &mut GpuDevice,
         scene: &Scene3d,
     ) -> Result<TextureHandle, GpuError> {
+        self.render_object_id_buffer_internal(gpu, scene, None)
+    }
+
+    /// Renders the lightweight GPU Object/Instance-ID pass (`OBJECT_ID_3D_WGSL`) for `scene`
+    /// together with optional instanced 3D destruction debris (`pool`, `materials`, `chunks`,
+    /// `budget`) into `object_id_tex` (`Rgba8Unorm`, `COPY_SRC`) and returns its handle.
+    ///
+    /// When `!budget.enabled`, `chunks.is_empty()`, or `materials.is_empty()`, allocates zero
+    /// debris GPU buffers (`has_debris_gpu_resources() == false`) and issues zero debris draws.
+    /// Admitted debris chunks encode `R = 192..=207` and `(G | (B << 8)) = admitted_index`,
+    /// decoding via [`crate::decode_object_id_rgba8`] into [`GpuObjectPick3d::Debris`] and
+    /// resolving via [`DebrisBatchPool3d::resolve_gpu_pick`] directly to `Option<PieceKey>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_object_id_buffer_with_debris(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        pool: &mut DebrisBatchPool3d,
+        materials: &[DebrisMaterialEntry3d],
+        chunks: &[DebrisChunkInput3d],
+        budget: &DebrisBudget3d,
+    ) -> Result<TextureHandle, GpuError> {
+        self.render_object_id_buffer_internal(gpu, scene, Some((pool, materials, chunks, budget)))
+    }
+
+    fn render_object_id_buffer_internal(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        debris: Option<(
+            &mut DebrisBatchPool3d,
+            &[DebrisMaterialEntry3d],
+            &[DebrisChunkInput3d],
+            &DebrisBudget3d,
+        )>,
+    ) -> Result<TextureHandle, GpuError> {
         self.ensure_selection_id_resources(gpu)?;
         let width_f = f32::from(u16::try_from(self.config.width).unwrap_or(u16::MAX));
         let height_f = f32::from(u16::try_from(self.config.height).unwrap_or(u16::MAX));
@@ -10139,6 +10175,88 @@ impl Renderer3d {
             }
         }
 
+        struct DebrisPickPlan {
+            buckets: [DebrisDrawBucket3d; MAX_DEBRIS_BUCKETS_3D],
+            bucket_count: usize,
+            mat_double_sided: [bool; 8],
+            mat_lod0_mesh: [usize; 8],
+            mat_lod1_mesh: [usize; 8],
+            mat_count: usize,
+            visible_buf: BufferHandle,
+        }
+        let mut debris_pick_plan: Option<DebrisPickPlan> = None;
+        if let Some((pool, materials, chunks, budget)) = debris
+            && budget.enabled
+            && !chunks.is_empty()
+            && !materials.is_empty()
+        {
+            let max_debris_mats = usize::try_from(MAX_DEBRIS_MATERIAL_SLOTS_3D).unwrap_or(8);
+            let avail_slots = max_objs.saturating_sub(next_obj_slot);
+            let mat_count = materials.len().min(max_debris_mats).min(avail_slots);
+            if mat_count > 0 {
+                let debris_obj_slot_base = next_obj_slot;
+                let debris_obj_slot_base_u32 = u32::try_from(debris_obj_slot_base).unwrap_or(0);
+                let mut mat_double_sided = [false; 8];
+                let mut mat_lod0_mesh = [0usize; 8];
+                let mut mat_lod1_mesh = [0usize; 8];
+                for (m_idx, entry) in materials[..mat_count].iter().enumerate() {
+                    let lod0_idx = usize::try_from(entry.lod0_mesh.0).unwrap_or(usize::MAX);
+                    if lod0_idx >= self.meshes.len() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "DebrisMaterialEntry3d.lod0_mesh",
+                            detail: format!("unknown MeshHandle3d({})", entry.lod0_mesh.0),
+                        });
+                    }
+                    let lod1_idx = usize::try_from(entry.lod1_mesh.0).unwrap_or(usize::MAX);
+                    if lod1_idx >= self.meshes.len() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "DebrisMaterialEntry3d.lod1_mesh",
+                            detail: format!("unknown MeshHandle3d({})", entry.lod1_mesh.0),
+                        });
+                    }
+                    mat_double_sided[m_idx] = entry.material.double_sided;
+                    mat_lod0_mesh[m_idx] = lod0_idx;
+                    mat_lod1_mesh[m_idx] = lod1_idx;
+                    object_table.items[debris_obj_slot_base + m_idx] = self.pack_object_uniform(
+                        Mat4::IDENTITY,
+                        entry.material,
+                        None,
+                        scene.camera.position_world,
+                    );
+                }
+
+                let _ = pool.prepare_frame(
+                    &scene.camera,
+                    &frustum_planes,
+                    mat_count,
+                    chunks,
+                    budget,
+                    debris_obj_slot_base_u32,
+                );
+                if !pool.visible_instances().is_empty() {
+                    self.ensure_debris_resources(gpu)?;
+                    let deb = self
+                        .debris3d
+                        .as_ref()
+                        .expect("debris3d persistent GPU buffers initialized");
+                    gpu.write_buffer(
+                        deb.visible_instance_buf,
+                        0,
+                        bytemuck::cast_slice(pool.visible_instances()),
+                    )?;
+                    debris_pick_plan = Some(DebrisPickPlan {
+                        buckets: *pool.buckets(),
+                        bucket_count: (mat_count * 2).min(MAX_DEBRIS_BUCKETS_3D),
+                        mat_double_sided,
+                        mat_lod0_mesh,
+                        mat_lod1_mesh,
+                        mat_count,
+                        visible_buf: deb.visible_instance_buf,
+                    });
+                }
+            }
+        }
+
         let frame_u = FrameUniform3d {
             view_proj: view_proj.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
@@ -10229,6 +10347,42 @@ impl Renderer3d {
                 pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                 pass.draw_indexed(0..mesh.index_count, 0, 0..pb.visible_count);
             }
+            if let Some(dplan) = &debris_pick_plan {
+                for bucket in &dplan.buckets[..dplan.bucket_count] {
+                    if bucket.visible_count == 0 {
+                        continue;
+                    }
+                    let m_idx = usize::from(bucket.material_slot);
+                    if m_idx >= dplan.mat_count {
+                        continue;
+                    }
+                    let ds = dplan.mat_double_sided[m_idx];
+                    if ds != cur_ds {
+                        cur_ds = ds;
+                        pass.set_pipeline(if cur_ds { id_ds_pipe } else { id_pipe })?;
+                    }
+                    let mesh_idx = if bucket.lod == 0 {
+                        dplan.mat_lod0_mesh[m_idx]
+                    } else {
+                        dplan.mat_lod1_mesh[m_idx]
+                    };
+                    let mesh = &self.meshes[mesh_idx];
+                    let byte_off = u64::from(bucket.visible_offset)
+                        .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                        .ok_or(GpuError::ArithmeticOverflow {
+                            context: "object_id_debris::offset",
+                        })?;
+                    let byte_len = u64::from(bucket.visible_count)
+                        .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                        .ok_or(GpuError::ArithmeticOverflow {
+                            context: "object_id_debris::size",
+                        })?;
+                    pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                    pass.set_vertex_buffer_slice(1, dplan.visible_buf, byte_off, Some(byte_len))?;
+                    pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.visible_count);
+                }
+            }
             Ok(())
         })?;
         gpu.try_submit(enc)?;
@@ -10250,6 +10404,45 @@ impl Renderer3d {
             return Ok(None);
         }
         let tex = self.render_object_id_buffer(gpu, scene)?;
+        self.decode_picked_pixel_from_tex(gpu, tex, x, y)
+    }
+
+    /// Renders the GPU Object/Instance-ID buffer including optional instanced 3D destruction debris
+    /// and decodes the exact item, instanced batch, or [`GpuObjectPick3d::Debris`] chunk at
+    /// viewport pixel `(x, y)` (native only; returns `Ok(None)` for empty sky or out-of-bounds
+    /// pixels).
+    ///
+    /// Resolve [`GpuObjectPick3d::Debris`] directly to `Option<PieceKey>` via
+    /// [`DebrisBatchPool3d::resolve_gpu_pick`].
+    #[cfg(not(target_family = "wasm"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_object_at_pixel_with_debris(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        pool: &mut DebrisBatchPool3d,
+        materials: &[DebrisMaterialEntry3d],
+        chunks: &[DebrisChunkInput3d],
+        budget: &DebrisBudget3d,
+        x: u32,
+        y: u32,
+    ) -> Result<Option<GpuObjectPick3d>, GpuError> {
+        if x >= self.config.width || y >= self.config.height {
+            return Ok(None);
+        }
+        let tex =
+            self.render_object_id_buffer_with_debris(gpu, scene, pool, materials, chunks, budget)?;
+        self.decode_picked_pixel_from_tex(gpu, tex, x, y)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn decode_picked_pixel_from_tex(
+        &self,
+        gpu: &mut GpuDevice,
+        tex: TextureHandle,
+        x: u32,
+        y: u32,
+    ) -> Result<Option<GpuObjectPick3d>, GpuError> {
         let rgba = gpu.readback_rgba8(tex)?;
         let idx = usize::try_from(y)
             .ok()
@@ -13580,6 +13773,51 @@ impl Renderer3d {
                         )?;
                         pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                         pass.draw_indexed(0..mesh.index_count, 0, 0..pb.visible_count);
+                    }
+                }
+                if let Some(dplan) = &debris_plan {
+                    for bucket in &dplan.buckets[..dplan.bucket_count] {
+                        if bucket.visible_count == 0 {
+                            continue;
+                        }
+                        let m_idx = usize::from(bucket.material_slot);
+                        if m_idx >= dplan.mat_count {
+                            continue;
+                        }
+                        let ds = dplan.mat_materials[m_idx].double_sided;
+                        if ds != cur_ds {
+                            cur_ds = ds;
+                            pass.set_pipeline(if cur_ds {
+                                sel.id_double_sided_pipeline
+                            } else {
+                                sel.id_pipeline
+                            })?;
+                        }
+                        let mesh_idx = if bucket.lod == 0 {
+                            dplan.mat_lod0_mesh[m_idx]
+                        } else {
+                            dplan.mat_lod1_mesh[m_idx]
+                        };
+                        let mesh = &self.meshes[mesh_idx];
+                        let byte_off = u64::from(bucket.visible_offset)
+                            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "selection_object_id_debris::offset",
+                            })?;
+                        let byte_len = u64::from(bucket.visible_count)
+                            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "selection_object_id_debris::size",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            dplan.visible_buf,
+                            byte_off,
+                            Some(byte_len),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.visible_count);
                     }
                 }
                 Ok(())
