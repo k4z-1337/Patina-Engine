@@ -175,55 +175,59 @@ impl Weather2dSettings {
     /// Packs authoring settings into the 112-byte [`GpuWeather2dUniform`].
     #[must_use]
     pub fn to_uniform(&self) -> GpuWeather2dUniform {
-        let ang = self.shaft_angle_rad.clamp(-1.25, 1.25);
-        // Wrap time smoothly into `[0, 3600)` so `f32` precision stays rock-solid over long sessions.
-        let t = if self.time_secs.is_finite() {
-            self.time_secs.rem_euclid(3600.0)
-        } else {
-            0.0
+        let fin = |v: f32, default: f32| {
+            let c = if v.is_finite() { v } else { default };
+            if c == 0.0 { 0.0 } else { c }
         };
+        let clamp_fin = |v: f32, default: f32, lo: f32, hi: f32| {
+            let c = fin(v, default).clamp(lo, hi);
+            if c == 0.0 { 0.0 } else { c }
+        };
+        let ang = clamp_fin(self.shaft_angle_rad, 0.0, -1.25, 1.25);
+        // Wrap time smoothly into `[0, 3600)` so `f32` precision stays rock-solid over long sessions.
+        let t = fin(fin(self.time_secs, 0.0).rem_euclid(3600.0), 0.0);
         GpuWeather2dUniform {
             time_wind_rain_snow: [
                 t,
-                self.wind_px_per_sec.clamp(-400.0, 400.0),
-                self.rain_intensity.clamp(0.0, 1.0),
-                self.snow_intensity.clamp(0.0, 1.0),
+                clamp_fin(self.wind_px_per_sec, 0.0, -400.0, 400.0),
+                clamp_fin(self.rain_intensity, 0.0, 0.0, 1.0),
+                clamp_fin(self.snow_intensity, 0.0, 0.0, 1.0),
             ],
             shaft_params: [
-                self.shaft_intensity.clamp(0.0, 1.0),
-                ang.cos(),
-                ang.sin(),
-                self.shaft_frequency.clamp(0.005, 0.35),
+                clamp_fin(self.shaft_intensity, 0.0, 0.0, 1.0),
+                fin(ang.cos(), 1.0),
+                fin(ang.sin(), 0.0),
+                clamp_fin(self.shaft_frequency, 0.05, 0.005, 0.35),
             ],
             fog_scales: [
-                self.mist_intensity.clamp(0.0, 1.0),
-                self.mist_height_fraction.clamp(0.05, 1.0),
-                1.0 / self.rain_cell_px.clamp(8.0, 64.0),
-                1.0 / self.snow_cell_px.clamp(8.0, 64.0),
+                clamp_fin(self.mist_intensity, 0.0, 0.0, 1.0),
+                clamp_fin(self.mist_height_fraction, 0.35, 0.05, 1.0),
+                1.0 / clamp_fin(self.rain_cell_px, 24.0, 8.0, 64.0),
+                1.0 / clamp_fin(self.snow_cell_px, 28.0, 8.0, 64.0),
             ],
             rain_rgba: [
-                self.rain_color[0].clamp(0.0, 2.0),
-                self.rain_color[1].clamp(0.0, 2.0),
-                self.rain_color[2].clamp(0.0, 2.0),
-                self.rain_color[3].clamp(0.0, 1.0),
+                clamp_fin(self.rain_color[0], 0.0, 0.0, 2.0),
+                clamp_fin(self.rain_color[1], 0.0, 0.0, 2.0),
+                clamp_fin(self.rain_color[2], 0.0, 0.0, 2.0),
+                clamp_fin(self.rain_color[3], 0.0, 0.0, 1.0),
             ],
             snow_rgba: [
-                self.snow_color[0].clamp(0.0, 2.0),
-                self.snow_color[1].clamp(0.0, 2.0),
-                self.snow_color[2].clamp(0.0, 2.0),
-                self.snow_color[3].clamp(0.0, 1.0),
+                clamp_fin(self.snow_color[0], 0.0, 0.0, 2.0),
+                clamp_fin(self.snow_color[1], 0.0, 0.0, 2.0),
+                clamp_fin(self.snow_color[2], 0.0, 0.0, 2.0),
+                clamp_fin(self.snow_color[3], 0.0, 0.0, 1.0),
             ],
             shaft_rgba: [
-                self.shaft_color[0].clamp(0.0, 2.0),
-                self.shaft_color[1].clamp(0.0, 2.0),
-                self.shaft_color[2].clamp(0.0, 2.0),
-                self.shaft_color[3].clamp(0.0, 1.0),
+                clamp_fin(self.shaft_color[0], 0.0, 0.0, 2.0),
+                clamp_fin(self.shaft_color[1], 0.0, 0.0, 2.0),
+                clamp_fin(self.shaft_color[2], 0.0, 0.0, 2.0),
+                clamp_fin(self.shaft_color[3], 0.0, 0.0, 1.0),
             ],
             mist_rgba: [
-                self.mist_color[0].clamp(0.0, 2.0),
-                self.mist_color[1].clamp(0.0, 2.0),
-                self.mist_color[2].clamp(0.0, 2.0),
-                self.mist_color[3].clamp(0.0, 1.0),
+                clamp_fin(self.mist_color[0], 0.0, 0.0, 2.0),
+                clamp_fin(self.mist_color[1], 0.0, 0.0, 2.0),
+                clamp_fin(self.mist_color[2], 0.0, 0.0, 2.0),
+                clamp_fin(self.mist_color[3], 0.0, 0.0, 1.0),
             ],
         }
     }

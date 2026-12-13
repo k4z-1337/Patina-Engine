@@ -92,12 +92,16 @@ impl SpriteSheet2d {
             .unwrap_or(0)
             .min(self.frames.len() - 1);
         let rect = self.frames[idx];
-        let inv_w = 1.0 / f32::from(u16::try_from(self.tex_size_px[0]).unwrap_or(1));
-        let inv_h = 1.0 / f32::from(u16::try_from(self.tex_size_px[1]).unwrap_or(1));
-        let u0 = f32::from(u16::try_from(rect.x).unwrap_or(0)) * inv_w;
-        let v0 = f32::from(u16::try_from(rect.y).unwrap_or(0)) * inv_h;
-        let u1 = f32::from(u16::try_from(rect.x.saturating_add(rect.w)).unwrap_or(1)) * inv_w;
-        let v1 = f32::from(u16::try_from(rect.y.saturating_add(rect.h)).unwrap_or(1)) * inv_h;
+        let w = f64::from(self.tex_size_px[0].max(1));
+        let h = f64::from(self.tex_size_px[1].max(1));
+        #[allow(clippy::cast_possible_truncation)]
+        let u0 = (f64::from(rect.x) / w) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let v0 = (f64::from(rect.y) / h) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let u1 = (f64::from(rect.x.saturating_add(rect.w)) / w) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let v1 = (f64::from(rect.y.saturating_add(rect.h)) / h) as f32;
         [u0, v0, u1, v1]
     }
 

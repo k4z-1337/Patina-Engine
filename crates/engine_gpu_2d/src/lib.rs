@@ -135,15 +135,15 @@ pub use tilemap::{
     canonicalize_blob47_mask, cardinal16_index_from_neighbors, generate_blob47_tileset_rgba8,
 };
 pub use ttf_msdf::{
-    MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_CMAP_ENTRIES, MAX_TTF_COMPOSITE_DEPTH,
-    MAX_TTF_CONTOURS, MAX_TTF_GLYPHS, MAX_TTF_KERN_PAIRS, MAX_TTF_POINTS, MAX_TTF_TABLES,
-    MsdfBakeConfig2d, MsdfFont2d, MsdfGlyphMetric2d, RichTextSpan2d, TtfContour2d, TtfEdge2d,
-    TtfError, TtfFont2d, TtfGlyphInput2d, TtfGlyphOutline2d, TtfKernPairInput2d,
+    MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_CMAP_ENTRIES, MAX_TTF_COMPOSITE_COMPONENTS,
+    MAX_TTF_COMPOSITE_DEPTH, MAX_TTF_CONTOURS, MAX_TTF_GLYPHS, MAX_TTF_KERN_PAIRS, MAX_TTF_POINTS,
+    MAX_TTF_TABLES, MsdfBakeConfig2d, MsdfFont2d, MsdfGlyphMetric2d, RichTextSpan2d, TtfContour2d,
+    TtfEdge2d, TtfError, TtfFont2d, TtfGlyphInput2d, TtfGlyphOutline2d, TtfKernPairInput2d,
     bake_ttf_msdf_atlas, encode_minimal_ttf, encode_minimal_ttf_with_kerning, parse_ttf,
 };
 pub use ui::{
-    ClipStack2d, IndexedImage2d, MAX_UI_FRAME_DIM_2D, NineSlice2d, Palette2d,
-    generate_ui_frame_rgba8, intersect_clip_rect_2d,
+    ClipStack2d, IndexedImage2d, MAX_INDEXED_IMAGE_DIM_2D, MAX_UI_FRAME_DIM_2D, NineSlice2d,
+    Palette2d, generate_ui_frame_rgba8, intersect_clip_rect_2d,
 };
 pub use visibility2d::{
     FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, GpuFogOfWar2dUniform,

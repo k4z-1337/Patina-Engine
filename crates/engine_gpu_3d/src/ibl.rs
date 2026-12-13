@@ -121,7 +121,12 @@ pub fn cube_face_cameras_3d(
     near: f32,
     far: f32,
 ) -> ([Camera3d; 6], [f32; 2]) {
-    let aspect = viewport_aspect.clamp(0.25, 4.0);
+    let raw_aspect = if viewport_aspect.is_finite() {
+        viewport_aspect
+    } else {
+        1.0
+    };
+    let aspect = raw_aspect.clamp(0.25, 4.0);
     let (fov_y_radians, uv_scale) = if aspect >= 1.0 {
         (std::f32::consts::FRAC_PI_2, [0.5 / aspect, 0.5])
     } else {
@@ -749,7 +754,10 @@ fn quantize_unorm8(v: f32) -> u8 {
 #[inline]
 #[must_use]
 pub fn encode_hdr_reinhard_u8(linear_hdr: f32) -> u8 {
-    let v = linear_hdr.max(0.0);
+    if linear_hdr.is_nan() || linear_hdr <= 0.0 {
+        return 0;
+    }
+    let v = linear_hdr.min(49.0);
     let enc = (v / (1.0 + v)).clamp(0.0, 0.98);
     quantize_unorm8(enc)
 }

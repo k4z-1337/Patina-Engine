@@ -85,41 +85,50 @@ impl Water2dRegion {
     /// Packs this water body into its 96-byte GPU instance record [`GpuWater2d`].
     #[must_use]
     pub fn to_gpu(&self) -> GpuWater2d {
-        let phase = self.time_sec * self.wave_speed;
+        let fin = |v: f32, default: f32| {
+            let c = if v.is_finite() { v } else { default };
+            if c == 0.0 { 0.0 } else { c }
+        };
+        let clamp_fin = |v: f32, default: f32, lo: f32, hi: f32| {
+            let c = fin(v, default).clamp(lo, hi);
+            if c == 0.0 { 0.0 } else { c }
+        };
+        let raw_phase = fin(self.time_sec, 0.0) * fin(self.wave_speed, 0.0);
+        let phase = fin(raw_phase, 0.0);
         GpuWater2d {
             pos_size: [
-                self.pos_px[0],
-                self.pos_px[1],
-                self.size_px[0].max(1.0),
-                self.size_px[1].max(1.0),
+                fin(self.pos_px[0], 0.0),
+                fin(self.pos_px[1], 0.0),
+                clamp_fin(self.size_px[0], 1.0, 1.0, 1.0e7),
+                clamp_fin(self.size_px[1], 1.0, 1.0, 1.0e7),
             ],
             tint_rgba: [
-                self.tint_rgba[0].clamp(0.0, 1.0),
-                self.tint_rgba[1].clamp(0.0, 1.0),
-                self.tint_rgba[2].clamp(0.0, 1.0),
-                self.tint_rgba[3].clamp(0.0, 1.0),
+                clamp_fin(self.tint_rgba[0], 0.0, 0.0, 1.0),
+                clamp_fin(self.tint_rgba[1], 0.0, 0.0, 1.0),
+                clamp_fin(self.tint_rgba[2], 0.0, 0.0, 1.0),
+                clamp_fin(self.tint_rgba[3], 0.0, 0.0, 1.0),
             ],
             deep_refl: [
-                self.deep_tint_rgb[0].clamp(0.0, 1.0),
-                self.deep_tint_rgb[1].clamp(0.0, 1.0),
-                self.deep_tint_rgb[2].clamp(0.0, 1.0),
-                self.reflection_strength.clamp(0.0, 1.0),
+                clamp_fin(self.deep_tint_rgb[0], 0.0, 0.0, 1.0),
+                clamp_fin(self.deep_tint_rgb[1], 0.0, 0.0, 1.0),
+                clamp_fin(self.deep_tint_rgb[2], 0.0, 0.0, 1.0),
+                clamp_fin(self.reflection_strength, 0.0, 0.0, 1.0),
             ],
             foam_thick: [
-                self.foam_color_rgb[0].clamp(0.0, 1.0),
-                self.foam_color_rgb[1].clamp(0.0, 1.0),
-                self.foam_color_rgb[2].clamp(0.0, 1.0),
-                self.foam_thickness_px.max(0.0),
+                clamp_fin(self.foam_color_rgb[0], 0.0, 0.0, 1.0),
+                clamp_fin(self.foam_color_rgb[1], 0.0, 0.0, 1.0),
+                clamp_fin(self.foam_color_rgb[2], 0.0, 0.0, 1.0),
+                clamp_fin(self.foam_thickness_px, 0.0, 0.0, 1024.0),
             ],
             wave_params: [
-                self.wave_amplitude_px.max(0.0),
-                self.wave_frequency.max(0.5),
+                clamp_fin(self.wave_amplitude_px, 0.0, 0.0, 1024.0),
+                clamp_fin(self.wave_frequency, 0.5, 0.5, 1024.0),
                 phase,
-                self.reflection_scale_y.clamp(0.1, 4.0),
+                clamp_fin(self.reflection_scale_y, 1.0, 0.1, 4.0),
             ],
             fx_params: [
-                self.shimmer_strength.clamp(0.0, 1.0),
-                self.refraction_px.max(0.0),
+                clamp_fin(self.shimmer_strength, 0.0, 0.0, 1.0),
+                clamp_fin(self.refraction_px, 0.0, 0.0, 1024.0),
                 0.0,
                 0.0,
             ],

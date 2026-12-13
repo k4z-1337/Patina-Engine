@@ -39,6 +39,10 @@ pub const MAX_GLB_IMAGES: u32 = 64;
 pub const MAX_GLB_IMAGE_DIM: u32 = 2048;
 /// Explicit policy cap on decoded RGBA8 bytes per embedded image (`16 MiB`).
 pub const MAX_GLB_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Explicit policy cap on cumulative decoded RGBA8 bytes across all embedded images (`64 MiB`).
+pub const MAX_GLB_TOTAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Explicit policy cap on cumulative morph delta vectors (`POSITION` + `NORMAL` + `TANGENT`) per `.glb` (`1,000,000`).
+pub const MAX_GLB_TOTAL_MORPH_DELTAS: u64 = 1_000_000;
 /// Explicit policy cap on scene graph nodes per `.glb` file.
 pub const MAX_GLB_NODES: u32 = 4096;
 /// Explicit policy cap on scene node hierarchy nesting depth (prevents stack exhaustion).
@@ -403,24 +407,15 @@ impl GlbAsset3d {
             available: u64::try_from(self.nodes.len()).unwrap_or(0),
         })?;
         let local = Mat4::from_cols_array_2d(&node.local_matrix);
-        let world = parent_world * local;
+        let raw_world = parent_world * local;
+        let world = if raw_world.is_finite() {
+            raw_world
+        } else {
+            Mat4::IDENTITY
+        };
 
         if let Some(mesh_idx) = node.mesh_index {
-            let (scale, rotation, translation) =
-                if world.is_finite() && world.determinant().abs() > 1e-8 {
-                    let (s, r, t) = world.to_scale_rotation_translation();
-                    (s.to_array(), r.normalize().to_array(), t.to_array())
-                } else {
-                    (
-                        [
-                            world.x_axis.truncate().length(),
-                            world.y_axis.truncate().length(),
-                            world.z_axis.truncate().length(),
-                        ],
-                        [0.0, 0.0, 0.0, 1.0],
-                        world.w_axis.truncate().to_array(),
-                    )
-                };
+            let (scale, rotation, translation) = decompose_world_trs_safe(world);
             for (prim_i, prim) in self.primitives.iter().enumerate() {
                 if prim.mesh_index == mesh_idx {
                     let next_count = u64::try_from(out.len())
@@ -653,15 +648,144 @@ struct GltfNode {
     scale: Option<[f32; 3]>,
 }
 
+fn safe_norm_quat_glb(q: [f32; 4]) -> Quat {
+    if !q.iter().all(|v| v.is_finite()) {
+        return Quat::IDENTITY;
+    }
+    let max_abs = q[0].abs().max(q[1].abs()).max(q[2].abs()).max(q[3].abs());
+    if max_abs <= 1e-30 {
+        return Quat::IDENTITY;
+    }
+    let scaled = Quat::from_xyzw(
+        q[0] / max_abs,
+        q[1] / max_abs,
+        q[2] / max_abs,
+        q[3] / max_abs,
+    );
+    let len_sq = scaled.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        scaled / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+fn decompose_world_trs_safe(world: Mat4) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    if !world.is_finite() {
+        return ([1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]);
+    }
+    let col_len_f64 =
+        |v: glam::Vec4| -> f64 { f64::from(v.x).hypot(f64::from(v.y)).hypot(f64::from(v.z)) };
+    let lx = col_len_f64(world.x_axis);
+    let ly = col_len_f64(world.y_axis);
+    let lz = col_len_f64(world.z_axis);
+    let affine_row3 = world.x_axis.w.abs() < 1e-4
+        && world.y_axis.w.abs() < 1e-4
+        && world.z_axis.w.abs() < 1e-4
+        && (world.w_axis.w - 1.0).abs() < 1e-4;
+    let det = world.determinant();
+    if affine_row3
+        && (1e-6..=1.0e12).contains(&lx)
+        && (1e-6..=1.0e12).contains(&ly)
+        && (1e-6..=1.0e12).contains(&lz)
+        && det.is_finite()
+        && det.abs() > 1e-8
+    {
+        let (s, r, t) = world.to_scale_rotation_translation();
+        let q = safe_norm_quat_glb(r.to_array());
+        if s.is_finite() && t.is_finite() {
+            return (s.to_array(), q.to_array(), t.to_array());
+        }
+    }
+
+    let t = [
+        if world.w_axis.x.is_finite() {
+            world.w_axis.x
+        } else {
+            0.0
+        },
+        if world.w_axis.y.is_finite() {
+            world.w_axis.y
+        } else {
+            0.0
+        },
+        if world.w_axis.z.is_finite() {
+            world.w_axis.z
+        } else {
+            0.0
+        },
+    ];
+    #[allow(clippy::cast_possible_truncation)]
+    let mut sx = if lx.is_finite() {
+        (lx.clamp(0.0, f64::from(f32::MAX))) as f32
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let sy = if ly.is_finite() {
+        (ly.clamp(0.0, f64::from(f32::MAX))) as f32
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let sz = if lz.is_finite() {
+        (lz.clamp(0.0, f64::from(f32::MAX))) as f32
+    } else {
+        1.0
+    };
+
+    let q = if lx > 1e-30 && ly > 1e-30 && lz > 1e-30 {
+        #[allow(clippy::cast_possible_truncation)]
+        let mut cx = Vec3::new(
+            (f64::from(world.x_axis.x) / lx) as f32,
+            (f64::from(world.x_axis.y) / lx) as f32,
+            (f64::from(world.x_axis.z) / lx) as f32,
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let cy = Vec3::new(
+            (f64::from(world.y_axis.x) / ly) as f32,
+            (f64::from(world.y_axis.y) / ly) as f32,
+            (f64::from(world.y_axis.z) / ly) as f32,
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let cz = Vec3::new(
+            (f64::from(world.z_axis.x) / lz) as f32,
+            (f64::from(world.z_axis.y) / lz) as f32,
+            (f64::from(world.z_axis.z) / lz) as f32,
+        );
+        let rot3 = glam::Mat3::from_cols(cx, cy, cz);
+        let det3 = rot3.determinant();
+        let clean_rot3 = if det3.is_finite() && det3 < -1e-6 {
+            sx = -sx;
+            cx = -cx;
+            glam::Mat3::from_cols(cx, cy, cz)
+        } else {
+            rot3
+        };
+        if clean_rot3.is_finite() && clean_rot3.determinant().abs() > 1e-4 {
+            safe_norm_quat_glb(Quat::from_mat3(&clean_rot3).to_array())
+        } else {
+            Quat::IDENTITY
+        }
+    } else {
+        Quat::IDENTITY
+    };
+    ([sx, sy, sz], q.to_array(), t)
+}
+
 impl GltfNode {
     fn local_mat4(&self) -> Mat4 {
         if let Some(m) = self.matrix {
-            return Mat4::from_cols_array(&m);
+            let mat = Mat4::from_cols_array(&m);
+            return if mat.is_finite() { mat } else { Mat4::IDENTITY };
         }
-        let t = Vec3::from_array(self.translation.unwrap_or([0.0, 0.0, 0.0]));
-        let r = Quat::from_array(self.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0])).normalize();
-        let s = Vec3::from_array(self.scale.unwrap_or([1.0, 1.0, 1.0]));
-        Mat4::from_scale_rotation_translation(s, r, t)
+        let raw_t = self.translation.unwrap_or([0.0, 0.0, 0.0]);
+        let t = Vec3::from_array(raw_t.map(|v| if v.is_finite() { v } else { 0.0 }));
+        let r = safe_norm_quat_glb(self.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]));
+        let raw_s = self.scale.unwrap_or([1.0, 1.0, 1.0]);
+        let s = Vec3::from_array(raw_s.map(|v| if v.is_finite() { v } else { 1.0 }));
+        let mat = Mat4::from_scale_rotation_translation(s, r, t);
+        if mat.is_finite() { mat } else { Mat4::IDENTITY }
     }
 }
 
@@ -1069,6 +1193,14 @@ fn decode_embedded_png(name: String, raw_png: &[u8]) -> Result<GlbImageRgba8, Gl
         .map_err(|e| GlbError::InvalidChunk {
             detail: format!("embedded PNG `{name}` pixel decode failed: {e}"),
         })?;
+    if frame.width != width || frame.height != height {
+        return Err(GlbError::InvalidChunk {
+            detail: format!(
+                "embedded PNG `{name}` frame dimensions {}x{} != header {width}x{height}",
+                frame.width, frame.height
+            ),
+        });
+    }
     let src = &raw[..frame.buffer_size()];
     let pixel_count = usize::try_from(u64::from(width) * u64::from(height)).unwrap_or(0);
     let mut rgba8 = Vec::with_capacity(pixel_count.saturating_mul(4));
@@ -1096,6 +1228,14 @@ fn decode_embedded_png(name: String, raw_png: &[u8]) -> Result<GlbImageRgba8, Gl
                 detail: format!("embedded PNG `{name}` unsupported color type {other:?}"),
             });
         }
+    }
+    if u64::try_from(rgba8.len()).ok() != Some(rgba_bytes_u64) {
+        return Err(GlbError::InvalidChunk {
+            detail: format!(
+                "embedded PNG `{name}` decoded byte count {} != expected {rgba_bytes_u64}",
+                rgba8.len()
+            ),
+        });
     }
     Ok(GlbImageRgba8 {
         name,
@@ -1250,6 +1390,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
         });
     }
     let mut images = Vec::with_capacity(root.images.len());
+    let mut cumulative_image_bytes: u64 = 0;
     for (img_i, img) in root.images.iter().enumerate() {
         let img_name = img
             .name
@@ -1270,7 +1411,17 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
             });
         }
         let raw_img = resolve_buffer_view(&root, bin_bytes, bv_idx)?;
-        images.push(decode_embedded_png(img_name, raw_img)?);
+        let decoded = decode_embedded_png(img_name, raw_img)?;
+        cumulative_image_bytes = cumulative_image_bytes
+            .saturating_add(u64::try_from(decoded.rgba8.len()).unwrap_or(u64::MAX));
+        if cumulative_image_bytes > MAX_GLB_TOTAL_IMAGE_BYTES {
+            return Err(GlbError::TooLarge {
+                context: "glb_total_image_bytes",
+                actual: cumulative_image_bytes,
+                limit: MAX_GLB_TOTAL_IMAGE_BYTES,
+            });
+        }
+        images.push(decoded);
     }
 
     let resolve_tex_image = |tex_idx: u32| -> Result<Option<u32>, GlbError> {
@@ -1296,12 +1447,23 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
     let mut primitives = Vec::new();
     let mut cumulative_vertices: u64 = 0;
     let mut cumulative_indices: u64 = 0;
-    let check_attr_vcount = |s_count: u32, context: &'static str| -> Result<(), GlbError> {
+    let mut cumulative_morph_deltas: u64 = 0;
+    let check_attr_vcount = |s_count: u32,
+                             expected_count: u32,
+                             context: &'static str|
+     -> Result<(), GlbError> {
         if s_count > MAX_GLB_VERTICES {
             return Err(GlbError::TooLarge {
                 context,
                 actual: u64::from(s_count),
                 limit: u64::from(MAX_GLB_VERTICES),
+            });
+        }
+        if s_count != expected_count {
+            return Err(GlbError::InvalidJson {
+                detail: format!(
+                    "primitive attribute `{context}` count {s_count} != POSITION count {expected_count}"
+                ),
             });
         }
         Ok(())
@@ -1359,7 +1521,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let normals = if let Some(&n_idx) = prim.attributes.get("NORMAL") {
                 let s = resolve_accessor(&root, bin_bytes, n_idx, "VEC3")?;
-                check_attr_vcount(s.count, "normals")?;
+                check_attr_vcount(s.count, pos_slice.count, "normals")?;
                 read_vec_f32::<3>(&s)?
             } else {
                 vec![[0.0, 1.0, 0.0]; vcount]
@@ -1367,7 +1529,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let uvs = if let Some(&uv_idx) = prim.attributes.get("TEXCOORD_0") {
                 let s = resolve_accessor(&root, bin_bytes, uv_idx, "VEC2")?;
-                check_attr_vcount(s.count, "texcoords")?;
+                check_attr_vcount(s.count, pos_slice.count, "texcoords")?;
                 read_vec_f32::<2>(&s)?
             } else {
                 vec![[0.0, 0.0]; vcount]
@@ -1375,7 +1537,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let tangents = if let Some(&t_idx) = prim.attributes.get("TANGENT") {
                 let s = resolve_accessor(&root, bin_bytes, t_idx, "VEC4")?;
-                check_attr_vcount(s.count, "tangents")?;
+                check_attr_vcount(s.count, pos_slice.count, "tangents")?;
                 read_vec_f32::<4>(&s)?
             } else {
                 normals
@@ -1386,7 +1548,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let joints_packed: Vec<u32> = if let Some(&j_idx) = prim.attributes.get("JOINTS_0") {
                 let s = resolve_accessor(&root, bin_bytes, j_idx, "VEC4")?;
-                check_attr_vcount(s.count, "joints")?;
+                check_attr_vcount(s.count, pos_slice.count, "joints")?;
                 let mut out = Vec::with_capacity(vcount);
                 let max_j = MAX_JOINTS_3D - 1;
                 for i in 0..usize::try_from(s.count).unwrap_or(0) {
@@ -1425,7 +1587,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             let weights: Vec<[u8; 4]> = if let Some(&w_idx) = prim.attributes.get("WEIGHTS_0") {
                 let s = resolve_accessor(&root, bin_bytes, w_idx, "VEC4")?;
-                check_attr_vcount(s.count, "weights")?;
+                check_attr_vcount(s.count, pos_slice.count, "weights")?;
                 let mut out = Vec::with_capacity(vcount);
                 match s.component_type {
                     COMP_FLOAT => {
@@ -1600,6 +1762,15 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                             ),
                         });
                     }
+                    cumulative_morph_deltas =
+                        cumulative_morph_deltas.saturating_add(u64::from(s.count));
+                    if cumulative_morph_deltas > MAX_GLB_TOTAL_MORPH_DELTAS {
+                        return Err(GlbError::TooLarge {
+                            context: "total_morph_deltas",
+                            actual: cumulative_morph_deltas,
+                            limit: MAX_GLB_TOTAL_MORPH_DELTAS,
+                        });
+                    }
                     read_vec_f32::<3>(&s)?
                 } else {
                     Vec::new()
@@ -1614,6 +1785,15 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                             ),
                         });
                     }
+                    cumulative_morph_deltas =
+                        cumulative_morph_deltas.saturating_add(u64::from(s.count));
+                    if cumulative_morph_deltas > MAX_GLB_TOTAL_MORPH_DELTAS {
+                        return Err(GlbError::TooLarge {
+                            context: "total_morph_deltas",
+                            actual: cumulative_morph_deltas,
+                            limit: MAX_GLB_TOTAL_MORPH_DELTAS,
+                        });
+                    }
                     read_vec_f32::<3>(&s)?
                 } else {
                     Vec::new()
@@ -1626,6 +1806,15 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                                 "morph target {t_i} TANGENT delta count {} != vertex count {vcount}",
                                 s.count
                             ),
+                        });
+                    }
+                    cumulative_morph_deltas =
+                        cumulative_morph_deltas.saturating_add(u64::from(s.count));
+                    if cumulative_morph_deltas > MAX_GLB_TOTAL_MORPH_DELTAS {
+                        return Err(GlbError::TooLarge {
+                            context: "total_morph_deltas",
+                            actual: cumulative_morph_deltas,
+                            limit: MAX_GLB_TOTAL_MORPH_DELTAS,
                         });
                     }
                     read_vec_f32::<3>(&s)?

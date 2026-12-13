@@ -718,10 +718,12 @@ impl TilemapChunk2d {
 
         let tw = self.tile_size_px[0];
         let th = self.tile_size_px[1];
+        let ts_cols = self.tileset_cols.max(1);
+        let ts_rows = self.tileset_rows.max(1);
         #[allow(clippy::cast_precision_loss)]
-        let inv_atlas_w = 1.0 / (self.tileset_cols.max(1) as f32);
+        let inv_atlas_w = 1.0 / (ts_cols as f32);
         #[allow(clippy::cast_precision_loss)]
-        let inv_atlas_h = 1.0 / (self.tileset_rows.max(1) as f32);
+        let inv_atlas_h = 1.0 / (ts_rows as f32);
         let mut emitted = 0u32;
 
         for row in r0..r1 {
@@ -747,8 +749,8 @@ impl TilemapChunk2d {
                     continue;
                 }
                 let zero_idx = u32::from(resolved_id - 1);
-                let atlas_col = zero_idx % self.tileset_cols;
-                let atlas_row = (zero_idx / self.tileset_cols) % self.tileset_rows;
+                let atlas_col = zero_idx % ts_cols;
+                let atlas_row = (zero_idx / ts_cols) % ts_rows;
                 #[allow(clippy::cast_precision_loss)]
                 let u0 = (atlas_col as f32) * inv_atlas_w;
                 #[allow(clippy::cast_precision_loss)]

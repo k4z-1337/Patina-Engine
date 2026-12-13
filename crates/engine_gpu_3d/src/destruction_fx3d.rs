@@ -272,8 +272,37 @@ pub struct FxEventContext3d {
     pub anchor_local: Option<[f32; 3]>,
 }
 
+#[derive(Deserialize)]
+struct CosmeticFxBudget3dRaw {
+    enabled: bool,
+    max_shards: u32,
+    max_dust: u32,
+    max_sparks: u32,
+    max_scorch: u32,
+    shard_lifetime_ticks: u32,
+    dust_lifetime_ticks: u32,
+    spark_lifetime_ticks: u32,
+}
+
+impl From<CosmeticFxBudget3dRaw> for CosmeticFxBudget3d {
+    fn from(raw: CosmeticFxBudget3dRaw) -> Self {
+        Self {
+            enabled: raw.enabled,
+            max_shards: raw.max_shards,
+            max_dust: raw.max_dust,
+            max_sparks: raw.max_sparks,
+            max_scorch: raw.max_scorch,
+            shard_lifetime_ticks: raw.shard_lifetime_ticks,
+            dust_lifetime_ticks: raw.dust_lifetime_ticks,
+            spark_lifetime_ticks: raw.spark_lifetime_ticks,
+        }
+        .clamped()
+    }
+}
+
 /// Caps for cosmetic destruction effects. Disabled by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "CosmeticFxBudget3dRaw")]
 pub struct CosmeticFxBudget3d {
     /// Master switch (`false` by default: zero allocations, every event ignored).
     pub enabled: bool,

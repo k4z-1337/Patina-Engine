@@ -16,16 +16,27 @@ use crate::sort_key::Layer2d;
 /// Shortest-arc angle interpolation in radians (wraps delta into `[-π, π]`).
 #[must_use]
 pub fn lerp_angle_rad(a: f32, b: f32, t: f32) -> f32 {
+    let a_clean = if a.is_finite() { a } else { 0.0 };
     let w = if t.is_finite() {
         t.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let mut delta = (b - a).rem_euclid(std::f32::consts::TAU);
-    if delta > std::f32::consts::PI {
-        delta -= std::f32::consts::TAU;
+    if w <= 0.0 || !b.is_finite() {
+        return a_clean;
     }
-    a + delta * w
+    if w >= 1.0 {
+        return b;
+    }
+    let delta_f64 = (f64::from(b) - f64::from(a_clean)).rem_euclid(std::f64::consts::TAU);
+    let signed_delta = if delta_f64 > std::f64::consts::PI {
+        delta_f64 - std::f64::consts::TAU
+    } else {
+        delta_f64
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let out = (f64::from(a_clean) + signed_delta * f64::from(w)) as f32;
+    if out.is_finite() { out } else { a_clean }
 }
 
 /// Local 2D bone transform relative to its parent bone (Y-down pixel coordinates).
@@ -682,27 +693,34 @@ pub fn solve_two_bone_ik_2d(
         };
     }
 
-    let dist_2d = |a: [f32; 2], b: [f32; 2]| -> f32 { (b[0] - a[0]).hypot(b[1] - a[1]) };
+    let dist_2d_f64 = |a: [f32; 2], b: [f32; 2]| -> f64 {
+        (f64::from(b[0]) - f64::from(a[0])).hypot(f64::from(b[1]) - f64::from(a[1]))
+    };
+    let safe_err_f32 = |a: [f32; 2], b: [f32; 2]| -> f32 {
+        #[allow(clippy::cast_possible_truncation)]
+        let d = (dist_2d_f64(a, b) as f32).min(f32::MAX);
+        if d.is_finite() { d } else { f32::MAX }
+    };
     if weight <= 0.0 {
         return TwoBoneIkResult2d {
             solved: true,
             end_pos_px: p_end,
-            residual_error_px: dist_2d(p_end, params.target_world_px),
+            residual_error_px: safe_err_f32(p_end, params.target_world_px),
         };
     }
 
-    let l1 = dist_2d(p_root, p_mid);
-    let l2 = dist_2d(p_mid, p_end);
+    let l1 = dist_2d_f64(p_root, p_mid);
+    let l2 = dist_2d_f64(p_mid, p_end);
     if !l1.is_finite() || !l2.is_finite() || l1 < 1e-4 || l2 < 1e-4 {
         return TwoBoneIkResult2d {
             solved: false,
             end_pos_px: p_end,
-            residual_error_px: dist_2d(p_end, params.target_world_px),
+            residual_error_px: safe_err_f32(p_end, params.target_world_px),
         };
     }
 
-    let dx = params.target_world_px[0] - p_root[0];
-    let dy = params.target_world_px[1] - p_root[1];
+    let dx = f64::from(params.target_world_px[0]) - f64::from(p_root[0]);
+    let dy = f64::from(params.target_world_px[1]) - f64::from(p_root[1]);
     let raw_d = dx.hypot(dy);
     let min_d = (l1 - l2).abs() + 1e-3;
     let max_d = (l1 + l2 - 1e-3).max(min_d);
@@ -710,57 +728,90 @@ pub fn solve_two_bone_ik_2d(
     let base_angle = if raw_d > 1e-5 {
         dy.atan2(dx)
     } else {
-        (p_mid[1] - p_root[1]).atan2(p_mid[0] - p_root[0])
+        (f64::from(p_mid[1]) - f64::from(p_root[1]))
+            .atan2(f64::from(p_mid[0]) - f64::from(p_root[0]))
     };
 
-    let cos_alpha = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
+    let denom = 2.0 * l1 * d;
+    if !denom.is_finite() || denom <= 1e-12 {
+        return TwoBoneIkResult2d {
+            solved: false,
+            end_pos_px: p_end,
+            residual_error_px: safe_err_f32(p_end, params.target_world_px),
+        };
+    }
+    let cos_alpha = ((l1 * l1 + d * d - l2 * l2) / denom).clamp(-1.0, 1.0);
     let alpha = cos_alpha.acos();
     let bend_sign = if params.bend_clockwise ^ flip_x {
-        1.0f32
+        1.0_f64
     } else {
-        -1.0f32
+        -1.0_f64
     };
     let desired_upper_world_angle = base_angle + bend_sign * alpha;
 
     // 1. Update `root_bone` local rotation so the upper bone points along `desired_upper_world_angle`.
-    let cur_upper_world_angle = (p_mid[1] - p_root[1]).atan2(p_mid[0] - p_root[0]);
+    let cur_upper_world_angle = (f64::from(p_mid[1]) - f64::from(p_root[1]))
+        .atan2(f64::from(p_mid[0]) - f64::from(p_root[0]));
     let root_handed = if (worlds_0[root_i].scale[0] * worlds_0[root_i].scale[1]) < 0.0 {
         -1.0f32
     } else {
         1.0f32
     };
-    let delta_root_world =
-        lerp_angle_rad(0.0, desired_upper_world_angle - cur_upper_world_angle, 1.0);
-    let new_root_local = local_poses[root_i].rotation_rad + delta_root_world * root_handed;
-    local_poses[root_i].rotation_rad =
-        lerp_angle_rad(local_poses[root_i].rotation_rad, new_root_local, weight);
+    #[allow(clippy::cast_possible_truncation)]
+    let raw_delta_root = (desired_upper_world_angle - cur_upper_world_angle) as f32;
+    let delta_root_world = lerp_angle_rad(0.0, raw_delta_root, 1.0);
+    let prev_root_rot = if local_poses[root_i].rotation_rad.is_finite() {
+        local_poses[root_i].rotation_rad
+    } else {
+        0.0
+    };
+    let new_root_local = prev_root_rot + delta_root_world * root_handed;
+    if new_root_local.is_finite() {
+        local_poses[root_i].rotation_rad = lerp_angle_rad(prev_root_rot, new_root_local, weight);
+    }
 
     // 2. Re-evaluate chain, then rotate `mid_bone` so the lower bone points to `desired_end`.
     let worlds_1 = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
     let p_mid1 = worlds_1[mid_i].origin_px;
     let p_end1 = worlds_1[end_i].origin_px;
-    let desired_end = [
-        p_root[0] + base_angle.cos() * d,
-        p_root[1] + base_angle.sin() * d,
-    ];
-    let cur_lower_world_angle = (p_end1[1] - p_mid1[1]).atan2(p_end1[0] - p_mid1[0]);
-    let des_lower_world_angle = (desired_end[1] - p_mid1[1]).atan2(desired_end[0] - p_mid1[0]);
-    let mid_handed = if (worlds_1[mid_i].scale[0] * worlds_1[mid_i].scale[1]) < 0.0 {
-        -1.0f32
-    } else {
-        1.0f32
-    };
-    let delta_mid_world = lerp_angle_rad(0.0, des_lower_world_angle - cur_lower_world_angle, 1.0);
-    let new_mid_local = local_poses[mid_i].rotation_rad + delta_mid_world * mid_handed;
-    local_poses[mid_i].rotation_rad =
-        lerp_angle_rad(local_poses[mid_i].rotation_rad, new_mid_local, weight);
+    if p_mid1[0].is_finite()
+        && p_mid1[1].is_finite()
+        && p_end1[0].is_finite()
+        && p_end1[1].is_finite()
+    {
+        let desired_end = [
+            f64::from(p_root[0]) + base_angle.cos() * d,
+            f64::from(p_root[1]) + base_angle.sin() * d,
+        ];
+        let cur_lower_world_angle = (f64::from(p_end1[1]) - f64::from(p_mid1[1]))
+            .atan2(f64::from(p_end1[0]) - f64::from(p_mid1[0]));
+        let des_lower_world_angle =
+            (desired_end[1] - f64::from(p_mid1[1])).atan2(desired_end[0] - f64::from(p_mid1[0]));
+        let mid_handed = if (worlds_1[mid_i].scale[0] * worlds_1[mid_i].scale[1]) < 0.0 {
+            -1.0f32
+        } else {
+            1.0f32
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let raw_delta_mid = (des_lower_world_angle - cur_lower_world_angle) as f32;
+        let delta_mid_world = lerp_angle_rad(0.0, raw_delta_mid, 1.0);
+        let prev_mid_rot = if local_poses[mid_i].rotation_rad.is_finite() {
+            local_poses[mid_i].rotation_rad
+        } else {
+            0.0
+        };
+        let new_mid_local = prev_mid_rot + delta_mid_world * mid_handed;
+        if new_mid_local.is_finite() {
+            local_poses[mid_i].rotation_rad = lerp_angle_rad(prev_mid_rot, new_mid_local, weight);
+        }
+    }
 
     let worlds_final = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
     let final_end = worlds_final[end_i].origin_px;
     TwoBoneIkResult2d {
         solved: true,
         end_pos_px: final_end,
-        residual_error_px: dist_2d(final_end, params.target_world_px),
+        residual_error_px: safe_err_f32(final_end, params.target_world_px),
     }
 }
 
@@ -861,8 +912,11 @@ pub fn solve_fabrik_ik_2d(
 
     let worlds_0 = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
     let n = chain.len();
-    let mut pts: Vec<[f32; 2]> = chain.iter().map(|&idx| worlds_0[idx].origin_px).collect();
-    if !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+    let orig_pts: Vec<[f32; 2]> = chain.iter().map(|&idx| worlds_0[idx].origin_px).collect();
+    if !orig_pts
+        .iter()
+        .all(|p| p[0].is_finite() && p[1].is_finite())
+    {
         return FabrikIkResult2d {
             solved: false,
             iterations_used: 0,
@@ -870,36 +924,61 @@ pub fn solve_fabrik_ik_2d(
             residual_error_px: 0.0,
         };
     }
+    let mut pts: Vec<[f64; 2]> = orig_pts
+        .iter()
+        .map(|p| [f64::from(p[0]), f64::from(p[1])])
+        .collect();
     let root_origin = pts[0];
-    let dist_2d = |a: [f32; 2], b: [f32; 2]| -> f32 { (b[0] - a[0]).hypot(b[1] - a[1]) };
+    let target_f64 = [
+        f64::from(params.target_world_px[0]),
+        f64::from(params.target_world_px[1]),
+    ];
+    let dist_2d = |a: [f64; 2], b: [f64; 2]| -> f64 { (b[0] - a[0]).hypot(b[1] - a[1]) };
+    let safe_err_f32 = |a: [f32; 2], b: [f32; 2]| -> f32 {
+        #[allow(clippy::cast_possible_truncation)]
+        let d = (dist_2d(
+            [f64::from(a[0]), f64::from(a[1])],
+            [f64::from(b[0]), f64::from(b[1])],
+        ) as f32)
+            .min(f32::MAX);
+        if d.is_finite() { d } else { f32::MAX }
+    };
 
     if weight <= 0.0 {
         return FabrikIkResult2d {
             solved: true,
             iterations_used: 0,
-            end_pos_px: pts[n - 1],
-            residual_error_px: dist_2d(pts[n - 1], params.target_world_px),
+            end_pos_px: orig_pts[n - 1],
+            residual_error_px: safe_err_f32(orig_pts[n - 1], params.target_world_px),
         };
     }
 
     let mut lengths = Vec::with_capacity(n - 1);
-    let mut total_reach = 0.0_f32;
+    let mut total_reach = 0.0_f64;
     for i in 0..(n - 1) {
         let len = dist_2d(pts[i], pts[i + 1]);
-        if len < 1e-4 {
+        if !len.is_finite() || len < 1e-4 {
             return FabrikIkResult2d {
                 solved: false,
                 iterations_used: 0,
-                end_pos_px: pts[n - 1],
-                residual_error_px: dist_2d(pts[n - 1], params.target_world_px),
+                end_pos_px: orig_pts[n - 1],
+                residual_error_px: safe_err_f32(orig_pts[n - 1], params.target_world_px),
             };
         }
         lengths.push(len);
         total_reach += len;
     }
+    if !total_reach.is_finite() {
+        return FabrikIkResult2d {
+            solved: false,
+            iterations_used: 0,
+            end_pos_px: orig_pts[n - 1],
+            residual_error_px: safe_err_f32(orig_pts[n - 1], params.target_world_px),
+        };
+    }
 
-    let dx_t = params.target_world_px[0] - root_origin[0];
-    let dy_t = params.target_world_px[1] - root_origin[1];
+    let dx_t = target_f64[0] - root_origin[0];
+    let dy_t = target_f64[1] - root_origin[1];
     let dist_t = dx_t.hypot(dy_t);
     let dir_t = if dist_t > 1e-5 {
         [dx_t / dist_t, dy_t / dist_t]
@@ -935,20 +1014,20 @@ pub fn solve_fabrik_ik_2d(
                     let vy = p[1] - root_origin[1];
                     (vx * perp[0] + vy * perp[1]).abs()
                 })
-                .fold(0.0_f32, f32::max);
+                .fold(0.0_f64, f64::max);
             if params.bend_hint_clockwise.is_some() {
                 for (i, p) in pts.iter_mut().enumerate().take(n - 1).skip(1) {
-                    let frac = f32::from(u16::try_from(i).unwrap_or(1))
-                        / f32::from(u16::try_from(n - 1).unwrap_or(1));
-                    let arch = (frac * std::f32::consts::PI).sin() * total_reach * 0.35;
+                    let frac = f64::from(u16::try_from(i).unwrap_or(1))
+                        / f64::from(u16::try_from(n - 1).unwrap_or(1));
+                    let arch = (frac * std::f64::consts::PI).sin() * total_reach * 0.35;
                     p[0] = root_origin[0] + dir_t[0] * (dist_t * frac) + perp[0] * arch;
                     p[1] = root_origin[1] + dir_t[1] * (dist_t * frac) + perp[1] * arch;
                 }
             } else if max_off < 0.05 {
                 for (i, p) in pts.iter_mut().enumerate().take(n - 1).skip(1) {
-                    let frac = f32::from(u16::try_from(i).unwrap_or(1))
-                        / f32::from(u16::try_from(n - 1).unwrap_or(1));
-                    let arch = (frac * std::f32::consts::PI).sin() * total_reach * 0.12;
+                    let frac = f64::from(u16::try_from(i).unwrap_or(1))
+                        / f64::from(u16::try_from(n - 1).unwrap_or(1));
+                    let arch = (frac * std::f64::consts::PI).sin() * total_reach * 0.12;
                     p[0] += perp[0] * arch;
                     p[1] += perp[1] * arch;
                 }
@@ -956,11 +1035,15 @@ pub fn solve_fabrik_ik_2d(
         }
 
         let max_iters = params.max_iterations.clamp(1, 64);
-        let tol = params.tolerance_px.max(1e-4);
+        let tol = f64::from(if params.tolerance_px.is_finite() {
+            params.tolerance_px.max(1e-4)
+        } else {
+            0.05
+        });
         for iter in 0..max_iters {
             iterations_used = iter + 1;
             // Forward reaching
-            pts[n - 1] = params.target_world_px;
+            pts[n - 1] = target_f64;
             for i in (0..(n - 1)).rev() {
                 let vx = pts[i][0] - pts[i + 1][0];
                 let vy = pts[i][1] - pts[i + 1][1];
@@ -988,7 +1071,7 @@ pub fn solve_fabrik_ik_2d(
                 };
                 pts[i + 1] = [pts[i][0] + ux * lengths[i], pts[i][1] + uy * lengths[i]];
             }
-            if dist_2d(pts[n - 1], params.target_world_px) <= tol {
+            if dist_2d(pts[n - 1], target_f64) <= tol {
                 break;
             }
         }
@@ -1000,17 +1083,37 @@ pub fn solve_fabrik_ik_2d(
         let worlds_cur = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
         let p_cur = worlds_cur[b_idx].origin_px;
         let p_next = worlds_cur[next_idx].origin_px;
-        let cur_ang = (p_next[1] - p_cur[1]).atan2(p_next[0] - p_cur[0]);
+        if !p_cur[0].is_finite()
+            || !p_cur[1].is_finite()
+            || !p_next[0].is_finite()
+            || !p_next[1].is_finite()
+            || !pts[i][0].is_finite()
+            || !pts[i][1].is_finite()
+            || !pts[i + 1][0].is_finite()
+            || !pts[i + 1][1].is_finite()
+        {
+            continue;
+        }
+        let cur_ang = (f64::from(p_next[1]) - f64::from(p_cur[1]))
+            .atan2(f64::from(p_next[0]) - f64::from(p_cur[0]));
         let des_ang = (pts[i + 1][1] - pts[i][1]).atan2(pts[i + 1][0] - pts[i][0]);
         let handed = if (worlds_cur[b_idx].scale[0] * worlds_cur[b_idx].scale[1]) < 0.0 {
             -1.0_f32
         } else {
             1.0_f32
         };
-        let delta_world = lerp_angle_rad(0.0, des_ang - cur_ang, 1.0);
-        let new_local = local_poses[b_idx].rotation_rad + delta_world * handed;
-        local_poses[b_idx].rotation_rad =
-            lerp_angle_rad(local_poses[b_idx].rotation_rad, new_local, weight);
+        #[allow(clippy::cast_possible_truncation)]
+        let raw_delta = (des_ang - cur_ang) as f32;
+        let delta_world = lerp_angle_rad(0.0, raw_delta, 1.0);
+        let prev_rot = if local_poses[b_idx].rotation_rad.is_finite() {
+            local_poses[b_idx].rotation_rad
+        } else {
+            0.0
+        };
+        let new_local = prev_rot + delta_world * handed;
+        if new_local.is_finite() {
+            local_poses[b_idx].rotation_rad = lerp_angle_rad(prev_rot, new_local, weight);
+        }
     }
 
     let worlds_final = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
@@ -1019,7 +1122,7 @@ pub fn solve_fabrik_ik_2d(
         solved: true,
         iterations_used,
         end_pos_px: final_end,
-        residual_error_px: dist_2d(final_end, params.target_world_px),
+        residual_error_px: safe_err_f32(final_end, params.target_world_px),
     }
 }
 

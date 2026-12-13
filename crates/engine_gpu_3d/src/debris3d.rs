@@ -839,14 +839,28 @@ impl DebrisBatchPool3d {
                 let Ok(input_idx) = u32::try_from(raw_idx) else {
                     continue;
                 };
+                if !chunk.position_world.iter().all(|v| v.is_finite()) {
+                    report.frustum_culled = report.frustum_culled.saturating_add(1);
+                    continue;
+                }
                 let rel = camera.relative_position(chunk.position_world);
                 let dist_sq = rel.length_squared();
-                let max_scale = chunk.scale[0]
-                    .abs()
-                    .max(chunk.scale[1].abs())
-                    .max(chunk.scale[2].abs())
-                    .max(0.01);
-                let world_r = chunk.bounding_radius_local.max(0.05) * max_scale;
+                let clean_s = |v: f32| {
+                    if v.is_finite() {
+                        v.clamp(0.01, 1.0e4)
+                    } else {
+                        1.0
+                    }
+                };
+                let max_scale = clean_s(chunk.scale[0])
+                    .max(clean_s(chunk.scale[1]))
+                    .max(clean_s(chunk.scale[2]));
+                let local_r = if chunk.bounding_radius_local.is_finite() {
+                    chunk.bounding_radius_local.clamp(0.05, 1.0e4)
+                } else {
+                    0.5
+                };
+                let world_r = local_r * max_scale;
 
                 if !frustum.sphere_visible([rel.x, rel.y, rel.z], world_r) {
                     report.frustum_culled = report.frustum_culled.saturating_add(1);
@@ -964,14 +978,28 @@ impl DebrisBatchPool3d {
             if m_slot >= mat_cap {
                 continue;
             }
+            if !chunk.position_world.iter().all(|v| v.is_finite()) {
+                report.frustum_culled = report.frustum_culled.saturating_add(1);
+                continue;
+            }
             let rel = camera.relative_position(chunk.position_world);
             let dist_sq = rel.length_squared();
-            let max_scale = chunk.scale[0]
-                .abs()
-                .max(chunk.scale[1].abs())
-                .max(chunk.scale[2].abs())
-                .max(0.01);
-            let world_r = chunk.bounding_radius_local.max(0.05) * max_scale;
+            let clean_s = |v: f32| {
+                if v.is_finite() {
+                    v.clamp(0.01, 1.0e4)
+                } else {
+                    1.0
+                }
+            };
+            let max_scale = clean_s(chunk.scale[0])
+                .max(clean_s(chunk.scale[1]))
+                .max(clean_s(chunk.scale[2]));
+            let local_r = if chunk.bounding_radius_local.is_finite() {
+                chunk.bounding_radius_local.clamp(0.05, 1.0e4)
+            } else {
+                0.5
+            };
+            let world_r = local_r * max_scale;
 
             if !frustum.sphere_visible([rel.x, rel.y, rel.z], world_r) {
                 report.frustum_culled = report.frustum_culled.saturating_add(1);
@@ -1042,21 +1070,49 @@ impl DebrisBatchPool3d {
             .resize(shd_total_usize, InstanceGpu3d::default());
 
         // Pass 2: scatter camera-relative f64 quaternion matrices straight into bucket slices!
+        let clean_s = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.01, 1.0e4)
+            } else {
+                1.0
+            }
+        };
+        let clean_quat = |raw: [f32; 4]| -> Quat {
+            if !raw.iter().all(|v| v.is_finite()) {
+                return Quat::IDENTITY;
+            }
+            let max_abs = raw[0]
+                .abs()
+                .max(raw[1].abs())
+                .max(raw[2].abs())
+                .max(raw[3].abs());
+            if max_abs <= 1e-30 {
+                return Quat::IDENTITY;
+            }
+            let scaled = Quat::from_xyzw(
+                raw[0] / max_abs,
+                raw[1] / max_abs,
+                raw[2] / max_abs,
+                raw[3] / max_abs,
+            );
+            let len_sq = scaled.length_squared();
+            if len_sq.is_finite() && len_sq > 1e-12 {
+                scaled / len_sq.sqrt()
+            } else {
+                Quat::IDENTITY
+            }
+        };
         for (admitted_idx, meta) in self.accepted.iter().enumerate() {
             let b_idx = usize::from(meta.bucket_idx);
             let chunk = &chunks[usize::try_from(meta.input_idx).unwrap_or(0)];
             let rel = camera.relative_position(chunk.position_world);
-            let q = Quat::from_array(chunk.rotation_quat);
-            let q_norm = if q.length_squared() > 1e-8 && q.is_finite() {
-                q.normalize()
-            } else {
-                Quat::IDENTITY
-            };
+            let q_norm = clean_quat(chunk.rotation_quat);
             let s = Vec3::new(
-                chunk.scale[0].max(0.01),
-                chunk.scale[1].max(0.01),
-                chunk.scale[2].max(0.01),
+                clean_s(chunk.scale[0]),
+                clean_s(chunk.scale[1]),
+                clean_s(chunk.scale[2]),
             );
+            let clean_tint = chunk.tint.map(|c| if c.is_finite() { c } else { 1.0 });
             let model = Mat4::from_scale_rotation_translation(s, q_norm, rel);
             let obj_slot = object_slot_base.saturating_add(u32::from(chunk.material_slot));
             let pick_batch_id =
@@ -1068,7 +1124,7 @@ impl DebrisBatchPool3d {
                 pick_batch_id,
                 pick_instance_id,
                 model,
-                chunk.tint,
+                clean_tint,
                 is_selected,
             );
             let vc = vis_cursors[b_idx];

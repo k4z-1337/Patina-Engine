@@ -619,3 +619,340 @@ fn camera_rig_2d_and_distortion_2d_guard_nan_and_inf_times_zero_poisoning() {
     assert_eq!(m_nan, 0.0);
     assert!(m_center.is_finite() && (0.0..=1.0).contains(&m_center));
 }
+
+#[test]
+fn encode_psd_clamps_flattened_tail_to_header_dimensions() {
+    // 5000x5000 clamps header to 4096x4096; flattened image tail must also use clamped 4096x4096
+    // so encode_psd -> parse_psd roundtrips below MAX_PSD_BYTES (64 MiB) and never overflows capacity.
+    let doc = PsdDocument2d {
+        width: 5000,
+        height: 5000,
+        layers: Vec::new(),
+    };
+    let bytes = encode_psd(&doc, PsdCompression::PackBitsRle);
+    let reparsed = parse_psd(&bytes).expect("clamped 5000x5000 encode_psd must stay <= 64 MiB");
+    assert_eq!((reparsed.width, reparsed.height), (4096, 4096));
+}
+
+#[test]
+fn tilemap_emit_visible_sprites_handles_zero_tileset_cols_or_rows_without_div_zero_panic() {
+    use engine_gpu_2d::Camera2d;
+
+    let mut chunk = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [16.0, 16.0],
+        2,
+        2,
+        2,
+        2,
+        TextureSlotHandle::invalid(),
+    );
+    chunk.set_tile(0, 0, 1);
+    chunk.tileset_cols = 0;
+    chunk.tileset_rows = 0;
+    let mut sprites = Vec::new();
+    let count = chunk.emit_visible_sprites(&Camera2d::default(), &mut sprites);
+    assert_eq!(count, 1);
+    assert!(sprites[0].uv_rect.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn palette_2d_bake_rgba8_enforces_dimension_cap_and_validates_indices_len() {
+    use engine_gpu_2d::{IndexedImage2d, Palette2d};
+
+    let pal = Palette2d {
+        entries: vec![[10, 20, 30, 255]],
+    };
+    // Oversized dimensions (> 4096) and short index buffers must return empty Vec cleanly.
+    assert!(
+        pal.bake_rgba8(&IndexedImage2d {
+            width: u32::MAX,
+            height: 1_073_741_824,
+            indices: Vec::new(),
+        })
+        .is_empty()
+    );
+    assert!(
+        pal.bake_rgba8(&IndexedImage2d {
+            width: 8,
+            height: 8,
+            indices: vec![0; 4],
+        })
+        .is_empty()
+    );
+    assert_eq!(
+        pal.bake_rgba8(&IndexedImage2d {
+            width: 2,
+            height: 2,
+            indices: vec![0; 4],
+        })
+        .len(),
+        16
+    );
+}
+
+#[test]
+fn encode_minimal_ttf_with_kerning_caps_bmp_segments_without_u16_overflow() {
+    use engine_gpu_2d::ttf_msdf::{TtfGlyphInput2d, encode_minimal_ttf_with_kerning};
+
+    let glyphs: Vec<TtfGlyphInput2d> = (0x0020u32..0x2030u32) // > 8,190 BMP characters
+        .filter_map(char::from_u32)
+        .map(|ch| TtfGlyphInput2d {
+            ch,
+            advance_width: 500,
+            left_side_bearing: 0,
+            contours: Vec::new(),
+        })
+        .collect();
+    let encoded = encode_minimal_ttf_with_kerning(1000, 800, -200, &glyphs, &[]);
+    let parsed = parse_ttf(&encoded).expect("capped large BMP TTF must encode & parse cleanly");
+    assert_eq!(parsed.units_per_em, 1000);
+}
+
+#[test]
+fn ttf_glyph_outline_caps_empty_leaf_composite_dag_and_cumulative_points() {
+    let mut head = vec![0u8; 54];
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes()); // long loca
+    let mut hhea = vec![0u8; 36];
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+
+    let mut cmap_min = Vec::new();
+    cmap_min.extend_from_slice(&0u16.to_be_bytes());
+    cmap_min.extend_from_slice(&1u16.to_be_bytes());
+    cmap_min.extend_from_slice(&3u16.to_be_bytes());
+    cmap_min.extend_from_slice(&10u16.to_be_bytes());
+    cmap_min.extend_from_slice(&12u32.to_be_bytes());
+    cmap_min.extend_from_slice(&12u16.to_be_bytes());
+    cmap_min.extend_from_slice(&0u16.to_be_bytes());
+    cmap_min.extend_from_slice(&28u32.to_be_bytes());
+    cmap_min.extend_from_slice(&0u32.to_be_bytes());
+    cmap_min.extend_from_slice(&1u32.to_be_bytes());
+    cmap_min.extend_from_slice(&65u32.to_be_bytes());
+    cmap_min.extend_from_slice(&65u32.to_be_bytes());
+    cmap_min.extend_from_slice(&0u32.to_be_bytes());
+
+    // 9-glyph empty-leaf composite DAG: glyphs 0..=7 each reference gid+1 6 times (6^8 = 1,679,616
+    // component visits > 1024 cap, while leaf glyph 8 has 0 contours so contour count stays 0).
+    let mut maxp = vec![0u8; 6];
+    maxp[4..6].copy_from_slice(&9u16.to_be_bytes());
+    let hmtx = vec![0u8; 4 + 8 * 2];
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    for gid in 0..8u16 {
+        loca.extend_from_slice(&u32::try_from(glyf.len()).unwrap().to_be_bytes());
+        glyf.extend_from_slice(&(-1i16).to_be_bytes());
+        glyf.extend_from_slice(&[0u8; 8]);
+        for c in 0..6u16 {
+            let flags: u16 = if c < 5 { 0x0022 } else { 0x0002 };
+            glyf.extend_from_slice(&flags.to_be_bytes());
+            glyf.extend_from_slice(&(gid + 1).to_be_bytes());
+            glyf.extend_from_slice(&[0u8, 0u8]);
+        }
+        while !glyf.len().is_multiple_of(4) {
+            glyf.push(0);
+        }
+    }
+    // Empty leaf glyph 8 (loca[8] == loca[9])
+    let end_off = u32::try_from(glyf.len()).unwrap();
+    loca.extend_from_slice(&end_off.to_be_bytes());
+    loca.extend_from_slice(&end_off.to_be_bytes());
+    if glyf.is_empty() {
+        glyf.extend_from_slice(&[0u8; 4]);
+    }
+
+    let ttf_empty_dag = build_sfnt(&[
+        (*b"head", head),
+        (*b"maxp", maxp),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"glyf", glyf),
+        (*b"cmap", cmap_min),
+    ]);
+    let font = parse_ttf(&ttf_empty_dag).unwrap();
+    assert!(
+        matches!(
+            font.glyph_outline(0),
+            Err(TtfError::SizeLimitExceeded { .. })
+        ),
+        "empty-leaf composite DAG exceeding component visit cap must return SizeLimitExceeded"
+    );
+}
+
+#[test]
+fn sprite_sheet_2d_frame_uv_handles_zero_and_large_tex_sizes_without_nan() {
+    let sheet_zero = SpriteSheet2d::from_grid(TextureSlotHandle::invalid(), [0, 0], 1, 1);
+    let uv0 = sheet_zero.frame_uv(0);
+    assert!(
+        uv0.iter().all(|v| v.is_finite()),
+        "zero tex_size_px must produce finite UVs, got {uv0:?}"
+    );
+
+    let sheet_large =
+        SpriteSheet2d::from_grid(TextureSlotHandle::invalid(), [131_072, 65_536], 2, 1);
+    let uv1 = sheet_large.frame_uv(1);
+    assert!(
+        (uv1[0] - 0.5).abs() < 1e-5 && (uv1[2] - 1.0).abs() < 1e-5,
+        "large u32 tex_size_px must not wrap/collapse through u16::try_from: got {uv1:?}"
+    );
+}
+
+#[test]
+fn skinned_mesh_2d_deform_guards_non_finite_and_overflowing_bone_weights() {
+    use engine_gpu_2d::{Bone2d, BoneTransform2d, Layer2d, Rig2d, SkinnedMesh2d};
+
+    let rig = Rig2d {
+        bones: vec![Bone2d {
+            name: "root".to_owned(),
+            parent: None,
+            length_px: 16.0,
+            rest_local: BoneTransform2d::default(),
+        }],
+        attachments: Vec::new(),
+    };
+    let mut mesh = SkinnedMesh2d::from_grid(
+        "cape",
+        1,
+        1,
+        [16.0, 16.0],
+        [-8.0, -8.0],
+        [0.0, 0.0, 1.0, 1.0],
+        None,
+        Layer2d::ACTORS,
+    );
+    mesh.auto_bind_to_rig(&rig, &[0], 16.0);
+    mesh.vertices[0].bone_weights = [f32::INFINITY, 0.0, 0.0, 0.0];
+    mesh.vertices[1].bone_weights = [f32::NAN, 1.0, 0.0, 0.0];
+    mesh.vertices[2].bone_weights = [1.0e38, 1.0e38, 1.0e38, 1.0e38];
+
+    let out = mesh.deform(&rig, &rig.rest_pose(), [10.0, 20.0], false, None, 0.0);
+    assert!(
+        out.vertices
+            .iter()
+            .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite()),
+        "non-finite or huge bone weights must never emit NaN Mesh2d vertices: {:?}",
+        out.vertices
+    );
+}
+
+#[test]
+fn rig_2d_lerp_angle_and_ik_solvers_never_emit_nan_on_extreme_or_non_finite_angles() {
+    use engine_gpu_2d::{
+        Bone2d, BoneTransform2d, FabrikIk2d, Rig2d, TwoBoneIk2d, lerp_angle_rad,
+        solve_fabrik_ik_2d, solve_two_bone_ik_2d,
+    };
+
+    assert_eq!(lerp_angle_rad(0.5, f32::INFINITY, 0.0), 0.5);
+    assert!(lerp_angle_rad(f32::NAN, 1.0, 0.5).is_finite());
+
+    let extreme_rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "b0".to_owned(),
+                parent: None,
+                length_px: 10.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [-2.0e38, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "b1".to_owned(),
+                parent: Some(0),
+                length_px: 10.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [2.0e38, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "b2".to_owned(),
+                parent: Some(1),
+                length_px: 10.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [2.0e38, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+        ],
+        attachments: Vec::new(),
+    };
+    let mut poses = extreme_rig.rest_pose();
+    let _ = solve_two_bone_ik_2d(
+        &extreme_rig,
+        [0.0, 0.0],
+        false,
+        &mut poses,
+        TwoBoneIk2d {
+            root_bone: 0,
+            mid_bone: 1,
+            end_bone: 2,
+            target_world_px: [100.0, 0.0],
+            bend_clockwise: true,
+            weight: 1.0,
+        },
+    );
+    assert!(
+        poses.iter().all(|p| p.rotation_rad.is_finite()),
+        "solve_two_bone_ik_2d must never write NaN into local_poses: {poses:?}"
+    );
+
+    let mut f_poses = extreme_rig.rest_pose();
+    let _ = solve_fabrik_ik_2d(
+        &extreme_rig,
+        [0.0, 0.0],
+        false,
+        &mut f_poses,
+        &FabrikIk2d {
+            chain_bones: vec![0, 1, 2],
+            target_world_px: [100.0, 0.0],
+            ..FabrikIk2d::default()
+        },
+    );
+    assert!(
+        f_poses.iter().all(|p| p.rotation_rad.is_finite()),
+        "solve_fabrik_ik_2d must never write NaN into local_poses: {f_poses:?}"
+    );
+}
+
+#[test]
+fn water_2d_and_weather_2d_sanitize_non_finite_uniforms_and_canonicalize_signed_zero_digests() {
+    use engine_gpu_2d::{Water2dRegion, Weather2dSettings};
+
+    let bad_water = Water2dRegion {
+        time_sec: f32::INFINITY,
+        wave_speed: 0.0,
+        reflection_strength: f32::NAN,
+        shimmer_strength: f32::NAN,
+        ..Water2dRegion::new([0.0, 50.0], [160.0, 40.0], 0.0)
+    };
+    let gpu_w = bad_water.to_gpu();
+    assert!(
+        gpu_w.wave_params.iter().all(|v| v.is_finite())
+            && gpu_w.deep_refl.iter().all(|v| v.is_finite())
+            && gpu_w.fx_params.iter().all(|v| v.is_finite()),
+        "Water2dRegion::to_gpu must never emit NaN lanes: {gpu_w:?}"
+    );
+    let w_pos0 = Water2dRegion::new([0.0, 50.0], [160.0, 40.0], 0.0);
+    let w_neg0 = Water2dRegion::new([-0.0, 50.0], [160.0, 40.0], -0.0);
+    assert_eq!(w_pos0.state_digest_u64(), w_neg0.state_digest_u64());
+
+    let bad_weather = Weather2dSettings {
+        time_secs: -0.0,
+        wind_px_per_sec: f32::NAN,
+        rain_intensity: f32::NAN,
+        shaft_angle_rad: f32::NAN,
+        rain_cell_px: f32::NAN,
+        ..Weather2dSettings::rain_storm(0.0)
+    };
+    let u = bad_weather.to_uniform();
+    assert!(
+        u.time_wind_rain_snow.iter().all(|v| v.is_finite())
+            && u.shaft_params.iter().all(|v| v.is_finite())
+            && u.fog_scales.iter().all(|v| v.is_finite()),
+        "Weather2dSettings::to_uniform must never emit NaN lanes: {u:?}"
+    );
+}

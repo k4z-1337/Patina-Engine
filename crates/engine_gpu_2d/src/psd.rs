@@ -999,15 +999,40 @@ pub fn encode_psd(doc: &PsdDocument2d, compression: PsdCompression) -> Vec<u8> {
     out.extend_from_slice(&u32::try_from(layer_info.len()).unwrap_or(0).to_be_bytes());
     out.extend_from_slice(&layer_info);
 
-    // 5. Minimal valid flattened Image Data section (Raw zeroed RGBA)
-    out.extend_from_slice(&0u16.to_be_bytes());
-    let flat_bytes = usize::try_from(
-        u64::from(doc.width)
-            .saturating_mul(u64::from(doc.height))
-            .saturating_mul(4),
-    )
-    .unwrap_or(0);
-    out.resize(out.len().saturating_add(flat_bytes), 0);
+    // 5. Minimal valid flattened Image Data section (4 RGBA planes)
+    match compression {
+        PsdCompression::Raw => {
+            out.extend_from_slice(&0u16.to_be_bytes());
+            let flat_bytes = usize::try_from(
+                u64::from(doc_w)
+                    .saturating_mul(u64::from(doc_h))
+                    .saturating_mul(4),
+            )
+            .unwrap_or(0);
+            out.resize(out.len().saturating_add(flat_bytes), 0);
+        }
+        PsdCompression::PackBitsRle => {
+            out.extend_from_slice(&1u16.to_be_bytes());
+            let zero_row = vec![0u8; usize::try_from(doc_w).unwrap_or(0)];
+            let mut packed_row = Vec::new();
+            encode_packbits_row(&zero_row, &mut packed_row);
+            let row_len_be = u16::try_from(packed_row.len())
+                .unwrap_or(u16::MAX)
+                .to_be_bytes();
+            let total_rows = usize::try_from(u64::from(doc_h) * 4).unwrap_or(0);
+            out.reserve(
+                total_rows
+                    .saturating_mul(2)
+                    .saturating_add(total_rows.saturating_mul(packed_row.len())),
+            );
+            for _ in 0..total_rows {
+                out.extend_from_slice(&row_len_be);
+            }
+            for _ in 0..total_rows {
+                out.extend_from_slice(&packed_row);
+            }
+        }
+    }
     out
 }
 

@@ -35,6 +35,8 @@ pub const MAX_TTF_CONTOURS: u32 = 256;
 pub const MAX_TTF_POINTS: u32 = 4_096;
 /// Maximum composite glyph nesting depth (prevents cycles).
 pub const MAX_TTF_COMPOSITE_DEPTH: u32 = 8;
+/// Maximum cumulative composite component visits per glyph outline (prevents DAG amplification).
+pub const MAX_TTF_COMPOSITE_COMPONENTS: u32 = 1024;
 /// Maximum MSDF atlas texture dimension in texels.
 pub const MAX_TTF_ATLAS_DIM: u32 = 2048;
 /// Maximum `kern` Format 0 kerning pairs accepted across subtables.
@@ -706,7 +708,16 @@ impl TtfFont2d {
     /// Extracts the vector outline (line segments + quadratic Bézier curves) for `glyph_id`.
     pub fn glyph_outline(&self, glyph_id: u16) -> Result<TtfGlyphOutline2d, TtfError> {
         let mut contours = Vec::new();
-        self.extract_glyph_contours(glyph_id, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut contours)?;
+        let mut visited_components = 0u32;
+        let mut cumulative_points = 0u32;
+        self.extract_glyph_contours(
+            glyph_id,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            0,
+            &mut visited_components,
+            &mut cumulative_points,
+            &mut contours,
+        )?;
         let (advance_width, left_side_bearing) = self.horizontal_metrics(glyph_id);
         let bbox = compute_contours_bbox(&contours);
         Ok(TtfGlyphOutline2d {
@@ -723,6 +734,8 @@ impl TtfFont2d {
         glyph_id: u16,
         xform: [f32; 6], // [m00, m01, m10, m11, tx, ty]
         depth: u32,
+        visited_components: &mut u32,
+        cumulative_points: &mut u32,
         out: &mut Vec<TtfContour2d>,
     ) -> Result<(), TtfError> {
         if depth > MAX_TTF_COMPOSITE_DEPTH {
@@ -775,10 +788,11 @@ impl TtfFont2d {
                 end_pts.push(ep);
             }
             let total_pts = u32::from(*end_pts.last().unwrap_or(&0)) + 1;
-            if total_pts > MAX_TTF_POINTS {
+            *cumulative_points = cumulative_points.saturating_add(total_pts);
+            if total_pts > MAX_TTF_POINTS || *cumulative_points > MAX_TTF_POINTS {
                 return Err(TtfError::SizeLimitExceeded {
                     limit: "MAX_TTF_POINTS",
-                    got: u64::from(total_pts),
+                    got: u64::from((*cumulative_points).max(total_pts)),
                     max: u64::from(MAX_TTF_POINTS),
                 });
             }
@@ -893,6 +907,14 @@ impl TtfFont2d {
             // Composite glyph
             let mut pos = 10u64;
             loop {
+                *visited_components = visited_components.saturating_add(1);
+                if *visited_components > MAX_TTF_COMPOSITE_COMPONENTS {
+                    return Err(TtfError::SizeLimitExceeded {
+                        limit: "MAX_TTF_COMPOSITE_COMPONENTS",
+                        got: u64::from(*visited_components),
+                        max: u64::from(MAX_TTF_COMPOSITE_COMPONENTS),
+                    });
+                }
                 let cflags = read_u16_be(gdata, pos, "comp.flags")?;
                 let comp_gid = read_u16_be(gdata, pos + 2, "comp.gid")?;
                 pos += 4;
@@ -942,7 +964,14 @@ impl TtfFont2d {
                     xform[0] * dx + xform[1] * dy + xform[4],
                     xform[2] * dx + xform[3] * dy + xform[5],
                 ];
-                self.extract_glyph_contours(comp_gid, combined, depth + 1, out)?;
+                self.extract_glyph_contours(
+                    comp_gid,
+                    combined,
+                    depth + 1,
+                    visited_components,
+                    cumulative_points,
+                    out,
+                )?;
 
                 if (cflags & 0x0020) == 0 {
                     break;
@@ -1105,6 +1134,7 @@ pub fn encode_minimal_ttf_with_kerning(
     let mut sorted: Vec<TtfGlyphInput2d> = glyphs.to_vec();
     sorted.sort_by_key(|g| g.ch);
     sorted.dedup_by_key(|g| g.ch);
+    sorted.truncate(65_534);
 
     let num_glyphs = u16::try_from(sorted.len() + 1).unwrap_or(u16::MAX);
     let mut glyf_buf: Vec<u8> = Vec::new();
@@ -1197,15 +1227,24 @@ pub fn encode_minimal_ttf_with_kerning(
         loca_buf.extend_from_slice(&off.to_be_bytes());
     }
 
-    // cmap Format 4 (1 segment per char + 0xFFFF terminator)
-    let mut segments: Vec<(u16, u16, i16)> = Vec::with_capacity(sorted.len() + 1);
+    // cmap Format 4 (coalesced contiguous BMP ranges + 0xFFFF terminator, capped at 8,188 ranges
+    // so `16 + (8_188 + 1) * 8 = 65_528 <= u16::MAX` never overflows `sub_len: u16`).
+    const MAX_CMAP_FMT4_RANGES: usize = 8_188;
+    let mut segments: Vec<(u16, u16, i16)> = Vec::new();
     for (i, g) in sorted.iter().enumerate() {
         if let Ok(cp) = u16::try_from(u32::from(g.ch))
             && cp < 0xFFFF
         {
             let gid = u16::try_from(i + 1).unwrap_or(0);
             let delta = i16::from_be_bytes(gid.wrapping_sub(cp).to_be_bytes());
-            segments.push((cp, cp, delta));
+            if let Some(last) = segments.last_mut()
+                && last.1.checked_add(1) == Some(cp)
+                && last.2 == delta
+            {
+                last.1 = cp;
+            } else if segments.len() < MAX_CMAP_FMT4_RANGES {
+                segments.push((cp, cp, delta));
+            }
         }
     }
     segments.push((0xFFFF, 0xFFFF, 1));

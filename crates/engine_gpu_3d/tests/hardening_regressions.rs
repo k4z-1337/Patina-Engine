@@ -582,3 +582,283 @@ fn dof_3d_evaluate_signed_coc_guards_nan_and_infinite_depths() {
         "CoC on Inf focus/depth must stay finite in [-1, 1], got {coc_inf}"
     );
 }
+
+fn pack_raw_glb(json: &str, bin: &[u8]) -> Vec<u8> {
+    let mut json_bytes = json.as_bytes().to_vec();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let mut bin_padded = bin.to_vec();
+    while !bin_padded.len().is_multiple_of(4) {
+        bin_padded.push(0);
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_padded.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(json_bytes.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&u32::try_from(bin_padded.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin_padded);
+    glb
+}
+
+#[test]
+fn indirect_batch_3d_outline_offset_bytes_widens_to_u64_before_adding() {
+    use engine_gpu_3d::IndirectBatch3d;
+
+    let off = IndirectBatch3d::outline_offset_bytes(u32::MAX);
+    assert_eq!(off, (64u64 + u64::from(u32::MAX)) * 20);
+}
+
+#[test]
+fn glb_node_zero_quaternion_and_extreme_scale_never_emit_nan_or_inf_instances() {
+    let bin = vec![0u8; 36]; // 3 VEC3 vertices
+    let json = r#"{
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 36}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "nodes": [
+            {"mesh": 0, "rotation": [0.0, 0.0, 0.0, 0.0]},
+            {"mesh": 0, "rotation": [1.0e20, 1.0e20, 0.0, 0.0], "scale": [1.0e20, 1.0, 1.0]}
+        ],
+        "scenes": [{"nodes": [0, 1]}],
+        "scene": 0
+    }"#;
+    let asset = parse_glb(&pack_raw_glb(json, &bin)).unwrap();
+    let instances = asset.resolve_scene_instances().unwrap();
+    assert_eq!(instances.len(), 2);
+    for inst in &instances {
+        assert!(
+            inst.world_matrix.iter().flatten().all(|v| v.is_finite())
+                && inst.scale.iter().all(|v| v.is_finite())
+                && inst.rotation.iter().all(|v| v.is_finite())
+                && inst.translation.iter().all(|v| v.is_finite()),
+            "GLB scene instance contained NaN/Inf: {inst:?}"
+        );
+        let q_len = glam::Quat::from_array(inst.rotation).length();
+        assert!(
+            (q_len - 1.0).abs() < 1e-3,
+            "GLB instance rotation must stay unit length, got {q_len}"
+        );
+    }
+}
+
+#[test]
+fn parse_glb_caps_cumulative_decoded_png_bytes_across_aliased_images() {
+    // Encode ONE valid 512x512 RGBA8 PNG (1 MiB decoded) and alias it 40 times in `images`
+    // (40 MiB > 32 MiB or 64x 1024x1024 = 256 MiB > MAX_GLB_TOTAL_IMAGE_BYTES = 64 MiB!).
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 1024, 1024); // 4 MiB decoded RGBA8
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![128u8; 1024 * 1024 * 4]).unwrap();
+    }
+    let png_len = png_bytes.len();
+    let imgs_json = (0..20) // 20 * 4 MiB = 80 MiB > 64 MiB cap
+        .map(|_| r#"{"bufferView":0,"mimeType":"image/png"}"#)
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{png_len}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{png_len}}}],"images":[{imgs_json}]}}"#
+    );
+    assert!(
+        matches!(
+            parse_glb(&pack_raw_glb(&json, &png_bytes)),
+            Err(GlbError::TooLarge { .. })
+        ),
+        "aliased embedded PNGs exceeding cumulative 64 MiB budget must return GlbError::TooLarge"
+    );
+}
+
+#[test]
+fn parse_glb_rejects_mismatched_secondary_attribute_counts_and_excessive_morph_deltas() {
+    // 1. POSITION has count=3, NORMAL has count=100 -> glTF 2.0 requires identical attribute counts!
+    let bin = vec![0u8; 100 * 12];
+    let bad_attr_json = r#"{
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 1200}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 1200}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 0, "componentType": 5126, "count": 100, "type": "VEC3"}
+        ],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}}]}]
+    }"#;
+    assert!(
+        parse_glb(&pack_raw_glb(bad_attr_json, &bin)).is_err(),
+        "secondary vertex attribute count != POSITION count must be rejected"
+    );
+
+    // 2. 1 primitive with 50,000 vertices and 32 morph targets aliasing accessor 0
+    //    (32 * 3 * 50,000 = 4,800,000 morph delta vectors > 1,000,000 cap).
+    let morph_bin = vec![0u8; 50_000 * 12];
+    let targets_json = (0..32)
+        .map(|_| r#"{"POSITION":0,"NORMAL":0,"TANGENT":0}"#)
+        .collect::<Vec<_>>()
+        .join(",");
+    let morph_json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":600000}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":600000}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":50000,"type":"VEC3"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{targets_json}]}}]}}]}}"#
+    );
+    assert!(
+        matches!(
+            parse_glb(&pack_raw_glb(&morph_json, &morph_bin)),
+            Err(GlbError::TooLarge { .. })
+        ),
+        "aliased morph targets exceeding cumulative delta vector budget must return GlbError::TooLarge"
+    );
+}
+
+#[test]
+fn debris_batch_pool_3d_guards_extreme_quaternions_and_non_finite_transforms() {
+    use engine_gpu_3d::{
+        Camera3d, Chunk3Input3d, DebrisBatchPool3d, DebrisBudget3d, FrustumPlanes3d, PieceKey,
+        PieceState3d,
+    };
+
+    let mut pool = DebrisBatchPool3d::with_capacity(8);
+    let cam = Camera3d::default();
+    let frustum = FrustumPlanes3d::from_view_proj(cam.view_proj_camera_relative(1.0));
+    let mut c0 = Chunk3Input3d {
+        key: PieceKey::new(1, 1),
+        state: PieceState3d::Intact,
+        position_world: [0.0, 0.6, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        half_m: [0.5, 0.5, 0.5],
+    }
+    .to_debris_chunk(0, 0.5, 0.0, 0.0, false)
+    .unwrap();
+    c0.rotation_quat = [f32::MAX, 0.0, 0.0, 1.0];
+    c0.scale = [f32::INFINITY, 1.0, 1.0];
+
+    let mut c1 = c0;
+    c1.key = Some(PieceKey::new(1, 2));
+    c1.position_world = [f64::NAN, 0.0, 0.0];
+
+    let chunks = [c0, c1];
+    let _ = pool.prepare_frame(
+        &cam,
+        &frustum,
+        1,
+        &chunks,
+        &DebrisBudget3d::desktop_webgpu(),
+        0,
+    );
+    for inst in pool.visible_instances() {
+        let cols = [inst.model_c0, inst.model_c1, inst.model_c2, inst.model_c3];
+        assert!(
+            cols.iter().flatten().all(|v| v.is_finite()),
+            "DebrisBatchPool3d emitted non-finite GPU model matrix: {cols:?}"
+        );
+        let det = glam::Mat4::from_cols_array_2d(&cols).determinant();
+        assert!(
+            det.is_finite() && det.abs() > 1e-6,
+            "extreme quaternion [f32::MAX, 0, 0, 1] must not collapse debris matrix determinant to 0 (got {det})"
+        );
+    }
+}
+
+#[test]
+fn frustum_planes_3d_rejects_nan_and_infinite_bounding_spheres() {
+    use engine_gpu_3d::{Camera3d, FrustumPlanes3d};
+
+    let frustum =
+        FrustumPlanes3d::from_view_proj(Camera3d::default().view_proj_camera_relative(1.0));
+    assert!(!frustum.sphere_visible([f32::NAN, 0.0, 0.0], 1.0));
+    assert!(!frustum.sphere_visible([0.0, 0.0, 0.0], f32::NAN));
+    assert!(!frustum.sphere_visible([f32::INFINITY, f32::NEG_INFINITY, 0.0], 1.0));
+}
+
+#[test]
+fn camera_3d_and_directional_light_3d_guard_ulp_clip_collapse_and_non_finite_fields() {
+    use engine_gpu_3d::{Camera3d, DirectionalLight3d};
+
+    let ulp_cam = Camera3d {
+        near: 2.0e7,
+        far: 1.0,
+        ..Camera3d::default()
+    };
+    assert!(
+        ulp_cam.proj_matrix(1.0).is_finite(),
+        "large near > far must not collapse near == far in f32 ULP and divide by zero"
+    );
+
+    let nan_cam = Camera3d {
+        near: f32::INFINITY,
+        far: f32::INFINITY,
+        fov_y_radians: f32::NAN,
+        ..Camera3d::default()
+    };
+    assert!(nan_cam.proj_matrix(f32::NAN).is_finite());
+
+    let bad_sun = DirectionalLight3d {
+        shadow_distance: f32::INFINITY,
+        shadow_extent: f32::NAN,
+        shadow_far_extent: f32::INFINITY,
+        ..DirectionalLight3d::default()
+    };
+    let (near_vp, far_vp) = bad_sun.csm_view_projs_camera_relative(&Camera3d::default(), 1024);
+    assert!(near_vp.is_finite() && far_vp.is_finite());
+}
+
+#[test]
+fn morph_clip_3d_sample_weights_handles_nan_and_infinite_time_cleanly() {
+    use engine_gpu_3d::{MorphClip3d, MorphWeightKeyframe3d};
+
+    let clip = MorphClip3d {
+        name: "blink".to_owned(),
+        duration_s: 1.0,
+        target_count: 1,
+        keyframes: vec![
+            MorphWeightKeyframe3d {
+                time_s: 0.0,
+                weights: vec![0.0],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 1.0,
+                weights: vec![1.0],
+            },
+        ],
+    };
+    for (t, looping) in [(f32::INFINITY, true), (f32::NAN, false), (f32::NAN, true)] {
+        let w = clip.sample_weights(t, looping);
+        assert!(
+            w.iter().all(|v| v.is_finite()),
+            "MorphClip3d::sample_weights({t}, {looping}) returned non-finite weights: {w:?}"
+        );
+    }
+}
+
+#[test]
+fn ibl_hdr_reinhard_and_cube_face_cameras_guard_infinity_and_nan_aspect() {
+    use engine_gpu_3d::{cube_face_cameras_3d, encode_hdr_reinhard_u8};
+
+    assert_eq!(
+        encode_hdr_reinhard_u8(f32::INFINITY),
+        250,
+        "+Inf radiance must clamp to peak HDR 250u8 rather than inverting to 0u8 black"
+    );
+    assert_eq!(encode_hdr_reinhard_u8(f32::NAN), 0);
+
+    let (cams, uv_scale) = cube_face_cameras_3d([0.0; 3], f32::NAN, 0.1, 100.0);
+    assert!(uv_scale[0].is_finite() && uv_scale[1].is_finite());
+    assert!(cams.iter().all(|c| c.fov_y_radians.is_finite()));
+}
+
+#[test]
+fn cosmetic_fx_budget_3d_deserialize_enforces_clamped_caps_and_lifetimes() {
+    use engine_gpu_3d::CosmeticFxBudget3d;
+
+    let b: CosmeticFxBudget3d = serde_json::from_str(
+        r#"{"enabled":true,"max_shards":4294967295,"max_dust":4294967295,"max_sparks":4294967295,"max_scorch":4294967295,"shard_lifetime_ticks":0,"dust_lifetime_ticks":999999,"spark_lifetime_ticks":0}"#,
+    )
+    .unwrap();
+    assert_eq!(b, b.clamped());
+}

@@ -116,9 +116,9 @@ pub use gltf_glb::{
     GlbSceneInstance3d, GlbSceneMeshInput, GlbSceneNodeInput, MAX_GLB_ANIM_KEYFRAMES,
     MAX_GLB_BYTES, MAX_GLB_IMAGE_BYTES, MAX_GLB_IMAGE_DIM, MAX_GLB_IMAGES, MAX_GLB_INDICES,
     MAX_GLB_JSON_BYTES, MAX_GLB_NODES, MAX_GLB_PRIMITIVES, MAX_GLB_SCENE_DEPTH,
-    MAX_GLB_SCENE_INSTANCES, MAX_GLB_TOTAL_INDICES, MAX_GLB_TOTAL_VERTICES, MAX_GLB_VERTICES,
-    encode_glb, encode_glb_scene, encode_glb_with_morph_targets, encode_glb_with_textures,
-    parse_glb,
+    MAX_GLB_SCENE_INSTANCES, MAX_GLB_TOTAL_IMAGE_BYTES, MAX_GLB_TOTAL_INDICES,
+    MAX_GLB_TOTAL_MORPH_DELTAS, MAX_GLB_TOTAL_VERTICES, MAX_GLB_VERTICES, encode_glb,
+    encode_glb_scene, encode_glb_with_morph_targets, encode_glb_with_textures, parse_glb,
 };
 pub use ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,

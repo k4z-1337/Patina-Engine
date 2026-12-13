@@ -68,7 +68,7 @@ impl FrustumPlanes3d {
         let mut planes = [[0.0f32; 4]; 6];
         for (dst, p) in planes.iter_mut().zip(raw.iter()) {
             let n_len = Vec3::new(p.x, p.y, p.z).length();
-            let norm = if n_len > 1e-6 {
+            let norm = if p.is_finite() && n_len.is_finite() && n_len > 1e-6 {
                 *p / n_len
             } else {
                 Vec4::new(0.0, 1.0, 0.0, 0.0)
@@ -81,10 +81,13 @@ impl FrustumPlanes3d {
     /// Tests whether a camera-relative bounding sphere `(center, radius)` intersects this frustum.
     #[must_use]
     pub fn sphere_visible(&self, center: [f32; 3], radius: f32) -> bool {
+        if !radius.is_finite() || !center.iter().all(|v| v.is_finite()) {
+            return false;
+        }
         let r = radius.max(0.0);
         for p in &self.planes {
             let signed_dist = p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3];
-            if signed_dist < -r {
+            if !signed_dist.is_finite() || signed_dist < -r {
                 return false;
             }
         }
@@ -198,7 +201,7 @@ impl IndirectBatch3d {
     /// Byte offset (`u64`) of CelOutline indirect draw slot `item_index` (`(64 + item_index) * 20`).
     #[must_use]
     pub const fn outline_offset_bytes(item_index: u32) -> u64 {
-        ((MAX_CULL_OBJECTS_3D + item_index) as u64) * 20
+        ((MAX_CULL_OBJECTS_3D as u64) + (item_index as u64)) * 20
     }
 
     /// Counts how many items in `0..active_count` survived frustum culling (`instance_count > 0`).

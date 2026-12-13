@@ -52,7 +52,11 @@ fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, f
 #[allow(clippy::cast_possible_truncation)]
 #[inline]
 pub(crate) fn f64_to_f32_camera_rel(delta: f64) -> f32 {
-    delta as f32
+    if delta.is_finite() {
+        (delta as f32).clamp(-1.0e18, 1.0e18)
+    } else {
+        0.0
+    }
 }
 
 /// Perspective 3D camera with `f64` world-space origin for jitter-free camera-relative rendering.
@@ -99,14 +103,28 @@ impl Camera3d {
     /// Clamped vertical FOV in radians.
     #[must_use]
     pub fn safe_fov_y(&self) -> f32 {
-        self.fov_y_radians.clamp(0.1, 2.8)
+        let fov = if self.fov_y_radians.is_finite() {
+            self.fov_y_radians
+        } else {
+            std::f32::consts::FRAC_PI_3
+        };
+        fov.clamp(0.1, 2.8)
     }
 
-    /// Clamped `(near, far)` clip planes ensuring `0 < near < far`.
+    /// Clamped `(near, far)` clip planes ensuring `0 < near < far` with ULP-safe separation.
     #[must_use]
     pub fn safe_clip_planes(&self) -> (f32, f32) {
-        let near = self.near.max(0.01);
-        let far = self.far.max(near + 0.5);
+        let near = if self.near.is_finite() {
+            self.near.clamp(0.01, 1.0e6)
+        } else {
+            0.1
+        };
+        let min_far = (near + 0.5).max(near * 1.01);
+        let far = if self.far.is_finite() {
+            self.far.clamp(min_far, 1.0e8)
+        } else {
+            (near * 1000.0).max(min_far)
+        };
         (near, far)
     }
 
@@ -127,7 +145,12 @@ impl Camera3d {
     #[must_use]
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
         let (near, far) = self.safe_clip_planes();
-        perspective_rh_zo(self.safe_fov_y(), aspect.max(0.05), near, far)
+        let clean_aspect = if aspect.is_finite() {
+            aspect.clamp(0.05, 100.0)
+        } else {
+            1.0
+        };
+        perspective_rh_zo(self.safe_fov_y(), clean_aspect, near, far)
     }
 
     /// Combined `proj * view` in camera-relative coordinates.
@@ -166,7 +189,12 @@ impl Camera3d {
     #[must_use]
     pub fn frustum_tangents(&self, aspect: f32) -> (f32, f32) {
         let tan_y = (self.safe_fov_y() * 0.5).tan();
-        let tan_x = tan_y * aspect.max(0.05);
+        let clean_aspect = if aspect.is_finite() {
+            aspect.clamp(0.05, 100.0)
+        } else {
+            1.0
+        };
+        let tan_x = tan_y * clean_aspect;
         (tan_x, tan_y)
     }
 }
@@ -248,8 +276,16 @@ impl DirectionalLight3d {
         shadow_tile_res: u32,
     ) -> Mat4 {
         let dir = self.normalized_direction();
-        let dist = self.shadow_distance.max(2.0);
-        let extent = extent.max(1.0);
+        let dist = if self.shadow_distance.is_finite() {
+            self.shadow_distance.clamp(2.0, 1.0e4)
+        } else {
+            14.0
+        };
+        let extent = if extent.is_finite() {
+            extent.clamp(1.0, 1.0e4)
+        } else {
+            4.5
+        };
         let up_hint = if dir.y.abs() > 0.97 { Vec3::Z } else { Vec3::Y };
         // Light basis (f = -dir looks FROM eye TOWARD focus; right = f x up; true_up = right x f).
         let f = -dir;
@@ -257,7 +293,10 @@ impl DirectionalLight3d {
         let true_up = right.cross(f).normalize_or(Vec3::Y);
 
         let mut focus_rel = camera.relative_position(self.shadow_focus_world);
-        if self.stabilize_texels && shadow_tile_res > 0 {
+        if self.stabilize_texels
+            && shadow_tile_res > 0
+            && self.shadow_focus_world.iter().all(|v| v.is_finite())
+        {
             let texel_world = (2.0 * f64::from(extent)) / f64::from(shadow_tile_res);
             // Project world-space focus onto light right/up in f64 and snap to integer texels!
             let lx = self.shadow_focus_world[0] * f64::from(right.x)
@@ -284,9 +323,18 @@ impl DirectionalLight3d {
         camera: &Camera3d,
         shadow_tile_res: u32,
     ) -> (Mat4, Mat4) {
-        let near_vp =
-            self.cascade_view_proj_camera_relative(camera, self.shadow_extent, shadow_tile_res);
-        let far_extent = self.shadow_far_extent.max(self.shadow_extent * 1.5);
+        let near_ext = if self.shadow_extent.is_finite() {
+            self.shadow_extent.clamp(1.0, 1.0e4)
+        } else {
+            4.5
+        };
+        let near_vp = self.cascade_view_proj_camera_relative(camera, near_ext, shadow_tile_res);
+        let raw_far = if self.shadow_far_extent.is_finite() {
+            self.shadow_far_extent.clamp(1.5, 1.0e4)
+        } else {
+            13.5
+        };
+        let far_extent = raw_far.max(near_ext * 1.5).min(1.0e4);
         let far_vp = self.cascade_view_proj_camera_relative(camera, far_extent, shadow_tile_res);
         (near_vp, far_vp)
     }
@@ -295,19 +343,42 @@ impl DirectionalLight3d {
     /// covering near detail through wide horizon distances.
     #[must_use]
     pub fn csm_4_extents(&self) -> [f32; 4] {
-        let e0 = self.shadow_extent.max(1.0);
-        let e2 = self.shadow_far_extent.max(e0 * 2.2);
+        let e0 = if self.shadow_extent.is_finite() {
+            self.shadow_extent.clamp(1.0, 1.0e4)
+        } else {
+            4.5
+        };
+        let raw_far = if self.shadow_far_extent.is_finite() {
+            self.shadow_far_extent.clamp(2.2, 1.0e4)
+        } else {
+            13.5
+        };
+        let e2 = raw_far.max(e0 * 2.2).min(1.0e4);
         let e1 = (e0 * e2).sqrt();
         let ratio = (e2 / e1).max(1.55);
-        let e3 = (e2 * ratio).max(self.csm_max_distance * 0.72);
+        let max_d = if self.csm_max_distance.is_finite() {
+            self.csm_max_distance.clamp(2.4, 1.0e4)
+        } else {
+            26.0
+        };
+        let e3 = (e2 * ratio).max(max_d * 0.72).min(1.0e5);
         [e0, e1, e2, e3]
     }
 
     /// Computes the 4 view-space split thresholds `[split_0_1, split_1_2, split_2_3, max_distance]`.
     #[must_use]
     pub fn csm_4_splits(&self) -> [f32; 4] {
-        let s0 = self.csm_split_distance.max(1.0);
-        let max_d = self.csm_max_distance.max(s0 * 2.4);
+        let s0 = if self.csm_split_distance.is_finite() {
+            self.csm_split_distance.clamp(1.0, 1.0e4)
+        } else {
+            7.4
+        };
+        let raw_max_d = if self.csm_max_distance.is_finite() {
+            self.csm_max_distance.clamp(2.4, 1.0e4)
+        } else {
+            26.0
+        };
+        let max_d = raw_max_d.max(s0 * 2.4);
         let span = max_d - s0;
         let s1 = s0 + span * 0.34;
         let s2 = s0 + span * 0.68;

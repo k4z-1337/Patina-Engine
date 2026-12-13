@@ -281,41 +281,58 @@ impl MorphClip3d {
         if count == 0 || self.keyframes.is_empty() {
             return vec![0.0; count];
         }
-        let duration = self.duration_s.max(0.0);
-        let t = if looping && duration > 1e-6 {
-            time_s.rem_euclid(duration)
+        let clean_w = |w: f32| if w.is_finite() { w } else { 0.0 };
+        let kf_time = |t_kf: f32| if t_kf.is_finite() { t_kf } else { 0.0 };
+        let duration = if self.duration_s.is_finite() {
+            self.duration_s.max(0.0)
+        } else {
+            0.0
+        };
+        let t = if !time_s.is_finite() {
+            0.0
+        } else if looping && duration > 1e-6 {
+            let r = time_s.rem_euclid(duration);
+            if r.is_finite() { r } else { 0.0 }
         } else if duration > 0.0 {
             time_s.clamp(0.0, duration)
         } else {
             0.0
         };
-        if self.keyframes.len() == 1 || t <= self.keyframes[0].time_s {
+        if self.keyframes.len() == 1 || t <= kf_time(self.keyframes[0].time_s) {
             return (0..count)
-                .map(|i| self.keyframes[0].weights.get(i).copied().unwrap_or(0.0))
+                .map(|i| clean_w(self.keyframes[0].weights.get(i).copied().unwrap_or(0.0)))
                 .collect();
         }
         let last = &self.keyframes[self.keyframes.len() - 1];
-        if t >= last.time_s {
+        if t >= kf_time(last.time_s) {
             return (0..count)
-                .map(|i| last.weights.get(i).copied().unwrap_or(0.0))
+                .map(|i| clean_w(last.weights.get(i).copied().unwrap_or(0.0)))
                 .collect();
         }
         let mut idx = 0usize;
         for w in self.keyframes.windows(2) {
-            if t >= w[0].time_s && t <= w[1].time_s {
+            if t >= kf_time(w[0].time_s) && t <= kf_time(w[1].time_s) {
                 break;
             }
             idx += 1;
         }
-        let k0 = &self.keyframes[idx];
+        let k0 = &self.keyframes[idx.min(self.keyframes.len() - 1)];
         let k1 = &self.keyframes[(idx + 1).min(self.keyframes.len() - 1)];
-        let span = (k1.time_s - k0.time_s).max(1e-6);
-        let alpha = ((t - k0.time_s) / span).clamp(0.0, 1.0);
+        let t0 = kf_time(k0.time_s);
+        let t1 = kf_time(k1.time_s);
+        let span = (t1 - t0).max(1e-6);
+        let raw_alpha = (t - t0) / span;
+        let alpha = if raw_alpha.is_finite() {
+            raw_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         (0..count)
             .map(|i| {
-                let a = k0.weights.get(i).copied().unwrap_or(0.0);
-                let b = k1.weights.get(i).copied().unwrap_or(0.0);
-                a + (b - a) * alpha
+                let a = clean_w(k0.weights.get(i).copied().unwrap_or(0.0));
+                let b = clean_w(k1.weights.get(i).copied().unwrap_or(0.0));
+                let v = a + (b - a) * alpha;
+                clean_w(v)
             })
             .collect()
     }

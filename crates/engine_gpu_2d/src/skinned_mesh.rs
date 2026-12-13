@@ -366,35 +366,69 @@ impl SkinnedMesh2d {
         let src_dv = (self.uv_rect[3] - self.uv_rect[1]).abs().max(1e-6);
         let remap_uv = ov.is_some();
 
+        let clean_root = [
+            if root_pos_px[0].is_finite() {
+                root_pos_px[0]
+            } else {
+                0.0
+            },
+            if root_pos_px[1].is_finite() {
+                root_pos_px[1]
+            } else {
+                0.0
+            },
+        ];
         let mut out_verts = Vec::with_capacity(self.vertices.len());
         for sv in &self.vertices {
-            let mut px = 0.0_f32;
-            let mut py = 0.0_f32;
-            let mut w_sum = 0.0_f32;
+            let bind_pos = [
+                if sv.bind_pos_px[0].is_finite() {
+                    sv.bind_pos_px[0]
+                } else {
+                    0.0
+                },
+                if sv.bind_pos_px[1].is_finite() {
+                    sv.bind_pos_px[1]
+                } else {
+                    0.0
+                },
+            ];
+            let mut px = 0.0_f64;
+            let mut py = 0.0_f64;
+            let mut w_sum = 0.0_f64;
 
             for slot in 0..4 {
                 let w = sv.bone_weights[slot];
-                if w <= 0.0 {
+                if !w.is_finite() || w <= 0.0 {
                     continue;
                 }
                 if let Ok(b_idx) = usize::try_from(sv.bone_indices[slot])
                     && let Some(&m) = skin_mats.get(b_idx)
                 {
-                    let tp = affine_transform_point(m, sv.bind_pos_px);
-                    px += tp[0] * w;
-                    py += tp[1] * w;
-                    w_sum += w;
+                    let tp = affine_transform_point(m, bind_pos);
+                    if tp[0].is_finite() && tp[1].is_finite() {
+                        let wf = f64::from(w);
+                        px += f64::from(tp[0]) * wf;
+                        py += f64::from(tp[1]) * wf;
+                        w_sum += wf;
+                    }
                 }
             }
 
-            let pos_px = if w_sum > 1e-6 {
-                [px / w_sum, py / w_sum]
+            let sign_x = if flip_x { -1.0 } else { 1.0 };
+            let fallback_pos = [
+                clean_root[0] + bind_pos[0] * sign_x,
+                clean_root[1] + bind_pos[1],
+            ];
+            let pos_px = if w_sum.is_finite() && w_sum > 1e-6 {
+                #[allow(clippy::cast_possible_truncation)]
+                let cand = [(px / w_sum) as f32, (py / w_sum) as f32];
+                if cand[0].is_finite() && cand[1].is_finite() {
+                    cand
+                } else {
+                    fallback_pos
+                }
             } else {
-                let sign_x = if flip_x { -1.0 } else { 1.0 };
-                [
-                    root_pos_px[0] + sv.bind_pos_px[0] * sign_x,
-                    root_pos_px[1] + sv.bind_pos_px[1],
-                ]
+                fallback_pos
             };
 
             let uv = if remap_uv {

@@ -154,6 +154,9 @@ pub struct IndexedImage2d {
     pub indices: Vec<u8>,
 }
 
+/// Maximum dimension (`4096` px per side) accepted when baking an [`IndexedImage2d`] to RGBA8.
+pub const MAX_INDEXED_IMAGE_DIM_2D: u32 = 4096;
+
 /// Color lookup table mapping 8-bit palette indices or exact RGBA8 keys to replacement colors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette2d {
@@ -166,12 +169,29 @@ impl Palette2d {
     /// [`crate::Renderer2d::register_rgba8_texture`] or [`crate::Renderer2d::replace_rgba8_texture`].
     #[must_use]
     pub fn bake_rgba8(&self, img: &IndexedImage2d) -> Vec<u8> {
-        let count = usize::try_from(u64::from(img.width).saturating_mul(u64::from(img.height)))
-            .unwrap_or(0);
-        let mut out = Vec::with_capacity(count.saturating_mul(4));
-        for i in 0..count {
-            let idx = usize::from(img.indices.get(i).copied().unwrap_or(0));
-            let color = self.entries.get(idx).copied().unwrap_or([0, 0, 0, 0]);
+        if img.width == 0
+            || img.height == 0
+            || img.width > MAX_INDEXED_IMAGE_DIM_2D
+            || img.height > MAX_INDEXED_IMAGE_DIM_2D
+        {
+            return Vec::new();
+        }
+        let Ok(count) = usize::try_from(u64::from(img.width) * u64::from(img.height)) else {
+            return Vec::new();
+        };
+        if img.indices.len() < count {
+            return Vec::new();
+        }
+        let Some(rgba_bytes) = count.checked_mul(4) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(rgba_bytes);
+        for &raw_idx in &img.indices[..count] {
+            let color = self
+                .entries
+                .get(usize::from(raw_idx))
+                .copied()
+                .unwrap_or([0, 0, 0, 0]);
             out.extend_from_slice(&color);
         }
         out

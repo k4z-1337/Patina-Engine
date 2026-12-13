@@ -177,10 +177,11 @@ fn eval_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> m
             vec4<f32>(0.0, 0.0, 0.0, 1.0),
         );
     }
-    let j0 = min(joints_packed & 0xffu, 63u);
-    let j1 = min((joints_packed >> 8u) & 0xffu, 63u);
-    let j2 = min((joints_packed >> 16u) & 0xffu, 63u);
-    let j3 = min((joints_packed >> 24u) & 0xffu, 63u);
+    let base = u32(floor(skin_flag + 0.5)) - 1u;
+    let j0 = min(base + (joints_packed & 0xffu), 63u);
+    let j1 = min(base + ((joints_packed >> 8u) & 0xffu), 63u);
+    let j2 = min(base + ((joints_packed >> 16u) & 0xffu), 63u);
+    let j3 = min(base + ((joints_packed >> 24u) & 0xffu), 63u);
     let w_sum = weights.x + weights.y + weights.z + weights.w;
     if (w_sum <= 1e-4) {
         return skin_palette.joints[j0];

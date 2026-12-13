@@ -9183,3 +9183,104 @@ fn live_3d_upload_pbr_texture_set_error_paths_roll_back_slots_and_leak_zero_text
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D SSAO skin_joint_base proof"
+)]
+fn live_3d_ssao_prepass_honors_nonzero_skin_joint_base() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let (w, h) = (128u32, 96u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            msaa_samples: 1,
+            enable_shadows: false,
+            enable_ssao: true,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let floor = renderer
+        .upload_mesh(
+            &mut gpu,
+            "ssao_skin_floor",
+            &generate_ground_plane(10.0, 1.0),
+        )
+        .unwrap();
+    let mut box_data = generate_box([0.7, 0.7, 0.7]);
+    for v in &mut box_data.vertices {
+        v.joints_packed = 0; // local joint 0 within skin_joint_base
+        v.weights = [255, 0, 0, 0];
+    }
+    let skinned_box = renderer
+        .upload_mesh(&mut gpu, "ssao_skinned_box", &box_data)
+        .unwrap();
+
+    let render_with_base = |renderer: &mut Renderer3d, gpu: &mut GpuDevice, base: u32| -> Vec<u8> {
+        let mut skin_palette = SkinPalette3d::default();
+        if base > 0 {
+            // Poison slot 0 with a +50m translation while keeping `skin_palette.joints[base]`
+            // at Identity so any pass ignoring `skin_joint_base` blasts the mesh out of frame!
+            skin_palette.joints[0] =
+                glam::Mat4::from_translation(glam::Vec3::new(0.0, 50.0, 0.0)).to_cols_array_2d();
+        }
+        let scene = Scene3d {
+            camera: Camera3d {
+                position_world: [0.0, 1.8, 3.2],
+                target_world: [0.0, 0.35, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 50.0_f32.to_radians(),
+                near: 0.1,
+                far: 40.0,
+            },
+            debug_view: DebugView3d::Ssao,
+            ssao_radius: 1.1,
+            ssao_intensity: 1.5,
+            skin_palette,
+            items: vec![
+                DrawItem3d {
+                    mesh: floor,
+                    position_world: [0.0, 0.0, 0.0],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.8),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: skinned_box,
+                    position_world: [0.0, 0.7, 0.0],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.8),
+                    casts_shadow: false,
+                    skin_joint_base: Some(base),
+                },
+            ],
+            ..Scene3d::default()
+        };
+        let _ = renderer.render_frame(gpu, &scene, None).unwrap();
+        gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap()
+    };
+
+    let ssao_base0 = render_with_base(&mut renderer, &mut gpu, 0);
+    let ssao_base4 = render_with_base(&mut renderer, &mut gpu, 4);
+    assert_eq!(
+        ssao_base0, ssao_base4,
+        "SSAO prepass must honor nonzero skin_joint_base identically to Forward+ pass"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+}
