@@ -11857,3 +11857,185 @@ fn fs_card() -> CardMrt {{
     renderer.destroy(&mut gpu).unwrap();
     assert_eq!(gpu.resource_stats(), baseline);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
+fn proof_s45_adr0011_3d_100km_multiprojection_forward_pin_annotate_diff_and_zip_bundle() {
+    use engine_gpu::{
+        CaptureAnnotationSpec, CaptureBundleEntry, PinMarkerKind, encode_capture_bundle_zip,
+    };
+    use engine_gpu_3d::{
+        CaptureMode3d, DrawItem3d, GpuObjectPick3d, Material3d, ProjectionMode3d, Renderer3d,
+        Renderer3dConfig, Scene3d, generate_box, project_world_aabb_to_viewport_3d,
+        project_world_to_pixel_3d, unproject_pixel_depth_3d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let baseline = gpu.resource_stats();
+
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 128,
+            height: 96,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let cube_mesh = renderer
+        .upload_mesh(&mut gpu, "s45_3d_cube", &generate_box([1.2, 1.2, 1.2]))
+        .unwrap();
+    let target = Renderer3d::create_capture_target(&mut gpu, [128, 96], true).unwrap();
+
+    for proj in [
+        ProjectionMode3d::Perspective,
+        ProjectionMode3d::Orthographic {
+            vertical_size: 10.0,
+        },
+        ProjectionMode3d::Oblique2p5d {
+            vertical_size: 10.0,
+            height_range_meters: 32.0,
+        },
+    ] {
+        let build_at = |offset_m: f64| -> Scene3d {
+            let mut s = Scene3d {
+                projection: proj,
+                ..Scene3d::default()
+            };
+            s.camera.position_world = [offset_m, 3.0, offset_m + 7.0];
+            s.camera.target_world = [offset_m, 1.0, offset_m];
+            s.items.push(DrawItem3d {
+                mesh: cube_mesh,
+                position_world: [offset_m, 1.2, offset_m],
+                rotation_y_radians: 0.25,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([0.88, 0.34, 0.22], 0.1, 0.45),
+                casts_shadow: true,
+                skin_joint_base: None,
+            });
+            s
+        };
+
+        let s_origin = build_at(0.0);
+        let s_100km = build_at(100_000.0);
+        let (_, img_0) = renderer
+            .capture_frame_rgba8(&mut gpu, target, &s_origin, CaptureMode3d::CleanTonemapped)
+            .unwrap();
+        let (_, img_far) = renderer
+            .capture_frame_rgba8(&mut gpu, target, &s_100km, CaptureMode3d::CleanTonemapped)
+            .unwrap();
+
+        let diff = img_far.diff_against(&img_0, 0).unwrap();
+        assert_eq!(
+            diff.max_channel_abs_diff, 0,
+            "3D +100km capture drifted under {proj:?}: {diff:?}"
+        );
+
+        let pin = renderer
+            .sample_pin_at_pixel(&mut gpu, &s_100km, 64, 48)
+            .unwrap()
+            .unwrap();
+        assert!(pin.hit_geometry);
+        assert_eq!(
+            pin.picked_object,
+            Some(GpuObjectPick3d::Item { item_index: 0 })
+        );
+
+        let (proj_px, proj_ndc_z) =
+            project_world_to_pixel_3d(pin.world_pos_m, [128, 96], &s_100km.camera, proj).unwrap();
+        assert!(
+            (proj_px[0] - 64.5).abs() < 1.0e-8
+                && (proj_px[1] - 48.5).abs() < 1.0e-8
+                && (proj_ndc_z - pin.ndc_depth).abs() < 1.0e-8,
+            "3D +100km forward/inverse pin mismatch under {proj:?}: proj=({proj_px:?}, {proj_ndc_z}), pin={pin:?}"
+        );
+        let back_world =
+            unproject_pixel_depth_3d(proj_px, [128, 96], proj_ndc_z, &s_100km.camera, proj)
+                .unwrap();
+        for (&got, &exp) in back_world.iter().zip(pin.world_pos_m.iter()) {
+            assert!((got - exp).abs() < 1.0e-7);
+        }
+
+        // Project both the cube AABB and a near-plane-straddling floor AABB (`z` extending behind camera!):
+        let cube_aabb = project_world_aabb_to_viewport_3d(
+            [100_000.0 - 1.2, 0.0, 100_000.0 - 1.2],
+            [100_000.0 + 1.2, 2.4, 100_000.0 + 1.2],
+            [128, 96],
+            &s_100km.camera,
+            proj,
+        )
+        .unwrap();
+        assert!(cube_aabb[0] < 64.5 && cube_aabb[2] > 64.5);
+
+        let straddling_floor_aabb = project_world_aabb_to_viewport_3d(
+            [100_000.0 - 50.0, -0.5, 100_000.0 - 50.0],
+            [100_000.0 + 50.0, 0.0, 100_000.0 + 50.0],
+            [128, 96],
+            &s_100km.camera,
+            proj,
+        )
+        .unwrap();
+        assert!(
+            straddling_floor_aabb[2] > straddling_floor_aabb[0]
+                && straddling_floor_aabb[3] > straddling_floor_aabb[1],
+            "near-plane-straddling floor AABB failed under {proj:?}: {straddling_floor_aabb:?}"
+        );
+
+        let annotated = img_far.annotate_pin(&CaptureAnnotationSpec {
+            kind: PinMarkerKind::Point,
+            anchor_px: proj_px,
+            region_box_px: None,
+            hit_aabb_px: Some(cube_aabb),
+            foot_contact_px: None,
+            badge_text: "DBG-S45-3D | ITEM 0".to_owned(),
+        });
+        assert_eq!(
+            annotated.pixel_rgba8(64, 48),
+            img_far.pixel_rgba8(64, 48),
+            "3px center gap must remain clean at pinned 3D pixel"
+        );
+        let heatmap_png = annotated
+            .diff_heatmap(&img_far, 0)
+            .unwrap()
+            .encode_png_rgba8()
+            .unwrap();
+        let clean_png = img_far.encode_png_rgba8().unwrap();
+        let ann_png = annotated.encode_png_rgba8().unwrap();
+        let zip = encode_capture_bundle_zip(&[
+            CaptureBundleEntry {
+                filename: "frame_diff.png",
+                bytes: &heatmap_png,
+            },
+            CaptureBundleEntry {
+                filename: "frame_clean.png",
+                bytes: &clean_png,
+            },
+            CaptureBundleEntry {
+                filename: "frame_annotated.png",
+                bytes: &ann_png,
+            },
+            CaptureBundleEntry {
+                filename: "comment.json",
+                bytes: br#"{"id":"DBG-S45-3D","hit":"SceneItem(0)"}"#,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            zip.included_files,
+            vec![
+                "comment.json",
+                "frame_clean.png",
+                "frame_annotated.png",
+                "frame_diff.png"
+            ]
+        );
+    }
+
+    gpu.destroy_texture(target).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+}

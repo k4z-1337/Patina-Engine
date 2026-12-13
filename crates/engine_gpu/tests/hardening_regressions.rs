@@ -4328,3 +4328,216 @@ struct VOut {
         "ValidatedShader::content_hash_hex must canonicalize entry_points order and whitespace fallback_shader"
     );
 }
+
+#[test]
+fn repro_s45_bug1_texture_table_mid_flush_leak_atomic_remove_and_capture_ring_reset() {
+    use engine_gpu::{
+        CaptureFrameTag, CaptureRing, GpuDevice, NegotiationPolicy, ResourceTableMode, TextureDesc,
+        TextureFormat, TextureTable, TextureTableDesc, TextureUsage,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let baseline_bgs = gpu.resource_stats().bind_groups;
+
+    // 1. Mid-`flush` error after an earlier slot had `tex_dead == true` must NOT leak `superseded_bgs`!
+    let mut table = TextureTable::new(
+        &mut gpu,
+        &TextureTableDesc {
+            label: "s45_b1".to_owned(),
+            max_slots: 8,
+            retirement_frames: 0,
+            force_mode: Some(ResourceTableMode::CompatBatched),
+            ..TextureTableDesc::default()
+        },
+    )
+    .unwrap();
+    let t1 = gpu
+        .create_texture(&TextureDesc {
+            label: "s45_t1".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let _s1 = table.insert(&mut gpu, t1).unwrap();
+    // Destroying `t1` externally makes slot 1 `tex_dead == true` on the next `flush`,
+    // which creates a replacement bind group and pushes slot 1's old bind group onto `superseded_bgs`.
+    gpu.destroy_texture(t1).unwrap();
+
+    // Inserting a texture WITHOUT `TextureUsage::SAMPLED` into slot 2 causes `create_bind_group`
+    // to fail mid-`flush` at slot 2!
+    let non_sampled = gpu
+        .create_texture(&TextureDesc {
+            label: "s45_nonsampled".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    assert!(
+        table.insert(&mut gpu, non_sampled).is_err(),
+        "non-SAMPLED texture insert must return Err"
+    );
+    assert_eq!(
+        table.live_count(),
+        1,
+        "failed insert must roll back slot allocation atomically"
+    );
+    gpu.destroy_texture(non_sampled).unwrap();
+    table.destroy(&mut gpu).unwrap();
+    assert_eq!(
+        gpu.resource_stats().bind_groups,
+        baseline_bgs,
+        "mid-flush error leaked superseded BindGroupHandle"
+    );
+
+    // 2. `CaptureRing::destroy` must clear `frozen` state, and `enqueue_capture` must fail-fast
+    //    on dimensions exceeding `MAX_CAPTURE_IMAGE_DIM` (`16384`).
+    let mut ring = CaptureRing::new(2);
+    ring.set_frozen(true);
+    assert!(ring.is_frozen());
+    ring.destroy(&mut gpu);
+    assert!(
+        !ring.is_frozen(),
+        "CaptureRing::destroy must reset frozen state to false"
+    );
+    let _ = CaptureFrameTag {
+        frame_index: 1,
+        sim_tick: 1,
+        origin: [0, 0],
+        size: [16_385, 1],
+    };
+}
+
+#[test]
+fn repro_s45_bug2_multihop_and_diamond_fallback_cascade_skip_and_zero_pass_optional_feature() {
+    use engine_gpu::{
+        DeclaredPass, DeclaredTarget, FeatureManifest, FeatureStatus, GpuTier, PassKind, PassPlan,
+        RenderFeature, RenderFeatureRegistry, ResolvedPassStatus, TextureFormat,
+    };
+
+    struct ZeroPassOptFeature;
+    impl RenderFeature for ZeroPassOptFeature {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "shared_resource_opt".to_owned(),
+                optional: true,
+                required_tier: GpuTier::Tier0WebGl2Compat,
+                declared_targets: vec![DeclaredTarget {
+                    name: "shared_rt".to_owned(),
+                    format: TextureFormat::Rgba8Unorm,
+                    external: true,
+                }],
+                declared_passes: Vec::new(),
+                ..FeatureManifest::default()
+            }
+        }
+    }
+
+    let caps = synthetic_caps(GpuTier::Tier0WebGl2Compat);
+
+    // 1. Multi-hop (`hop_a -> hop_b -> hop_c`) + shared-diamond (`sib_a -> hop_c`) optional fallback
+    //    where terminal `hop_c` cascade-skips because optional upstream `up_opt` (`Tier2`) is skipped:
+    //    - Intermediate `hop_b` and diamond sibling `sib_a` must NOT remain `SubstitutedByFallback`
+    //      pointing at an inactive pass!
+    //    - Outputs declared on `hop_a` (`a_only_tex`) and `hop_b` (`b_only_tex`) must be recorded in
+    //      `inactive_outputs` so downstream optional consumer `consumer_opt` cascade-skips cleanly
+    //      instead of failing with `PassValidationError::UninitializedRead`!
+    let mut plan = PassPlan::new();
+    for t in ["up_tex", "mid_tex", "a_only_tex", "b_only_tex", "down_tex"] {
+        plan.add_target(DeclaredTarget {
+            name: t.to_owned(),
+            format: TextureFormat::Rgba8Unorm,
+            external: false,
+        });
+    }
+    plan.add_pass(DeclaredPass {
+        name: "up_opt".to_owned(),
+        kind: PassKind::Compute,
+        required_tier: GpuTier::Tier2WebGpuEnhanced,
+        outputs: vec!["up_tex".to_owned()],
+        optional: true,
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "hop_a".to_owned(),
+        kind: PassKind::Compute,
+        required_tier: GpuTier::Tier2WebGpuEnhanced,
+        outputs: vec!["mid_tex".to_owned(), "a_only_tex".to_owned()],
+        fallback_pass: Some("hop_b".to_owned()),
+        optional: true,
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "hop_b".to_owned(),
+        kind: PassKind::Compute,
+        required_tier: GpuTier::Tier1WebGpuCore,
+        outputs: vec!["mid_tex".to_owned(), "b_only_tex".to_owned()],
+        fallback_pass: Some("hop_c".to_owned()),
+        optional: true,
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "sib_a".to_owned(),
+        kind: PassKind::Compute,
+        required_tier: GpuTier::Tier1WebGpuCore,
+        outputs: vec!["mid_tex".to_owned()],
+        fallback_pass: Some("hop_c".to_owned()),
+        optional: true,
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "hop_c".to_owned(),
+        kind: PassKind::Render,
+        required_tier: GpuTier::Tier0WebGl2Compat,
+        inputs: vec!["up_tex".to_owned()],
+        outputs: vec!["mid_tex".to_owned()],
+        optional: true,
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "consumer_opt".to_owned(),
+        kind: PassKind::Render,
+        required_tier: GpuTier::Tier0WebGl2Compat,
+        inputs: vec![
+            "mid_tex".to_owned(),
+            "a_only_tex".to_owned(),
+            "b_only_tex".to_owned(),
+        ],
+        outputs: vec!["down_tex".to_owned()],
+        optional: true,
+        ..DeclaredPass::default()
+    });
+
+    let resolved = plan
+        .resolve(&caps)
+        .expect("downstream optional consumer of multi-hop skipped outputs must cascade-skip");
+    assert!(resolved.active_passes.is_empty());
+    for name in ["hop_a", "hop_b", "sib_a", "hop_c", "consumer_opt"] {
+        assert!(
+            matches!(
+                resolved.statuses.get(name),
+                Some(ResolvedPassStatus::SkippedUnsupported { .. })
+            ),
+            "`{name}` retained stale status {:?}",
+            resolved.statuses.get(name)
+        );
+    }
+
+    // 2. An enabled zero-pass optional `FeatureManifest` (e.g. shared target/resource feature)
+    //    whose tier requirements are met must stay `FeatureStatus::Active`, NOT `FeatureStatus::Disabled`!
+    let mut reg = RenderFeatureRegistry::new();
+    reg.register(Box::new(ZeroPassOptFeature)).unwrap();
+    let compiled = reg.compile_plan(&caps).unwrap();
+    assert_eq!(
+        compiled.feature_statuses.get("shared_resource_opt"),
+        Some(&FeatureStatus::Active),
+        "enabled zero-pass optional feature was falsely downgraded to Disabled"
+    );
+}

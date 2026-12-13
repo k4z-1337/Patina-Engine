@@ -14,7 +14,9 @@ use crate::composite::{ViewportLayout2d, intersect_scissor_2d, sub_pixel_shift_2
 use crate::look_passes2d::{
     LookFrame2d, LookFrameMaterials2d, LookFramePhases2d, LookFrameStats2d, LookPasses2d,
 };
-use crate::ui_pass::{ExtractedUi2d, UiTarget2d, ui_source_pixel_2d};
+use crate::ui_pass::{
+    ExtractedUi2d, MAX_UI_QUADS_PER_FRAME_2D, UiTarget2d, clip_ui_quad_2d, ui_source_pixel_2d,
+};
 
 /// `ADR-0011` §3.4 `S1` capture target & debug-overlay policy for [`LookPasses2d`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -285,7 +287,9 @@ pub fn unproject_window_pin_2d(
         return None;
     }
 
-    // 1. Check retained `RenderPhase2d::Ui` quads front-to-back (reverse painter's order).
+    // 1. Check retained `RenderPhase2d::Ui` quads front-to-back (reverse painter's order) at the
+    //    exact integer-scaled `ui_canvas` texel center `(ux_i + 0.5, uy_i + 0.5)` matching
+    //    `UiLayer2dPass` (`clip_ui_quad_2d` + `MAX_UI_QUADS_PER_FRAME_2D`) and `UI_COMPOSITE_2D_WGSL`.
     if let Some((ui_target, extracted_ui)) = ui
         && !extracted_ui.is_empty()
     {
@@ -294,40 +298,26 @@ pub fn unproject_window_pin_2d(
             window_px[0].floor().clamp(0.0, f64::from(i32::MAX)) as i32,
             window_px[1].floor().clamp(0.0, f64::from(i32::MAX)) as i32,
         ];
-        if ui_source_pixel_2d(ui_target, surf_ipx).is_some() {
-            let ui_scale_f64 = f64::from(ui_target.scale.max(1));
-            let ux = window_px[0] / ui_scale_f64;
-            let uy = window_px[1] / ui_scale_f64;
-            for (idx, q) in extracted_ui.quads.iter().enumerate().rev() {
-                if !q.rect_px.iter().all(|v| v.is_finite())
-                    || q.rect_px[2] <= 0.0
-                    || q.rect_px[3] <= 0.0
-                    || !q.tint_rgba[3].is_finite()
-                    || q.tint_rgba[3] <= 0.0
-                {
+        if let Some([ux_i, uy_i]) = ui_source_pixel_2d(ui_target, surf_ipx) {
+            let ux_center = f64::from(ux_i) + 0.5;
+            let uy_center = f64::from(uy_i) + 0.5;
+            let ui_cap = usize::try_from(MAX_UI_QUADS_PER_FRAME_2D).unwrap_or(65_536);
+            let dummy_white = TextureHandle::invalid();
+            for (idx, q) in extracted_ui.quads.iter().take(ui_cap).enumerate().rev() {
+                let Some((_, inst)) = clip_ui_quad_2d(q, ui_target.logical_size_px, dummy_white)
+                else {
                     continue;
-                }
-                if let Some([cx, cy, cw, ch]) = q.clip_rect_px {
-                    if cw == 0 || ch == 0 {
-                        continue;
-                    }
-                    let cx0 = f64::from(cx);
-                    let cy0 = f64::from(cy);
-                    let cx1 = cx0 + f64::from(cw);
-                    let cy1 = cy0 + f64::from(ch);
-                    if ux < cx0 || uy < cy0 || ux >= cx1 || uy >= cy1 {
-                        continue;
-                    }
-                }
-                let qx0 = f64::from(q.rect_px[0]);
-                let qy0 = f64::from(q.rect_px[1]);
-                let qx1 = qx0 + f64::from(q.rect_px[2]);
-                let qy1 = qy0 + f64::from(q.rect_px[3]);
-                if ux >= qx0 && uy >= qy0 && ux < qx1 && uy < qy1 {
+                };
+                let cx0 = f64::from(inst.dst_rect[0]);
+                let cy0 = f64::from(inst.dst_rect[1]);
+                let cx1 = cx0 + f64::from(inst.dst_rect[2]);
+                let cy1 = cy0 + f64::from(inst.dst_rect[3]);
+                if ux_center >= cx0 && uy_center >= cy0 && ux_center < cx1 && uy_center < cy1 {
+                    let ui_scale_f = f64::from(ui_target.scale.max(1));
                     return Some(ResolvedPin2d {
                         space: PinSpace2d::Ui,
                         window_px,
-                        ui_px: [ux, uy],
+                        ui_px: [window_px[0] / ui_scale_f, window_px[1] / ui_scale_f],
                         ui_quad_index: u32::try_from(idx).ok(),
                         scene_target_px: [0.0, 0.0],
                         plane_px: [0.0, 0.0],
@@ -421,4 +411,141 @@ pub fn unproject_window_pin_2d(
         world_xyh,
         h_source,
     })
+}
+
+/// Projects a `+100 km`-safe `f64` 2D/2.5D `(X, Y, H)` world coordinate into physical output-window
+/// pixels `[wx, wy]` (exact forward algebraic inverse of [`unproject_window_pin_2d`], feeding
+/// [`engine_gpu::CaptureAnnotationSpec`]).
+#[must_use]
+pub fn project_world_xyh_to_window_2d(
+    world_xyh: [f64; 3],
+    layout: &ViewportLayout2d,
+    target_origin_texels: [i64; 2],
+    sub_texel_frac: [f32; 2],
+    art_zoom: u32,
+) -> Option<[f64; 2]> {
+    let [surf_w, surf_h] = layout.surface_size_px;
+    let dw = f64::from(layout.dst_size_px[0]);
+    let dh = f64::from(layout.dst_size_px[1]);
+    if surf_w == 0
+        || surf_h == 0
+        || dw <= 0.0
+        || dh <= 0.0
+        || !world_xyh.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+
+    let plane_x = world_xyh[0];
+    let plane_y = world_xyh[1] - world_xyh[2];
+    if !plane_x.is_finite() || !plane_y.is_finite() {
+        return None;
+    }
+
+    let az = art_zoom.max(1);
+    let density = layout.scene_density.max(1);
+    let scene_zoom_u64 = u64::from(az).saturating_mul(u64::from(density)).max(1);
+    let scene_zoom_i64 = i64::try_from(scene_zoom_u64).unwrap_or(i64::MAX).max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let scene_zoom_f64 = scene_zoom_u64 as f64;
+
+    let w0_x = target_origin_texels[0].div_euclid(scene_zoom_i64);
+    let w0_y = target_origin_texels[1].div_euclid(scene_zoom_i64);
+    let rem_x = target_origin_texels[0].rem_euclid(scene_zoom_i64);
+    let rem_y = target_origin_texels[1].rem_euclid(scene_zoom_i64);
+
+    // Subtract `w0` in `f64` BEFORE scaling by `scene_zoom_f64` so `+100 km` (`1.0e8 px`) retains
+    // full 53-bit IEEE-754 sub-pixel precision (`< 1e-11 px` round-trip error).
+    #[allow(clippy::cast_precision_loss)]
+    let scene_target_px = [
+        (plane_x - (w0_x as f64)) * scene_zoom_f64 - (rem_x as f64),
+        (plane_y - (w0_y as f64)) * scene_zoom_f64 - (rem_y as f64),
+    ];
+
+    let clean_fx = if sub_texel_frac[0].is_finite() {
+        f64::from(sub_texel_frac[0].clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let clean_fy = if sub_texel_frac[1].is_finite() {
+        f64::from(sub_texel_frac[1].clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+
+    let [dx, dy] = if let Some(ts) = layout.texel_upscale() {
+        let shift = sub_pixel_shift_2d(sub_texel_frac, ts);
+        let ts_f64 = f64::from(ts.max(1));
+        [
+            (scene_target_px[0] - 1.0) * ts_f64 - f64::from(shift[0]),
+            (scene_target_px[1] - 1.0) * ts_f64 - f64::from(shift[1]),
+        ]
+    } else {
+        let [sw, sh] = layout.scene_size_px();
+        let raw_sx = (dw / f64::from(sw.max(1))).max(1.0e-4);
+        let raw_sy = (dh / f64::from(sh.max(1))).max(1.0e-4);
+        [
+            (scene_target_px[0] - 1.0 - clean_fx) * raw_sx,
+            (scene_target_px[1] - 1.0 - clean_fy) * raw_sy,
+        ]
+    };
+
+    let wx = f64::from(layout.dst_origin_px[0]) + dx;
+    let wy = f64::from(layout.dst_origin_px[1]) + dy;
+    (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+}
+
+/// Projects a `+100 km`-safe `f64` 2D/2.5D `(X, Y, H)` entity bounding box (`min_xy..=max_xy`,
+/// `h_range_px = [h_min, h_max]`) into a visible aperture-clipped physical window AABB
+/// `[min_wx, min_wy, max_wx, max_wy]` (`None` when completely outside the visible game aperture).
+#[must_use]
+pub fn project_world_aabb_to_window_2d(
+    min_xy: [f64; 2],
+    max_xy: [f64; 2],
+    h_range_px: [f64; 2],
+    layout: &ViewportLayout2d,
+    target_origin_texels: [i64; 2],
+    sub_texel_frac: [f32; 2],
+    art_zoom: u32,
+) -> Option<[f64; 4]> {
+    if !min_xy.iter().all(|v| v.is_finite())
+        || !max_xy.iter().all(|v| v.is_finite())
+        || !h_range_px.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let (x_lo, x_hi) = (min_xy[0].min(max_xy[0]), min_xy[0].max(max_xy[0]));
+    let (y_lo, y_hi) = (min_xy[1].min(max_xy[1]), min_xy[1].max(max_xy[1]));
+    let (h_lo, h_hi) = (
+        h_range_px[0].min(h_range_px[1]),
+        h_range_px[0].max(h_range_px[1]),
+    );
+
+    // Since `plane_y = Y - H`, minimum screen Y occurs at `(y_lo, h_hi)` and maximum screen Y at `(y_hi, h_lo)`.
+    let p_min = project_world_xyh_to_window_2d(
+        [x_lo, y_lo, h_hi],
+        layout,
+        target_origin_texels,
+        sub_texel_frac,
+        art_zoom,
+    )?;
+    let p_max = project_world_xyh_to_window_2d(
+        [x_hi, y_hi, h_lo],
+        layout,
+        target_origin_texels,
+        sub_texel_frac,
+        art_zoom,
+    )?;
+
+    let (ap_origin, ap_size) = visible_aperture_region_2d(layout)?;
+    let ap_x0 = f64::from(ap_origin[0]);
+    let ap_y0 = f64::from(ap_origin[1]);
+    let ap_x1 = ap_x0 + f64::from(ap_size[0]);
+    let ap_y1 = ap_y0 + f64::from(ap_size[1]);
+
+    let wx0 = p_min[0].min(p_max[0]).max(ap_x0);
+    let wy0 = p_min[1].min(p_max[1]).max(ap_y0);
+    let wx1 = p_min[0].max(p_max[0]).min(ap_x1);
+    let wy1 = p_min[1].max(p_max[1]).min(ap_y1);
+    (wx1 > wx0 && wy1 > wy0).then_some([wx0, wy0, wx1, wy1])
 }

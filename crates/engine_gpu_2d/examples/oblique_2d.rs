@@ -246,6 +246,48 @@ fn verify_adr0009_camera_rig_digest() -> Result<u64, String> {
             "ADR-0009 CameraRig digest mismatch: got 0x{digest:016x}, expected 0x{PINNED_ADR0009_CAMERA_TRACE_DIGEST:016x}"
         ));
     }
+
+    // Slice 45 (`ADR-0011` +100 km 2D forward/inverse pin projection round-trip check across native & wasm32):
+    let layout = ViewportLayout2d::compute(
+        &ViewportConfig2d {
+            internal_size_px: [W, H],
+            scaling_mode: ScalingMode2d::Letterbox {
+                bar_rgba8: [0, 0, 0, 255],
+            },
+            scene_density: 1,
+            ..ViewportConfig2d::default()
+        },
+        [OUT_W, OUT_H],
+    );
+    let world_xyh = [100_000_048.25, 100_000_036.75, 8.0];
+    let origin_100km = [100_000_000_i64, 100_000_000_i64];
+    let sub_frac = [0.375_f32, 0.125_f32];
+    let win_px = engine_gpu_2d::project_world_xyh_to_window_2d(
+        world_xyh,
+        &layout,
+        origin_100km,
+        sub_frac,
+        1,
+    )
+    .ok_or("project_world_xyh_to_window_2d returned None")?;
+    let unproj = engine_gpu_2d::unproject_window_pin_2d(
+        win_px,
+        &layout,
+        origin_100km,
+        sub_frac,
+        1,
+        Some(8.0),
+        None,
+    )
+    .ok_or("unproject_window_pin_2d returned None")?;
+    for c in 0..3 {
+        if (unproj.world_xyh[c] - world_xyh[c]).abs() > 1.0e-9 {
+            return Err(format!(
+                "Slice 45 +100km 2D projection round-trip drift: got {:?}, expected {:?}",
+                unproj.world_xyh, world_xyh
+            ));
+        }
+    }
     Ok(digest)
 }
 

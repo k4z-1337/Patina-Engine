@@ -9992,10 +9992,15 @@ impl Renderer3d {
         config: &ProbeCapture3dConfig,
     ) -> Result<ProbeCaptureReport3d, GpuError> {
         let mut probe_scene = scene.clone();
+        probe_scene.projection = ProjectionMode3d::Perspective;
         probe_scene.debug_view = DebugView3d::Lit;
         probe_scene.ssr_intensity = 0.0;
+        probe_scene.bloom_intensity = 0.0;
         probe_scene.post_fx = PostFx3dSettings::default();
+        probe_scene.dof.enabled = false;
+        probe_scene.fxaa.enabled = false;
         probe_scene.selection = SelectionOutline3dSettings::default();
+        probe_scene.debug_lines.clear();
         if !config.skip_item_indices.is_empty() {
             let mut skip = config.skip_item_indices.clone();
             skip.sort_unstable();
@@ -16978,8 +16983,9 @@ impl Renderer3d {
                 self.ensure_water3d_resources(gpu)?;
                 if let Some(w3d) = &self.water3d {
                     for (slot, wp) in scene.water_planes[..count].iter().enumerate() {
-                        let wu = wp.to_uniform(
+                        let wu = wp.to_uniform_with_projection(
                             &scene.camera,
+                            scene.projection,
                             self.config.width,
                             self.config.height,
                             far,
@@ -16999,8 +17005,9 @@ impl Renderer3d {
         if volumetric_light_enabled {
             self.ensure_volumetric_resources(gpu)?;
             if let Some(vol) = &self.volumetric {
-                let ray_u = scene.volumetric_light.to_raymarch_uniform(
+                let ray_u = scene.volumetric_light.to_raymarch_uniform_with_projection(
                     &scene.camera,
+                    scene.projection,
                     self.config.width,
                     self.config.height,
                     vol.half_width,
@@ -17015,7 +17022,7 @@ impl Renderer3d {
                     inv_half_wh_far_sigma: [
                         1.0 / hw_f,
                         1.0 / hh_f,
-                        far,
+                        ray_u.far_maxdist_camy_falloff[0],
                         clean_f32_3d(scene.volumetric_light.blur_depth_sigma, 1.5, 1e-3, 1.0e4),
                     ],
                     params_pad: [1.0, 0.0, 0.0, 0.0],
@@ -18833,6 +18840,55 @@ impl Renderer3d {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
                     }
                 }
+                if let Some(ref dplan) = debris_plan {
+                    for bucket in &dplan.buckets[..dplan.bucket_count] {
+                        if bucket.visible_count == 0 {
+                            continue;
+                        }
+                        let m_idx = usize::from(bucket.material_slot);
+                        if m_idx >= dplan.mat_count {
+                            continue;
+                        }
+                        let mat = dplan.mat_materials[m_idx];
+                        if !matches!(mat.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        let target_pipe = if mat.double_sided {
+                            w3d.prepass_double_sided_pipeline
+                        } else {
+                            w3d.prepass_pipeline
+                        };
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
+                        }
+                        let mesh_idx = if bucket.lod == 0 {
+                            dplan.mat_lod0_mesh[m_idx]
+                        } else {
+                            dplan.mat_lod1_mesh[m_idx]
+                        };
+                        let mesh = &self.meshes[mesh_idx];
+                        let byte_off = u64::from(bucket.visible_offset)
+                            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "water3d_prepass::debris_offset",
+                            })?;
+                        let byte_len = u64::from(bucket.visible_count)
+                            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "water3d_prepass::debris_size",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            dplan.visible_buf,
+                            byte_off,
+                            Some(byte_len),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.visible_count);
+                    }
+                }
                 Ok(())
             })?;
 
@@ -18962,6 +19018,55 @@ impl Renderer3d {
                         )?;
                         pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                         pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    }
+                }
+                if let Some(ref dplan) = debris_plan {
+                    for bucket in &dplan.buckets[..dplan.bucket_count] {
+                        if bucket.visible_count == 0 {
+                            continue;
+                        }
+                        let m_idx = usize::from(bucket.material_slot);
+                        if m_idx >= dplan.mat_count {
+                            continue;
+                        }
+                        let mat = dplan.mat_materials[m_idx];
+                        if !matches!(mat.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        let target_pipe = if mat.double_sided {
+                            vol.prepass_double_sided_pipeline
+                        } else {
+                            vol.prepass_pipeline
+                        };
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
+                        }
+                        let mesh_idx = if bucket.lod == 0 {
+                            dplan.mat_lod0_mesh[m_idx]
+                        } else {
+                            dplan.mat_lod1_mesh[m_idx]
+                        };
+                        let mesh = &self.meshes[mesh_idx];
+                        let byte_off = u64::from(bucket.visible_offset)
+                            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "volumetric_prepass::debris_offset",
+                            })?;
+                        let byte_len = u64::from(bucket.visible_count)
+                            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "volumetric_prepass::debris_size",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            dplan.visible_buf,
+                            byte_off,
+                            Some(byte_len),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.visible_count);
                     }
                 }
                 Ok(())
@@ -19243,6 +19348,55 @@ impl Renderer3d {
                         )?;
                         pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                         pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    }
+                }
+                if let Some(ref dplan) = debris_plan {
+                    for bucket in &dplan.buckets[..dplan.bucket_count] {
+                        if bucket.visible_count == 0 {
+                            continue;
+                        }
+                        let m_idx = usize::from(bucket.material_slot);
+                        if m_idx >= dplan.mat_count {
+                            continue;
+                        }
+                        let mat = dplan.mat_materials[m_idx];
+                        if !matches!(mat.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        let target_pipe = if mat.double_sided {
+                            dof.prepass_double_sided_pipeline
+                        } else {
+                            dof.prepass_pipeline
+                        };
+                        if target_pipe != active_pipe {
+                            active_pipe = target_pipe;
+                            pass.set_pipeline(target_pipe)?;
+                        }
+                        let mesh_idx = if bucket.lod == 0 {
+                            dplan.mat_lod0_mesh[m_idx]
+                        } else {
+                            dplan.mat_lod1_mesh[m_idx]
+                        };
+                        let mesh = &self.meshes[mesh_idx];
+                        let byte_off = u64::from(bucket.visible_offset)
+                            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "dof_prepass::debris_offset",
+                            })?;
+                        let byte_len = u64::from(bucket.visible_count)
+                            .checked_mul(INSTANCE_GPU_3D_STRIDE)
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "dof_prepass::debris_size",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            dplan.visible_buf,
+                            byte_off,
+                            Some(byte_len),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..bucket.visible_count);
                     }
                 }
                 Ok(())

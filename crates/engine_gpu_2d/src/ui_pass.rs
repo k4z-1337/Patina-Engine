@@ -408,7 +408,7 @@ fn fs_ui_composite(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-fn clip_ui_quad_2d(
+pub(crate) fn clip_ui_quad_2d(
     quad: &UiQuad2d,
     logical_size_px: [u32; 2],
     fallback_white: TextureHandle,

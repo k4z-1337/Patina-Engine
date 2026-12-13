@@ -121,34 +121,6 @@ fn affine_inverse(m: [f32; 6]) -> [f32; 6] {
 }
 
 #[inline]
-fn affine_mul(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
-    let (l0, l1, l2, l3, l4, l5) = (
-        f64::from(lhs[0]),
-        f64::from(lhs[1]),
-        f64::from(lhs[2]),
-        f64::from(lhs[3]),
-        f64::from(lhs[4]),
-        f64::from(lhs[5]),
-    );
-    let (r0, r1, r2, r3, r4, r5) = (
-        f64::from(rhs[0]),
-        f64::from(rhs[1]),
-        f64::from(rhs[2]),
-        f64::from(rhs[3]),
-        f64::from(rhs[4]),
-        f64::from(rhs[5]),
-    );
-    [
-        clamp_f64_to_f32_finite(l0 * r0 + l1 * r2),
-        clamp_f64_to_f32_finite(l0 * r1 + l1 * r3),
-        clamp_f64_to_f32_finite(l2 * r0 + l3 * r2),
-        clamp_f64_to_f32_finite(l2 * r1 + l3 * r3),
-        clamp_f64_to_f32_finite(l0 * r4 + l1 * r5 + l4),
-        clamp_f64_to_f32_finite(l2 * r4 + l3 * r5 + l5),
-    ]
-}
-
-#[inline]
 fn affine_transform_point(m: [f32; 6], p: [f32; 2]) -> [f32; 2] {
     let px = f64::from(p[0]);
     let py = f64::from(p[1]);
@@ -368,11 +340,14 @@ impl SkinnedMesh2d {
         let candidate_bones: Vec<u32> = if bone_indices.is_empty() {
             (0..u32::try_from(rig.bones.len()).unwrap_or(0)).collect()
         } else {
-            bone_indices
-                .iter()
-                .copied()
-                .filter(|&bi| usize::try_from(bi).is_ok_and(|i| i < rig.bones.len()))
-                .collect()
+            let mut deduped = Vec::with_capacity(bone_indices.len());
+            for &bi in bone_indices {
+                if usize::try_from(bi).is_ok_and(|i| i < rig.bones.len()) && !deduped.contains(&bi)
+                {
+                    deduped.push(bi);
+                }
+            }
+            deduped
         };
         if candidate_bones.is_empty() {
             return;
@@ -447,19 +422,63 @@ impl SkinnedMesh2d {
         swaps: Option<&SpriteSwapTable2d>,
         sort_y: f32,
     ) -> Mesh2d {
-        let world_bones = rig.evaluate_world_bones(root_pos_px, flip_x, local_poses);
-        let bone_count = world_bones.len();
+        // Evaluate bone hierarchy in rig-local space (`root = [0.0, 0.0]`) and multiply/blend in
+        // `f64` before adding `clean_root` once at final `[f32; 2]` vertex emission so `+100 km`
+        // (`1.0e8 px`) world coordinates never suffer multi-stage `f32` bone-origin quantization,
+        // and non-finite `inverse_bind_poses` fall back cleanly to `fallback_pos` instead of `(0, 0)`.
+        let local_bones = rig.evaluate_world_bones([0.0, 0.0], flip_x, local_poses);
+        let bone_count = local_bones.len();
 
         let fallback_inv = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        let mut skin_mats: Vec<[f32; 6]> = Vec::with_capacity(bone_count);
-        for (idx, &bw) in world_bones.iter().enumerate() {
-            let w_mat = affine_from_bone(bw);
+        let mut skin_mats_f64: Vec<Option<[f64; 6]>> = Vec::with_capacity(bone_count);
+        for (idx, &bw) in local_bones.iter().enumerate() {
             let inv_bind = self
                 .inverse_bind_poses
                 .get(idx)
                 .copied()
                 .unwrap_or(fallback_inv);
-            skin_mats.push(affine_mul(w_mat, inv_bind));
+            if !bw.origin_px[0].is_finite()
+                || !bw.origin_px[1].is_finite()
+                || !bw.rotation_rad.is_finite()
+                || !bw.scale[0].is_finite()
+                || !bw.scale[1].is_finite()
+                || !inv_bind.iter().all(|v| v.is_finite())
+            {
+                skin_mats_f64.push(None);
+                continue;
+            }
+            let (s, c) = f64::from(bw.rotation_rad)
+                .rem_euclid(std::f64::consts::TAU)
+                .sin_cos();
+            let sx = f64::from(bw.scale[0]);
+            let sy = f64::from(bw.scale[1]);
+            let l0 = c * sx;
+            let l1 = -s * sy;
+            let l2 = s * sx;
+            let l3 = c * sy;
+            let l4 = f64::from(bw.origin_px[0]);
+            let l5 = f64::from(bw.origin_px[1]);
+            let (r0, r1, r2, r3, r4, r5) = (
+                f64::from(inv_bind[0]),
+                f64::from(inv_bind[1]),
+                f64::from(inv_bind[2]),
+                f64::from(inv_bind[3]),
+                f64::from(inv_bind[4]),
+                f64::from(inv_bind[5]),
+            );
+            let m = [
+                l0 * r0 + l1 * r2,
+                l0 * r1 + l1 * r3,
+                l2 * r0 + l3 * r2,
+                l2 * r1 + l3 * r3,
+                l0 * r4 + l1 * r5 + l4,
+                l2 * r4 + l3 * r5 + l5,
+            ];
+            if m.iter().all(|v| v.is_finite()) {
+                skin_mats_f64.push(Some(m));
+            } else {
+                skin_mats_f64.push(None);
+            }
         }
 
         let ov = swaps.and_then(|s| s.overrides.get(&self.slot_name));
@@ -551,26 +570,32 @@ impl SkinnedMesh2d {
                     continue;
                 }
                 if let Ok(b_idx) = usize::try_from(sv.bone_indices[slot])
-                    && let Some(&m) = skin_mats.get(b_idx)
+                    && let Some(Some(m)) = skin_mats_f64.get(b_idx)
                 {
-                    let tp = affine_transform_point(m, bind_pos);
-                    if tp[0].is_finite() && tp[1].is_finite() {
+                    let bx = f64::from(bind_pos[0]);
+                    let by = f64::from(bind_pos[1]);
+                    let tp_x = m[0] * bx + m[1] * by + m[4];
+                    let tp_y = m[2] * bx + m[3] * by + m[5];
+                    if tp_x.is_finite() && tp_y.is_finite() {
                         let wf = f64::from(w);
-                        px += f64::from(tp[0]) * wf;
-                        py += f64::from(tp[1]) * wf;
+                        px += tp_x * wf;
+                        py += tp_y * wf;
                         w_sum += wf;
                     }
                 }
             }
 
-            let sign_x = if flip_x { -1.0 } else { 1.0 };
+            let sign_x = if flip_x { -1.0_f64 } else { 1.0_f64 };
+            let root_x = f64::from(clean_root[0]);
+            let root_y = f64::from(clean_root[1]);
+            #[allow(clippy::cast_possible_truncation)]
             let fallback_pos = [
-                clean_root[0] + bind_pos[0] * sign_x,
-                clean_root[1] + bind_pos[1],
+                (root_x + f64::from(bind_pos[0]) * sign_x) as f32,
+                (root_y + f64::from(bind_pos[1])) as f32,
             ];
             let pos_px = if w_sum.is_finite() && w_sum > 1e-6 {
                 #[allow(clippy::cast_possible_truncation)]
-                let cand = [(px / w_sum) as f32, (py / w_sum) as f32];
+                let cand = [(root_x + px / w_sum) as f32, (root_y + py / w_sum) as f32];
                 if cand[0].is_finite() && cand[1].is_finite() {
                     cand
                 } else {

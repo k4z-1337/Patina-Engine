@@ -458,6 +458,178 @@ impl Camera3d {
         }
     }
 
+    /// Exact double-precision (`f64`) camera-relative `proj * view` (`DMat4`) across
+    /// [`ProjectionMode3d::Perspective`], [`ProjectionMode3d::Orthographic`], and
+    /// [`ProjectionMode3d::Oblique2p5d`] so long-range (`far >= 1e6`) sky/depth unprojection and
+    /// `+100 km` forward projection never suffer `f32` `1 + P[2][2] == 0` singularity.
+    #[must_use]
+    pub(crate) fn view_proj_camera_relative_f64(
+        &self,
+        aspect_f64: f64,
+        mode: ProjectionMode3d,
+    ) -> glam::DMat4 {
+        use glam::{DMat4, DVec3, DVec4};
+
+        let clean_aspect = if aspect_f64.is_finite() {
+            aspect_f64.clamp(0.05, 100.0)
+        } else {
+            1.0
+        };
+        let (near_f32, far_f32) = self.safe_clip_planes();
+        let near = f64::from(near_f32);
+        let far = f64::from(far_f32);
+
+        let look_d = {
+            let dx = self.target_world[0] - self.position_world[0];
+            let dy = self.target_world[1] - self.position_world[1];
+            let dz = self.target_world[2] - self.position_world[2];
+            if dx.is_finite() && dy.is_finite() && dz.is_finite() {
+                let max_abs = dx.abs().max(dy.abs()).max(dz.abs());
+                if max_abs > 0.0 {
+                    let (sx, sy, sz) = (dx / max_abs, dy / max_abs, dz / max_abs);
+                    let len = (sx * sx + sy * sy + sz * sz).sqrt();
+                    if len.is_finite() && len > 0.0 {
+                        DVec3::new(sx / len, sy / len, sz / len)
+                    } else {
+                        DVec3::NEG_Z
+                    }
+                } else {
+                    DVec3::NEG_Z
+                }
+            } else {
+                DVec3::NEG_Z
+            }
+        };
+        let up_hint = {
+            if self.up.iter().all(|v| v.is_finite()) {
+                let max_abs = self.up[0].abs().max(self.up[1].abs()).max(self.up[2].abs());
+                if max_abs > 0.0 {
+                    let inv_max = 1.0 / f64::from(max_abs);
+                    let (ux, uy, uz) = (
+                        f64::from(self.up[0]) * inv_max,
+                        f64::from(self.up[1]) * inv_max,
+                        f64::from(self.up[2]) * inv_max,
+                    );
+                    let len = (ux * ux + uy * uy + uz * uz).sqrt();
+                    if len.is_finite() && len > 1.0e-12 {
+                        DVec3::new(ux / len, uy / len, uz / len)
+                    } else {
+                        DVec3::Y
+                    }
+                } else {
+                    DVec3::Y
+                }
+            } else {
+                DVec3::Y
+            }
+        };
+        let right_d = {
+            let c = look_d.cross(up_hint);
+            if c.is_finite() && c.length_squared() > 1.0e-18 {
+                c.normalize()
+            } else {
+                let alt_up = if look_d.y.abs() < 0.9 {
+                    DVec3::Y
+                } else {
+                    DVec3::Z
+                };
+                look_d.cross(alt_up).try_normalize().unwrap_or(DVec3::X)
+            }
+        };
+        let true_up_d = right_d.cross(look_d);
+        let view_d = DMat4::from_cols(
+            DVec4::new(right_d.x, true_up_d.x, -look_d.x, 0.0),
+            DVec4::new(right_d.y, true_up_d.y, -look_d.y, 0.0),
+            DVec4::new(right_d.z, true_up_d.z, -look_d.z, 0.0),
+            DVec4::new(0.0, 0.0, 0.0, 1.0),
+        );
+
+        match mode {
+            ProjectionMode3d::Perspective => {
+                let fov_y = f64::from(self.safe_fov_y());
+                let f = 1.0 / (fov_y * 0.5).tan();
+                let inv_nf = 1.0 / (near - far);
+                let proj_d = DMat4::from_cols(
+                    DVec4::new(f / clean_aspect, 0.0, 0.0, 0.0),
+                    DVec4::new(0.0, f, 0.0, 0.0),
+                    DVec4::new(0.0, 0.0, far * inv_nf, -1.0),
+                    DVec4::new(0.0, 0.0, far * near * inv_nf, 0.0),
+                );
+                proj_d * view_d
+            }
+            ProjectionMode3d::Orthographic { vertical_size } => {
+                let half_h = 0.5
+                    * f64::from(ProjectionMode3d::sanitized_ortho_vertical_size(
+                        vertical_size,
+                    ));
+                let half_w = half_h * clean_aspect;
+                let fn_inv = 1.0 / (near - far);
+                let proj_d = DMat4::from_cols(
+                    DVec4::new(1.0 / half_w, 0.0, 0.0, 0.0),
+                    DVec4::new(0.0, 1.0 / half_h, 0.0, 0.0),
+                    DVec4::new(0.0, 0.0, fn_inv, 0.0),
+                    DVec4::new(0.0, 0.0, near * fn_inv, 1.0),
+                );
+                proj_d * view_d
+            }
+            ProjectionMode3d::Oblique2p5d {
+                vertical_size,
+                height_range_meters,
+            } => {
+                let (v_size, h_range) =
+                    ProjectionMode3d::sanitized_oblique_params(vertical_size, height_range_meters);
+                let half_h = 0.5 * f64::from(v_size);
+                let half_w = half_h * clean_aspect;
+                let reach_m = 2.0 * f64::from(h_range);
+                let near_m = half_h + reach_m;
+                let span_m = 2.0 * half_h + 2.0 * reach_m;
+                let proj_d = DMat4::from_cols(
+                    DVec4::new(1.0 / half_w, 0.0, 0.0, 0.0),
+                    DVec4::new(0.0, 1.0 / half_h, -1.0 / span_m, 0.0),
+                    DVec4::new(0.0, -1.0 / half_h, -1.0 / span_m, 0.0),
+                    DVec4::new(0.0, 0.0, near_m / span_m, 1.0),
+                );
+
+                let rtx = self.target_world[0] - self.position_world[0];
+                let rty = self.target_world[1] - self.position_world[1];
+                let rtz = self.target_world[2] - self.position_world[2];
+                let rel_target = if rtx.is_finite() && rty.is_finite() && rtz.is_finite() {
+                    DVec3::new(rtx, rty, rtz)
+                } else {
+                    DVec3::ZERO
+                };
+                let f_north = {
+                    let max_abs = rel_target.x.abs().max(rel_target.z.abs());
+                    if max_abs > 0.0 {
+                        let (sx, sz) = (rel_target.x / max_abs, rel_target.z / max_abs);
+                        let len = sx.hypot(sz);
+                        if len.is_finite() && len > 0.0 {
+                            DVec3::new(sx / len, 0.0, sz / len)
+                        } else {
+                            DVec3::NEG_Z
+                        }
+                    } else {
+                        DVec3::NEG_Z
+                    }
+                };
+                let r_east = f_north.cross(DVec3::Y).try_normalize().unwrap_or(DVec3::X);
+                let s_south = -f_north;
+                let v_oblique_rel = DMat4::from_cols(
+                    DVec4::new(r_east.x, 0.0, s_south.x, 0.0),
+                    DVec4::new(0.0, 1.0, 0.0, 0.0),
+                    DVec4::new(r_east.z, 0.0, s_south.z, 0.0),
+                    DVec4::new(
+                        -r_east.dot(rel_target),
+                        -rel_target.y,
+                        -s_south.dot(rel_target),
+                        1.0,
+                    ),
+                );
+                proj_d * v_oblique_rel
+            }
+        }
+    }
+
     /// Builds a camera-relative model matrix (`T_rel * R_y * S`).
     #[must_use]
     pub fn model_matrix_camera_relative(

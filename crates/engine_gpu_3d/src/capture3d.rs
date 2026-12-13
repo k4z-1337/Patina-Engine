@@ -112,11 +112,8 @@ pub fn unproject_pixel_depth_3d(
     let y_ndc = 1.0 - (pixel_xy[1] / f64::from(vh)) * 2.0;
     let z_ndc = ndc_depth.clamp(0.0, 1.0);
 
-    #[allow(clippy::cast_precision_loss)]
-    let aspect = (vw as f32) / (vh.max(1) as f32);
-    let vp_f32 = camera.view_proj_camera_relative_with_projection(aspect, projection);
-    let vp_d =
-        glam::DMat4::from_cols_array_2d(&vp_f32.to_cols_array_2d().map(|col| col.map(f64::from)));
+    let aspect_f64 = f64::from(vw) / f64::from(vh.max(1));
+    let vp_d = camera.view_proj_camera_relative_f64(aspect_f64, projection);
     let det = vp_d.determinant();
     if !det.is_finite() || det.abs() <= 1.0e-18 {
         return None;
@@ -148,6 +145,9 @@ pub fn decode_pin_sample_rgba8_3d(
     camera: &Camera3d,
     projection: ProjectionMode3d,
 ) -> Option<PinSample3d> {
+    if pixel_px[0] >= viewport_size_px[0] || pixel_px[1] >= viewport_size_px[1] {
+        return None;
+    }
     let picked_object = decode_object_id_rgba8(id_rgba8);
     let (ndc_depth, hit_geometry) = decode_depth_u24_rgba8(depth_rgba8);
     let pixel_center = [f64::from(pixel_px[0]) + 0.5, f64::from(pixel_px[1]) + 0.5];
@@ -463,4 +463,183 @@ impl Renderer3d {
             scene.projection,
         ))
     }
+}
+
+/// Projects a `+100 km`-safe `f64` 3D world point `[x_m, y_m, z_m]` to
+/// `([pixel_x, pixel_y], ndc_depth_0_1)` across [`ProjectionMode3d::Perspective`],
+/// [`ProjectionMode3d::Orthographic`], and [`ProjectionMode3d::Oblique2p5d`] (exact forward
+/// algebraic inverse of [`unproject_pixel_depth_3d`]; returns `None` when behind `w <= 0` or outside
+/// `[0.0, 1.0]` NDC depth).
+#[must_use]
+pub fn project_world_to_pixel_3d(
+    world_pos_m: [f64; 3],
+    viewport_size_px: [u32; 2],
+    camera: &Camera3d,
+    projection: ProjectionMode3d,
+) -> Option<([f64; 2], f64)> {
+    let [vw, vh] = viewport_size_px;
+    if vw == 0
+        || vh == 0
+        || !world_pos_m.iter().all(|v| v.is_finite())
+        || !camera.position_world.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let rel = glam::DVec4::new(
+        world_pos_m[0] - camera.position_world[0],
+        world_pos_m[1] - camera.position_world[1],
+        world_pos_m[2] - camera.position_world[2],
+        1.0,
+    );
+    if !rel.is_finite() {
+        return None;
+    }
+    let vp_d = camera.view_proj_camera_relative_f64(f64::from(vw) / f64::from(vh), projection);
+    let clip = vp_d * rel;
+    if !clip.w.is_finite() || clip.w <= 1.0e-15 {
+        return None;
+    }
+    let inv_w = 1.0 / clip.w;
+    let ndc_x = clip.x * inv_w;
+    let ndc_y = clip.y * inv_w;
+    let ndc_z = clip.z * inv_w;
+    if !ndc_x.is_finite()
+        || !ndc_y.is_finite()
+        || !ndc_z.is_finite()
+        || !(0.0..=1.0).contains(&ndc_z)
+    {
+        return None;
+    }
+    let px_x = (ndc_x + 1.0) * 0.5 * f64::from(vw);
+    let px_y = (1.0 - ndc_y) * 0.5 * f64::from(vh);
+    (px_x.is_finite() && px_y.is_finite()).then_some(([px_x, px_y], ndc_z))
+}
+
+fn clip_homogeneous_poly_plane(
+    poly: &[glam::DVec4],
+    eval: impl Fn(glam::DVec4) -> f64,
+) -> Vec<glam::DVec4> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let mut prev = poly[poly.len() - 1];
+    let mut prev_d = eval(prev);
+    for &curr in poly {
+        let curr_d = eval(curr);
+        let prev_in = prev_d >= 0.0;
+        let curr_in = curr_d >= 0.0;
+        if prev_in != curr_in {
+            let denom = prev_d - curr_d;
+            if denom.is_finite() && denom.abs() > 1.0e-18 {
+                let t = (prev_d / denom).clamp(0.0, 1.0);
+                out.push(prev + (curr - prev) * t);
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+    out
+}
+
+/// Projects a `+100 km`-safe `f64` 3D world-space AABB (`min_world_m..=max_world_m`) into a
+/// viewport-clamped `[min_px_x, min_px_y, max_px_x, max_px_y]` bounding rectangle by
+/// Sutherland–Hodgman clipping all 6 AABB faces against the 6 homogeneous WebGPU `[0, 1]`-Z
+/// frustum half-spaces in camera-relative `f64` (preserving near-plane-straddling and screen-filling
+/// geometry without `w <= 0` inversion; returns `None` when completely outside the frustum).
+#[must_use]
+pub fn project_world_aabb_to_viewport_3d(
+    min_world_m: [f64; 3],
+    max_world_m: [f64; 3],
+    viewport_size_px: [u32; 2],
+    camera: &Camera3d,
+    projection: ProjectionMode3d,
+) -> Option<[f64; 4]> {
+    let [vw, vh] = viewport_size_px;
+    if vw == 0
+        || vh == 0
+        || !min_world_m.iter().all(|v| v.is_finite())
+        || !max_world_m.iter().all(|v| v.is_finite())
+        || !camera.position_world.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let lo = [
+        min_world_m[0].min(max_world_m[0]) - camera.position_world[0],
+        min_world_m[1].min(max_world_m[1]) - camera.position_world[1],
+        min_world_m[2].min(max_world_m[2]) - camera.position_world[2],
+    ];
+    let hi = [
+        min_world_m[0].max(max_world_m[0]) - camera.position_world[0],
+        min_world_m[1].max(max_world_m[1]) - camera.position_world[1],
+        min_world_m[2].max(max_world_m[2]) - camera.position_world[2],
+    ];
+    if !lo.iter().all(|v| v.is_finite()) || !hi.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    let vp_d = camera.view_proj_camera_relative_f64(f64::from(vw) / f64::from(vh), projection);
+    let corners = [
+        vp_d * glam::DVec4::new(lo[0], lo[1], lo[2], 1.0),
+        vp_d * glam::DVec4::new(hi[0], lo[1], lo[2], 1.0),
+        vp_d * glam::DVec4::new(hi[0], hi[1], lo[2], 1.0),
+        vp_d * glam::DVec4::new(lo[0], hi[1], lo[2], 1.0),
+        vp_d * glam::DVec4::new(lo[0], lo[1], hi[2], 1.0),
+        vp_d * glam::DVec4::new(hi[0], lo[1], hi[2], 1.0),
+        vp_d * glam::DVec4::new(hi[0], hi[1], hi[2], 1.0),
+        vp_d * glam::DVec4::new(lo[0], hi[1], hi[2], 1.0),
+    ];
+    const FACES: [[usize; 4]; 6] = [
+        [0, 1, 2, 3], // -Z
+        [5, 4, 7, 6], // +Z
+        [4, 0, 3, 7], // -X
+        [1, 5, 6, 2], // +X
+        [4, 5, 1, 0], // -Y
+        [3, 2, 6, 7], // +Y
+    ];
+
+    let vw_f = f64::from(vw);
+    let vh_f = f64::from(vh);
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any_point = false;
+
+    for face in &FACES {
+        let mut poly = vec![
+            corners[face[0]],
+            corners[face[1]],
+            corners[face[2]],
+            corners[face[3]],
+        ];
+        poly = clip_homogeneous_poly_plane(&poly, |c| c.w - 1.0e-9);
+        poly = clip_homogeneous_poly_plane(&poly, |c| c.z);
+        poly = clip_homogeneous_poly_plane(&poly, |c| c.w - c.z);
+        poly = clip_homogeneous_poly_plane(&poly, |c| c.w + c.x);
+        poly = clip_homogeneous_poly_plane(&poly, |c| c.w - c.x);
+        poly = clip_homogeneous_poly_plane(&poly, |c| c.w + c.y);
+        poly = clip_homogeneous_poly_plane(&poly, |c| c.w - c.y);
+        for c in poly {
+            if c.w.is_finite() && c.w > 1.0e-12 {
+                let inv_w = 1.0 / c.w;
+                let ndc_x = (c.x * inv_w).clamp(-1.0, 1.0);
+                let ndc_y = (c.y * inv_w).clamp(-1.0, 1.0);
+                let px_x = ((ndc_x + 1.0) * 0.5 * vw_f).clamp(0.0, vw_f);
+                let px_y = ((1.0 - ndc_y) * 0.5 * vh_f).clamp(0.0, vh_f);
+                if px_x.is_finite() && px_y.is_finite() {
+                    min_x = min_x.min(px_x);
+                    min_y = min_y.min(px_y);
+                    max_x = max_x.max(px_x);
+                    max_y = max_y.max(px_y);
+                    any_point = true;
+                }
+            }
+        }
+    }
+
+    (any_point && max_x >= min_x && max_y >= min_y).then_some([min_x, min_y, max_x, max_y])
 }

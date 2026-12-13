@@ -77,7 +77,8 @@ pub use camera3d::{
 };
 pub use capture3d::{
     CaptureMode3d, PinSample3d, decode_depth_u24_rgba8, decode_pin_sample_rgba8_3d,
-    encode_depth_u24_rgba8, unproject_pixel_depth_3d,
+    encode_depth_u24_rgba8, project_world_aabb_to_viewport_3d, project_world_to_pixel_3d,
+    unproject_pixel_depth_3d,
 };
 pub use cluster::{
     CLUSTER_COUNT, CLUSTER_CULL_COMPUTE_WGSL, CLUSTER_PACKED_VEC4S, CLUSTER_X, CLUSTER_Y,

@@ -945,7 +945,8 @@ struct GpuFogOfWar2dUniform {
 struct FogVsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) world_px: vec2<f32>,
+    @location(1) rel_px: vec2<f32>,
+    @location(2) @interpolate(flat) cam_origin: vec2<f32>,
 };
 
 @vertex
@@ -964,10 +965,11 @@ fn vs_fog_of_war(@builtin(vertex_index) vid: u32) -> FogVsOut {
     var out: FogVsOut;
     out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
     out.uv = uv;
-    out.world_px = vec2<f32>(
-        cam.origin_inv_size.x + uv.x / max(cam.origin_inv_size.z, 1e-6),
-        cam.origin_inv_size.y + uv.y / max(cam.origin_inv_size.w, 1e-6),
+    out.rel_px = vec2<f32>(
+        uv.x / max(cam.origin_inv_size.z, 1e-6),
+        uv.y / max(cam.origin_inv_size.w, 1e-6),
     );
+    out.cam_origin = cam.origin_inv_size.xy;
     return out;
 }
 
@@ -978,7 +980,8 @@ fn fs_fog_of_war(in: FogVsOut) -> @location(0) vec4<f32> {
 
     var explored: f32 = 0.0;
     if (fog_u.flags_pad.x > 0.5) {
-        let grid_uv = (in.world_px - fog_u.grid_origin_inv_size.xy) * fog_u.grid_origin_inv_size.zw;
+        let grid_uv = ((in.cam_origin - fog_u.grid_origin_inv_size.xy) + in.rel_px)
+            * fog_u.grid_origin_inv_size.zw;
         let in_bounds = grid_uv.x >= 0.0 && grid_uv.x <= 1.0 && grid_uv.y >= 0.0 && grid_uv.y <= 1.0;
         let sampled = textureSampleLevel(
             explored_tex,

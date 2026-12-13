@@ -278,6 +278,9 @@ impl RenderFeatureRegistry {
 
         let resolved = plan.resolve(caps)?;
         for (feat_name, is_optional, fallback_description, pass_names) in reconcile_features {
+            if pass_names.is_empty() && is_optional {
+                continue;
+            }
             let any_active = pass_names.iter().any(|pn| {
                 matches!(
                     resolved.statuses.get(pn),

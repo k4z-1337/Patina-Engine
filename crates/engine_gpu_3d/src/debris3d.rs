@@ -277,6 +277,14 @@ impl Chunk3Input3d {
         } else {
             [1.0, 1.0, 1.0]
         };
+        #[allow(clippy::cast_possible_truncation)]
+        let sx = (f64::from(hx) / f64::from(mhe)).clamp(0.01, 1.0e4) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let sy = (f64::from(hy) / f64::from(mhe)).clamp(0.01, 1.0e4) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let sz = (f64::from(hz) / f64::from(mhe)).clamp(0.01, 1.0e4) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let bound_r = (f64::from(mhe) * 3.0_f64.sqrt()).clamp(0.05, 1.0e4) as f32;
         Some(DebrisChunkInput3d {
             key: Some(self.key),
             class,
@@ -287,9 +295,9 @@ impl Chunk3Input3d {
                 self.position_world[2],
             ],
             rotation_quat: self.rotation,
-            scale: [hx / mhe, hy / mhe, hz / mhe],
+            scale: [sx, sy, sz],
             tint,
-            bounding_radius_local: mhe * 3.0_f32.sqrt(),
+            bounding_radius_local: bound_r,
         })
     }
 
@@ -751,6 +759,7 @@ pub struct DebrisBatchPool3d {
     shadow_instances: Vec<InstanceGpu3d>,
     accepted: Vec<AcceptedChunkMeta>,
     candidates: Vec<CandidateChunkMeta>,
+    seen_keys: Vec<PieceKey>,
     buckets: [DebrisDrawBucket3d; MAX_DEBRIS_BUCKETS_3D],
     steady_state_reallocations: u64,
 }
@@ -767,6 +776,7 @@ impl DebrisBatchPool3d {
             shadow_instances: Vec::with_capacity(cap),
             accepted: Vec::with_capacity(cap),
             candidates: Vec::with_capacity(cand_cap),
+            seen_keys: Vec::with_capacity(cand_cap),
             buckets: [DebrisDrawBucket3d::default(); MAX_DEBRIS_BUCKETS_3D],
             steady_state_reallocations: 0,
         }
@@ -917,6 +927,7 @@ impl DebrisBatchPool3d {
         self.shadow_instances.clear();
         self.accepted.clear();
         self.candidates.clear();
+        self.seen_keys.clear();
         for (idx, b) in self.buckets.iter_mut().enumerate() {
             *b = DebrisDrawBucket3d {
                 material_slot: u16::try_from(idx >> 1).unwrap_or(0),
@@ -960,7 +971,6 @@ impl DebrisBatchPool3d {
         // so cosmetic shards can NEVER evict structural gameplay pieces!
         let mut vis_counts = [0u32; MAX_DEBRIS_BUCKETS_3D];
         let mut shd_counts = [0u32; MAX_DEBRIS_BUCKETS_3D];
-        let mut struct_accepted_len = 0usize;
 
         for target_class in [DebrisClass3d::StructuralPiece, DebrisClass3d::SettledRubble] {
             let class_limit = match target_class {
@@ -978,17 +988,31 @@ impl DebrisBatchPool3d {
                     report.invalid_key_rejected = report.invalid_key_rejected.saturating_add(1);
                     continue;
                 };
-                if matches!(target_class, DebrisClass3d::SettledRubble)
-                    && self.accepted[..struct_accepted_len]
-                        .binary_search_by_key(&piece_key, |m| m.key.unwrap_or_default())
-                        .is_ok()
-                {
-                    report.duplicate_key_rejected = report.duplicate_key_rejected.saturating_add(1);
-                    continue;
-                }
                 let m_slot = usize::from(chunk.material_slot);
                 if m_slot >= mat_cap {
                     continue;
+                }
+                // Record & reject duplicate `PieceKey`s across BOTH `StructuralPiece` and
+                // `SettledRubble` BEFORE frustum culling or `max_structural_chunks` shedding so
+                // off-frustum or budget-shed authoritative structural pieces still prevent stale
+                // duplicate rubble with the same `PieceKey` from being drawn (`0` heap allocations).
+                if self.seen_keys.last().is_none_or(|&last| last < piece_key) {
+                    if self.seen_keys.len() < cand_cap {
+                        self.seen_keys.push(piece_key);
+                    }
+                } else {
+                    match self.seen_keys.binary_search(&piece_key) {
+                        Ok(_) => {
+                            report.duplicate_key_rejected =
+                                report.duplicate_key_rejected.saturating_add(1);
+                            continue;
+                        }
+                        Err(insert_pos) => {
+                            if self.seen_keys.len() < cand_cap {
+                                self.seen_keys.insert(insert_pos, piece_key);
+                            }
+                        }
+                    }
                 }
                 let Ok(input_idx) = u32::try_from(raw_idx) else {
                     continue;
@@ -1132,10 +1156,6 @@ impl DebrisBatchPool3d {
                 } else {
                     report.lod0_drawn = report.lod0_drawn.saturating_add(1);
                 }
-            }
-
-            if matches!(target_class, DebrisClass3d::StructuralPiece) {
-                struct_accepted_len = self.accepted.len();
             }
         }
 

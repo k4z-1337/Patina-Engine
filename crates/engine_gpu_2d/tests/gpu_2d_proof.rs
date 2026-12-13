@@ -19316,3 +19316,202 @@ fn fs_glass() -> @location(0) vec4<f32> {{
     look_passes.destroy(&mut gpu).unwrap();
     assert_eq!(gpu.resource_stats(), baseline);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn proof_s45_adr0011_2d_100km_forward_projection_pin_annotate_diff_and_zip_bundle() {
+    use engine_gpu::{
+        CaptureAnnotationSpec, CaptureBundleEntry, ClearColor, PinMarkerKind, TextureDesc,
+        TextureFormat, TextureUsage, encode_capture_bundle_zip,
+    };
+    use engine_gpu_2d::{
+        CaptureMode2d, ExtractedLighting2d, HAssumptionSource2d, LitSpriteInput2d, LookFrame2d,
+        LookPasses2d, LookSettings2d, PinSpace2d, ScalingMode2d, SceneCache2d, ViewportConfig2d,
+        ViewportLayout2d, project_world_aabb_to_window_2d, project_world_xyh_to_window_2d,
+        unproject_window_pin_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let baseline = gpu.resource_stats();
+
+    let vp_cfg = ViewportConfig2d {
+        internal_size_px: [64, 36],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [0, 0, 0, 255],
+        },
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&vp_cfg, [128, 72]); // exact 2x upscale
+
+    let mut look_passes = LookPasses2d::new();
+    let mut scene_cache = SceneCache2d::new();
+    let st = scene_cache
+        .acquire(
+            &mut gpu,
+            layout.scene_target_size_px(),
+            layout.scene_target_size_px(),
+            false,
+            false,
+        )
+        .unwrap();
+    let out_rt =
+        LookPasses2d::create_offscreen_output_target(&mut gpu, layout.surface_size_px, false)
+            .unwrap();
+
+    let hero_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s45_2d_hero".to_owned(),
+            width: 8,
+            height: 12,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(hero_tex, &[232, 92, 64, 255].repeat(8 * 12))
+        .unwrap();
+
+    let capture_at_base = |gpu: &mut GpuDevice, look_passes: &mut LookPasses2d, base_px: i64| {
+        #[allow(clippy::cast_precision_loss)]
+        let base_f64 = base_px as f64;
+        let hero_sp =
+            LitSpriteInput2d::ground_rgba(1, hero_tex, [8, 12], [base_f64 + 28.0, base_f64 + 12.0]);
+        let sprites = [hero_sp];
+        let target_origin = [base_px - 1, base_px - 1];
+        let sub_frac = [0.25_f32, 0.50_f32];
+        let rig = ExtractedLighting2d::default();
+        let settings = LookSettings2d::default();
+        let frame = LookFrame2d {
+            scene_target: st.color,
+            scene_target_size: st.size,
+            clear_scene: Some(ClearColor {
+                r: 0.08,
+                g: 0.11,
+                b: 0.16,
+                a: 1.0,
+            }),
+            output_target: out_rt,
+            output_format: TextureFormat::Rgba8Unorm,
+            layout: &layout,
+            base_viewport_scale: layout.scale,
+            target_origin_texels: target_origin,
+            sub_texel_frac: sub_frac,
+            art_zoom: 1,
+            settings: &settings,
+            reduced_motion_period: None,
+            grade_lut_a: None,
+            grade_lut_b: None,
+            fog_state: None,
+            fog_noise_texture: None,
+            globals_vec4: [0.0; 4],
+            lit_rig: &rig,
+            sprites: &sprites,
+            shadow_casters: &[],
+            oblique_meshes: &[],
+            particle_batches: &[],
+            post_lights: &[],
+            ui: None,
+        };
+        let (_st, img) = look_passes
+            .capture_frame_rgba8(gpu, &frame, None, None, CaptureMode2d::CleanCompositeWithUi)
+            .unwrap();
+        (img, target_origin, sub_frac)
+    };
+
+    let (img_origin, _, _) = capture_at_base(&mut gpu, &mut look_passes, 0);
+    let (img_100km, origin_100km, sub_100km) =
+        capture_at_base(&mut gpu, &mut look_passes, 100_000_000);
+
+    // 1. Exact 0-bit visual parity between `(0, 0)` and `+100 km` (`100,000,000 px`):
+    let diff = img_100km.diff_against(&img_origin, 0).unwrap();
+    assert_eq!(diff.exact_diff_pixels, 0);
+    assert!(diff.passed(0.0));
+
+    // 2. Forward `project_world_xyh_to_window_2d` <-> `unproject_window_pin_2d` `< 1e-9 px` round-trip at `+100 km`:
+    let hero_xyh = [100_000_032.375, 100_000_024.625, 6.0];
+    let win_px =
+        project_world_xyh_to_window_2d(hero_xyh, &layout, origin_100km, sub_100km, 1).unwrap();
+    let pin = unproject_window_pin_2d(win_px, &layout, origin_100km, sub_100km, 1, Some(6.0), None)
+        .unwrap();
+    assert_eq!(pin.space, PinSpace2d::World2d);
+    assert_eq!(pin.h_source, HAssumptionSource2d::PinDescriber);
+    for (c, (&got, &exp)) in pin.world_xyh.iter().zip(hero_xyh.iter()).enumerate() {
+        assert!(
+            (got - exp).abs() < 1.0e-9,
+            "2D +100km round-trip axis {c} drifted: got {got}, expected {exp}",
+        );
+    }
+
+    // 3. Project entity AABB + foot contact, render `frame_annotated.png`, verify untouched 3-px center gap, and export deterministic `.zip` bundle:
+    let hit_aabb = project_world_aabb_to_window_2d(
+        [100_000_028.0, 100_000_024.0],
+        [100_000_036.0, 100_000_024.0],
+        [0.0, 12.0],
+        &layout,
+        origin_100km,
+        sub_100km,
+        1,
+    )
+    .unwrap();
+    let foot_px = project_world_xyh_to_window_2d(
+        [100_000_032.0, 100_000_024.0, 0.0],
+        &layout,
+        origin_100km,
+        sub_100km,
+        1,
+    )
+    .unwrap();
+    let annotated = img_100km.annotate_pin(&CaptureAnnotationSpec {
+        kind: PinMarkerKind::Point,
+        anchor_px: win_px,
+        region_box_px: None,
+        hit_aabb_px: Some(hit_aabb),
+        foot_contact_px: Some(foot_px),
+        badge_text: "DBG-S45-2D | 100KM".to_owned(),
+    });
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (cx, cy) = (win_px[0].floor() as u32, win_px[1].floor() as u32);
+    assert_eq!(
+        annotated.pixel_rgba8(cx, cy),
+        img_100km.pixel_rgba8(cx, cy),
+        "3px center gap around pinned pixel must stay clean"
+    );
+    let ann_diff = annotated.diff_against(&img_100km, 0).unwrap();
+    assert!(
+        ann_diff.exact_diff_pixels > 40,
+        "annotation overlay must draw visible crosshair, AABB, foot marker, and badge"
+    );
+
+    let clean_png = img_100km.encode_png_rgba8().unwrap();
+    let ann_png = annotated.encode_png_rgba8().unwrap();
+    let bundle = encode_capture_bundle_zip(&[
+        CaptureBundleEntry {
+            filename: "frame_annotated.png",
+            bytes: &ann_png,
+        },
+        CaptureBundleEntry {
+            filename: "comment.json",
+            bytes: br#"{"id":"DBG-S45-2D","space":"world2d"}"#,
+        },
+        CaptureBundleEntry {
+            filename: "frame_clean.png",
+            bytes: &clean_png,
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        bundle.included_files,
+        vec!["comment.json", "frame_clean.png", "frame_annotated.png"]
+    );
+    assert_eq!(bundle.sha256.len(), 64);
+
+    gpu.destroy_texture(hero_tex).unwrap();
+    gpu.destroy_texture(out_rt).unwrap();
+    scene_cache.destroy(&mut gpu).unwrap();
+    look_passes.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+}

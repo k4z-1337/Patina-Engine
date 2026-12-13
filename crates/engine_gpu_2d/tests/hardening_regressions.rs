@@ -6588,3 +6588,417 @@ fn repro_s43_bug6_lighting_25d_100km_translation_invariance_and_zero_intensity_s
         "zero-intensity directional light must not hijack a shadow-map slot"
     );
 }
+
+#[test]
+fn repro_s45_bug3_unproject_window_pin_2d_matches_integer_scaled_ui_texel_centers_and_clip_rules() {
+    use engine_gpu_2d::{
+        ExtractedUi2d, PinSpace2d, UiQuad2d, UiTarget2d, ViewportConfig2d, ViewportLayout2d,
+        unproject_window_pin_2d,
+    };
+
+    let layout = ViewportLayout2d::compute(&ViewportConfig2d::default(), [1280, 720]);
+    let ui_target = UiTarget2d::from_scale([1280, 720], 4, u32::MAX); // S_ui = 4 -> 320x180 logical UI
+    let mut ui = ExtractedUi2d::default();
+
+    // 1. Quad 0 has non-finite `uv_rect`: `UiLayer2dPass` discards it (`clip_ui_quad_2d` returns `None`),
+    //    so it must NEVER intercept window pins!
+    ui.quads.push(UiQuad2d {
+        rect_px: [0.0, 0.0, 320.0, 180.0],
+        uv_rect: [f32::NAN, 0.0, 1.0, 1.0],
+        tint_rgba: [1.0, 1.0, 1.0, 1.0],
+        texture: None,
+        clip_rect_px: None,
+    });
+    // 2. Quad 1 has fractional `rect_px = [10.6, 10.0, 5.0, 5.0]`: logical UI texel `(10, 10)` has
+    //    rasterization center `(10.5, 10.5)` which is `< 10.6`, so `ui_canvas` texel `(10, 10)` is
+    //    transparent (`World2d`) across physical pixels `x = 40..44, y = 40..44` (including `x = 43.0`)!
+    ui.quads.push(UiQuad2d {
+        rect_px: [10.6, 10.0, 5.0, 5.0],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        tint_rgba: [1.0, 0.2, 0.2, 1.0],
+        texture: None,
+        clip_rect_px: None,
+    });
+    // 3. Quad 2 has fractional `rect_px = [20.4, 10.0, 5.0, 5.0]`: logical UI texel `(20, 10)` has
+    //    rasterization center `(20.5, 10.5) >= 20.4`, so `UI_COMPOSITE_2D_WGSL` paints solid UI across
+    //    the entire `4x4` physical pixel block `x = 80..84, y = 40..44` (including `x = 80.25`)!
+    ui.quads.push(UiQuad2d {
+        rect_px: [20.4, 10.0, 5.0, 5.0],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        tint_rgba: [0.2, 1.0, 0.2, 1.0],
+        texture: None,
+        clip_rect_px: None,
+    });
+
+    let miss = unproject_window_pin_2d(
+        [43.0, 42.0],
+        &layout,
+        [0, 0],
+        [0.0, 0.0],
+        1,
+        None,
+        Some((&ui_target, &ui)),
+    )
+    .unwrap();
+    assert_eq!(
+        miss.space,
+        PinSpace2d::World2d,
+        "uncovered UI logical texel (10,10) must fall through to World2d instead of hitting discarded/uncovered UI quad: {miss:?}"
+    );
+
+    let hit = unproject_window_pin_2d(
+        [80.25, 42.0],
+        &layout,
+        [0, 0],
+        [0.0, 0.0],
+        1,
+        None,
+        Some((&ui_target, &ui)),
+    )
+    .unwrap();
+    assert_eq!(
+        hit.space,
+        PinSpace2d::Ui,
+        "covered UI logical texel (20,10) block x=80..84 must resolve to PinSpace2d::Ui"
+    );
+    assert_eq!(hit.ui_quad_index, Some(2));
+}
+
+#[test]
+fn repro_s45_bug4_surface_cache2d_overlapping_spans_override_cleanly_and_oob_source_rect_falls_back()
+ {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        LitSpriteInput2d, MaterialBlend2d, MaterialDef, MaterialLibrary2d, MaterialParameter2d,
+        MaterialStage2d, MaterialUniformDef2d, ProxySpriteSource2d, SurfaceBinding2d,
+        SurfaceBudget2d, SurfaceCache2d, SurfaceSpan2d,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut mats = MaterialLibrary2d::new(&mut gpu).unwrap();
+    for (id, rgb) in [("mat_red", [1.0, 0.0, 0.0]), ("mat_blue", [0.0, 0.0, 1.0])] {
+        mats.register(
+            &mut gpu,
+            MaterialDef {
+                id: id.to_owned(),
+                shader: format!("materials/{id}.wgsl"),
+                stage: MaterialStage2d::Surface,
+                blend: MaterialBlend2d::Replace,
+                vertex_hook: false,
+                uniforms: vec![MaterialUniformDef2d {
+                    name: "tint".to_owned(),
+                    default: MaterialParameter2d::Vec4([rgb[0], rgb[1], rgb[2], 1.0]),
+                }],
+                textures: Vec::new(),
+            },
+            "fn material_fragment(_p: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {\n    let t = param_tint();\n    return vec4<f32>(base.rgb * t.rgb, base.a * t.a);\n}",
+            &[],
+        )
+        .unwrap();
+    }
+
+    let src_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s45_b4_src".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d_mip(src_tex, 0, &[255_u8; 4 * 4 * 4])
+        .unwrap();
+    let good_sprite = LitSpriteInput2d::ground_rgba(1, src_tex, [4, 4], [0.0, 0.0]);
+    let mut oob_rect_sprite = good_sprite.clone();
+    oob_rect_sprite.stable_id = 2;
+    oob_rect_sprite.source_rect = [2, 2, 4, 4]; // 2 + 4 = 6 > 4 (out of bounds!)
+
+    let mut cache_overlap = SurfaceCache2d::new(SurfaceBudget2d::default());
+    let mut cache_single = SurfaceCache2d::new(SurfaceBudget2d::default());
+    let mut out_ov = Vec::new();
+    let mut out_blue = Vec::new();
+
+    let mut enc = gpu.create_encoder("s45_b4_enc");
+    // Overlapping spans: [0..2] = mat_red (turns R=255, G=0, B=0), then [0..1] = mat_blue (must override
+    // sprite 0 to pure blue R=0, G=0, B=255 against `raw_sprites[0]`, NOT double-shade red*blue -> black [0,0,0]!)
+    // AND sprite 1 has OOB `source_rect = [2, 2, 4, 4]` which must fall back cleanly instead of aborting the frame!
+    let spans_overlap = [
+        SurfaceSpan2d {
+            sprite_range: [0, 2],
+            binding: SurfaceBinding2d::new("mat_red"),
+        },
+        SurfaceSpan2d {
+            sprite_range: [0, 1],
+            binding: SurfaceBinding2d::new("mat_blue"),
+        },
+    ];
+    let rep_ov = cache_overlap
+        .prepare_lit_sprites(
+            &mut gpu,
+            &mut enc,
+            &mut mats,
+            &[good_sprite.clone(), oob_rect_sprite],
+            &spans_overlap,
+            &mut out_ov,
+        )
+        .expect("OOB source_rect must fall back cleanly without aborting frame");
+    assert_eq!(
+        rep_ov.budget_fallbacks, 1,
+        "OOB source_rect sprite must increment budget_fallbacks"
+    );
+
+    cache_single
+        .prepare_lit_sprites(
+            &mut gpu,
+            &mut enc,
+            &mut mats,
+            &[good_sprite],
+            &[SurfaceSpan2d::single(0, SurfaceBinding2d::new("mat_blue"))],
+            &mut out_blue,
+        )
+        .unwrap();
+    gpu.try_submit(enc).unwrap();
+
+    let ProxySpriteSource2d::Rgba { texture: tex_ov } = out_ov[0].source else {
+        panic!("expected Rgba page texture");
+    };
+    let ProxySpriteSource2d::Rgba { texture: tex_bl } = out_blue[0].source else {
+        panic!("expected Rgba page texture");
+    };
+    let px_ov = gpu.readback_rgba8(tex_ov).unwrap();
+    let px_bl = gpu.readback_rgba8(tex_bl).unwrap();
+    assert_eq!(
+        px_ov,
+        px_bl,
+        "overlapping SurfaceSpan2d double-shaded mat_red * mat_blue (got {:?}) instead of overriding against raw_sprites[0] ({:?})",
+        &px_ov[0..4],
+        &px_bl[0..4]
+    );
+
+    cache_overlap.destroy(&mut gpu);
+    cache_single.destroy(&mut gpu);
+    mats.destroy(&mut gpu).unwrap();
+    gpu.destroy_texture(src_tex).unwrap();
+}
+
+#[test]
+fn repro_s45_bug5_skinned_mesh2d_100km_f64_local_deform_nan_fallback_and_dedup_autobind() {
+    use engine_gpu_2d::{Bone2d, BoneTransform2d, Layer2d, Rig2d, SkinnedMesh2d};
+
+    let rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "spine".to_owned(),
+                parent: None,
+                length_px: 12.0,
+                rest_local: BoneTransform2d::default(),
+            },
+            Bone2d {
+                name: "head".to_owned(),
+                parent: Some(0),
+                length_px: 10.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [12.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+        ],
+        attachments: Vec::new(),
+    };
+
+    // 1. Duplicate `bone_indices` `[0, 0, 0, 0, 1]` in `auto_bind_to_rig` must deduplicate so bone 1 is not starved!
+    let mut mesh = SkinnedMesh2d::from_grid(
+        "cape",
+        4,
+        2,
+        [0.0, -5.0],
+        [20.0, 10.0],
+        [0.0, 0.0, 1.0, 1.0],
+        None,
+        Layer2d::ACTORS,
+    );
+    mesh.auto_bind_to_rig(&rig, &[0, 0, 0, 0, 1], 4.0);
+    assert!(
+        mesh.vertices.iter().any(|v| {
+            v.bone_indices
+                .iter()
+                .zip(v.bone_weights.iter())
+                .any(|(&bi, &bw)| bi == 1 && bw > 0.05)
+        }),
+        "duplicate bone_indices starved bone 1 out of top-4 weights"
+    );
+
+    // 2. `+100 km` (`1.0e8 px`, where 1 f32 ULP = 8.0 px): `deform` must evaluate bone skinning in
+    //    rig-local `f64` before adding `root_pos_px` once, so 5 px grid columns never suffer triple
+    //    `f32` bone-origin + matrix quantization (`<= 4.01 px` half-ULP final rounding, vs `> 6.5 px` today)!
+    let poses = vec![
+        BoneTransform2d {
+            pos_px: [0.0, 0.0],
+            rotation_rad: 0.35,
+            scale: [1.0, 1.0],
+        },
+        BoneTransform2d {
+            pos_px: [12.0, 0.0],
+            rotation_rad: -0.25,
+            scale: [1.0, 1.0],
+        },
+    ];
+    let origin_draw = mesh.deform(&rig, &poses, [0.0, 0.0], false, None, 0.0);
+    let far_root = [1.0e8_f32, 1.0e8_f32];
+    let far_draw = mesh.deform(&rig, &poses, far_root, false, None, 0.0);
+    for (v0, vf) in origin_draw.vertices.iter().zip(far_draw.vertices.iter()) {
+        let rel_x = f64::from(vf.pos_px[0]) - f64::from(far_root[0]);
+        let rel_y = f64::from(vf.pos_px[1]) - f64::from(far_root[1]);
+        assert!(
+            (rel_x - f64::from(v0.pos_px[0])).abs() <= 4.01
+                && (rel_y - f64::from(v0.pos_px[1])).abs() <= 4.01,
+            "+100km deform suffered multi-stage f32 quantization: origin={:?}, far_rel=({rel_x}, {rel_y})",
+            v0.pos_px
+        );
+    }
+
+    // 3. Non-finite `inverse_bind_poses` must fall back to `clean_root + bind_pos` instead of `(0, 0)`!
+    let mut nan_mesh = mesh.clone();
+    nan_mesh.inverse_bind_poses = vec![[f32::NAN; 6], [f32::NAN; 6]];
+    let nan_draw = nan_mesh.deform(&rig, &poses, [500.0, 300.0], false, None, 0.0);
+    assert!(
+        nan_draw.vertices.iter().all(|v| v.pos_px[0] >= 490.0),
+        "NaN inverse_bind_poses teleported vertices to (0, 0) instead of fallback_pos around [500, 300]: {:?}",
+        nan_draw.vertices[0].pos_px
+    );
+}
+
+#[test]
+fn repro_s45_bug6_fow_weather_water_and_distortion_2d_preserve_subpixel_precision_at_100km() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{
+        Camera2d, FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, Layer2d, Renderer2d,
+        Renderer2dConfig, Sprite2d, Water2dRegion, Weather2dSettings,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let white_slot = renderer
+        .register_rgba8_texture(&mut gpu, "s45_b6_white", 4, 4, &[255_u8; 4 * 4 * 4])
+        .unwrap();
+
+    let render_at = |renderer: &mut Renderer2d, gpu: &mut GpuDevice, base: f32| -> Vec<u8> {
+        let cam = Camera2d {
+            center: [base + 32.0, base + 32.0],
+            viewport_px: [64, 64],
+            snap_to_texels: true,
+        };
+        let mut bg = Sprite2d::new(white_slot, [base, base], [64.0, 64.0]);
+        bg.layer = Layer2d::GROUND;
+        bg.tint = [0.9, 0.85, 0.75, 1.0];
+
+        // 16x16 FoW explored grid centered directly on `[base, base]..[base+64, base+64]` (`cell_size = 4.0`):
+        let mut grid = FogOfWarGrid2d::new(16, 16, [base, base], 4.0);
+        grid.reveal_circle([base + 32.0, base + 32.0], 20.0);
+        let fow = FogOfWar2dPass {
+            settings: FogOfWar2dSettings {
+                enabled: true,
+                unexplored_color: [0.02, 0.02, 0.04],
+                unexplored_opacity: 1.0,
+                explored_tint: [1.0, 1.0, 1.0],
+                explored_brightness: 1.0,
+                explored_desaturation: 0.0,
+            },
+            polygons: &[],
+            explored_grid: Some(&grid),
+        };
+
+        let mut water = Water2dRegion::new([base + 8.0, base + 40.0], [18.0, 18.0], 0.0);
+        water.wave_amplitude_px = 0.0;
+        water.refraction_px = 0.0;
+        water.foam_thickness_px = 0.0;
+
+        let (tex, _) = renderer
+            .render_scene_2d_with_atmosphere(
+                gpu,
+                &cam,
+                &[bg],
+                &[],
+                &[],
+                &[],
+                &[water],
+                &[],
+                None,
+                None,
+                Some(&fow),
+                None,
+            )
+            .unwrap();
+        gpu.readback_rgba8(tex).unwrap()
+    };
+
+    // 1. FoW + Water2d translation invariance at `+100 km` (`100_000_000.0`, exact multiple of 8.0):
+    let px_origin = render_at(&mut renderer, &mut gpu, 0.0);
+    let px_100km = render_at(&mut renderer, &mut gpu, 100_000_000.0);
+    let max_diff = px_origin
+        .iter()
+        .zip(px_100km.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "FoW + Water2d at +100km diverged from origin due to WGSL f32 world-pos cancellation (max_channel_diff={max_diff})"
+    );
+
+    // 2. `Weather2dSettings::rain_storm` at `+100 km` must NOT quantize every 8 horizontal pixels into identical blocks!
+    let cam_far = Camera2d {
+        center: [100_000_032.0, 100_000_032.0],
+        viewport_px: [64, 64],
+        snap_to_texels: true,
+    };
+    let mut dark_bg = Sprite2d::new(white_slot, [100_000_000.0, 100_000_000.0], [64.0, 64.0]);
+    dark_bg.tint = [0.05, 0.05, 0.08, 1.0];
+    let rain = Weather2dSettings::rain_storm(0.25);
+    let (w_tex, _) = renderer
+        .render_scene_2d_with_atmosphere(
+            &mut gpu,
+            &cam_far,
+            &[dark_bg],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(&rain),
+        )
+        .unwrap();
+    let w_px = gpu.readback_rgba8(w_tex).unwrap();
+    let mut sub_block_variations = 0_u32;
+    for y in 0..64_usize {
+        let p6 = &w_px[(y * 64 + 6) * 4..(y * 64 + 6) * 4 + 3];
+        let p9 = &w_px[(y * 64 + 9) * 4..(y * 64 + 9) * 4 + 3];
+        if p6 != p9 {
+            sub_block_variations += 1;
+        }
+    }
+    assert!(
+        sub_block_variations >= 8,
+        "Weather2d rainstorm at +100km quantized x=6 and x=9 into identical 8px macro-blocks on {}/64 rows",
+        64 - sub_block_variations
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+}

@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::device::{FrameEncoder, GpuDevice};
 use crate::error::GpuError;
 use crate::handle::TextureHandle;
@@ -676,6 +678,13 @@ impl CaptureRing {
                 ),
             });
         }
+        if tag.size[0] > MAX_CAPTURE_IMAGE_DIM || tag.size[1] > MAX_CAPTURE_IMAGE_DIM {
+            return Err(GpuError::SizeOutOfBounds {
+                label: "CaptureFrameTag.size".to_owned(),
+                requested: u64::from(tag.size[0].max(tag.size[1])),
+                limit: u64::from(MAX_CAPTURE_IMAGE_DIM),
+            });
+        }
         let end_x = tag.origin[0]
             .checked_add(tag.size[0])
             .ok_or(GpuError::ArithmeticOverflow {
@@ -919,13 +928,926 @@ impl CaptureRing {
         self.drain_with_poll_mode(gpu, true)
     }
 
-    /// Destroys all lazy GPU staging buffers owned by this ring and resets every slot to `Free`.
+    /// Destroys all lazy GPU staging buffers owned by this ring, clears any frozen state, and
+    /// resets every slot to `Free`.
     pub fn destroy(&mut self, _gpu: &mut GpuDevice) {
         for slot in &mut self.slots {
             slot.reset_buffer();
         }
         self.next_cursor = 0;
+        self.frozen = false;
     }
+}
+
+/// Allow-listed file names permitted inside an `ADR-0011` deterministic `.zip` capture bundle
+/// (`origin/main:engine_debug::debug_pins::zip_export` parity).
+pub const ALLOWED_CAPTURE_BUNDLE_FILENAMES: &[&str] = &[
+    "comment.json",
+    "frame_clean.png",
+    "frame_annotated.png",
+    "frame_diff.png",
+    "session_journal.jsonl",
+    "starting_save_redacted.json",
+    "clip_30s.mp4",
+];
+
+/// Fixed-width `u64` maximum uncompressed payload cap (`128 MiB`) for [`encode_capture_bundle_zip`].
+pub const MAX_CAPTURE_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Fixed-width pointer-width-clean visual regression metrics comparing two [`CapturedImageRgba8`] frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageDiffReport {
+    /// Compared frame width in texels (`>= 1`).
+    pub width: u32,
+    /// Compared frame height in texels (`>= 1`).
+    pub height: u32,
+    /// Total pixel count `width * height` (`u64`, never `usize`).
+    pub total_pixels: u64,
+    /// Per-channel byte tolerance `0..=255` used for `exceeding_tolerance_pixels` and `dirty_rect_px`.
+    pub tolerance_rgba8: u8,
+    /// Count of pixels where any channel differs (`max_c |got[c] - baseline[c]| > 0`).
+    pub exact_diff_pixels: u64,
+    /// Count of pixels where `max_c |got[c] - baseline[c]| > tolerance_rgba8`.
+    pub exceeding_tolerance_pixels: u64,
+    /// Fraction of pixels exceeding `tolerance_rgba8` (`0.0..=1.0`).
+    pub exceeding_fraction: f64,
+    /// Global `L_inf` channel delta across the entire frame (`0..=255`).
+    pub max_channel_abs_diff: u8,
+    /// Per-channel `[R, G, B, A]` maximum absolute byte delta (`0..=255`).
+    pub per_channel_max_abs_diff: [u8; 4],
+    /// Normalized mean absolute error across `4 * total_pixels` channels (`0.0..=1.0`).
+    pub mean_abs_error_norm: f64,
+    /// Normalized root-mean-square error across `4 * total_pixels` channels (`0.0..=1.0`).
+    pub rmse_norm: f64,
+    /// Peak Signal-to-Noise Ratio in dB (`f64::INFINITY` on exact 0-bit match).
+    pub psnr_db: f64,
+    /// First row-major `[x, y]` coordinate achieving `max_channel_abs_diff` (`None` when `max_channel_abs_diff == 0`).
+    pub worst_pixel_xy: Option<[u32; 2]>,
+    /// `[R, G, B, A]` of `self` (`got`) at `worst_pixel_xy` (`[0; 4]` when `worst_pixel_xy.is_none()`).
+    pub worst_got_rgba8: [u8; 4],
+    /// `[R, G, B, A]` of `baseline` at `worst_pixel_xy` (`[0; 4]` when `worst_pixel_xy.is_none()`).
+    pub worst_baseline_rgba8: [u8; 4],
+    /// Tight `[x, y, width, height]` bounding rectangle enclosing all pixels exceeding `tolerance_rgba8`.
+    pub dirty_rect_px: Option<[u32; 4]>,
+}
+
+impl ImageDiffReport {
+    /// Returns `true` when `exceeding_tolerance_pixels == 0` or `exceeding_fraction <= max_exceeding_fraction`
+    /// (treating non-finite or negative `max_exceeding_fraction` as `0.0`).
+    #[must_use]
+    pub fn passed(&self, max_exceeding_fraction: f64) -> bool {
+        let cap = if max_exceeding_fraction.is_finite() {
+            max_exceeding_fraction.max(0.0)
+        } else {
+            0.0
+        };
+        self.exceeding_tolerance_pixels == 0 || self.exceeding_fraction <= cap
+    }
+}
+
+/// Visual pin marker shape drawn onto `frame_annotated.png` by [`CapturedImageRgba8::annotate_pin`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMarkerKind {
+    /// 4-arm crosshair centered on `anchor_px` with an untouched 3-px center inspection gap.
+    #[default]
+    Point,
+    /// Rectangular region selection box using `region_box_px`.
+    RegionBox,
+}
+
+/// Pure-Rust `ADR-0011` `S1` frame annotation descriptor transforming `frame_clean` into `frame_annotated`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureAnnotationSpec {
+    /// Primary pin marker style (`Point` crosshair or `RegionBox` rectangle).
+    pub kind: PinMarkerKind,
+    /// Anchor viewport pixel `[x, y]` (`f64`; non-finite coordinates safely skip the crosshair).
+    pub anchor_px: [f64; 2],
+    /// Optional `[[min_x, min_y], [max_x, max_y]]` region rectangle for [`PinMarkerKind::RegionBox`].
+    pub region_box_px: Option<[[f64; 2]; 2]>,
+    /// Optional `[min_x, min_y, max_x, max_y]` projected screen AABB of the hit sprite/mesh (`2 px` emerald + `1 px` dark halo).
+    pub hit_aabb_px: Option<[f64; 4]>,
+    /// Optional `[x, y]` projected 2D/2.5D foot-contact marker (`FOOT_GOLD`).
+    pub foot_contact_px: Option<[f64; 2]>,
+    /// Compact ASCII badge pill label (rendered with built-in `5×7` bitmap font, clamped inside viewport margins).
+    pub badge_text: String,
+}
+
+/// Borrowed file entry passed to [`encode_capture_bundle_zip`].
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureBundleEntry<'a> {
+    /// Allow-listed file name (must match an entry in [`ALLOWED_CAPTURE_BUNDLE_FILENAMES`]).
+    pub filename: &'a str,
+    /// Raw file bytes.
+    pub bytes: &'a [u8],
+}
+
+/// Verified deterministic PKZIP bundle produced by [`encode_capture_bundle_zip`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureZipBundle {
+    /// Included file names in canonical [`ALLOWED_CAPTURE_BUNDLE_FILENAMES`] archive order.
+    pub included_files: Vec<String>,
+    /// Standards-compliant PKZIP (`STORED` method 0) archive bytes (identical on 64-bit native and `wasm32`).
+    pub zip_bytes: Vec<u8>,
+    /// Fixed-width `u64` byte length of `zip_bytes`.
+    pub total_bytes: u64,
+    /// Lowercase SHA-256 hex digest of `zip_bytes`.
+    pub sha256: String,
+}
+
+fn crc32_ieee_bytes(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+        '1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        '2' => [0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f],
+        '3' => [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+        '4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+        '5' => [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+        '6' => [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+        '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+        '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+        'D' => [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c],
+        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
+        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '[' => [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
+        ']' => [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+        '#' => [0x0a, 0x1f, 0x0a, 0x0a, 0x1f, 0x0a, 0x00],
+        '=' => [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
+        _ => [0x0e, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+    }
+}
+
+fn blend_rgba8_pixel(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i64,
+    y: i64,
+    src: [u8; 4],
+    protected_gap: Option<(i64, i64, i64)>,
+) {
+    if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
+        return;
+    }
+    if let Some((gx, gy, r)) = protected_gap
+        && (x - gx).abs() <= r
+        && (y - gy).abs() <= r
+    {
+        return;
+    }
+    let Ok(xu) = u64::try_from(x) else {
+        return;
+    };
+    let Ok(yu) = u64::try_from(y) else {
+        return;
+    };
+    let idx_u64 = (yu * u64::from(width) + xu) * 4;
+    let Ok(idx) = usize::try_from(idx_u64) else {
+        return;
+    };
+    let Some(dst) = buf.get_mut(idx..idx.saturating_add(4)) else {
+        return;
+    };
+    let a = u32::from(src[3]);
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let inv_a = 255 - a;
+    for c in 0..3 {
+        let blended = (u32::from(src[c]) * a + u32::from(dst[c]) * inv_a + 127) / 255;
+        dst[c] = u8::try_from(blended.min(255)).unwrap_or(255);
+    }
+    let out_a = a + (u32::from(dst[3]) * inv_a + 127) / 255;
+    dst[3] = u8::try_from(out_a.min(255)).unwrap_or(255);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rect_outline_rgba8(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    thickness: i64,
+    color: [u8; 4],
+    protected_gap: Option<(i64, i64, i64)>,
+) {
+    if x1 < x0 || y1 < y0 || thickness <= 0 {
+        return;
+    }
+    let lo_x = x0.max(-thickness);
+    let hi_x = x1.min(i64::from(width) + thickness);
+    let lo_y = y0.max(-thickness);
+    let hi_y = y1.min(i64::from(height) + thickness);
+    for t in 0..thickness {
+        let yt = y0 + t;
+        let yb = y1 - t;
+        for x in lo_x..=hi_x {
+            blend_rgba8_pixel(buf, width, height, x, yt, color, protected_gap);
+            if yb != yt {
+                blend_rgba8_pixel(buf, width, height, x, yb, color, protected_gap);
+            }
+        }
+        let xl = x0 + t;
+        let xr = x1 - t;
+        for y in (lo_y + t + 1)..=(hi_y - t - 1) {
+            blend_rgba8_pixel(buf, width, height, xl, y, color, protected_gap);
+            if xr != xl {
+                blend_rgba8_pixel(buf, width, height, xr, y, color, protected_gap);
+            }
+        }
+    }
+}
+
+impl CapturedImageRgba8 {
+    /// Compares `self` (`got`) against `baseline` with per-channel tolerance `tolerance_rgba8`
+    /// (`0..=255`), returning fixed-width pointer-width-clean [`ImageDiffReport`] metrics.
+    pub fn diff_against(
+        &self,
+        baseline: &Self,
+        tolerance_rgba8: u8,
+    ) -> Result<ImageDiffReport, GpuError> {
+        let _ = validate_rgba8_dimensions_and_len(self.width, self.height, self.rgba8.len())?;
+        let _ = validate_rgba8_dimensions_and_len(
+            baseline.width,
+            baseline.height,
+            baseline.rgba8.len(),
+        )?;
+        if self.width != baseline.width || self.height != baseline.height {
+            return Err(GpuError::InvalidDescriptor {
+                field: "CapturedImageRgba8.dimensions",
+                detail: format!(
+                    "diff_against dimension mismatch: got {}x{}, baseline {}x{}",
+                    self.width, self.height, baseline.width, baseline.height
+                ),
+            });
+        }
+
+        let total_pixels = u64::from(self.width) * u64::from(self.height);
+        let mut exact_diff_pixels = 0_u64;
+        let mut exceeding_tolerance_pixels = 0_u64;
+        let mut max_channel_abs_diff = 0_u8;
+        let mut per_channel_max_abs_diff = [0_u8; 4];
+        let mut abs_sum_u64 = 0_u64;
+        let mut sq_sum_u64 = 0_u64;
+        let mut worst_pixel_xy: Option<[u32; 2]> = None;
+        let mut worst_got_rgba8 = [0_u8; 4];
+        let mut worst_baseline_rgba8 = [0_u8; 4];
+        let mut dirty_bounds: Option<[u32; 4]> = None;
+
+        let got_chunks = self.rgba8.as_chunks::<4>().0;
+        let base_chunks = baseline.rgba8.as_chunks::<4>().0;
+        let w_u64 = u64::from(self.width);
+
+        for (idx, (&g, &b)) in got_chunks.iter().zip(base_chunks.iter()).enumerate() {
+            let d0 = g[0].abs_diff(b[0]);
+            let d1 = g[1].abs_diff(b[1]);
+            let d2 = g[2].abs_diff(b[2]);
+            let d3 = g[3].abs_diff(b[3]);
+            per_channel_max_abs_diff[0] = per_channel_max_abs_diff[0].max(d0);
+            per_channel_max_abs_diff[1] = per_channel_max_abs_diff[1].max(d1);
+            per_channel_max_abs_diff[2] = per_channel_max_abs_diff[2].max(d2);
+            per_channel_max_abs_diff[3] = per_channel_max_abs_diff[3].max(d3);
+
+            let u0 = u64::from(d0);
+            let u1 = u64::from(d1);
+            let u2 = u64::from(d2);
+            let u3 = u64::from(d3);
+            abs_sum_u64 += u0 + u1 + u2 + u3;
+            sq_sum_u64 += u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3;
+
+            let px_max = d0.max(d1).max(d2).max(d3);
+            if px_max > 0 {
+                exact_diff_pixels += 1;
+                let idx_u64 = u64::try_from(idx).unwrap_or(0);
+                let px_x = u32::try_from(idx_u64 % w_u64).unwrap_or(0);
+                let px_y = u32::try_from(idx_u64 / w_u64).unwrap_or(0);
+                if px_max > max_channel_abs_diff {
+                    max_channel_abs_diff = px_max;
+                    worst_pixel_xy = Some([px_x, px_y]);
+                    worst_got_rgba8 = g;
+                    worst_baseline_rgba8 = b;
+                }
+                if px_max > tolerance_rgba8 {
+                    exceeding_tolerance_pixels += 1;
+                    dirty_bounds = Some(match dirty_bounds {
+                        None => [px_x, px_y, px_x, px_y],
+                        Some([min_x, min_y, max_x, max_y]) => [
+                            min_x.min(px_x),
+                            min_y.min(px_y),
+                            max_x.max(px_x),
+                            max_y.max(px_y),
+                        ],
+                    });
+                }
+            }
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let total_px_f64 = total_pixels as f64;
+        let channels_f64 = total_px_f64 * 4.0;
+        #[allow(clippy::cast_precision_loss)]
+        let exceeding_fraction = (exceeding_tolerance_pixels as f64) / total_px_f64;
+        #[allow(clippy::cast_precision_loss)]
+        let mean_abs_error_norm = (abs_sum_u64 as f64) / (channels_f64 * 255.0);
+        #[allow(clippy::cast_precision_loss)]
+        let rmse_norm = ((sq_sum_u64 as f64) / channels_f64).sqrt() / 255.0;
+        let psnr_db = if sq_sum_u64 == 0 {
+            f64::INFINITY
+        } else {
+            -20.0 * rmse_norm.log10()
+        };
+        let dirty_rect_px = dirty_bounds.map(|[min_x, min_y, max_x, max_y]| {
+            [min_x, min_y, max_x - min_x + 1, max_y - min_y + 1]
+        });
+
+        Ok(ImageDiffReport {
+            width: self.width,
+            height: self.height,
+            total_pixels,
+            tolerance_rgba8,
+            exact_diff_pixels,
+            exceeding_tolerance_pixels,
+            exceeding_fraction,
+            max_channel_abs_diff,
+            per_channel_max_abs_diff,
+            mean_abs_error_norm,
+            rmse_norm,
+            psnr_db,
+            worst_pixel_xy,
+            worst_got_rgba8,
+            worst_baseline_rgba8,
+            dirty_rect_px,
+        })
+    }
+
+    /// Generates a false-color diagnostic diff heatmap comparing `self` against `baseline`:
+    /// - Exact 0-delta pixels: dimmed `35%` Rec.709 grayscale context (`alpha = 255`)
+    /// - Sub-tolerance pixels (`1..=tolerance_rgba8`): warm amber `[255, 196, 64, 255]`
+    /// - Failing pixels (`> tolerance_rgba8`): intensity-ramped coral-magenta `[255, 32..96, 128, 255]`
+    pub fn diff_heatmap(&self, baseline: &Self, tolerance_rgba8: u8) -> Result<Self, GpuError> {
+        let _ = validate_rgba8_dimensions_and_len(self.width, self.height, self.rgba8.len())?;
+        let _ = validate_rgba8_dimensions_and_len(
+            baseline.width,
+            baseline.height,
+            baseline.rgba8.len(),
+        )?;
+        if self.width != baseline.width || self.height != baseline.height {
+            return Err(GpuError::InvalidDescriptor {
+                field: "CapturedImageRgba8.dimensions",
+                detail: format!(
+                    "diff_heatmap dimension mismatch: got {}x{}, baseline {}x{}",
+                    self.width, self.height, baseline.width, baseline.height
+                ),
+            });
+        }
+
+        let mut out = Vec::with_capacity(self.rgba8.len());
+        let got_chunks = self.rgba8.as_chunks::<4>().0;
+        let base_chunks = baseline.rgba8.as_chunks::<4>().0;
+        for (&g, &b) in got_chunks.iter().zip(base_chunks.iter()) {
+            let px_max = g[0]
+                .abs_diff(b[0])
+                .max(g[1].abs_diff(b[1]))
+                .max(g[2].abs_diff(b[2]))
+                .max(g[3].abs_diff(b[3]));
+            if px_max == 0 {
+                let lum_u32 = (77 * u32::from(b[0]) + 150 * u32::from(b[1]) + 29 * u32::from(b[2]))
+                    * 35
+                    / 25_600;
+                let lum = u8::try_from(lum_u32.min(255)).unwrap_or(255);
+                out.extend_from_slice(&[lum, lum, lum, 255]);
+            } else if px_max <= tolerance_rgba8 {
+                out.extend_from_slice(&[255, 196, 64, 255]);
+            } else {
+                let g_ramp = 32 + u8::try_from(u32::from(px_max) * 64 / 255).unwrap_or(64);
+                out.extend_from_slice(&[255, g_ramp, 128, 255]);
+            }
+        }
+        Self::new(self.width, self.height, out)
+    }
+
+    /// Renders an `ADR-0011` `S1` visual pin annotation overlay onto a cloned copy of `self`
+    /// (`frame_clean` -> `frame_annotated`) without mutating `self`.
+    ///
+    /// When `spec.kind == PinMarkerKind::Point`, preserves an untouched `3 px` radius inspection
+    /// gap around the pinned pixel `(cx, cy)` so the underlying clean texel remains directly readable.
+    #[must_use]
+    pub fn annotate_pin(&self, spec: &CaptureAnnotationSpec) -> Self {
+        let mut out = self.clone();
+        if out.width == 0 || out.height == 0 || out.rgba8.len() < 4 {
+            return out;
+        }
+        let clamp_coord = |v: f64| -> Option<i64> {
+            if !v.is_finite() {
+                return None;
+            }
+            let c = v.floor().clamp(-1.0e9, 1.0e9);
+            #[allow(clippy::cast_possible_truncation)]
+            Some(c as i64)
+        };
+
+        let anchor_ipx = match (
+            clamp_coord(spec.anchor_px[0]),
+            clamp_coord(spec.anchor_px[1]),
+        ) {
+            (Some(cx), Some(cy)) => Some((cx, cy)),
+            _ => None,
+        };
+        let point_gap = match (spec.kind, anchor_ipx) {
+            (PinMarkerKind::Point, Some((cx, cy))) => Some((cx, cy, 3_i64)),
+            _ => None,
+        };
+
+        // 1. Optional hit entity/mesh projected screen AABB (`2 px` emerald + `1 px` dark halo).
+        if let Some([ax0, ay0, ax1, ay1]) = spec.hit_aabb_px
+            && let (Some(rx0), Some(ry0), Some(rx1), Some(ry1)) = (
+                clamp_coord(ax0),
+                clamp_coord(ay0),
+                clamp_coord(ax1),
+                clamp_coord(ay1),
+            )
+            && rx1 >= rx0
+            && ry1 >= ry0
+        {
+            draw_rect_outline_rgba8(
+                &mut out.rgba8,
+                out.width,
+                out.height,
+                rx0 - 1,
+                ry0 - 1,
+                rx1 + 1,
+                ry1 + 1,
+                1,
+                [12, 16, 22, 210],
+                point_gap,
+            );
+            draw_rect_outline_rgba8(
+                &mut out.rgba8,
+                out.width,
+                out.height,
+                rx0,
+                ry0,
+                rx1,
+                ry1,
+                2,
+                [48, 228, 136, 255],
+                point_gap,
+            );
+        }
+
+        // 2. Optional 2D/2.5D foot-contact diamond marker (`FOOT_GOLD`).
+        if let Some([fx, fy]) = spec.foot_contact_px
+            && let (Some(fcx), Some(fcy)) = (clamp_coord(fx), clamp_coord(fy))
+        {
+            for dy in -4_i64..=4 {
+                for dx in -4_i64..=4 {
+                    let manhattan = dx.abs() + dy.abs();
+                    if manhattan == 4 {
+                        blend_rgba8_pixel(
+                            &mut out.rgba8,
+                            out.width,
+                            out.height,
+                            fcx + dx,
+                            fcy + dy,
+                            [16, 16, 20, 220],
+                            point_gap,
+                        );
+                    } else if manhattan <= 3 {
+                        blend_rgba8_pixel(
+                            &mut out.rgba8,
+                            out.width,
+                            out.height,
+                            fcx + dx,
+                            fcy + dy,
+                            [255, 212, 96, 255],
+                            point_gap,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Primary pin marker (`RegionBox` or `Point` crosshair with untouched 3-px center gap).
+        match spec.kind {
+            PinMarkerKind::RegionBox => {
+                if let Some([[bx0, by0], [bx1, by1]]) = spec.region_box_px
+                    && let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                        clamp_coord(bx0),
+                        clamp_coord(by0),
+                        clamp_coord(bx1),
+                        clamp_coord(by1),
+                    )
+                {
+                    let (lx0, lx1) = (x0.min(x1), x0.max(x1));
+                    let (ly0, ly1) = (y0.min(y1), y0.max(y1));
+                    draw_rect_outline_rgba8(
+                        &mut out.rgba8,
+                        out.width,
+                        out.height,
+                        lx0 - 1,
+                        ly0 - 1,
+                        lx1 + 1,
+                        ly1 + 1,
+                        1,
+                        [12, 14, 20, 225],
+                        None,
+                    );
+                    draw_rect_outline_rgba8(
+                        &mut out.rgba8,
+                        out.width,
+                        out.height,
+                        lx0,
+                        ly0,
+                        lx1,
+                        ly1,
+                        2,
+                        [255, 92, 64, 255],
+                        None,
+                    );
+                }
+            }
+            PinMarkerKind::Point => {
+                if let Some((cx, cy)) = anchor_ipx {
+                    let halo = [12, 14, 20, 225];
+                    let core = [255, 92, 64, 255];
+                    for d in 4_i64..=12 {
+                        for &(dx, dy) in &[(-d, 0), (d, 0), (0, -d), (0, d)] {
+                            for oy in -1_i64..=1 {
+                                for ox in -1_i64..=1 {
+                                    if ox != 0 || oy != 0 {
+                                        blend_rgba8_pixel(
+                                            &mut out.rgba8,
+                                            out.width,
+                                            out.height,
+                                            cx + dx + ox,
+                                            cy + dy + oy,
+                                            halo,
+                                            point_gap,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for d in 4_i64..=11 {
+                        for &(dx, dy) in &[(-d, 0), (d, 0), (0, -d), (0, d)] {
+                            blend_rgba8_pixel(
+                                &mut out.rgba8,
+                                out.width,
+                                out.height,
+                                cx + dx,
+                                cy + dy,
+                                core,
+                                point_gap,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Built-in 5x7 ASCII badge pill clamped inside viewport margins (`1x` < 600 px, `2x` >= 600 px).
+        let trimmed = spec.badge_text.trim();
+        if !trimmed.is_empty() && out.width >= 12 && out.height >= 12 {
+            let chars: Vec<char> = trimmed.chars().take(64).collect();
+            let n_chars = i64::try_from(chars.len()).unwrap_or(0);
+            if n_chars > 0 {
+                let s: i64 = if out.height >= 600 { 2 } else { 1 };
+                let pad_x = 4 * s;
+                let pad_y = 3 * s;
+                let pill_w = pad_x * 2 + n_chars * (6 * s) - s;
+                let pill_h = pad_y * 2 + 7 * s;
+                let w_i64 = i64::from(out.width);
+                let h_i64 = i64::from(out.height);
+                let margin = 4_i64.min(w_i64 / 4).min(h_i64 / 4);
+
+                let (raw_px, raw_py) = if let Some((cx, cy)) = anchor_ipx {
+                    let above_y = cy - pill_h - 8 * s;
+                    let py = if above_y >= margin {
+                        above_y
+                    } else {
+                        cy + 8 * s
+                    };
+                    (cx + 8 * s, py)
+                } else {
+                    (margin, margin)
+                };
+                let max_px = (w_i64 - margin - pill_w).max(margin);
+                let max_py = (h_i64 - margin - pill_h).max(margin);
+                let pill_x = raw_px.clamp(margin, max_px);
+                let mut pill_y = raw_py.clamp(margin, max_py);
+                if let Some((cx, cy, r)) = point_gap
+                    && cx >= pill_x - r
+                    && cx < pill_x + pill_w + r
+                    && cy >= pill_y - r
+                    && cy < pill_y + pill_h + r
+                {
+                    let alt_below = (cy + r + 3).min(max_py);
+                    let alt_above = (cy - r - pill_h - 2).max(margin);
+                    pill_y = if cy < h_i64 / 2 { alt_below } else { alt_above };
+                }
+
+                let clip_w = pill_w.min(w_i64 - pill_x);
+                let clip_h = pill_h.min(h_i64 - pill_y);
+                if clip_w > 2 && clip_h > 2 {
+                    for yy in pill_y..(pill_y + clip_h) {
+                        for xx in pill_x..(pill_x + clip_w) {
+                            blend_rgba8_pixel(
+                                &mut out.rgba8,
+                                out.width,
+                                out.height,
+                                xx,
+                                yy,
+                                [14, 18, 26, 218],
+                                point_gap,
+                            );
+                        }
+                    }
+                    draw_rect_outline_rgba8(
+                        &mut out.rgba8,
+                        out.width,
+                        out.height,
+                        pill_x,
+                        pill_y,
+                        pill_x + clip_w - 1,
+                        pill_y + clip_h - 1,
+                        1,
+                        [255, 196, 96, 235],
+                        point_gap,
+                    );
+                    for (ci, &ch) in chars.iter().enumerate() {
+                        let ci_i64 = i64::try_from(ci).unwrap_or(0);
+                        let gx0 = pill_x + pad_x + ci_i64 * (6 * s);
+                        let gy0 = pill_y + pad_y;
+                        if gx0 + 5 * s > pill_x + clip_w {
+                            break;
+                        }
+                        let rows = glyph_5x7(ch);
+                        for (ry, &mask) in rows.iter().enumerate() {
+                            let ry_i64 = i64::try_from(ry).unwrap_or(0);
+                            for rx in 0..5_i64 {
+                                if (mask & (1_u8 << (4 - rx))) != 0 {
+                                    for sy in 0..s {
+                                        for sx in 0..s {
+                                            blend_rgba8_pixel(
+                                                &mut out.rgba8,
+                                                out.width,
+                                                out.height,
+                                                gx0 + rx * s + sx,
+                                                gy0 + ry_i64 * s + sy,
+                                                [248, 250, 252, 255],
+                                                point_gap,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+/// Packages allow-listed `ADR-0011` capture artifacts into a deterministic PKZIP (`STORED` method 0,
+/// IEEE 802.3 CRC-32, fixed canonical DOS timestamp `1980-01-01 00:00:00`, sorted in canonical
+/// [`ALLOWED_CAPTURE_BUNDLE_FILENAMES`] order) so identical inputs produce bit-identical `.zip`
+/// bytes and SHA-256 digests across 64-bit native and 32-bit `wasm32`.
+pub fn encode_capture_bundle_zip(
+    entries: &[CaptureBundleEntry<'_>],
+) -> Result<CaptureZipBundle, GpuError> {
+    if entries.is_empty() {
+        return Err(GpuError::InvalidDescriptor {
+            field: "CaptureBundleEntry",
+            detail: "capture zip bundle requires at least one allow-listed entry".to_owned(),
+        });
+    }
+
+    let mut ordered: Vec<(usize, CaptureBundleEntry<'_>)> = Vec::with_capacity(entries.len());
+    let mut total_payload_u64 = 0_u64;
+
+    for &entry in entries {
+        if entry.filename.contains('/')
+            || entry.filename.contains('\\')
+            || entry.filename.contains("..")
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "CaptureBundleEntry.filename",
+                detail: format!(
+                    "capture zip bundle rejected path-traversal or nested filename `{}`",
+                    entry.filename
+                ),
+            });
+        }
+        let Some(allow_idx) = ALLOWED_CAPTURE_BUNDLE_FILENAMES
+            .iter()
+            .position(|&allowed| allowed == entry.filename)
+        else {
+            return Err(GpuError::InvalidDescriptor {
+                field: "CaptureBundleEntry.filename",
+                detail: format!(
+                    "filename `{}` is not in ALLOWED_CAPTURE_BUNDLE_FILENAMES",
+                    entry.filename
+                ),
+            });
+        };
+        if ordered.iter().any(|&(idx, _)| idx == allow_idx) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "CaptureBundleEntry.filename",
+                detail: format!("duplicate capture bundle entry `{}`", entry.filename),
+            });
+        }
+        let entry_len_u64 =
+            u64::try_from(entry.bytes.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "encode_capture_bundle_zip::entry_len",
+            })?;
+        total_payload_u64 =
+            total_payload_u64
+                .checked_add(entry_len_u64)
+                .ok_or(GpuError::ArithmeticOverflow {
+                    context: "encode_capture_bundle_zip::total_payload",
+                })?;
+        if total_payload_u64 > MAX_CAPTURE_BUNDLE_BYTES {
+            return Err(GpuError::SizeOutOfBounds {
+                label: "CaptureZipBundle.payload".to_owned(),
+                requested: total_payload_u64,
+                limit: MAX_CAPTURE_BUNDLE_BYTES,
+            });
+        }
+        ordered.push((allow_idx, entry));
+    }
+
+    ordered.sort_by_key(|&(allow_idx, _)| allow_idx);
+
+    // Canonical DOS date/time: 1980-01-01 00:00:00 (time = 0x0000, date = (0 << 9) | (1 << 5) | 1 = 0x0021).
+    const DOS_TIME: u16 = 0x0000;
+    const DOS_DATE: u16 = 0x0021;
+
+    let approx_cap = usize::try_from(
+        total_payload_u64.saturating_add(u64::try_from(ordered.len()).unwrap_or(8) * 128 + 64),
+    )
+    .unwrap_or(1024);
+    let mut zip_bytes = Vec::with_capacity(approx_cap);
+    let mut central_dir = Vec::with_capacity(ordered.len() * 96);
+    let mut included_files = Vec::with_capacity(ordered.len());
+
+    for (_, entry) in &ordered {
+        let name_bytes = entry.filename.as_bytes();
+        let name_len_u16 =
+            u16::try_from(name_bytes.len()).map_err(|_| GpuError::InvalidDescriptor {
+                field: "CaptureBundleEntry.filename",
+                detail: "filename exceeds u16 PKZIP limit".to_owned(),
+            })?;
+        let data_len_u32 =
+            u32::try_from(entry.bytes.len()).map_err(|_| GpuError::SizeOutOfBounds {
+                label: format!("CaptureBundleEntry({})", entry.filename),
+                requested: u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX),
+                limit: u64::from(u32::MAX),
+            })?;
+        let local_offset_u32 =
+            u32::try_from(zip_bytes.len()).map_err(|_| GpuError::SizeOutOfBounds {
+                label: "CaptureZipBundle.local_header_offset".to_owned(),
+                requested: u64::try_from(zip_bytes.len()).unwrap_or(u64::MAX),
+                limit: u64::from(u32::MAX),
+            })?;
+        let crc32 = crc32_ieee_bytes(entry.bytes);
+
+        // Local file header (30 bytes + filename + uncompressed STORED data)
+        zip_bytes.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        zip_bytes.extend_from_slice(&20_u16.to_le_bytes()); // version needed (2.0)
+        zip_bytes.extend_from_slice(&0_u16.to_le_bytes()); // general purpose flags
+        zip_bytes.extend_from_slice(&0_u16.to_le_bytes()); // compression method 0 = STORED
+        zip_bytes.extend_from_slice(&DOS_TIME.to_le_bytes());
+        zip_bytes.extend_from_slice(&DOS_DATE.to_le_bytes());
+        zip_bytes.extend_from_slice(&crc32.to_le_bytes());
+        zip_bytes.extend_from_slice(&data_len_u32.to_le_bytes());
+        zip_bytes.extend_from_slice(&data_len_u32.to_le_bytes());
+        zip_bytes.extend_from_slice(&name_len_u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0_u16.to_le_bytes()); // extra field length
+        zip_bytes.extend_from_slice(name_bytes);
+        zip_bytes.extend_from_slice(entry.bytes);
+
+        // Central directory file header (46 bytes + filename)
+        central_dir.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        central_dir.extend_from_slice(&20_u16.to_le_bytes()); // version made by
+        central_dir.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+        central_dir.extend_from_slice(&0_u16.to_le_bytes()); // flags
+        central_dir.extend_from_slice(&0_u16.to_le_bytes()); // method 0 = STORED
+        central_dir.extend_from_slice(&DOS_TIME.to_le_bytes());
+        central_dir.extend_from_slice(&DOS_DATE.to_le_bytes());
+        central_dir.extend_from_slice(&crc32.to_le_bytes());
+        central_dir.extend_from_slice(&data_len_u32.to_le_bytes());
+        central_dir.extend_from_slice(&data_len_u32.to_le_bytes());
+        central_dir.extend_from_slice(&name_len_u16.to_le_bytes());
+        central_dir.extend_from_slice(&0_u16.to_le_bytes()); // extra length
+        central_dir.extend_from_slice(&0_u16.to_le_bytes()); // file comment length
+        central_dir.extend_from_slice(&0_u16.to_le_bytes()); // disk number start
+        central_dir.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
+        central_dir.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
+        central_dir.extend_from_slice(&local_offset_u32.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+
+        included_files.push(entry.filename.to_owned());
+    }
+
+    let cd_offset_u32 = u32::try_from(zip_bytes.len()).map_err(|_| GpuError::SizeOutOfBounds {
+        label: "CaptureZipBundle.central_dir_offset".to_owned(),
+        requested: u64::try_from(zip_bytes.len()).unwrap_or(u64::MAX),
+        limit: u64::from(u32::MAX),
+    })?;
+    let cd_size_u32 = u32::try_from(central_dir.len()).map_err(|_| GpuError::SizeOutOfBounds {
+        label: "CaptureZipBundle.central_dir_size".to_owned(),
+        requested: u64::try_from(central_dir.len()).unwrap_or(u64::MAX),
+        limit: u64::from(u32::MAX),
+    })?;
+    let entry_count_u16 =
+        u16::try_from(ordered.len()).map_err(|_| GpuError::ArithmeticOverflow {
+            context: "encode_capture_bundle_zip::entry_count_u16",
+        })?;
+
+    zip_bytes.extend_from_slice(&central_dir);
+
+    // End of central directory record (22 bytes)
+    zip_bytes.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&0_u16.to_le_bytes()); // disk number
+    zip_bytes.extend_from_slice(&0_u16.to_le_bytes()); // central dir disk
+    zip_bytes.extend_from_slice(&entry_count_u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&entry_count_u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_size_u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_offset_u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&0_u16.to_le_bytes()); // archive comment length
+
+    let total_bytes = u64::try_from(zip_bytes.len()).map_err(|_| GpuError::ArithmeticOverflow {
+        context: "encode_capture_bundle_zip::total_bytes",
+    })?;
+    let sha256 = sha256_hex(&zip_bytes);
+
+    Ok(CaptureZipBundle {
+        included_files,
+        zip_bytes,
+        total_bytes,
+        sha256,
+    })
 }
 
 #[cfg(test)]
@@ -968,5 +1890,123 @@ mod tests {
             b"IEND"
         );
         assert_eq!(img.sha256_hex().len(), 64);
+    }
+
+    #[test]
+    fn diff_against_heatmap_annotate_pin_and_deterministic_zip_bundle_work() {
+        let base = CapturedImageRgba8::new(64, 48, vec![60_u8; 64 * 48 * 4]).unwrap();
+        let exact = base.diff_against(&base, 0).unwrap();
+        assert_eq!(exact.exact_diff_pixels, 0);
+        assert_eq!(exact.exceeding_tolerance_pixels, 0);
+        assert!(exact.psnr_db.is_infinite());
+        assert_eq!(exact.dirty_rect_px, None);
+        assert!(exact.passed(0.0));
+
+        let mut modified = base.clone();
+        // Sub-tolerance drift at (5, 5): delta = 2 <= tol 4
+        let sub_off = (5 * 64 + 5) * 4;
+        modified.rgba8[sub_off] = 62;
+        // Failing drift at (12, 9) and (15, 11): delta = 80 > tol 4
+        for &(x, y, val) in &[(12_usize, 9_usize, 140_u8), (15_usize, 11_usize, 130_u8)] {
+            let off = (y * 64 + x) * 4;
+            modified.rgba8[off] = val;
+        }
+        let rep = modified.diff_against(&base, 4).unwrap();
+        assert_eq!(rep.exact_diff_pixels, 3);
+        assert_eq!(rep.exceeding_tolerance_pixels, 2);
+        assert_eq!(rep.max_channel_abs_diff, 80);
+        assert_eq!(rep.worst_pixel_xy, Some([12, 9]));
+        assert_eq!(rep.dirty_rect_px, Some([12, 9, 4, 3]));
+        assert!(!rep.passed(0.0));
+        assert!(rep.passed(0.01));
+
+        let heat = modified.diff_heatmap(&base, 4).unwrap();
+        assert_eq!(heat.pixel_rgba8(5, 5), Some([255, 196, 64, 255]));
+        assert_eq!(heat.pixel_rgba8(12, 9).unwrap()[0], 255);
+        assert!(heat.encode_png_rgba8().is_ok());
+
+        // `annotate_pin` leaves the 3-px center gap around (32, 24) 100% untouched!
+        let spec = CaptureAnnotationSpec {
+            kind: PinMarkerKind::Point,
+            anchor_px: [32.4, 24.7],
+            region_box_px: None,
+            hit_aabb_px: Some([20.0, 14.0, 44.0, 36.0]),
+            foot_contact_px: Some([32.0, 36.0]),
+            badge_text: "DBG-20261213 | (32, 24)".to_owned(),
+        };
+        let annotated = base.annotate_pin(&spec);
+        for dy in -3_i32..=3 {
+            for dx in -3_i32..=3 {
+                let ux = u32::try_from(32 + dx).unwrap();
+                let uy = u32::try_from(24 + dy).unwrap();
+                assert_eq!(
+                    annotated.pixel_rgba8(ux, uy),
+                    base.pixel_rgba8(ux, uy),
+                    "annotate_pin overwrote protected 3px inspection gap at ({ux}, {uy})"
+                );
+            }
+        }
+        // Crosshair arm at (32 + 6, 24) IS drawn:
+        assert_eq!(annotated.pixel_rgba8(38, 24), Some([255, 92, 64, 255]));
+
+        // Deterministic PKZIP bundle: invariant under input slice permutation and rejects unallowed paths!
+        let clean_png = base.encode_png_rgba8().unwrap();
+        let ann_png = annotated.encode_png_rgba8().unwrap();
+        let comment = br#"{"id":"DBG-20261213-TEST"}"#;
+        let z1 = encode_capture_bundle_zip(&[
+            CaptureBundleEntry {
+                filename: "frame_annotated.png",
+                bytes: &ann_png,
+            },
+            CaptureBundleEntry {
+                filename: "comment.json",
+                bytes: comment,
+            },
+            CaptureBundleEntry {
+                filename: "frame_clean.png",
+                bytes: &clean_png,
+            },
+        ])
+        .unwrap();
+        let z2 = encode_capture_bundle_zip(&[
+            CaptureBundleEntry {
+                filename: "comment.json",
+                bytes: comment,
+            },
+            CaptureBundleEntry {
+                filename: "frame_clean.png",
+                bytes: &clean_png,
+            },
+            CaptureBundleEntry {
+                filename: "frame_annotated.png",
+                bytes: &ann_png,
+            },
+        ])
+        .unwrap();
+        assert_eq!(z1.zip_bytes, z2.zip_bytes);
+        assert_eq!(z1.sha256, z2.sha256);
+        assert_eq!(
+            z1.included_files,
+            vec!["comment.json", "frame_clean.png", "frame_annotated.png"]
+        );
+        assert_eq!(&z1.zip_bytes[0..4], b"PK\x03\x04");
+        assert_eq!(
+            &z1.zip_bytes[z1.zip_bytes.len() - 22..z1.zip_bytes.len() - 18],
+            b"PK\x05\x06"
+        );
+        assert!(
+            encode_capture_bundle_zip(&[CaptureBundleEntry {
+                filename: ".env",
+                bytes: b"SECRET=1",
+            }])
+            .is_err()
+        );
+        assert!(
+            encode_capture_bundle_zip(&[CaptureBundleEntry {
+                filename: "../comment.json",
+                bytes: comment,
+            }])
+            .is_err()
+        );
     }
 }

@@ -18,7 +18,7 @@
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
-use crate::camera3d::{Camera3d, f64_to_f32_camera_rel};
+use crate::camera3d::{Camera3d, ProjectionMode3d, f64_to_f32_camera_rel};
 
 /// Minimum allowed raymarch step count per half-res pixel.
 pub const MIN_VOLUMETRIC_STEPS_3D: u32 = 8;
@@ -129,12 +129,43 @@ impl VolumetricLight3dSettings {
         if out.is_finite() { out } else { 0.0 }
     }
 
-    /// Packs the camera-relative GPU uniform (`144` bytes) for [`VOLUMETRIC_RAYMARCH_3D_WGSL`].
+    /// Packs the camera-relative GPU uniform (`144` bytes) for [`VOLUMETRIC_RAYMARCH_3D_WGSL`]
+    /// assuming [`ProjectionMode3d::Perspective`].
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn to_raymarch_uniform(
         &self,
         camera: &Camera3d,
+        full_width: u32,
+        full_height: u32,
+        half_width: u32,
+        half_height: u32,
+        sun_color: [f32; 3],
+        hdr_encode_scale: f32,
+        shadows_enabled: bool,
+    ) -> VolumetricRaymarchUniform3d {
+        self.to_raymarch_uniform_with_projection(
+            camera,
+            ProjectionMode3d::Perspective,
+            full_width,
+            full_height,
+            half_width,
+            half_height,
+            sun_color,
+            hdr_encode_scale,
+            shadows_enabled,
+        )
+    }
+
+    /// Packs the camera-relative GPU uniform (`144` bytes) for [`VOLUMETRIC_RAYMARCH_3D_WGSL`]
+    /// across [`ProjectionMode3d::Perspective`], [`ProjectionMode3d::Orthographic`], and
+    /// [`ProjectionMode3d::Oblique2p5d`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_raymarch_uniform_with_projection(
+        &self,
+        camera: &Camera3d,
+        projection: ProjectionMode3d,
         full_width: u32,
         full_height: u32,
         half_width: u32,
@@ -151,9 +182,71 @@ impl VolumetricLight3dSettings {
         let half_w_f = (f64::from(half_width.max(1)) as f32).max(1.0);
         #[allow(clippy::cast_possible_truncation)]
         let half_h_f = (f64::from(half_height.max(1)) as f32).max(1.0);
+        let aspect = (full_w_f / full_h_f).clamp(0.05, 100.0);
         let (cam_right, cam_up, cam_fwd) = camera.basis_vectors();
         let (near, far) = camera.safe_clip_planes();
-        let (tan_x, tan_y) = camera.frustum_tangents(full_w_f / full_h_f);
+
+        let (proj_mode, right_v, up_v, fwd_v, scale_x, scale_y, near_v, far_v, rel_target) =
+            match projection {
+                ProjectionMode3d::Perspective => {
+                    let (tan_x, tan_y) = camera.frustum_tangents(aspect);
+                    (
+                        0.0_f32,
+                        cam_right,
+                        cam_up,
+                        cam_fwd,
+                        tan_x,
+                        tan_y,
+                        near,
+                        far,
+                        [0.0_f32; 3],
+                    )
+                }
+                ProjectionMode3d::Orthographic { vertical_size } => {
+                    let half_h =
+                        0.5 * ProjectionMode3d::sanitized_ortho_vertical_size(vertical_size);
+                    let half_w = half_h * aspect;
+                    (
+                        1.0_f32,
+                        cam_right,
+                        cam_up,
+                        cam_fwd,
+                        half_w,
+                        half_h,
+                        near,
+                        far,
+                        [0.0_f32; 3],
+                    )
+                }
+                ProjectionMode3d::Oblique2p5d {
+                    vertical_size,
+                    height_range_meters,
+                } => {
+                    let (v_size, h_range) = ProjectionMode3d::sanitized_oblique_params(
+                        vertical_size,
+                        height_range_meters,
+                    );
+                    let half_h = 0.5 * v_size;
+                    let half_w = half_h * aspect;
+                    let near_m = half_h + 2.0 * h_range;
+                    let span_m = 2.0 * half_h + 4.0 * h_range;
+                    let (rt, r_east, f_north) = camera.oblique_ground_frame();
+                    let ray_dir = (f_north - glam::Vec3::Y) * std::f32::consts::FRAC_1_SQRT_2;
+                    let depth_span = (span_m * std::f32::consts::FRAC_1_SQRT_2).max(1.0);
+                    (
+                        2.0_f32,
+                        r_east,
+                        glam::Vec3::Y,
+                        ray_dir,
+                        half_w,
+                        half_h,
+                        near_m,
+                        depth_span,
+                        rt.to_array(),
+                    )
+                }
+            };
+
         let cam_y_rel_base =
             if camera.position_world[1].is_finite() && self.height_base_world.is_finite() {
                 let delta = camera.position_world[1] - self.height_base_world;
@@ -187,11 +280,11 @@ impl VolumetricLight3dSettings {
         let sc2 = clean(sun_color[2], 0.0, 1.0e4, 1.0);
 
         VolumetricRaymarchUniform3d {
-            cam_right_tan_x: [cam_right.x, cam_right.y, cam_right.z, tan_x],
-            cam_up_tan_y: [cam_up.x, cam_up.y, cam_up.z, tan_y],
-            cam_forward_near: [cam_fwd.x, cam_fwd.y, cam_fwd.z, near],
+            cam_right_tan_x: [right_v.x, right_v.y, right_v.z, scale_x],
+            cam_up_tan_y: [up_v.x, up_v.y, up_v.z, scale_y],
+            cam_forward_near: [fwd_v.x, fwd_v.y, fwd_v.z, near_v],
             far_maxdist_camy_falloff: [
-                far,
+                far_v,
                 clean(self.max_distance, 1.0, 1.0e7, def.max_distance),
                 cam_y_rel_base,
                 clean(self.height_falloff, 0.0, 1.0e4, def.height_falloff),
@@ -214,8 +307,8 @@ impl VolumetricLight3dSettings {
                 steps_f,
                 if shadows_enabled { 1.0 } else { 0.0 },
             ],
-            inv_full_wh_pad: [1.0 / full_w_f, 1.0 / full_h_f, 0.0, 0.0],
-            shadow_bias_pad: [0.0025, 0.0, 0.0, 0.0],
+            inv_full_wh_pad: [1.0 / full_w_f, 1.0 / full_h_f, proj_mode, 0.0],
+            shadow_bias_pad: [0.0025, rel_target[0], rel_target[1], rel_target[2]],
         }
     }
 
@@ -430,21 +523,49 @@ fn vol_sample_csm(rel_world: vec3<f32>, view_d: f32, bias: f32, texel_half: f32)
 @fragment
 fn fs_vol_raymarch(in: VolVsOut) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
-    let ray_unnorm = vol.cam_forward_near.xyz
-        + ndc.x * vol.cam_right_tan_x.w * vol.cam_right_tan_x.xyz
-        + ndc.y * vol.cam_up_tan_y.w * vol.cam_up_tan_y.xyz;
-    let ray_len = max(length(ray_unnorm), 1e-5);
-    let ray_dir = ray_unnorm / ray_len;
-    let cos_forward = 1.0 / ray_len;
-
+    let proj_mode = vol.inv_full_wh_pad.z;
     let far_p = vol.far_maxdist_camy_falloff.x;
     let max_dist = vol.far_maxdist_camy_falloff.y;
     let cam_y_rel = vol.far_maxdist_camy_falloff.z;
     let h_falloff = vol.far_maxdist_camy_falloff.w;
+    let near_p = vol.cam_forward_near.w;
+
+    var ray_origin = vec3<f32>(0.0, 0.0, 0.0);
+    var ray_dir = vol.cam_forward_near.xyz;
+    var cos_forward = 1.0;
+    if (proj_mode < 0.5) {
+        let ray_unnorm = vol.cam_forward_near.xyz
+            + ndc.x * vol.cam_right_tan_x.w * vol.cam_right_tan_x.xyz
+            + ndc.y * vol.cam_up_tan_y.w * vol.cam_up_tan_y.xyz;
+        let ray_len = max(length(ray_unnorm), 1e-5);
+        ray_dir = ray_unnorm / ray_len;
+        cos_forward = 1.0 / ray_len;
+    } else if (proj_mode < 1.5) {
+        ray_dir = normalize(vol.cam_forward_near.xyz);
+        ray_origin = (ndc.x * vol.cam_right_tan_x.w) * vol.cam_right_tan_x.xyz
+            + (ndc.y * vol.cam_up_tan_y.w) * vol.cam_up_tan_y.xyz
+            + near_p * ray_dir;
+    } else {
+        ray_dir = normalize(vol.cam_forward_near.xyz);
+        let s_south = vec3<f32>(
+            -vol.cam_forward_near.x * 1.41421356,
+            0.0,
+            -vol.cam_forward_near.z * 1.41421356,
+        );
+        let y0 = 0.5 * (near_p + ndc.y * vol.cam_up_tan_y.w);
+        let s0 = 0.5 * (near_p - ndc.y * vol.cam_up_tan_y.w);
+        ray_origin = vol.shadow_bias_pad.yzw
+            + (ndc.x * vol.cam_right_tan_x.w) * vol.cam_right_tan_x.xyz
+            + vec3<f32>(0.0, y0, 0.0)
+            + s0 * s_south;
+    }
 
     let prepass_sample = textureSample(prepass_tex, nearest_sampler, in.uv);
     let scene_view_z = unpack_linear_depth(prepass_sample.ba, far_p);
-    let scene_ray_dist = scene_view_z / max(cos_forward, 0.2);
+    var scene_ray_dist = scene_view_z / max(cos_forward, 0.2);
+    if (proj_mode >= 0.5 && proj_mode < 1.5) {
+        scene_ray_dist = max(scene_view_z - near_p, 0.0);
+    }
     let march_dist = min(scene_ray_dist, max_dist);
 
     let active_steps_f = clamp(vol.half_res_steps_shadows.z, 8.0, 32.0);
@@ -470,8 +591,9 @@ fn fs_vol_raymarch(in: VolVsOut) -> @location(0) vec4<f32> {
     for (var s: u32 = 0u; s < 32u; s = s + 1u) {
         let step_active = s < active_steps_u;
         let t_dist = (f32(min(s, active_steps_u - 1u)) + jitter) * step_len;
-        let rel_pos = ray_dir * t_dist;
-        let view_d = t_dist * cos_forward;
+        let rel_pos = ray_origin + ray_dir * t_dist;
+        let ortho_view_d = max(-(frame.view * vec4<f32>(rel_pos, 1.0)).z, 0.0);
+        let view_d = select(ortho_view_d, t_dist * cos_forward, proj_mode < 0.5);
 
         let raw_lit = vol_sample_csm(rel_pos, view_d, bias, texel_half);
         let shadow_vis = select(1.0, raw_lit, use_shadows);

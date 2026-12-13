@@ -13,7 +13,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::camera3d::Camera3d;
+use crate::camera3d::{Camera3d, ProjectionMode3d};
 
 /// Default grid subdivisions per axis for the GPU Gerstner water surface (`48 x 48` quads).
 pub const WATER_3D_GRID_SEGMENTS: u32 = 48;
@@ -332,11 +332,35 @@ impl WaterPlane3d {
         (Vec3::new(dx, dy, dz), normal)
     }
 
-    /// Packs this water plane into its 240-byte GPU uniform [`Water3dUniform`].
+    /// Packs this water plane into its 240-byte GPU uniform [`Water3dUniform`] assuming
+    /// [`ProjectionMode3d::Perspective`].
     #[must_use]
     pub fn to_uniform(
         &self,
         camera: &Camera3d,
+        width: u32,
+        height: u32,
+        far: f32,
+        hdr_encode_scale: f32,
+    ) -> Water3dUniform {
+        self.to_uniform_with_projection(
+            camera,
+            ProjectionMode3d::Perspective,
+            width,
+            height,
+            far,
+            hdr_encode_scale,
+        )
+    }
+
+    /// Packs this water plane into its 240-byte GPU uniform [`Water3dUniform`] across
+    /// [`ProjectionMode3d::Perspective`], [`ProjectionMode3d::Orthographic`], and
+    /// [`ProjectionMode3d::Oblique2p5d`].
+    #[must_use]
+    pub fn to_uniform_with_projection(
+        &self,
+        camera: &Camera3d,
+        projection: ProjectionMode3d,
         width: u32,
         height: u32,
         far: f32,
@@ -363,10 +387,23 @@ impl WaterPlane3d {
             },
         ];
         let rel = camera.relative_position(safe_center);
-        #[allow(clippy::cast_precision_loss)]
-        let wf = (width.max(1)) as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let hf = (height.max(1)) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let wf = (f64::from(width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let hf = (f64::from(height.max(1)) as f32).max(1.0);
+        let depth_scale = match projection {
+            ProjectionMode3d::Oblique2p5d {
+                vertical_size,
+                height_range_meters,
+            } => {
+                let (v_size, h_range) =
+                    ProjectionMode3d::sanitized_oblique_params(vertical_size, height_range_meters);
+                ((v_size + 4.0 * h_range) * std::f32::consts::FRAC_1_SQRT_2).clamp(1.0, 1_000_000.0)
+            }
+            ProjectionMode3d::Perspective | ProjectionMode3d::Orthographic { .. } => {
+                clean(far, 1.0, 1_000_000.0, 80.0)
+            }
+        };
         let clean_time_f64 = if self.time_sec.is_finite() {
             f64::from(self.time_sec)
         } else {
@@ -432,7 +469,7 @@ impl WaterPlane3d {
             screen_far_foam: [
                 1.0 / wf,
                 1.0 / hf,
-                clean(far, 1.0, 1_000_000.0, 80.0),
+                depth_scale,
                 clean(self.foam_depth_m, 0.0, 64.0, 1.15),
             ],
             shallow_rgba: [
@@ -700,7 +737,11 @@ fn vs_water(@location(0) grid_xz: vec2<f32>) -> WaterVsOut {
     out.rel_world_pos = rel_world;
     out.world_normal = normalize(cross(bitang, tang));
     out.local_xz = vec2<f32>(lx, lz);
-    out.view_depth = -view_pos.z;
+    out.view_depth = select(
+        -view_pos.z,
+        out.clip_pos.z * water.screen_far_foam.z,
+        frame.debug_params.y > 1.5,
+    );
     return out;
 }
 
@@ -729,8 +770,14 @@ fn fs_water(in: WaterVsOut) -> @location(0) vec4<f32> {
     let far_plane = water.screen_far_foam.z;
     let scene_depth = select(d_norm * far_plane, far_plane * 2.0, d_norm >= 0.994);
 
-    let view_vec = -in.rel_world_pos;
-    let v_dir = normalize(view_vec);
+    var v_dir: vec3<f32>;
+    if (frame.debug_params.y < 0.5) {
+        v_dir = normalize(-in.rel_world_pos);
+    } else if (frame.debug_params.y < 1.5) {
+        v_dir = normalize(vec3<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z));
+    } else {
+        v_dir = normalize(vec3<f32>(frame.debug_params.z, 1.0, frame.debug_params.w));
+    }
     let n_dir = normalize(in.world_normal);
     let refl_dir = reflect(-v_dir, n_dir);
     let refl_uv = oct_encode_water_dir(refl_dir);

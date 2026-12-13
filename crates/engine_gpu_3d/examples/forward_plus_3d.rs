@@ -670,6 +670,68 @@ mod wasm_entry {
                 .map_err(|e| format!("destroy sd_share: {e}"))?;
             gpu.destroy_texture(sd_color)
                 .map_err(|e| format!("destroy sd_color: {e}"))?;
+
+            // Slice 45 (`ADR-0011` +100 km 3D forward/inverse pin projection + cross-width `.zip` bundle check):
+            let far_cam = engine_gpu_3d::Camera3d {
+                position_world: [100_000.0, 50.0, 100_000.0],
+                target_world: [100_000.0, 48.0, 99_990.0],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 60.0_f32.to_radians(),
+                near: 0.05,
+                far: 2_000_000.0,
+            };
+            let pt_world = [100_001.25, 49.5, 99_985.0];
+            let (px_xy, ndc_z) = engine_gpu_3d::project_world_to_pixel_3d(
+                pt_world,
+                [640, 360],
+                &far_cam,
+                engine_gpu_3d::ProjectionMode3d::Perspective,
+            )
+            .ok_or("project_world_to_pixel_3d returned None")?;
+            let round_pt = engine_gpu_3d::unproject_pixel_depth_3d(
+                px_xy,
+                [640, 360],
+                ndc_z,
+                &far_cam,
+                engine_gpu_3d::ProjectionMode3d::Perspective,
+            )
+            .ok_or("unproject_pixel_depth_3d returned None")?;
+            for c in 0..3 {
+                if (round_pt[c] - pt_world[c]).abs() > 1.0e-7 {
+                    return Err(format!(
+                        "Slice 45 +100km 3D projection round-trip drift: got {round_pt:?}, expected {pt_world:?}"
+                    ));
+                }
+            }
+            let mini = engine_gpu::CapturedImageRgba8::new(8, 8, vec![42_u8; 8 * 8 * 4])
+                .map_err(|e| format!("CapturedImageRgba8: {e}"))?;
+            let ann = mini.annotate_pin(&engine_gpu::CaptureAnnotationSpec {
+                kind: engine_gpu::PinMarkerKind::Point,
+                anchor_px: [4.0, 4.0],
+                region_box_px: None,
+                hit_aabb_px: None,
+                foot_contact_px: None,
+                badge_text: "WASM32".to_owned(),
+            });
+            let png_bytes = ann
+                .encode_png_rgba8()
+                .map_err(|e| format!("encode_png_rgba8: {e}"))?;
+            let zip_bundle = engine_gpu::encode_capture_bundle_zip(&[
+                engine_gpu::CaptureBundleEntry {
+                    filename: "frame_annotated.png",
+                    bytes: &png_bytes,
+                },
+                engine_gpu::CaptureBundleEntry {
+                    filename: "comment.json",
+                    bytes: br#"{"wasm32":true}"#,
+                },
+            ])
+            .map_err(|e| format!("encode_capture_bundle_zip: {e}"))?;
+            if zip_bundle.included_files != ["comment.json", "frame_annotated.png"]
+                || zip_bundle.sha256.len() != 64
+            {
+                return Err("Slice 45 wasm32 zip bundle invariant failed".to_owned());
+            }
         }
         let _ = canvas.set_attribute("data-patina-3d-bridge", "verified");
 

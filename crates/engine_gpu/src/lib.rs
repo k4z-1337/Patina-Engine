@@ -41,8 +41,10 @@ pub use capabilities::{
     PowerPreference, ResourceTableMode,
 };
 pub use capture::{
-    CaptureFrameTag, CaptureRing, CapturedImageRgba8, CompletedCapture, DEFAULT_CAPTURE_RING_SLOTS,
-    MAX_CAPTURE_IMAGE_BYTES, MAX_CAPTURE_IMAGE_DIM, sha256_hex,
+    ALLOWED_CAPTURE_BUNDLE_FILENAMES, CaptureAnnotationSpec, CaptureBundleEntry, CaptureFrameTag,
+    CaptureRing, CaptureZipBundle, CapturedImageRgba8, CompletedCapture,
+    DEFAULT_CAPTURE_RING_SLOTS, ImageDiffReport, MAX_CAPTURE_BUNDLE_BYTES, MAX_CAPTURE_IMAGE_BYTES,
+    MAX_CAPTURE_IMAGE_DIM, PinMarkerKind, encode_capture_bundle_zip, sha256_hex,
 };
 #[cfg(feature = "raw-wgpu")]
 pub use device::RawWgpuRefs;

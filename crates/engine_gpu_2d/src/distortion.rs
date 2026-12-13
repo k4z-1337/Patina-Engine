@@ -395,8 +395,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
         vec2<f32>(-1.0,  1.0),
     );
     let local = corners[vid];
-    let world_px = inst.rect.xy + local * inst.rect.zw;
-    let screen_uv = (world_px - camera.origin_inv_size.xy) * camera.origin_inv_size.zw;
+    let rel_px = (inst.rect.xy - camera.origin_inv_size.xy) + local * inst.rect.zw;
+    let screen_uv = rel_px * camera.origin_inv_size.zw;
     let ndc_x = screen_uv.x * 2.0 - 1.0;
     let ndc_y = 1.0 - screen_uv.y * 2.0;
 

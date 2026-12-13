@@ -6327,3 +6327,357 @@ fn repro_s44_bug10_picking3d_far_ray_f64_small_quat_inf_analytic_distance_and_ze
         "zero-direction Ray3d [0, 0, 0] must return None instead of synthesizing a fake -Z ray"
     );
 }
+
+#[test]
+fn repro_s45_bug7_unproject_pixel_depth_3d_exact_f64_long_far_plane_and_oob_pin_decode() {
+    use engine_gpu_3d::{Camera3d, ProjectionMode3d, decode_pin_sample_rgba8_3d};
+
+    let cam = Camera3d {
+        position_world: [100_000.0, 50.0, 100_000.0],
+        target_world: [100_000.0, 50.0, 99_990.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_radians: 60.0_f32.to_radians(),
+        near: 0.05,
+        far: 2_000_000.0,
+    };
+
+    // 1. Valid in-bounds sky pixel `[64, 64]` on `128x128` (`depth_rgba8 = [255, 255, 255, 0]` -> `ndc_depth = 1.0`):
+    //    In `f32`, `2_000_000.0_f32 - 0.05_f32 == 2_000_000.0_f32`, collapsing `P[2][2] = -1.0` so `inv_vp * [x, y, 1, 1]`
+    //    produces `w == 0` and returns `None`! With exact `f64` camera-relative `DMat4`, it unprojects to `far = 2,000,000 m`!
+    let sky_pin = decode_pin_sample_rgba8_3d(
+        [64, 64],
+        [128, 128],
+        [0, 0, 0, 0],
+        [255, 255, 255, 0],
+        &cam,
+        ProjectionMode3d::Perspective,
+    )
+    .expect("valid in-bounds sky pixel on 2,000 km far-clip camera must not return None");
+    assert!(!sky_pin.hit_geometry);
+    let dz = cam.position_world[2] - sky_pin.world_pos_m[2];
+    assert!(
+        (dz - 2_000_000.0).abs() < 1.0,
+        "far-plane sky unprojection drifted by {} m (got dz={dz})",
+        (dz - 2_000_000.0).abs()
+    );
+
+    // 2. Out-of-bounds `pixel_px >= viewport_size_px` must return `None` in pure-CPU `decode_pin_sample_rgba8_3d`:
+    assert!(
+        decode_pin_sample_rgba8_3d(
+            [128, 64],
+            [128, 128],
+            [0, 0, 0, 0],
+            [255, 255, 255, 0],
+            &cam,
+            ProjectionMode3d::Perspective,
+        )
+        .is_none(),
+        "out-of-bounds pixel_px [128, 64] on [128, 128] must return None"
+    );
+}
+
+#[test]
+fn repro_s45_bug8_debris3d_rejects_off_frustum_and_budget_shed_duplicate_piece_keys_and_clamps_chunk3_scale()
+ {
+    use engine_gpu_3d::{
+        Camera3d, Chunk3Input3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d,
+        DebrisClass3d, FrustumPlanes3d, PieceKey, PieceState3d,
+    };
+
+    let cam = Camera3d::default(); // at [0, 2.2, 6.2] looking toward [0, 0.85, 0] (-Z)
+    let frustum = FrustumPlanes3d::from_view_proj(cam.view_proj_camera_relative(16.0 / 9.0));
+    let mut pool = DebrisBatchPool3d::with_capacity(64);
+    let dup_key = PieceKey::new(99, 7);
+
+    // 1. Authoritative `StructuralPiece` behind camera (`+Z = +30 m` -> frustum-culled!) must STILL
+    //    block a stale duplicate `SettledRubble` chunk sharing the exact same `PieceKey(99, 7)` in front of camera!
+    let chunks = vec![
+        DebrisChunkInput3d {
+            key: Some(dup_key),
+            class: DebrisClass3d::StructuralPiece,
+            material_slot: 0,
+            position_world: [0.0, 1.0, 30.0],
+            rotation_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.5; 3],
+            tint: [1.0; 3],
+            bounding_radius_local: 0.5,
+        },
+        DebrisChunkInput3d {
+            key: Some(dup_key),
+            class: DebrisClass3d::SettledRubble,
+            material_slot: 0,
+            position_world: [0.0, 1.0, 0.0],
+            rotation_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.5; 3],
+            tint: [1.0; 3],
+            bounding_radius_local: 0.5,
+        },
+    ];
+    let rep = pool.prepare_frame(
+        &cam,
+        &frustum,
+        2,
+        &chunks,
+        &DebrisBudget3d::desktop_webgpu(),
+        0,
+    );
+    assert_eq!(
+        rep.duplicate_key_rejected, 1,
+        "off-frustum StructuralPiece failed to reject duplicate SettledRubble PieceKey: {rep:?}"
+    );
+    assert_eq!(
+        rep.rubble_drawn, 0,
+        "stale duplicate SettledRubble must not be drawn when authoritative StructuralPiece owns PieceKey"
+    );
+    assert_eq!(pool.steady_state_reallocations(), 0);
+
+    // 2. `Chunk3Input3d::to_debris_chunk` must never overflow `scale` or `bounding_radius_local` to `+Inf`:
+    let huge = Chunk3Input3d {
+        key: PieceKey::new(1, 1),
+        state: PieceState3d::Intact,
+        position_world: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        half_m: [1.0e36, 1.0, 1.0],
+    }
+    .to_debris_chunk(0, 1.0e-3, 0.0, 0.0, false)
+    .unwrap();
+    assert!(
+        huge.scale.iter().all(|v| v.is_finite()) && huge.bounding_radius_local.is_finite(),
+        "Chunk3Input3d::to_debris_chunk overflowed to Inf: {huge:?}"
+    );
+}
+
+#[test]
+fn repro_s45_bug9_volumetric_and_water3d_support_orthographic_and_oblique2p5d_projections() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        CaptureMode3d, DrawItem3d, ProjectionMode3d, Renderer3d, Renderer3dConfig, Scene3d,
+        VolumetricLight3dSettings, WaterPlane3d, generate_box,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 128,
+            height: 96,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let pillar = renderer
+        .upload_mesh(&mut gpu, "s45_b9_pillar", &generate_box([1.2, 6.0, 1.2]))
+        .unwrap();
+
+    // Under `ProjectionMode3d::Orthographic { vertical_size: 24.0 }`, `camera.fov_y_radians` is unused
+    // by the projection matrix — so neither volumetric god-rays nor 3D Gerstner water may depend on
+    // perspective `fov_y_radians` (which previously drove diverging pinhole volumetric rays!).
+    let mut scene_fov_narrow = Scene3d {
+        projection: ProjectionMode3d::Orthographic {
+            vertical_size: 24.0,
+        },
+        volumetric_light: VolumetricLight3dSettings::golden_shafts(),
+        ..Scene3d::default()
+    };
+    scene_fov_narrow.camera.position_world = [0.0, 6.0, 16.0];
+    scene_fov_narrow.camera.target_world = [0.0, 3.0, 0.0];
+    scene_fov_narrow.camera.fov_y_radians = 18.0_f32.to_radians();
+    scene_fov_narrow.water_planes.push(WaterPlane3d {
+        center_world: [0.0, 0.0, 0.0],
+        half_extents_xz: [20.0, 20.0],
+        ..WaterPlane3d::default()
+    });
+    scene_fov_narrow.items.push(DrawItem3d {
+        mesh: pillar,
+        position_world: [6.5, 4.0, 0.0],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: Material3d::pbr([0.8, 0.7, 0.6], 0.0, 0.6),
+        casts_shadow: true,
+        skin_joint_base: None,
+    });
+
+    let mut scene_fov_wide = scene_fov_narrow.clone();
+    scene_fov_wide.camera.fov_y_radians = 115.0_f32.to_radians();
+
+    let target = Renderer3d::create_capture_target(&mut gpu, [128, 96], true).unwrap();
+    let (_, img_a) = renderer
+        .capture_frame_rgba8(
+            &mut gpu,
+            target,
+            &scene_fov_narrow,
+            CaptureMode3d::CleanTonemapped,
+        )
+        .unwrap();
+    let (_, img_b) = renderer
+        .capture_frame_rgba8(
+            &mut gpu,
+            target,
+            &scene_fov_wide,
+            CaptureMode3d::CleanTonemapped,
+        )
+        .unwrap();
+    assert!(
+        img_a.rgba8 == img_b.rgba8,
+        "Orthographic volumetric god-rays / water3d depended on unused perspective camera.fov_y_radians!"
+    );
+
+    gpu.destroy_texture(target).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s45_bug10_probe_capture_sanitizes_projection_dof_gizmos_and_prepasses_include_opaque_debris()
+ {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
+        DebrisMaterialEntry3d, DepthOfField3dSettings, Material3d, PieceKey, ProbeCapture3dConfig,
+        ProjectionMode3d, Renderer3d, Renderer3dConfig, Scene3d, WaterPlane3d, generate_box,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 96,
+            height: 96,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let box_mesh = renderer
+        .upload_mesh(&mut gpu, "s45_b10_box", &generate_box([1.0, 1.0, 1.0]))
+        .unwrap();
+
+    // 1. `capture_environment_probe` on an `Orthographic` scene with `DepthOfField3dSettings` and
+    //    bright `DebugLines3d` gizmos enabled must sanitize `probe_scene` and bake the EXACT SAME
+    //    64x64 octahedral reflection map as a clean `Perspective` scene!
+    let mut clean_scene = Scene3d::default();
+    clean_scene.items.push(engine_gpu_3d::DrawItem3d {
+        mesh: box_mesh,
+        position_world: [0.0, 0.0, -4.0],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: Material3d::pbr([0.9, 0.2, 0.1], 0.0, 0.5),
+        casts_shadow: true,
+        skin_joint_base: None,
+    });
+    let probe_cfg = ProbeCapture3dConfig::default();
+    renderer
+        .capture_environment_probe(&mut gpu, &clean_scene, &probe_cfg)
+        .unwrap();
+    let clean_oct = gpu
+        .readback_rgba8(renderer.captured_probe_octahedral_texture())
+        .unwrap();
+
+    let mut dirty_renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 96,
+            height: 96,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let dirty_box_mesh = dirty_renderer
+        .upload_mesh(&mut gpu, "s45_b10_box", &generate_box([1.0, 1.0, 1.0]))
+        .unwrap();
+    let mut dirty_scene = clean_scene.clone();
+    dirty_scene.items[0].mesh = dirty_box_mesh;
+    dirty_scene.projection = ProjectionMode3d::Orthographic {
+        vertical_size: 40.0,
+    };
+    dirty_scene.dof = DepthOfField3dSettings::cinematic(0.5, 0.05, 16.0);
+    dirty_scene.debug_lines.axes([0.0, 0.0, -2.0], 3.0, true);
+    dirty_renderer
+        .capture_environment_probe(&mut gpu, &dirty_scene, &probe_cfg)
+        .unwrap();
+    let dirty_oct = gpu
+        .readback_rgba8(dirty_renderer.captured_probe_octahedral_texture())
+        .unwrap();
+    dirty_renderer.destroy(&mut gpu).unwrap();
+    assert!(
+        clean_oct == dirty_oct,
+        "capture_environment_probe leaked non-perspective projection, DoF bokeh blur, or DebugLines3d gizmos into IBL!"
+    );
+
+    // 2. Foreground opaque `StructuralPiece` debris chunk in front of a 3D `WaterPlane3d` must be
+    //    included in `water3d_prepass_3d` so translucent water discards behind the foreground boulder
+    //    instead of drawing blue water ON TOP OF the dry foreground boulder!
+    let mut water_scene = Scene3d::default();
+    water_scene.camera.position_world = [0.0, 3.0, 6.0];
+    water_scene.camera.target_world = [0.0, 1.0, 0.0];
+    let pond = WaterPlane3d {
+        center_world: [0.0, 0.0, -2.0],
+        half_extents_xz: [20.0, 20.0],
+        shallow_rgba: [0.0, 0.4, 0.9, 0.92],
+        deep_rgba: [0.0, 0.1, 0.8, 0.96],
+        ..WaterPlane3d::default()
+    };
+    water_scene.water_planes.push(pond);
+
+    let debris_mats = [DebrisMaterialEntry3d {
+        lod0_mesh: box_mesh,
+        lod1_mesh: box_mesh,
+        material: Material3d::pbr([0.95, 0.15, 0.05], 0.0, 0.8), // bright orange-red dry boulder!
+    }];
+    let boulder_chunk = [DebrisChunkInput3d {
+        key: Some(PieceKey::new(7, 1)),
+        class: DebrisClass3d::StructuralPiece,
+        material_slot: 0,
+        position_world: [0.0, 2.0, 3.0], // directly between camera [0,3,6] and water [0,0,-2]!
+        rotation_quat: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+        tint: [1.0, 1.0, 1.0],
+        bounding_radius_local: 1.8,
+    }];
+    let mut pool = DebrisBatchPool3d::with_capacity(16);
+    let budget = DebrisBudget3d::desktop_webgpu();
+
+    // Render boulder WITHOUT water vs WITH water behind it: center pixel `(48, 48)` hits the dry foreground
+    // boulder and must stay warm orange-red (`R > B + 40`), NOT get overdrawn by blue water (`B > R`)!
+    let mut dry_scene = water_scene.clone();
+    dry_scene.water_planes.clear();
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &dry_scene,
+            None,
+            &mut pool,
+            &debris_mats,
+            &boulder_chunk,
+            &budget,
+        )
+        .unwrap();
+    let dry_px = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let center_off = (48 * 96 + 48) * 4;
+    let dry_center = &dry_px[center_off..center_off + 3];
+
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &water_scene,
+            None,
+            &mut pool,
+            &debris_mats,
+            &boulder_chunk,
+            &budget,
+        )
+        .unwrap();
+    let wet_px = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let wet_center = &wet_px[center_off..center_off + 3];
+    assert_eq!(
+        dry_center, wet_center,
+        "WaterPlane3d overdrew foreground opaque StructuralPiece debris boulder because water3d_prepass_3d omitted debris_plan! dry={dry_center:?}, with_water={wet_center:?}"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+}

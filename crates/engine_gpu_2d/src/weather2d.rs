@@ -318,7 +318,8 @@ struct GpuWeather2dUniform {
 struct WeatherVsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) world_px: vec2<f32>,
+    @location(1) rel_px: vec2<f32>,
+    @location(2) @interpolate(flat) cam_origin: vec2<f32>,
 };
 
 @vertex
@@ -337,11 +338,16 @@ fn vs_weather_2d(@builtin(vertex_index) vid: u32) -> WeatherVsOut {
     var out: WeatherVsOut;
     out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
     out.uv = uv;
-    out.world_px = vec2<f32>(
-        cam.origin_inv_size.x + uv.x / max(cam.origin_inv_size.z, 1e-6),
-        cam.origin_inv_size.y + uv.y / max(cam.origin_inv_size.w, 1e-6),
+    out.rel_px = vec2<f32>(
+        uv.x / max(cam.origin_inv_size.z, 1e-6),
+        uv.y / max(cam.origin_inv_size.w, 1e-6),
     );
+    out.cam_origin = cam.origin_inv_size.xy;
     return out;
+}
+
+fn wrap1024(v: f32) -> f32 {
+    return v - floor(v * (1.0 / 1024.0)) * 1024.0;
 }
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -362,7 +368,8 @@ fn value_noise_2d(p: vec2<f32>) -> f32 {
 }
 
 fn eval_rain_layer(
-    world_px: vec2<f32>,
+    cam_o: vec2<f32>,
+    rel_px: vec2<f32>,
     time: f32,
     wind: f32,
     inv_cell: f32,
@@ -371,10 +378,12 @@ fn eval_rain_layer(
     intensity: f32,
 ) -> f32 {
     let slant = wind / max(speed_y, 20.0);
-    let skewed_x = world_px.x - world_px.y * slant;
+    let cam_skew = wrap1024((cam_o.x - cam_o.y * slant) * inv_cell);
+    let cam_py = wrap1024(cam_o.y * inv_cell * 0.45);
+    let rel_skew = (rel_px.x - rel_px.y * slant) * inv_cell;
     let p = vec2<f32>(
-        skewed_x * inv_cell + seed_offset.x,
-        (world_px.y - time * speed_y) * inv_cell * 0.45 + seed_offset.y,
+        cam_skew + rel_skew + seed_offset.x,
+        cam_py + (rel_px.y - time * speed_y) * inv_cell * 0.45 + seed_offset.y,
     );
     let cell = floor(p);
     let local = fract(p);
@@ -391,7 +400,8 @@ fn eval_rain_layer(
 }
 
 fn eval_snow_layer(
-    world_px: vec2<f32>,
+    cam_o: vec2<f32>,
+    rel_px: vec2<f32>,
     time: f32,
     wind: f32,
     inv_cell: f32,
@@ -399,10 +409,11 @@ fn eval_snow_layer(
     seed_offset: vec2<f32>,
     intensity: f32,
 ) -> f32 {
-    let sway = sin(world_px.y * 0.06 + time * 1.9 + seed_offset.x) * 5.0;
+    let cam_sway_turns = fract(cam_o.y * (0.06 * 0.15915494));
+    let sway = sin(cam_sway_turns * 6.2831853 + rel_px.y * 0.06 + time * 1.9 + seed_offset.x) * 5.0;
     let p = vec2<f32>(
-        (world_px.x - time * wind * 0.45 + sway) * inv_cell + seed_offset.x,
-        (world_px.y - time * speed_y) * inv_cell + seed_offset.y,
+        wrap1024(cam_o.x * inv_cell) + (rel_px.x - time * wind * 0.45 + sway) * inv_cell + seed_offset.x,
+        wrap1024(cam_o.y * inv_cell) + (rel_px.y - time * speed_y) * inv_cell + seed_offset.y,
     );
     let cell = floor(p);
     let local = fract(p);
@@ -418,6 +429,7 @@ fn eval_snow_layer(
 
 @fragment
 fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
+    let cam_o = in.cam_origin;
     let time = w_u.time_wind_rain_snow.x;
     let wind = w_u.time_wind_rain_snow.y;
     let rain_i = w_u.time_wind_rain_snow.z;
@@ -433,8 +445,14 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
         let h_frac = max(w_u.fog_scales.y, 0.05);
         let y_from_bottom = clamp(1.0 - in.uv.y, 0.0, 1.0);
         let v_mask = 1.0 - smoothstep(0.0, h_frac, y_from_bottom);
-        let m_p0 = vec2<f32>((in.world_px.x - time * (wind * 0.35 + 8.0)) * 0.025, in.world_px.y * 0.035);
-        let m_p1 = vec2<f32>((in.world_px.x - time * (wind * 0.18 + 4.0)) * 0.055 + 17.3, in.world_px.y * 0.065 + 4.1);
+        let m_p0 = vec2<f32>(
+            wrap1024(cam_o.x * 0.025) + (in.rel_px.x - time * (wind * 0.35 + 8.0)) * 0.025,
+            wrap1024(cam_o.y * 0.035) + in.rel_px.y * 0.035,
+        );
+        let m_p1 = vec2<f32>(
+            wrap1024(cam_o.x * 0.055) + (in.rel_px.x - time * (wind * 0.18 + 4.0)) * 0.055 + 17.3,
+            wrap1024(cam_o.y * 0.065) + in.rel_px.y * 0.065 + 4.1,
+        );
         let n = value_noise_2d(m_p0) * 0.65 + value_noise_2d(m_p1) * 0.35;
         let mist_a = clamp(v_mask * (0.45 + 0.55 * n) * mist_i * w_u.mist_rgba.a, 0.0, 0.85);
         out_rgb = out_rgb + w_u.mist_rgba.rgb * mist_a;
@@ -446,7 +464,8 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
         let c_a = w_u.shaft_params.y;
         let s_a = w_u.shaft_params.z;
         let freq = w_u.shaft_params.w;
-        let proj = (in.world_px.x * c_a - in.world_px.y * s_a) * freq;
+        let proj = wrap1024((cam_o.x * c_a - cam_o.y * s_a) * freq)
+            + (in.rel_px.x * c_a - in.rel_px.y * s_a) * freq;
         let b0 = 0.5 + 0.5 * sin(proj * 6.2831853 + time * 0.45);
         let b1 = 0.5 + 0.5 * sin(proj * 10.7 - time * 0.28 + 1.4);
         let beam = pow(clamp(b0 * 0.65 + b1 * 0.35, 0.0, 1.0), 2.2);
@@ -458,8 +477,8 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
     // 3. Two-layer parallax slanted falling rain streaks
     if (rain_i > 0.001) {
         let inv_cell = w_u.fog_scales.z;
-        let r0 = eval_rain_layer(in.world_px, time, wind, inv_cell, 240.0, vec2<f32>(0.0, 0.0), rain_i);
-        let r1 = eval_rain_layer(in.world_px, time, wind, inv_cell * 1.45, 165.0, vec2<f32>(31.4, 17.8), rain_i * 0.85) * 0.65;
+        let r0 = eval_rain_layer(cam_o, in.rel_px, time, wind, inv_cell, 240.0, vec2<f32>(0.0, 0.0), rain_i);
+        let r1 = eval_rain_layer(cam_o, in.rel_px, time, wind, inv_cell * 1.45, 165.0, vec2<f32>(31.4, 17.8), rain_i * 0.85) * 0.65;
         let rain_a = clamp((r0 + r1) * w_u.rain_rgba.a, 0.0, 0.90);
         out_rgb = out_rgb + w_u.rain_rgba.rgb * rain_a;
         out_a = clamp(out_a + rain_a * 0.55, 0.0, 0.92);
@@ -468,8 +487,8 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
     // 4. Two-layer parallax swaying snowflakes / fireflies / spores
     if (snow_i > 0.001) {
         let inv_cell = w_u.fog_scales.w;
-        let s0 = eval_snow_layer(in.world_px, time, wind, inv_cell, 26.0, vec2<f32>(2.1, 7.4), snow_i);
-        let s1 = eval_snow_layer(in.world_px, time, wind, inv_cell * 1.45, 17.0, vec2<f32>(43.7, 19.2), snow_i * 0.9) * 0.65;
+        let s0 = eval_snow_layer(cam_o, in.rel_px, time, wind, inv_cell, 26.0, vec2<f32>(2.1, 7.4), snow_i);
+        let s1 = eval_snow_layer(cam_o, in.rel_px, time, wind, inv_cell * 1.45, 17.0, vec2<f32>(43.7, 19.2), snow_i * 0.9) * 0.65;
         let snow_a = clamp((s0 + s1) * w_u.snow_rgba.a, 0.0, 0.95);
         out_rgb = out_rgb + w_u.snow_rgba.rgb * snow_a;
         out_a = clamp(out_a + snow_a * 0.80, 0.0, 0.95);

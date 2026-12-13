@@ -391,6 +391,14 @@ impl TextureTable {
         gpu: &mut GpuDevice,
         texture: TextureHandle,
     ) -> Result<TextureSlotHandle, GpuError> {
+        if gpu.is_device_lost() {
+            return Err(GpuError::DeviceLost {
+                detail: format!(
+                    "texture table `{}` insert refused on lost device",
+                    self.label
+                ),
+            });
+        }
         let Some(index) = self.free_list.pop() else {
             return Err(GpuError::PoolExhausted {
                 kind: "texture_table",
@@ -431,6 +439,14 @@ impl TextureTable {
         handle: TextureSlotHandle,
         new_texture: TextureHandle,
     ) -> Result<(), GpuError> {
+        if gpu.is_device_lost() {
+            return Err(GpuError::DeviceLost {
+                detail: format!(
+                    "texture table `{}` replace refused on lost device",
+                    self.label
+                ),
+            });
+        }
         let prev_array_dirty = self.array_dirty;
         let (prev_texture, prev_dirty) = {
             let slot = self.validate_user_slot_mut(handle)?;
@@ -459,6 +475,14 @@ impl TextureTable {
         gpu: &mut GpuDevice,
         handle: TextureSlotHandle,
     ) -> Result<(), GpuError> {
+        if gpu.is_device_lost() {
+            return Err(GpuError::DeviceLost {
+                detail: format!(
+                    "texture table `{}` remove refused on lost device",
+                    self.label
+                ),
+            });
+        }
         let reclaim_at = self.frame_index.saturating_add(self.retirement_frames);
         let (old_bg, should_retire) = {
             let slot = self.validate_user_slot_mut(handle)?;
@@ -607,109 +631,119 @@ impl TextureTable {
         self.retired_bind_groups
             .retain(|&(bg, _)| gpu.is_bind_group_alive(bg));
         let mut superseded_bgs: Vec<BindGroupHandle> = Vec::new();
-        match self.mode {
-            ResourceTableMode::CompatBatched | ResourceTableMode::WebGpuBounded => {
-                for (idx, slot) in self.slots.iter_mut().enumerate() {
-                    let is_active_slot = idx == 0 || slot.texture.is_some();
-                    if !is_active_slot {
+        let mode = self.mode;
+        let label = self.label.clone();
+        let layout = self.layout;
+        let default_sampler = self.default_sampler;
+        let error_texture = self.error_texture;
+
+        let flush_res: Result<(), GpuError> = (|| {
+            match mode {
+                ResourceTableMode::CompatBatched | ResourceTableMode::WebGpuBounded => {
+                    for (idx, slot) in self.slots.iter_mut().enumerate() {
+                        let is_active_slot = idx == 0 || slot.texture.is_some();
+                        if !is_active_slot {
+                            slot.dirty = false;
+                            continue;
+                        }
+                        let tex_dead = !slot.dirty
+                            && slot
+                                .texture
+                                .is_some_and(|th| gpu.texture_format(th).is_err());
+                        if tex_dead {
+                            slot.texture = Some(error_texture);
+                        }
+                        let bg_dead = slot
+                            .bind_group
+                            .is_none_or(|bg| !gpu.is_bind_group_alive(bg));
+                        if !slot.dirty && !tex_dead && !bg_dead {
+                            continue;
+                        }
+                        let Some(tex) = slot.texture else {
+                            slot.dirty = false;
+                            continue;
+                        };
+                        let new_bg = gpu.create_bind_group(&BindGroupDesc {
+                            label: format!("{label}_slot{idx}"),
+                            layout,
+                            entries: vec![
+                                BindGroupEntry {
+                                    binding: 0,
+                                    resource: BindingResource::Texture(tex),
+                                },
+                                BindGroupEntry {
+                                    binding: 1,
+                                    resource: BindingResource::Sampler(default_sampler),
+                                },
+                            ],
+                        })?;
+                        if let Some(old_bg) = slot.bind_group.replace(new_bg)
+                            && gpu.is_bind_group_alive(old_bg)
+                        {
+                            superseded_bgs.push(old_bg);
+                        }
                         slot.dirty = false;
-                        continue;
                     }
-                    let tex_dead = !slot.dirty
-                        && slot
-                            .texture
-                            .is_some_and(|th| gpu.texture_format(th).is_err());
-                    if tex_dead {
-                        slot.texture = Some(self.error_texture);
-                    }
-                    let bg_dead = slot
-                        .bind_group
+                }
+                ResourceTableMode::NativeBindingArray => {
+                    let any_dead_tex = self.slots.iter().any(|s| {
+                        !s.dirty && s.texture.is_some_and(|th| gpu.texture_format(th).is_err())
+                    });
+                    let bg_dead = self
+                        .array_bind_group
                         .is_none_or(|bg| !gpu.is_bind_group_alive(bg));
-                    if !slot.dirty && !tex_dead && !bg_dead {
-                        continue;
+                    if !self.array_dirty && !any_dead_tex && !bg_dead {
+                        return Ok(());
                     }
-                    let Some(tex) = slot.texture else {
-                        slot.dirty = false;
-                        continue;
-                    };
+                    let mut handles = Vec::with_capacity(self.slots.len());
+                    for s in &mut self.slots {
+                        if !s.dirty
+                            && let Some(th) = s.texture
+                            && gpu.texture_format(th).is_err()
+                        {
+                            s.texture = Some(error_texture);
+                        }
+                        let th = if s.dirty {
+                            s.texture.unwrap_or(error_texture)
+                        } else {
+                            s.texture
+                                .filter(|&h| gpu.texture_format(h).is_ok())
+                                .unwrap_or(error_texture)
+                        };
+                        handles.push(th);
+                    }
                     let new_bg = gpu.create_bind_group(&BindGroupDesc {
-                        label: format!("{}_slot{idx}", self.label),
-                        layout: self.layout,
+                        label: format!("{label}_array_bg"),
+                        layout,
                         entries: vec![
                             BindGroupEntry {
                                 binding: 0,
-                                resource: BindingResource::Texture(tex),
+                                resource: BindingResource::TextureArray(handles),
                             },
                             BindGroupEntry {
                                 binding: 1,
-                                resource: BindingResource::Sampler(self.default_sampler),
+                                resource: BindingResource::Sampler(default_sampler),
                             },
                         ],
                     })?;
-                    if let Some(old_bg) = slot.bind_group.replace(new_bg)
+                    if let Some(old_bg) = self.array_bind_group.replace(new_bg)
                         && gpu.is_bind_group_alive(old_bg)
                     {
                         superseded_bgs.push(old_bg);
                     }
-                    slot.dirty = false;
-                }
-            }
-            ResourceTableMode::NativeBindingArray => {
-                let any_dead_tex = self.slots.iter().any(|s| {
-                    !s.dirty && s.texture.is_some_and(|th| gpu.texture_format(th).is_err())
-                });
-                let bg_dead = self
-                    .array_bind_group
-                    .is_none_or(|bg| !gpu.is_bind_group_alive(bg));
-                if !self.array_dirty && !any_dead_tex && !bg_dead {
-                    return Ok(());
-                }
-                let mut handles = Vec::with_capacity(self.slots.len());
-                for s in &mut self.slots {
-                    if !s.dirty
-                        && let Some(th) = s.texture
-                        && gpu.texture_format(th).is_err()
-                    {
-                        s.texture = Some(self.error_texture);
+                    for slot in &mut self.slots {
+                        slot.dirty = false;
                     }
-                    let th = if s.dirty {
-                        s.texture.unwrap_or(self.error_texture)
-                    } else {
-                        s.texture
-                            .filter(|&h| gpu.texture_format(h).is_ok())
-                            .unwrap_or(self.error_texture)
-                    };
-                    handles.push(th);
+                    self.array_dirty = false;
                 }
-                let new_bg = gpu.create_bind_group(&BindGroupDesc {
-                    label: format!("{}_array_bg", self.label),
-                    layout: self.layout,
-                    entries: vec![
-                        BindGroupEntry {
-                            binding: 0,
-                            resource: BindingResource::TextureArray(handles),
-                        },
-                        BindGroupEntry {
-                            binding: 1,
-                            resource: BindingResource::Sampler(self.default_sampler),
-                        },
-                    ],
-                })?;
-                if let Some(old_bg) = self.array_bind_group.replace(new_bg)
-                    && gpu.is_bind_group_alive(old_bg)
-                {
-                    superseded_bgs.push(old_bg);
-                }
-                for slot in &mut self.slots {
-                    slot.dirty = false;
-                }
-                self.array_dirty = false;
             }
-        }
+            Ok(())
+        })();
+
         for old_bg in superseded_bgs {
             self.retire_or_destroy_bind_group(gpu, old_bg);
         }
-        Ok(())
+        flush_res
     }
 
     /// Destroys all GPU bind groups, layout, default sampler, and the built-in error texture

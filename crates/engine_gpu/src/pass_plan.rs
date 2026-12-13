@@ -469,27 +469,31 @@ impl PassPlan {
         let mut inactive_outputs: BTreeMap<&str, ResolvedPassStatus> = BTreeMap::new();
         let mut emitted: BTreeSet<usize> = BTreeSet::new();
         let mut active_passes = Vec::new();
+        let mut chain_indices = Vec::new();
         for (root_idx, root_pass) in self.passes.iter().enumerate() {
             if fallback_targets.contains(root_pass.name.as_str()) {
                 continue;
             }
+            chain_indices.clear();
+            chain_indices.push(root_idx);
             let mut cur_idx = root_idx;
             while let Some(ResolvedPassStatus::SubstitutedByFallback { fallback, .. }) =
                 statuses.get(&self.passes[cur_idx].name)
             {
                 cur_idx = pass_index[fallback.as_str()];
+                chain_indices.push(cur_idx);
             }
             if !will_run[cur_idx] {
                 if let Some(st) = statuses.get(self.passes[cur_idx].name.as_str()).cloned() {
-                    for output in &self.passes[cur_idx].outputs {
-                        inactive_outputs
-                            .entry(output.as_str())
-                            .or_insert_with(|| st.clone());
-                    }
-                    for output in &root_pass.outputs {
-                        inactive_outputs
-                            .entry(output.as_str())
-                            .or_insert_with(|| st.clone());
+                    for &hop_idx in &chain_indices {
+                        if hop_idx != cur_idx {
+                            statuses.insert(self.passes[hop_idx].name.clone(), st.clone());
+                        }
+                        for output in &self.passes[hop_idx].outputs {
+                            inactive_outputs
+                                .entry(output.as_str())
+                                .or_insert_with(|| st.clone());
+                        }
                     }
                 }
                 continue;
@@ -528,14 +532,13 @@ impl PassPlan {
             }
             if let Some(cascade_st) = cascaded_skip {
                 will_run[cur_idx] = false;
-                statuses.insert(pass.name.clone(), cascade_st.clone());
-                if cur_idx != root_idx {
-                    statuses.insert(root_pass.name.clone(), cascade_st.clone());
-                }
-                for output in &pass.outputs {
-                    inactive_outputs
-                        .entry(output.as_str())
-                        .or_insert_with(|| cascade_st.clone());
+                for &hop_idx in &chain_indices {
+                    statuses.insert(self.passes[hop_idx].name.clone(), cascade_st.clone());
+                    for output in &self.passes[hop_idx].outputs {
+                        inactive_outputs
+                            .entry(output.as_str())
+                            .or_insert_with(|| cascade_st.clone());
+                    }
                 }
                 continue;
             }
@@ -543,6 +546,31 @@ impl PassPlan {
                 produced.insert(output.as_str());
             }
             active_passes.push(pass.name.clone());
+        }
+
+        // Second sweep over any late/shared fallback links (e.g. when `sib_a -> hop_c` was visited
+        // before or after `hop_c` cascade-skipped, or intermediate hops point to a skipped pass) so
+        // no pass ever retains `SubstitutedByFallback` pointing at an inactive pass.
+        let active_set: BTreeSet<&str> = active_passes.iter().map(String::as_str).collect();
+        for idx in 0..self.passes.len() {
+            let Some(ResolvedPassStatus::SubstitutedByFallback { fallback, .. }) =
+                statuses.get(self.passes[idx].name.as_str()).cloned()
+            else {
+                continue;
+            };
+            let mut terminal_idx = pass_index[fallback.as_str()];
+            while let Some(ResolvedPassStatus::SubstitutedByFallback {
+                fallback: next_fb, ..
+            }) = statuses.get(self.passes[terminal_idx].name.as_str())
+            {
+                terminal_idx = pass_index[next_fb.as_str()];
+            }
+            let terminal_name = self.passes[terminal_idx].name.as_str();
+            if !active_set.contains(terminal_name)
+                && let Some(term_st) = statuses.get(terminal_name).cloned()
+            {
+                statuses.insert(self.passes[idx].name.clone(), term_st);
+            }
         }
 
         Ok(ResolvedPassPlan {

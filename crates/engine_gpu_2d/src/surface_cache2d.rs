@@ -337,9 +337,14 @@ impl SurfaceCache2d {
         }
 
         out_sprites.extend_from_slice(raw_sprites);
-        let sprite_len_u32 = u32::try_from(out_sprites.len()).unwrap_or(u32::MAX);
+        let sprite_len_u32 = u32::try_from(raw_sprites.len()).unwrap_or(u32::MAX);
+        let max_dim = gpu.capabilities().max_texture_dimension_2d.max(1);
 
-        for span in spans {
+        // Resolve the last valid winning `SurfaceSpan2d` per sprite so overlapping spans override
+        // cleanly against `&raw_sprites[idx]` (never double-shading transient cache pages or losing
+        // `ProxySpriteSource2d::IndexedPalette`).
+        let mut winning_span: Vec<Option<usize>> = vec![None; raw_sprites.len()];
+        for (span_idx, span) in spans.iter().enumerate() {
             let start = span.sprite_range[0].min(sprite_len_u32);
             let end = span.sprite_range[1].min(sprite_len_u32);
             if start >= end {
@@ -353,56 +358,95 @@ impl SurfaceCache2d {
                 budget_fallbacks = budget_fallbacks.saturating_add(end - start);
                 continue;
             }
-            let Some(revision) = materials.revision(&span.binding.material_id) else {
+            if materials.revision(&span.binding.material_id).is_none() {
                 budget_fallbacks = budget_fallbacks.saturating_add(end - start);
+                continue;
+            }
+            for idx_u32 in start..end {
+                if let Ok(idx) = usize::try_from(idx_u32)
+                    && idx < winning_span.len()
+                {
+                    winning_span[idx] = Some(span_idx);
+                }
+            }
+        }
+
+        for (idx, &win) in winning_span.iter().enumerate() {
+            let Some(span_idx) = win else {
+                continue;
+            };
+            let span = &spans[span_idx];
+            let Some(revision) = materials.revision(&span.binding.material_id) else {
+                budget_fallbacks = budget_fallbacks.saturating_add(1);
                 continue;
             };
             let ov_digest = overrides_digest_u64(&span.binding.overrides);
+            let raw_sp = &raw_sprites[idx];
+            let [sx, sy, fw, fh] = raw_sp.source_rect;
+            if fw == 0 || fh == 0 || fw > max_dim || fh > max_dim {
+                budget_fallbacks = budget_fallbacks.saturating_add(1);
+                continue;
+            }
+            let Some(page_bytes) = u64::from(fw)
+                .checked_mul(u64::from(fh))
+                .and_then(|px| px.checked_mul(4))
+            else {
+                budget_fallbacks = budget_fallbacks.saturating_add(1);
+                continue;
+            };
 
-            for idx_u32 in start..end {
-                let Ok(idx) = usize::try_from(idx_u32) else {
+            let (source_tag, source_tex, palette_tex, palette_row) = match raw_sp.source {
+                ProxySpriteSource2d::Rgba { texture } => (0_u8, texture, None, 0_u32),
+                ProxySpriteSource2d::IndexedPalette {
+                    index_texture,
+                    palette_texture,
+                    palette_row,
+                } => (1_u8, index_texture, Some(palette_texture), palette_row),
+            };
+            let Ok(src_desc) = gpu.texture_desc(source_tex) else {
+                budget_fallbacks = budget_fallbacks.saturating_add(1);
+                continue;
+            };
+            if !src_desc.usage.contains(TextureUsage::SAMPLED)
+                || sx.checked_add(fw).is_none_or(|ex| ex > src_desc.width)
+                || sy.checked_add(fh).is_none_or(|ey| ey > src_desc.height)
+            {
+                budget_fallbacks = budget_fallbacks.saturating_add(1);
+                continue;
+            }
+            if let Some(ptex) = palette_tex {
+                let Ok(pal_desc) = gpu.texture_desc(ptex) else {
+                    budget_fallbacks = budget_fallbacks.saturating_add(1);
                     continue;
                 };
-                let [sx, sy, fw, fh] = out_sprites[idx].source_rect;
-                if fw == 0 || fh == 0 {
+                if !pal_desc.usage.contains(TextureUsage::SAMPLED)
+                    || pal_desc.width == 0
+                    || palette_row >= pal_desc.height
+                    || u16::try_from(palette_row).is_err()
+                {
                     budget_fallbacks = budget_fallbacks.saturating_add(1);
                     continue;
                 }
-                let Some(page_bytes) = u64::from(fw)
-                    .checked_mul(u64::from(fh))
-                    .and_then(|px| px.checked_mul(4))
-                else {
-                    budget_fallbacks = budget_fallbacks.saturating_add(1);
-                    continue;
-                };
+            }
+            let pal_row_u16 = u16::try_from(palette_row).unwrap_or(u16::MAX);
 
-                let (source_tag, source_tex, palette_tex, palette_row) =
-                    match out_sprites[idx].source {
-                        ProxySpriteSource2d::Rgba { texture } => (0_u8, texture, None, 0_u32),
-                        ProxySpriteSource2d::IndexedPalette {
-                            index_texture,
-                            palette_texture,
-                            palette_row,
-                        } => (1_u8, index_texture, Some(palette_texture), palette_row),
-                    };
-                let pal_row_u16 = u16::try_from(palette_row).unwrap_or(u16::MAX);
+            let key = SurfacePageKey2d {
+                material_id: span.binding.material_id.clone(),
+                material_revision: revision,
+                overrides_digest: ov_digest,
+                source_tag,
+                source_tex_bits: texture_handle_key_u64(source_tex),
+                palette_tex_bits: palette_tex.map_or(0, texture_handle_key_u64),
+                palette_row,
+                source_rect_px: [sx, sy, fw, fh],
+            };
 
-                let key = SurfacePageKey2d {
-                    material_id: span.binding.material_id.clone(),
-                    material_revision: revision,
-                    overrides_digest: ov_digest,
-                    source_tag,
-                    source_tex_bits: texture_handle_key_u64(source_tex),
-                    palette_tex_bits: palette_tex.map_or(0, texture_handle_key_u64),
-                    palette_row,
-                    source_rect_px: [sx, sy, fw, fh],
-                };
-
-                if let Some(existing) = self.pages.get_mut(&key) {
-                    existing.last_used_frame = cur_frame;
-                    let page_tex = existing.texture;
-                    if existing.painted_in_epoch != cur_epoch {
-                        materials.encode_surface_request(
+            if let Some(existing) = self.pages.get_mut(&key) {
+                existing.last_used_frame = cur_frame;
+                let page_tex = existing.texture;
+                if existing.painted_in_epoch != cur_epoch {
+                    if materials
+                        .encode_surface_request(
                             gpu,
                             enc,
                             &SurfaceShadeRequest2d {
@@ -415,45 +459,51 @@ impl SurfaceCache2d {
                                 dst_origin_px: [0, 0],
                             },
                             page_tex,
-                        )?;
-                        existing.painted_in_epoch = cur_epoch;
-                        repainted_frames = repainted_frames.saturating_add(1);
-                    } else {
-                        reused_frames = reused_frames.saturating_add(1);
+                        )
+                        .is_err()
+                    {
+                        budget_fallbacks = budget_fallbacks.saturating_add(1);
+                        continue;
                     }
-                    out_sprites[idx].source = ProxySpriteSource2d::Rgba { texture: page_tex };
-                    out_sprites[idx].texture_size = [fw, fh];
-                    out_sprites[idx].source_rect = [0, 0, fw, fh];
-                    continue;
+                    existing.painted_in_epoch = cur_epoch;
+                    repainted_frames = repainted_frames.saturating_add(1);
+                } else {
+                    reused_frames = reused_frames.saturating_add(1);
                 }
+                out_sprites[idx].source = ProxySpriteSource2d::Rgba { texture: page_tex };
+                out_sprites[idx].texture_size = [fw, fh];
+                out_sprites[idx].source_rect = [0, 0, fw, fh];
+                continue;
+            }
 
-                if page_bytes > self.budget.0 {
-                    budget_fallbacks = budget_fallbacks.saturating_add(1);
-                    continue;
-                }
-                let max_before_insert = self.budget.0 - page_bytes;
-                self.evict_down_to(gpu, max_before_insert, cur_frame);
-                if self
-                    .total_bytes
-                    .checked_add(page_bytes)
-                    .is_none_or(|tot| tot > self.budget.0)
-                {
-                    budget_fallbacks = budget_fallbacks.saturating_add(1);
-                    continue;
-                }
+            if page_bytes > self.budget.0 {
+                budget_fallbacks = budget_fallbacks.saturating_add(1);
+                continue;
+            }
+            let max_before_insert = self.budget.0 - page_bytes;
+            self.evict_down_to(gpu, max_before_insert, cur_frame);
+            if self
+                .total_bytes
+                .checked_add(page_bytes)
+                .is_none_or(|tot| tot > self.budget.0)
+            {
+                budget_fallbacks = budget_fallbacks.saturating_add(1);
+                continue;
+            }
 
-                let page_tex = gpu.create_texture(&TextureDesc {
-                    label: format!("surface_cache2d_{}_{}x{}", span.binding.material_id, fw, fh),
-                    width: fw,
-                    height: fh,
-                    format: TextureFormat::Rgba8Unorm,
-                    usage: TextureUsage::RENDER_ATTACHMENT
-                        | TextureUsage::SAMPLED
-                        | TextureUsage::COPY_SRC,
-                    ..TextureDesc::default()
-                })?;
+            let page_tex = gpu.create_texture(&TextureDesc {
+                label: format!("surface_cache2d_{}_{}x{}", span.binding.material_id, fw, fh),
+                width: fw,
+                height: fh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })?;
 
-                if let Err(err) = materials.encode_surface_request(
+            if materials
+                .encode_surface_request(
                     gpu,
                     enc,
                     &SurfaceShadeRequest2d {
@@ -466,29 +516,31 @@ impl SurfaceCache2d {
                         dst_origin_px: [0, 0],
                     },
                     page_tex,
-                ) {
-                    let _ = gpu.destroy_texture(page_tex);
-                    return Err(err);
-                }
-
-                let key_digest = key.key_digest_u64();
-                self.total_bytes = self.total_bytes.saturating_add(page_bytes);
-                self.pages.insert(
-                    key,
-                    CachedSurfacePage2d {
-                        texture: page_tex,
-                        size_px: [fw, fh],
-                        byte_size: page_bytes,
-                        last_used_frame: cur_frame,
-                        painted_in_epoch: cur_epoch,
-                        key_digest,
-                    },
-                );
-                repainted_frames = repainted_frames.saturating_add(1);
-                out_sprites[idx].source = ProxySpriteSource2d::Rgba { texture: page_tex };
-                out_sprites[idx].texture_size = [fw, fh];
-                out_sprites[idx].source_rect = [0, 0, fw, fh];
+                )
+                .is_err()
+            {
+                let _ = gpu.destroy_texture(page_tex);
+                budget_fallbacks = budget_fallbacks.saturating_add(1);
+                continue;
             }
+
+            let key_digest = key.key_digest_u64();
+            self.total_bytes = self.total_bytes.saturating_add(page_bytes);
+            self.pages.insert(
+                key,
+                CachedSurfacePage2d {
+                    texture: page_tex,
+                    size_px: [fw, fh],
+                    byte_size: page_bytes,
+                    last_used_frame: cur_frame,
+                    painted_in_epoch: cur_epoch,
+                    key_digest,
+                },
+            );
+            repainted_frames = repainted_frames.saturating_add(1);
+            out_sprites[idx].source = ProxySpriteSource2d::Rgba { texture: page_tex };
+            out_sprites[idx].texture_size = [fw, fh];
+            out_sprites[idx].source_rect = [0, 0, fw, fh];
         }
 
         let report = SurfaceCacheReport2d {
