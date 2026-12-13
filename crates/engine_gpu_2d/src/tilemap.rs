@@ -3,6 +3,7 @@
 
 use engine_gpu::{BlendMode, TextureSlotHandle};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::camera::Camera2d;
 use crate::lighting::ShadowSegment2d;
@@ -307,6 +308,131 @@ impl TilePaletteCycle2d {
         } else {
             self.first_row
         }
+    }
+}
+
+/// Deterministic hash of a world tile cell `(cell_x, cell_y)` and per-layer `salt` for desyncing
+/// animated tiles across large water/lava/foliage areas (`engine_tilemap::anim::tile_phase_hash` parity).
+#[must_use]
+pub fn tile_phase_hash_2d(cell_x: i32, cell_y: i32, salt: u32) -> u32 {
+    #[allow(clippy::cast_sign_loss)]
+    let cx = cell_x as u32;
+    #[allow(clippy::cast_sign_loss)]
+    let cy = cell_y as u32;
+    let mut h = cx.wrapping_mul(0x9E37_79B1)
+        ^ cy.wrapping_mul(0x85EB_CA77)
+        ^ salt.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    h
+}
+
+/// Configurable JSON key names for parsing LDtk / tileset `customData` animated-tile definitions
+/// (`engine_tilemap::anim::TileAnimationSchema` parity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileAnimationSchema2d {
+    /// Root JSON object key holding the animation (default `"anim"`).
+    pub root_key: String,
+    /// Array key holding frame tile IDs (default `"frames"`).
+    pub frames_key: String,
+    /// Number key holding frames per second `> 0` (default `"fps"`).
+    pub fps_key: String,
+    /// Optional boolean key disabling per-cell [`tile_phase_hash_2d`] desync (default `"sync"`).
+    pub sync_key: String,
+}
+
+impl Default for TileAnimationSchema2d {
+    fn default() -> Self {
+        Self {
+            root_key: "anim".to_owned(),
+            frames_key: "frames".to_owned(),
+            fps_key: "fps".to_owned(),
+            sync_key: "sync".to_owned(),
+        }
+    }
+}
+
+impl TileAnimationSchema2d {
+    /// Parses a [`TileAnimation2d`] from a tileset `customData` JSON object string (ignoring
+    /// unrelated sibling keys; returns `None` when missing, empty, or `fps <= 0`).
+    #[must_use]
+    pub fn parse(&self, custom_data: &str) -> Option<TileAnimation2d> {
+        let value: Value = serde_json::from_str(custom_data).ok()?;
+        let anim = value.get(&self.root_key)?;
+        let frames: Vec<i32> = anim
+            .get(&self.frames_key)?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_i64().and_then(|i| i32::try_from(i).ok()))
+            .collect::<Option<_>>()?;
+        #[allow(clippy::cast_possible_truncation)]
+        let fps = anim.get(&self.fps_key)?.as_f64()? as f32;
+        if frames.is_empty() || !(fps.is_finite() && fps > 0.0) {
+            return None;
+        }
+        let sync = anim
+            .get(&self.sync_key)
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some(TileAnimation2d { frames, fps, sync })
+    }
+}
+
+/// Fixed-tick animated tile sequence with optional per-cell [`tile_phase_hash_2d`] phase desync
+/// (`engine_tilemap::anim::TileAnimation` parity).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TileAnimation2d {
+    /// Ordered frame tile IDs.
+    pub frames: Vec<i32>,
+    /// Playback rate in frames per second (`> 0`).
+    pub fps: f32,
+    /// When `true`, all placed copies step in lockstep; when `false`, each cell offsets by [`tile_phase_hash_2d`].
+    pub sync: bool,
+}
+
+impl TileAnimation2d {
+    /// Whole fixed ticks per frame at `fixed_hz`.
+    #[must_use]
+    pub fn ticks_per_frame(&self, fixed_hz: f32) -> u32 {
+        whole_ticks_per_frame_2d(self.fps, fixed_hz)
+    }
+
+    /// Frame index (`0..self.frames.len()`) at fixed `tick`, offset by `phase_hash` unless `self.sync`.
+    #[must_use]
+    pub fn frame_at(&self, tick: u64, fixed_hz: f32, phase_hash: u32) -> usize {
+        let n = u64::try_from(self.frames.len().max(1)).unwrap_or(1);
+        let per_frame = u64::from(self.ticks_per_frame(fixed_hz));
+        let cycle_ticks = n.saturating_mul(per_frame).max(1);
+        let phase = if self.sync {
+            0
+        } else {
+            u64::from(phase_hash) % cycle_ticks
+        };
+        usize::try_from((tick.saturating_add(phase) / per_frame) % n).unwrap_or(0)
+    }
+
+    /// Resolves the 1-based masked `u16` tile ID at `(cell_x, cell_y)` for `tick` (`None` if empty or `<= 0`).
+    #[must_use]
+    pub fn resolve_tile_id_at_cell(
+        &self,
+        tick: u64,
+        fixed_hz: f32,
+        cell_x: i32,
+        cell_y: i32,
+        salt: u32,
+    ) -> Option<u16> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let h = tile_phase_hash_2d(cell_x, cell_y, salt);
+        let idx = self.frame_at(tick, fixed_hz, h);
+        let raw = *self.frames.get(idx)?;
+        let id = u16::try_from(raw).ok()?;
+        let masked = id & TILE_ID_MASK;
+        (masked != 0).then_some(masked)
     }
 }
 
@@ -971,6 +1097,93 @@ impl TilemapChunk2d {
                 sp.uv_rect = [u0, v0, u1, v1];
                 sp.flip_x = (raw & TILE_FLIP_X) != 0;
                 sp.flip_y = (raw & TILE_FLIP_Y) != 0;
+                sp.layer = self.layer;
+                sp.blend = self.blend;
+                sp.sort_y = py + th;
+                sp.stable_id = (u64::from(row) << 32) | u64::from(col);
+                out.push(sp);
+                emitted = emitted.saturating_add(1);
+            }
+        }
+        emitted
+    }
+
+    /// Emits frustum-culled orthogonal [`Sprite2d`] tiles evaluating `(base_tile_id, TileAnimation2d)`
+    /// rules with deterministic per-cell [`tile_phase_hash_2d`] phase desync (`cell_origin + (col, row)`, `salt`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_visible_sprites_hashed(
+        &self,
+        camera: &Camera2d,
+        cell_origin: [i32; 2],
+        salt: u32,
+        hashed_anims: &[(u16, TileAnimation2d)],
+        tick: u64,
+        fixed_hz: f32,
+        out: &mut Vec<Sprite2d>,
+    ) -> u32 {
+        let Some((c0, c1, r0, r1)) = self.visible_cell_bounds(camera) else {
+            return 0;
+        };
+        let resolved = camera.resolve();
+        let view_min_x = resolved.origin[0];
+        let view_min_y = resolved.origin[1];
+        #[allow(clippy::cast_precision_loss)]
+        let view_max_x = view_min_x + (camera.viewport_px[0].max(1) as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let view_max_y = view_min_y + (camera.viewport_px[1].max(1) as f32);
+
+        let tw = self.tile_size_px[0];
+        let th = self.tile_size_px[1];
+        let ts_cols = self.tileset_cols.max(1);
+        let ts_rows = self.tileset_rows.max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_atlas_w = 1.0 / (ts_cols as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_atlas_h = 1.0 / (ts_rows as f32);
+        let mut emitted = 0u32;
+
+        for row in r0..r1 {
+            let row_i = i32::try_from(row).unwrap_or(i32::MAX);
+            let cy = cell_origin[1].saturating_add(row_i);
+            for col in c0..c1 {
+                let raw = self.get_tile(col, row);
+                let base_id = raw & TILE_ID_MASK;
+                if base_id == 0 {
+                    continue;
+                }
+                let [px, py] = self.cell_to_world_px(col, row, TileProjection2d::Orthogonal);
+                if px + tw <= view_min_x
+                    || px >= view_max_x
+                    || py + th <= view_min_y
+                    || py >= view_max_y
+                {
+                    continue;
+                }
+                let col_i = i32::try_from(col).unwrap_or(i32::MAX);
+                let cx = cell_origin[0].saturating_add(col_i);
+                let resolved_id = hashed_anims
+                    .iter()
+                    .find(|(bid, _)| (*bid & TILE_ID_MASK) == base_id)
+                    .and_then(|(_, anim)| {
+                        anim.resolve_tile_id_at_cell(tick, fixed_hz, cx, cy, salt)
+                    })
+                    .unwrap_or(base_id);
+                if resolved_id == 0 {
+                    continue;
+                }
+                let zero_idx = u32::from(resolved_id - 1);
+                let atlas_col = zero_idx % ts_cols;
+                let atlas_row = (zero_idx / ts_cols) % ts_rows;
+                #[allow(clippy::cast_precision_loss)]
+                let u0 = (atlas_col as f32) * inv_atlas_w;
+                #[allow(clippy::cast_precision_loss)]
+                let v0 = (atlas_row as f32) * inv_atlas_h;
+
+                let mut sp = Sprite2d::new(self.texture, [px, py], [tw, th]);
+                sp.uv_rect = [u0, v0, u0 + inv_atlas_w, v0 + inv_atlas_h];
+                sp.flip_x = (raw & TILE_FLIP_X) != 0;
+                sp.flip_y = (raw & TILE_FLIP_Y) != 0;
+                sp.normal_texture = self.normal_texture;
                 sp.layer = self.layer;
                 sp.blend = self.blend;
                 sp.sort_y = py + th;

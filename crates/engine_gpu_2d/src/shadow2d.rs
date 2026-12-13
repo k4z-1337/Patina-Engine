@@ -33,6 +33,12 @@ pub const MAX_CONTACT_ELLIPSE_DIM_2D: u32 = 4096;
 /// Hardened policy cap on total 2D shadow mask quads emitted per frame (`16_384` quads).
 pub const MAX_SHADOW_QUADS_2D: u32 = 16_384;
 
+/// Hardened policy cap on `ShadowSettings2d::scene_density` (`64` scene texels per art texel).
+pub const MAX_SHADOW_DENSITY_2D: u32 = 64;
+
+/// Hardened policy cap on `ShadowSettings2d::zoom` (`4096` scene texels per world pixel).
+pub const MAX_SHADOW_ZOOM_2D: u32 = 4096;
+
 /// Frame-relative opaque texel bounding box (`max_px` exclusive; `engine_render::shadow::OpaqueBounds` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpaqueBounds2d {
@@ -259,12 +265,24 @@ impl ShadowSettings2d {
         }
     }
 
-    /// Effective art texels per world pixel (`(zoom / scene_density).max(1)`).
+    /// Clamped scene density (`1..=MAX_SHADOW_DENSITY_2D`).
+    #[must_use]
+    pub fn effective_density(&self) -> u32 {
+        self.scene_density.clamp(1, MAX_SHADOW_DENSITY_2D)
+    }
+
+    /// Effective art texels per world pixel (`(zoom.clamp(1, MAX_SHADOW_ZOOM_2D) / effective_density()).max(1)`).
     #[must_use]
     pub fn art_zoom(&self) -> u32 {
-        let z = self.zoom.max(1);
-        let d = self.scene_density.max(1);
+        let z = self.zoom.clamp(1, MAX_SHADOW_ZOOM_2D);
+        let d = self.effective_density();
         (z / d).max(1)
+    }
+
+    /// Effective scene texels per world pixel (`art_zoom() * effective_density()`).
+    #[must_use]
+    pub fn effective_scene_zoom(&self) -> u32 {
+        self.art_zoom().saturating_mul(self.effective_density())
     }
 
     /// Returns `true` when 2D shadows are enabled with positive finite opacity.
@@ -721,9 +739,12 @@ pub fn shadow_mask_cpu_2d(
     }
     #[allow(clippy::cast_precision_loss)]
     let (wf, hf) = (target_width as f32, target_height as f32);
+    let eff_density_u32 = settings.effective_density();
+    let eff_scene_zoom_u32 = settings.effective_scene_zoom();
     #[allow(clippy::cast_precision_loss)]
-    let scene_zoom = settings.zoom.max(1) as f32;
-    let density = i64::from(settings.scene_density.max(1));
+    let scene_zoom = eff_scene_zoom_u32 as f32;
+    let density = i64::from(eff_density_u32);
+    let density_f64 = f64::from(eff_density_u32);
     #[allow(clippy::cast_precision_loss)]
     let art_zoom = settings.art_zoom() as f32;
 
@@ -743,15 +764,19 @@ pub fn shadow_mask_cpu_2d(
         } else {
             1.0 / art_zoom
         };
-        let min_wx = q.origin_px[0] + q.shear_dx_px.min(0.0) - pad_world;
-        let max_wx = q.origin_px[0] + q.width_px + q.shear_dx_px.max(0.0) + pad_world;
-        let min_wy = q.origin_px[1] - pad_world;
-        let max_wy = q.origin_px[1] + q.height_px + pad_world;
+        // Camera-relative quad origin so world coordinates at +/- 1e8 preserve sub-texel precision
+        // and never overflow `i32` on the GPU.
+        let rel_ox = q.origin_px[0] - ox;
+        let rel_oy = q.origin_px[1] - oy;
+        let min_rx = rel_ox + q.shear_dx_px.min(0.0) - pad_world;
+        let max_rx = rel_ox + q.width_px + q.shear_dx_px.max(0.0) + pad_world;
+        let min_ry = rel_oy - pad_world;
+        let max_ry = rel_oy + q.height_px + pad_world;
 
-        let px0_f = ((min_wx - ox) * inv_w * wf).floor().max(0.0);
-        let px1_f = ((max_wx - ox) * inv_w * wf).ceil().clamp(0.0, wf);
-        let py0_f = ((min_wy - oy) * inv_h * hf).floor().max(0.0);
-        let py1_f = ((max_wy - oy) * inv_h * hf).ceil().clamp(0.0, hf);
+        let px0_f = (min_rx * inv_w * wf).floor().max(0.0);
+        let px1_f = (max_rx * inv_w * wf).ceil().clamp(0.0, wf);
+        let py0_f = (min_ry * inv_h * hf).floor().max(0.0);
+        let py1_f = (max_ry * inv_h * hf).ceil().clamp(0.0, hf);
         if px1_f <= px0_f || py1_f <= py0_f {
             continue;
         }
@@ -766,9 +791,19 @@ pub fn shadow_mask_cpu_2d(
             (py1_f as u32).min(target_height),
         );
 
+        let rem_x =
+            (f64::from(q.origin_px[0]) * f64::from(eff_scene_zoom_u32)).rem_euclid(density_f64);
+        let rem_y =
+            (f64::from(q.origin_px[1]) * f64::from(eff_scene_zoom_u32)).rem_euclid(density_f64);
+        #[allow(clippy::cast_possible_truncation)]
+        let (rem_xf, rem_yf) = (rem_x as f32, rem_y as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let density_f = eff_density_u32 as f32;
+
         for py in py0..py1 {
             #[allow(clippy::cast_precision_loss)]
-            let world_y = oy + (((py as f32) + 0.5) / hf) / inv_h;
+            let rel_wy = (((py as f32) + 0.5) / hf) / inv_h;
+            let local_y = rel_wy - rel_oy;
             for px in px0..px1 {
                 let Ok(m_idx) =
                     usize::try_from(u64::from(py) * u64::from(target_width) + u64::from(px))
@@ -779,14 +814,15 @@ pub fn shadow_mask_cpu_2d(
                     continue;
                 }
                 #[allow(clippy::cast_precision_loss)]
-                let world_x = ox + (((px as f32) + 0.5) / wf) / inv_w;
+                let rel_wx = (((px as f32) + 0.5) / wf) / inv_w;
+                let local_x = rel_wx - rel_ox;
 
                 let hit = match *source {
                     ShadowSource2d::Contact => {
-                        world_x >= q.origin_px[0]
-                            && world_x < q.origin_px[0] + q.width_px
-                            && world_y >= q.origin_px[1]
-                            && world_y < q.origin_px[1] + q.height_px
+                        local_x >= 0.0
+                            && local_x < q.width_px
+                            && local_y >= 0.0
+                            && local_y < q.height_px
                     }
                     ShadowSource2d::Rgba8 {
                         width: tw,
@@ -797,18 +833,17 @@ pub fn shadow_mask_cpu_2d(
                             false
                         } else {
                             #[allow(clippy::cast_possible_truncation)]
-                            let wt_x = (world_x * scene_zoom).floor() as i64;
+                            let wt_rel_x = (local_x * scene_zoom + rem_xf).floor() as i64;
                             #[allow(clippy::cast_possible_truncation)]
-                            let wt_y = (world_y * scene_zoom).floor() as i64;
-                            let art_x = wt_x.div_euclid(density);
-                            let art_y = wt_y.div_euclid(density);
+                            let wt_rel_y = (local_y * scene_zoom + rem_yf).floor() as i64;
+                            let art_rel_x = wt_rel_x.div_euclid(density);
+                            let art_rel_y = wt_rel_y.div_euclid(density);
                             #[allow(clippy::cast_precision_loss)]
-                            let wc_x = ((art_x as f32) + 0.5) / art_zoom;
+                            let lc_x = ((art_rel_x as f32) + 0.5 - rem_xf / density_f) / art_zoom;
                             #[allow(clippy::cast_precision_loss)]
-                            let wc_y = ((art_y as f32) + 0.5) / art_zoom;
-                            let v = (wc_y - q.origin_px[1]) / q.height_px.max(1e-4);
-                            let u =
-                                (wc_x - q.origin_px[0] - q.shear_dx_px * v) / q.width_px.max(1e-4);
+                            let lc_y = ((art_rel_y as f32) + 0.5 - rem_yf / density_f) / art_zoom;
+                            let v = lc_y / q.height_px.max(1e-4);
+                            let u = (lc_x - q.shear_dx_px * v) / q.width_px.max(1e-4);
                             if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
                                 false
                             } else {
@@ -844,18 +879,17 @@ pub fn shadow_mask_cpu_2d(
                             false
                         } else {
                             #[allow(clippy::cast_possible_truncation)]
-                            let wt_x = (world_x * scene_zoom).floor() as i64;
+                            let wt_rel_x = (local_x * scene_zoom + rem_xf).floor() as i64;
                             #[allow(clippy::cast_possible_truncation)]
-                            let wt_y = (world_y * scene_zoom).floor() as i64;
-                            let art_x = wt_x.div_euclid(density);
-                            let art_y = wt_y.div_euclid(density);
+                            let wt_rel_y = (local_y * scene_zoom + rem_yf).floor() as i64;
+                            let art_rel_x = wt_rel_x.div_euclid(density);
+                            let art_rel_y = wt_rel_y.div_euclid(density);
                             #[allow(clippy::cast_precision_loss)]
-                            let wc_x = ((art_x as f32) + 0.5) / art_zoom;
+                            let lc_x = ((art_rel_x as f32) + 0.5 - rem_xf / density_f) / art_zoom;
                             #[allow(clippy::cast_precision_loss)]
-                            let wc_y = ((art_y as f32) + 0.5) / art_zoom;
-                            let v = (wc_y - q.origin_px[1]) / q.height_px.max(1e-4);
-                            let u =
-                                (wc_x - q.origin_px[0] - q.shear_dx_px * v) / q.width_px.max(1e-4);
+                            let lc_y = ((art_rel_y as f32) + 0.5 - rem_yf / density_f) / art_zoom;
+                            let v = lc_y / q.height_px.max(1e-4);
+                            let u = (lc_x - q.shear_dx_px * v) / q.width_px.max(1e-4);
                             if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
                                 false
                             } else {
@@ -958,6 +992,7 @@ struct ShadowInstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) shear_cutoff_row: vec4<f32>,
     @location(3) tex_meta: vec4<u32>,
+    @location(4) origin_rem: vec4<f32>,
 };
 
 struct ContactVsOut {
@@ -973,9 +1008,9 @@ fn vs_contact(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ContactVsO
         vec2<f32>(0.0, 1.0),
     );
     let corner = corners[vid];
-    let world_px = inst.origin_size.xy + corner * inst.origin_size.zw + vec2<f32>(0.0, shadow_grid.scene_zoom_art_zoom_density_pad.w * 0.0);
-    let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
-    let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+    let rel_px = (inst.origin_size.xy - camera.origin_inv_size.xy) + corner * inst.origin_size.zw + vec2<f32>(inst.origin_rem.w * 0.0, shadow_grid.scene_zoom_art_zoom_density_pad.w * 0.0);
+    let ndc_x = rel_px.x * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - rel_px.y * camera.origin_inv_size.w * 2.0;
     var out: ContactVsOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
     return out;
@@ -1010,12 +1045,13 @@ struct ShadowInstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) shear_cutoff_row: vec4<f32>,
     @location(3) tex_meta: vec4<u32>,
+    @location(4) origin_rem: vec4<f32>,
 };
 
 struct ShadowVsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_px: vec2<f32>,
-    @location(1) origin: vec2<f32>,
+    @location(0) local_px: vec2<f32>,
+    @location(1) origin_rem: vec2<f32>,
     @location(2) geom: vec3<f32>,
     @location(3) uv_rect: vec4<f32>,
     @location(4) cutoff: f32,
@@ -1040,18 +1076,17 @@ fn vs_shadow(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ShadowVsOut
     let corner = corners[vid];
     let pad = shadow_grid.scene_zoom_art_zoom_density_pad.w;
     let shear_dx = inst.shear_cutoff_row.x;
-    let min_x = inst.origin_size.x + min(0.0, shear_dx) - pad;
-    let max_x = inst.origin_size.x + inst.origin_size.z + max(0.0, shear_dx) + pad;
-    let min_y = inst.origin_size.y - pad;
-    let max_y = inst.origin_size.y + inst.origin_size.w + pad;
-    let world = vec2<f32>(mix(min_x, max_x, corner.x), mix(min_y, max_y, corner.y));
-    let ndc_x = (world.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
-    let ndc_y = 1.0 - (world.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+    let off_min = vec2<f32>(min(0.0, shear_dx) - pad, -pad);
+    let off_max = vec2<f32>(inst.origin_size.z + max(0.0, shear_dx) + pad, inst.origin_size.w + pad);
+    let local_px = mix(off_min, off_max, corner);
+    let rel_px = (inst.origin_size.xy - camera.origin_inv_size.xy) + local_px;
+    let ndc_x = rel_px.x * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - rel_px.y * camera.origin_inv_size.w * 2.0;
 
     var out: ShadowVsOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.world_px = world;
-    out.origin = inst.origin_size.xy;
+    out.local_px = local_px;
+    out.origin_rem = inst.origin_rem.xy;
     out.geom = vec3<f32>(inst.origin_size.z, shear_dx, inst.origin_size.w);
     out.uv_rect = inst.uv_rect;
     out.cutoff = inst.shear_cutoff_row.y;
@@ -1062,12 +1097,13 @@ fn vs_shadow(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ShadowVsOut
 fn fs_shadow(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let scene_zoom = max(shadow_grid.scene_zoom_art_zoom_density_pad.x, 1.0);
     let art_zoom = max(shadow_grid.scene_zoom_art_zoom_density_pad.y, 1.0);
-    let density = max(i32(round(shadow_grid.scene_zoom_art_zoom_density_pad.z)), 1);
-    let wt = vec2<i32>(floor(in.world_px * scene_zoom));
-    let art = vec2<i32>(shadow_div_euclid_1(wt.x, density), shadow_div_euclid_1(wt.y, density));
-    let w_center = (vec2<f32>(art) + vec2<f32>(0.5)) / art_zoom;
-    let v = (w_center.y - in.origin.y) / max(in.geom.z, 0.0001);
-    let u = (w_center.x - in.origin.x - in.geom.y * v) / max(in.geom.x, 0.0001);
+    let density_f = max(round(shadow_grid.scene_zoom_art_zoom_density_pad.z), 1.0);
+    let density = max(i32(density_f), 1);
+    let wt_rel = vec2<i32>(floor(in.local_px * scene_zoom + in.origin_rem));
+    let art_rel = vec2<i32>(shadow_div_euclid_1(wt_rel.x, density), shadow_div_euclid_1(wt_rel.y, density));
+    let local_center = (vec2<f32>(art_rel) + vec2<f32>(0.5) - in.origin_rem / density_f) / art_zoom;
+    let v = local_center.y / max(in.geom.z, 0.0001);
+    let u = (local_center.x - in.geom.y * v) / max(in.geom.x, 0.0001);
     let inside = u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0;
     let uv = mix(in.uv_rect.xy, in.uv_rect.zw, clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0)));
     let tex_dim = vec2<f32>(max(textureDimensions(sprite_tex), vec2<u32>(1u)));
@@ -1103,12 +1139,13 @@ struct ShadowInstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) shear_cutoff_row: vec4<f32>,
     @location(3) tex_meta: vec4<u32>,
+    @location(4) origin_rem: vec4<f32>,
 };
 
 struct ShadowVsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_px: vec2<f32>,
-    @location(1) origin: vec2<f32>,
+    @location(0) local_px: vec2<f32>,
+    @location(1) origin_rem: vec2<f32>,
     @location(2) geom: vec3<f32>,
     @location(3) uv_rect: vec4<f32>,
     @location(4) cutoff: f32,
@@ -1134,18 +1171,17 @@ fn vs_shadow(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ShadowVsOut
     let corner = corners[vid];
     let pad = shadow_grid.scene_zoom_art_zoom_density_pad.w;
     let shear_dx = inst.shear_cutoff_row.x;
-    let min_x = inst.origin_size.x + min(0.0, shear_dx) - pad;
-    let max_x = inst.origin_size.x + inst.origin_size.z + max(0.0, shear_dx) + pad;
-    let min_y = inst.origin_size.y - pad;
-    let max_y = inst.origin_size.y + inst.origin_size.w + pad;
-    let world = vec2<f32>(mix(min_x, max_x, corner.x), mix(min_y, max_y, corner.y));
-    let ndc_x = (world.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
-    let ndc_y = 1.0 - (world.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+    let off_min = vec2<f32>(min(0.0, shear_dx) - pad, -pad);
+    let off_max = vec2<f32>(inst.origin_size.z + max(0.0, shear_dx) + pad, inst.origin_size.w + pad);
+    let local_px = mix(off_min, off_max, corner);
+    let rel_px = (inst.origin_size.xy - camera.origin_inv_size.xy) + local_px;
+    let ndc_x = rel_px.x * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - rel_px.y * camera.origin_inv_size.w * 2.0;
 
     var out: ShadowVsOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.world_px = world;
-    out.origin = inst.origin_size.xy;
+    out.local_px = local_px;
+    out.origin_rem = inst.origin_rem.xy;
     out.geom = vec3<f32>(inst.origin_size.z, shear_dx, inst.origin_size.w);
     out.uv_rect = inst.uv_rect;
     out.cutoff = inst.shear_cutoff_row.y;
@@ -1157,12 +1193,13 @@ fn vs_shadow(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ShadowVsOut
 fn fs_shadow(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let scene_zoom = max(shadow_grid.scene_zoom_art_zoom_density_pad.x, 1.0);
     let art_zoom = max(shadow_grid.scene_zoom_art_zoom_density_pad.y, 1.0);
-    let density = max(i32(round(shadow_grid.scene_zoom_art_zoom_density_pad.z)), 1);
-    let wt = vec2<i32>(floor(in.world_px * scene_zoom));
-    let art = vec2<i32>(shadow_div_euclid_1(wt.x, density), shadow_div_euclid_1(wt.y, density));
-    let w_center = (vec2<f32>(art) + vec2<f32>(0.5)) / art_zoom;
-    let v = (w_center.y - in.origin.y) / max(in.geom.z, 0.0001);
-    let u = (w_center.x - in.origin.x - in.geom.y * v) / max(in.geom.x, 0.0001);
+    let density_f = max(round(shadow_grid.scene_zoom_art_zoom_density_pad.z), 1.0);
+    let density = max(i32(density_f), 1);
+    let wt_rel = vec2<i32>(floor(in.local_px * scene_zoom + in.origin_rem));
+    let art_rel = vec2<i32>(shadow_div_euclid_1(wt_rel.x, density), shadow_div_euclid_1(wt_rel.y, density));
+    let local_center = (vec2<f32>(art_rel) + vec2<f32>(0.5) - in.origin_rem / density_f) / art_zoom;
+    let v = local_center.y / max(in.geom.z, 0.0001);
+    let u = (local_center.x - in.geom.y * v) / max(in.geom.x, 0.0001);
     let inside = u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0;
     let uv = mix(in.uv_rect.xy, in.uv_rect.zw, clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0)));
     let tex_dim = vec2<f32>(max(textureDimensions(sprite_textures[in.tex_index]), vec2<u32>(1u)));
@@ -1198,12 +1235,13 @@ struct ShadowInstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) shear_cutoff_row: vec4<f32>,
     @location(3) tex_meta: vec4<u32>,
+    @location(4) origin_rem: vec4<f32>,
 };
 
 struct ShadowVsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_px: vec2<f32>,
-    @location(1) origin: vec2<f32>,
+    @location(0) local_px: vec2<f32>,
+    @location(1) origin_rem: vec2<f32>,
     @location(2) geom: vec3<f32>,
     @location(3) uv_rect: vec4<f32>,
     @location(4) cutoff_row: vec2<f32>,
@@ -1228,18 +1266,17 @@ fn vs_shadow(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ShadowVsOut
     let corner = corners[vid];
     let pad = shadow_grid.scene_zoom_art_zoom_density_pad.w;
     let shear_dx = inst.shear_cutoff_row.x;
-    let min_x = inst.origin_size.x + min(0.0, shear_dx) - pad;
-    let max_x = inst.origin_size.x + inst.origin_size.z + max(0.0, shear_dx) + pad;
-    let min_y = inst.origin_size.y - pad;
-    let max_y = inst.origin_size.y + inst.origin_size.w + pad;
-    let world = vec2<f32>(mix(min_x, max_x, corner.x), mix(min_y, max_y, corner.y));
-    let ndc_x = (world.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
-    let ndc_y = 1.0 - (world.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+    let off_min = vec2<f32>(min(0.0, shear_dx) - pad, -pad);
+    let off_max = vec2<f32>(inst.origin_size.z + max(0.0, shear_dx) + pad, inst.origin_size.w + pad);
+    let local_px = mix(off_min, off_max, corner);
+    let rel_px = (inst.origin_size.xy - camera.origin_inv_size.xy) + local_px;
+    let ndc_x = rel_px.x * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - rel_px.y * camera.origin_inv_size.w * 2.0;
 
     var out: ShadowVsOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.world_px = world;
-    out.origin = inst.origin_size.xy;
+    out.local_px = local_px;
+    out.origin_rem = inst.origin_rem.xy;
     out.geom = vec3<f32>(inst.origin_size.z, shear_dx, inst.origin_size.w);
     out.uv_rect = inst.uv_rect;
     out.cutoff_row = inst.shear_cutoff_row.yz;
@@ -1250,12 +1287,13 @@ fn vs_shadow(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ShadowVsOut
 fn fs_shadow(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let scene_zoom = max(shadow_grid.scene_zoom_art_zoom_density_pad.x, 1.0);
     let art_zoom = max(shadow_grid.scene_zoom_art_zoom_density_pad.y, 1.0);
-    let density = max(i32(round(shadow_grid.scene_zoom_art_zoom_density_pad.z)), 1);
-    let wt = vec2<i32>(floor(in.world_px * scene_zoom));
-    let art = vec2<i32>(shadow_div_euclid_1(wt.x, density), shadow_div_euclid_1(wt.y, density));
-    let w_center = (vec2<f32>(art) + vec2<f32>(0.5)) / art_zoom;
-    let v = (w_center.y - in.origin.y) / max(in.geom.z, 0.0001);
-    let u = (w_center.x - in.origin.x - in.geom.y * v) / max(in.geom.x, 0.0001);
+    let density_f = max(round(shadow_grid.scene_zoom_art_zoom_density_pad.z), 1.0);
+    let density = max(i32(density_f), 1);
+    let wt_rel = vec2<i32>(floor(in.local_px * scene_zoom + in.origin_rem));
+    let art_rel = vec2<i32>(shadow_div_euclid_1(wt_rel.x, density), shadow_div_euclid_1(wt_rel.y, density));
+    let local_center = (vec2<f32>(art_rel) + vec2<f32>(0.5) - in.origin_rem / density_f) / art_zoom;
+    let v = local_center.y / max(in.geom.z, 0.0001);
+    let u = (local_center.x - in.geom.y * v) / max(in.geom.x, 0.0001);
     let inside = u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0;
     let uv = mix(in.uv_rect.xy, in.uv_rect.zw, clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0)));
     let tex_dim = vec2<f32>(max(textureDimensions(index_tex), vec2<u32>(1u)));
@@ -1338,26 +1376,39 @@ pub(crate) struct ShadowQuadGpu {
     pub(crate) uv_rect: [f32; 4],
     pub(crate) shear_cutoff_row: [f32; 4],
     pub(crate) tex_meta: [u32; 4],
+    pub(crate) origin_rem: [f32; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<ShadowQuadGpu>() == 64);
+    assert!(std::mem::size_of::<ShadowQuadGpu>() == 80);
 };
 
 impl ShadowQuadGpu {
-    pub(crate) fn from_quad(q: &ShadowQuad2d, tex_index: u32) -> Self {
+    pub(crate) fn from_quad(
+        q: &ShadowQuad2d,
+        tex_index: u32,
+        eff_scene_zoom: u32,
+        eff_density: u32,
+    ) -> Self {
+        let z = f64::from(eff_scene_zoom.max(1));
+        let d = f64::from(eff_density.max(1));
+        let rem_x = (f64::from(q.origin_px[0]) * z).rem_euclid(d);
+        let rem_y = (f64::from(q.origin_px[1]) * z).rem_euclid(d);
+        #[allow(clippy::cast_possible_truncation)]
+        let (rx, ry) = (rem_x as f32, rem_y as f32);
         Self {
             origin_size: [q.origin_px[0], q.origin_px[1], q.width_px, q.height_px],
             uv_rect: q.uv_rect,
             shear_cutoff_row: [q.shear_dx_px, q.alpha_cutoff, f32::from(q.palette_row), 0.0],
             tex_meta: [tex_index, 0, 0, 0],
+            origin_rem: [rx, ry, 0.0, 0.0],
         }
     }
 }
 
 pub(crate) fn shadow_quad_instance_layout() -> VertexBufferLayout {
     VertexBufferLayout {
-        array_stride: 64,
+        array_stride: 80,
         step_mode: VertexStepMode::Instance,
         attributes: vec![
             VertexAttribute {
@@ -1379,6 +1430,11 @@ pub(crate) fn shadow_quad_instance_layout() -> VertexBufferLayout {
                 offset: 48,
                 shader_location: 3,
                 format: VertexFormat::Uint32x4,
+            },
+            VertexAttribute {
+                offset: 64,
+                shader_location: 4,
+                format: VertexFormat::Float32x4,
             },
         ],
     }
@@ -1427,7 +1483,8 @@ impl Shadow2dGpuResources {
             ..TextureDesc::default()
         })?;
 
-        let ring_bytes = u64::from(max_sprites_per_frame.clamp(64, MAX_SHADOW_QUADS_2D)) * 64 * 4;
+        let _ = max_sprites_per_frame;
+        let ring_bytes = u64::from(MAX_SHADOW_QUADS_2D) * 80 + 512;
         let ring = match DynamicBufferRing::new(
             gpu,
             &BufferRingDesc {

@@ -26,6 +26,10 @@ use crate::lighting::{
     DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings,
     pack_raw_lights_with_normal_height, preprocess_lights_cpu,
 };
+use crate::look2d::{
+    FlashLimiter2d, GradeLut2d, GradeLutHandle2d, GradeLutSlot2d, GradeSettings2d, GradeUniformGpu,
+    Look2dGpuResources, ScreenTransition2d, TransitionKind2d, TransitionUniformGpu,
+};
 use crate::mesh2d::{MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, Vertex2d};
 use crate::postfx::{
     COLOR_LUT_STRIP_HEIGHT_2D, COLOR_LUT_STRIP_WIDTH_2D, ColorLut2d, GpuBloom2dUniform,
@@ -1407,6 +1411,12 @@ pub struct FrameStats2d {
     /// Number of instanced draw calls issued in `"shadow_mask_2d"` (`0` when unused).
     #[serde(default)]
     pub shadow_draw_calls: u32,
+    /// Whether the lazy arbitrary-`N` (`2..=45`) dual-LUT color-grading pass executed this frame.
+    #[serde(default)]
+    pub grade_active: bool,
+    /// Whether the lazy 2D screen transition pass (`Fade`, `Wipe`, `Mosaic`, `Flash`) executed this frame.
+    #[serde(default)]
+    pub transition_active: bool,
 }
 
 struct CoreSprites2dFeature;
@@ -4970,6 +4980,9 @@ pub struct Renderer2d {
     weather: Option<Weather2dResources>,
     stencil: Option<StencilMask2dResources>,
     shadow: Option<Shadow2dGpuResources>,
+    look: Option<Look2dGpuResources>,
+    grade_luts: Vec<GradeLutSlot2d>,
+    flash_limiter: FlashLimiter2d,
     index_textures: Vec<IndexTexSlot2d>,
     palette_strips: Vec<PaletteStripSlot2d>,
     indexed_gpu: Option<IndexedSpriteGpuResources>,
@@ -4982,6 +4995,23 @@ pub struct Renderer2d {
 impl Renderer2d {
     /// Initializes the lean 2D renderer on `gpu`.
     pub fn new(gpu: &mut GpuDevice, config: Renderer2dConfig) -> Result<Self, GpuError> {
+        if config.width == 0 || config.height == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "Renderer2dConfig.width/height",
+                detail: format!(
+                    "viewport dimensions must be >= 1, got {}x{}",
+                    config.width, config.height
+                ),
+            });
+        }
+        let max_dim = gpu.capabilities().max_texture_dimension_2d;
+        if config.width > max_dim || config.height > max_dim {
+            return Err(GpuError::SizeOutOfBounds {
+                label: "renderer2d_scene_color".to_owned(),
+                requested: u64::from(config.width.max(config.height)),
+                limit: u64::from(max_dim),
+            });
+        }
         let mut features = RenderFeatureRegistry::new();
         features.register(Box::new(CoreSprites2dFeature))?;
         if config.include_lighting_feature {
@@ -5323,6 +5353,9 @@ impl Renderer2d {
             weather: None,
             stencil: None,
             shadow: None,
+            look: None,
+            grade_luts: Vec::new(),
+            flash_limiter: FlashLimiter2d::new(),
             index_textures: Vec::new(),
             palette_strips: Vec::new(),
             indexed_gpu: None,
@@ -6090,6 +6123,9 @@ impl Renderer2d {
         if let Some(shadow) = self.shadow.as_mut() {
             shadow.resize(gpu, new_w, new_h)?;
         }
+        if let Some(look) = self.look.as_mut() {
+            look.resize(gpu, new_w, new_h)?;
+        }
         let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
         let old_normal = std::mem::replace(&mut self.scene_normal, new_normal);
         let old_lit = std::mem::replace(&mut self.lit_color, new_lit);
@@ -6146,6 +6182,102 @@ impl Renderer2d {
     #[must_use]
     pub fn shadow_mask_texture(&self) -> Option<TextureHandle> {
         self.shadow.as_ref().map(|s| s.mask_tex)
+    }
+
+    /// Mutable access to this renderer's sliding-window WCAG photosensitivity [`FlashLimiter2d`].
+    pub fn flash_limiter_mut(&mut self) -> &mut FlashLimiter2d {
+        &mut self.flash_limiter
+    }
+
+    /// Uploads a validated `N² × N` (`2 <= N <= 45`) [`GradeLut2d`] RGBA8 strip for [`GradeSettings2d`]
+    /// dual-LUT color grading (`engine_render::grade` parity).
+    pub fn register_grade_lut(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        lut: &GradeLut2d,
+    ) -> Result<GradeLutHandle2d, GpuError> {
+        let Some(cube_n) = lut.cube_size() else {
+            return Err(GpuError::InvalidDescriptor {
+                field: "GradeLut2d",
+                detail: format!(
+                    "expected N*N x N RGBA8 strip with 2 <= N <= 45, got {}x{} ({} bytes)",
+                    lut.width,
+                    lut.height,
+                    lut.rgba8.len()
+                ),
+            });
+        };
+        let tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width: lut.width,
+            height: lut.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        if let Err(err) = gpu.write_texture_2d(tex, &lut.rgba8) {
+            let _ = gpu.destroy_texture(tex);
+            return Err(err);
+        }
+        if let Some((free_idx, slot)) = self
+            .grade_luts
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| s.live.is_none() && s.generation < u32::MAX)
+        {
+            slot.generation = slot.generation.saturating_add(1);
+            slot.live = Some((tex, cube_n));
+            return Ok(GradeLutHandle2d::new(
+                u32::try_from(free_idx).unwrap_or(0),
+                slot.generation,
+            ));
+        }
+        let idx = u32::try_from(self.grade_luts.len()).map_err(|_| {
+            let _ = gpu.destroy_texture(tex);
+            GpuError::ArithmeticOverflow {
+                context: "register_grade_lut::index",
+            }
+        })?;
+        self.grade_luts.push(GradeLutSlot2d {
+            generation: 1,
+            live: Some((tex, cube_n)),
+        });
+        Ok(GradeLutHandle2d::new(idx, 1))
+    }
+
+    /// Unregisters a live [`GradeLutHandle2d`] and releases its GPU texture and cached bind groups.
+    pub fn unregister_grade_lut(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: GradeLutHandle2d,
+    ) -> Result<(), GpuError> {
+        let idx_usize =
+            usize::try_from(handle.index()).map_err(|_| GpuError::InvalidDescriptor {
+                field: "GradeLutHandle2d",
+                detail: "invalid grade LUT handle".to_owned(),
+            })?;
+        let Some(slot) = self.grade_luts.get_mut(idx_usize) else {
+            return Err(GpuError::InvalidDescriptor {
+                field: "GradeLutHandle2d",
+                detail: "out-of-range GradeLutHandle2d".to_owned(),
+            });
+        };
+        if slot.generation != handle.generation() || slot.live.is_none() {
+            return Err(GpuError::InvalidDescriptor {
+                field: "GradeLutHandle2d",
+                detail: "stale or already unregistered GradeLutHandle2d".to_owned(),
+            });
+        }
+        let old = slot.live.take();
+        slot.generation = slot.generation.saturating_add(1);
+        if let Some(look) = self.look.as_mut() {
+            look.invalidate_lut_slot(gpu, handle.index());
+        }
+        if let Some((tex, _)) = old {
+            gpu.destroy_texture(tex)?;
+        }
+        Ok(())
     }
 
     /// Renders a sorted batch of 2D sprites (plus optional dynamic 2D lighting) into the
@@ -6534,6 +6666,10 @@ impl Renderer2d {
             &[],
             &[],
             None,
+            None,
+            None,
+            0,
+            true,
         )
     }
 
@@ -6570,6 +6706,10 @@ impl Renderer2d {
             &[],
             &[],
             None,
+            None,
+            None,
+            0,
+            true,
         )
     }
 
@@ -6604,6 +6744,10 @@ impl Renderer2d {
             shadow_casters,
             &[],
             Some(shadow_settings),
+            None,
+            None,
+            0,
+            true,
         )
     }
 
@@ -6644,6 +6788,58 @@ impl Renderer2d {
             shadow_casters,
             indexed_shadow_casters,
             shadow_settings,
+            None,
+            None,
+            0,
+            true,
+        )
+    }
+
+    /// Renders a 2D scene with full Look-stack support: lazy `R8Unorm` `Max`-blend cast/contact
+    /// shadows, arbitrary-`N` (`2..=45`) dual-LUT time-of-day color grading ([`GradeSettings2d`]),
+    /// and WCAG photosensitivity-limited [`ScreenTransition2d`] (`Fade`, `Wipe`, `Mosaic`, `Flash`
+    /// gated by [`Self::flash_limiter_mut`] at `now_ns` / `flash_enabled`, keeping `Layer2d::UI`
+    /// crisp and legible above grades and transitions).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_look(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        masks: &[SpriteMask2d],
+        indexed_masks: &[IndexedSpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        shadow_casters: &[SpriteShadowCaster2d],
+        indexed_shadow_casters: &[IndexedShadowCaster2d],
+        shadow_settings: Option<&ShadowSettings2d>,
+        grade_settings: Option<&GradeSettings2d>,
+        transition: Option<&ScreenTransition2d>,
+        now_ns: u64,
+        flash_enabled: bool,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal_ex(
+            gpu,
+            camera.to_uniform(),
+            masks,
+            indexed_masks,
+            sprites,
+            indexed_sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            None,
+            shadow_casters,
+            indexed_shadow_casters,
+            shadow_settings,
+            grade_settings,
+            transition,
+            now_ns,
+            flash_enabled,
         )
     }
 
@@ -6710,6 +6906,10 @@ impl Renderer2d {
             &[],
             &[],
             None,
+            None,
+            None,
+            0,
+            true,
         )?;
         Ok((tex, sub_texel_frac, stats))
     }
@@ -6804,6 +7004,10 @@ impl Renderer2d {
             &[],
             &[],
             None,
+            None,
+            None,
+            0,
+            true,
         )
     }
 
@@ -6828,6 +7032,10 @@ impl Renderer2d {
         shadow_casters: &[SpriteShadowCaster2d],
         indexed_shadow_casters: &[IndexedShadowCaster2d],
         shadow_settings: Option<&ShadowSettings2d>,
+        grade_settings: Option<&GradeSettings2d>,
+        transition: Option<&ScreenTransition2d>,
+        now_ns: u64,
+        flash_enabled: bool,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
         enum DrawItem<'a> {
             Sprite(&'a Sprite2d),
@@ -6963,11 +7171,70 @@ impl Renderer2d {
         let postfx_active = post_fx.is_some_and(|p| !p.is_identity());
         let fog_of_war_active = fog_of_war.is_some_and(|f| f.settings.enabled);
         let weather_active = weather.is_some_and(Weather2dSettings::is_active);
+        let resolved_grade = grade_settings.filter(|g| g.is_active()).and_then(|g| {
+            let ha = g.lut_a?;
+            let slot_a = self.grade_luts.get(usize::try_from(ha.index()).ok()?)?;
+            if slot_a.generation != ha.generation() {
+                return None;
+            }
+            let (tex_a, cube_n) = slot_a.live?;
+            let blend_c = if g.blend.is_finite() {
+                g.blend.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (slot_b_key, tex_b, eff_blend) = if blend_c > 0.0
+                && let Some(hb) = g.lut_b
+                && let Some(slot_b) = usize::try_from(hb.index())
+                    .ok()
+                    .and_then(|u| self.grade_luts.get(u))
+                && slot_b.generation == hb.generation()
+                && let Some((tb, nb)) = slot_b.live
+                && nb == cube_n
+            {
+                (hb.index(), tb, blend_c)
+            } else {
+                (ha.index(), tex_a, 0.0)
+            };
+            Some((
+                (ha.index(), slot_b_key),
+                tex_a,
+                tex_b,
+                eff_blend,
+                g.strength.clamp(0.0, 1.0),
+                cube_n,
+            ))
+        });
+        let grade_active = resolved_grade.is_some();
+
+        let resolved_transition = match transition {
+            Some(tr) if matches!(tr.kind, TransitionKind2d::Flash) => {
+                let cov = tr.coverage();
+                if self.flash_limiter.allow(tr.id, cov, now_ns, flash_enabled) && cov > 0.0 {
+                    Some((tr.kind, cov, tr.color_rgba))
+                } else {
+                    None
+                }
+            }
+            Some(tr) => {
+                self.flash_limiter.interrupt();
+                let cov = tr.coverage();
+                (cov > 0.0).then_some((tr.kind, cov, tr.color_rgba))
+            }
+            None => {
+                self.flash_limiter.interrupt();
+                None
+            }
+        };
+        let transition_active = resolved_transition.is_some();
+
         let defer_ui_overlay = lighting_active
             || !water_regions.is_empty()
             || !distortions.is_empty()
             || fog_of_war_active
             || weather_active
+            || grade_active
+            || transition_active
             || (postfx_active && post_fx.is_some_and(|p| !p.affect_ui));
 
         gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
@@ -7329,6 +7596,8 @@ impl Renderer2d {
         let mut shadow_indexed_raw: Vec<(BindGroupHandle, ShadowQuadGpu)> = Vec::new();
         let shadow_cap = usize::try_from(MAX_SHADOW_QUADS_2D).unwrap_or(16_384);
         if let Some(sh_cfg) = shadow_settings.filter(|s| s.is_active()) {
+            let eff_sz = sh_cfg.effective_scene_zoom();
+            let eff_d = sh_cfg.effective_density();
             let total_now = |c: &[ShadowQuadGpu],
                              r: &[(BindGroupHandle, ShadowQuadGpu)],
                              ix: &[(BindGroupHandle, ShadowQuadGpu)]|
@@ -7349,7 +7618,7 @@ impl Renderer2d {
                     let resolved = self.table.resolve_or_error(sc.sprite.texture);
                     shadow_rgba_raw.push((
                         resolved.bind_group,
-                        ShadowQuadGpu::from_quad(&sil, resolved.shader_index),
+                        ShadowQuadGpu::from_quad(&sil, resolved.shader_index, eff_sz, eff_d),
                     ));
                 }
                 for cq in &built.contact {
@@ -7358,7 +7627,7 @@ impl Renderer2d {
                     {
                         break;
                     }
-                    shadow_contact_quads.push(ShadowQuadGpu::from_quad(cq, 0));
+                    shadow_contact_quads.push(ShadowQuadGpu::from_quad(cq, 0, eff_sz, eff_d));
                 }
             }
             for isc in indexed_shadow_casters {
@@ -7401,7 +7670,8 @@ impl Renderer2d {
                     && total_now(&shadow_contact_quads, &shadow_rgba_raw, &shadow_indexed_raw)
                         < shadow_cap
                 {
-                    shadow_indexed_raw.push((pair_bg, ShadowQuadGpu::from_quad(&sil, 0)));
+                    shadow_indexed_raw
+                        .push((pair_bg, ShadowQuadGpu::from_quad(&sil, 0, eff_sz, eff_d)));
                 }
                 for cq in &built.contact {
                     if total_now(&shadow_contact_quads, &shadow_rgba_raw, &shadow_indexed_raw)
@@ -7409,7 +7679,7 @@ impl Renderer2d {
                     {
                         break;
                     }
-                    shadow_contact_quads.push(ShadowQuadGpu::from_quad(cq, 0));
+                    shadow_contact_quads.push(ShadowQuadGpu::from_quad(cq, 0, eff_sz, eff_d));
                 }
             }
         }
@@ -8246,12 +8516,12 @@ impl Renderer2d {
                     sh.resolve_pipe
                 };
                 #[allow(clippy::cast_precision_loss)]
-                let scene_zoom = sh_cfg.zoom.max(1) as f32;
+                let scene_zoom = sh_cfg.effective_scene_zoom() as f32;
                 #[allow(clippy::cast_precision_loss)]
                 let art_zoom = sh_cfg.art_zoom() as f32;
                 #[allow(clippy::cast_precision_loss)]
-                let density_f = sh_cfg.scene_density.max(1) as f32;
-                let pad_world = if sh_cfg.scene_density > 1 {
+                let density_f = sh_cfg.effective_density() as f32;
+                let pad_world = if sh_cfg.effective_density() > 1 {
                     1.0 / art_zoom
                 } else {
                     0.0
@@ -8327,6 +8597,77 @@ impl Renderer2d {
                     resolve_pipe,
                     resolve_bg: sh.resolve_bg,
                 });
+            }
+        }
+
+        let mut look_grade_plan: Option<(TextureHandle, RenderPipelineHandle, BindGroupHandle)> =
+            None;
+        let mut look_trans_plan: Option<(TextureHandle, RenderPipelineHandle, BindGroupHandle)> =
+            None;
+        if grade_active || transition_active {
+            if self.look.is_none() {
+                self.look = Some(Look2dGpuResources::new(
+                    gpu,
+                    self.config.width,
+                    self.config.height,
+                )?);
+            }
+            if let Some(look) = self.look.as_mut() {
+                if let Some((pair_key, tex_a, tex_b, blend_c, strength_c, cube_n)) = resolved_grade
+                {
+                    #[allow(clippy::cast_precision_loss)]
+                    let cube_n_f = cube_n as f32;
+                    let gu = GradeUniformGpu {
+                        blend_strength_size_pad: [blend_c, strength_c, cube_n_f, 0.0],
+                    };
+                    gpu.write_buffer(look.grade_ubo, 0, bytemuck::bytes_of(&gu))?;
+                    let gbg = look.grade_bind_group_for_pair(gpu, pair_key, tex_a, tex_b)?;
+                    look_grade_plan = Some((look.snapshot_tex, look.grade_pipe, gbg));
+                }
+                if let Some((kind, cov, color)) = resolved_transition {
+                    let (mode_f, block_f) = match kind {
+                        TransitionKind2d::Fade | TransitionKind2d::Flash => (0.0, 1.0),
+                        TransitionKind2d::Wipe => (1.0, 1.0),
+                        TransitionKind2d::Mosaic { block_px } => {
+                            #[allow(clippy::cast_precision_loss)]
+                            {
+                                (2.0, block_px.clamp(1, 1024) as f32)
+                            }
+                        }
+                    };
+                    #[allow(clippy::cast_precision_loss)]
+                    let wf = self.config.width as f32;
+                    #[allow(clippy::cast_precision_loss)]
+                    let hf = self.config.height as f32;
+                    let tu = TransitionUniformGpu {
+                        color: [
+                            if color[0].is_finite() {
+                                color[0].clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
+                            if color[1].is_finite() {
+                                color[1].clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
+                            if color[2].is_finite() {
+                                color[2].clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
+                            if color[3].is_finite() {
+                                color[3].clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            },
+                        ],
+                        mode_strength_block_pad: [mode_f, cov.clamp(0.0, 1.0), block_f, 0.0],
+                        rect: [0.0, 0.0, wf, hf],
+                    };
+                    gpu.write_buffer(look.trans_ubo, 0, bytemuck::bytes_of(&tu))?;
+                    look_trans_plan = Some((look.snapshot_tex, look.trans_pipe, look.trans_bg));
+                }
             }
         }
 
@@ -9140,6 +9481,69 @@ impl Renderer2d {
             output_tex = self.postfx.postfx_color;
         }
 
+        // Optional arbitrary-N (`2..=45`) dual-LUT color-grading pass (before `Layer2d::UI`).
+        if let Some((snap_tex, g_pipe, g_bg)) = look_grade_plan {
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                output_tex,
+                0,
+                snap_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "look_grade_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        output_tex,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(g_pipe)?;
+                    pass.set_bind_group(0, g_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+        }
+
+        // Optional WCAG-limited 2D screen transition pass (`Fade`, `Wipe`, `Mosaic`, `Flash`;
+        // runs before `Layer2d::UI` so HUD stays legible during cuts).
+        if let Some((snap_tex, t_pipe, t_bg)) = look_trans_plan {
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                output_tex,
+                0,
+                snap_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "screen_transition_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        output_tex,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(t_pipe)?;
+                    pass.set_bind_group(0, t_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+        }
+
         // Composite unlit Layer2d::UI overlay (sprites + SDF vector UI shapes) on top of the lit frame.
         if !ui_ops.is_empty() {
             let ui_depth_attachment = if ui_uses_stencil {
@@ -9204,6 +9608,8 @@ impl Renderer2d {
                 shadow_active,
                 shadow_quad_count,
                 shadow_draw_calls,
+                grade_active,
+                transition_active,
             },
         ))
     }
@@ -9310,6 +9716,14 @@ impl Renderer2d {
         }
         if let Some(shadow) = self.shadow.take() {
             shadow.destroy(gpu)?;
+        }
+        if let Some(look) = self.look.take() {
+            look.destroy(gpu)?;
+        }
+        for slot in self.grade_luts.drain(..) {
+            if let Some((tex, _)) = slot.live {
+                gpu.destroy_texture(tex)?;
+            }
         }
         if let Some(igpu) = self.indexed_gpu.take() {
             igpu.destroy(gpu)?;

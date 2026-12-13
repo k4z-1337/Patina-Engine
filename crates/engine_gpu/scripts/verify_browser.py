@@ -279,6 +279,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         module_name, exp_w, exp_h = "village_2d", 320, 180
     elif scene == "sprite_mask_2d":
         module_name, exp_w, exp_h = "sprite_mask_2d", 320, 180
+    elif scene == "look_shadow_2d":
+        module_name, exp_w, exp_h = "look_shadow_2d", 320, 180
     elif scene == "destruction_2d":
         module_name, exp_w, exp_h = "destruction_2d", 320, 180
     elif scene == "forward_plus_3d":
@@ -434,6 +436,9 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         if scene == "village_2d":
             if not (golden32 and "ptr_bits=32:sim_digest=0xdccd7abb058870b9" in golden32):
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm 2D sim digest, got {golden32!r}")
+        if scene == "look_shadow_2d":
+            if golden32 != "ptr_bits=32:meadow_lut32=1483411827710:wcag_flash_ok=1":
+                raise RuntimeError(f"expected bit-exact 32-bit Wasm Look/WCAG golden proof, got {golden32!r}")
         if scene == "destruction_2d":
             if not (
                 debris
@@ -616,6 +621,43 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                         f"[{backend}] sprite_mask_2d mismatch at {label} ({x},{y}): got {got}, expected {expected}"
                     )
             print(f"[{scene}:{backend}] ALL {len(mask_checks)} 8-channel hardware stencil mask checks PASSED ({exp_w}x{exp_h})")
+        elif scene == "look_shadow_2d":
+            lit_ground = rgb_at(130 * 2, 20 * 2)
+            single_shadow = rgb_at(66 * 2, 60 * 2)
+            overlap_shadow = rgb_at(78 * 2, 56 * 2)
+            sheared_canopy = rgb_at(78 * 2, 22 * 2)
+            unsheared_gap = rgb_at(57 * 2, 22 * 2)
+            gold_statue = rgb_at(82 * 2, 44 * 2)
+            wiped_left = rgb_at(20 * 2, 60 * 2)
+            crisp_ui = rgb_at(16 * 2, 16 * 2)
+            if not (lit_ground[0] > 175 and lit_ground[0] > single_shadow[0] + 45):
+                raise RuntimeError(
+                    f"[{backend}] expected meadow_day graded ground darker in shadow: lit={lit_ground}, shadow={single_shadow}"
+                )
+            if any(abs(single_shadow[c] - overlap_shadow[c]) > 2 for c in range(3)):
+                raise RuntimeError(
+                    f"[{backend}] R8Unorm Max-blend shadow double-darkened overlap: single={single_shadow}, overlap={overlap_shadow}"
+                )
+            if not (sheared_canopy[1] > sheared_canopy[0] + 60 and unsheared_gap[0] > 160):
+                raise RuntimeError(
+                    f"[{backend}] 2x2 foliage sway shear check failed: canopy={sheared_canopy}, gap={unsheared_gap}"
+                )
+            if not (gold_statue[0] > 210 and gold_statue[1] > 170):
+                raise RuntimeError(
+                    f"[{backend}] indexed cycled-palette statue unexpectedly darkened: {gold_statue}"
+                )
+            if any(abs(wiped_left[c] - (12, 18, 32)[c]) > 2 for c in range(3)):
+                raise RuntimeError(
+                    f"[{backend}] ScreenTransition2d wipe mismatch at (40,120): got {wiped_left}, expected (12, 18, 32)"
+                )
+            if any(abs(crisp_ui[c] - (236, 248, 255)[c]) > 2 for c in range(3)):
+                raise RuntimeError(
+                    f"[{backend}] Layer2d::UI NineSlice2d badge must bypass grade+wipe: got {crisp_ui}, expected (236, 248, 255)"
+                )
+            print(
+                f"[{scene}:{backend}] ALL 7 2D Look+MaxShadow+Sway+UI checks PASSED "
+                f"(lit={lit_ground}, shadow={single_shadow}/{overlap_shadow}, canopy={sheared_canopy}, statue={gold_statue}, wipe={wiped_left}, ui={crisp_ui})"
+            )
         elif scene == "forward_plus_3d":
             # Split screen 320x180: left half = Clean PBR, right half = Cel-banded; sky at top, lit spheres/pedestals in center.
             sky = rgb_at(160, 8)
@@ -719,7 +761,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle_dir", type=Path)
-    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "sprite_mask_2d", "destruction_2d", "forward_plus_3d", "debris_3d"])
+    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "sprite_mask_2d", "look_shadow_2d", "destruction_2d", "forward_plus_3d", "debris_3d"])
     parser.add_argument("--backends", default="webgpu,webgl2")
     parser.add_argument("--save-dir", type=Path, default=None)
     parser.add_argument("--max-cross-diff", type=int, default=4)

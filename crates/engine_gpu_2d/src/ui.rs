@@ -144,18 +144,28 @@ impl NineSlice2d {
         {
             return 0;
         }
-        let tw = f32::from(u16::try_from(self.tex_size_px[0].max(1)).unwrap_or(16));
-        let th = f32::from(u16::try_from(self.tex_size_px[1].max(1)).unwrap_or(16));
+        let tex_w_u32 = self.tex_size_px[0].max(1);
+        let tex_h_u32 = self.tex_size_px[1].max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let tw = tex_w_u32 as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let th = tex_h_u32 as f32;
         let w = size_px[0].max(0.0);
         let h = size_px[1].max(0.0);
-        if w <= 0.0 || h <= 0.0 {
+        if w <= 0.0 || h <= 0.0 || !(pos_px[0] + w).is_finite() || !(pos_px[1] + h).is_finite() {
             return 0;
         }
 
-        let raw_bl = f32::from(u16::try_from(self.border_px[0]).unwrap_or(0));
-        let raw_bt = f32::from(u16::try_from(self.border_px[1]).unwrap_or(0));
-        let raw_br = f32::from(u16::try_from(self.border_px[2]).unwrap_or(0));
-        let raw_bb = f32::from(u16::try_from(self.border_px[3]).unwrap_or(0));
+        // Clamp each border inset to the source texture extent before converting to `f32` so
+        // values `> u16::MAX` saturate/fit to `tw`/`th` instead of dropping to `0`.
+        #[allow(clippy::cast_precision_loss)]
+        let raw_bl = self.border_px[0].min(tex_w_u32) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let raw_bt = self.border_px[1].min(tex_h_u32) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let raw_br = self.border_px[2].min(tex_w_u32) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let raw_bb = self.border_px[3].min(tex_h_u32) as f32;
 
         // Fit borders to source texture dimensions so center UV bounds never invert.
         let (b_l, b_r) = if raw_bl + raw_br > tw && (raw_bl + raw_br) > 0.0 {
@@ -208,7 +218,7 @@ impl NineSlice2d {
         let mut emitted = 0u32;
         for row in 0..3 {
             let qh = ys[row + 1] - ys[row];
-            if qh <= 0.0 {
+            if !qh.is_finite() || qh <= 0.0 {
                 continue;
             }
             for col in 0..3 {
@@ -216,7 +226,7 @@ impl NineSlice2d {
                     return emitted;
                 }
                 let qw = xs[col + 1] - xs[col];
-                if qw <= 0.0 {
+                if !qw.is_finite() || qw <= 0.0 {
                     continue;
                 }
                 let cell_mode = match (row == 1, col == 1) {
@@ -263,7 +273,11 @@ impl NineSlice2d {
                     SliceMode2d::Tile => {
                         let step_x = if col == 1 { mid_tw } else { qw };
                         let step_y = if row == 1 { mid_th } else { qh };
-                        if step_x <= 0.0 || step_y <= 0.0 {
+                        if !step_x.is_finite()
+                            || !step_y.is_finite()
+                            || step_x <= 0.0
+                            || step_y <= 0.0
+                        {
                             continue;
                         }
                         let base_u0 = if col == 1 {

@@ -23,6 +23,7 @@ pub mod destruction2d;
 pub mod destruction_fx2d;
 pub mod distortion;
 pub mod lighting;
+pub mod look2d;
 pub mod mesh2d;
 pub mod particles;
 pub mod postfx;
@@ -92,6 +93,13 @@ pub use lighting::{
     pack_raw_lights_with_normal_height, preprocess_lights_cpu, segment_occludes_ray_2d,
     segment_penumbra_occlusion_2d, spot_cone_attenuation_2d,
 };
+pub use look2d::{
+    FLASH_MIN_ONSET_INTERVAL_NS_2D, FlashLimiter2d, GRADE_2D_WGSL, GRADE_LUT_DEFAULT_SIZE_2D,
+    GRADE_LUT_MAX_SIZE_2D, GradeLut2d, GradeLutHandle2d, GradeSettings2d, LookQuality2d,
+    MAX_FOG_NOISE_DIM_2D, SCREEN_TRANSITION_2D_WGSL, ScreenTransition2d, TransitionDirection2d,
+    TransitionKind2d, fog_noise_value_2d, grade_apply_buffer_cpu_2d, grade_apply_cpu_2d,
+    grade_lut_lookup_2d, grade_lut_node_2d, meadow_day_rgb_2d, screen_transition_cpu_2d,
+};
 pub use mesh2d::{
     LightningArc2d, MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, RibbonTrail2d,
     Vertex2d,
@@ -127,12 +135,13 @@ pub use sdf_font::{
     pack_gpu_sdf_glyph,
 };
 pub use shadow2d::{
-    CasterShadow2d, IndexedShadowCaster2d, MAX_CONTACT_ELLIPSE_DIM_2D, MAX_SHADOW_QUADS_2D,
-    OpaqueBounds2d, SHADOW_CONTACT_2D_WGSL, SHADOW_MASK_BINDING_ARRAY_2D_WGSL,
-    SHADOW_MASK_BOUNDED_2D_WGSL, SHADOW_MASK_INDEXED_2D_WGSL, SHADOW_RESOLVE_2D_WGSL,
-    ShadowCaster2d, ShadowQuad2d, ShadowSettings2d, ShadowSource2d, SpriteShadowCaster2d,
-    build_caster_shadow_2d, build_indexed_caster_shadow_2d, opaque_bounds_indexed_2d,
-    opaque_bounds_rgba8_2d, pillow_ellipse_rows_2d, shadow_mask_cpu_2d, shadow_resolve_cpu_2d,
+    CasterShadow2d, IndexedShadowCaster2d, MAX_CONTACT_ELLIPSE_DIM_2D, MAX_SHADOW_DENSITY_2D,
+    MAX_SHADOW_QUADS_2D, MAX_SHADOW_ZOOM_2D, OpaqueBounds2d, SHADOW_CONTACT_2D_WGSL,
+    SHADOW_MASK_BINDING_ARRAY_2D_WGSL, SHADOW_MASK_BOUNDED_2D_WGSL, SHADOW_MASK_INDEXED_2D_WGSL,
+    SHADOW_RESOLVE_2D_WGSL, ShadowCaster2d, ShadowQuad2d, ShadowSettings2d, ShadowSource2d,
+    SpriteShadowCaster2d, build_caster_shadow_2d, build_indexed_caster_shadow_2d,
+    opaque_bounds_indexed_2d, opaque_bounds_rgba8_2d, pillow_ellipse_rows_2d, shadow_mask_cpu_2d,
+    shadow_resolve_cpu_2d,
 };
 pub use shapes::{
     GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d, ShapePickHit2d,
@@ -154,9 +163,10 @@ pub use text::{
 pub use tilemap::{
     AnimatedTileRule2d, AutoTileMode2d, AutoTileRuleSet2d, BIT_E, BIT_N, BIT_NE, BIT_NW, BIT_S,
     BIT_SE, BIT_SW, BIT_W, BLOB47_CANONICAL_MASKS, MAX_TILEMAP_CHUNK_DIM_2D, TILE_FLIP_X,
-    TILE_FLIP_Y, TILE_ID_MASK, TilePaletteCycle2d, TileProjection2d, TilemapChunk2d,
-    blob47_index_from_neighbors, canonicalize_blob47_mask, cardinal16_index_from_neighbors,
-    generate_blob47_tileset_rgba8, whole_ticks_per_frame_2d,
+    TILE_FLIP_Y, TILE_ID_MASK, TileAnimation2d, TileAnimationSchema2d, TilePaletteCycle2d,
+    TileProjection2d, TilemapChunk2d, blob47_index_from_neighbors, canonicalize_blob47_mask,
+    cardinal16_index_from_neighbors, generate_blob47_tileset_rgba8, tile_phase_hash_2d,
+    whole_ticks_per_frame_2d,
 };
 pub use ttf_msdf::{
     MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_CMAP_ENTRIES, MAX_TTF_COMPOSITE_COMPONENTS,

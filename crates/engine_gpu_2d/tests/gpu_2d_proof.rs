@@ -8604,3 +8604,889 @@ fn live_2d_r8unorm_max_blend_cast_and_contact_shadows_parity_resize_and_device_r
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run Bug 1 shadow ring reproduction"
+)]
+fn repro_bug1_shadow_quad_ring_under_allocation_when_max_sprites_small() {
+    use engine_gpu_2d::{ShadowCaster2d, ShadowSettings2d, SpriteShadowCaster2d};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            max_sprites_per_frame: 64,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let rgba = [220u8, 80, 80, 255].repeat(16 * 16);
+    let slot = renderer
+        .register_rgba8_texture(&mut gpu, "bug1_tex", 16, 16, &rgba)
+        .unwrap();
+    let sp = Sprite2d::new(slot, [16.0, 16.0], [16.0, 16.0]);
+    let caster = SpriteShadowCaster2d::new(
+        sp,
+        [16, 16],
+        ShadowCaster2d::default().with_contact_size(Some(32.0), Some(300.0)),
+    );
+    let cam = Camera2d {
+        center: [32.0, 32.0],
+        viewport_px: [64, 64],
+        snap_to_texels: true,
+    };
+    let (_, stats) = renderer
+        .render_with_shadows(
+            &mut gpu,
+            &cam,
+            &[sp],
+            &[caster],
+            &ShadowSettings2d::enabled_default(),
+        )
+        .expect("301 shadow quads (<= MAX_SHADOW_QUADS_2D) must not fail with SizeOutOfBounds");
+    assert_eq!(stats.shadow_quad_count, 301);
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run Bug 2 Renderer2d::new handle leak reproduction"
+)]
+fn repro_bug2_renderer2d_new_zero_or_oversized_dimensions_leak_zero_gpu_handles() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let err_zero = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 0,
+            height: 64,
+            ..Renderer2dConfig::default()
+        },
+    );
+    assert!(err_zero.is_err());
+    let max_dim = gpu.capabilities().max_texture_dimension_2d;
+    let err_over = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: max_dim.saturating_add(1),
+            height: 64,
+            ..Renderer2dConfig::default()
+        },
+    );
+    assert!(err_over.is_err());
+    let stats = gpu.resource_stats();
+    assert_eq!(
+        stats.buffers, 0,
+        "leaked buffers on failed Renderer2d::new: {stats:?}"
+    );
+    assert_eq!(
+        stats.textures, 0,
+        "leaked textures on failed Renderer2d::new: {stats:?}"
+    );
+    assert_eq!(
+        stats.render_pipelines, 0,
+        "leaked pipelines on failed Renderer2d::new: {stats:?}"
+    );
+    assert_eq!(
+        stats.bind_groups, 0,
+        "leaked bind groups on failed Renderer2d::new: {stats:?}"
+    );
+    assert_eq!(
+        stats.samplers, 0,
+        "leaked samplers on failed Renderer2d::new: {stats:?}"
+    );
+}
+
+#[test]
+fn repro_bug3_nine_slice_finite_coordinate_overflow_emits_zero_non_finite_quads() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{NineSlice2d, SliceMode2d};
+
+    let mut out = Vec::new();
+    let count = NineSlice2d::new(TextureSlotHandle::invalid(), [16, 16], [4, 4, 4, 4])
+        .with_edges_mode(SliceMode2d::Tile)
+        .emit_sprites([2.5e38, 0.0], [2.5e38, 16.0], 1, &mut out);
+    assert_eq!(
+        count, 0,
+        "overflowing pos_px + size_px must emit 0 quads, got {count}"
+    );
+    assert!(out.iter().all(Sprite2d::has_valid_draw_transform));
+}
+
+#[test]
+fn repro_bug4_nine_slice_large_u32_border_fits_instead_of_dropping_to_zero() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::NineSlice2d;
+
+    let mut out = Vec::new();
+    let count = NineSlice2d::new(TextureSlotHandle::invalid(), [32, 32], [70_000, 0, 0, 0])
+        .emit_sprites([0.0, 0.0], [64.0, 32.0], 1, &mut out);
+    assert_eq!(count, 1);
+    assert_eq!(
+        out[0].size_px,
+        [32.0, 32.0],
+        "border_px[0] > u16::MAX must clamp/fit to tex_size_px[0] (32px), not drop to 0"
+    );
+    assert_eq!(out[0].uv_rect, [0.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run Bug 5 shadow extreme scene_density GPU/CPU parity reproduction"
+)]
+fn repro_bug5_shadow2d_extreme_scene_density_and_large_world_coords_match_gpu_and_cpu() {
+    use engine_gpu_2d::{
+        RenderLayer2d, ShadowCaster2d, ShadowSettings2d, ShadowSource2d, SpriteShadowCaster2d,
+        build_caster_shadow_2d, shadow_mask_cpu_2d, shadow_resolve_cpu_2d,
+    };
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const GROUND: [u8; 4] = [200, 180, 140, 255];
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let ground_rgba = GROUND.repeat(4);
+    let ground_slot = renderer
+        .register_rgba8_texture(&mut gpu, "bug5_ground", 2, 2, &ground_rgba)
+        .unwrap();
+    // Half-transparent / half-opaque 8x8 caster so art-texel sampling misalignment is immediately visible!
+    let mut caster_rgba = vec![0u8; 8 * 8 * 4];
+    for y in 0..8u32 {
+        for x in 0..4u32 {
+            let i = ((y * 8 + x) * 4) as usize;
+            caster_rgba[i..i + 4].copy_from_slice(&[220, 40, 40, 255]);
+        }
+    }
+    let caster_slot = renderer
+        .register_rgba8_texture(&mut gpu, "bug5_caster", 8, 8, &caster_rgba)
+        .unwrap();
+
+    // Place caster near origin (`[8.0, 4.0]`) with `scene_density: u32::MAX` (`> i32::MAX`):
+    // On CPU `i64::from(u32::MAX)` collapses every `wt >= 0` to `art = 0` (`wc = 0.5`), whereas
+    // GPU `i32(round(4294967295.0))` overflows `i32` (`max(i32::MIN, 1) == 1` on GL, `i32::MAX` on Vulkan)!
+    let base_x = 1.0e8_f32;
+    let cam = Camera2d {
+        center: [base_x + 16.0, 16.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let ground_sp = Sprite2d::new(ground_slot, [base_x, 0.0], [32.0, 32.0])
+        .with_render_layer(RenderLayer2d::GROUND);
+    let actor_sp = Sprite2d::new(caster_slot, [base_x + 8.0, 4.0], [8.0, 12.0])
+        .with_pivot_uv([0.5, 1.0])
+        .with_render_layer(RenderLayer2d::ACTORS);
+    let caster = SpriteShadowCaster2d::new(
+        actor_sp,
+        [8, 8],
+        ShadowCaster2d::new(1.0).with_contact(false),
+    );
+    let settings = ShadowSettings2d {
+        enabled: true,
+        opacity: 0.5,
+        zoom: 32,
+        scene_density: 1,
+        ..ShadowSettings2d::default()
+    };
+
+    let (tex, _) = renderer
+        .render_with_shadows(&mut gpu, &cam, &[ground_sp], &[caster], &settings)
+        .unwrap();
+    let gpu_rgba = gpu.readback_rgba8(tex).unwrap();
+
+    let built = build_caster_shadow_2d(&caster, &settings);
+    let mut quads = Vec::new();
+    if let Some(sil) = built.silhouette {
+        quads.push((
+            sil,
+            ShadowSource2d::Rgba8 {
+                width: 8,
+                height: 8,
+                rgba8: &caster_rgba,
+            },
+        ));
+    }
+    let cpu_mask = shadow_mask_cpu_2d(&cam, W, H, &settings, &quads);
+    let mut cpu_rgba = GROUND.repeat(usize::try_from(W * H).unwrap());
+    shadow_resolve_cpu_2d(&mut cpu_rgba, &cpu_mask, &settings);
+
+    let mismatches = gpu_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cpu_rgba.as_chunks::<4>().0.iter())
+        .filter(|(g, c)| g[0].abs_diff(c[0]) > 2)
+        .count();
+    assert_eq!(
+        mismatches, 0,
+        "GPU and CPU shadow mask must agree even under scene_density=u32::MAX and world_x=1e8 (mismatches={mismatches})"
+    );
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D GradeLut2d dual-LUT proof"
+)]
+fn grade_lut_2d_meadow_day_pinned_checksum_dual_lut_crossfade_and_live_gpu_parity() {
+    use engine_gpu_2d::{
+        GRADE_2D_WGSL, GRADE_LUT_DEFAULT_SIZE_2D, GRADE_LUT_MAX_SIZE_2D, GradeLut2d,
+        GradeSettings2d, RenderLayer2d, grade_apply_buffer_cpu_2d, grade_apply_cpu_2d,
+        grade_lut_lookup_2d, meadow_day_rgb_2d,
+    };
+
+    let _ = GRADE_2D_WGSL;
+    #[cfg(feature = "naga-validate")]
+    {
+        use engine_gpu::{
+            EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract,
+        };
+        validate_contract(&ShaderContract {
+            name: "grade_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: GRADE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_grade"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_grade"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+    }
+
+    // 1. Exact `origin/main` `meadow_day_rgb` golden samples + pinned 32^3 strip checksum.
+    let samples: &[([u8; 3], [u8; 3])] = &[
+        ([0, 0, 0], [0, 0, 0]),
+        ([255, 255, 255], [255, 255, 253]),
+        ([26, 22, 38], [16, 12, 37]),
+        ([120, 120, 120], [128, 123, 113]),
+        ([121, 121, 121], [129, 124, 115]),
+        ([126, 185, 83], [135, 194, 75]),
+        ([218, 177, 108], [238, 186, 101]),
+        ([120, 90, 70], [123, 88, 65]),
+        ([255, 0, 0], [254, 0, 0]),
+    ];
+    for &(inp, want) in samples {
+        assert_eq!(meadow_day_rgb_2d(inp), want, "sample {inp:?}");
+    }
+
+    let meadow = GradeLut2d::meadow_day(GRADE_LUT_DEFAULT_SIZE_2D).unwrap();
+    assert_eq!((meadow.width, meadow.height), (1024, 32));
+    let checksum: u64 = meadow
+        .rgba8
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (u64::try_from(i).unwrap_or(0) + 1) * u64::from(b))
+        .sum();
+    assert_eq!(checksum, 1_483_411_827_710);
+    assert_eq!(
+        grade_lut_lookup_2d(&meadow, [26, 22, 38]),
+        Some([16, 12, 36])
+    );
+
+    // Reference error budget across {0, 4, ..., 252, 255}^3: max <= 3, mean < 0.28.
+    let mut grid: Vec<u8> = (0..=252).step_by(4).collect();
+    grid.push(255);
+    let mut max_err = 0u32;
+    let mut sum_err = 0u64;
+    let mut count = 0u64;
+    for &r in &grid {
+        for &g in &grid {
+            for &b in &grid {
+                let exact = meadow_day_rgb_2d([r, g, b]);
+                let approx = grade_lut_lookup_2d(&meadow, [r, g, b]).unwrap();
+                for k in 0..3 {
+                    let d = u32::from(exact[k].abs_diff(approx[k]));
+                    max_err = max_err.max(d);
+                    sum_err += u64::from(d);
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert!(max_err <= 3, "max_err={max_err}");
+    assert!((sum_err as f64) / (count as f64) < 0.28);
+
+    // 2. Identity & affine LUT exactness + size validation + blend/strength endpoints.
+    for n in [32u32, 2] {
+        let id = GradeLut2d::identity(n).unwrap();
+        let perm = GradeLut2d::from_fn(n, |[r, g, b]| [b, 255 - r, g]).unwrap();
+        for r in (0..=255u8).step_by(17) {
+            for g in (0..=255u8).step_by(19) {
+                for b in (0..=255u8).step_by(23) {
+                    assert_eq!(grade_lut_lookup_2d(&id, [r, g, b]), Some([r, g, b]));
+                    assert_eq!(grade_lut_lookup_2d(&perm, [r, g, b]), Some([b, 255 - r, g]));
+                }
+            }
+        }
+    }
+    assert!(GradeLut2d::identity(1).is_none());
+    assert!(GradeLut2d::identity(GRADE_LUT_MAX_SIZE_2D + 1).is_none());
+    assert_eq!(
+        GradeLut2d::identity(GRADE_LUT_MAX_SIZE_2D)
+            .unwrap()
+            .cube_size(),
+        Some(45)
+    );
+    let lut_a8 = GradeLut2d::from_fn(8, |[r, g, b]| [255 - r, g, b]).unwrap();
+    let lut_b8 = GradeLut2d::from_fn(8, |[r, g, b]| [r, 255 - g, 255 - b]).unwrap();
+    let wrong4 = GradeLut2d::identity(4).unwrap();
+    assert_eq!(
+        grade_apply_cpu_2d(&lut_a8, Some(&lut_b8), 0.5, 0.0, [40, 100, 210]),
+        Some([40, 100, 210])
+    );
+    assert_eq!(
+        grade_apply_cpu_2d(&lut_a8, Some(&lut_b8), 0.0, 1.0, [40, 100, 210]),
+        Some([215, 100, 210])
+    );
+    assert_eq!(
+        grade_apply_cpu_2d(&lut_a8, Some(&lut_b8), 1.0, 1.0, [40, 100, 210]),
+        Some([40, 155, 45])
+    );
+    assert_eq!(
+        grade_apply_cpu_2d(&lut_a8, Some(&wrong4), 1.0, 1.0, [40, 100, 210]),
+        Some([215, 100, 210])
+    );
+
+    // 3. Live GPU dual-LUT crossfade parity vs CPU `grade_apply_buffer_cpu_2d` + ungraded `Layer2d::UI`!
+    const W: u32 = 32;
+    const H: u32 = 16;
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [26, 22, 38, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 32x16 multi-color world test card + crisp magenta UI badge in top-left `4x4`.
+    let mut card_rgba = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let i = ((y * W + x) * 4) as usize;
+            card_rgba[i] = ((x * 8).min(255)) as u8;
+            card_rgba[i + 1] = ((y * 16).min(255)) as u8;
+            card_rgba[i + 2] = (220u32.saturating_sub(x * 5)) as u8;
+            card_rgba[i + 3] = 255;
+        }
+    }
+    let card_slot = renderer
+        .register_rgba8_texture(&mut gpu, "grade_card", W, H, &card_rgba)
+        .unwrap();
+    let ui_rgba = [250u8, 40, 210, 255].repeat(16);
+    let ui_slot = renderer
+        .register_rgba8_texture(&mut gpu, "grade_ui", 4, 4, &ui_rgba)
+        .unwrap();
+
+    let night = GradeLut2d::from_fn(GRADE_LUT_DEFAULT_SIZE_2D, |[r, g, b]| {
+        [r / 2, (u16::from(g) * 3 / 5) as u8, b.saturating_add(35)]
+    })
+    .unwrap();
+    let lut_day_h = renderer
+        .register_grade_lut(&mut gpu, "lut_meadow_day", &meadow)
+        .unwrap();
+    let lut_night_h = renderer
+        .register_grade_lut(&mut gpu, "lut_night", &night)
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [16.0, 8.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let world_sp =
+        Sprite2d::new(card_slot, [0.0, 0.0], [32.0, 16.0]).with_render_layer(RenderLayer2d::GROUND);
+    let ui_sp = Sprite2d::new(ui_slot, [0.0, 0.0], [4.0, 4.0]).with_render_layer(RenderLayer2d::UI);
+    let grade_cfg = GradeSettings2d {
+        enabled: true,
+        lut_a: Some(lut_day_h),
+        lut_b: Some(lut_night_h),
+        blend: 0.35,
+        strength: 0.85,
+    };
+
+    let (tex, stats) = renderer
+        .render_with_look(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[world_sp, ui_sp],
+            &[],
+            &[],
+            &[],
+            None,
+            Some(&grade_cfg),
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+    assert!(stats.grade_active);
+    assert!(!stats.transition_active);
+    let gpu_rgba = gpu.readback_rgba8(tex).unwrap();
+
+    let mut cpu_rgba = card_rgba.clone();
+    grade_apply_buffer_cpu_2d(&mut cpu_rgba, &meadow, Some(&night), 0.35, 0.85);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let i = ((y * W + x) * 4) as usize;
+            cpu_rgba[i..i + 4].copy_from_slice(&[250, 40, 210, 255]);
+        }
+    }
+    let max_diff = gpu_rgba
+        .iter()
+        .zip(cpu_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "GPU dual-LUT GradeLut2d must match CPU oracle within 1 byte (max_diff={max_diff})"
+    );
+    assert_eq!(
+        &gpu_rgba[0..4],
+        &[250, 40, 210, 255],
+        "Layer2d::UI must stay ungraded"
+    );
+
+    // Resize + device-loss recovery roundtrip:
+    renderer.resize(&mut gpu, 48, 24).unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    gpu.recreate_device_blocking().unwrap();
+    let (after_tex, _) = renderer
+        .render_with_look(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[world_sp, ui_sp],
+            &[],
+            &[],
+            &[],
+            None,
+            Some(&grade_cfg),
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(gpu.readback_rgba8(after_tex).unwrap(), gpu_rgba);
+
+    renderer.unregister_grade_lut(&mut gpu, lut_day_h).unwrap();
+    renderer
+        .unregister_grade_lut(&mut gpu, lut_night_h)
+        .unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D ScreenTransition2d + FlashLimiter2d proof"
+)]
+fn screen_transition_2d_wcag_flash_limiter_wipe_mosaic_fade_and_live_gpu_ui_legibility() {
+    use engine_gpu_2d::{
+        FlashLimiter2d, LookQuality2d, RenderLayer2d, SCREEN_TRANSITION_2D_WGSL,
+        ScreenTransition2d, TransitionDirection2d, TransitionKind2d, fog_noise_value_2d,
+        screen_transition_cpu_2d,
+    };
+
+    let _ = SCREEN_TRANSITION_2D_WGSL;
+    #[cfg(feature = "naga-validate")]
+    {
+        use engine_gpu::{
+            EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract,
+        };
+        validate_contract(&ShaderContract {
+            name: "screen_transition_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SCREEN_TRANSITION_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_transition"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_transition"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+    }
+
+    // 1. Exact `origin/main` WCAG 2.3.1 `FlashLimiter2d` sliding-window & anti-bypass contracts.
+    let ms = |t: u64| t * 1_000_000;
+    let mut gate = FlashLimiter2d::new();
+    let mut accepted = Vec::new();
+    for i in 0..2500u64 {
+        if gate.allow(i, 1.0, ms(i), true) {
+            accepted.push(i);
+            assert!(gate.allow(i, 1.0, ms(i), true));
+        }
+    }
+    assert_eq!(&accepted[0..4], &[0, 334, 668, 1002]);
+    for span in accepted.windows(4) {
+        assert!(span[3] - span[0] > 1000);
+    }
+    assert!(!gate.allow(3000, 1.0, ms(3000), false));
+    assert!(!gate.allow(3000, 1.0, ms(4000), true));
+
+    let mut gate2 = FlashLimiter2d::new();
+    assert!(gate2.allow(9, 1.0, ms(0), true));
+    assert!(gate2.allow(9, 0.2, ms(10), true));
+    assert!(
+        !gate2.allow(9, 1.0, ms(20), true),
+        "brightening clone blocked"
+    );
+    assert!(!gate2.allow(9, 0.5, ms(25), true));
+    gate2.interrupt();
+    assert!(!gate2.allow(9, 0.1, ms(250), true));
+    gate2.interrupt();
+    assert!(gate2.allow(9, 0.1, ms(334), true));
+
+    // 2. `ScreenTransition2d` endpoints, `LookQuality2d::resolve_for_backend`, and `fog_noise_value_2d`.
+    let mut cover = ScreenTransition2d::new_ms(
+        1,
+        TransitionKind2d::Wipe,
+        [0.0, 0.0, 0.0, 1.0],
+        TransitionDirection2d::Cover,
+        2000,
+    );
+    assert_eq!(cover.coverage(), 0.0);
+    cover.advance_ns(ms(1000));
+    assert_eq!(cover.coverage(), 0.5);
+    cover.advance_ns(u64::MAX);
+    assert_eq!(cover.coverage(), 1.0);
+    let zero_flash = ScreenTransition2d::new_ms(
+        2,
+        TransitionKind2d::Flash,
+        [1.0, 1.0, 1.0, 1.0],
+        TransitionDirection2d::Cover,
+        0,
+    );
+    assert_eq!(zero_flash.coverage(), 0.0);
+
+    assert_eq!(
+        LookQuality2d::High.resolve_for_backend(LookQuality2d::Low, true),
+        LookQuality2d::Low
+    );
+    assert_eq!(
+        LookQuality2d::High.resolve_for_backend(LookQuality2d::Low, false),
+        LookQuality2d::High
+    );
+    let (fw, fh, fbytes) = fog_noise_value_2d(32, 4, 42);
+    assert_eq!((fw, fh, fbytes.len()), (32, 32, 32 * 32 * 4));
+    assert!(
+        fbytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
+    );
+
+    // 3. Live GPU parity for `Wipe`, `Mosaic`, and rate-limited `Flash` while `Layer2d::UI` stays legible!
+    const W: u32 = 24;
+    const H: u32 = 12;
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut world_rgba = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let i = ((y * W + x) * 4) as usize;
+            world_rgba[i..i + 4].copy_from_slice(&[(x * 10) as u8, (y * 20) as u8, 200, 255]);
+        }
+    }
+    let world_slot = renderer
+        .register_rgba8_texture(&mut gpu, "trans_world", W, H, &world_rgba)
+        .unwrap();
+    let ui_rgba = [40u8, 250, 90, 255].repeat(16);
+    let ui_slot = renderer
+        .register_rgba8_texture(&mut gpu, "trans_ui", 4, 4, &ui_rgba)
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [12.0, 6.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let world_sp = Sprite2d::new(world_slot, [0.0, 0.0], [24.0, 12.0])
+        .with_render_layer(RenderLayer2d::GROUND);
+    let ui_sp = Sprite2d::new(ui_slot, [0.0, 0.0], [4.0, 4.0]).with_render_layer(RenderLayer2d::UI);
+
+    for (id, kind, elapsed_ms) in [
+        (10u64, TransitionKind2d::Wipe, 500u64),
+        (11u64, TransitionKind2d::Mosaic { block_px: 6 }, 500u64),
+        (12u64, TransitionKind2d::Fade, 500u64),
+    ] {
+        let mut tr = ScreenTransition2d::new_ms(
+            id,
+            kind,
+            [0.1, 0.05, 0.15, 1.0],
+            TransitionDirection2d::Cover,
+            1000,
+        );
+        tr.advance_ns(ms(elapsed_ms));
+        let (tex, stats) = renderer
+            .render_with_look(
+                &mut gpu,
+                &cam,
+                &[],
+                &[],
+                &[world_sp, ui_sp],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                Some(&tr),
+                ms(1000),
+                true,
+            )
+            .unwrap();
+        assert!(stats.transition_active);
+        let gpu_px = gpu.readback_rgba8(tex).unwrap();
+        let mut cpu_px = world_rgba.clone();
+        screen_transition_cpu_2d(&mut cpu_px, W, H, None, kind, tr.coverage(), tr.color_rgba);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let i = ((y * W + x) * 4) as usize;
+                cpu_px[i..i + 4].copy_from_slice(&[40, 250, 90, 255]);
+            }
+        }
+        let max_diff = gpu_px
+            .iter()
+            .zip(cpu_px.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "kind={kind:?} GPU transition must match CPU oracle (max_diff={max_diff})"
+        );
+        assert_eq!(
+            &gpu_px[0..4],
+            &[40, 250, 90, 255],
+            "UI overlay must stay legible above {kind:?} transition"
+        );
+    }
+
+    // Verify live GPU FlashLimiter2d enforcement across frames:
+    let flash_a = ScreenTransition2d::new_ms(
+        100,
+        TransitionKind2d::Flash,
+        [1.0, 1.0, 1.0, 1.0],
+        TransitionDirection2d::Cover,
+        400,
+    );
+    let (_, st1) = renderer
+        .render_with_look(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[world_sp],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&flash_a),
+            ms(2000),
+            true,
+        )
+        .unwrap();
+    assert!(st1.transition_active, "first flash onset allowed");
+
+    let flash_b = ScreenTransition2d::new_ms(
+        101,
+        TransitionKind2d::Flash,
+        [1.0, 1.0, 1.0, 1.0],
+        TransitionDirection2d::Cover,
+        400,
+    );
+    let (_, st_blocked) = renderer
+        .render_with_look(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[world_sp],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&flash_b),
+            ms(2100),
+            true,
+        )
+        .unwrap();
+    assert!(
+        !st_blocked.transition_active,
+        "second flash onset 100ms later must be blocked by WCAG <= 3 Hz limiter"
+    );
+
+    let flash_c = ScreenTransition2d::new_ms(
+        102,
+        TransitionKind2d::Flash,
+        [1.0, 1.0, 1.0, 1.0],
+        TransitionDirection2d::Cover,
+        400,
+    );
+    let (_, st_ready) = renderer
+        .render_with_look(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[world_sp],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&flash_c),
+            ms(2335),
+            true,
+        )
+        .unwrap();
+    assert!(
+        st_ready.transition_active,
+        "flash onset >= 334ms later allowed"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn tile_phase_hash_2d_and_custom_data_schema_desync_tiles() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        TileAnimation2d, TileAnimationSchema2d, TilemapChunk2d, tile_phase_hash_2d,
+    };
+
+    let schema = TileAnimationSchema2d::default();
+    let anim = schema
+        .parse(r#"{"anim": {"frames": [1, 2, 3, 4], "fps": 10}, "solid": false}"#)
+        .unwrap();
+    assert_eq!(anim.frames, vec![1, 2, 3, 4]);
+    assert_eq!((anim.fps, anim.sync), (10.0, false));
+    assert!(schema.parse(r#"{"solid": true}"#).is_none());
+    assert!(schema.parse("not json").is_none());
+    assert!(
+        schema
+            .parse(r#"{"anim": {"frames": [], "fps": 3}}"#)
+            .is_none()
+    );
+    assert!(
+        schema
+            .parse(r#"{"anim": {"frames": [1], "fps": 0}}"#)
+            .is_none()
+    );
+
+    let custom = TileAnimationSchema2d {
+        root_key: "a".into(),
+        frames_key: "ids".into(),
+        fps_key: "rate".into(),
+        sync_key: "lockstep".into(),
+    };
+    let parsed_custom = custom
+        .parse(r#"{"a": {"ids": [1, 2], "rate": 4, "lockstep": true}}"#)
+        .unwrap();
+    assert_eq!(
+        (
+            parsed_custom.frames.len(),
+            parsed_custom.fps,
+            parsed_custom.sync
+        ),
+        (2, 4.0, true)
+    );
+
+    assert_eq!(anim.ticks_per_frame(60.0), 6);
+    let seq: Vec<usize> = (0..24).map(|t| anim.frame_at(t, 60.0, 0)).collect();
+    assert_eq!(&seq[..7], &[0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(seq[23], 3);
+    assert_eq!(anim.frame_at(0, 60.0, 13), 2);
+    assert_eq!(anim.frame_at(5, 60.0, 13), 3);
+    let synced = TileAnimation2d {
+        sync: true,
+        ..anim.clone()
+    };
+    assert_eq!(synced.frame_at(0, 60.0, 13), 0);
+
+    // Spread check across 16x16 world cells (`>= 20` of `24` phases covered).
+    let phases: std::collections::BTreeSet<u32> = (-8..8)
+        .flat_map(|x| (-8..8).map(move |y| tile_phase_hash_2d(x, y, 0) % 24))
+        .collect();
+    assert!(phases.len() >= 20, "got {}", phases.len());
+    assert_ne!(tile_phase_hash_2d(1, 0, 0), tile_phase_hash_2d(0, 1, 0));
+
+    // Verify `emit_visible_sprites_hashed` desyncs cells when `sync == false` and locks them when `sync == true`.
+    let mut chunk = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [8.0, 8.0],
+        8,
+        1,
+        4,
+        1,
+        TextureSlotHandle::invalid(),
+    );
+    for c in 0..8u32 {
+        chunk.set_tile(c, 0, 1);
+    }
+    let cam = Camera2d {
+        center: [32.0, 4.0],
+        viewport_px: [64, 8],
+        snap_to_texels: true,
+    };
+    let mut unsynced_out = Vec::new();
+    chunk.emit_visible_sprites_hashed(&cam, [0, 0], 7, &[(1, anim)], 0, 60.0, &mut unsynced_out);
+    let distinct_u0: std::collections::BTreeSet<u32> = unsynced_out
+        .iter()
+        .map(|s| s.uv_rect[0].to_bits())
+        .collect();
+    assert!(
+        distinct_u0.len() >= 2,
+        "unsynced water tiles should start in multiple hashed phases"
+    );
+
+    let mut synced_out = Vec::new();
+    chunk.emit_visible_sprites_hashed(&cam, [0, 0], 7, &[(1, synced)], 0, 60.0, &mut synced_out);
+    let synced_u0: std::collections::BTreeSet<u32> =
+        synced_out.iter().map(|s| s.uv_rect[0].to_bits()).collect();
+    assert_eq!(synced_u0.len(), 1, "synced tiles must step in lockstep");
+}
