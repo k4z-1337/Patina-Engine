@@ -207,6 +207,17 @@ Cargo does not garbage-collect old hashed test executables, debug examples, or p
 5. **Never delete protected files.** Never delete source code, `.git`, active current-slice build outputs, `target/release` you still need, `target/proxy-browser`, `target/wasmtime`, `target/web-dist`, or anything outside this repository (`WorkDIR/engine`).
 6. **Report disk state on the hub, never in git; clean first if over 90%.** Post `df -h /` before/after and what cleanup removed in your hub status or check-in only. Never record it in the repository: not in [the living handoff](docs/HANDOFF.md), not in commit messages, and no separate disk-state commits. If `/` is over 90% full, clean FIRST before starting new builds.
 
+## HARD RULE — README STAYS CURRENT AT ALL TIMES (Matthew, 2026-12-13)
+
+`README.md` is the visitor-facing truth about Patina and stays current at all times, whoever is working on the engine — Claude, Antigravity, Codex, or anyone else, on main or on a branch. A stale README is unfinished work, not a later cleanup.
+
+1. **Check README before every push.** Before pushing any slice, check whether it changes user-visible features, status or limits, platforms, commands, examples, releases or downloads, screenshots, links, dependencies, or positioning. If it does, update `README.md` in the same slice/commit, before the push. Work is not done if the README contradicts it or omits a major user-visible capability it added.
+2. **No impact means verify, not churn.** If a slice genuinely has no README impact (internal refactor, tests, a bug fix the README never described), verify the existing claims still hold and do not make a meaningless README edit just to touch the file.
+3. **Every check-in states README status.** Every hub check-in or status report for a finished slice says plainly: README updated (what changed), or README verified unaffected. A check-in without that line is incomplete.
+4. **Release, main, and branch stay honestly separated.** Never imply the downloadable release contains newer main work, or that unmerged branch work is in main or shipped. A branch worker keeps that branch's README accurate for user-visible branch work, labelled as branch work; whoever merges a branch reconciles the README before the merge push.
+5. **Screenshots and captions must not mislead.** After a material UI change, a README screenshot or caption that no longer honestly represents the product is replaced, re-captioned, or removed in the same slice — or, if a fresh screenshot genuinely cannot land in that slice, named plainly as remaining in the check-in.
+6. **Honest and concise.** No inflated, planned, or unproven claims; no transient disk/CI bookkeeping, task codes, or AI boilerplate in the README. Claims are verified against code at the HEAD being pushed, not against older docs.
+
 ## Handoff and changes
 
 Keep [the living handoff](docs/HANDOFF.md) current when starting work, discovering a blocker, and before every push. Use short, focused commits. Preserve authorship and licenses. Finish the standalone 2D engine first.
