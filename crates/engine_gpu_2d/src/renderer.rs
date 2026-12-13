@@ -20,6 +20,7 @@ use engine_gpu::{
 use serde::{Deserialize, Serialize};
 
 use crate::camera::{Camera2d, Camera2dRig, Camera2dUniform};
+use crate::composite::{CompositeUpscaler2d, ViewportLayout2d};
 use crate::distortion::{DISTORTION_2D_WGSL, Distortion2d, GpuDistortion2d, MAX_DISTORTIONS_2D};
 use crate::lighting::{
     DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings,
@@ -36,6 +37,7 @@ use crate::sdf_font::{
 };
 use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
 use crate::sort_key::{Layer2d, RenderLayer2d, SortKey2d, SortingGroup2d, YSort2d};
+use crate::ui::{IndexedImage2d, PaletteStrip2d};
 use crate::visibility2d::{
     FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWarGrid2d, GpuFogOfWar2dUniform,
     MAX_VISIBILITY_INDICES_2D, MAX_VISIBILITY_VERTICES_2D, VISIBILITY_MASK_2D_WGSL,
@@ -601,32 +603,41 @@ pub fn sway_offset_2d(amplitude_px: f32, world_x: f32, clock: SwayClock2d) -> f3
     if raw.is_finite() { raw } else { 0.0 }
 }
 
-pub(crate) fn collect_shared_group_anchors_2d<'a>(
-    items: impl Iterator<Item = (usize, &'a Sprite2d)>,
+pub(crate) fn collect_shared_group_anchors_raw_2d(
+    items: impl Iterator<
+        Item = (
+            usize,
+            Option<SortingGroup2d>,
+            Option<YSort2d>,
+            BlendMode,
+            f32,
+            u64,
+        ),
+    >,
 ) -> BTreeMap<u32, SortKey2d> {
     let mut best: BTreeMap<u32, ((u8, u64, u64), SortKey2d)> = BTreeMap::new();
-    for (seq, s) in items {
-        let Some(group) = s.sorting_group else {
+    for (seq, group_opt, ysort_opt, blend, sort_y, stable_id) in items {
+        let Some(group) = group_opt else {
             continue;
         };
         if group.group_id == 0 {
             continue;
         }
         let seq_u64 = u64::try_from(seq).unwrap_or(u64::MAX);
-        let rank = if s.stable_id != 0 {
-            (0u8, s.stable_id, seq_u64)
+        let rank = if stable_id != 0 {
+            (0u8, stable_id, seq_u64)
         } else {
             (1u8, seq_u64, seq_u64)
         };
         let outer = SortKey2d::from_ysort(
             group.layer,
-            s.blend,
+            blend,
             Some(YSort2d {
-                foot_offset_y: s.ysort.map_or(0.0, |y| y.foot_offset_y),
-                elevation: s.ysort.map_or(0.0, |y| y.elevation),
+                foot_offset_y: ysort_opt.map_or(0.0, |y| y.foot_offset_y),
+                elevation: ysort_opt.map_or(0.0, |y| y.elevation),
                 z_bias: group.order,
             }),
-            s.sort_y,
+            sort_y,
             0,
             0,
         );
@@ -644,44 +655,60 @@ pub(crate) fn collect_shared_group_anchors_2d<'a>(
     best.into_iter().map(|(id, (_, k))| (id, k)).collect()
 }
 
-pub(crate) fn resolve_sprite_sort_key_2d(
-    s: &Sprite2d,
+pub(crate) fn collect_shared_group_anchors_2d<'a>(
+    items: impl Iterator<Item = (usize, &'a Sprite2d)>,
+) -> BTreeMap<u32, SortKey2d> {
+    collect_shared_group_anchors_raw_2d(items.map(|(seq, s)| {
+        (
+            seq,
+            s.sorting_group,
+            s.ysort,
+            s.blend,
+            s.sort_y,
+            s.stable_id,
+        )
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_item_sort_key_2d(
+    layer: Layer2d,
+    render_layer: Option<RenderLayer2d>,
+    ysort: Option<YSort2d>,
+    sorting_group: Option<SortingGroup2d>,
+    blend: BlendMode,
+    sort_y: f32,
+    stable_id: u64,
+    tex_bucket: u16,
     seq: usize,
     anchors: &BTreeMap<u32, SortKey2d>,
 ) -> SortKey2d {
-    let tex_bucket = u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
     let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-    if s.sorting_group.is_none() && s.render_layer.is_none() && s.ysort.is_none() {
-        return SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16);
+    if sorting_group.is_none() && render_layer.is_none() && ysort.is_none() {
+        return SortKey2d::new(layer, blend, sort_y, tex_bucket, seq_u16);
     }
-    let inner = SortKey2d::from_ysort(
-        s.effective_inner_layer(),
-        s.blend,
-        s.ysort,
-        s.sort_y,
-        tex_bucket,
-        seq_u16,
-    );
-    let Some(group) = s.sorting_group else {
+    let inner_layer = render_layer.unwrap_or_else(|| RenderLayer2d::from(layer));
+    let inner = SortKey2d::from_ysort(inner_layer, blend, ysort, sort_y, tex_bucket, seq_u16);
+    let Some(group) = sorting_group else {
         return inner;
     };
     let seq_u64 = u64::try_from(seq).unwrap_or(u64::MAX);
     let token = if group.group_id != 0 {
         u64::from(group.group_id)
-    } else if s.stable_id != 0 {
-        (1u64 << 63) | s.stable_id
+    } else if stable_id != 0 {
+        (1u64 << 63) | stable_id
     } else {
         (3u64 << 62) | seq_u64
     };
     let member_outer = SortKey2d::from_ysort(
         group.layer,
-        s.blend,
+        blend,
         Some(YSort2d {
-            foot_offset_y: s.ysort.map_or(0.0, |y| y.foot_offset_y),
-            elevation: s.ysort.map_or(0.0, |y| y.elevation),
+            foot_offset_y: ysort.map_or(0.0, |y| y.foot_offset_y),
+            elevation: ysort.map_or(0.0, |y| y.elevation),
             z_bias: group.order,
         }),
-        s.sort_y,
+        sort_y,
         0,
         0,
     );
@@ -694,6 +721,26 @@ pub(crate) fn resolve_sprite_sort_key_2d(
         member_outer
     };
     SortKey2d::in_group(outer, token, inner)
+}
+
+pub(crate) fn resolve_sprite_sort_key_2d(
+    s: &Sprite2d,
+    seq: usize,
+    anchors: &BTreeMap<u32, SortKey2d>,
+) -> SortKey2d {
+    let tex_bucket = u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+    resolve_item_sort_key_2d(
+        s.layer,
+        s.render_layer,
+        s.ysort,
+        s.sorting_group,
+        s.blend,
+        s.sort_y,
+        s.stable_id,
+        tex_bucket,
+        seq,
+        anchors,
+    )
 }
 
 /// One 2D hardware stencil mask quad submitted to [`Renderer2d::render_with_masks`].
@@ -761,6 +808,309 @@ impl SpriteMask2d {
     }
 }
 
+/// Generational handle referencing a 1-byte/texel `TextureFormat::R8Unorm` GPU index texture
+/// registered in [`Renderer2d::register_index_texture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IndexTextureHandle2d {
+    index: u32,
+    generation: u32,
+}
+
+impl IndexTextureHandle2d {
+    /// Sentinel invalid handle (`generation == 0`).
+    #[must_use]
+    pub const fn invalid() -> Self {
+        Self {
+            index: u32::MAX,
+            generation: 0,
+        }
+    }
+
+    /// Zero-based slot index.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Non-zero slot generation (`0` = invalid).
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Returns `true` when this handle is non-sentinel (`generation != 0`).
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.generation != 0
+    }
+}
+
+/// Generational handle referencing a multi-row `TextureFormat::Rgba8Unorm` GPU palette strip
+/// registered in [`Renderer2d::register_palette_strip`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PaletteTextureHandle2d {
+    index: u32,
+    generation: u32,
+}
+
+impl PaletteTextureHandle2d {
+    /// Sentinel invalid handle (`generation == 0`).
+    #[must_use]
+    pub const fn invalid() -> Self {
+        Self {
+            index: u32::MAX,
+            generation: 0,
+        }
+    }
+
+    /// Zero-based slot index.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Non-zero slot generation (`0` = invalid).
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Returns `true` when this handle is non-sentinel (`generation != 0`).
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.generation != 0
+    }
+}
+
+/// GPU-indexed 2D sprite (`TextureFormat::R8Unorm` index texture + multi-row `Rgba8Unorm` palette
+/// strip) with per-instance `palette_row` instancing (`engine_render::sprite_pass` parity).
+///
+/// Multiple [`IndexedSprite2d`] instances sharing `(index_texture, palette)` coalesce into **1**
+/// instanced draw call even when every instance selects a different `palette_row`!
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IndexedSprite2d {
+    /// Registered `R8Unorm` index texture handle.
+    pub index_texture: IndexTextureHandle2d,
+    /// Registered multi-row `Rgba8Unorm` palette strip handle.
+    pub palette: PaletteTextureHandle2d,
+    /// Active palette row (`0..row_count`, clamped on GPU and CPU).
+    pub palette_row: u16,
+    /// Top-left world position in pixels.
+    pub pos_px: [f32; 2],
+    /// Drawn quad size `[width, height]` in world pixels.
+    pub size_px: [f32; 2],
+    /// Normalized `[u0, v0, u1, v1]` source rectangle inside `index_texture`.
+    pub uv_rect: [f32; 4],
+    /// Linear RGBA tint multiplier.
+    pub tint: [f32; 4],
+    /// Legacy `u8` render layer (overridden when `render_layer` or `sorting_group` is set).
+    pub layer: Layer2d,
+    /// Blend mode (default [`BlendMode::AlphaBlend`]).
+    pub blend: BlendMode,
+    /// World Y reference for painter/Y-sort ordering.
+    pub sort_y: f32,
+    /// Clockwise rotation in radians around `pos_px + effective_pivot_uv() * size_px`.
+    pub rotation_rad: f32,
+    /// Normalized quad-local rotation/anchor pivot `[u, v]` (default `[0.5, 0.5]`).
+    pub pivot_uv: [f32; 2],
+    /// Horizontal UV + pivot mirror.
+    pub flip_x: bool,
+    /// Vertical UV + pivot mirror.
+    pub flip_y: bool,
+    /// Per-sprite GPU material FX (hit-flash, outline, dissolve, grayscale).
+    pub fx: SpriteFx2d,
+    /// Hardware 8-channel stencil mask interaction.
+    pub mask_interaction: SpriteMaskInteraction,
+    /// Optional target-pixel scissor clip rectangle `[x, y, width, height]`.
+    pub clip_rect_px: Option<[u32; 4]>,
+    /// Optional signed [`RenderLayer2d`].
+    pub render_layer: Option<RenderLayer2d>,
+    /// Optional 2.5D [`YSort2d`] elevation, foot offset, and `z_bias`.
+    pub ysort: Option<YSort2d>,
+    /// Optional atomic [`SortingGroup2d`].
+    pub sorting_group: Option<SortingGroup2d>,
+    /// Stable tie-breaker ID for deterministic painter ordering.
+    pub stable_id: u64,
+}
+
+impl IndexedSprite2d {
+    /// Creates an [`IndexedSprite2d`] on [`Layer2d::ACTORS`] with [`BlendMode::AlphaBlend`].
+    #[must_use]
+    pub fn new(
+        index_texture: IndexTextureHandle2d,
+        palette: PaletteTextureHandle2d,
+        palette_row: u16,
+        pos_px: [f32; 2],
+        size_px: [f32; 2],
+    ) -> Self {
+        Self {
+            index_texture,
+            palette,
+            palette_row,
+            pos_px,
+            size_px,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            tint: [1.0, 1.0, 1.0, 1.0],
+            layer: Layer2d::ACTORS,
+            blend: BlendMode::AlphaBlend,
+            sort_y: pos_px[1] + size_px[1],
+            rotation_rad: 0.0,
+            pivot_uv: [0.5, 0.5],
+            flip_x: false,
+            flip_y: false,
+            fx: SpriteFx2d::default(),
+            mask_interaction: SpriteMaskInteraction::NONE,
+            clip_rect_px: None,
+            render_layer: None,
+            ysort: None,
+            sorting_group: None,
+            stable_id: 0,
+        }
+    }
+
+    /// Sets the active palette row (`0..row_count`).
+    #[must_use]
+    pub const fn with_palette_row(mut self, palette_row: u16) -> Self {
+        self.palette_row = palette_row;
+        self
+    }
+
+    /// Sets the normalized quad-local pivot `[u, v]`.
+    #[must_use]
+    pub const fn with_pivot_uv(mut self, pivot_uv: [f32; 2]) -> Self {
+        self.pivot_uv = pivot_uv;
+        self
+    }
+
+    /// Sets the pivot from local pixel coordinates `[px, py]` relative to `size_px`.
+    #[must_use]
+    pub fn with_pivot_px(mut self, pivot_px: [f32; 2]) -> Self {
+        let u = if self.size_px[0].is_finite() && self.size_px[0] > 0.0 && pivot_px[0].is_finite() {
+            pivot_px[0] / self.size_px[0]
+        } else {
+            0.5
+        };
+        let v = if self.size_px[1].is_finite() && self.size_px[1] > 0.0 && pivot_px[1].is_finite() {
+            pivot_px[1] / self.size_px[1]
+        } else {
+            0.5
+        };
+        self.pivot_uv = [u, v];
+        self
+    }
+
+    /// Positions `pos_px` so the effective (flip-adjusted) pivot lands at `anchor_world_px`.
+    #[must_use]
+    pub fn at_pivot_world_px(mut self, anchor_world_px: [f32; 2]) -> Self {
+        let [pu, pv] = self.effective_pivot_uv();
+        self.pos_px = [
+            anchor_world_px[0] - pu * self.size_px[0],
+            anchor_world_px[1] - pv * self.size_px[1],
+        ];
+        self
+    }
+
+    /// Effective quad-local pivot `[u, v]` after applying `flip_x` and `flip_y`.
+    #[must_use]
+    pub fn effective_pivot_uv(&self) -> [f32; 2] {
+        let u = if self.pivot_uv[0].is_finite() {
+            self.pivot_uv[0]
+        } else {
+            0.5
+        };
+        let v = if self.pivot_uv[1].is_finite() {
+            self.pivot_uv[1]
+        } else {
+            0.5
+        };
+        [
+            if self.flip_x { 1.0 - u } else { u },
+            if self.flip_y { 1.0 - v } else { v },
+        ]
+    }
+
+    /// Effective `pos_size.xy` uploaded to `SpriteInstanceGpu` for arbitrary pivot rotation.
+    #[must_use]
+    pub fn packed_gpu_pos_px(&self) -> [f32; 2] {
+        let [pu, pv] = self.effective_pivot_uv();
+        if !self.rotation_rad.is_finite()
+            || self.rotation_rad == 0.0
+            || ((pu - 0.5).abs() <= f32::EPSILON && (pv - 0.5).abs() <= f32::EPSILON)
+        {
+            return self.pos_px;
+        }
+        let (s, c) = self.rotation_rad.sin_cos();
+        let (w, h) = (self.size_px[0], self.size_px[1]);
+        let anchor_x = self.pos_px[0] + pu * w;
+        let anchor_y = self.pos_px[1] + pv * h;
+        let off_x = (0.5 - pu) * w;
+        let off_y = (0.5 - pv) * h;
+        let cx = anchor_x + (off_x * c - off_y * s);
+        let cy = anchor_y + (off_x * s + off_y * c);
+        [cx - 0.5 * w, cy - 0.5 * h]
+    }
+
+    /// Assigns a signed [`RenderLayer2d`].
+    #[must_use]
+    pub const fn with_render_layer(mut self, render_layer: RenderLayer2d) -> Self {
+        self.render_layer = Some(render_layer);
+        self
+    }
+
+    /// Assigns 2.5D [`YSort2d`] parameters.
+    #[must_use]
+    pub const fn with_ysort(mut self, ysort: YSort2d) -> Self {
+        self.ysort = Some(ysort);
+        self
+    }
+
+    /// Assigns an atomic [`SortingGroup2d`].
+    #[must_use]
+    pub const fn with_sorting_group(mut self, group: SortingGroup2d) -> Self {
+        self.sorting_group = Some(group);
+        self
+    }
+
+    /// Attaches per-sprite GPU material FX.
+    #[must_use]
+    pub const fn with_fx(mut self, fx: SpriteFx2d) -> Self {
+        self.fx = fx;
+        self
+    }
+
+    /// Configures 8-channel hardware stencil mask testing.
+    #[must_use]
+    pub const fn with_mask_interaction(mut self, mask_interaction: SpriteMaskInteraction) -> Self {
+        self.mask_interaction = mask_interaction;
+        self
+    }
+
+    /// Assigns an optional target-pixel scissor clip rectangle `[x, y, width, height]`.
+    #[must_use]
+    pub const fn with_clip_rect(mut self, clip_rect_px: Option<[u32; 4]>) -> Self {
+        self.clip_rect_px = clip_rect_px;
+        self
+    }
+}
+
+/// Hardware stencil mask quad backed by an [`IndexedSprite2d`] (evaluates palette slot alpha
+/// `lookup_palette_texel(uv, palette_row).a > mask.clamped_alpha_cutoff()`, matching `fs_mask_palette`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IndexedSpriteMask2d {
+    /// Indexed quad geometry, `R8Unorm` texture, `PaletteStrip2d`, `palette_row`, and optional `draw_sprite` style.
+    pub sprite: IndexedSprite2d,
+    /// Stencil channel (`0..=7`), strict `alpha_cutoff`, `enabled`, and `draw_sprite` flags.
+    pub mask: SpriteMask,
+}
+
+impl IndexedSpriteMask2d {
+    /// Pairs an [`IndexedSprite2d`] with [`SpriteMask`] stencil-writer settings.
+    #[must_use]
+    pub const fn from_sprite(sprite: IndexedSprite2d, mask: SpriteMask) -> Self {
+        Self { sprite, mask }
+    }
+}
+
 /// GPU per-instance sprite payload (`128` bytes, vertex step mode = `Instance`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -823,6 +1173,12 @@ pub struct FrameStats2d {
     pub sprite_count: u32,
     /// Number of instanced sprite draw calls issued across the 2D passes.
     pub sprite_draw_calls: u32,
+    /// Total GPU-indexed (`R8Unorm` + `PaletteStrip2d`) sprites submitted this frame (`0` when unused).
+    #[serde(default)]
+    pub indexed_sprite_count: u32,
+    /// Number of instanced GPU-indexed sprite draw calls issued across the 2D passes (`0` when unused).
+    #[serde(default)]
+    pub indexed_sprite_draw_calls: u32,
     /// Total 2D SDF vector shapes submitted this frame.
     pub shape_count: u32,
     /// Number of instanced SDF vector shape draw calls issued across the 2D passes.
@@ -1039,6 +1395,176 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_mask(in: VsOut) -> @location(0) vec4<f32> {
     let alpha = textureSampleLevel(sprite_tex, sprite_samp, in.uv, 0.0).a;
+    if (alpha <= in.tint.a) {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+"#;
+
+/// WebGL2 (`GLSL ES 3.00`) and WebGPU portable GPU-indexed sprite shader (`R8Unorm` index texture +
+/// multi-row `Rgba8Unorm` palette strip + per-instance `palette_row` instancing + full `SpriteFx2d`
+/// & stencil mask `fs_mask` support).
+pub const INDEXED_SPRITE_2D_WGSL: &str = r#"
+struct Camera2dUniform {
+    origin_inv_size: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> camera: Camera2dUniform;
+@group(1) @binding(0) var index_tex: texture_2d<f32>;
+@group(1) @binding(1) var index_samp: sampler;
+@group(1) @binding(2) var palette_tex: texture_2d<f32>;
+
+struct InstIn {
+    @location(0) pos_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) palette_row: u32,
+    @location(4) rot_cos_sin: vec2<f32>,
+    @location(5) fx_flash: vec4<f32>,
+    @location(6) fx_outline: vec4<f32>,
+    @location(7) fx_dissolve_color_desat: vec4<f32>,
+    @location(8) fx_params: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) local_uv: vec2<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) uv_bounds: vec4<f32>,
+    @location(4) uv_step_outline_desat: vec4<f32>,
+    @location(5) fx_flash: vec4<f32>,
+    @location(6) fx_outline: vec4<f32>,
+    @location(7) fx_dissolve: vec4<f32>,
+    @location(8) fx_dissolve_params: vec2<f32>,
+    @location(9) palette_row: f32,
+};
+
+fn hash21_2d(p_in: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p_in.x, p_in.y, p_in.x) * 0.1031);
+    p3 = p3 + vec3<f32>(dot(p3, p3.yzx + vec3<f32>(33.33)));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn value_noise_2d(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    let a = hash21_2d(i);
+    let b = hash21_2d(i + vec2<f32>(1.0, 0.0));
+    let c = hash21_2d(i + vec2<f32>(0.0, 1.0));
+    let d = hash21_2d(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn lookup_palette_texel(uv: vec2<f32>, row_f: f32) -> vec4<f32> {
+    let raw_r = textureSampleLevel(index_tex, index_samp, uv, 0.0).r;
+    let pal_size = vec2<i32>(textureDimensions(palette_tex));
+    let slot = clamp(i32(round(raw_r * 255.0)), 0, pal_size.x - 1);
+    let row = clamp(i32(round(row_f)), 0, pal_size.y - 1);
+    return textureLoad(palette_tex, vec2<i32>(slot, row), 0);
+}
+
+fn sample_alpha_clamped(uv: vec2<f32>, bounds: vec4<f32>, row_f: f32) -> f32 {
+    let clamped = clamp(uv, bounds.xy, bounds.zw);
+    let a = lookup_palette_texel(clamped, row_f).a;
+    let inside = uv.x >= bounds.x && uv.x <= bounds.z && uv.y >= bounds.y && uv.y <= bounds.w;
+    return select(0.0, a, inside);
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    var corners = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[vid];
+    let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
+    let c = inst.rot_cos_sin.x;
+    let s = inst.rot_cos_sin.y;
+    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
+    let world_px = center + rotated;
+    let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+
+    let uv_min = min(inst.uv_rect.xy, inst.uv_rect.zw);
+    let uv_max = max(inst.uv_rect.xy, inst.uv_rect.zw);
+    let uv_span = uv_max - uv_min;
+    let out_w = max(inst.fx_params.x, 0.0);
+    let du = out_w * uv_span.x / max(inst.pos_size.z, 1.0);
+    let dv = out_w * uv_span.y / max(inst.pos_size.w, 1.0);
+
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.local_uv = corner;
+    out.tint = inst.tint;
+    out.uv_bounds = vec4<f32>(uv_min, uv_max);
+    out.uv_step_outline_desat = vec4<f32>(du, dv, out_w, inst.fx_dissolve_color_desat.w);
+    out.fx_flash = inst.fx_flash;
+    out.fx_outline = inst.fx_outline;
+    out.fx_dissolve = vec4<f32>(inst.fx_dissolve_color_desat.xyz, inst.fx_params.y);
+    out.fx_dissolve_params = inst.fx_params.zw;
+    out.palette_row = f32(inst.palette_row);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = lookup_palette_texel(in.uv, in.palette_row);
+    let step_uv = in.uv_step_outline_desat.xy;
+    let a_l = sample_alpha_clamped(in.uv - vec2<f32>(step_uv.x, 0.0), in.uv_bounds, in.palette_row);
+    let a_r = sample_alpha_clamped(in.uv + vec2<f32>(step_uv.x, 0.0), in.uv_bounds, in.palette_row);
+    let a_u = sample_alpha_clamped(in.uv - vec2<f32>(0.0, step_uv.y), in.uv_bounds, in.palette_row);
+    let a_d = sample_alpha_clamped(in.uv + vec2<f32>(0.0, step_uv.y), in.uv_bounds, in.palette_row);
+
+    var col = texel * in.tint;
+
+    let dissolve_amt = clamp(in.fx_dissolve.w, 0.0, 1.0);
+    var noise_val: f32 = 1.0;
+    if (dissolve_amt > 0.0001) {
+        let freq = max(in.fx_dissolve_params.y, 0.5);
+        noise_val = value_noise_2d(in.local_uv * freq) * 0.72
+            + value_noise_2d(in.local_uv * (freq * 2.13) + vec2<f32>(11.7, 5.3)) * 0.28;
+        if (dissolve_amt >= 0.999 || noise_val < dissolve_amt) {
+            col.a = 0.0;
+        } else if (col.a > 0.01 && noise_val < dissolve_amt + max(in.fx_dissolve_params.x, 0.0)) {
+            col = vec4<f32>(in.fx_dissolve.xyz, col.a);
+        }
+    }
+
+    let outline_w = in.uv_step_outline_desat.z;
+    if (outline_w > 0.001 && in.fx_outline.a > 0.001 && col.a <= 0.1 && dissolve_amt < 0.999) {
+        let nmax = max(max(a_l, a_r), max(a_u, a_d));
+        if (nmax > 0.1 && (dissolve_amt <= 0.0001 || noise_val >= dissolve_amt)) {
+            col = vec4<f32>(in.fx_outline.rgb, in.fx_outline.a * in.tint.a);
+        }
+    }
+
+    let desat = clamp(in.uv_step_outline_desat.w, 0.0, 1.0);
+    if (desat > 0.0001) {
+        let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        col = vec4<f32>(mix(col.rgb, vec3<f32>(luma), desat), col.a);
+    }
+
+    let flash_amt = clamp(in.fx_flash.w, 0.0, 1.0);
+    if (flash_amt > 0.0001) {
+        col = vec4<f32>(mix(col.rgb, in.fx_flash.rgb, flash_amt), col.a);
+    }
+
+    if (col.a <= 0.0) {
+        discard;
+    }
+    return col;
+}
+
+@fragment
+fn fs_mask(in: VsOut) -> @location(0) vec4<f32> {
+    let alpha = lookup_palette_texel(in.uv, in.palette_row).a;
     if (alpha <= in.tint.a) {
         discard;
     }
@@ -3835,6 +4361,329 @@ impl StencilMask2dResources {
     }
 }
 
+struct IndexTexSlot2d {
+    generation: u32,
+    live: Option<(TextureHandle, [u32; 2])>,
+}
+
+struct PaletteStripSlot2d {
+    generation: u32,
+    live: Option<(TextureHandle, [u32; 2])>,
+}
+
+struct IndexedSpriteGpuResources {
+    ring: DynamicBufferRing,
+    bgl: BindGroupLayoutHandle,
+    shader: engine_gpu::ShaderHandle,
+    pipes: [RenderPipelineHandle; 3],
+    mask_write_pipes: [Option<RenderPipelineHandle>; 8],
+    stencil_passthrough_pipes: Option<[RenderPipelineHandle; 3]>,
+    stencil_test_pipes: [[Option<RenderPipelineHandle>; 8]; 3],
+    pair_bgs: BTreeMap<(u32, u32), BindGroupHandle>,
+}
+
+impl IndexedSpriteGpuResources {
+    fn new(
+        gpu: &mut GpuDevice,
+        camera_bgl: BindGroupLayoutHandle,
+        max_sprites_per_frame: u32,
+    ) -> Result<Self, GpuError> {
+        let inst_stride = u64::try_from(std::mem::size_of::<SpriteInstanceGpu>()).unwrap_or(128);
+        let ring_bytes = u64::from(max_sprites_per_frame.max(16)) * inst_stride * 2 + 512;
+        let ring = DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "renderer2d_indexed_ring".to_owned(),
+                bytes_per_frame: ring_bytes,
+                frames_in_flight: 2,
+                usage: BufferUsage::VERTEX,
+            },
+        )?;
+        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "renderer2d_indexed_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2dUnfilterable,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let shader = gpu.create_shader(&ShaderDesc {
+            label: "renderer2d_indexed_sprites_wgsl".to_owned(),
+            wgsl: INDEXED_SPRITE_2D_WGSL.to_owned(),
+        })?;
+        let layout = sprite_instance_layout();
+        let make = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: label.to_owned(),
+                shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![camera_bgl, bgl],
+                vertex_buffers: vec![layout.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })
+        };
+        let pipes = [
+            make(gpu, "renderer2d_indexed_opaque", BlendMode::Opaque)?,
+            make(gpu, "renderer2d_indexed_alpha", BlendMode::AlphaBlend)?,
+            make(gpu, "renderer2d_indexed_additive", BlendMode::Additive)?,
+        ];
+        Ok(Self {
+            ring,
+            bgl,
+            shader,
+            pipes,
+            mask_write_pipes: [None; 8],
+            stencil_passthrough_pipes: None,
+            stencil_test_pipes: [[None; 8]; 3],
+            pair_bgs: BTreeMap::new(),
+        })
+    }
+
+    fn bind_group_for_pair(
+        &mut self,
+        gpu: &mut GpuDevice,
+        idx_slot: u32,
+        idx_tex: TextureHandle,
+        pal_slot: u32,
+        pal_tex: TextureHandle,
+        nearest_sampler: SamplerHandle,
+    ) -> Result<BindGroupHandle, GpuError> {
+        let key = (idx_slot, pal_slot);
+        if let Some(&bg) = self.pair_bgs.get(&key) {
+            return Ok(bg);
+        }
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: format!("renderer2d_indexed_bg_{idx_slot}_{pal_slot}"),
+            layout: self.bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(idx_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(nearest_sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Texture(pal_tex),
+                },
+            ],
+        })?;
+        self.pair_bgs.insert(key, bg);
+        Ok(bg)
+    }
+
+    fn invalidate_index_slot(
+        &mut self,
+        gpu: &mut GpuDevice,
+        idx_slot: u32,
+    ) -> Result<(), GpuError> {
+        let keys: Vec<(u32, u32)> = self
+            .pair_bgs
+            .keys()
+            .copied()
+            .filter(|&(i, _)| i == idx_slot)
+            .collect();
+        for k in keys {
+            if let Some(bg) = self.pair_bgs.remove(&k) {
+                gpu.destroy_bind_group(bg)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_palette_slot(
+        &mut self,
+        gpu: &mut GpuDevice,
+        pal_slot: u32,
+    ) -> Result<(), GpuError> {
+        let keys: Vec<(u32, u32)> = self
+            .pair_bgs
+            .keys()
+            .copied()
+            .filter(|&(_, p)| p == pal_slot)
+            .collect();
+        for k in keys {
+            if let Some(bg) = self.pair_bgs.remove(&k) {
+                gpu.destroy_bind_group(bg)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_mask_writer(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera_bgl: BindGroupLayoutHandle,
+        ch: u8,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        let idx = usize::from(ch.min(MAX_MASK_CHANNEL));
+        if let Some(p) = self.mask_write_pipes[idx] {
+            return Ok(p);
+        }
+        let bit = 1u32 << idx;
+        let p = gpu.create_render_pipeline_ext(
+            &RenderPipelineDesc {
+                label: format!("renderer2d_indexed_mask_write_ch{idx}"),
+                shader: self.shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_mask".to_owned()),
+                bind_group_layouts: vec![camera_bgl, self.bgl],
+                vertex_buffers: vec![sprite_instance_layout()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: Some(StencilMask2dResources::stencil_depth_state()),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            },
+            &RenderPipelineExt {
+                stencil: StencilState::write_reference(bit),
+                color_write_mask: ColorWriteMask::NONE,
+                ..RenderPipelineExt::default()
+            },
+        )?;
+        self.mask_write_pipes[idx] = Some(p);
+        Ok(p)
+    }
+
+    fn ensure_stencil_passthrough(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera_bgl: BindGroupLayoutHandle,
+    ) -> Result<[RenderPipelineHandle; 3], GpuError> {
+        if let Some(p) = self.stencil_passthrough_pipes {
+            return Ok(p);
+        }
+        let layout = sprite_instance_layout();
+        let make = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: label.to_owned(),
+                shader: self.shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![camera_bgl, self.bgl],
+                vertex_buffers: vec![layout.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend,
+                }],
+                depth: Some(StencilMask2dResources::stencil_depth_state()),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })
+        };
+        let triple = [
+            make(gpu, "renderer2d_indexed_stencil_opaque", BlendMode::Opaque)?,
+            make(
+                gpu,
+                "renderer2d_indexed_stencil_alpha",
+                BlendMode::AlphaBlend,
+            )?,
+            make(
+                gpu,
+                "renderer2d_indexed_stencil_additive",
+                BlendMode::Additive,
+            )?,
+        ];
+        self.stencil_passthrough_pipes = Some(triple);
+        Ok(triple)
+    }
+
+    fn ensure_stencil_tester(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera_bgl: BindGroupLayoutHandle,
+        blend_idx: usize,
+        ch: u8,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        let b_idx = blend_idx.min(2);
+        let c_idx = usize::from(ch.min(MAX_MASK_CHANNEL));
+        if let Some(p) = self.stencil_test_pipes[b_idx][c_idx] {
+            return Ok(p);
+        }
+        let bit = 1u32 << c_idx;
+        let p = gpu.create_render_pipeline_ext(
+            &RenderPipelineDesc {
+                label: format!("renderer2d_indexed_mask_test_b{b_idx}_ch{c_idx}"),
+                shader: self.shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![camera_bgl, self.bgl],
+                vertex_buffers: vec![sprite_instance_layout()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: sprite_blend_from_index(b_idx),
+                }],
+                depth: Some(StencilMask2dResources::stencil_depth_state()),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            },
+            &RenderPipelineExt {
+                stencil: StencilState::test_equal(bit),
+                color_write_mask: ColorWriteMask::ALL,
+                ..RenderPipelineExt::default()
+            },
+        )?;
+        self.stencil_test_pipes[b_idx][c_idx] = Some(p);
+        Ok(p)
+    }
+
+    fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        for (_, bg) in std::mem::take(&mut self.pair_bgs) {
+            gpu.destroy_bind_group(bg)?;
+        }
+        for p in self.mask_write_pipes.into_iter().flatten() {
+            gpu.destroy_render_pipeline(p)?;
+        }
+        if let Some(triple) = self.stencil_passthrough_pipes {
+            for p in triple {
+                gpu.destroy_render_pipeline(p)?;
+            }
+        }
+        for row in self.stencil_test_pipes {
+            for p in row.into_iter().flatten() {
+                gpu.destroy_render_pipeline(p)?;
+            }
+        }
+        for p in self.pipes {
+            gpu.destroy_render_pipeline(p)?;
+        }
+        gpu.destroy_shader(self.shader)?;
+        gpu.destroy_bind_group_layout(self.bgl)?;
+        self.ring.destroy(gpu)?;
+        Ok(())
+    }
+}
+
 /// Complete lean 2D renderer built exclusively on [`engine_gpu`].
 pub struct Renderer2d {
     config: Renderer2dConfig,
@@ -3875,8 +4724,13 @@ pub struct Renderer2d {
     fog_of_war: Option<FogOfWar2dResources>,
     weather: Option<Weather2dResources>,
     stencil: Option<StencilMask2dResources>,
+    index_textures: Vec<IndexTexSlot2d>,
+    palette_strips: Vec<PaletteStripSlot2d>,
+    indexed_gpu: Option<IndexedSpriteGpuResources>,
     present_bgl: BindGroupLayoutHandle,
     present_shader: engine_gpu::ShaderHandle,
+    present_pipes: Vec<(TextureFormat, RenderPipelineHandle)>,
+    composite_upscaler: Option<CompositeUpscaler2d>,
 }
 
 impl Renderer2d {
@@ -4222,8 +5076,13 @@ impl Renderer2d {
             fog_of_war: None,
             weather: None,
             stencil: None,
+            index_textures: Vec::new(),
+            palette_strips: Vec::new(),
+            indexed_gpu: None,
             present_bgl,
             present_shader,
+            present_pipes: Vec::new(),
+            composite_upscaler: None,
         })
     }
 
@@ -4606,6 +5465,322 @@ impl Renderer2d {
         }
         if let Some(old_tex) = self.slot_textures.remove(&slot.index()) {
             gpu.destroy_texture(old_tex)?;
+        }
+        Ok(())
+    }
+
+    /// Uploads a 1-byte/texel `TextureFormat::R8Unorm` index texture from an [`IndexedImage2d`]
+    /// for GPU [`IndexedSprite2d`] rendering (1/4 the VRAM of an expanded RGBA8 sprite).
+    pub fn register_index_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        image: &IndexedImage2d,
+    ) -> Result<IndexTextureHandle2d, GpuError> {
+        let tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width: image.width,
+            height: image.height,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        if let Err(err) = gpu.write_texture_2d(tex, &image.indices) {
+            let _ = gpu.destroy_texture(tex);
+            return Err(err);
+        }
+        if let Some((free_idx, slot)) = self
+            .index_textures
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| s.live.is_none() && s.generation < u32::MAX)
+        {
+            slot.generation = slot.generation.saturating_add(1);
+            slot.live = Some((tex, [image.width, image.height]));
+            return Ok(IndexTextureHandle2d {
+                index: u32::try_from(free_idx).unwrap_or(0),
+                generation: slot.generation,
+            });
+        }
+        let idx = u32::try_from(self.index_textures.len()).map_err(|_| {
+            let _ = gpu.destroy_texture(tex);
+            GpuError::ArithmeticOverflow {
+                context: "register_index_texture::index",
+            }
+        })?;
+        self.index_textures.push(IndexTexSlot2d {
+            generation: 1,
+            live: Some((tex, [image.width, image.height])),
+        });
+        Ok(IndexTextureHandle2d {
+            index: idx,
+            generation: 1,
+        })
+    }
+
+    /// Replaces the `R8Unorm` index texture behind a live [`IndexTextureHandle2d`], invalidating
+    /// any cached `(index, palette)` bind groups cleanly before destroying the old texture.
+    pub fn replace_index_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: IndexTextureHandle2d,
+        label: &str,
+        image: &IndexedImage2d,
+    ) -> Result<(), GpuError> {
+        let idx_usize =
+            usize::try_from(handle.index()).map_err(|_| GpuError::InvalidDescriptor {
+                field: "IndexTextureHandle2d",
+                detail: "invalid index texture handle".to_owned(),
+            })?;
+        let has_live = self
+            .index_textures
+            .get(idx_usize)
+            .is_some_and(|s| s.generation == handle.generation() && s.live.is_some());
+        if !has_live {
+            return Err(GpuError::InvalidDescriptor {
+                field: "IndexTextureHandle2d",
+                detail: "stale or unregistered IndexTextureHandle2d".to_owned(),
+            });
+        }
+        if self.index_textures[idx_usize]
+            .live
+            .is_some_and(|(_, dims)| dims == [image.width, image.height])
+            && let Some((existing_tex, _)) = self.index_textures[idx_usize].live
+        {
+            return gpu.write_texture_2d(existing_tex, &image.indices);
+        }
+        let new_tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width: image.width,
+            height: image.height,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        if let Err(err) = gpu.write_texture_2d(new_tex, &image.indices) {
+            let _ = gpu.destroy_texture(new_tex);
+            return Err(err);
+        }
+        if let Some(igpu) = self.indexed_gpu.as_mut() {
+            igpu.invalidate_index_slot(gpu, handle.index())?;
+        }
+        if let Some((old_tex, _)) = self.index_textures[idx_usize]
+            .live
+            .replace((new_tex, [image.width, image.height]))
+        {
+            gpu.destroy_texture(old_tex)?;
+        }
+        Ok(())
+    }
+
+    /// Unregisters a live [`IndexTextureHandle2d`] and destroys its GPU texture and cached bind groups.
+    pub fn unregister_index_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: IndexTextureHandle2d,
+    ) -> Result<(), GpuError> {
+        let idx_usize =
+            usize::try_from(handle.index()).map_err(|_| GpuError::InvalidDescriptor {
+                field: "IndexTextureHandle2d",
+                detail: "invalid index texture handle".to_owned(),
+            })?;
+        let Some(slot) = self.index_textures.get_mut(idx_usize) else {
+            return Err(GpuError::InvalidDescriptor {
+                field: "IndexTextureHandle2d",
+                detail: "out-of-range IndexTextureHandle2d".to_owned(),
+            });
+        };
+        if slot.generation != handle.generation() || slot.live.is_none() {
+            return Err(GpuError::InvalidDescriptor {
+                field: "IndexTextureHandle2d",
+                detail: "stale or already unregistered IndexTextureHandle2d".to_owned(),
+            });
+        }
+        let old = slot.live.take();
+        slot.generation = slot.generation.saturating_add(1);
+        if let Some(igpu) = self.indexed_gpu.as_mut() {
+            igpu.invalidate_index_slot(gpu, handle.index())?;
+        }
+        if let Some((tex, _)) = old {
+            gpu.destroy_texture(tex)?;
+        }
+        Ok(())
+    }
+
+    /// Uploads a multi-row `TextureFormat::Rgba8Unorm` [`PaletteStrip2d`] for GPU
+    /// [`IndexedSprite2d`] rendering.
+    pub fn register_palette_strip(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        strip: &PaletteStrip2d,
+    ) -> Result<PaletteTextureHandle2d, GpuError> {
+        let tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width: strip.colors_per_row,
+            height: strip.row_count,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        if let Err(err) = gpu.write_texture_2d(tex, &strip.rgba8) {
+            let _ = gpu.destroy_texture(tex);
+            return Err(err);
+        }
+        if let Some((free_idx, slot)) = self
+            .palette_strips
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| s.live.is_none() && s.generation < u32::MAX)
+        {
+            slot.generation = slot.generation.saturating_add(1);
+            slot.live = Some((tex, [strip.colors_per_row, strip.row_count]));
+            return Ok(PaletteTextureHandle2d {
+                index: u32::try_from(free_idx).unwrap_or(0),
+                generation: slot.generation,
+            });
+        }
+        let idx = u32::try_from(self.palette_strips.len()).map_err(|_| {
+            let _ = gpu.destroy_texture(tex);
+            GpuError::ArithmeticOverflow {
+                context: "register_palette_strip::index",
+            }
+        })?;
+        self.palette_strips.push(PaletteStripSlot2d {
+            generation: 1,
+            live: Some((tex, [strip.colors_per_row, strip.row_count])),
+        });
+        Ok(PaletteTextureHandle2d {
+            index: idx,
+            generation: 1,
+        })
+    }
+
+    /// Updates a live [`PaletteTextureHandle2d`] from `strip` (writing in-place with zero
+    /// bind-group churn when `(colors_per_row, row_count)` matches, or replacing cleanly otherwise).
+    pub fn update_palette_strip(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: PaletteTextureHandle2d,
+        label: &str,
+        strip: &PaletteStrip2d,
+    ) -> Result<(), GpuError> {
+        let idx_usize =
+            usize::try_from(handle.index()).map_err(|_| GpuError::InvalidDescriptor {
+                field: "PaletteTextureHandle2d",
+                detail: "invalid palette strip handle".to_owned(),
+            })?;
+        let has_live = self
+            .palette_strips
+            .get(idx_usize)
+            .is_some_and(|s| s.generation == handle.generation() && s.live.is_some());
+        if !has_live {
+            return Err(GpuError::InvalidDescriptor {
+                field: "PaletteTextureHandle2d",
+                detail: "stale or unregistered PaletteTextureHandle2d".to_owned(),
+            });
+        }
+        if self.palette_strips[idx_usize]
+            .live
+            .is_some_and(|(_, dims)| dims == [strip.colors_per_row, strip.row_count])
+            && let Some((existing_tex, _)) = self.palette_strips[idx_usize].live
+        {
+            return gpu.write_texture_2d(existing_tex, &strip.rgba8);
+        }
+        let new_tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width: strip.colors_per_row,
+            height: strip.row_count,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        if let Err(err) = gpu.write_texture_2d(new_tex, &strip.rgba8) {
+            let _ = gpu.destroy_texture(new_tex);
+            return Err(err);
+        }
+        if let Some(igpu) = self.indexed_gpu.as_mut() {
+            igpu.invalidate_palette_slot(gpu, handle.index())?;
+        }
+        if let Some((old_tex, _)) = self.palette_strips[idx_usize]
+            .live
+            .replace((new_tex, [strip.colors_per_row, strip.row_count]))
+        {
+            gpu.destroy_texture(old_tex)?;
+        }
+        Ok(())
+    }
+
+    /// Updates a single row (`0..row_count`) of a live [`PaletteTextureHandle2d`] in place via
+    /// [`GpuDevice::write_texture_region`] (zero texture allocations, zero bind-group rebuilds,
+    /// retained automatically across `recreate_device_blocking()`).
+    pub fn update_palette_row(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: PaletteTextureHandle2d,
+        row: u32,
+        row_rgba8: &[[u8; 4]],
+    ) -> Result<(), GpuError> {
+        let idx_usize =
+            usize::try_from(handle.index()).map_err(|_| GpuError::InvalidDescriptor {
+                field: "PaletteTextureHandle2d",
+                detail: "invalid palette strip handle".to_owned(),
+            })?;
+        let Some((tex, [cols, rows])) = self
+            .palette_strips
+            .get(idx_usize)
+            .filter(|s| s.generation == handle.generation())
+            .and_then(|s| s.live)
+        else {
+            return Err(GpuError::InvalidDescriptor {
+                field: "PaletteTextureHandle2d",
+                detail: "stale or unregistered PaletteTextureHandle2d".to_owned(),
+            });
+        };
+        if row >= rows {
+            return Err(GpuError::InvalidDescriptor {
+                field: "palette_row",
+                detail: format!("palette row {row} >= row_count {rows}"),
+            });
+        }
+        let cols_usize = usize::try_from(cols).unwrap_or(0);
+        let mut padded = vec![0u8; cols_usize * 4];
+        for (i, &rgba) in row_rgba8.iter().take(cols_usize).enumerate() {
+            padded[i * 4..i * 4 + 4].copy_from_slice(&rgba);
+        }
+        gpu.write_texture_region(tex, 0, [0, row], [cols, 1], cols * 4, &padded)
+    }
+
+    /// Unregisters a live [`PaletteTextureHandle2d`] and destroys its GPU texture and cached bind groups.
+    pub fn unregister_palette_strip(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: PaletteTextureHandle2d,
+    ) -> Result<(), GpuError> {
+        let idx_usize =
+            usize::try_from(handle.index()).map_err(|_| GpuError::InvalidDescriptor {
+                field: "PaletteTextureHandle2d",
+                detail: "invalid palette strip handle".to_owned(),
+            })?;
+        let Some(slot) = self.palette_strips.get_mut(idx_usize) else {
+            return Err(GpuError::InvalidDescriptor {
+                field: "PaletteTextureHandle2d",
+                detail: "out-of-range PaletteTextureHandle2d".to_owned(),
+            });
+        };
+        if slot.generation != handle.generation() || slot.live.is_none() {
+            return Err(GpuError::InvalidDescriptor {
+                field: "PaletteTextureHandle2d",
+                detail: "stale or already unregistered PaletteTextureHandle2d".to_owned(),
+            });
+        }
+        let old = slot.live.take();
+        slot.generation = slot.generation.saturating_add(1);
+        if let Some(igpu) = self.indexed_gpu.as_mut() {
+            igpu.invalidate_palette_slot(gpu, handle.index())?;
+        }
+        if let Some((tex, _)) = old {
+            gpu.destroy_texture(tex)?;
         }
         Ok(())
     }
@@ -5071,6 +6246,160 @@ impl Renderer2d {
         )
     }
 
+    /// Renders sorted 2D sprites interleaved with GPU-indexed [`IndexedSprite2d`] instances
+    /// (`R8Unorm` index texture + multi-row `Rgba8Unorm` palette strip, coalescing different
+    /// `palette_row` values into 1 instanced draw call) in exact `(SortKey2d, stable_id)` order.
+    pub fn render_indexed(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal_ex(
+            gpu,
+            camera.to_uniform(),
+            &[],
+            &[],
+            sprites,
+            indexed_sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            lighting_settings,
+            post_fx,
+            None,
+            None,
+        )
+    }
+
+    /// Renders sorted 2D sprites + GPU-indexed [`IndexedSprite2d`] instances with 8-channel
+    /// hardware stencil masks ([`SpriteMask2d`] and [`IndexedSpriteMask2d`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_indexed_with_masks(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        masks: &[SpriteMask2d],
+        indexed_masks: &[IndexedSpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal_ex(
+            gpu,
+            camera.to_uniform(),
+            masks,
+            indexed_masks,
+            sprites,
+            indexed_sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            lighting_settings,
+            post_fx,
+            None,
+            None,
+        )
+    }
+
+    /// Renders a 2D scene into this renderer's `(W + 2) × (H + 2)` sub-texel margin target (when
+    /// `self.dimensions() == (camera.viewport_px[0] + 2, camera.viewport_px[1] + 2)`) using
+    /// [`Camera2d::to_uniform_sub_texel_margin`], returning `(scene_margin_tex, sub_texel_frac, stats)`
+    /// ready for [`Self::composite_upscale_to_texture`] or [`Self::present_composite_to_surface`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sub_texel_margin(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        masks: &[SpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, [f32; 2], FrameStats2d), GpuError> {
+        let (cam_ubo, sub_texel_frac) = camera.to_uniform_sub_texel_margin();
+        let (tex, stats) = self.render_internal_ex(
+            gpu,
+            cam_ubo,
+            masks,
+            &[],
+            sprites,
+            indexed_sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            lighting_settings,
+            post_fx,
+            None,
+            None,
+        )?;
+        Ok((tex, sub_texel_frac, stats))
+    }
+
+    /// Upscales a `(W*D + 2) × (H*D + 2)` sub-texel margin scene texture into `dst_tex`
+    /// (`dst_format`) via the lazily initialized persistent [`CompositeUpscaler2d`].
+    pub fn composite_upscale_to_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene_margin_tex: TextureHandle,
+        dst_tex: TextureHandle,
+        dst_format: TextureFormat,
+        layout: &ViewportLayout2d,
+        sub_texel_frac: [f32; 2],
+    ) -> Result<(), GpuError> {
+        if self.composite_upscaler.is_none() {
+            self.composite_upscaler = Some(CompositeUpscaler2d::new(gpu)?);
+        }
+        self.composite_upscaler
+            .as_mut()
+            .expect("composite_upscaler initialized")
+            .upscale_to_texture(
+                gpu,
+                scene_margin_tex,
+                dst_tex,
+                dst_format,
+                layout,
+                sub_texel_frac,
+            )
+    }
+
+    /// Upscales a `(W*D + 2) × (H*D + 2)` sub-texel margin scene texture directly onto an acquired
+    /// [`SurfaceFrame`] (`surface_format`) via the persistent [`CompositeUpscaler2d`].
+    pub fn present_composite_to_surface(
+        &mut self,
+        gpu: &mut GpuDevice,
+        surface_format: TextureFormat,
+        frame: &SurfaceFrame,
+        scene_margin_tex: TextureHandle,
+        layout: &ViewportLayout2d,
+        sub_texel_frac: [f32; 2],
+    ) -> Result<(), GpuError> {
+        if self.composite_upscaler.is_none() {
+            self.composite_upscaler = Some(CompositeUpscaler2d::new(gpu)?);
+        }
+        self.composite_upscaler
+            .as_mut()
+            .expect("composite_upscaler initialized")
+            .upscale_to_surface(
+                gpu,
+                surface_format,
+                frame,
+                scene_margin_tex,
+                layout,
+                sub_texel_frac,
+            )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_internal(
         &mut self,
@@ -5088,14 +6417,61 @@ impl Renderer2d {
         fog_of_war: Option<&FogOfWar2dPass<'_>>,
         weather: Option<&Weather2dSettings>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal_ex(
+            gpu,
+            cam_ubo,
+            masks,
+            &[],
+            sprites,
+            &[],
+            shapes,
+            sdf_glyphs,
+            meshes,
+            water_regions,
+            distortions,
+            lighting_settings,
+            post_fx,
+            fog_of_war,
+            weather,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_internal_ex(
+        &mut self,
+        gpu: &mut GpuDevice,
+        cam_ubo: Camera2dUniform,
+        masks: &[SpriteMask2d],
+        indexed_masks: &[IndexedSpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
+        meshes: &[Mesh2d],
+        water_regions: &[Water2dRegion],
+        distortions: &[Distortion2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+        fog_of_war: Option<&FogOfWar2dPass<'_>>,
+        weather: Option<&Weather2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
         enum DrawItem<'a> {
             Sprite(&'a Sprite2d),
+            IndexedSprite(&'a IndexedSprite2d),
             Shape(&'a VectorShape2d),
             SdfGlyph(&'a SdfGlyphQuad2d),
             Mesh(&'a Mesh2d),
         }
         enum DrawOp {
             Sprite {
+                blend: BlendMode,
+                bind_group: BindGroupHandle,
+                scissor: [u32; 4],
+                mask: SpriteMaskInteraction,
+                start: u32,
+                end: u32,
+            },
+            IndexedSprite {
                 blend: BlendMode,
                 bind_group: BindGroupHandle,
                 scissor: [u32; 4],
@@ -5126,6 +6502,8 @@ impl Renderer2d {
         struct PassPipelines2d {
             sprite_pipes: [RenderPipelineHandle; 3],
             sprite_test_pipes: [[Option<RenderPipelineHandle>; 8]; 3],
+            indexed_pipes: Option<[RenderPipelineHandle; 3]>,
+            indexed_test_pipes: [[Option<RenderPipelineHandle>; 8]; 3],
             sdf_alpha: RenderPipelineHandle,
             sdf_additive: RenderPipelineHandle,
             sdf_text: RenderPipelineHandle,
@@ -5140,6 +6518,7 @@ impl Renderer2d {
             const fn scissor(&self) -> [u32; 4] {
                 match *self {
                     Self::Sprite { scissor, .. }
+                    | Self::IndexedSprite { scissor, .. }
                     | Self::Shape { scissor, .. }
                     | Self::SdfGlyph { scissor, .. }
                     | Self::Mesh { scissor, .. } => scissor,
@@ -5169,6 +6548,19 @@ impl Renderer2d {
         self.instance_ring.begin_frame();
         self.sdf_ring.begin_frame();
         self.sdf_text_ring.begin_frame();
+        let has_any_indexed = !indexed_sprites.is_empty() || !indexed_masks.is_empty();
+        if has_any_indexed {
+            if self.indexed_gpu.is_none() {
+                self.indexed_gpu = Some(IndexedSpriteGpuResources::new(
+                    gpu,
+                    self.camera_bgl,
+                    self.config.max_sprites_per_frame,
+                )?);
+            }
+            if let Some(igpu) = self.indexed_gpu.as_mut() {
+                igpu.ring.begin_frame();
+            }
+        }
 
         let compiled = self
             .features
@@ -5289,23 +6681,198 @@ impl Renderer2d {
                 mask_draw_calls = mask_draw_calls.saturating_add(1);
             }
         }
-        let mask_count = u32::try_from(mask_instances.len()).unwrap_or(u32::MAX);
+        let mut mask_count = u32::try_from(mask_instances.len()).unwrap_or(u32::MAX);
 
-        // Sort sprites (including `mask.draw_sprite` masks), SDF shapes, and SDF text glyphs
-        // deterministically by (64-bit SortKey2d, stable_id).
-        let shared_group_anchors = collect_shared_group_anchors_2d(
-            sprites.iter().enumerate().chain(
-                masks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.mask.draw_sprite)
-                    .map(|(m_idx, m)| (sprites.len().saturating_add(m_idx), &m.sprite)),
-            ),
+        let indexed_pair_bucket =
+            |idx_h: IndexTextureHandle2d, pal_h: PaletteTextureHandle2d| -> u16 {
+                let mixed = (idx_h.index().wrapping_mul(257) ^ pal_h.index()) & 0x7FFF;
+                0x8000 | u16::try_from(mixed).unwrap_or(0)
+            };
+
+        struct QueuedIndexedMask2d<'a> {
+            ch: u8,
+            pair_bucket: u16,
+            stable_id: u64,
+            seq: usize,
+            mask_draw: &'a IndexedSpriteMask2d,
+            scissor: [u32; 4],
+            bind_group: BindGroupHandle,
+        }
+        let mut raw_indexed_masks: Vec<QueuedIndexedMask2d<'_>> = Vec::new();
+        for (im_seq, im) in indexed_masks.iter().enumerate() {
+            if !im.mask.enabled
+                || !im.sprite.size_px[0].is_finite()
+                || !im.sprite.size_px[1].is_finite()
+                || im.sprite.size_px[0] <= 0.0
+                || im.sprite.size_px[1] <= 0.0
+            {
+                continue;
+            }
+            let Some(scissor) = clamp_scissor(im.sprite.clip_rect_px) else {
+                continue;
+            };
+            let idx_u = usize::try_from(im.sprite.index_texture.index()).unwrap_or(usize::MAX);
+            let pal_u = usize::try_from(im.sprite.palette.index()).unwrap_or(usize::MAX);
+            let Some((idx_tex, _)) = self
+                .index_textures
+                .get(idx_u)
+                .filter(|s| s.generation == im.sprite.index_texture.generation())
+                .and_then(|s| s.live)
+            else {
+                continue;
+            };
+            let Some((pal_tex, _)) = self
+                .palette_strips
+                .get(pal_u)
+                .filter(|s| s.generation == im.sprite.palette.generation())
+                .and_then(|s| s.live)
+            else {
+                continue;
+            };
+            let Some(igpu) = self.indexed_gpu.as_mut() else {
+                continue;
+            };
+            let bg = igpu.bind_group_for_pair(
+                gpu,
+                im.sprite.index_texture.index(),
+                idx_tex,
+                im.sprite.palette.index(),
+                pal_tex,
+                self.nearest_sampler,
+            )?;
+            let ch = im.mask.clamped_channel();
+            active_channel_bits |= 1u8 << ch;
+            raw_indexed_masks.push(QueuedIndexedMask2d {
+                ch,
+                pair_bucket: indexed_pair_bucket(im.sprite.index_texture, im.sprite.palette),
+                stable_id: im.sprite.stable_id,
+                seq: im_seq,
+                mask_draw: im,
+                scissor,
+                bind_group: bg,
+            });
+        }
+        raw_indexed_masks.sort_unstable_by_key(|q| (q.ch, q.pair_bucket, q.stable_id, q.seq));
+
+        let mut indexed_mask_instances: Vec<SpriteInstanceGpu> =
+            Vec::with_capacity(raw_indexed_masks.len());
+        let mut indexed_mask_batches: Vec<(u8, BindGroupHandle, [u32; 4], u32, u32)> = Vec::new();
+        for q in &raw_indexed_masks {
+            let ch = q.ch;
+            let im = q.mask_draw;
+            let midx = u32::try_from(indexed_mask_instances.len()).map_err(|_| {
+                GpuError::ArithmeticOverflow {
+                    context: "Renderer2d::indexed_mask_instance_index",
+                }
+            })?;
+            let [u0, v0, u1, v1] = im.sprite.uv_rect;
+            let (fu0, fu1) = if im.sprite.flip_x { (u1, u0) } else { (u0, u1) };
+            let (fv0, fv1) = if im.sprite.flip_y { (v1, v0) } else { (v0, v1) };
+            let (rot_sin, rot_cos) = im.sprite.rotation_rad.sin_cos();
+            let cutoff = im.mask.clamped_alpha_cutoff();
+            let gpu_pos = im.sprite.packed_gpu_pos_px();
+            indexed_mask_instances.push(SpriteInstanceGpu {
+                pos_size: [
+                    gpu_pos[0],
+                    gpu_pos[1],
+                    im.sprite.size_px[0],
+                    im.sprite.size_px[1],
+                ],
+                uv_rect: [fu0, fv0, fu1, fv1],
+                tint: [1.0, 1.0, 1.0, cutoff],
+                tex_index: u32::from(im.sprite.palette_row),
+                rot_cos,
+                rot_sin,
+                _pad: 0,
+                fx_flash: [0.0; 4],
+                fx_outline: [0.0; 4],
+                fx_dissolve_color_desat: [0.0; 4],
+                fx_params: [0.0; 4],
+            });
+            if let Some(last) = indexed_mask_batches.last_mut()
+                && last.0 == ch
+                && last.1 == q.bind_group
+                && last.2 == q.scissor
+            {
+                last.4 += 1;
+            } else {
+                indexed_mask_batches.push((ch, q.bind_group, q.scissor, midx, midx + 1));
+                mask_draw_calls = mask_draw_calls.saturating_add(1);
+            }
+        }
+        mask_count = mask_count
+            .saturating_add(u32::try_from(indexed_mask_instances.len()).unwrap_or(u32::MAX));
+
+        // Sort sprites (including `mask.draw_sprite` masks), GPU-indexed sprites, SDF shapes, and
+        // SDF text glyphs deterministically by (SortKey2d, stable_id).
+        let base_mask_seq = sprites.len();
+        let base_indexed_seq = base_mask_seq.saturating_add(masks.len());
+        let base_imask_seq = base_indexed_seq.saturating_add(indexed_sprites.len());
+        let shared_group_anchors = collect_shared_group_anchors_raw_2d(
+            sprites
+                .iter()
+                .enumerate()
+                .map(|(seq, s)| {
+                    (
+                        seq,
+                        s.sorting_group,
+                        s.ysort,
+                        s.blend,
+                        s.sort_y,
+                        s.stable_id,
+                    )
+                })
+                .chain(
+                    masks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.mask.draw_sprite)
+                        .map(|(m_idx, m)| {
+                            let s = &m.sprite;
+                            (
+                                base_mask_seq.saturating_add(m_idx),
+                                s.sorting_group,
+                                s.ysort,
+                                s.blend,
+                                s.sort_y,
+                                s.stable_id,
+                            )
+                        }),
+                )
+                .chain(indexed_sprites.iter().enumerate().map(|(i_idx, is)| {
+                    (
+                        base_indexed_seq.saturating_add(i_idx),
+                        is.sorting_group,
+                        is.ysort,
+                        is.blend,
+                        is.sort_y,
+                        is.stable_id,
+                    )
+                }))
+                .chain(
+                    indexed_masks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, im)| im.mask.draw_sprite)
+                        .map(|(im_idx, im)| {
+                            let is = &im.sprite;
+                            (
+                                base_imask_seq.saturating_add(im_idx),
+                                is.sorting_group,
+                                is.ysort,
+                                is.blend,
+                                is.sort_y,
+                                is.stable_id,
+                            )
+                        }),
+                ),
         );
         let mut keyed: Vec<(SortKey2d, u64, DrawItem<'_>)> = Vec::with_capacity(
             sprites
                 .len()
                 .saturating_add(masks.len())
+                .saturating_add(indexed_sprites.len())
+                .saturating_add(indexed_masks.len())
                 .saturating_add(shapes.len())
                 .saturating_add(sdf_glyphs.len()),
         );
@@ -5318,9 +6885,45 @@ impl Renderer2d {
                 continue;
             }
             let s = &m.sprite;
-            let seq = sprites.len().saturating_add(m_idx);
+            let seq = base_mask_seq.saturating_add(m_idx);
             let key = resolve_sprite_sort_key_2d(s, seq, &shared_group_anchors);
             keyed.push((key, s.stable_id, DrawItem::Sprite(s)));
+        }
+        for (i_idx, is) in indexed_sprites.iter().enumerate() {
+            let seq = base_indexed_seq.saturating_add(i_idx);
+            let key = resolve_item_sort_key_2d(
+                is.layer,
+                is.render_layer,
+                is.ysort,
+                is.sorting_group,
+                is.blend,
+                is.sort_y,
+                is.stable_id,
+                indexed_pair_bucket(is.index_texture, is.palette),
+                seq,
+                &shared_group_anchors,
+            );
+            keyed.push((key, is.stable_id, DrawItem::IndexedSprite(is)));
+        }
+        for (im_idx, im) in indexed_masks.iter().enumerate() {
+            if !im.mask.draw_sprite {
+                continue;
+            }
+            let is = &im.sprite;
+            let seq = base_imask_seq.saturating_add(im_idx);
+            let key = resolve_item_sort_key_2d(
+                is.layer,
+                is.render_layer,
+                is.ysort,
+                is.sorting_group,
+                is.blend,
+                is.sort_y,
+                is.stable_id,
+                indexed_pair_bucket(is.index_texture, is.palette),
+                seq,
+                &shared_group_anchors,
+            );
+            keyed.push((key, is.stable_id, DrawItem::IndexedSprite(is)));
         }
         for (seq, sh) in shapes.iter().enumerate() {
             let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
@@ -5355,6 +6958,7 @@ impl Renderer2d {
         }
 
         let mut instances = Vec::with_capacity(sprites.len());
+        let mut indexed_instances = Vec::with_capacity(indexed_sprites.len());
         let mut normal_instances: Vec<SpriteInstanceGpu> = Vec::new();
         let mut normal_batches: Vec<(BindGroupHandle, [u32; 4], SpriteMaskInteraction, u32, u32)> =
             Vec::new();
@@ -5365,12 +6969,142 @@ impl Renderer2d {
         let mut world_ops: Vec<DrawOp> = Vec::new();
         let mut ui_ops: Vec<DrawOp> = Vec::new();
         let mut sprite_draw_calls: u32 = 0;
+        let mut indexed_sprite_draw_calls: u32 = 0;
         let mut shape_draw_calls: u32 = 0;
         let mut sdf_glyph_draw_calls: u32 = 0;
         let mut mesh_count: u32 = 0;
 
         for (item_sort_key, _, item) in &keyed {
             match item {
+                DrawItem::IndexedSprite(isprite) => {
+                    let Some(scissor) = clamp_scissor(isprite.clip_rect_px) else {
+                        continue;
+                    };
+                    let eff_mask = match isprite.mask_interaction.mode {
+                        MaskInteraction::None => SpriteMaskInteraction::NONE,
+                        MaskInteraction::VisibleInsideMask => {
+                            let ch = isprite.mask_interaction.clamped_channel();
+                            if (active_channel_bits & (1u8 << ch)) == 0 {
+                                continue;
+                            }
+                            SpriteMaskInteraction::visible_inside(ch)
+                        }
+                        MaskInteraction::VisibleOutsideMask => {
+                            let ch = isprite.mask_interaction.clamped_channel();
+                            if (active_channel_bits & (1u8 << ch)) == 0 {
+                                SpriteMaskInteraction::NONE
+                            } else {
+                                SpriteMaskInteraction::visible_outside(ch)
+                            }
+                        }
+                    };
+                    let idx_u =
+                        usize::try_from(isprite.index_texture.index()).unwrap_or(usize::MAX);
+                    let pal_u = usize::try_from(isprite.palette.index()).unwrap_or(usize::MAX);
+                    let Some((idx_tex, _)) = self
+                        .index_textures
+                        .get(idx_u)
+                        .filter(|s| s.generation == isprite.index_texture.generation())
+                        .and_then(|s| s.live)
+                    else {
+                        continue;
+                    };
+                    let Some((pal_tex, _)) = self
+                        .palette_strips
+                        .get(pal_u)
+                        .filter(|s| s.generation == isprite.palette.generation())
+                        .and_then(|s| s.live)
+                    else {
+                        continue;
+                    };
+                    let Some(igpu) = self.indexed_gpu.as_mut() else {
+                        continue;
+                    };
+                    let pair_bg = igpu.bind_group_for_pair(
+                        gpu,
+                        isprite.index_texture.index(),
+                        idx_tex,
+                        isprite.palette.index(),
+                        pal_tex,
+                        self.nearest_sampler,
+                    )?;
+                    let idx = u32::try_from(indexed_instances.len()).map_err(|_| {
+                        GpuError::ArithmeticOverflow {
+                            context: "Renderer2d::indexed_instance_index",
+                        }
+                    })?;
+                    let [u0, v0, u1, v1] = isprite.uv_rect;
+                    let (fu0, fu1) = if isprite.flip_x { (u1, u0) } else { (u0, u1) };
+                    let (fv0, fv1) = if isprite.flip_y { (v1, v0) } else { (v0, v1) };
+                    let (rot_sin, rot_cos) = isprite.rotation_rad.sin_cos();
+                    let gpu_pos = isprite.packed_gpu_pos_px();
+                    let fx = isprite.fx;
+                    indexed_instances.push(SpriteInstanceGpu {
+                        pos_size: [
+                            gpu_pos[0],
+                            gpu_pos[1],
+                            isprite.size_px[0],
+                            isprite.size_px[1],
+                        ],
+                        uv_rect: [fu0, fv0, fu1, fv1],
+                        tint: isprite.tint,
+                        tex_index: u32::from(isprite.palette_row),
+                        rot_cos,
+                        rot_sin,
+                        _pad: 0,
+                        fx_flash: [
+                            fx.flash_color[0],
+                            fx.flash_color[1],
+                            fx.flash_color[2],
+                            fx.flash_amount.clamp(0.0, 1.0),
+                        ],
+                        fx_outline: fx.outline_color,
+                        fx_dissolve_color_desat: [
+                            fx.dissolve_edge_color[0],
+                            fx.dissolve_edge_color[1],
+                            fx.dissolve_edge_color[2],
+                            fx.desaturate.clamp(0.0, 1.0),
+                        ],
+                        fx_params: [
+                            fx.outline_width_px.max(0.0),
+                            fx.dissolve_amount.clamp(0.0, 1.0),
+                            fx.dissolve_edge_width.clamp(0.0, 0.5),
+                            fx.dissolve_scale.max(0.5),
+                        ],
+                    });
+                    let is_ui_unlit =
+                        defer_ui_overlay && item_sort_key.outer_layer() >= RenderLayer2d::UI;
+                    let target_ops = if is_ui_unlit {
+                        &mut ui_ops
+                    } else {
+                        &mut world_ops
+                    };
+                    if let Some(DrawOp::IndexedSprite {
+                        blend,
+                        bind_group,
+                        scissor: prev_scissor,
+                        mask: prev_mask,
+                        end,
+                        ..
+                    }) = target_ops.last_mut()
+                        && *blend == isprite.blend
+                        && *bind_group == pair_bg
+                        && *prev_scissor == scissor
+                        && *prev_mask == eff_mask
+                    {
+                        *end += 1;
+                    } else {
+                        target_ops.push(DrawOp::IndexedSprite {
+                            blend: isprite.blend,
+                            bind_group: pair_bg,
+                            scissor,
+                            mask: eff_mask,
+                            start: idx,
+                            end: idx + 1,
+                        });
+                        indexed_sprite_draw_calls = indexed_sprite_draw_calls.saturating_add(1);
+                    }
+                }
                 DrawItem::Sprite(sprite) => {
                     let Some(scissor) = clamp_scissor(sprite.clip_rect_px) else {
                         continue;
@@ -5673,10 +7407,24 @@ impl Renderer2d {
         } else {
             Some(self.instance_ring.write_slice(gpu, &mask_instances)?)
         };
+        let indexed_mask_slice = if indexed_mask_instances.is_empty() {
+            None
+        } else if let Some(igpu) = self.indexed_gpu.as_mut() {
+            Some(igpu.ring.write_slice(gpu, &indexed_mask_instances)?)
+        } else {
+            None
+        };
         let instance_slice = if instances.is_empty() {
             None
         } else {
             Some(self.instance_ring.write_slice(gpu, &instances)?)
+        };
+        let indexed_instance_slice = if indexed_instances.is_empty() {
+            None
+        } else if let Some(igpu) = self.indexed_gpu.as_mut() {
+            Some(igpu.ring.write_slice(gpu, &indexed_instances)?)
+        } else {
+            None
         };
         let normal_slice = if normal_instances.is_empty() {
             None
@@ -5810,9 +7558,13 @@ impl Renderer2d {
 
         // Lazily compile hardware stencil resources ONLY when `active_channel_bits != 0`.
         let ui_uses_stencil = active_channel_bits != 0
-            && ui_ops
-                .iter()
-                .any(|op| matches!(op, DrawOp::Sprite { mask, .. } if mask.is_masked()));
+            && ui_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    DrawOp::Sprite { mask, .. } | DrawOp::IndexedSprite { mask, .. }
+                        if mask.is_masked()
+                )
+            });
         let normals_use_stencil = active_channel_bits != 0
             && normal_batches
                 .iter()
@@ -5835,17 +7587,11 @@ impl Renderer2d {
                     table_bgl,
                 )?);
             }
+            let mut need_indexed_stencil = false;
+            let mut indexed_masked_reqs: Vec<(usize, u8)> = Vec::new();
             if let Some(st) = self.stencil.as_mut() {
-                for ch in 0..=MAX_MASK_CHANNEL {
-                    if (active_channel_bits & (1u8 << ch)) != 0 {
-                        st.ensure_mask_writer(
-                            gpu,
-                            self.sprite_shader,
-                            self.camera_bgl,
-                            table_bgl,
-                            ch,
-                        )?;
-                    }
+                for &(ch, _, _, _, _) in &mask_batches {
+                    st.ensure_mask_writer(gpu, self.sprite_shader, self.camera_bgl, table_bgl, ch)?;
                 }
                 let mut need_sdf = false;
                 let mut need_sdf_text = false;
@@ -5867,6 +7613,13 @@ impl Renderer2d {
                                     sprite_blend_index(blend),
                                     mask.clamped_channel(),
                                 )?;
+                            }
+                        }
+                        DrawOp::IndexedSprite { blend, mask, .. } => {
+                            need_indexed_stencil = true;
+                            if mask.is_masked() {
+                                indexed_masked_reqs
+                                    .push((sprite_blend_index(blend), mask.clamped_channel()));
                             }
                         }
                         DrawOp::Shape { .. } => need_sdf = true,
@@ -5923,17 +7676,38 @@ impl Renderer2d {
                 stencil_pass_pipes = Some(PassPipelines2d {
                     sprite_pipes: st.sprite_passthrough_pipes,
                     sprite_test_pipes: st.sprite_test_pipes,
+                    indexed_pipes: None,
+                    indexed_test_pipes: [[None; 8]; 3],
                     sdf_alpha: sdf_a,
                     sdf_additive: sdf_add,
                     sdf_text: sdf_txt,
                     mesh_handles: st_mesh_handles,
                 });
             }
+            if let Some(igpu) = self.indexed_gpu.as_mut() {
+                for &(ch, _, _, _, _) in &indexed_mask_batches {
+                    igpu.ensure_mask_writer(gpu, self.camera_bgl, ch)?;
+                }
+                if need_indexed_stencil {
+                    let ipass = igpu.ensure_stencil_passthrough(gpu, self.camera_bgl)?;
+                    for (b_idx, ch) in indexed_masked_reqs {
+                        igpu.ensure_stencil_tester(gpu, self.camera_bgl, b_idx, ch)?;
+                    }
+                    if let Some(sp) = stencil_pass_pipes.as_mut() {
+                        sp.indexed_pipes = Some(ipass);
+                        sp.indexed_test_pipes = igpu.stencil_test_pipes;
+                    }
+                }
+            }
         }
         let mask_write_pipes = self
             .stencil
             .as_ref()
             .map_or([None; 8], |st| st.mask_write_pipes);
+        let indexed_mask_write_pipes = self
+            .indexed_gpu
+            .as_ref()
+            .map_or([None; 8], |ig| ig.mask_write_pipes);
 
         let mut enc: FrameEncoder = gpu.create_encoder("renderer2d_frame");
         if used_compute_lighting
@@ -5961,9 +7735,12 @@ impl Renderer2d {
             .as_ref()
             .map(|m| (m.vtx_buf, m.idx_buf, m.pipe_alpha, m.pipe_additive));
 
+        let plain_indexed_pipes = self.indexed_gpu.as_ref().map(|ig| ig.pipes);
         let plain_pass_pipes = PassPipelines2d {
             sprite_pipes: [pipe_opaque, pipe_alpha, pipe_additive],
             sprite_test_pipes: [[None; 8]; 3],
+            indexed_pipes: plain_indexed_pipes,
+            indexed_test_pipes: [[None; 8]; 3],
             sdf_alpha: sdf_pipe_alpha,
             sdf_additive: sdf_pipe_additive,
             sdf_text: sdf_text_pipe,
@@ -5985,7 +7762,7 @@ impl Renderer2d {
         let mut mask_scissor_changes = 0u32;
         {
             let mut cur = full_scissor;
-            for &(_, _, s, _, _) in &mask_batches {
+            for &(_, _, s, _, _) in mask_batches.iter().chain(indexed_mask_batches.iter()) {
                 if s != cur {
                     cur = s;
                     mask_scissor_changes = mask_scissor_changes.saturating_add(1);
@@ -6060,6 +7837,56 @@ impl Renderer2d {
                                 pass.set_stencil_reference(stencil_ref);
                             } else {
                                 pass.set_pipeline(pipes.sprite_pipes[b_idx])?;
+                            }
+                            pass.set_bind_group(1, bind_group)?;
+                            pass.draw_indexed(0..6, 0, start..end);
+                        }
+                    }
+                    DrawOp::IndexedSprite {
+                        blend,
+                        bind_group,
+                        mask,
+                        start,
+                        end,
+                        ..
+                    } => {
+                        if let (Some(slice), Some(ipipes)) =
+                            (indexed_instance_slice, pipes.indexed_pipes)
+                        {
+                            if bound_kind == 4 {
+                                pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                            }
+                            if bound_kind != 5 {
+                                pass.set_vertex_buffer_slice(
+                                    0,
+                                    slice.buffer,
+                                    slice.offset,
+                                    Some(slice.size_bytes),
+                                )?;
+                                bound_kind = 5;
+                            }
+                            let b_idx = sprite_blend_index(blend);
+                            if mask.is_masked() {
+                                let ch = usize::from(mask.clamped_channel());
+                                let pipe =
+                                    pipes.indexed_test_pipes[b_idx][ch].ok_or_else(|| {
+                                        GpuError::InvalidDescriptor {
+                                            field: "IndexedSprite2d.mask_interaction",
+                                            detail: format!(
+                                                "missing indexed stencil test pipeline for blend {b_idx} ch {ch}"
+                                            ),
+                                        }
+                                    })?;
+                                pass.set_pipeline(pipe)?;
+                                let stencil_ref = match mask.mode {
+                                    MaskInteraction::VisibleInsideMask => 1u32 << ch,
+                                    MaskInteraction::VisibleOutsideMask | MaskInteraction::None => {
+                                        0
+                                    }
+                                };
+                                pass.set_stencil_reference(stencil_ref);
+                            } else {
+                                pass.set_pipeline(ipipes[b_idx])?;
                             }
                             pass.set_bind_group(1, bind_group)?;
                             pass.draw_indexed(0..6, 0, start..end);
@@ -6183,6 +8010,50 @@ impl Renderer2d {
                                     detail: format!("missing mask writer pipeline for ch {ch}"),
                                 }
                             })?;
+                            pass.set_pipeline(pipe)?;
+                            cur_mask_ch = Some(ch);
+                        }
+                        pass.set_bind_group(1, bg)?;
+                        pass.draw_indexed(0..6, 0, start..end);
+                    }
+                    if cur_mask_scissor != full_scissor {
+                        pass.set_scissor_rect(
+                            full_scissor[0],
+                            full_scissor[1],
+                            full_scissor[2],
+                            full_scissor[3],
+                        );
+                    }
+                }
+                if let Some(im_slice) = indexed_mask_slice
+                    && !indexed_mask_batches.is_empty()
+                {
+                    pass.set_bind_group(0, camera_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        im_slice.buffer,
+                        im_slice.offset,
+                        Some(im_slice.size_bytes),
+                    )?;
+                    pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                    pass.set_stencil_reference(0xFF);
+                    let mut cur_mask_scissor = full_scissor;
+                    let mut cur_mask_ch: Option<u8> = None;
+                    for &(ch, bg, s, start, end) in &indexed_mask_batches {
+                        if s != cur_mask_scissor {
+                            pass.set_scissor_rect(s[0], s[1], s[2], s[3]);
+                            cur_mask_scissor = s;
+                        }
+                        if cur_mask_ch != Some(ch) {
+                            let pipe =
+                                indexed_mask_write_pipes[usize::from(ch)].ok_or_else(|| {
+                                    GpuError::InvalidDescriptor {
+                                        field: "IndexedSpriteMask2d.channel",
+                                        detail: format!(
+                                            "missing indexed mask writer pipeline for ch {ch}"
+                                        ),
+                                    }
+                                })?;
                             pass.set_pipeline(pipe)?;
                             cur_mask_ch = Some(ch);
                         }
@@ -6628,6 +8499,8 @@ impl Renderer2d {
             FrameStats2d {
                 sprite_count: u32::try_from(instances.len()).unwrap_or(u32::MAX),
                 sprite_draw_calls,
+                indexed_sprite_count: u32::try_from(indexed_instances.len()).unwrap_or(u32::MAX),
+                indexed_sprite_draw_calls,
                 shape_count: u32::try_from(shape_instances.len()).unwrap_or(u32::MAX),
                 shape_draw_calls,
                 sdf_glyph_count: u32::try_from(glyph_instances.len()).unwrap_or(u32::MAX),
@@ -6650,7 +8523,8 @@ impl Renderer2d {
         ))
     }
 
-    /// Blits `output_tex` nearest-neighbor onto an acquired [`SurfaceFrame`] (e.g. browser canvas).
+    /// Blits `output_tex` nearest-neighbor onto an acquired [`SurfaceFrame`] (e.g. browser canvas),
+    /// caching one [`RenderPipelineHandle`] per `surface_format` across frames and `recreate_device_blocking()`.
     pub fn present_to_surface(
         &mut self,
         gpu: &mut GpuDevice,
@@ -6658,22 +8532,32 @@ impl Renderer2d {
         frame: &SurfaceFrame,
         output_tex: TextureHandle,
     ) -> Result<(), GpuError> {
-        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "renderer2d_present_pipe".to_owned(),
-            shader: self.present_shader,
-            vertex_entry: "vs_fullscreen".to_owned(),
-            fragment_entry: Some("fs_present".to_owned()),
-            bind_group_layouts: vec![self.present_bgl],
-            vertex_buffers: vec![],
-            color_targets: vec![ColorTargetState {
-                format: surface_format,
-                blend: BlendMode::Opaque,
-            }],
-            depth: None,
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        })?;
+        let pipe = if let Some(&(_, existing)) = self
+            .present_pipes
+            .iter()
+            .find(|&&(f, _)| f == surface_format)
+        {
+            existing
+        } else {
+            let created = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: format!("renderer2d_present_pipe_{surface_format:?}"),
+                shader: self.present_shader,
+                vertex_entry: "vs_fullscreen".to_owned(),
+                fragment_entry: Some("fs_present".to_owned()),
+                bind_group_layouts: vec![self.present_bgl],
+                vertex_buffers: vec![],
+                color_targets: vec![ColorTargetState {
+                    format: surface_format,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            self.present_pipes.push((surface_format, created));
+            created
+        };
         let bg = gpu.create_bind_group(&BindGroupDesc {
             label: "renderer2d_present_bg".to_owned(),
             layout: self.present_bgl,
@@ -6689,7 +8573,7 @@ impl Renderer2d {
             ],
         })?;
         let mut enc = gpu.create_encoder("renderer2d_present");
-        enc.render_pass(
+        let pass_res = enc.render_pass(
             gpu,
             Some(frame),
             &RenderPassDesc {
@@ -6703,11 +8587,14 @@ impl Renderer2d {
                 pass.draw(0..3, 0..1);
                 Ok(())
             },
-        )?;
-        gpu.try_submit(enc)?;
+        );
+        if let Err(err) = pass_res {
+            let _ = gpu.destroy_bind_group(bg);
+            return Err(err);
+        }
+        let submit_res = gpu.try_submit(enc);
         let _ = gpu.destroy_bind_group(bg);
-        let _ = gpu.destroy_render_pipeline(pipe);
-        Ok(())
+        submit_res
     }
 
     /// Destroys all GPU handles owned by this 2D renderer cleanly (zero leaked handles).
@@ -6735,6 +8622,25 @@ impl Renderer2d {
         }
         if let Some(stencil) = self.stencil.take() {
             stencil.destroy(gpu)?;
+        }
+        if let Some(igpu) = self.indexed_gpu.take() {
+            igpu.destroy(gpu)?;
+        }
+        for slot in self.index_textures.drain(..) {
+            if let Some((tex, _)) = slot.live {
+                gpu.destroy_texture(tex)?;
+            }
+        }
+        for slot in self.palette_strips.drain(..) {
+            if let Some((tex, _)) = slot.live {
+                gpu.destroy_texture(tex)?;
+            }
+        }
+        if let Some(upscaler) = self.composite_upscaler.take() {
+            upscaler.destroy(gpu)?;
+        }
+        for (_, pipe) in self.present_pipes.drain(..) {
+            gpu.destroy_render_pipeline(pipe)?;
         }
         self.postfx.destroy(gpu)?;
         gpu.destroy_shader(self.present_shader)?;
@@ -7037,6 +8943,329 @@ pub fn rasterize_masked_sprites_2d<'a>(
                 let sg = (f32::from(texel[1]) / 255.0) * sp.tint[1];
                 let sb = (f32::from(texel[2]) / 255.0) * sp.tint[2];
                 let sa = ((f32::from(texel[3]) / 255.0) * sp.tint[3]).clamp(0.0, 1.0);
+                let di = pidx * 4;
+                let dr = f32::from(canvas_rgba8[di]) / 255.0;
+                let dg = f32::from(canvas_rgba8[di + 1]) / 255.0;
+                let db = f32::from(canvas_rgba8[di + 2]) / 255.0;
+                let da = f32::from(canvas_rgba8[di + 3]) / 255.0;
+                let (or, og, ob, oa) = match sp.blend {
+                    BlendMode::Opaque => (sr, sg, sb, sa),
+                    BlendMode::Additive => (sr * sa + dr, sg * sa + dg, sb * sa + db, sa + da),
+                    _ => {
+                        let inv = 1.0 - sa;
+                        (
+                            sr * sa + dr * inv,
+                            sg * sa + dg * inv,
+                            sb * sa + db * inv,
+                            sa + da * inv,
+                        )
+                    }
+                };
+                canvas_rgba8[di] = quant_u8(or);
+                canvas_rgba8[di + 1] = quant_u8(og);
+                canvas_rgba8[di + 2] = quant_u8(ob);
+                canvas_rgba8[di + 3] = quant_u8(oa);
+            }
+        }
+    }
+}
+
+/// Pure-Rust software reference rasterizer for GPU-indexed [`IndexedSprite2d`] and
+/// [`IndexedSpriteMask2d`] rendering (mirrors [`INDEXED_SPRITE_2D_WGSL`] + [`PaletteStrip2d::lookup`]
+/// + 8-channel hardware stencil masks + arbitrary pivots + `YSort2d` / `SortingGroup2d`).
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_indexed_sprites_2d<'a>(
+    camera: &Camera2d,
+    clear_rgba8: [u8; 4],
+    indexed_masks: &[IndexedSpriteMask2d],
+    indexed_sprites: &[IndexedSprite2d],
+    index_lookup: impl Fn(IndexTextureHandle2d) -> Option<&'a IndexedImage2d>,
+    palette_lookup: impl Fn(PaletteTextureHandle2d) -> Option<&'a PaletteStrip2d>,
+    canvas_rgba8: &mut [u8],
+    width: u32,
+    height: u32,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(pixel_count_u64) = u64::from(width).checked_mul(u64::from(height)) else {
+        return;
+    };
+    let Some(byte_count_u64) = pixel_count_u64.checked_mul(4) else {
+        return;
+    };
+    let (Ok(pixel_count), Ok(byte_count)) = (
+        usize::try_from(pixel_count_u64),
+        usize::try_from(byte_count_u64),
+    ) else {
+        return;
+    };
+    if canvas_rgba8.len() < byte_count {
+        return;
+    }
+    for px in canvas_rgba8[..byte_count].as_chunks_mut::<4>().0 {
+        *px = clear_rgba8;
+    }
+
+    let clamp_scissor = |clip: Option<[u32; 4]>| -> Option<[u32; 4]> {
+        let Some([x, y, w, h]) = clip else {
+            return Some([0, 0, width, height]);
+        };
+        if x >= width || y >= height || w == 0 || h == 0 {
+            return None;
+        }
+        let cw = w.min(width.saturating_sub(x));
+        let ch = h.min(height.saturating_sub(y));
+        if cw == 0 || ch == 0 {
+            None
+        } else {
+            Some([x, y, cw, ch])
+        }
+    };
+
+    let cam_u = camera.to_uniform();
+    let [ox, oy, inv_w, inv_h] = cam_u.origin_inv_size;
+    if !inv_w.is_finite() || !inv_h.is_finite() || inv_w == 0.0 || inv_h == 0.0 {
+        return;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let (wf, hf) = (width as f32, height as f32);
+
+    let sample_indexed_texel =
+        |sp: &IndexedSprite2d, world_x: f32, world_y: f32| -> Option<[u8; 4]> {
+            if !sp.size_px[0].is_finite()
+                || !sp.size_px[1].is_finite()
+                || sp.size_px[0] <= 0.0
+                || sp.size_px[1] <= 0.0
+                || !sp.pos_px[0].is_finite()
+                || !sp.pos_px[1].is_finite()
+                || !sp.rotation_rad.is_finite()
+                || !sp.pivot_uv[0].is_finite()
+                || !sp.pivot_uv[1].is_finite()
+            {
+                return None;
+            }
+            let img = index_lookup(sp.index_texture)?;
+            let strip = palette_lookup(sp.palette)?;
+            if img.width == 0 || img.height == 0 {
+                return None;
+            }
+            let need =
+                usize::try_from(u64::from(img.width).checked_mul(u64::from(img.height))?).ok()?;
+            if img.indices.len() < need {
+                return None;
+            }
+            let [pu, pv] = sp.effective_pivot_uv();
+            let anchor_x = sp.pos_px[0] + sp.size_px[0] * pu;
+            let anchor_y = sp.pos_px[1] + sp.size_px[1] * pv;
+            let dx = world_x - anchor_x;
+            let dy = world_y - anchor_y;
+            let (s, c) = sp.rotation_rad.sin_cos();
+            let local_x = dx * c + dy * s;
+            let local_y = -dx * s + dy * c;
+            let corner_x = local_x / sp.size_px[0] + pu;
+            let corner_y = local_y / sp.size_px[1] + pv;
+            if !(0.0..1.0).contains(&corner_x) || !(0.0..1.0).contains(&corner_y) {
+                return None;
+            }
+            let [u0, v0, u1, v1] = sp.uv_rect;
+            let (fu0, fu1) = if sp.flip_x { (u1, u0) } else { (u0, u1) };
+            let (fv0, fv1) = if sp.flip_y { (v1, v0) } else { (v0, v1) };
+            let u = (fu0 + (fu1 - fu0) * corner_x).clamp(0.0, 1.0);
+            let v = (fv0 + (fv1 - fv0) * corner_y).clamp(0.0, 1.0);
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            let tx = ((u * (img.width as f32)).floor().max(0.0) as u32).min(img.width - 1);
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            let ty = ((v * (img.height as f32)).floor().max(0.0) as u32).min(img.height - 1);
+            let ti = usize::try_from(ty * img.width + tx).ok()?;
+            let slot = img.indices[ti];
+            strip.lookup(u32::from(sp.palette_row), slot)
+        };
+
+    let mut active_channel_bits: u8 = 0;
+    for im in indexed_masks {
+        if im.mask.enabled
+            && im.sprite.size_px[0].is_finite()
+            && im.sprite.size_px[1].is_finite()
+            && im.sprite.size_px[0] > 0.0
+            && im.sprite.size_px[1] > 0.0
+            && clamp_scissor(im.sprite.clip_rect_px).is_some()
+            && index_lookup(im.sprite.index_texture).is_some()
+            && palette_lookup(im.sprite.palette).is_some()
+        {
+            active_channel_bits |= 1u8 << im.mask.clamped_channel();
+        }
+    }
+
+    let stencil_opt: Option<Vec<u8>> = if active_channel_bits == 0 {
+        None
+    } else {
+        let mut st = vec![0u8; pixel_count];
+        for im in indexed_masks {
+            if !im.mask.enabled {
+                continue;
+            }
+            let Some([sx, sy, sw, sh]) = clamp_scissor(im.sprite.clip_rect_px) else {
+                continue;
+            };
+            let bit = 1u8 << im.mask.clamped_channel();
+            let cutoff = im.mask.clamped_alpha_cutoff();
+            for py in sy..sy.saturating_add(sh) {
+                #[allow(clippy::cast_precision_loss)]
+                let world_y = oy + (((py as f32) + 0.5) / hf) / inv_h;
+                for px in sx..sx.saturating_add(sw) {
+                    #[allow(clippy::cast_precision_loss)]
+                    let world_x = ox + (((px as f32) + 0.5) / wf) / inv_w;
+                    if let Some(texel) = sample_indexed_texel(&im.sprite, world_x, world_y)
+                        && (f32::from(texel[3]) / 255.0) > cutoff
+                        && let Ok(idx) = usize::try_from(py * width + px)
+                    {
+                        st[idx] |= bit;
+                    }
+                }
+            }
+        }
+        Some(st)
+    };
+
+    let pair_bucket = |idx_h: IndexTextureHandle2d, pal_h: PaletteTextureHandle2d| -> u16 {
+        let mixed = (idx_h.index().wrapping_mul(257) ^ pal_h.index()) & 0x7FFF;
+        0x8000 | u16::try_from(mixed).unwrap_or(0)
+    };
+    let base_imask = indexed_sprites.len();
+    let anchors = collect_shared_group_anchors_raw_2d(
+        indexed_sprites
+            .iter()
+            .enumerate()
+            .map(|(seq, s)| {
+                (
+                    seq,
+                    s.sorting_group,
+                    s.ysort,
+                    s.blend,
+                    s.sort_y,
+                    s.stable_id,
+                )
+            })
+            .chain(
+                indexed_masks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, im)| im.mask.draw_sprite)
+                    .map(|(i, im)| {
+                        let s = &im.sprite;
+                        (
+                            base_imask.saturating_add(i),
+                            s.sorting_group,
+                            s.ysort,
+                            s.blend,
+                            s.sort_y,
+                            s.stable_id,
+                        )
+                    }),
+            ),
+    );
+    let mut sorted: Vec<(SortKey2d, u64, &IndexedSprite2d)> =
+        Vec::with_capacity(indexed_sprites.len().saturating_add(indexed_masks.len()));
+    for (seq, s) in indexed_sprites.iter().enumerate() {
+        let k = resolve_item_sort_key_2d(
+            s.layer,
+            s.render_layer,
+            s.ysort,
+            s.sorting_group,
+            s.blend,
+            s.sort_y,
+            s.stable_id,
+            pair_bucket(s.index_texture, s.palette),
+            seq,
+            &anchors,
+        );
+        sorted.push((k, s.stable_id, s));
+    }
+    for (i, im) in indexed_masks.iter().enumerate() {
+        if !im.mask.draw_sprite {
+            continue;
+        }
+        let s = &im.sprite;
+        let seq = base_imask.saturating_add(i);
+        let k = resolve_item_sort_key_2d(
+            s.layer,
+            s.render_layer,
+            s.ysort,
+            s.sorting_group,
+            s.blend,
+            s.sort_y,
+            s.stable_id,
+            pair_bucket(s.index_texture, s.palette),
+            seq,
+            &anchors,
+        );
+        sorted.push((k, s.stable_id, s));
+    }
+    sorted.sort_unstable_by_key(|&(k, id, _)| (k, id));
+
+    let quant_u8 = |v: f32| -> u8 {
+        if !v.is_finite() {
+            return 0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        }
+    };
+
+    for (_, _, sp) in sorted {
+        let Some([sx, sy, sw, sh]) = clamp_scissor(sp.clip_rect_px) else {
+            continue;
+        };
+        let ch = sp.mask_interaction.clamped_channel();
+        let ch_bit = 1u8 << ch;
+        if sp.mask_interaction.mode == MaskInteraction::VisibleInsideMask
+            && (active_channel_bits & ch_bit) == 0
+        {
+            continue;
+        }
+        for py in sy..sy.saturating_add(sh) {
+            #[allow(clippy::cast_precision_loss)]
+            let world_y = oy + (((py as f32) + 0.5) / hf) / inv_h;
+            for px in sx..sx.saturating_add(sw) {
+                let Ok(pidx) = usize::try_from(py * width + px) else {
+                    continue;
+                };
+                let st_bits = stencil_opt.as_ref().map_or(0u8, |st| st[pidx]);
+                match sp.mask_interaction.mode {
+                    MaskInteraction::None => {}
+                    MaskInteraction::VisibleInsideMask => {
+                        if (st_bits & ch_bit) == 0 {
+                            continue;
+                        }
+                    }
+                    MaskInteraction::VisibleOutsideMask => {
+                        if (st_bits & ch_bit) != 0 {
+                            continue;
+                        }
+                    }
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let world_x = ox + (((px as f32) + 0.5) / wf) / inv_w;
+                let Some(texel) = sample_indexed_texel(sp, world_x, world_y) else {
+                    continue;
+                };
+                let sa = ((f32::from(texel[3]) / 255.0) * sp.tint[3]).clamp(0.0, 1.0);
+                if sa <= 0.0 {
+                    continue;
+                }
+                let sr = (f32::from(texel[0]) / 255.0) * sp.tint[0];
+                let sg = (f32::from(texel[1]) / 255.0) * sp.tint[1];
+                let sb = (f32::from(texel[2]) / 255.0) * sp.tint[2];
                 let di = pidx * 4;
                 let dr = f32::from(canvas_rgba8[di]) / 255.0;
                 let dg = f32::from(canvas_rgba8[di + 1]) / 255.0;
@@ -7465,6 +9694,79 @@ mod shader_tests {
                     ("snow_rgba", offset_of!(GpuWeather2dUniform, snow_rgba)),
                     ("shaft_rgba", offset_of!(GpuWeather2dUniform, shaft_rgba)),
                     ("mist_rgba", offset_of!(GpuWeather2dUniform, mist_rgba)),
+                ],
+            )
+            .unwrap();
+
+        let indexed_val = validate_contract(&ShaderContract {
+            name: "indexed_sprite_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: INDEXED_SPRITE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        indexed_val
+            .assert_struct_layout::<Camera2dUniform>(
+                "Camera2dUniform",
+                &[(
+                    "origin_inv_size",
+                    offset_of!(Camera2dUniform, origin_inv_size),
+                )],
+            )
+            .unwrap();
+
+        let comp_val = validate_contract(&ShaderContract {
+            name: "composite_upscale_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: crate::composite::COMPOSITE_UPSCALE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        comp_val
+            .assert_struct_layout::<crate::composite::CompositeUniform2d>(
+                "CompositeUniform2d",
+                &[
+                    (
+                        "surface_size",
+                        offset_of!(crate::composite::CompositeUniform2d, surface_size),
+                    ),
+                    (
+                        "sub_texel_frac",
+                        offset_of!(crate::composite::CompositeUniform2d, sub_texel_frac),
+                    ),
+                    (
+                        "dst_origin",
+                        offset_of!(crate::composite::CompositeUniform2d, dst_origin),
+                    ),
+                    (
+                        "dst_size",
+                        offset_of!(crate::composite::CompositeUniform2d, dst_size),
+                    ),
+                    (
+                        "shift",
+                        offset_of!(crate::composite::CompositeUniform2d, shift),
+                    ),
+                    (
+                        "scale",
+                        offset_of!(crate::composite::CompositeUniform2d, scale),
+                    ),
+                    (
+                        "srgb_output",
+                        offset_of!(crate::composite::CompositeUniform2d, srgb_output),
+                    ),
+                    (
+                        "bar_color",
+                        offset_of!(crate::composite::CompositeUniform2d, bar_color),
+                    ),
                 ],
             )
             .unwrap();

@@ -88,6 +88,65 @@ impl Camera2d {
         }
     }
 
+    /// Packs the camera for a `(W + 2) × (H + 2)` sub-texel margin scene target (`1`-texel margin
+    /// on all four sides around `self.viewport_px = [W, H]`), shifting the snapped world origin by
+    /// `-1` texel and returning `(Camera2dUniform, sub_texel_frac)` with `sub_texel_frac` strictly
+    /// in `[0.0, 1.0)^2`.
+    #[must_use]
+    pub fn to_uniform_sub_texel_margin(&self) -> (Camera2dUniform, [f32; 2]) {
+        let w = self.viewport_px[0].max(1);
+        let h = self.viewport_px[1].max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let (logical_w, logical_h, target_w, target_h) = (
+            w as f32,
+            h as f32,
+            w.saturating_add(2) as f32,
+            h.saturating_add(2) as f32,
+        );
+        let cx = if self.center[0].is_finite() {
+            self.center[0]
+        } else {
+            0.0
+        };
+        let cy = if self.center[1].is_finite() {
+            self.center[1]
+        } else {
+            0.0
+        };
+        let raw_x = cx - logical_w * 0.5;
+        let raw_y = cy - logical_h * 0.5;
+
+        let split_axis = |raw: f32| -> (f32, f32) {
+            let mut origin = raw.floor();
+            let mut frac = raw - origin;
+            if frac >= 1.0 {
+                origin += 1.0;
+                frac = 0.0;
+            }
+            (origin, frac.max(0.0))
+        };
+
+        let (origin, sub_texel_frac) = if self.snap_to_texels {
+            let (ox, fx) = split_axis(raw_x);
+            let (oy, fy) = split_axis(raw_y);
+            ([ox, oy], [fx, fy])
+        } else {
+            ([raw_x, raw_y], [0.0, 0.0])
+        };
+
+        (
+            Camera2dUniform {
+                origin_inv_size: [
+                    origin[0] - 1.0,
+                    origin[1] - 1.0,
+                    1.0 / target_w,
+                    1.0 / target_h,
+                ],
+            },
+            sub_texel_frac,
+        )
+    }
+
     /// Packs the camera into a 16-byte GPU uniform with a zoom factor (`> 1.0` zooms in, `< 1.0`
     /// zooms out, clamped to `0.1..=16.0`), keeping `self.center` anchored at screen center.
     #[must_use]
@@ -647,5 +706,30 @@ mod tests {
         assert!(tiles.first().unwrap().pos_px[0] <= 160.0);
         let last = tiles.last().unwrap();
         assert!(last.pos_px[0] + last.size_px[0] >= 320.0);
+    }
+
+    #[test]
+    fn sub_texel_margin_uniform_shifts_origin_by_one_and_clamps_tiny_negative_remainder() {
+        let cam = Camera2d {
+            center: [80.375, 45.75],
+            viewport_px: [160, 90],
+            snap_to_texels: true,
+        };
+        let (u, frac) = cam.to_uniform_sub_texel_margin();
+        assert_eq!(u.origin_inv_size[0], -1.0);
+        assert_eq!(u.origin_inv_size[1], -1.0);
+        assert!((u.origin_inv_size[2] - (1.0 / 162.0)).abs() < 1e-6);
+        assert!((u.origin_inv_size[3] - (1.0 / 92.0)).abs() < 1e-6);
+        assert!((frac[0] - 0.375).abs() < 1e-5);
+        assert!((frac[1] - 0.75).abs() < 1e-5);
+
+        let tiny_neg = Camera2d {
+            center: [80.0 - 1e-9, 45.0 - 1e-9],
+            viewport_px: [160, 90],
+            snap_to_texels: true,
+        };
+        let (_u_neg, frac_neg) = tiny_neg.to_uniform_sub_texel_margin();
+        assert!(frac_neg[0] >= 0.0 && frac_neg[0] < 1.0);
+        assert!(frac_neg[1] >= 0.0 && frac_neg[1] < 1.0);
     }
 }

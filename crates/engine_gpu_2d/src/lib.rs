@@ -18,6 +18,7 @@ pub mod anim;
 pub mod aseprite;
 pub mod atlas;
 pub mod camera;
+pub mod composite;
 pub mod destruction2d;
 pub mod destruction_fx2d;
 pub mod distortion;
@@ -56,6 +57,12 @@ pub use atlas::{
     pack_sprite_atlas_webgl2_first, slice_rgba8_grid,
 };
 pub use camera::{Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d};
+pub use composite::{
+    COMPOSITE_UPSCALE_2D_WGSL, CompositeUniform2d, CompositeUpscaler2d, ScalingMode2d,
+    ViewportConfig2d, ViewportLayout2d, composite_clear_color_2d,
+    composite_sharp_bilinear_sample_2d, composite_source_texel_2d, composite_upscale_cpu_2d,
+    sub_pixel_shift_2d,
+};
 pub use destruction_fx2d::{
     COSMETIC_FX_2D_TICK_SECONDS, CosmeticFxBudget2d, CosmeticFxPool2d, DamageKind2d,
     EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D, FX_JOURNAL_FORMAT_VERSION_2D, FX_JOURNAL_MAGIC_2D,
@@ -101,9 +108,11 @@ pub use psd::{
     parse_psd,
 };
 pub use renderer::{
-    FrameStats2d, MAX_MASK_CHANNEL, MaskInteraction, Renderer2d, Renderer2dConfig,
-    SPRITE_TABLE_SLOTS, Sprite2d, SpriteFx2d, SpriteMask, SpriteMask2d, SpriteMaskInteraction,
-    SwayClock2d, rasterize_masked_sprites_2d, sway_offset_2d,
+    FrameStats2d, INDEXED_SPRITE_2D_WGSL, IndexTextureHandle2d, IndexedSprite2d,
+    IndexedSpriteMask2d, MAX_MASK_CHANNEL, MaskInteraction, PaletteTextureHandle2d, Renderer2d,
+    Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d, SpriteFx2d, SpriteMask, SpriteMask2d,
+    SpriteMaskInteraction, SwayClock2d, rasterize_indexed_sprites_2d, rasterize_masked_sprites_2d,
+    sway_offset_2d,
 };
 pub use rig::{
     Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, FabrikIk2d, FabrikIkResult2d, Rig2d,
@@ -147,8 +156,11 @@ pub use ttf_msdf::{
     bake_ttf_msdf_atlas, encode_minimal_ttf, encode_minimal_ttf_with_kerning, parse_ttf,
 };
 pub use ui::{
-    ClipStack2d, IndexedImage2d, MAX_INDEXED_IMAGE_DIM_2D, MAX_UI_FRAME_DIM_2D, NineSlice2d,
-    Palette2d, generate_ui_frame_rgba8, intersect_clip_rect_2d,
+    ClipStack2d, IndexedImage2d, IndexedPngError2d, MAX_INDEXED_IMAGE_DIM_2D,
+    MAX_INDEXED_PNG_BYTES_2D, MAX_INDEXED_PNG_CHUNKS_2D, MAX_INDEXED_PNG_UNCOMPRESSED_BYTES_2D,
+    MAX_PALETTE_COLORS_PER_ROW_2D, MAX_PALETTE_ROWS_2D, MAX_UI_FRAME_DIM_2D, NineSlice2d,
+    Palette2d, PaletteStrip2d, decode_indexed_png_2d, encode_indexed_png_2d,
+    generate_ui_frame_rgba8, intersect_clip_rect_2d,
 };
 pub use visibility2d::{
     FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, GpuFogOfWar2dUniform,

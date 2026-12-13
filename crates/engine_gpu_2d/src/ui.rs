@@ -1,7 +1,15 @@
-//! Crisp 9-slice 2D UI panels ([`NineSlice2d`]) and deterministic indexed/RGBA8 palette swaps
-//! ([`Palette2d`], [`IndexedImage2d`]).
+//! Crisp 9-slice 2D UI panels ([`NineSlice2d`]), hardened raw-index PNG-8 codec
+//! ([`decode_indexed_png_2d`], [`encode_indexed_png_2d`]), multi-row GPU palette strips
+//! ([`PaletteStrip2d`]), and deterministic indexed/RGBA8 palette swaps ([`Palette2d`],
+//! [`IndexedImage2d`]).
+
+use std::fmt;
+use std::io::{Read, Write};
 
 use engine_gpu::{BlendMode, TextureSlotHandle};
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 
 use crate::renderer::Sprite2d;
 use crate::sort_key::Layer2d;
@@ -154,8 +162,966 @@ pub struct IndexedImage2d {
     pub indices: Vec<u8>,
 }
 
-/// Maximum dimension (`4096` px per side) accepted when baking an [`IndexedImage2d`] to RGBA8.
+/// Maximum dimension (`4096` px per side) accepted when baking or decoding an [`IndexedImage2d`].
 pub const MAX_INDEXED_IMAGE_DIM_2D: u32 = 4096;
+
+/// Explicit policy cap on raw PNG-8 input file size (`16 MiB`, pointer-width clean `u64`).
+pub const MAX_INDEXED_PNG_BYTES_2D: u64 = 16 * 1024 * 1024;
+
+/// Explicit policy cap on chunks parsed from an indexed PNG (`4096`).
+pub const MAX_INDEXED_PNG_CHUNKS_2D: u32 = 4096;
+
+/// Explicit zip-bomb guard on uncompressed `IDAT` scanline bytes (`16 MiB + 64 KiB`).
+pub const MAX_INDEXED_PNG_UNCOMPRESSED_BYTES_2D: u64 = 16 * 1024 * 1024 + 65_536;
+
+/// Maximum palette slots per row in a [`PaletteStrip2d`] (`256`, matching 8-bit `0..=255` indices).
+pub const MAX_PALETTE_COLORS_PER_ROW_2D: u32 = 256;
+
+/// Maximum rows in a [`PaletteStrip2d`] (`1024`, well within WebGL2 `MAX_TEXTURE_SIZE = 2048`).
+pub const MAX_PALETTE_ROWS_2D: u32 = 1024;
+
+/// Structured error returned by [`decode_indexed_png_2d`], [`encode_indexed_png_2d`], and
+/// [`PaletteStrip2d`] constructors.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexedPngError2d {
+    /// Input file, image dimensions, or decompressed stream exceeded an explicit policy cap.
+    TooLarge {
+        /// Cap context identifier.
+        context: &'static str,
+        /// Observed size or count.
+        actual: u64,
+        /// Configured cap.
+        limit: u64,
+    },
+    /// File does not begin with the 8-byte PNG signature.
+    InvalidSignature,
+    /// Malformed, truncated, or out-of-order PNG chunk structure.
+    InvalidChunk {
+        /// Diagnostic description.
+        detail: String,
+    },
+    /// ISO-HDLC CRC-32 mismatch on a PNG chunk.
+    CrcMismatch {
+        /// 4-byte ASCII chunk tag.
+        chunk: [u8; 4],
+        /// Expected CRC-32 stored in the chunk trailer.
+        expected: u32,
+        /// Computed CRC-32 over `chunk_type || chunk_data`.
+        actual: u32,
+    },
+    /// Unsupported PNG `(color_type, bit_depth)` pair (only indexed `color_type = 3` at `1/2/4/8`
+    /// bpp and greyscale `color_type = 0` at `8` bpp are raw-index formats).
+    UnsupportedColorFormat {
+        /// PNG `IHDR` color type.
+        color_type: u8,
+        /// PNG `IHDR` bit depth.
+        bit_depth: u8,
+    },
+    /// Unsupported PNG compression, filter, or interlace method.
+    UnsupportedPngMethod {
+        /// Diagnostic description.
+        detail: String,
+    },
+    /// Indexed `color_type = 3` PNG omitted its required `PLTE` chunk before `IDAT`.
+    MissingPalette,
+    /// Malformed `PLTE`, `tRNS`, or [`PaletteStrip2d`] dimensions/byte length.
+    InvalidPalette {
+        /// Diagnostic description.
+        detail: String,
+    },
+    /// Zlib `IDAT` decompression failed or produced unexpected byte length.
+    DecompressionFailed {
+        /// Diagnostic description.
+        detail: String,
+    },
+    /// Unknown PNG scanline filter type byte (`> 4`).
+    InvalidScanlineFilter {
+        /// Observed filter byte.
+        filter: u8,
+        /// Zero-based scanline index.
+        row: u32,
+    },
+    /// Indexed pixel referenced a slot outside the embedded `PLTE` table.
+    PaletteIndexOutOfRange {
+        /// Observed palette slot index.
+        index: u8,
+        /// Number of entries in `PLTE`.
+        palette_len: u16,
+    },
+}
+
+impl fmt::Display for IndexedPngError2d {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge {
+                context,
+                actual,
+                limit,
+            } => write!(f, "indexed PNG `{context}` ({actual}) exceeds cap {limit}"),
+            Self::InvalidSignature => write!(f, "invalid 8-byte PNG signature"),
+            Self::InvalidChunk { detail } => write!(f, "invalid PNG chunk: {detail}"),
+            Self::CrcMismatch {
+                chunk,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "PNG chunk {:?} CRC32 mismatch (expected {expected:#010x}, got {actual:#010x})",
+                std::str::from_utf8(chunk).unwrap_or("????")
+            ),
+            Self::UnsupportedColorFormat {
+                color_type,
+                bit_depth,
+            } => write!(
+                f,
+                "unsupported PNG color_type={color_type} bit_depth={bit_depth} (expected indexed color_type=3 1/2/4/8-bit or greyscale color_type=0 8-bit)"
+            ),
+            Self::UnsupportedPngMethod { detail } => {
+                write!(f, "unsupported PNG method: {detail}")
+            }
+            Self::MissingPalette => write!(f, "indexed PNG missing PLTE chunk before IDAT"),
+            Self::InvalidPalette { detail } => write!(f, "invalid palette: {detail}"),
+            Self::DecompressionFailed { detail } => {
+                write!(f, "PNG IDAT zlib decompression failed: {detail}")
+            }
+            Self::InvalidScanlineFilter { filter, row } => {
+                write!(f, "invalid PNG scanline filter {filter} on row {row}")
+            }
+            Self::PaletteIndexOutOfRange { index, palette_len } => write!(
+                f,
+                "indexed PNG pixel index {index} exceeds PLTE length {palette_len}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IndexedPngError2d {}
+
+const PNG_SIG_2D: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn png_crc32_2d(chunk_type: [u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = if (crc & 1) != 0 { 0xEDB8_8320 } else { 0 };
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    !crc
+}
+
+fn paeth_predictor_2d(a: u8, b: u8, c: u8) -> u8 {
+    let p = i32::from(a) + i32::from(b) - i32::from(c);
+    let pa = (p - i32::from(a)).abs();
+    let pb = (p - i32::from(b)).abs();
+    let pc = (p - i32::from(c)).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn packed_row_bytes_2d(width: u32, bit_depth: u8) -> u64 {
+    let bits = u64::from(width) * u64::from(bit_depth);
+    bits.div_ceil(8)
+}
+
+fn unfilter_scanline_bpp1_2d(
+    filter: u8,
+    row_idx: u32,
+    raw_row: &[u8],
+    prev_row: &[u8],
+    out_row: &mut [u8],
+) -> Result<(), IndexedPngError2d> {
+    match filter {
+        0 => out_row.copy_from_slice(raw_row),
+        1 => {
+            let mut left = 0u8;
+            for (d, &x) in out_row.iter_mut().zip(raw_row.iter()) {
+                let v = x.wrapping_add(left);
+                *d = v;
+                left = v;
+            }
+        }
+        2 => {
+            for ((d, &x), &up) in out_row.iter_mut().zip(raw_row.iter()).zip(prev_row.iter()) {
+                *d = x.wrapping_add(up);
+            }
+        }
+        3 => {
+            let mut left = 0u8;
+            for ((d, &x), &up) in out_row.iter_mut().zip(raw_row.iter()).zip(prev_row.iter()) {
+                let avg = u8::try_from((u16::from(left) + u16::from(up)) / 2).unwrap_or(0);
+                let v = x.wrapping_add(avg);
+                *d = v;
+                left = v;
+            }
+        }
+        4 => {
+            let mut left = 0u8;
+            let mut up_left = 0u8;
+            for ((d, &x), &up) in out_row.iter_mut().zip(raw_row.iter()).zip(prev_row.iter()) {
+                let pred = paeth_predictor_2d(left, up, up_left);
+                let v = x.wrapping_add(pred);
+                *d = v;
+                left = v;
+                up_left = up;
+            }
+        }
+        other => {
+            return Err(IndexedPngError2d::InvalidScanlineFilter {
+                filter: other,
+                row: row_idx,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn unpack_row_indices_2d(packed: &[u8], width: u32, bit_depth: u8, dst: &mut [u8]) {
+    let w = usize::try_from(width).unwrap_or(0);
+    match bit_depth {
+        8 => dst[..w].copy_from_slice(&packed[..w]),
+        4 => {
+            for (x, slot) in dst[..w].iter_mut().enumerate() {
+                let byte = packed[x / 2];
+                *slot = if (x & 1) == 0 {
+                    (byte >> 4) & 0x0F
+                } else {
+                    byte & 0x0F
+                };
+            }
+        }
+        2 => {
+            for (x, slot) in dst[..w].iter_mut().enumerate() {
+                let byte = packed[x / 4];
+                let shift = 6 - ((x & 3) * 2);
+                *slot = (byte >> shift) & 0x03;
+            }
+        }
+        1 => {
+            for (x, slot) in dst[..w].iter_mut().enumerate() {
+                let byte = packed[x / 8];
+                let shift = 7 - (x & 7);
+                *slot = (byte >> shift) & 0x01;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Decodes an indexed PNG-8 (`color_type = 3`, `1/2/4/8`-bit, plus optional `tRNS` alpha) or
+/// 8-bit greyscale index map (`color_type = 0`, `8`-bit) directly into raw palette slot indices
+/// ([`IndexedImage2d`]) and its embedded [`Palette2d`] (if `color_type == 3`).
+///
+/// Preserves distinct palette slot indices even when multiple `PLTE` entries share identical RGB
+/// bytes (matching `engine_render::palette::decode_indexed_png` on `origin/main`) with zero extra
+/// runtime crate dependencies on both native and `wasm32`.
+pub fn decode_indexed_png_2d(
+    png_bytes: &[u8],
+) -> Result<(IndexedImage2d, Option<Palette2d>), IndexedPngError2d> {
+    let total_len = u64::try_from(png_bytes.len()).unwrap_or(u64::MAX);
+    if total_len > MAX_INDEXED_PNG_BYTES_2D {
+        return Err(IndexedPngError2d::TooLarge {
+            context: "png_bytes",
+            actual: total_len,
+            limit: MAX_INDEXED_PNG_BYTES_2D,
+        });
+    }
+    if png_bytes.len() < 8 || png_bytes[..8] != PNG_SIG_2D {
+        return Err(IndexedPngError2d::InvalidSignature);
+    }
+
+    let mut cursor: usize = 8;
+    let mut chunk_count: u32 = 0;
+    let mut ihdr: Option<(u32, u32, u8, u8, u8)> = None;
+    let mut plte_rgb: Option<Vec<[u8; 3]>> = None;
+    let mut trns_alpha: Option<Vec<u8>> = None;
+    let mut idat_compressed = Vec::<u8>::new();
+    let mut saw_idat = false;
+    let mut saw_iend = false;
+
+    while cursor < png_bytes.len() {
+        chunk_count = chunk_count.saturating_add(1);
+        if chunk_count > MAX_INDEXED_PNG_CHUNKS_2D {
+            return Err(IndexedPngError2d::TooLarge {
+                context: "png_chunks",
+                actual: u64::from(chunk_count),
+                limit: u64::from(MAX_INDEXED_PNG_CHUNKS_2D),
+            });
+        }
+        let header_end = cursor
+            .checked_add(8)
+            .ok_or_else(|| IndexedPngError2d::InvalidChunk {
+                detail: "chunk header offset overflow".to_owned(),
+            })?;
+        if header_end > png_bytes.len() {
+            return Err(IndexedPngError2d::InvalidChunk {
+                detail: "truncated PNG chunk header".to_owned(),
+            });
+        }
+        let data_len_u32 = u32::from_be_bytes([
+            png_bytes[cursor],
+            png_bytes[cursor + 1],
+            png_bytes[cursor + 2],
+            png_bytes[cursor + 3],
+        ]);
+        let chunk_type = [
+            png_bytes[cursor + 4],
+            png_bytes[cursor + 5],
+            png_bytes[cursor + 6],
+            png_bytes[cursor + 7],
+        ];
+        let data_len =
+            usize::try_from(data_len_u32).map_err(|_| IndexedPngError2d::InvalidChunk {
+                detail: "chunk length exceeds address space".to_owned(),
+            })?;
+        let data_end =
+            header_end
+                .checked_add(data_len)
+                .ok_or_else(|| IndexedPngError2d::InvalidChunk {
+                    detail: "chunk payload offset overflow".to_owned(),
+                })?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| IndexedPngError2d::InvalidChunk {
+                detail: "chunk CRC offset overflow".to_owned(),
+            })?;
+        if crc_end > png_bytes.len() {
+            return Err(IndexedPngError2d::InvalidChunk {
+                detail: "truncated PNG chunk payload or CRC".to_owned(),
+            });
+        }
+        let data = &png_bytes[header_end..data_end];
+        let expected_crc = u32::from_be_bytes([
+            png_bytes[data_end],
+            png_bytes[data_end + 1],
+            png_bytes[data_end + 2],
+            png_bytes[data_end + 3],
+        ]);
+        let actual_crc = png_crc32_2d(chunk_type, data);
+        if actual_crc != expected_crc {
+            return Err(IndexedPngError2d::CrcMismatch {
+                chunk: chunk_type,
+                expected: expected_crc,
+                actual: actual_crc,
+            });
+        }
+        cursor = crc_end;
+
+        if chunk_count == 1 && &chunk_type != b"IHDR" {
+            return Err(IndexedPngError2d::InvalidChunk {
+                detail: "IHDR must be the first chunk".to_owned(),
+            });
+        }
+
+        match &chunk_type {
+            b"IHDR" => {
+                if ihdr.is_some() || data.len() != 13 {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: format!("invalid IHDR chunk length {}", data.len()),
+                    });
+                }
+                let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if width == 0 || height == 0 {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: format!("zero PNG dimension {width}x{height}"),
+                    });
+                }
+                if width > MAX_INDEXED_IMAGE_DIM_2D || height > MAX_INDEXED_IMAGE_DIM_2D {
+                    return Err(IndexedPngError2d::TooLarge {
+                        context: "image_dimensions",
+                        actual: u64::from(width.max(height)),
+                        limit: u64::from(MAX_INDEXED_IMAGE_DIM_2D),
+                    });
+                }
+                let bit_depth = data[8];
+                let color_type = data[9];
+                let compression = data[10];
+                let filter = data[11];
+                let interlace = data[12];
+                let valid_fmt = (color_type == 3 && matches!(bit_depth, 1 | 2 | 4 | 8))
+                    || (color_type == 0 && bit_depth == 8);
+                if !valid_fmt {
+                    return Err(IndexedPngError2d::UnsupportedColorFormat {
+                        color_type,
+                        bit_depth,
+                    });
+                }
+                if compression != 0 || filter != 0 || !matches!(interlace, 0 | 1) {
+                    return Err(IndexedPngError2d::UnsupportedPngMethod {
+                        detail: format!(
+                            "compression={compression} filter={filter} interlace={interlace}"
+                        ),
+                    });
+                }
+                ihdr = Some((width, height, bit_depth, color_type, interlace));
+            }
+            b"PLTE" => {
+                if saw_idat || plte_rgb.is_some() {
+                    return Err(IndexedPngError2d::InvalidPalette {
+                        detail: "duplicate or post-IDAT PLTE chunk".to_owned(),
+                    });
+                }
+                if data.is_empty() || !data.len().is_multiple_of(3) || data.len() > 256 * 3 {
+                    return Err(IndexedPngError2d::InvalidPalette {
+                        detail: format!("invalid PLTE byte length {}", data.len()),
+                    });
+                }
+                let entries: Vec<[u8; 3]> = data
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|&[r, g, b]| [r, g, b])
+                    .collect();
+                plte_rgb = Some(entries);
+            }
+            b"tRNS" => {
+                if saw_idat || trns_alpha.is_some() {
+                    return Err(IndexedPngError2d::InvalidPalette {
+                        detail: "duplicate or post-IDAT tRNS chunk".to_owned(),
+                    });
+                }
+                trns_alpha = Some(data.to_vec());
+            }
+            b"IDAT" => {
+                saw_idat = true;
+                idat_compressed.extend_from_slice(data);
+            }
+            b"IEND" => {
+                if !data.is_empty() {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: "IEND chunk must have empty payload".to_owned(),
+                    });
+                }
+                saw_iend = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_iend {
+        return Err(IndexedPngError2d::InvalidChunk {
+            detail: "missing IEND chunk".to_owned(),
+        });
+    }
+    let Some((width, height, bit_depth, color_type, interlace)) = ihdr else {
+        return Err(IndexedPngError2d::InvalidChunk {
+            detail: "missing IHDR chunk".to_owned(),
+        });
+    };
+    if idat_compressed.is_empty() {
+        return Err(IndexedPngError2d::InvalidChunk {
+            detail: "missing IDAT payload".to_owned(),
+        });
+    }
+
+    let embedded_palette = if color_type == 3 {
+        let Some(rgb) = plte_rgb else {
+            return Err(IndexedPngError2d::MissingPalette);
+        };
+        let max_for_depth = 1usize << usize::from(bit_depth);
+        if rgb.len() > max_for_depth {
+            return Err(IndexedPngError2d::InvalidPalette {
+                detail: format!(
+                    "PLTE has {} entries, exceeding {max_for_depth} for {bit_depth}-bit PNG",
+                    rgb.len()
+                ),
+            });
+        }
+        if let Some(ref trns) = trns_alpha
+            && trns.len() > rgb.len()
+        {
+            return Err(IndexedPngError2d::InvalidPalette {
+                detail: format!(
+                    "tRNS length {} exceeds PLTE entry count {}",
+                    trns.len(),
+                    rgb.len()
+                ),
+            });
+        }
+        let entries = rgb
+            .iter()
+            .enumerate()
+            .map(|(i, &[r, g, b])| {
+                let a = trns_alpha
+                    .as_ref()
+                    .and_then(|t| t.get(i).copied())
+                    .unwrap_or(255);
+                [r, g, b, a]
+            })
+            .collect();
+        Some(Palette2d { entries })
+    } else {
+        None
+    };
+
+    const ADAM7_X0: [u32; 7] = [0, 4, 0, 2, 0, 1, 0];
+    const ADAM7_DX: [u32; 7] = [8, 8, 4, 4, 2, 2, 1];
+    const ADAM7_Y0: [u32; 7] = [0, 0, 4, 0, 2, 0, 1];
+    const ADAM7_DY: [u32; 7] = [8, 8, 8, 4, 4, 2, 2];
+
+    let expected_raw_bytes: u64 = if interlace == 0 {
+        (packed_row_bytes_2d(width, bit_depth) + 1) * u64::from(height)
+    } else {
+        let mut sum = 0u64;
+        for p in 0..7 {
+            let pw = if width > ADAM7_X0[p] {
+                (width - ADAM7_X0[p]).div_ceil(ADAM7_DX[p])
+            } else {
+                0
+            };
+            let ph = if height > ADAM7_Y0[p] {
+                (height - ADAM7_Y0[p]).div_ceil(ADAM7_DY[p])
+            } else {
+                0
+            };
+            if pw > 0 && ph > 0 {
+                sum = sum.saturating_add((packed_row_bytes_2d(pw, bit_depth) + 1) * u64::from(ph));
+            }
+        }
+        sum
+    };
+    if expected_raw_bytes > MAX_INDEXED_PNG_UNCOMPRESSED_BYTES_2D {
+        return Err(IndexedPngError2d::TooLarge {
+            context: "uncompressed_idat_bytes",
+            actual: expected_raw_bytes,
+            limit: MAX_INDEXED_PNG_UNCOMPRESSED_BYTES_2D,
+        });
+    }
+
+    let expected_usize =
+        usize::try_from(expected_raw_bytes).map_err(|_| IndexedPngError2d::TooLarge {
+            context: "uncompressed_idat_bytes",
+            actual: expected_raw_bytes,
+            limit: MAX_INDEXED_PNG_UNCOMPRESSED_BYTES_2D,
+        })?;
+    let mut raw_stream = Vec::with_capacity(expected_usize);
+    ZlibDecoder::new(idat_compressed.as_slice())
+        .take(expected_raw_bytes.saturating_add(1))
+        .read_to_end(&mut raw_stream)
+        .map_err(|e| IndexedPngError2d::DecompressionFailed {
+            detail: e.to_string(),
+        })?;
+    if raw_stream.len() != expected_usize {
+        return Err(IndexedPngError2d::DecompressionFailed {
+            detail: format!(
+                "expected {expected_usize} unfiltered IDAT bytes, got {}",
+                raw_stream.len()
+            ),
+        });
+    }
+
+    let total_pixels = usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| {
+        IndexedPngError2d::TooLarge {
+            context: "pixel_count",
+            actual: u64::from(width) * u64::from(height),
+            limit: u64::from(MAX_INDEXED_IMAGE_DIM_2D) * u64::from(MAX_INDEXED_IMAGE_DIM_2D),
+        }
+    })?;
+    let mut indices = vec![0u8; total_pixels];
+    let mut stream_pos: usize = 0;
+
+    if interlace == 0 {
+        let row_bytes = usize::try_from(packed_row_bytes_2d(width, bit_depth)).unwrap_or(0);
+        let mut prev_row = vec![0u8; row_bytes];
+        let mut cur_row = vec![0u8; row_bytes];
+        let w_usize = usize::try_from(width).unwrap_or(0);
+        for y in 0..height {
+            let filter = raw_stream[stream_pos];
+            let raw_row = &raw_stream[stream_pos + 1..stream_pos + 1 + row_bytes];
+            stream_pos += 1 + row_bytes;
+            unfilter_scanline_bpp1_2d(filter, y, raw_row, &prev_row, &mut cur_row)?;
+            let y_usize = usize::try_from(y).unwrap_or(0);
+            unpack_row_indices_2d(
+                &cur_row,
+                width,
+                bit_depth,
+                &mut indices[y_usize * w_usize..(y_usize + 1) * w_usize],
+            );
+            std::mem::swap(&mut prev_row, &mut cur_row);
+        }
+    } else {
+        let w_usize = usize::try_from(width).unwrap_or(0);
+        for p in 0..7 {
+            let pw = if width > ADAM7_X0[p] {
+                (width - ADAM7_X0[p]).div_ceil(ADAM7_DX[p])
+            } else {
+                0
+            };
+            let ph = if height > ADAM7_Y0[p] {
+                (height - ADAM7_Y0[p]).div_ceil(ADAM7_DY[p])
+            } else {
+                0
+            };
+            if pw == 0 || ph == 0 {
+                continue;
+            }
+            let row_bytes = usize::try_from(packed_row_bytes_2d(pw, bit_depth)).unwrap_or(0);
+            let pw_usize = usize::try_from(pw).unwrap_or(0);
+            let mut prev_row = vec![0u8; row_bytes];
+            let mut cur_row = vec![0u8; row_bytes];
+            let mut pass_indices = vec![0u8; pw_usize];
+            for py in 0..ph {
+                let filter = raw_stream[stream_pos];
+                let raw_row = &raw_stream[stream_pos + 1..stream_pos + 1 + row_bytes];
+                stream_pos += 1 + row_bytes;
+                unfilter_scanline_bpp1_2d(filter, py, raw_row, &prev_row, &mut cur_row)?;
+                unpack_row_indices_2d(&cur_row, pw, bit_depth, &mut pass_indices);
+                let dst_y = usize::try_from(ADAM7_Y0[p] + py * ADAM7_DY[p]).unwrap_or(0);
+                for (px, &slot) in pass_indices.iter().enumerate() {
+                    let px_u32 = u32::try_from(px).unwrap_or(0);
+                    let dst_x = usize::try_from(ADAM7_X0[p] + px_u32 * ADAM7_DX[p]).unwrap_or(0);
+                    indices[dst_y * w_usize + dst_x] = slot;
+                }
+                std::mem::swap(&mut prev_row, &mut cur_row);
+            }
+        }
+    }
+
+    if let Some(ref pal) = embedded_palette {
+        let pal_len = pal.entries.len();
+        let pal_len_u16 = u16::try_from(pal_len).unwrap_or(256);
+        for &slot in &indices {
+            if usize::from(slot) >= pal_len {
+                return Err(IndexedPngError2d::PaletteIndexOutOfRange {
+                    index: slot,
+                    palette_len: pal_len_u16,
+                });
+            }
+        }
+    }
+
+    Ok((
+        IndexedImage2d {
+            width,
+            height,
+            indices,
+        },
+        embedded_palette,
+    ))
+}
+
+/// Encodes an [`IndexedImage2d`] into a spec-compliant PNG-8 (`palette = Some(pal)` -> `color_type = 3`
+/// at `bit_depth` in `{1, 2, 4, 8}`, writing `PLTE` and optional `tRNS`) or 8-bit greyscale index
+/// PNG (`palette = None` -> `color_type = 0`, `bit_depth = 8`).
+pub fn encode_indexed_png_2d(
+    image: &IndexedImage2d,
+    bit_depth: u8,
+    palette: Option<&Palette2d>,
+) -> Result<Vec<u8>, IndexedPngError2d> {
+    if image.width == 0 || image.height == 0 {
+        return Err(IndexedPngError2d::InvalidChunk {
+            detail: format!("zero PNG dimension {}x{}", image.width, image.height),
+        });
+    }
+    if image.width > MAX_INDEXED_IMAGE_DIM_2D || image.height > MAX_INDEXED_IMAGE_DIM_2D {
+        return Err(IndexedPngError2d::TooLarge {
+            context: "image_dimensions",
+            actual: u64::from(image.width.max(image.height)),
+            limit: u64::from(MAX_INDEXED_IMAGE_DIM_2D),
+        });
+    }
+    let pixel_count =
+        usize::try_from(u64::from(image.width) * u64::from(image.height)).map_err(|_| {
+            IndexedPngError2d::TooLarge {
+                context: "pixel_count",
+                actual: u64::from(image.width) * u64::from(image.height),
+                limit: u64::from(MAX_INDEXED_IMAGE_DIM_2D) * u64::from(MAX_INDEXED_IMAGE_DIM_2D),
+            }
+        })?;
+    if image.indices.len() != pixel_count {
+        return Err(IndexedPngError2d::InvalidChunk {
+            detail: format!(
+                "IndexedImage2d indices length {} != {}x{} ({pixel_count})",
+                image.indices.len(),
+                image.width,
+                image.height
+            ),
+        });
+    }
+    let color_type: u8 = if let Some(pal) = palette {
+        if !matches!(bit_depth, 1 | 2 | 4 | 8) {
+            return Err(IndexedPngError2d::UnsupportedColorFormat {
+                color_type: 3,
+                bit_depth,
+            });
+        }
+        let max_entries = 1usize << usize::from(bit_depth);
+        if pal.entries.is_empty() || pal.entries.len() > max_entries.min(256) {
+            return Err(IndexedPngError2d::InvalidPalette {
+                detail: format!(
+                    "palette entry count {} invalid for {bit_depth}-bit indexed PNG",
+                    pal.entries.len()
+                ),
+            });
+        }
+        let pal_len = pal.entries.len();
+        let pal_u16 = u16::try_from(pal_len).unwrap_or(256);
+        for &idx in &image.indices {
+            if usize::from(idx) >= pal_len {
+                return Err(IndexedPngError2d::PaletteIndexOutOfRange {
+                    index: idx,
+                    palette_len: pal_u16,
+                });
+            }
+        }
+        3
+    } else {
+        if bit_depth != 8 {
+            return Err(IndexedPngError2d::UnsupportedColorFormat {
+                color_type: 0,
+                bit_depth,
+            });
+        }
+        0
+    };
+
+    let row_bytes = usize::try_from(packed_row_bytes_2d(image.width, bit_depth)).unwrap_or(0);
+    let w_usize = usize::try_from(image.width).unwrap_or(0);
+    let h_usize = usize::try_from(image.height).unwrap_or(0);
+    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * h_usize);
+    for y in 0..h_usize {
+        raw_scanlines.push(0u8); // filter = None
+        let src = &image.indices[y * w_usize..(y + 1) * w_usize];
+        match bit_depth {
+            8 => raw_scanlines.extend_from_slice(src),
+            4 => {
+                for pair in src.chunks(2) {
+                    let hi = pair[0] & 0x0F;
+                    let lo = pair.get(1).copied().unwrap_or(0) & 0x0F;
+                    raw_scanlines.push((hi << 4) | lo);
+                }
+            }
+            2 => {
+                for quad in src.chunks(4) {
+                    let mut b = 0u8;
+                    for (i, &v) in quad.iter().enumerate() {
+                        b |= (v & 0x03) << (6 - i * 2);
+                    }
+                    raw_scanlines.push(b);
+                }
+            }
+            1 => {
+                for oct in src.chunks(8) {
+                    let mut b = 0u8;
+                    for (i, &v) in oct.iter().enumerate() {
+                        b |= (v & 0x01) << (7 - i);
+                    }
+                    raw_scanlines.push(b);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(&raw_scanlines)
+        .map_err(|e| IndexedPngError2d::DecompressionFailed {
+            detail: e.to_string(),
+        })?;
+    let idat = encoder
+        .finish()
+        .map_err(|e| IndexedPngError2d::DecompressionFailed {
+            detail: e.to_string(),
+        })?;
+
+    let mut out = Vec::with_capacity(64 + idat.len());
+    out.extend_from_slice(&PNG_SIG_2D);
+    let write_chunk = |buf: &mut Vec<u8>, tag: [u8; 4], payload: &[u8]| {
+        let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&len_u32.to_be_bytes());
+        buf.extend_from_slice(&tag);
+        buf.extend_from_slice(payload);
+        buf.extend_from_slice(&png_crc32_2d(tag, payload).to_be_bytes());
+    };
+
+    let mut ihdr_bytes = [0u8; 13];
+    ihdr_bytes[0..4].copy_from_slice(&image.width.to_be_bytes());
+    ihdr_bytes[4..8].copy_from_slice(&image.height.to_be_bytes());
+    ihdr_bytes[8] = bit_depth;
+    ihdr_bytes[9] = color_type;
+    ihdr_bytes[10] = 0;
+    ihdr_bytes[11] = 0;
+    ihdr_bytes[12] = 0;
+    write_chunk(&mut out, *b"IHDR", &ihdr_bytes);
+
+    if let Some(pal) = palette {
+        let mut plte = Vec::with_capacity(pal.entries.len() * 3);
+        let mut trns = Vec::with_capacity(pal.entries.len());
+        let mut has_non_opaque = false;
+        for &[r, g, b, a] in &pal.entries {
+            plte.extend_from_slice(&[r, g, b]);
+            trns.push(a);
+            if a != 255 {
+                has_non_opaque = true;
+            }
+        }
+        write_chunk(&mut out, *b"PLTE", &plte);
+        if has_non_opaque {
+            write_chunk(&mut out, *b"tRNS", &trns);
+        }
+    }
+
+    write_chunk(&mut out, *b"IDAT", &idat);
+    write_chunk(&mut out, *b"IEND", &[]);
+    Ok(out)
+}
+
+/// Multi-row 2D RGBA8 palette strip (`width = colors_per_row in 1..=256`,
+/// `height = row_count in 1..=1024`) uploaded as `TextureFormat::Rgba8Unorm` for single-draw-call
+/// GPU [`crate::IndexedSprite2d`] rendering across multiple `palette_row`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteStrip2d {
+    /// Number of palette slots per row (`1..=MAX_PALETTE_COLORS_PER_ROW_2D`).
+    pub colors_per_row: u32,
+    /// Number of rows in the strip (`1..=MAX_PALETTE_ROWS_2D`).
+    pub row_count: u32,
+    /// Tightly packed row-major RGBA8 bytes (`colors_per_row * row_count * 4`).
+    pub rgba8: Vec<u8>,
+}
+
+impl PaletteStrip2d {
+    /// Constructs a validated [`PaletteStrip2d`] from explicit dimensions and RGBA8 bytes.
+    pub fn new(
+        colors_per_row: u32,
+        row_count: u32,
+        rgba8: Vec<u8>,
+    ) -> Result<Self, IndexedPngError2d> {
+        if colors_per_row == 0 || row_count == 0 {
+            return Err(IndexedPngError2d::InvalidPalette {
+                detail: format!("zero palette strip dimension {colors_per_row}x{row_count}"),
+            });
+        }
+        if colors_per_row > MAX_PALETTE_COLORS_PER_ROW_2D {
+            return Err(IndexedPngError2d::TooLarge {
+                context: "palette_colors_per_row",
+                actual: u64::from(colors_per_row),
+                limit: u64::from(MAX_PALETTE_COLORS_PER_ROW_2D),
+            });
+        }
+        if row_count > MAX_PALETTE_ROWS_2D {
+            return Err(IndexedPngError2d::TooLarge {
+                context: "palette_row_count",
+                actual: u64::from(row_count),
+                limit: u64::from(MAX_PALETTE_ROWS_2D),
+            });
+        }
+        let expected_u64 = u64::from(colors_per_row) * u64::from(row_count) * 4;
+        if u64::try_from(rgba8.len()).ok() != Some(expected_u64) {
+            return Err(IndexedPngError2d::InvalidPalette {
+                detail: format!(
+                    "palette strip byte length {} != {colors_per_row}*{row_count}*4 ({expected_u64})",
+                    rgba8.len()
+                ),
+            });
+        }
+        Ok(Self {
+            colors_per_row,
+            row_count,
+            rgba8,
+        })
+    }
+
+    /// Packs one or more [`Palette2d`] rows into a single GPU-ready [`PaletteStrip2d`], padding
+    /// shorter rows with `[0, 0, 0, 0]`.
+    pub fn from_rows(rows: &[Palette2d]) -> Result<Self, IndexedPngError2d> {
+        if rows.is_empty() {
+            return Err(IndexedPngError2d::InvalidPalette {
+                detail: "PaletteStrip2d::from_rows requires at least 1 row".to_owned(),
+            });
+        }
+        let row_count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        if row_count > MAX_PALETTE_ROWS_2D {
+            return Err(IndexedPngError2d::TooLarge {
+                context: "palette_row_count",
+                actual: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+                limit: u64::from(MAX_PALETTE_ROWS_2D),
+            });
+        }
+        let max_cols = rows.iter().map(|r| r.entries.len()).max().unwrap_or(0);
+        if max_cols == 0 {
+            return Err(IndexedPngError2d::InvalidPalette {
+                detail: "palette rows must contain at least 1 color".to_owned(),
+            });
+        }
+        let colors_per_row = u32::try_from(max_cols).unwrap_or(u32::MAX);
+        if colors_per_row > MAX_PALETTE_COLORS_PER_ROW_2D {
+            return Err(IndexedPngError2d::TooLarge {
+                context: "palette_colors_per_row",
+                actual: u64::try_from(max_cols).unwrap_or(u64::MAX),
+                limit: u64::from(MAX_PALETTE_COLORS_PER_ROW_2D),
+            });
+        }
+        let total_bytes = max_cols * rows.len() * 4;
+        let mut rgba8 = vec![0u8; total_bytes];
+        for (r_idx, row) in rows.iter().enumerate() {
+            let row_base = r_idx * max_cols * 4;
+            for (c_idx, &rgba) in row.entries.iter().enumerate() {
+                let off = row_base + c_idx * 4;
+                rgba8[off..off + 4].copy_from_slice(&rgba);
+            }
+        }
+        Ok(Self {
+            colors_per_row,
+            row_count,
+            rgba8,
+        })
+    }
+
+    /// Builds a 1-row [`PaletteStrip2d`] from a single [`Palette2d`].
+    pub fn from_palette(palette: &Palette2d) -> Result<Self, IndexedPngError2d> {
+        Self::from_rows(std::slice::from_ref(palette))
+    }
+
+    /// Overwrites `row` in-place (padding missing trailing slots with `[0, 0, 0, 0]`).
+    /// Returns `false` if `row >= self.row_count`.
+    pub fn set_row(&mut self, row: u32, palette: &Palette2d) -> bool {
+        if row >= self.row_count || self.colors_per_row == 0 {
+            return false;
+        }
+        let Ok(cols) = usize::try_from(self.colors_per_row) else {
+            return false;
+        };
+        let Ok(r_usize) = usize::try_from(row) else {
+            return false;
+        };
+        let base = r_usize * cols * 4;
+        let Some(row_slice) = self.rgba8.get_mut(base..base + cols * 4) else {
+            return false;
+        };
+        row_slice.fill(0);
+        for (c_idx, &rgba) in palette.entries.iter().take(cols).enumerate() {
+            let off = c_idx * 4;
+            row_slice[off..off + 4].copy_from_slice(&rgba);
+        }
+        true
+    }
+
+    /// Exact CPU mirror of the `INDEXED_SPRITE_2D_WGSL` fragment lookup
+    /// (`slot = clamp(index, 0, colors_per_row - 1)`, `row = clamp(row, 0, row_count - 1)`).
+    #[must_use]
+    pub fn lookup(&self, row: u32, slot: u8) -> Option<[u8; 4]> {
+        if self.colors_per_row == 0 || self.row_count == 0 {
+            return None;
+        }
+        let x = u32::from(slot).min(self.colors_per_row - 1);
+        let y = row.min(self.row_count - 1);
+        let byte_idx =
+            usize::try_from((u64::from(y) * u64::from(self.colors_per_row) + u64::from(x)) * 4)
+                .ok()?;
+        let px = self.rgba8.get(byte_idx..byte_idx + 4)?;
+        Some([px[0], px[1], px[2], px[3]])
+    }
+}
 
 /// Color lookup table mapping 8-bit palette indices or exact RGBA8 keys to replacement colors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,5 +1313,134 @@ mod tests {
         assert_eq!(stack.current(), Some([10, 20, 80, 50]));
         stack.pop();
         assert_eq!(stack.current(), None);
+    }
+
+    #[test]
+    fn indexed_png_codec_preserves_duplicate_rgb_slots_trns_bit_depths_and_rejects_bad_crc() {
+        // Slots 1 and 2 intentionally share IDENTICAL RGB [220, 40, 40] so RGB-matching would lose
+        // slot 2, whereas raw IDAT index decoding preserves slot 2 for team/season palette rows!
+        let pal = Palette2d {
+            entries: vec![
+                [0, 0, 0, 0],
+                [220, 40, 40, 255],
+                [220, 40, 40, 255],
+                [40, 200, 120, 128],
+            ],
+        };
+        let img = IndexedImage2d {
+            width: 5,
+            height: 3,
+            indices: vec![0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 3, 2, 1, 0, 3],
+        };
+        for depth in [2u8, 4, 8] {
+            let bytes = encode_indexed_png_2d(&img, depth, Some(&pal)).unwrap();
+            let (decoded, emb_pal) = decode_indexed_png_2d(&bytes).unwrap();
+            assert_eq!(
+                decoded, img,
+                "bit_depth={depth} must preserve raw slot indices"
+            );
+            assert_eq!(emb_pal.as_ref(), Some(&pal));
+        }
+
+        // 1-bit indexed PNG roundtrip:
+        let img_1bit = IndexedImage2d {
+            width: 9,
+            height: 2,
+            indices: vec![0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1],
+        };
+        let pal_1bit = Palette2d {
+            entries: vec![[0, 0, 0, 0], [255, 255, 255, 255]],
+        };
+        let b1 = encode_indexed_png_2d(&img_1bit, 1, Some(&pal_1bit)).unwrap();
+        let (d1, p1) = decode_indexed_png_2d(&b1).unwrap();
+        assert_eq!(d1, img_1bit);
+        assert_eq!(p1.as_ref(), Some(&pal_1bit));
+
+        // 8-bit greyscale raw index map (`embedded_palette == None`):
+        let grey_img = IndexedImage2d {
+            width: 3,
+            height: 2,
+            indices: vec![0, 17, 255, 42, 128, 3],
+        };
+        let bgrey = encode_indexed_png_2d(&grey_img, 8, None).unwrap();
+        let (dgrey, pgrey) = decode_indexed_png_2d(&bgrey).unwrap();
+        assert_eq!(dgrey, grey_img);
+        assert!(pgrey.is_none());
+
+        // Corrupting 1 byte in PLTE must fail CRC32 check cleanly:
+        let mut corrupted = encode_indexed_png_2d(&img, 8, Some(&pal)).unwrap();
+        let last_idx = corrupted.len() - 20;
+        corrupted[last_idx] ^= 0xFF;
+        assert!(matches!(
+            decode_indexed_png_2d(&corrupted),
+            Err(IndexedPngError2d::CrcMismatch { .. })
+        ));
+
+        // Multi-row PaletteStrip2d lookup clamps out-of-range row & slot indices identically to WGSL:
+        let team_b = Palette2d {
+            entries: vec![
+                [0, 0, 0, 0],
+                [40, 120, 240, 255],
+                [250, 210, 40, 255],
+                [180, 80, 250, 128],
+            ],
+        };
+        let strip = PaletteStrip2d::from_rows(&[pal.clone(), team_b]).unwrap();
+        assert_eq!(strip.colors_per_row, 4);
+        assert_eq!(strip.row_count, 2);
+        assert_eq!(strip.lookup(0, 1), Some([220, 40, 40, 255]));
+        assert_eq!(strip.lookup(0, 2), Some([220, 40, 40, 255]));
+        // Row 1 distinguishes slot 1 (blue) from slot 2 (gold)!
+        assert_eq!(strip.lookup(1, 1), Some([40, 120, 240, 255]));
+        assert_eq!(strip.lookup(1, 2), Some([250, 210, 40, 255]));
+        assert_eq!(strip.lookup(99, 250), Some([180, 80, 250, 128]));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn indexed_png_decoder_handles_filtered_and_adam7_png_crate_streams_and_rejects_rgba() {
+        // Encode an indexed PNG using the external `png` crate with Adaptive filtering to exercise
+        // Sub/Up/Average/Paeth unfiltering against a reference encoder!
+        let width = 7u32;
+        let height = 5u32;
+        let indices: Vec<u8> = (0..(width * height))
+            .map(|i| u8::try_from((i * 3 + 1) % 4).unwrap())
+            .collect();
+        let mut png_buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_buf, width, height);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_filter(png::Filter::Adaptive);
+            enc.set_palette(vec![0, 0, 0, 90, 90, 90, 90, 90, 90, 250, 180, 40]);
+            enc.set_trns(vec![0, 255, 200]);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&indices).unwrap();
+        }
+        let (decoded, pal) = decode_indexed_png_2d(&png_buf).unwrap();
+        assert_eq!(decoded.width, width);
+        assert_eq!(decoded.height, height);
+        assert_eq!(decoded.indices, indices);
+        let pal = pal.unwrap();
+        assert_eq!(pal.entries[0], [0, 0, 0, 0]);
+        assert_eq!(pal.entries[2], [90, 90, 90, 200]);
+        assert_eq!(pal.entries[3], [250, 180, 40, 255]);
+
+        // Truecolor RGBA8 PNG must be rejected with UnsupportedColorFormat:
+        let mut rgba_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgba_png, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[255u8; 16]).unwrap();
+        }
+        assert!(matches!(
+            decode_indexed_png_2d(&rgba_png),
+            Err(IndexedPngError2d::UnsupportedColorFormat {
+                color_type: 6,
+                bit_depth: 8
+            })
+        ));
     }
 }

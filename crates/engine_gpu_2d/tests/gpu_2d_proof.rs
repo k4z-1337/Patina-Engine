@@ -7045,3 +7045,509 @@ fn live_2d_sprite_arbitrary_pivot_flip_mirroring_ysort_elevation_and_sorting_gro
     assert_eq!(leaked.buffers, 0);
     assert_eq!(leaked.bind_groups, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_gpu_r8unorm_indexed_palette_sprites_batching_stencil_cycling_and_recovery() {
+    use engine_gpu_2d::{
+        IndexedImage2d, IndexedSprite2d, IndexedSpriteMask2d, Palette2d, PaletteStrip2d,
+        SpriteMask, SpriteMaskInteraction, decode_indexed_png_2d, encode_indexed_png_2d,
+        rasterize_indexed_sprites_2d,
+    };
+
+    const W: u32 = 160;
+    const H: u32 = 64;
+    const CLEAR: [u8; 4] = [12, 16, 26, 255];
+
+    // Odd-width 5x3 indexed sprite where PLTE slots 1 and 2 share identical RGB [220, 44, 44]
+    // in row 0, proving raw PNG-8 index preservation when row 1 recolors slot 1 -> blue and slot 2 -> gold!
+    let base_pal = Palette2d {
+        entries: vec![
+            [0, 0, 0, 0],
+            [220, 44, 44, 255],
+            [220, 44, 44, 255],
+            [44, 224, 116, 255],
+        ],
+    };
+    let raw_img = IndexedImage2d {
+        width: 5,
+        height: 3,
+        indices: vec![
+            0, 1, 1, 2, 2, // top row
+            3, 1, 1, 2, 2, // middle row
+            0, 1, 1, 2, 2, // bottom row
+        ],
+    };
+    let png_bytes = encode_indexed_png_2d(&raw_img, 4, Some(&base_pal)).unwrap();
+    let (decoded_img, decoded_pal) = decode_indexed_png_2d(&png_bytes).unwrap();
+    assert_eq!(decoded_img, raw_img);
+    assert_eq!(decoded_pal.as_ref(), Some(&base_pal));
+
+    let row1_team_blue = Palette2d {
+        entries: vec![
+            [0, 0, 0, 0],
+            [48, 128, 248, 255],
+            [248, 204, 36, 255],
+            [44, 224, 116, 255],
+        ],
+    };
+    let row2_team_cyber = Palette2d {
+        entries: vec![
+            [0, 0, 0, 0],
+            [196, 48, 244, 255],
+            [36, 232, 244, 255],
+            [248, 248, 248, 255],
+        ],
+    };
+    let strip =
+        PaletteStrip2d::from_rows(&[base_pal.clone(), row1_team_blue, row2_team_cyber]).unwrap();
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: CLEAR,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let idx_handle = renderer
+        .register_index_texture(&mut gpu, "unit_r8", &decoded_img)
+        .unwrap();
+    let pal_handle = renderer
+        .register_palette_strip(&mut gpu, "unit_palettes", &strip)
+        .unwrap();
+
+    // 4 instances sharing (idx_handle, pal_handle) across 4 different palette_rows (0, 1, 2, 99->2)!
+    let mut sp_row0 = IndexedSprite2d::new(idx_handle, pal_handle, 0, [8.0, 16.0], [20.0, 12.0]);
+    sp_row0.stable_id = 1;
+    let mut sp_row1 = IndexedSprite2d::new(idx_handle, pal_handle, 1, [36.0, 16.0], [20.0, 12.0]);
+    sp_row1.stable_id = 2;
+    let mut sp_row2_flipped =
+        IndexedSprite2d::new(idx_handle, pal_handle, 2, [64.0, 16.0], [20.0, 12.0]);
+    sp_row2_flipped.flip_x = true;
+    sp_row2_flipped.stable_id = 3;
+    let mut sp_row_clamped =
+        IndexedSprite2d::new(idx_handle, pal_handle, 99, [92.0, 16.0], [20.0, 12.0]);
+    sp_row_clamped.stable_id = 4;
+
+    let cam = Camera2d {
+        center: [W as f32 * 0.5, H as f32 * 0.5],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let batch4 = [sp_row0, sp_row1, sp_row2_flipped, sp_row_clamped];
+    let (out_tex, stats) = renderer
+        .render_indexed(&mut gpu, &cam, &[], &batch4, None, None)
+        .unwrap();
+    assert_eq!(stats.indexed_sprite_count, 4);
+    assert_eq!(
+        stats.indexed_sprite_draw_calls, 1,
+        "4 indexed sprites sharing (R8Unorm, PaletteStrip2d) across 4 palette_rows must coalesce into 1 draw call"
+    );
+    let gpu_rgba = gpu.readback_rgba8(out_tex).unwrap();
+
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    // Row 0: both slot 1 (x=14) and slot 2 (x=24) are crimson [220, 44, 44, 255], slot 0 (x=9, y=17) is CLEAR!
+    assert_eq!(px_at(&gpu_rgba, 9, 17), CLEAR);
+    assert_eq!(px_at(&gpu_rgba, 14, 22), [220, 44, 44, 255]);
+    assert_eq!(px_at(&gpu_rgba, 24, 22), [220, 44, 44, 255]);
+    // Row 1: slot 1 (x=42) is blue [48, 128, 248, 255], while slot 2 (x=52) is gold [248, 204, 36, 255]!
+    assert_eq!(px_at(&gpu_rgba, 42, 22), [48, 128, 248, 255]);
+    assert_eq!(px_at(&gpu_rgba, 52, 22), [248, 204, 36, 255]);
+    // Row 2 flipped (`flip_x = true`): left side now samples slot 2 (cyan [36, 232, 244, 255])!
+    assert_eq!(px_at(&gpu_rgba, 68, 22), [36, 232, 244, 255]);
+    // Row 99 clamped -> row 2 unflipped: left side slot 1 is purple [196, 48, 244, 255]!
+    assert_eq!(px_at(&gpu_rgba, 98, 22), [196, 48, 244, 255]);
+
+    // Compare full frame against CPU reference `rasterize_indexed_sprites_2d` (including stencil mask ch 3):
+    let mask_sp = IndexedSprite2d::new(idx_handle, pal_handle, 1, [120.0, 16.0], [30.0, 18.0]);
+    let imask = IndexedSpriteMask2d::from_sprite(mask_sp, SpriteMask::new(3));
+    let mut masked_fill =
+        IndexedSprite2d::new(idx_handle, pal_handle, 2, [120.0, 16.0], [30.0, 18.0])
+            .with_mask_interaction(SpriteMaskInteraction::visible_inside(3));
+    masked_fill.uv_rect = [0.6, 0.33, 0.8, 0.66]; // solid slot 2 cyan fill clipped to `imask` non-zero slots!
+    masked_fill.stable_id = 5;
+    let all_indexed = [
+        sp_row0,
+        sp_row1,
+        sp_row2_flipped,
+        sp_row_clamped,
+        masked_fill,
+    ];
+    let (masked_tex, mstats) = renderer
+        .render_indexed_with_masks(&mut gpu, &cam, &[], &[imask], &[], &all_indexed, None, None)
+        .unwrap();
+    assert_eq!(mstats.mask_count, 1);
+    assert_eq!(mstats.active_mask_channels, 1 << 3);
+    let masked_gpu = gpu.readback_rgba8(masked_tex).unwrap();
+    // Top-left corner of mask_sp (121, 17) is slot 0 (alpha=0) -> stencil=0 -> CLEAR!
+    // Middle-left of mask_sp (122, 25) is slot 3 (alpha=255) -> stencil=1 -> cyan fill [36, 232, 244, 255]!
+    assert_eq!(px_at(&masked_gpu, 121, 17), CLEAR);
+    assert_eq!(px_at(&masked_gpu, 122, 25), [36, 232, 244, 255]);
+
+    let mut cpu_rgba = vec![0u8; (W * H * 4) as usize];
+    rasterize_indexed_sprites_2d(
+        &cam,
+        CLEAR,
+        &[imask],
+        &all_indexed,
+        |ih| (ih == idx_handle).then_some(&decoded_img),
+        |ph| (ph == pal_handle).then_some(&strip),
+        &mut cpu_rgba,
+        W,
+        H,
+    );
+    let total_px = (W * H) as usize;
+    let exact_px = (0..total_px)
+        .filter(|&p| {
+            let i = p * 4;
+            masked_gpu[i..i + 4] == cpu_rgba[i..i + 4]
+        })
+        .count();
+    assert_eq!(
+        exact_px, total_px,
+        "GPU R8Unorm indexed sprite + stencil mask pass must match CPU oracle 100% pixel-for-pixel"
+    );
+
+    // Live single-row palette cycling via `update_palette_row` + device-loss recovery survival!
+    renderer
+        .update_palette_row(
+            &mut gpu,
+            pal_handle,
+            0,
+            &[
+                [0, 0, 0, 0],
+                [252, 148, 24, 255],
+                [24, 224, 168, 255],
+                [255, 255, 255, 255],
+            ],
+        )
+        .unwrap();
+    let (cycled_tex, _) = renderer
+        .render_indexed(&mut gpu, &cam, &[], &batch4, None, None)
+        .unwrap();
+    let cycled_before_loss = gpu.readback_rgba8(cycled_tex).unwrap();
+    assert_eq!(px_at(&cycled_before_loss, 14, 22), [252, 148, 24, 255]);
+    assert_eq!(px_at(&cycled_before_loss, 24, 22), [24, 224, 168, 255]);
+
+    gpu.recreate_device_blocking().unwrap();
+    let (recovered_tex, _) = renderer
+        .render_indexed(&mut gpu, &cam, &[], &batch4, None, None)
+        .unwrap();
+    let cycled_after_loss = gpu.readback_rgba8(recovered_tex).unwrap();
+    assert_eq!(
+        cycled_before_loss, cycled_after_loss,
+        "R8Unorm + write_texture_region palette row update must survive device-loss recovery bit-identically"
+    );
+
+    renderer
+        .unregister_index_texture(&mut gpu, idx_handle)
+        .unwrap();
+    renderer
+        .unregister_palette_strip(&mut gpu, pal_handle)
+        .unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_sub_texel_margin_composite_upscaler_integer_shift_srgb_zoom_and_sharp_bilinear() {
+    use engine_gpu::{TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        ScalingMode2d, ViewportConfig2d, ViewportLayout2d, composite_upscale_cpu_2d,
+    };
+
+    const LOG_W: u32 = 32;
+    const LOG_H: u32 = 18;
+    const BAR: [u8; 4] = [14, 20, 32, 255];
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    // Allocate `(LOG_W + 2) x (LOG_H + 2) = 34 x 20` sub-texel margin scene target.
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: LOG_W + 2,
+            height: LOG_H + 2,
+            clear_rgba8: [24, 34, 52, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Crisp 4x4 checkerboard sprite texture + right-edge beacon inside the +1 margin border.
+    let mut checker = vec![0u8; 4 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let c = match (x + y) % 3 {
+                0 => [236, 64, 52, 255],
+                1 => [48, 212, 116, 255],
+                _ => [244, 198, 42, 255],
+            };
+            let i = (y * 4 + x) * 4;
+            checker[i..i + 4].copy_from_slice(&c);
+        }
+    }
+    let checker_tex = renderer
+        .register_rgba8_texture(&mut gpu, "subtexel_checker", 4, 4, &checker)
+        .unwrap();
+    let sprites = [
+        Sprite2d::new(checker_tex, [4.0, 3.0], [12.0, 12.0]),
+        Sprite2d::new(checker_tex, [20.0, 5.0], [13.0, 10.0]),
+    ];
+
+    // 1. Integer 3x Letterbox (`104x64` output -> `96x54` aperture at `[4, 5]`):
+    //    Verify 0-byte exact parity against `composite_upscale_cpu_2d` across fractional camera
+    //    shifts on BOTH `Rgba8Unorm` AND `Rgba8UnormSrgb`!
+    let lb_cfg = ViewportConfig2d {
+        internal_size_px: [LOG_W, LOG_H],
+        scaling_mode: ScalingMode2d::Letterbox { bar_rgba8: BAR },
+        ..ViewportConfig2d::default()
+    };
+    let lb_layout = ViewportLayout2d::compute(&lb_cfg, [104, 64]);
+    assert_eq!(lb_layout.scale, 3);
+    assert_eq!(lb_layout.dst_origin_px, [4, 5]);
+    assert_eq!(lb_layout.dst_size_px, [96, 54]);
+
+    let dst_unorm = gpu
+        .create_texture(&TextureDesc {
+            label: "composite_dst_unorm".to_owned(),
+            width: 104,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let dst_srgb = gpu
+        .create_texture(&TextureDesc {
+            label: "composite_dst_srgb".to_owned(),
+            width: 104,
+            height: 64,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let mut frame_zero = Vec::new();
+    let mut frame_shifted = Vec::new();
+    for (step_idx, center) in [[16.0_f32, 9.0], [16.36, 9.34], [16.72, 9.68]]
+        .into_iter()
+        .enumerate()
+    {
+        let cam = Camera2d {
+            center,
+            viewport_px: [LOG_W, LOG_H],
+            snap_to_texels: true,
+        };
+        let (scene_tex, frac, _) = renderer
+            .render_sub_texel_margin(&mut gpu, &cam, &[], &sprites, &[], None, None)
+            .unwrap();
+        let scene_rgba = gpu.readback_rgba8(scene_tex).unwrap();
+        let mut expected = vec![0u8; 104 * 64 * 4];
+        composite_upscale_cpu_2d(
+            &scene_rgba,
+            [LOG_W + 2, LOG_H + 2],
+            &lb_layout,
+            frac,
+            &mut expected,
+        );
+
+        renderer
+            .composite_upscale_to_texture(
+                &mut gpu,
+                scene_tex,
+                dst_unorm,
+                TextureFormat::Rgba8Unorm,
+                &lb_layout,
+                frac,
+            )
+            .unwrap();
+        let got_unorm = gpu.readback_rgba8(dst_unorm).unwrap();
+        assert_eq!(
+            got_unorm, expected,
+            "integer 3x Rgba8Unorm composite must match CPU oracle byte-for-byte at center={center:?}"
+        );
+
+        renderer
+            .composite_upscale_to_texture(
+                &mut gpu,
+                scene_tex,
+                dst_srgb,
+                TextureFormat::Rgba8UnormSrgb,
+                &lb_layout,
+                frac,
+            )
+            .unwrap();
+        let got_srgb = gpu.readback_rgba8(dst_srgb).unwrap();
+        let max_srgb_diff = got_srgb
+            .iter()
+            .zip(expected.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_srgb_diff <= 1,
+            "integer 3x Rgba8UnormSrgb pre-linearization roundtrip max_diff={max_srgb_diff} > 1"
+        );
+        if step_idx == 0 {
+            frame_zero = got_unorm;
+        } else if step_idx == 1 {
+            frame_shifted = got_unorm;
+        }
+    }
+    assert_ne!(
+        frame_zero, frame_shifted,
+        "0.36-texel camera motion at 3x scale must shift composite output by 1 physical pixel"
+    );
+    // Letterbox top-left bar pixel `[1, 1]` stays exact BAR color!
+    assert_eq!(&frame_shifted[0..4], &BAR);
+
+    // 2. Integer zoom step (`zoom_steps = 1` -> 4x scale scissored to unzoomed `[4, 5, 96, 54]`):
+    let zoom_layout = ViewportLayout2d::compute(
+        &ViewportConfig2d {
+            zoom_steps: 1,
+            ..lb_cfg
+        },
+        [104, 64],
+    );
+    assert_eq!(zoom_layout.scale, 4);
+    assert_eq!(zoom_layout.scissor_rect_px, Some([4, 5, 96, 54]));
+    let [zw, zh] = zoom_layout.scene_target_size_px();
+    renderer.resize(&mut gpu, zw, zh).unwrap();
+    let zcam = Camera2d {
+        center: [16.25, 9.5],
+        viewport_px: zoom_layout.logical_size_px,
+        snap_to_texels: true,
+    };
+    let (zscene, zfrac, _) = renderer
+        .render_sub_texel_margin(&mut gpu, &zcam, &[], &sprites, &[], None, None)
+        .unwrap();
+    let zscene_rgba = gpu.readback_rgba8(zscene).unwrap();
+    let mut zexpected = vec![0u8; 104 * 64 * 4];
+    composite_upscale_cpu_2d(&zscene_rgba, [zw, zh], &zoom_layout, zfrac, &mut zexpected);
+    renderer
+        .composite_upscale_to_texture(
+            &mut gpu,
+            zscene,
+            dst_unorm,
+            TextureFormat::Rgba8Unorm,
+            &zoom_layout,
+            zfrac,
+        )
+        .unwrap();
+    let zgot = gpu.readback_rgba8(dst_unorm).unwrap();
+    assert_eq!(
+        zgot, zexpected,
+        "zoomed 4x composite with unzoomed aperture scissor must match CPU oracle byte-for-byte"
+    );
+
+    // 3. Fractional 1.5x 4-tap sharp-bilinear fallback (`48x31` output -> `48x27` aperture) + recovery:
+    renderer.resize(&mut gpu, LOG_W + 2, LOG_H + 2).unwrap();
+    let frac_layout = ViewportLayout2d::compute(
+        &ViewportConfig2d {
+            sharp_upscale_below_scale: Some(2),
+            ..lb_cfg
+        },
+        [48, 31],
+    );
+    assert!(frac_layout.is_fractional_upscale());
+    let dst_frac = gpu
+        .create_texture(&TextureDesc {
+            label: "composite_dst_frac".to_owned(),
+            width: 48,
+            height: 31,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let fcam = Camera2d {
+        center: [16.4, 9.3],
+        viewport_px: [LOG_W, LOG_H],
+        snap_to_texels: true,
+    };
+    let (fscene, ffrac, _) = renderer
+        .render_sub_texel_margin(&mut gpu, &fcam, &[], &sprites, &[], None, None)
+        .unwrap();
+    let fscene_rgba = gpu.readback_rgba8(fscene).unwrap();
+    let mut fexpected = vec![0u8; 48 * 31 * 4];
+    composite_upscale_cpu_2d(
+        &fscene_rgba,
+        [LOG_W + 2, LOG_H + 2],
+        &frac_layout,
+        ffrac,
+        &mut fexpected,
+    );
+    renderer
+        .composite_upscale_to_texture(
+            &mut gpu,
+            fscene,
+            dst_frac,
+            TextureFormat::Rgba8Unorm,
+            &frac_layout,
+            ffrac,
+        )
+        .unwrap();
+    let fgot = gpu.readback_rgba8(dst_frac).unwrap();
+    let max_frac_diff = fgot
+        .iter()
+        .zip(fexpected.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_frac_diff <= 2,
+        "fractional 1.5x 4-tap sharp-bilinear GPU vs CPU max_diff={max_frac_diff} > 2"
+    );
+
+    gpu.recreate_device_blocking().unwrap();
+    let (fscene_after, ffrac_after, _) = renderer
+        .render_sub_texel_margin(&mut gpu, &fcam, &[], &sprites, &[], None, None)
+        .unwrap();
+    renderer
+        .composite_upscale_to_texture(
+            &mut gpu,
+            fscene_after,
+            dst_frac,
+            TextureFormat::Rgba8Unorm,
+            &frac_layout,
+            ffrac_after,
+        )
+        .unwrap();
+    let fgot_after = gpu.readback_rgba8(dst_frac).unwrap();
+    assert_eq!(
+        fgot, fgot_after,
+        "CompositeUpscaler2d cached pipelines must survive device-loss recovery bit-identically"
+    );
+
+    gpu.destroy_texture(dst_frac).unwrap();
+    gpu.destroy_texture(dst_srgb).unwrap();
+    gpu.destroy_texture(dst_unorm).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}
