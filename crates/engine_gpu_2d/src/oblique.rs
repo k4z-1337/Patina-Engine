@@ -1300,10 +1300,21 @@ pub(crate) fn expand_oblique_meshes_2d(
             if n[1] + n[2] < 0.0 {
                 n = [-n[0], -n[1], -n[2]];
             }
-            let cutoff = m.alpha_cutoff;
-            for (sv, w) in [(v0, w0), (v1, w1), (v2, w2)] {
-                #[allow(clippy::cast_possible_truncation)]
-                let xyh_rel = [(w[0] - ox) as f32, (w[1] - oy) as f32, w[2] as f32];
+            let cutoff = if m.alpha_cutoff.is_finite() {
+                m.alpha_cutoff.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let rels = [
+                [(w0[0] - ox) as f32, (w0[1] - oy) as f32, w0[2] as f32],
+                [(w1[0] - ox) as f32, (w1[1] - oy) as f32, w1[2] as f32],
+                [(w2[0] - ox) as f32, (w2[1] - oy) as f32, w2[2] as f32],
+            ];
+            if !rels.iter().all(|r| r.iter().all(|c| c.is_finite())) {
+                continue;
+            }
+            for (sv, xyh_rel) in [(v0, rels[0]), (v1, rels[1]), (v2, rels[2])] {
                 out_verts.push(GpuObliqueVertex2d {
                     xyh: xyh_rel,
                     uv: sv.uv,
@@ -1352,7 +1363,7 @@ pub(crate) struct Oblique2dResources {
     pub sprite_cam_bgl: BindGroupLayoutHandle,
     pub sprite_cam_bg: BindGroupHandle,
     pub sprite_shader: ShaderHandle,
-    pub sprite_pipes: [RenderPipelineHandle; 3], // Opaque, AlphaBlend, Additive
+    pub sprite_pipes: [RenderPipelineHandle; 4], // Opaque, AlphaBlend, Additive, PremultipliedAlpha
     pub sprite_ring: DynamicBufferRing,
     pub tex_bgs: BTreeMap<u32, BindGroupHandle>,
 }
@@ -1587,6 +1598,7 @@ impl Oblique2dResources {
         let mut opt_sp_opaque = None;
         let mut opt_sp_alpha = None;
         let mut opt_sp_add = None;
+        let mut opt_sp_premul = None;
 
         let sp_res: Result<DynamicBufferRing, GpuError> = (|| {
             let sprite_cam_ubo = gpu.create_buffer(&BufferDesc {
@@ -1732,6 +1744,11 @@ impl Oblique2dResources {
                 "renderer2d_oblique_sprite_add",
                 BlendMode::Additive,
             )?);
+            opt_sp_premul = Some(make_sp_pipe(
+                gpu,
+                "renderer2d_oblique_sprite_premul",
+                BlendMode::PremultipliedAlpha,
+            )?);
 
             DynamicBufferRing::new(
                 gpu,
@@ -1747,7 +1764,7 @@ impl Oblique2dResources {
         let sprite_ring = match sp_res {
             Ok(r) => r,
             Err(e) => {
-                for p in [opt_sp_add, opt_sp_alpha, opt_sp_opaque]
+                for p in [opt_sp_premul, opt_sp_add, opt_sp_alpha, opt_sp_opaque]
                     .into_iter()
                     .flatten()
                 {
@@ -1802,6 +1819,7 @@ impl Oblique2dResources {
                 opt_sp_opaque.expect("created"),
                 opt_sp_alpha.expect("created"),
                 opt_sp_add.expect("created"),
+                opt_sp_premul.expect("created"),
             ],
             sprite_ring,
             tex_bgs: BTreeMap::new(),
@@ -1993,6 +2011,16 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
                 (db + src[2] * src[3]).min(1.0),
                 (da + src[3]).min(1.0),
             ),
+            BlendMode::PremultipliedAlpha => {
+                let sa = src[3].clamp(0.0, 1.0);
+                let inv = 1.0 - sa;
+                (
+                    (src[0] + dr * inv).min(1.0),
+                    (src[1] + dg * inv).min(1.0),
+                    (src[2] + db * inv).min(1.0),
+                    (sa + da * inv).min(1.0),
+                )
+            }
             _ => {
                 let sa = src[3].clamp(0.0, 1.0);
                 (

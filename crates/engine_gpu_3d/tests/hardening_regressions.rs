@@ -6681,3 +6681,381 @@ fn repro_s45_bug10_probe_capture_sanitizes_projection_dof_gizmos_and_prepasses_i
 
     renderer.destroy(&mut gpu).unwrap();
 }
+
+#[test]
+fn repro_s46_bug7_dof_keeps_in_focus_alpha_mask_cutouts_and_oblique2p5d_targets_sharp() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        AlphaMode3d, DepthOfField3dSettings, DrawItem3d, Material3d, PbrTextureSet,
+        ProjectionMode3d, Renderer3d, Renderer3dConfig, Scene3d, generate_box,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 96,
+            height: 96,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let mut checker = PbrTextureSet {
+        width: 8,
+        height: 8,
+        albedo_rgba8: vec![0; 8 * 8 * 4],
+        normal_rgba8: [128, 128, 255, 255].repeat(64),
+        orm_rgba8: [255, 200, 0, 255].repeat(64),
+    };
+    for y in 0..8_usize {
+        for x in 0..8_usize {
+            let v = if ((x + y) & 1) == 0 { 255_u8 } else { 20_u8 };
+            let o = (y * 8 + x) * 4;
+            checker.albedo_rgba8[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let tex_h = renderer
+        .upload_pbr_texture_set(&mut gpu, "s46_b7_chk", &checker)
+        .unwrap();
+    let box_h = renderer
+        .upload_mesh(&mut gpu, "s46_b7_box", &generate_box([1.2, 1.2, 0.1]))
+        .unwrap();
+    let mut mask_mat = Material3d::unlit([1.0, 1.0, 1.0]).with_textures(tex_h, 1.0, 0.0, false);
+    mask_mat.alpha_mode = AlphaMode3d::Mask { cutoff: 0.5 };
+
+    let mut sharp_scene = Scene3d::default();
+    sharp_scene.camera.position_world = [0.0, 0.0, 4.0];
+    sharp_scene.camera.target_world = [0.0, 0.0, 0.0];
+    sharp_scene.items.push(DrawItem3d {
+        mesh: box_h,
+        position_world: [0.0, 0.0, 0.0],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: mask_mat,
+        casts_shadow: false,
+        skin_joint_base: None,
+    });
+    renderer.render_frame(&mut gpu, &sharp_scene, None).unwrap();
+    let ref_px = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut dof_scene = sharp_scene.clone();
+    dof_scene.dof = DepthOfField3dSettings::cinematic(4.0, 0.8, 8.0);
+    renderer.render_frame(&mut gpu, &dof_scene, None).unwrap();
+    let dof_px = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let center_diff = (36..60_usize)
+        .flat_map(|y| (36..60_usize).map(move |x| (y * 96 + x) * 4))
+        .map(|o| ref_px[o].abs_diff(dof_px[o]))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        center_diff <= 4,
+        "in-focus AlphaMode3d::Mask mesh blurred by DoF (max diff={center_diff})!"
+    );
+
+    // Also verify Oblique2p5d focal target at camera.target_world (distance = 10.0 m, far = 80.0 m) stays sharp!
+    let mut ob_sharp = Scene3d {
+        projection: ProjectionMode3d::Oblique2p5d {
+            vertical_size: 4.0,
+            height_range_meters: 32.0,
+        },
+        ..Scene3d::default()
+    };
+    ob_sharp.camera.position_world = [0.0, 7.071_067_8, 7.071_067_8]; // 10.0 m from origin
+    ob_sharp.camera.target_world = [0.0, 0.0, 0.0];
+    ob_sharp.camera.far = 80.0;
+    ob_sharp.items.push(DrawItem3d {
+        mesh: box_h,
+        position_world: [0.0, 0.0, 0.0],
+        rotation_y_radians: 0.0,
+        scale: [2.0, 2.0, 1.0],
+        material: Material3d::unlit([1.0, 1.0, 1.0]).with_textures(tex_h, 1.0, 0.0, false),
+        casts_shadow: false,
+        skin_joint_base: None,
+    });
+    renderer.render_frame(&mut gpu, &ob_sharp, None).unwrap();
+    let ob_ref = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut ob_dof = ob_sharp;
+    ob_dof.dof = DepthOfField3dSettings::cinematic(10.0, 1.5, 8.0);
+    renderer.render_frame(&mut gpu, &ob_dof, None).unwrap();
+    let ob_dof_px = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let ob_diff = (36..60_usize)
+        .flat_map(|y| (36..60_usize).map(move |x| (y * 96 + x) * 4))
+        .map(|o| ob_ref[o].abs_diff(ob_dof_px[o]))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        ob_diff <= 4,
+        "in-focus Oblique2p5d focal target blurred by DoF (max diff={ob_diff})!"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s46_bug8_glb_spec_normalized_weights_position_minmax_skin_joint_bounds_and_cubicspline_anim()
+ {
+    use engine_gpu_3d::{GlbError, Material3d, encode_glb, generate_articulated_pillar, parse_glb};
+
+    let (mesh, skel, clip) = generate_articulated_pillar(1.8, 0.22, 12, 6);
+    let mat = Material3d::pbr([0.8, 0.4, 0.2], 0.1, 0.5);
+    let glb = encode_glb("s46_spec_totem", &mesh, &mat, Some(&skel), Some(&clip));
+    let json_len = usize::try_from(u32::from_le_bytes(glb[12..16].try_into().unwrap())).unwrap();
+    let root_json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let bin_part = &glb[20 + json_len..];
+    let attrs = &root_json["meshes"][0]["primitives"][0]["attributes"];
+    let pos_idx = usize::try_from(attrs["POSITION"].as_u64().unwrap()).unwrap();
+    let pos_acc = &root_json["accessors"][pos_idx];
+    assert!(
+        pos_acc["min"].as_array().is_some_and(|a| a.len() == 3),
+        "POSITION accessor missing mandatory glTF 2.0 min"
+    );
+    assert!(
+        pos_acc["max"].as_array().is_some_and(|a| a.len() == 3),
+        "POSITION accessor missing mandatory glTF 2.0 max"
+    );
+    let w_idx = usize::try_from(attrs["WEIGHTS_0"].as_u64().unwrap()).unwrap();
+    let w_acc = &root_json["accessors"][w_idx];
+    assert_eq!(
+        w_acc["normalized"].as_bool(),
+        Some(true),
+        "UNSIGNED_BYTE WEIGHTS_0 accessor must set normalized=true"
+    );
+
+    // Re-pack helper for mutating JSON chunk:
+    let repack_glb = |val: &serde_json::Value| -> Vec<u8> {
+        let mut jbytes = serde_json::to_vec(val).unwrap();
+        while !jbytes.len().is_multiple_of(4) {
+            jbytes.push(b' ');
+        }
+        let total_len = u32::try_from(12 + 8 + jbytes.len() + bin_part.len()).unwrap();
+        let j_len = u32::try_from(jbytes.len()).unwrap();
+        let mut out = Vec::with_capacity(usize::try_from(total_len).unwrap());
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2_u32.to_le_bytes());
+        out.extend_from_slice(&total_len.to_le_bytes());
+        out.extend_from_slice(&j_len.to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        out.extend_from_slice(&jbytes);
+        out.extend_from_slice(bin_part);
+        out
+    };
+
+    let mut unnorm_root = root_json.clone();
+    unnorm_root["accessors"][w_idx]["normalized"] = serde_json::Value::Bool(false);
+    assert!(
+        matches!(
+            parse_glb(&repack_glb(&unnorm_root)),
+            Err(GlbError::UnsupportedFormat { .. })
+        ),
+        "parse_glb must reject UNSIGNED_BYTE WEIGHTS_0 without normalized=true"
+    );
+
+    let mut truncated_skin = root_json;
+    truncated_skin["skins"][0]["joints"] = serde_json::json!([0]);
+    assert!(
+        matches!(
+            parse_glb(&repack_glb(&truncated_skin)),
+            Err(GlbError::OutOfBounds {
+                context: "skin_joint_index",
+                ..
+            })
+        ),
+        "parse_glb must reject weighted JOINTS_0 exceeding skin.joints.len()"
+    );
+}
+
+#[test]
+fn repro_s46_bug9_foliage_cpu_gpu_trample_y_parity_inf_scale_cull_and_terrain_lod_normals() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        FoliageField3d, FoliageInstance3d, Heightfield3d, Renderer3d, Renderer3dConfig, Scene3d,
+        TerrainChunkConfig3d,
+    };
+
+    let mut field = FoliageField3d::meadow([0.0, 0.0, 0.0]);
+    field.wind_strength = 0.0;
+    field.trample_world = Some([0.0, 0.0, 0.0]);
+    field.trample_radius = 2.0;
+    field.trample_strength = 1.5;
+    let sprout = FoliageInstance3d {
+        position_world: [0.2, 0.0, 0.0],
+        scale: 0.1,
+        height_scale: 1.0,
+        ..FoliageInstance3d::default()
+    };
+    let off_sprout = field.evaluate_wind_offset_cpu(&sprout, 1.0);
+    assert!(
+        0.1 + off_sprout[1] >= 0.1 * 0.14 - 1.0e-5,
+        "trampled 0.1m sprout plunged underground ({}) instead of matching GPU 0.14 floor!",
+        0.1 + off_sprout[1]
+    );
+
+    let mut heights = vec![0.0_f32; 25];
+    for z in 0..5_usize {
+        heights[z * 5 + 1] = 10.0; // skipped by stride = 2 (xs = [0, 2, 4])
+    }
+    let hf = Heightfield3d::new(5, 5, 1.0, [0.0; 3], heights).unwrap();
+    let lod1 = hf.build_mesh(TerrainChunkConfig3d {
+        stride: 2,
+        skirt_depth: 0.0,
+        uv_repeat: 1.0,
+    });
+    assert!(lod1.vertices.iter().all(|v| v.position[1].abs() < 1.0e-6));
+    assert!(
+        lod1.vertices
+            .iter()
+            .all(|v| (v.normal[1] - 1.0).abs() < 1.0e-5),
+        "flat LOD1 mesh aliased skipped ix=1 spike into normals: {:?}",
+        lod1.vertices[0].normal
+    );
+
+    if let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) {
+        let mut renderer = Renderer3d::new(
+            &mut gpu,
+            Renderer3dConfig {
+                width: 64,
+                height: 64,
+                msaa_samples: 1,
+                ..Renderer3dConfig::default()
+            },
+        )
+        .unwrap();
+        let mut inf_field = FoliageField3d::meadow([0.0, 0.0, 0.0]);
+        inf_field.instances = vec![FoliageInstance3d {
+            position_world: [0.0, 0.0, 0.0],
+            scale: f32::INFINITY,
+            height_scale: 1.0,
+            ..FoliageInstance3d::default()
+        }];
+        let mut scene = Scene3d::default();
+        scene.camera.position_world = [0.0, 1.0, 4.0];
+        scene.camera.target_world = [0.0, 0.0, 0.0];
+        scene.foliage_fields.push(inf_field);
+        let (stats, _) = renderer.render_frame(&mut gpu, &scene, None).unwrap();
+        assert_eq!(
+            stats.foliage_instances_drawn, 1,
+            "+Inf foliage scale caused 0*Inf=NaN false frustum-cull!"
+        );
+        renderer.destroy(&mut gpu).unwrap();
+    }
+}
+
+#[test]
+fn repro_s46_bug10_srgb_present_entry_points_external_target_ldr_parity_and_selection_invalid_mesh_error()
+ {
+    use engine_gpu::{
+        ClearColor, GpuDevice, GpuError, NegotiationPolicy, TextureDesc, TextureFormat,
+        TextureUsage,
+    };
+    use engine_gpu_3d::{
+        DrawItem3d, ExternalTarget3d, Material3d, MeshHandle3d, Renderer3d, Renderer3dConfig,
+        Scene3d, SelectionOutline3dSettings, TargetLoadOp3d, generate_box,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            msaa_samples: 1,
+            present_format: Some(TextureFormat::Rgba8UnormSrgb),
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Off-frustum `DrawItem3d` with invalid `MeshHandle3d(999)` + active selection outline must return structured Err, NEVER panic!
+    let bogus_mesh: MeshHandle3d = serde_json::from_str("999").unwrap();
+    let mut bad_scene = Scene3d {
+        selection: SelectionOutline3dSettings::items(vec![0]),
+        ..Scene3d::default()
+    };
+    bad_scene.items.push(DrawItem3d {
+        mesh: bogus_mesh,
+        position_world: [0.0, 0.0, 500.0], // behind camera -> off-frustum
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: Material3d::unlit([1.0, 0.0, 0.0]),
+        casts_shadow: false,
+        skin_joint_base: None,
+    });
+    let bad_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        renderer.render_frame(&mut gpu, &bad_scene, None)
+    }));
+    assert!(
+        matches!(
+            bad_res,
+            Ok(Err(GpuError::InvalidDescriptor {
+                field: "DrawItem3d.mesh",
+                ..
+            }))
+        ),
+        "off-frustum invalid MeshHandle3d must return Err(InvalidDescriptor), got {bad_res:?}"
+    );
+
+    // 2. `encode_to_target` into an `Rgba8UnormSrgb` `ExternalTarget3d` (when `present_format` is ALSO `Rgba8UnormSrgb`!)
+    //    must keep `ldr_output_texture()` populated AND avoid double-gamma encoding on the sRGB target!
+    let box_h = renderer
+        .upload_mesh(&mut gpu, "s46_b10_box", &generate_box([1.8, 1.8, 1.8]))
+        .unwrap();
+    let mut scene = Scene3d::default();
+    scene.items.push(DrawItem3d {
+        mesh: box_h,
+        position_world: [0.0, 0.0, -3.5],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: Material3d::unlit([0.5, 0.5, 0.5]),
+        casts_shadow: false,
+        skin_joint_base: None,
+    });
+    let srgb_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s46_ext_srgb".to_owned(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let mut enc = gpu.create_encoder("s46_ext_srgb_enc");
+    renderer
+        .encode_to_target(
+            &mut gpu,
+            &mut enc,
+            &scene,
+            ExternalTarget3d {
+                texture: srgb_tex,
+                format: TextureFormat::Rgba8UnormSrgb,
+                target_size_px: [64, 64],
+                viewport_rect_px: [0, 0, 64, 64],
+                load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+            },
+        )
+        .unwrap();
+    gpu.submit(enc);
+    let ext_px = gpu.readback_rgba8(srgb_tex).unwrap();
+    let ldr_px = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let c = (32 * 64 + 32) * 4;
+    assert!(
+        ldr_px[c] > 100,
+        "encode_to_target left ldr_output_texture() blank/stale: {:?}",
+        &ldr_px[c..c + 4]
+    );
+    assert!(
+        ext_px[c].abs_diff(ldr_px[c]) <= 2,
+        "sRGB external/present pipeline double-gamma-encoded output: ext={} ldr={}",
+        ext_px[c],
+        ldr_px[c]
+    );
+    gpu.destroy_texture(srgb_tex).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+}

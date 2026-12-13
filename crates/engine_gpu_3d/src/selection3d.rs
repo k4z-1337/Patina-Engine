@@ -773,8 +773,7 @@ fn sel_encode_output(srgb_rgba: vec4<f32>) -> vec4<f32> {
     return srgb_rgba;
 }
 
-@fragment
-fn fs_selection_outline(in: SelVsOut) -> @location(0) vec4<f32> {
+fn eval_selection_outline_srgb(in: SelVsOut) -> vec4<f32> {
     let base = textureSampleLevel(ldr_tex, nearest_samp, in.uv, 0.0);
     let center_sel = is_selected_at(in.uv);
     let step = sel_u.inv_wh_width_pad.xy * sel_u.inv_wh_width_pad.z;
@@ -793,14 +792,30 @@ fn fs_selection_outline(in: SelVsOut) -> @location(0) vec4<f32> {
     if (center_sel < 0.5 && any_neighbor > 0.5) {
         let out_a = clamp(sel_u.outline_color.a, 0.0, 1.0);
         let rgb = mix(base.rgb, sel_u.outline_color.rgb, out_a);
-        return sel_encode_output(vec4<f32>(rgb, base.a));
+        return vec4<f32>(rgb, base.a);
     }
     if (center_sel > 0.5 && sel_u.fill_tint.a > 0.001) {
         let tint_a = clamp(sel_u.fill_tint.a, 0.0, 1.0);
         let rgb = mix(base.rgb, sel_u.fill_tint.rgb, tint_a);
-        return sel_encode_output(vec4<f32>(rgb, base.a));
+        return vec4<f32>(rgb, base.a);
     }
-    return sel_encode_output(base);
+    return base;
+}
+
+@fragment
+fn fs_selection_outline(in: SelVsOut) -> @location(0) vec4<f32> {
+    return sel_encode_output(eval_selection_outline_srgb(in));
+}
+
+@fragment
+fn fs_selection_outline_srgb_target(in: SelVsOut) -> @location(0) vec4<f32> {
+    let srgb_rgba = eval_selection_outline_srgb(in);
+    return vec4<f32>(
+        sel_srgb_to_linear_channel(srgb_rgba.r),
+        sel_srgb_to_linear_channel(srgb_rgba.g),
+        sel_srgb_to_linear_channel(srgb_rgba.b),
+        srgb_rgba.a,
+    );
 }
 "#;
 

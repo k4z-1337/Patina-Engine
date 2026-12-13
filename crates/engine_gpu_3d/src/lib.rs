@@ -120,8 +120,8 @@ pub use destruction_fx3d::{
     cosmetic_fx_golden_digest, decode_fx_journal_pdj1, encode_fx_journal_pdj1,
 };
 pub use dof_fxaa::{
-    DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,
-    FxaaUniform3d,
+    DOF_BOKEH_3D_WGSL, DOF_PREPASS_3D_WGSL, DOF_PREPASS_BINDING_ARRAY_3D_WGSL,
+    DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings, FxaaUniform3d,
 };
 pub use fog3d::{
     HeightFogEvalParams3d, HeightFogSample3d, HeightFogSettings3d,

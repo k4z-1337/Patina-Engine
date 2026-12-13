@@ -732,6 +732,33 @@ mod wasm_entry {
             {
                 return Err("Slice 45 wasm32 zip bundle invariant failed".to_owned());
             }
+
+            // Slice 46 (`AsyncTimestampRing`, `GpuDiagnosticsSnapshot`, `FrameBudgetPolicy`, HUD panel rasterizer on wasm32):
+            let mut ts_ring = engine_gpu::AsyncTimestampRing::new(2);
+            let ts_enc = gpu.create_encoder("browser_s46_ts_enc");
+            let _ = ts_ring
+                .submit_timed_async(&gpu, 1, ts_enc)
+                .map_err(|e| format!("submit_timed_async: {e}"))?;
+            let _ = ts_ring
+                .poll_completed(&gpu)
+                .map_err(|e| format!("poll_completed: {e}"))?;
+            ts_ring.destroy();
+            let mut prof = engine_gpu::RollingFrameProfiler::new(60);
+            prof.record_frame_ns(8_500_000, engine_gpu::TimingSource::CpuOnly);
+            let snap =
+                prof.snapshot_diagnostics(&gpu, Vec::new(), Vec::new(), stats.total_draw_calls());
+            let hud_panel = engine_gpu::diagnostics_hud_panel_rgba8(
+                &snap,
+                &prof.history_ns(),
+                &engine_gpu::FrameBudgetPolicy::webgpu_60hz(),
+                &engine_gpu::HudOverlaySpec::default(),
+            );
+            if hud_panel.width != engine_gpu::DIAGNOSTICS_HUD_BASE_WIDTH_PX
+                || hud_panel.height != engine_gpu::DIAGNOSTICS_HUD_BASE_HEIGHT_PX
+                || snap.memory.total_live_vram_bytes() == 0
+            {
+                return Err("Slice 46 wasm32 diagnostics snapshot/HUD check failed".to_owned());
+            }
         }
         let _ = canvas.set_attribute("data-patina-3d-bridge", "verified");
 

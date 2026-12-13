@@ -589,9 +589,12 @@ impl FoliageField3d {
                     (1.0, 0.0)
                 };
                 let clean_s = clean(inst.scale, 0.05, 64.0, 1.0);
+                let clean_hs = clean(inst.height_scale, 0.05, 64.0, 1.0);
+                let base_y = t * clean_s * clean_hs;
+                let y_after = (base_y + oy) * (1.0 - push * 0.72).max(0.14);
                 ox += nx * push * 0.85 * clean_s;
                 oz += nz * push * 0.85 * clean_s;
-                oy -= push * 0.65;
+                oy = y_after - base_y;
             }
         }
         [ox, oy, oz]
@@ -952,7 +955,14 @@ fn fs_foliage(in: FolVsOut, @builtin(front_facing) is_front: bool) -> @location(
     let base_n = normalize(in.world_normal);
     let n = select(-base_n, base_n, is_front);
     let sun_dir = normalize(frame.sun_dir_intensity.xyz);
-    let view_dir = normalize(-in.rel_world);
+    var view_dir: vec3<f32>;
+    if (frame.debug_params.y < 0.5) {
+        view_dir = normalize(-in.rel_world);
+    } else if (frame.debug_params.y < 1.5) {
+        view_dir = normalize(vec3<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z));
+    } else {
+        view_dir = normalize(vec3<f32>(frame.debug_params.z, 1.0, frame.debug_params.w));
+    }
     let view_d = max(-in.view_pos.z, 0.0);
 
     let shadow = fol_sample_csm(in.rel_world, view_d);

@@ -19515,3 +19515,245 @@ fn proof_s45_adr0011_2d_100km_forward_projection_pin_annotate_diff_and_zip_bundl
     look_passes.destroy(&mut gpu).unwrap();
     assert_eq!(gpu.resource_stats(), baseline);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn proof_s46_diagnostics_hud_overlay2d_and_clean_capture_parity() {
+    use engine_gpu::{
+        ClearColor, FrameBudgetPolicy, HudOverlaySpec, RollingFrameProfiler, TextureDesc,
+        TextureFormat, TextureUsage, TimingSource, evaluate_frame_budget,
+        render_diagnostics_hud_rgba8,
+    };
+    use engine_gpu_2d::{
+        CaptureMode2d, DiagnosticsHudOverlay2d, ExtractedLighting2d, LitSpriteInput2d, LookFrame2d,
+        LookFramePhases2d, LookPasses2d, LookSettings2d, RenderPhase2d, ScalingMode2d,
+        SceneCache2d, ViewportConfig2d, ViewportLayout2d,
+    };
+
+    DiagnosticsHudOverlay2d::validate_webgl2_contract()
+        .expect("DIAGNOSTICS_HUD_2D_WGSL must pass ShaderTier::WebGl2Compat (#version 300 es)");
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let baseline = gpu.resource_stats();
+    assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
+
+    let layout = ViewportLayout2d::compute(
+        &ViewportConfig2d {
+            internal_size_px: [240, 135],
+            scaling_mode: ScalingMode2d::Letterbox {
+                bar_rgba8: [0, 0, 0, 255],
+            },
+            scene_density: 1,
+            ..ViewportConfig2d::default()
+        },
+        [240, 135],
+    );
+
+    let mut scene_cache = SceneCache2d::new();
+    let mut look_passes = LookPasses2d::new();
+    let st = scene_cache
+        .acquire(
+            &mut gpu,
+            layout.scene_target_size_px(),
+            layout.scene_target_size_px(),
+            false,
+            false,
+        )
+        .unwrap();
+    let out_rt =
+        LookPasses2d::create_offscreen_output_target(&mut gpu, layout.surface_size_px, false)
+            .unwrap();
+    let hero_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s46_2d_hero".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(hero_tex, &[68, 172, 236, 255].repeat(16 * 16))
+        .unwrap();
+    assert!(gpu.memory_stats().live_texture_bytes > 0);
+
+    let mut profiler = RollingFrameProfiler::new(60);
+    for i in 1..=60_u64 {
+        let frame_ns = if i % 30 == 0 {
+            19_200_000 // intentional p99 budget spike (2/60 frames = 3.3%, so p95 stays ~10.8ms)
+        } else {
+            8_400_000 + (i % 5) * 600_000
+        };
+        profiler.record_frame_ns(frame_ns, TimingSource::GpuTimestamp);
+    }
+    let history = profiler.history_ns();
+    assert_eq!(history.len(), 60);
+    let budget = FrameBudgetPolicy::desktop_60hz();
+    let snap = profiler.snapshot_diagnostics(&gpu, Vec::new(), Vec::new(), 24);
+    let rep = evaluate_frame_budget(&snap, &budget);
+    assert!(
+        rep.within_budget,
+        "p95 is ~10.8ms <= 16.67ms and p99 is 19.2ms <= 22.0ms: {rep:?}"
+    );
+
+    let hud_spec = HudOverlaySpec {
+        anchor_px: [8, 8],
+        scale: 1,
+        show_recording_pill: true,
+    };
+    let mut hud = DiagnosticsHudOverlay2d::new();
+    hud.set_frame_data(snap.clone(), history.clone(), budget, hud_spec);
+    assert!(
+        !hud.has_gpu_resources(),
+        "DiagnosticsHudOverlay2d must allocate zero GPU resources before encode_overlay executes"
+    );
+
+    let sprites = [LitSpriteInput2d::ground_rgba(
+        1,
+        hero_tex,
+        [16, 16],
+        [160.0, 88.0],
+    )];
+    let rig = ExtractedLighting2d::default();
+    let settings = LookSettings2d::default();
+    let frame = LookFrame2d {
+        scene_target: st.color,
+        scene_target_size: st.size,
+        clear_scene: Some(ClearColor {
+            r: 0.14,
+            g: 0.18,
+            b: 0.26,
+            a: 1.0,
+        }),
+        output_target: out_rt,
+        output_format: TextureFormat::Rgba8Unorm,
+        layout: &layout,
+        base_viewport_scale: layout.scale,
+        target_origin_texels: [-1, -1],
+        sub_texel_frac: [0.0, 0.0],
+        art_zoom: 1,
+        settings: &settings,
+        reduced_motion_period: None,
+        grade_lut_a: None,
+        grade_lut_b: None,
+        fog_state: None,
+        fog_noise_texture: None,
+        globals_vec4: [0.0; 4],
+        lit_rig: &rig,
+        sprites: &sprites,
+        shadow_casters: &[],
+        oblique_meshes: &[],
+        particle_batches: &[],
+        post_lights: &[],
+        ui: None,
+    };
+
+    // 1. Baseline clean capture with no overlay attached:
+    let (_, img_base) = look_passes
+        .capture_frame_rgba8(
+            &mut gpu,
+            &frame,
+            None,
+            None,
+            CaptureMode2d::CleanCompositeWithUi,
+        )
+        .unwrap();
+
+    // 2. `ADR-0011` `S1` clean capture with `debug_overlay: Some(&mut hud)` attached MUST omit Phase 12
+    //    with 0 GPU allocations on `hud` and 0 altered pixels!
+    let (stats_clean, img_s1_clean) = look_passes
+        .capture_frame_rgba8(
+            &mut gpu,
+            &frame,
+            None,
+            Some(&mut LookFramePhases2d {
+                opaque_3d: None,
+                debug_overlay: Some(&mut hud),
+                overlay_ring: None,
+                include_debug_overlay: true,
+            }),
+            CaptureMode2d::CleanCompositeWithUi,
+        )
+        .unwrap();
+    assert!(
+        !hud.has_gpu_resources(),
+        "S1 CleanCompositeWithUi must suppress DebugOverlay before any lazy HUD GPU allocation"
+    );
+    assert_eq!(stats_clean.debug_overlay_draws, 0);
+    assert!(
+        !stats_clean
+            .executed_phases
+            .contains(&RenderPhase2d::DebugOverlay)
+    );
+    assert_eq!(
+        img_s1_clean
+            .diff_against(&img_base, 0)
+            .unwrap()
+            .exact_diff_pixels,
+        0
+    );
+
+    // 3. `CaptureMode2d::WithDebugOverlay` executes Phase 12 `DiagnosticsHudOverlay2d` and matches
+    //    CPU `render_diagnostics_hud_rgba8` within <= 1 LSB while keeping exterior pixels 0-bit exact:
+    let (stats_hud, img_with_hud) = look_passes
+        .capture_frame_rgba8(
+            &mut gpu,
+            &frame,
+            None,
+            Some(&mut LookFramePhases2d {
+                opaque_3d: None,
+                debug_overlay: Some(&mut hud),
+                overlay_ring: None,
+                include_debug_overlay: false,
+            }),
+            CaptureMode2d::WithDebugOverlay,
+        )
+        .unwrap();
+    assert!(hud.has_gpu_resources());
+    assert_eq!(stats_hud.debug_overlay_draws, 1);
+    assert!(
+        stats_hud
+            .executed_phases
+            .contains(&RenderPhase2d::DebugOverlay)
+    );
+    assert!(stats_hud.total_draw_calls_estimate() > stats_clean.total_draw_calls_estimate());
+
+    let mut cpu_expected = img_base.clone();
+    render_diagnostics_hud_rgba8(&mut cpu_expected, &snap, &history, &budget, &hud_spec);
+    let vs_base = img_with_hud.diff_against(&img_base, 0).unwrap();
+    assert!(
+        vs_base.exact_diff_pixels > 4_000,
+        "GPU DiagnosticsHudOverlay2d must visibly draw HUD panel & sparkline (diff_px={})",
+        vs_base.exact_diff_pixels
+    );
+    let vs_cpu = img_with_hud.diff_against(&cpu_expected, 1).unwrap();
+    assert!(
+        vs_cpu.passed(0.0),
+        "GPU DiagnosticsHudOverlay2d must match CPU render_diagnostics_hud_rgba8 within <= 1 LSB: {vs_cpu:?}"
+    );
+
+    let [pw, ph] = hud_spec.panel_size_px();
+    for y in 0..img_with_hud.height {
+        for x in 0..img_with_hud.width {
+            let inside = x >= 8 && x < 8 + pw && y >= 8 && y < 8 + ph;
+            if !inside {
+                assert_eq!(
+                    img_with_hud.pixel_rgba8(x, y),
+                    img_base.pixel_rgba8(x, y),
+                    "exterior pixel ({x}, {y}) outside HUD panel must remain 0-bit identical"
+                );
+            }
+        }
+    }
+
+    hud.destroy(&mut gpu).unwrap();
+    gpu.destroy_texture(hero_tex).unwrap();
+    gpu.destroy_texture(out_rt).unwrap();
+    scene_cache.destroy(&mut gpu).unwrap();
+    look_passes.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+    assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
+}

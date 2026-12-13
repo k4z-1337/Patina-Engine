@@ -24,6 +24,7 @@ pub mod capture2d;
 pub mod composite;
 pub mod destruction2d;
 pub mod destruction_fx2d;
+pub mod diagnostics_hud2d;
 pub mod distortion;
 pub mod light_proxy2d;
 pub mod lighting;
@@ -129,6 +130,9 @@ pub use destruction2d::{
     emit_art_quad_selection_gizmos_2d, emit_draw_body_selection_gizmos_2d,
     generate_brick_wall_210_fixture, generate_dollhouse_27_fixture, pick_art_quads_2d,
     pick_draw_bodies_2d, pick_top_art_quad_2d, pick_top_draw_body_2d, rasterize, stress_tint,
+};
+pub use diagnostics_hud2d::{
+    DIAGNOSTICS_HUD_2D_WGSL, DiagnosticsHudOverlay2d, DiagnosticsHudUniform2d,
 };
 pub use distortion::{
     DISTORTION_2D_WGSL, Distortion2d, DistortionShape2d, GpuDistortion2d, MAX_DISTORTIONS_2D,
@@ -261,7 +265,7 @@ pub use sdf_font::{
     GpuSdfGlyph2d, MAX_SDF_GLYPHS_2D, MAX_SDF_MASK_DIM_2D, SDF_FONT_ATLAS_COLS,
     SDF_FONT_ATLAS_ROWS, SDF_FONT_CELL_DIM, SDF_TEXT_2D_WGSL, SdfFont2d, SdfFontHandle2d,
     SdfGlyphQuad2d, SdfTextStyle2d, bake_builtin_sdf_font_atlas, bake_sdf_from_alpha_mask,
-    pack_gpu_sdf_glyph,
+    pack_gpu_sdf_glyph, pack_gpu_sdf_glyph_rel,
 };
 pub use shadow2d::{
     CasterShadow2d, InPassShadowResolve2d, IndexedShadowCaster2d, MAX_CONTACT_ELLIPSE_DIM_2D,
@@ -278,8 +282,8 @@ pub use shadow2d::{
 };
 pub use shapes::{
     GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d, ShapePickHit2d,
-    VectorShape2d, pack_gpu_sdf_shape, pick_shapes_2d, pick_sprites_2d, pick_top_shape_2d,
-    pick_top_sprite_2d, sprite_contains_world_point,
+    VectorShape2d, pack_gpu_sdf_shape, pack_gpu_sdf_shape_rel, pick_shapes_2d, pick_sprites_2d,
+    pick_top_shape_2d, pick_top_sprite_2d, sprite_contains_world_point,
 };
 pub use skinned_mesh::{
     MAX_MESH_CAGE_CELLS_2D, MAX_SKINNED_GRID_SUBDIV_2D, MeshCage2d, SkinnedMesh2d, SkinnedVertex2d,

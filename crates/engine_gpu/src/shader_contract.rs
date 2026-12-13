@@ -644,6 +644,15 @@ fn check_webgl2_naga_ir(
                 }
             }
             naga::TypeInner::Image {
+                dim: naga::ImageDimension::D1,
+                ..
+            } => {
+                return Err(GpuError::ShaderValidation {
+                    name: shader_name.to_owned(),
+                    detail: "WebGL2 GLSL ES 3.00 forbids 1D textures (`texture_1d` / `sampler1D` is unavailable in WebGL2)".to_owned(),
+                });
+            }
+            naga::TypeInner::Image {
                 dim: naga::ImageDimension::Cube,
                 arrayed: true,
                 ..
@@ -665,6 +674,22 @@ fn check_webgl2_naga_ir(
         }
     }
 
+    const WEBGL2_MAX_UNIFORM_BLOCK_BYTES: u32 = 16_384;
+    for (_, gv) in module.global_variables.iter() {
+        if gv.space == naga::AddressSpace::Uniform {
+            let byte_size = module.types[gv.ty].inner.size(module.to_ctx());
+            if byte_size > WEBGL2_MAX_UNIFORM_BLOCK_BYTES {
+                let gname = gv.name.as_deref().unwrap_or("<uniform>");
+                return Err(GpuError::ShaderValidation {
+                    name: shader_name.to_owned(),
+                    detail: format!(
+                        "WebGL2 uniform block `{gname}` size {byte_size} bytes exceeds guaranteed WebGL2 `MAX_UNIFORM_BLOCK_SIZE` ({WEBGL2_MAX_UNIFORM_BLOCK_BYTES} bytes)"
+                    ),
+                });
+            }
+        }
+    }
+
     let check_fn = |fn_label: &str,
                     func: &naga::Function,
                     fn_info: &naga::valid::FunctionInfo|
@@ -677,6 +702,27 @@ fn check_webgl2_naga_ir(
         }
         for (expr_handle, expr) in func.expressions.iter() {
             match *expr {
+                naga::Expression::ImageSample {
+                    gather: Some(_), ..
+                } => {
+                    return Err(GpuError::ShaderValidation {
+                        name: shader_name.to_owned(),
+                        detail: format!(
+                            "{fn_label}: WebGL2 GLSL ES 3.00 forbids `textureGather` / `textureGatherCompare` (expr {expr_handle:?}; requires GLSL ES 3.10+)"
+                        ),
+                    });
+                }
+                naga::Expression::Derivative {
+                    ctrl: ctrl @ (naga::DerivativeControl::Fine | naga::DerivativeControl::Coarse),
+                    ..
+                } => {
+                    return Err(GpuError::ShaderValidation {
+                        name: shader_name.to_owned(),
+                        detail: format!(
+                            "{fn_label}: WebGL2 GLSL ES 3.00 lacks fine/coarse derivative control `{ctrl:?}` (`dpdxFine`/`dpdyFine`/`fwidthFine`/`dpdxCoarse`/`dpdyCoarse`/`fwidthCoarse`; use `dpdx`/`dpdy`/`fwidth`)"
+                        ),
+                    });
+                }
                 naga::Expression::Select {
                     condition, accept, ..
                 } => {
@@ -801,6 +847,9 @@ fn check_webgl2_glsl_denylist(
             "unpackSnorm4x8(",
             "ldexp(",
             "frexp(",
+            "textureGather(",
+            "textureGatherOffset(",
+            "sampler1D",
         ] {
             if line.contains(forbidden) {
                 return Err(GpuError::ShaderValidation {

@@ -143,10 +143,11 @@ const _: () = {
     assert!(std::mem::size_of::<GpuSdfGlyph2d>() == 96);
 };
 
-/// Packs an [`SdfGlyphQuad2d`] into its `96`-byte GPU instance struct, sanitizing any non-finite
+/// Packs an [`SdfGlyphQuad2d`] into its `96`-byte GPU instance struct relative to `cam_origin_f64`
+/// (exact `f64` camera-relative subtraction for `+100 km` precision), sanitizing any non-finite
 /// float lanes.
 #[must_use]
-pub fn pack_gpu_sdf_glyph(g: &SdfGlyphQuad2d) -> GpuSdfGlyph2d {
+pub fn pack_gpu_sdf_glyph_rel(g: &SdfGlyphQuad2d, cam_origin_f64: [f64; 2]) -> GpuSdfGlyph2d {
     let f = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
     let clamp_f = |v: f32, lo: f32, hi: f32, fallback: f32| {
         if v.is_finite() {
@@ -163,10 +164,32 @@ pub fn pack_gpu_sdf_glyph(g: &SdfGlyphQuad2d) -> GpuSdfGlyph2d {
             clamp_f(c[3], 0.0, 1.0, 0.0),
         ]
     };
+    let ox = if cam_origin_f64[0].is_finite() {
+        cam_origin_f64[0]
+    } else {
+        0.0
+    };
+    let oy = if cam_origin_f64[1].is_finite() {
+        cam_origin_f64[1]
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let gx = if g.pos_px[0].is_finite() {
+        (f64::from(g.pos_px[0]) - ox) as f32
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let gy = if g.pos_px[1].is_finite() {
+        (f64::from(g.pos_px[1]) - oy) as f32
+    } else {
+        0.0
+    };
     GpuSdfGlyph2d {
         pos_size: [
-            f(g.pos_px[0], 0.0),
-            f(g.pos_px[1], 0.0),
+            gx,
+            gy,
             clamp_f(g.size_px[0], 0.0, 16_384.0, 0.0),
             clamp_f(g.size_px[1], 0.0, 16_384.0, 0.0),
         ],
@@ -186,6 +209,12 @@ pub fn pack_gpu_sdf_glyph(g: &SdfGlyphQuad2d) -> GpuSdfGlyph2d {
             clamp_f(g.softness, 0.0, 0.25, 0.0),
         ],
     }
+}
+
+/// Packs an [`SdfGlyphQuad2d`] into its `96`-byte GPU instance struct at world origin `[0.0, 0.0]`.
+#[must_use]
+pub fn pack_gpu_sdf_glyph(g: &SdfGlyphQuad2d) -> GpuSdfGlyph2d {
+    pack_gpu_sdf_glyph_rel(g, [0.0, 0.0])
 }
 
 /// WebGL2 / WebGPU / Vulkan portable GPU SDF vector text shader (`ShaderTier::WebGl2Compat`).
@@ -229,9 +258,9 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
         vec2<f32>(0.0, 1.0),
     );
     let corner = corners[vid];
-    let world_px = inst.pos_size.xy + corner * inst.pos_size.zw;
-    let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
-    let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+    let rel_px = inst.pos_size.xy + corner * inst.pos_size.zw;
+    let ndc_x = rel_px.x * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - rel_px.y * camera.origin_inv_size.w * 2.0;
 
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);

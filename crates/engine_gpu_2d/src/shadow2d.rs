@@ -1427,16 +1427,19 @@ const _: () = {
 };
 
 impl ShadowQuadGpu {
-    pub(crate) fn from_quad(
+    pub(crate) fn from_quad_with_anchor(
         q: &ShadowQuad2d,
+        anchor_world_px: [f64; 2],
         tex_index: u32,
         eff_scene_zoom: u32,
         eff_density: u32,
     ) -> Self {
         let z = f64::from(eff_scene_zoom.max(1));
         let d = f64::from(eff_density.max(1));
-        let rem_x = (f64::from(q.origin_px[0]) * z).rem_euclid(d);
-        let rem_y = (f64::from(q.origin_px[1]) * z).rem_euclid(d);
+        let anchor_rem_x = (anchor_world_px[0] * z).rem_euclid(d);
+        let anchor_rem_y = (anchor_world_px[1] * z).rem_euclid(d);
+        let rem_x = ((f64::from(q.origin_px[0]) * z).rem_euclid(d) + anchor_rem_x).rem_euclid(d);
+        let rem_y = ((f64::from(q.origin_px[1]) * z).rem_euclid(d) + anchor_rem_y).rem_euclid(d);
         #[allow(clippy::cast_possible_truncation)]
         let (rx, ry) = (rem_x as f32, rem_y as f32);
         Self {
@@ -1446,6 +1449,16 @@ impl ShadowQuadGpu {
             tex_meta: [tex_index, 0, 0, 0],
             origin_rem: [rx, ry, 0.0, 0.0],
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_quad(
+        q: &ShadowQuad2d,
+        tex_index: u32,
+        eff_scene_zoom: u32,
+        eff_density: u32,
+    ) -> Self {
+        Self::from_quad_with_anchor(q, [0.0, 0.0], tex_index, eff_scene_zoom, eff_density)
     }
 }
 
@@ -1486,6 +1499,7 @@ pub(crate) fn shadow_quad_instance_layout() -> VertexBufferLayout {
 pub(crate) struct Shadow2dGpuResources {
     pub(crate) mask_tex: TextureHandle,
     pub(crate) ring: DynamicBufferRing,
+    pub(crate) cam_ubo: BufferHandle,
     pub(crate) grid_ubo: BufferHandle,
     pub(crate) resolve_ubo: BufferHandle,
     pub(crate) pass_bgl: BindGroupLayoutHandle,
@@ -1544,6 +1558,20 @@ impl Shadow2dGpuResources {
             }
         };
 
+        let _ = camera_ubo;
+        let cam_ubo = match gpu.create_buffer(&BufferDesc {
+            label: "renderer2d_shadow_cam_ubo".to_owned(),
+            size_bytes: 16,
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = ring.destroy(gpu);
+                let _ = gpu.destroy_texture(mask_tex);
+                return Err(e);
+            }
+        };
+
         let grid_ubo = match gpu.create_buffer(&BufferDesc {
             label: "renderer2d_shadow_grid_ubo".to_owned(),
             size_bytes: 16,
@@ -1551,6 +1579,7 @@ impl Shadow2dGpuResources {
         }) {
             Ok(b) => b,
             Err(e) => {
+                let _ = gpu.destroy_buffer(cam_ubo);
                 let _ = ring.destroy(gpu);
                 let _ = gpu.destroy_texture(mask_tex);
                 return Err(e);
@@ -1565,6 +1594,7 @@ impl Shadow2dGpuResources {
             Ok(b) => b,
             Err(e) => {
                 let _ = gpu.destroy_buffer(grid_ubo);
+                let _ = gpu.destroy_buffer(cam_ubo);
                 let _ = ring.destroy(gpu);
                 let _ = gpu.destroy_texture(mask_tex);
                 return Err(e);
@@ -1592,6 +1622,7 @@ impl Shadow2dGpuResources {
             Err(e) => {
                 let _ = gpu.destroy_buffer(resolve_ubo);
                 let _ = gpu.destroy_buffer(grid_ubo);
+                let _ = gpu.destroy_buffer(cam_ubo);
                 let _ = ring.destroy(gpu);
                 let _ = gpu.destroy_texture(mask_tex);
                 return Err(e);
@@ -1605,7 +1636,7 @@ impl Shadow2dGpuResources {
                 BindGroupEntry {
                     binding: 0,
                     resource: BindingResource::Buffer {
-                        buffer: camera_ubo,
+                        buffer: cam_ubo,
                         offset: 0,
                         size: None,
                     },
@@ -1625,6 +1656,7 @@ impl Shadow2dGpuResources {
                 let _ = gpu.destroy_bind_group_layout(pass_bgl);
                 let _ = gpu.destroy_buffer(resolve_ubo);
                 let _ = gpu.destroy_buffer(grid_ubo);
+                let _ = gpu.destroy_buffer(cam_ubo);
                 let _ = ring.destroy(gpu);
                 let _ = gpu.destroy_texture(mask_tex);
                 return Err(e);
@@ -1840,6 +1872,7 @@ impl Shadow2dGpuResources {
         Ok(Self {
             mask_tex,
             ring,
+            cam_ubo,
             grid_ubo,
             resolve_ubo,
             pass_bgl,
@@ -2002,6 +2035,7 @@ impl Shadow2dGpuResources {
         gpu.destroy_bind_group_layout(self.pass_bgl)?;
         gpu.destroy_buffer(self.resolve_ubo)?;
         gpu.destroy_buffer(self.grid_ubo)?;
+        gpu.destroy_buffer(self.cam_ubo)?;
         self.ring.destroy(gpu)?;
         gpu.destroy_texture(self.mask_tex)?;
         Ok(())
@@ -2799,6 +2833,7 @@ pub struct Shadow2dPass {
     contact_scratch: Vec<ShadowQuadGpu>,
     rgba_scratch: Vec<(TextureHandle, ShadowQuadGpu)>,
     palette_scratch: Vec<(TextureHandle, TextureHandle, ShadowQuadGpu)>,
+    mask_has_content: bool,
 }
 
 impl Shadow2dPass {
@@ -3100,6 +3135,7 @@ impl Shadow2dPass {
             contact_scratch: Vec::new(),
             rgba_scratch: Vec::new(),
             palette_scratch: Vec::new(),
+            mask_has_content: false,
         })
     }
 
@@ -3184,6 +3220,7 @@ impl Shadow2dPass {
         let _ = gpu.destroy_texture(old_tex);
         self.width = width;
         self.height = height;
+        self.mask_has_content = false;
         Ok(())
     }
 
@@ -3303,10 +3340,36 @@ impl Shadow2dPass {
         Ok(pipe)
     }
 
+    fn clear_stale_mask_if_needed(
+        &mut self,
+        gpu: &GpuDevice,
+        enc: &mut FrameEncoder,
+    ) -> Result<(), GpuError> {
+        if self.mask_has_content {
+            let mask_tex = self.mask_tex;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "shadow2d_standalone_clear_empty_mask".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        mask_tex,
+                        ClearColor::TRANSPARENT,
+                    )],
+                    depth_attachment: None,
+                },
+                |_| Ok(()),
+            )?;
+            self.mask_has_content = false;
+        }
+        Ok(())
+    }
+
     /// Encodes the `R8Unorm` `BlendComponent::MAX` shadow mask pass onto `enc`.
     ///
     /// Records **zero** render passes when `!frame.settings.is_active()`, `frame.casters.is_empty()`,
-    /// or no caster emits any contact or silhouette quad.
+    /// or no caster emits any contact or silhouette quad (unless clearing a non-empty mask from a
+    /// prior frame so stale ghost shadows never persist).
     pub fn encode_mask(
         &mut self,
         gpu: &mut GpuDevice,
@@ -3320,6 +3383,7 @@ impl Shadow2dPass {
             || !frame.camera_origin_world_px[0].is_finite()
             || !frame.camera_origin_world_px[1].is_finite()
         {
+            self.clear_stale_mask_if_needed(gpu, enc)?;
             return Ok(ShadowPassStats2d::default());
         }
 
@@ -3402,8 +3466,10 @@ impl Shadow2dPass {
         }
 
         if total_quads == 0 {
+            self.clear_stale_mask_if_needed(gpu, enc)?;
             return Ok(ShadowPassStats2d::default());
         }
+        self.mask_has_content = true;
 
         self.rgba_scratch
             .sort_by_key(|(tex, _)| (tex.index(), tex.generation()));
@@ -3621,6 +3687,9 @@ impl Shadow2dPass {
         enc: &mut FrameEncoder,
         resolve: ShadowResolveFrame2d,
     ) -> Result<bool, GpuError> {
+        if !self.mask_has_content {
+            return Ok(false);
+        }
         self.encode_resolve_external_mask(gpu, enc, self.mask_tex, resolve)
     }
 

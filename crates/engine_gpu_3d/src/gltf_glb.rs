@@ -943,6 +943,99 @@ struct GltfAnimTarget {
 struct GltfAnimSampler {
     input: u32,
     output: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interpolation: Option<String>,
+}
+
+fn compute_vec3_min_max(iter: impl Iterator<Item = [f32; 3]>) -> Option<(Vec<f32>, Vec<f32>)> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for p in iter {
+        any = true;
+        for c in 0..3 {
+            let v = if p[c].is_finite() { p[c] } else { 0.0 };
+            min[c] = min[c].min(v);
+            max[c] = max[c].max(v);
+        }
+    }
+    any.then(|| (min.to_vec(), max.to_vec()))
+}
+
+fn read_rotation_quats_glb(slice: &AccessorSlice<'_>) -> Result<Vec<[f32; 4]>, GlbError> {
+    let count = usize::try_from(slice.count).unwrap_or(0);
+    let mut out = Vec::with_capacity(count);
+    match (slice.component_type, slice.normalized) {
+        (COMP_FLOAT, false) => {
+            for q in read_vec_f32::<4>(slice)? {
+                out.push(safe_norm_quat_glb(q).to_array());
+            }
+        }
+        (5120, true) => {
+            for i in 0..count {
+                let b = i * slice.stride;
+                let q = [
+                    (f32::from(i8::from_le_bytes([slice.data[b]])) / 127.0).max(-1.0),
+                    (f32::from(i8::from_le_bytes([slice.data[b + 1]])) / 127.0).max(-1.0),
+                    (f32::from(i8::from_le_bytes([slice.data[b + 2]])) / 127.0).max(-1.0),
+                    (f32::from(i8::from_le_bytes([slice.data[b + 3]])) / 127.0).max(-1.0),
+                ];
+                out.push(safe_norm_quat_glb(q).to_array());
+            }
+        }
+        (COMP_UNSIGNED_BYTE, true) => {
+            for i in 0..count {
+                let b = i * slice.stride;
+                let q = [
+                    f32::from(slice.data[b]) / 255.0,
+                    f32::from(slice.data[b + 1]) / 255.0,
+                    f32::from(slice.data[b + 2]) / 255.0,
+                    f32::from(slice.data[b + 3]) / 255.0,
+                ];
+                out.push(safe_norm_quat_glb(q).to_array());
+            }
+        }
+        (5122, true) => {
+            for i in 0..count {
+                let b = i * slice.stride;
+                let c0 = i16::from_le_bytes([slice.data[b], slice.data[b + 1]]);
+                let c1 = i16::from_le_bytes([slice.data[b + 2], slice.data[b + 3]]);
+                let c2 = i16::from_le_bytes([slice.data[b + 4], slice.data[b + 5]]);
+                let c3 = i16::from_le_bytes([slice.data[b + 6], slice.data[b + 7]]);
+                let q = [
+                    (f32::from(c0) / 32_767.0).max(-1.0),
+                    (f32::from(c1) / 32_767.0).max(-1.0),
+                    (f32::from(c2) / 32_767.0).max(-1.0),
+                    (f32::from(c3) / 32_767.0).max(-1.0),
+                ];
+                out.push(safe_norm_quat_glb(q).to_array());
+            }
+        }
+        (COMP_UNSIGNED_SHORT, true) => {
+            for i in 0..count {
+                let b = i * slice.stride;
+                let c0 = u16::from_le_bytes([slice.data[b], slice.data[b + 1]]);
+                let c1 = u16::from_le_bytes([slice.data[b + 2], slice.data[b + 3]]);
+                let c2 = u16::from_le_bytes([slice.data[b + 4], slice.data[b + 5]]);
+                let c3 = u16::from_le_bytes([slice.data[b + 6], slice.data[b + 7]]);
+                let q = [
+                    f32::from(c0) / 65_535.0,
+                    f32::from(c1) / 65_535.0,
+                    f32::from(c2) / 65_535.0,
+                    f32::from(c3) / 65_535.0,
+                ];
+                out.push(safe_norm_quat_glb(q).to_array());
+            }
+        }
+        (other, norm) => {
+            return Err(GlbError::UnsupportedFormat {
+                detail: format!(
+                    "unsupported animation rotation componentType {other} (normalized={norm})"
+                ),
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, GlbError> {
@@ -1717,45 +1810,6 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     .collect()
             };
 
-            let joints_packed: Vec<u32> = if let Some(&j_idx) = prim.attributes.get("JOINTS_0") {
-                let s = resolve_accessor(&root, bin_bytes, j_idx, "VEC4")?;
-                check_attr_vcount(s.count, pos_slice.count, "joints")?;
-                let mut out = Vec::with_capacity(vcount);
-                let max_j = MAX_JOINTS_3D - 1;
-                for i in 0..usize::try_from(s.count).unwrap_or(0) {
-                    let b = i * s.stride;
-                    let j = match s.component_type {
-                        COMP_UNSIGNED_BYTE => [
-                            u32::from(s.data[b]),
-                            u32::from(s.data[b + 1]),
-                            u32::from(s.data[b + 2]),
-                            u32::from(s.data[b + 3]),
-                        ],
-                        COMP_UNSIGNED_SHORT => [
-                            u32::from(u16::from_le_bytes([s.data[b], s.data[b + 1]])),
-                            u32::from(u16::from_le_bytes([s.data[b + 2], s.data[b + 3]])),
-                            u32::from(u16::from_le_bytes([s.data[b + 4], s.data[b + 5]])),
-                            u32::from(u16::from_le_bytes([s.data[b + 6], s.data[b + 7]])),
-                        ],
-                        other => {
-                            return Err(GlbError::UnsupportedFormat {
-                                detail: format!("unsupported JOINTS_0 componentType {other}"),
-                            });
-                        }
-                    };
-                    let clamp_u8 = |v: u32| u8::try_from(v.min(max_j)).unwrap_or(0);
-                    out.push(pack_joint_indices(
-                        clamp_u8(j[0]),
-                        clamp_u8(j[1]),
-                        clamp_u8(j[2]),
-                        clamp_u8(j[3]),
-                    ));
-                }
-                out
-            } else {
-                vec![0u32; vcount]
-            };
-
             let weights: Vec<[u8; 4]> = if let Some(&w_idx) = prim.attributes.get("WEIGHTS_0") {
                 let s = resolve_accessor(&root, bin_bytes, w_idx, "VEC4")?;
                 check_attr_vcount(s.count, pos_slice.count, "weights")?;
@@ -1766,7 +1820,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                             out.push(pack_joint_weights(w));
                         }
                     }
-                    (COMP_UNSIGNED_BYTE, _) => {
+                    (COMP_UNSIGNED_BYTE, true) => {
                         for i in 0..usize::try_from(s.count).unwrap_or(0) {
                             let b = i * s.stride;
                             out.push(pack_joint_weights([
@@ -1803,6 +1857,83 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 out
             } else {
                 vec![[255, 0, 0, 0]; vcount]
+            };
+
+            let mesh_i_u32 = u32::try_from(mesh_i).unwrap_or(u32::MAX);
+            let active_skin_joint_count: Option<u32> = if root.skins.is_empty() {
+                None
+            } else {
+                let skin_idx = root
+                    .nodes
+                    .iter()
+                    .find_map(|n| (n.mesh == Some(mesh_i_u32)).then_some(n.skin).flatten())
+                    .unwrap_or(0);
+                let skin = root
+                    .skins
+                    .get(usize::try_from(skin_idx).unwrap_or(usize::MAX))
+                    .ok_or(GlbError::OutOfBounds {
+                        context: "node_skin_index",
+                        requested: u64::from(skin_idx),
+                        available: u64::try_from(root.skins.len()).unwrap_or(0),
+                    })?;
+                Some(u32::try_from(skin.joints.len()).unwrap_or(0))
+            };
+
+            let joints_packed: Vec<u32> = if let Some(&j_idx) = prim.attributes.get("JOINTS_0") {
+                let s = resolve_accessor(&root, bin_bytes, j_idx, "VEC4")?;
+                check_attr_vcount(s.count, pos_slice.count, "joints")?;
+                let mut out = Vec::with_capacity(vcount);
+                let max_j = MAX_JOINTS_3D - 1;
+                for i in 0..usize::try_from(s.count).unwrap_or(0) {
+                    let b = i * s.stride;
+                    let mut j = match s.component_type {
+                        COMP_UNSIGNED_BYTE => [
+                            u32::from(s.data[b]),
+                            u32::from(s.data[b + 1]),
+                            u32::from(s.data[b + 2]),
+                            u32::from(s.data[b + 3]),
+                        ],
+                        COMP_UNSIGNED_SHORT => [
+                            u32::from(u16::from_le_bytes([s.data[b], s.data[b + 1]])),
+                            u32::from(u16::from_le_bytes([s.data[b + 2], s.data[b + 3]])),
+                            u32::from(u16::from_le_bytes([s.data[b + 4], s.data[b + 5]])),
+                            u32::from(u16::from_le_bytes([s.data[b + 6], s.data[b + 7]])),
+                        ],
+                        other => {
+                            return Err(GlbError::UnsupportedFormat {
+                                detail: format!("unsupported JOINTS_0 componentType {other}"),
+                            });
+                        }
+                    };
+                    let vw = weights.get(i).copied().unwrap_or([255, 0, 0, 0]);
+                    for k in 0..4 {
+                        if vw[k] == 0 {
+                            if j[k] > max_j
+                                || active_skin_joint_count.is_some_and(|avail| j[k] >= avail)
+                            {
+                                j[k] = 0;
+                            }
+                        } else if let Some(avail) = active_skin_joint_count
+                            && j[k] >= avail
+                        {
+                            return Err(GlbError::OutOfBounds {
+                                context: "skin_joint_index",
+                                requested: u64::from(j[k]),
+                                available: u64::from(avail),
+                            });
+                        }
+                    }
+                    let clamp_u8 = |v: u32| u8::try_from(v.min(max_j)).unwrap_or(0);
+                    out.push(pack_joint_indices(
+                        clamp_u8(j[0]),
+                        clamp_u8(j[1]),
+                        clamp_u8(j[2]),
+                        clamp_u8(j[3]),
+                    ));
+                }
+                out
+            } else {
+                vec![0u32; vcount]
             };
 
             let mut vertices = Vec::with_capacity(vcount);
@@ -2377,6 +2508,25 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     duration = ts;
                 }
             }
+            let is_cubicspline = match sampler.interpolation.as_deref() {
+                None | Some("LINEAR") | Some("STEP") => false,
+                Some("CUBICSPLINE") => true,
+                Some(other) => {
+                    return Err(GlbError::UnsupportedFormat {
+                        detail: format!("unsupported animation interpolation `{other}`"),
+                    });
+                }
+            };
+            let max_out_count = if is_cubicspline {
+                MAX_GLB_ANIM_KEYFRAMES.saturating_mul(3)
+            } else {
+                MAX_GLB_ANIM_KEYFRAMES
+            };
+            let expected_out_len = if is_cubicspline {
+                times.len().saturating_mul(3)
+            } else {
+                times.len()
+            };
             let entry = by_joint
                 .entry(joint_index)
                 .or_insert_with(|| JointChannel3d {
@@ -2386,69 +2536,81 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
             match ch.target.path.as_str() {
                 "translation" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC3")?;
-                    if s.count > MAX_GLB_ANIM_KEYFRAMES {
+                    if s.count > max_out_count {
                         return Err(GlbError::TooLarge {
                             context: "animation_keyframes",
                             actual: u64::from(s.count),
-                            limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
+                            limit: u64::from(max_out_count),
                         });
                     }
                     let vals = read_vec_f32::<3>(&s)?;
-                    if vals.len() != times.len() {
+                    if vals.len() != expected_out_len {
                         return Err(GlbError::InvalidJson {
                             detail: format!(
-                                "animation translation output count {} != input timestamp count {}",
+                                "animation translation output count {} != expected {}",
                                 vals.len(),
-                                times.len()
+                                expected_out_len
                             ),
                         });
                     }
+                    entry.translations = if is_cubicspline {
+                        (0..times.len()).map(|k| vals[k * 3 + 1]).collect()
+                    } else {
+                        vals
+                    };
                     entry.translation_times = times;
-                    entry.translations = vals;
                 }
                 "rotation" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC4")?;
-                    if s.count > MAX_GLB_ANIM_KEYFRAMES {
+                    if s.count > max_out_count {
                         return Err(GlbError::TooLarge {
                             context: "animation_keyframes",
                             actual: u64::from(s.count),
-                            limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
+                            limit: u64::from(max_out_count),
                         });
                     }
-                    let vals = read_vec_f32::<4>(&s)?;
-                    if vals.len() != times.len() {
+                    let vals = read_rotation_quats_glb(&s)?;
+                    if vals.len() != expected_out_len {
                         return Err(GlbError::InvalidJson {
                             detail: format!(
-                                "animation rotation output count {} != input timestamp count {}",
+                                "animation rotation output count {} != expected {}",
                                 vals.len(),
-                                times.len()
+                                expected_out_len
                             ),
                         });
                     }
+                    entry.rotations = if is_cubicspline {
+                        (0..times.len()).map(|k| vals[k * 3 + 1]).collect()
+                    } else {
+                        vals
+                    };
                     entry.rotation_times = times;
-                    entry.rotations = vals;
                 }
                 "scale" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC3")?;
-                    if s.count > MAX_GLB_ANIM_KEYFRAMES {
+                    if s.count > max_out_count {
                         return Err(GlbError::TooLarge {
                             context: "animation_keyframes",
                             actual: u64::from(s.count),
-                            limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
+                            limit: u64::from(max_out_count),
                         });
                     }
                     let vals = read_vec_f32::<3>(&s)?;
-                    if vals.len() != times.len() {
+                    if vals.len() != expected_out_len {
                         return Err(GlbError::InvalidJson {
                             detail: format!(
-                                "animation scale output count {} != input timestamp count {}",
+                                "animation scale output count {} != expected {}",
                                 vals.len(),
-                                times.len()
+                                expected_out_len
                             ),
                         });
                     }
+                    entry.scales = if is_cubicspline {
+                        (0..times.len()).map(|k| vals[k * 3 + 1]).collect()
+                    } else {
+                        vals
+                    };
                     entry.scale_times = times;
-                    entry.scales = vals;
                 }
                 _ => {}
             }
@@ -2646,6 +2808,12 @@ fn encode_glb_internal(
         vcount,
         "VEC3",
     );
+    if let Some((p_min, p_max)) = compute_vec3_min_max(mesh.vertices.iter().map(|v| v.position))
+        && let Some(acc) = accessors.get_mut(usize::try_from(pos_acc).unwrap_or(usize::MAX))
+    {
+        acc.min = Some(p_min);
+        acc.max = Some(p_max);
+    }
     let norm_acc = push_accessor(
         &mut bin,
         &mut buffer_views,
@@ -2718,6 +2886,9 @@ fn encode_glb_internal(
             vcount,
             "VEC4",
         );
+        if let Some(acc) = accessors.get_mut(usize::try_from(w_acc).unwrap_or(usize::MAX)) {
+            acc.normalized = true;
+        }
         attributes.insert("JOINTS_0".to_owned(), j_acc);
         attributes.insert("WEIGHTS_0".to_owned(), w_acc);
 
@@ -2811,6 +2982,7 @@ fn encode_glb_internal(
                     samplers.push(GltfAnimSampler {
                         input: in_acc,
                         output: out_acc,
+                        interpolation: None,
                     });
                     channels.push(GltfAnimChannel {
                         sampler: samp_idx,
@@ -2861,6 +3033,7 @@ fn encode_glb_internal(
                     samplers.push(GltfAnimSampler {
                         input: in_acc,
                         output: out_acc,
+                        interpolation: None,
                     });
                     channels.push(GltfAnimChannel {
                         sampler: samp_idx,
@@ -2906,6 +3079,7 @@ fn encode_glb_internal(
                     samplers.push(GltfAnimSampler {
                         input: in_acc,
                         output: out_acc,
+                        interpolation: None,
                     });
                     channels.push(GltfAnimChannel {
                         sampler: samp_idx,
@@ -3067,6 +3241,13 @@ fn encode_glb_internal(
                 vcount,
                 "VEC3",
             );
+            if let Some((d_min, d_max)) =
+                compute_vec3_min_max(target.position_deltas.iter().copied())
+                && let Some(a) = accessors.get_mut(usize::try_from(acc).unwrap_or(usize::MAX))
+            {
+                a.min = Some(d_min);
+                a.max = Some(d_max);
+            }
             tmap.insert("POSITION".to_owned(), acc);
         }
         if target.normal_deltas.len() == mesh.vertices.len() && !target.normal_deltas.is_empty() {
@@ -3346,6 +3527,13 @@ pub fn encode_glb_scene(
             vcount,
             "VEC3",
         );
+        if let Some((p_min, p_max)) =
+            compute_vec3_min_max(entry.mesh.vertices.iter().map(|v| v.position))
+            && let Some(acc) = accessors.get_mut(usize::try_from(pos_acc).unwrap_or(usize::MAX))
+        {
+            acc.min = Some(p_min);
+            acc.max = Some(p_max);
+        }
         let norm_acc = push_accessor(
             &mut bin,
             &mut buffer_views,

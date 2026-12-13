@@ -12039,3 +12039,181 @@ fn proof_s45_adr0011_3d_100km_multiprojection_forward_pin_annotate_diff_and_zip_
     renderer.destroy(&mut gpu).unwrap();
     assert_eq!(gpu.resource_stats(), baseline);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
+fn proof_s46_rolling_profiler_async_timestamps_budget_breach_and_3d_hud_capture() {
+    use engine_gpu::{
+        AsyncTimestampRing, BudgetBreachKind, ClearColor, FrameBudgetPolicy, HudOverlaySpec,
+        RollingFrameProfiler, TextureDesc, TextureFormat, TextureUsage, evaluate_frame_budget,
+        render_diagnostics_hud_rgba8,
+    };
+    use engine_gpu_3d::{
+        Camera3d, CaptureMode3d, DrawItem3d, ExternalTarget3d, Material3d, Renderer3d,
+        Renderer3dConfig, Scene3d, TargetLoadOp3d, generate_box,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let baseline = gpu.resource_stats();
+    assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
+
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 240,
+            height: 135,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let target = gpu
+        .create_texture(&TextureDesc {
+            label: "s46_3d_offscreen".to_owned(),
+            width: 240,
+            height: 135,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let box_h = renderer
+        .upload_mesh(&mut gpu, "s46_3d_box", &generate_box([1.8, 1.8, 1.8]))
+        .unwrap();
+
+    let mem_before_reset = gpu.memory_stats();
+    assert!(mem_before_reset.live_buffer_bytes > 0);
+    assert!(mem_before_reset.live_texture_bytes > 0);
+    assert!(mem_before_reset.peak_texture_bytes >= mem_before_reset.live_texture_bytes);
+    gpu.reset_memory_peaks();
+    assert_eq!(
+        gpu.memory_stats().peak_texture_bytes,
+        gpu.memory_stats().live_texture_bytes
+    );
+
+    let scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 2.2, 5.5],
+            target_world: [0.0, 0.5, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 45.0_f32.to_radians(),
+            near: 0.1,
+            far: 100.0,
+        },
+        items: vec![DrawItem3d {
+            mesh: box_h,
+            position_world: [0.0, 0.9, 0.0],
+            rotation_y_radians: 0.35,
+            scale: [1.0, 1.0, 1.0],
+            material: Material3d::pbr([0.82, 0.38, 0.24], 0.15, 0.45),
+            casts_shadow: true,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+
+    let mut async_ring = AsyncTimestampRing::new(3);
+    let mut profiler = RollingFrameProfiler::new(60);
+    let mut last_stats = None;
+    let mut harvested = Vec::new();
+
+    for frame_i in 0..6_u64 {
+        let mut enc = gpu.create_encoder("s46_3d_timed_enc");
+        let st = renderer
+            .encode_to_target(
+                &mut gpu,
+                &mut enc,
+                &scene,
+                ExternalTarget3d {
+                    texture: target,
+                    format: TextureFormat::Rgba8Unorm,
+                    target_size_px: [240, 135],
+                    viewport_rect_px: [0, 0, 240, 135],
+                    load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+                },
+            )
+            .unwrap();
+        let queued = async_ring.submit_timed_async(&gpu, frame_i, enc).unwrap();
+        if !queued {
+            harvested.extend(async_ring.flush_blocking(&gpu).unwrap());
+        } else {
+            harvested.extend(async_ring.poll_completed(&gpu).unwrap());
+        }
+        last_stats = Some(st);
+    }
+    harvested.extend(async_ring.flush_blocking(&gpu).unwrap());
+    assert!(
+        harvested.len() >= 3,
+        "AsyncTimestampRing must resolve submitted frames without stalling (got {})",
+        harvested.len()
+    );
+    for (tag, ft) in &harvested {
+        profiler.record_frame_timings(ft, Some((tag + 4) * 1_000_000));
+    }
+    assert_eq!(profiler.history_ns().len(), harvested.len());
+
+    let stats = last_stats.unwrap();
+    let total_draws = stats.total_draw_calls();
+    assert!(total_draws >= 2);
+    let snap = profiler.snapshot_diagnostics(&gpu, Vec::new(), Vec::new(), total_draws);
+    assert_eq!(snap.draw_calls_last_frame, total_draws);
+    let json = serde_json::to_string(&snap).unwrap();
+    let snap_rt: engine_gpu::GpuDiagnosticsSnapshot = serde_json::from_str(&json).unwrap();
+    assert_eq!(snap_rt.state_digest_u64(), snap.state_digest_u64());
+
+    // Strict budget check proves structured actionable breach reporting (`AGENTS.md` Rule #9):
+    let mut strict_budget = FrameBudgetPolicy::desktop_60hz();
+    strict_budget.max_draw_calls = 1;
+    strict_budget.max_vram_bytes = 1_024;
+    let strict_rep = evaluate_frame_budget(&snap, &strict_budget);
+    assert!(!strict_rep.within_budget);
+    assert!(
+        strict_rep
+            .breaches
+            .iter()
+            .any(|b| b.code == BudgetBreachKind::DrawCallsExceeded && !b.fix_hint.is_empty())
+    );
+    assert!(
+        strict_rep
+            .breaches
+            .iter()
+            .any(|b| b.code == BudgetBreachKind::VramBytesExceeded && !b.fix_hint.is_empty())
+    );
+
+    // Clean 3D capture (`ADR-0011` `S1`) stays 100% HUD-free, while HUD-composited diagnostics image
+    // renders the 5x7 HUD + 60-frame sparkline cleanly inside `spec.anchor_px`:
+    let (_, clean_3d) = renderer
+        .capture_frame_rgba8(&mut gpu, target, &scene, CaptureMode3d::CleanTonemapped)
+        .unwrap();
+    let mut hud_3d = clean_3d.clone();
+    let hud_spec = HudOverlaySpec {
+        anchor_px: [8, 8],
+        scale: 1,
+        show_recording_pill: true,
+    };
+    render_diagnostics_hud_rgba8(
+        &mut hud_3d,
+        &snap,
+        &profiler.history_ns(),
+        &strict_budget,
+        &hud_spec,
+    );
+    assert!(
+        hud_3d.diff_against(&clean_3d, 0).unwrap().exact_diff_pixels > 4_000,
+        "3D HUD diagnostics overlay must render crisp text, border, and sparkline"
+    );
+    assert_eq!(
+        hud_3d.pixel_rgba8(220, 120),
+        clean_3d.pixel_rgba8(220, 120),
+        "exterior 3D scene pixel outside HUD rect must stay 0-bit identical"
+    );
+
+    async_ring.destroy();
+    gpu.destroy_texture(target).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+    assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
+}

@@ -51,8 +51,9 @@ pub use device::RawWgpuRefs;
 #[cfg(feature = "hot-reload")]
 pub use device::ReloadReport;
 pub use device::{
-    ComputePassEncoder, FrameEncoder, GpuDevice, RecoveryReport, RenderPassEncoder, ResourceStats,
-    SurfaceContext, SurfaceFrame, TimestampSubmission, validate_expected_backend,
+    AsyncTimestampRing, ComputePassEncoder, FrameEncoder, GpuDevice, RecoveryReport,
+    RenderPassEncoder, ResourceMemoryStats, ResourceStats, SurfaceContext, SurfaceFrame,
+    TimestampSubmission, validate_expected_backend,
 };
 pub use error::GpuError;
 pub use feature::{
@@ -67,12 +68,18 @@ pub use pass_plan::{
     DeclaredPass, DeclaredTarget, PassKind, PassPlan, PassValidationError, ResolvedPassPlan,
     ResolvedPassStatus,
 };
-pub use profiler::{FrameTimings, PassTiming, TimingSource, ticks_to_nanos};
+pub use profiler::{
+    BudgetBreach, BudgetBreachKind, DEFAULT_PROFILER_WINDOW_FRAMES, DIAGNOSTICS_HUD_BASE_HEIGHT_PX,
+    DIAGNOSTICS_HUD_BASE_WIDTH_PX, FrameBudgetPolicy, FrameBudgetReport, FrameTimingPercentiles,
+    FrameTimings, GpuDiagnosticsSnapshot, HudOverlaySpec, MAX_PROFILER_WINDOW_FRAMES, PassTiming,
+    PassTimingSummary, RollingFrameProfiler, TimingSource, diagnostics_hud_panel_rgba8,
+    evaluate_frame_budget, percentile_ceil_rank_ns, render_diagnostics_hud_rgba8, ticks_to_nanos,
+};
 pub use resource_table::{
     ERROR_TEXTURE_RGBA8, MAX_TEXTURE_TABLE_SLOTS, ResolvedTextureBinding, TextureSlotHandle,
-    TextureTable, TextureTableDesc,
+    TextureTable, TextureTableDesc, TextureTableStats,
 };
-pub use ring::{BufferRingDesc, DynamicBufferRing, RingAllocator, RingSlice};
+pub use ring::{BufferRingDesc, BufferRingStats, DynamicBufferRing, RingAllocator, RingSlice};
 #[cfg(feature = "naga-validate")]
 pub use shader_contract::{
     EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, StructFieldLayout, StructLayout,

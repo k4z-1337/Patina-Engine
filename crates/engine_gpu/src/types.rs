@@ -239,6 +239,26 @@ impl TextureFormat {
         }
     }
 
+    /// Estimated uncompressed GPU memory footprint per sample-texel (`u64` bytes), covering both
+    /// single-plane color formats and depth/stencil attachment formats.
+    #[must_use]
+    pub const fn estimated_vram_bytes_per_texel(self) -> u64 {
+        match self {
+            Self::R8Unorm => 1,
+            Self::Depth16Unorm => 2,
+            Self::Rgba8Unorm
+            | Self::Rgba8UnormSrgb
+            | Self::Bgra8Unorm
+            | Self::Bgra8UnormSrgb
+            | Self::Rgb10a2Unorm
+            | Self::Depth24Plus
+            | Self::Depth32Float
+            | Self::Depth24PlusStencil8 => 4,
+            Self::Rgba16Float => 8,
+            Self::Rgba32Float => 16,
+        }
+    }
+
     /// Whether this format is a depth attachment format.
     #[must_use]
     pub const fn is_depth(self) -> bool {

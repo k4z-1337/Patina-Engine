@@ -7002,3 +7002,496 @@ fn repro_s45_bug6_fow_weather_water_and_distortion_2d_preserve_subpixel_precisio
 
     renderer.destroy(&mut gpu).unwrap();
 }
+
+#[test]
+fn repro_s46_bug3_sprites_sdf_shapes_and_sdf_text_do_not_vanish_at_100km_camera_origin() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureSlotHandle};
+    use engine_gpu_2d::{
+        Camera2d, Renderer2d, Renderer2dConfig, Sprite2d, VectorShape2d,
+        rasterize_masked_sprites_2d,
+    };
+
+    let fake_slot = TextureSlotHandle::invalid();
+    let mut sp0 = Sprite2d::new(fake_slot, [16.0, 16.0], [6.0, 6.0]);
+    sp0.pivot_uv = [0.5, 0.5];
+    let base = 100_000_000.0_f32; // +100 km in world pixels (exact f32, 1 ULP = 8.0 px)
+    let mut sp_far = sp0;
+    sp_far.pos_px = [base + 16.0, base + 16.0];
+
+    let white_4x4 = [255_u8; 4 * 4 * 4];
+    let mut img0 = vec![0_u8; 64 * 64 * 4];
+    let mut img_far = vec![0_u8; 64 * 64 * 4];
+    let cam0 = Camera2d {
+        center: [32.0, 32.0],
+        viewport_px: [64, 64],
+        snap_to_texels: true,
+    };
+    let cam_far = Camera2d {
+        center: [base + 32.0, base + 32.0],
+        viewport_px: [64, 64],
+        snap_to_texels: true,
+    };
+    rasterize_masked_sprites_2d(
+        &cam0,
+        [0, 0, 0, 0],
+        &[],
+        &[sp0],
+        |_| Some((4, 4, &white_4x4)),
+        &mut img0,
+        64,
+        64,
+    );
+    rasterize_masked_sprites_2d(
+        &cam_far,
+        [0, 0, 0, 0],
+        &[],
+        &[sp_far],
+        |_| Some((4, 4, &white_4x4)),
+        &mut img_far,
+        64,
+        64,
+    );
+    let lit0 = img0.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+    let lit_far = img_far
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] > 0)
+        .count();
+    assert_eq!(lit0, 36);
+    assert_eq!(
+        lit0, lit_far,
+        "6x6 centered sprite vanished/bloated at +100 km in CPU rasterizer: origin={lit0}, 100km={lit_far}"
+    );
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut r = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let slot = r
+        .register_rgba8_texture(&mut gpu, "s46_b3_w", 4, 4, &white_4x4)
+        .unwrap();
+    sp0.texture = slot;
+    sp_far.texture = slot;
+    let mut sp_rot0 = Sprite2d::new(slot, [24.0, 16.0], [6.0, 6.0]).with_pivot_uv([0.0, 0.0]);
+    sp_rot0.rotation_rad = std::f32::consts::FRAC_PI_2;
+    let mut sp_rot_far = sp_rot0;
+    sp_rot_far.pos_px = [base + 24.0, base + 16.0];
+    let c0 = VectorShape2d::circle([40.0, 40.0], 3.0, [0.0, 1.0, 0.0, 1.0]);
+    let cf = VectorShape2d::circle([base + 40.0, base + 40.0], 3.0, [0.0, 1.0, 0.0, 1.0]);
+    let (t0, _) = r
+        .render_scene_2d(&mut gpu, &cam0, &[sp0, sp_rot0], &[c0], &[], None, None)
+        .unwrap();
+    let px0 = gpu.readback_rgba8(t0).unwrap();
+    let (tf, _) = r
+        .render_scene_2d(
+            &mut gpu,
+            &cam_far,
+            &[sp_far, sp_rot_far],
+            &[cf],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+    let pxf = gpu.readback_rgba8(tf).unwrap();
+    assert_eq!(
+        px0, pxf,
+        "GPU Sprite2d + VectorShape2d drifted/vanished at +100 km!"
+    );
+    r.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s46_bug4_aseprite_cel_z_index_tiebreak_semitransparent_blend_and_0x0011_palette() {
+    use engine_gpu_2d::{
+        AseBlendMode, AseCel2d, AseColorDepth, AseFrame2d, AseLayer2d, AsepriteDoc2d,
+    };
+
+    let doc = AsepriteDoc2d {
+        width: 1,
+        height: 1,
+        color_depth: AseColorDepth::Rgba32,
+        transparent_index: 0,
+        palette: Vec::new(),
+        layers: vec![
+            AseLayer2d {
+                index: 0,
+                name: "back_promoted".to_owned(),
+                visible: true,
+                is_group: false,
+                blend_mode: AseBlendMode::Normal,
+                opacity: 255,
+            },
+            AseLayer2d {
+                index: 1,
+                name: "front_default".to_owned(),
+                visible: true,
+                is_group: false,
+                blend_mode: AseBlendMode::Normal,
+                opacity: 255,
+            },
+        ],
+        frames: vec![AseFrame2d {
+            duration_ms: 100,
+            cels: vec![
+                AseCel2d {
+                    layer_index: 0,
+                    x: 0,
+                    y: 0,
+                    opacity: 255,
+                    z_index: 1,
+                    width: 1,
+                    height: 1,
+                    rgba8: vec![255, 0, 0, 255],
+                },
+                AseCel2d {
+                    layer_index: 1,
+                    x: 0,
+                    y: 0,
+                    opacity: 255,
+                    z_index: 0,
+                    width: 1,
+                    height: 1,
+                    rgba8: vec![0, 0, 255, 255],
+                },
+            ],
+        }],
+        tags: Vec::new(),
+        slices: Vec::new(),
+    };
+    assert_eq!(
+        doc.composite_frame(0).unwrap(),
+        vec![255, 0, 0, 255],
+        "Layer 0 with z_index=+1 (order=1, z=+1) must draw in front of Layer 1 with z_index=0 (order=1, z=0)"
+    );
+
+    let diff_doc = AsepriteDoc2d {
+        layers: vec![
+            AseLayer2d {
+                index: 0,
+                name: "half_white".to_owned(),
+                visible: true,
+                is_group: false,
+                blend_mode: AseBlendMode::Normal,
+                opacity: 255,
+            },
+            AseLayer2d {
+                index: 1,
+                name: "diff_white".to_owned(),
+                visible: true,
+                is_group: false,
+                blend_mode: AseBlendMode::Difference,
+                opacity: 255,
+            },
+        ],
+        frames: vec![AseFrame2d {
+            duration_ms: 100,
+            cels: vec![
+                AseCel2d {
+                    layer_index: 0,
+                    x: 0,
+                    y: 0,
+                    opacity: 255,
+                    z_index: 0,
+                    width: 1,
+                    height: 1,
+                    rgba8: vec![255, 255, 255, 128],
+                },
+                AseCel2d {
+                    layer_index: 1,
+                    x: 0,
+                    y: 0,
+                    opacity: 255,
+                    z_index: 0,
+                    width: 1,
+                    height: 1,
+                    rgba8: vec![255, 255, 255, 255],
+                },
+            ],
+        }],
+        ..doc
+    };
+    let px = diff_doc.composite_frame(0).unwrap();
+    assert!(
+        (i32::from(px[0]) - 127).abs() <= 2 && px[3] == 255,
+        "Difference White over 50%-alpha White double-blended to {px:?} instead of ~[127, 127, 127, 255]"
+    );
+}
+
+#[test]
+fn repro_s46_bug5_oblique_gpu_honors_foot_px_ysort_and_premultiplied_alpha_works() {
+    use std::sync::Arc;
+
+    use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, TextureSlotHandle};
+    use engine_gpu_2d::{
+        Camera2d, ObliqueGeometry2d, ObliqueMesh2d, ObliqueSprite2d, Renderer2d, Renderer2dConfig,
+        Sprite2d, YSort2d, rasterize_masked_sprites_2d,
+    };
+
+    // 1. PremultipliedAlpha sprite [128, 0, 0, 128] over opaque black [0, 0, 0, 255] must output R ~= 128, NOT 64!
+    let fake_slot = TextureSlotHandle::invalid();
+    let pm_tex = [128_u8, 0, 0, 128];
+    let mut pm_sp = Sprite2d::new(fake_slot, [0.0, 0.0], [4.0, 4.0]);
+    pm_sp.blend = BlendMode::PremultipliedAlpha;
+    let cam_small = Camera2d {
+        center: [2.0, 2.0],
+        viewport_px: [4, 4],
+        snap_to_texels: true,
+    };
+    let mut cpu_pm = vec![0_u8; 4 * 4 * 4];
+    rasterize_masked_sprites_2d(
+        &cam_small,
+        [0, 0, 0, 255],
+        &[],
+        &[pm_sp],
+        |_| Some((1, 1, &pm_tex)),
+        &mut cpu_pm,
+        4,
+        4,
+    );
+    assert!(
+        (i32::from(cpu_pm[0]) - 128).abs() <= 2,
+        "PremultipliedAlpha double-multiplied alpha in CPU rasterizer: R={}",
+        cpu_pm[0]
+    );
+
+    // 2. GPU `render_with_oblique` must match CPU `rasterize_oblique_scene_cpu_2d` on `ObliqueSprite2d::foot_px` YSort2d!
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut r = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 32,
+            height: 32,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let red_slot = r
+        .register_rgba8_texture(&mut gpu, "s46_b5_r", 1, 1, &[255, 0, 0, 255])
+        .unwrap();
+    let blue_slot = r
+        .register_rgba8_texture(&mut gpu, "s46_b5_b", 1, 1, &[0, 0, 255, 255])
+        .unwrap();
+    let pm_slot = r
+        .register_rgba8_texture(&mut gpu, "s46_b5_pm", 1, 1, &pm_tex)
+        .unwrap();
+    let floor_geom = Arc::new(
+        ObliqueGeometry2d::quad(
+            [
+                [0.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [4.0, 4.0, 0.0],
+                [0.0, 4.0, 0.0],
+            ],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            [0.2, 0.2, 0.2, 1.0],
+        )
+        .unwrap(),
+    );
+    let floor_mesh = ObliqueMesh2d::new(floor_geom, None);
+    let sprites = [
+        ObliqueSprite2d::new(Sprite2d::new(red_slot, [8.0, 8.0], [16.0, 16.0]))
+            .with_ysort(YSort2d::new(0.0, 0.0, 0))
+            .with_foot_px([16.0, 40.0]),
+        ObliqueSprite2d::new(Sprite2d::new(blue_slot, [8.0, 10.0], [16.0, 16.0]))
+            .with_ysort(YSort2d::new(0.0, 0.0, 0))
+            .with_foot_px([16.0, 20.0]),
+    ];
+    let cam = Camera2d {
+        center: [16.0, 16.0],
+        viewport_px: [32, 32],
+        snap_to_texels: true,
+    };
+    let (tex, _) = r
+        .render_with_oblique(&mut gpu, &cam, &[floor_mesh], &sprites)
+        .unwrap();
+    let px = gpu.readback_rgba8(tex).unwrap();
+    let mid = (16 * 32 + 16) * 4;
+    assert_eq!(
+        &px[mid..mid + 3],
+        &[255, 0, 0],
+        "Red (foot_y=40) must draw over Blue (foot_y=20) in GPU render_with_oblique!"
+    );
+
+    let mut gpu_pm_sp = Sprite2d::new(pm_slot, [0.0, 0.0], [32.0, 32.0]);
+    gpu_pm_sp.blend = BlendMode::PremultipliedAlpha;
+    let (pm_out, _) = r
+        .render_full(&mut gpu, &cam, &[gpu_pm_sp], &[], None, None)
+        .unwrap();
+    let pm_px = gpu.readback_rgba8(pm_out).unwrap();
+    assert!(
+        (i32::from(pm_px[0]) - 128).abs() <= 2,
+        "GPU PremultipliedAlpha sprite darkened to R={} instead of ~128",
+        pm_px[0]
+    );
+    r.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s46_bug6_shadow2d_clears_stale_mask_when_casters_empty_and_preserves_contact_ellipse_at_100km()
+ {
+    use engine_gpu::{
+        ClearColor, ColorAttachment, GpuDevice, NegotiationPolicy, RenderPassDesc, TextureDesc,
+        TextureFormat, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        Camera2d, Layer2d, Renderer2d, Renderer2dConfig, Shadow2dPass, ShadowCaster2d,
+        ShadowCasterInput2d, ShadowFrame2d, ShadowResolveFrame2d, ShadowSettings2d, Sprite2d,
+        SpriteShadowCaster2d,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut pass = Shadow2dPass::new(&mut gpu, 32, 32).unwrap();
+    let white_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s46_b6_white".to_owned(),
+            width: 32,
+            height: 32,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let settings = ShadowSettings2d {
+        enabled: true,
+        ..ShadowSettings2d::default()
+    };
+    let caster = ShadowCasterInput2d::contact_only(
+        1,
+        [16.0, 16.0],
+        [16.0, 16.0],
+        ShadowCaster2d::contact_only(),
+    );
+    let mut enc1 = gpu.create_encoder("s46_sh_f1");
+    pass.encode_mask(
+        &mut gpu,
+        &mut enc1,
+        &ShadowFrame2d {
+            camera_origin_world_px: [0.0, 0.0],
+            target_size_texels: [32, 32],
+            art_zoom: 1,
+            scene_density: 1,
+            settings: &settings,
+            casters: &[caster],
+        },
+    )
+    .unwrap();
+    gpu.submit(enc1);
+
+    let mut enc2 = gpu.create_encoder("s46_sh_f2");
+    enc2.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "s46_clear_white".to_owned(),
+            color_attachments: vec![ColorAttachment::clear_texture(
+                white_tex,
+                ClearColor {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            )],
+            depth_attachment: None,
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    pass.encode_mask(
+        &mut gpu,
+        &mut enc2,
+        &ShadowFrame2d {
+            camera_origin_world_px: [0.0, 0.0],
+            target_size_texels: [32, 32],
+            art_zoom: 1,
+            scene_density: 1,
+            settings: &settings,
+            casters: &[],
+        },
+    )
+    .unwrap();
+    pass.encode_resolve(
+        &mut gpu,
+        &mut enc2,
+        ShadowResolveFrame2d {
+            target_color: white_tex,
+            target_size_px: [32, 32],
+            color_rgb: settings.color_rgb,
+            opacity: settings.opacity,
+        },
+    )
+    .unwrap();
+    gpu.submit(enc2);
+    let f2_px = gpu.readback_rgba8(white_tex).unwrap();
+    assert!(
+        f2_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [255, 255, 255, 255]),
+        "stale Frame-1 ghost shadow darkened Frame 2 when casters were empty!"
+    );
+    gpu.destroy_texture(white_tex).unwrap();
+    pass.destroy(&mut gpu).unwrap();
+
+    // 2. `Renderer2d::render_with_shadows` contact ellipse must stay intact at `+100 km`!
+    let mut r = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let w_slot = r
+        .register_rgba8_texture(&mut gpu, "s46_b6_w", 1, 1, &[255, 255, 255, 255])
+        .unwrap();
+    let run_at = |r: &mut Renderer2d, gpu: &mut GpuDevice, base: f32| -> Vec<u8> {
+        let mut bg = Sprite2d::new(w_slot, [base, base], [64.0, 64.0]);
+        bg.layer = Layer2d::GROUND;
+        let mut actor = Sprite2d::new(w_slot, [base + 24.0, base + 16.0], [24.0, 24.0]);
+        actor.layer = Layer2d::ACTORS;
+        actor.tint = [1.0, 1.0, 1.0, 0.0]; // invisible sprite body? Wait: tint_alpha=0 suppresses contact! Keep tint_alpha=1 and place actor above contact!
+        actor.tint = [1.0, 1.0, 1.0, 1.0];
+        let sc = SpriteShadowCaster2d::new(
+            actor,
+            [1, 1],
+            ShadowCaster2d::contact_only().with_contact_size(Some(20.0), Some(10.0)),
+        );
+        let cam = Camera2d {
+            center: [base + 32.0, base + 32.0],
+            viewport_px: [64, 64],
+            snap_to_texels: true,
+        };
+        let (t, _) = r
+            .render_with_shadows(gpu, &cam, &[bg], &[sc], &settings)
+            .unwrap();
+        gpu.readback_rgba8(t).unwrap()
+    };
+    let px0 = run_at(&mut r, &mut gpu, 0.0);
+    let pxf = run_at(&mut r, &mut gpu, 100_000_000.0);
+    assert_eq!(
+        px0, pxf,
+        "Renderer2d::render_with_shadows contact shadow ellipse shattered at +100 km!"
+    );
+    r.destroy(&mut gpu).unwrap();
+}

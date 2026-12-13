@@ -48,6 +48,40 @@ pub struct RingSlice {
     pub size_bytes: u64,
 }
 
+/// Fixed-width (`u32`/`u64`, zero `usize`) utilization snapshot for a [`DynamicBufferRing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BufferRingStats {
+    /// Debug label of the ring buffer.
+    pub label: String,
+    /// Aligned capacity reserved per frame-in-flight (`u64` bytes).
+    pub bytes_per_frame: u64,
+    /// Number of frame partitions cycled by [`DynamicBufferRing::begin_frame`].
+    pub frames_in_flight: u32,
+    /// Bytes allocated so far in the current frame partition.
+    pub used_in_frame: u64,
+    /// High-water mark of bytes allocated in any single frame partition since creation or [`DynamicBufferRing::reset_peak`].
+    pub peak_used_in_frame: u64,
+    /// Current-frame utilization in permille (`0..=1000`, ceiling-rounded).
+    pub utilization_permille: u32,
+    /// High-water utilization in permille (`0..=1000`, ceiling-rounded).
+    pub peak_utilization_permille: u32,
+}
+
+#[inline]
+fn permille_ceil_u64(used: u64, cap: u64) -> u32 {
+    if cap == 0 || used == 0 {
+        return 0;
+    }
+    if used >= cap {
+        return 1_000;
+    }
+    let num = u128::from(used) * 1_000;
+    let den = u128::from(cap);
+    let q = num.div_ceil(den).min(1_000);
+    u32::try_from(q).unwrap_or(1_000)
+}
+
 /// Pure fixed-width `u64` multi-frame ring-offset allocator (GPU-free, testable at `> 4 GiB`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingAllocator {
@@ -56,6 +90,7 @@ pub struct RingAllocator {
     alignment: u64,
     frame_slot: u32,
     cursor_in_frame: u64,
+    peak_used_in_frame: u64,
 }
 
 impl RingAllocator {
@@ -97,7 +132,25 @@ impl RingAllocator {
             alignment: eff_alignment,
             frame_slot: 0,
             cursor_in_frame: 0,
+            peak_used_in_frame: 0,
         })
+    }
+
+    /// Number of frame partitions in flight.
+    #[must_use]
+    pub const fn frames_in_flight(&self) -> u32 {
+        self.frames_in_flight
+    }
+
+    /// High-water mark of bytes consumed in any single frame partition.
+    #[must_use]
+    pub const fn peak_used_in_frame(&self) -> u64 {
+        self.peak_used_in_frame
+    }
+
+    /// Resets [`Self::peak_used_in_frame`] back to [`Self::used_in_frame`].
+    pub const fn reset_peak(&mut self) {
+        self.peak_used_in_frame = self.cursor_in_frame;
     }
 
     /// Total byte capacity across all in-flight frame partitions (`u64`).
@@ -165,11 +218,15 @@ impl RingAllocator {
                     context: "RingAllocator::allocate::global_offset",
                 })?;
         self.cursor_in_frame = next_cursor;
+        if next_cursor > self.peak_used_in_frame {
+            self.peak_used_in_frame = next_cursor;
+        }
         Ok((global_offset, copy_len))
     }
 
-    const fn rollback_cursor(&mut self, prev_cursor: u64) {
+    const fn rollback_cursor(&mut self, prev_cursor: u64, prev_peak: u64) {
         self.cursor_in_frame = prev_cursor;
+        self.peak_used_in_frame = prev_peak;
     }
 }
 
@@ -224,6 +281,34 @@ impl DynamicBufferRing {
         self.allocator.bytes_per_frame()
     }
 
+    /// High-water mark of bytes consumed in any single frame partition.
+    #[must_use]
+    pub const fn peak_used_in_frame(&self) -> u64 {
+        self.allocator.peak_used_in_frame()
+    }
+
+    /// Resets the single-frame byte high-water mark to [`Self::used_in_frame`].
+    pub const fn reset_peak(&mut self) {
+        self.allocator.reset_peak();
+    }
+
+    /// Captures a fixed-width [`BufferRingStats`] telemetry snapshot.
+    #[must_use]
+    pub fn stats(&self) -> BufferRingStats {
+        let cap = self.allocator.bytes_per_frame();
+        let used = self.allocator.used_in_frame();
+        let peak = self.allocator.peak_used_in_frame();
+        BufferRingStats {
+            label: self.label.clone(),
+            bytes_per_frame: cap,
+            frames_in_flight: self.allocator.frames_in_flight(),
+            used_in_frame: used,
+            peak_used_in_frame: peak,
+            utilization_permille: permille_ceil_u64(used, cap),
+            peak_utilization_permille: permille_ceil_u64(peak, cap),
+        }
+    }
+
     /// Advances to the next in-flight frame partition.
     pub fn begin_frame(&mut self) {
         self.allocator.begin_frame();
@@ -240,6 +325,7 @@ impl DynamicBufferRing {
             context: "DynamicBufferRing::write_bytes::len_u64",
         })?;
         let prev_cursor = self.allocator.used_in_frame();
+        let prev_peak = self.allocator.peak_used_in_frame();
         let (offset, padded_len) = self.allocator.allocate(&self.label, len_u64)?;
         let write_res = if padded_len == len_u64 {
             gpu.write_buffer_transient(self.buffer, offset, bytes)
@@ -256,7 +342,7 @@ impl DynamicBufferRing {
             }
         };
         if let Err(err) = write_res {
-            self.allocator.rollback_cursor(prev_cursor);
+            self.allocator.rollback_cursor(prev_cursor, prev_peak);
             return Err(err);
         }
         Ok(RingSlice {

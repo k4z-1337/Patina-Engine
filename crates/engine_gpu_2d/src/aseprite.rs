@@ -42,6 +42,7 @@ const ASE_FILE_MAGIC: u16 = 0xA5E0;
 const ASE_FRAME_MAGIC: u16 = 0xF1FA;
 
 const CHUNK_OLD_PALETTE: u16 = 0x0004;
+const CHUNK_OLD_PALETTE_64: u16 = 0x0011;
 const CHUNK_LAYER: u16 = 0x2004;
 const CHUNK_CEL: u16 = 0x2005;
 const CHUNK_TAGS: u16 = 0x2018;
@@ -384,7 +385,7 @@ impl AsepriteDoc2d {
         let h = usize::from(self.height);
         let mut out = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
 
-        let mut order: Vec<(i32, u16, usize)> = frame
+        let mut order: Vec<(i32, i16, usize)> = frame
             .cels
             .iter()
             .enumerate()
@@ -395,10 +396,14 @@ impl AsepriteDoc2d {
                     return None;
                 }
                 let sort_order = i32::from(cel.layer_index) + i32::from(cel.z_index);
-                Some((sort_order, cel.layer_index, ci))
+                Some((sort_order, cel.z_index, ci))
             })
             .collect();
-        order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        order.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
 
         for (_, _, ci) in order {
             let cel = &frame.cels[ci];
@@ -824,15 +829,12 @@ fn compose_ase_pixel(back: [u8; 4], front: [u8; 4], weight: u8, mode: u16) -> [u
     } else {
         return normal;
     }
-    let mixed = ase_over(back, blended, alpha);
     if back[3] == 255 {
-        mixed
+        ase_over(back, blended, alpha)
     } else {
-        ase_mix(
-            ase_mix(normal, mixed, back[3]),
-            mixed,
-            ase_mul_u8(back[3], alpha),
-        )
+        let mut src = ase_mix(front, blended, back[3]);
+        src[3] = front[3];
+        ase_over(back, src, alpha)
     }
 }
 
@@ -965,6 +967,7 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
         usize::from(num_colors)
     };
     let mut palette = vec![[0, 0, 0, 255]; initial_pal_len];
+    let mut saw_new_palette = false;
     let mut layers = Vec::<AseLayer2d>::new();
     let mut layer_is_background = Vec::<bool>::new();
     let mut group_visible_stack = Vec::<bool>::new();
@@ -1128,6 +1131,7 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                     });
                 }
                 CHUNK_PALETTE => {
+                    saw_new_palette = true;
                     let pal_size = cc.read_u32("pal_size")?;
                     let first = cc.read_u32("pal_first")?;
                     let last = cc.read_u32("pal_last")?;
@@ -1170,7 +1174,36 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                             let r = cc.read_u8("old_pal_r")?;
                             let g = cc.read_u8("old_pal_g")?;
                             let b = cc.read_u8("old_pal_b")?;
-                            if pal_cursor < 256 {
+                            if !saw_new_palette && pal_cursor < 256 {
+                                if pal_cursor >= palette.len() {
+                                    palette.resize(pal_cursor + 1, [0, 0, 0, 255]);
+                                }
+                                palette[pal_cursor] = [r, g, b, 255];
+                            }
+                            pal_cursor = pal_cursor.saturating_add(1);
+                        }
+                    }
+                }
+                CHUNK_OLD_PALETTE_64 => {
+                    let num_packets = cc.read_u16("old_pal64_packets")?;
+                    let mut pal_cursor = 0usize;
+                    let scale_6bit = |v: u8| -> u8 {
+                        u8::try_from((u16::from(v.min(63)) * 255 + 31) / 63).unwrap_or(255)
+                    };
+                    for _ in 0..num_packets {
+                        let skip_entries = usize::from(cc.read_u8("old_pal64_skip")?);
+                        let count_raw = cc.read_u8("old_pal64_count")?;
+                        let count = if count_raw == 0 {
+                            256usize
+                        } else {
+                            usize::from(count_raw)
+                        };
+                        pal_cursor = pal_cursor.saturating_add(skip_entries);
+                        for _ in 0..count {
+                            let r = scale_6bit(cc.read_u8("old_pal64_r")?);
+                            let g = scale_6bit(cc.read_u8("old_pal64_g")?);
+                            let b = scale_6bit(cc.read_u8("old_pal64_b")?);
+                            if !saw_new_palette && pal_cursor < 256 {
                                 if pal_cursor >= palette.len() {
                                     palette.resize(pal_cursor + 1, [0, 0, 0, 255]);
                                 }
@@ -1213,9 +1246,11 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                         let sy = cc.read_i32("slice_y")?;
                         let sw = cc.read_u32("slice_w")?;
                         let sh = cc.read_u32("slice_h")?;
+                        let neg_dx = sx.min(0);
+                        let neg_dy = sy.min(0);
                         let nine_slice_center = if has_nine {
-                            let cx = cc.read_i32("slice_cx")?;
-                            let cy = cc.read_i32("slice_cy")?;
+                            let cx = cc.read_i32("slice_cx")?.saturating_add(neg_dx);
+                            let cy = cc.read_i32("slice_cy")?.saturating_add(neg_dy);
                             let cw = cc.read_u32("slice_cw")?;
                             let ch = cc.read_u32("slice_ch")?;
                             Some(clip_ase_rect_i32_u32(cx, cy, cw, ch))
@@ -1223,8 +1258,8 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                             None
                         };
                         let pivot = if has_pivot {
-                            let px = cc.read_i32("slice_px")?;
-                            let py = cc.read_i32("slice_py")?;
+                            let px = cc.read_i32("slice_px")?.saturating_add(neg_dx);
+                            let py = cc.read_i32("slice_py")?.saturating_add(neg_dy);
                             Some([px, py])
                         } else {
                             None

@@ -50,8 +50,8 @@ use crate::decals::{
     MAX_DECALS_3D, decal_unit_cube_geometry,
 };
 use crate::dof_fxaa::{
-    DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,
-    FxaaUniform3d,
+    DOF_BOKEH_3D_WGSL, DOF_PREPASS_3D_WGSL, DOF_PREPASS_BINDING_ARRAY_3D_WGSL,
+    DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings, FxaaUniform3d,
 };
 use crate::foliage3d::{
     FOLIAGE_3D_WGSL, FoliageField3d, FoliageInstanceGpu3d, FoliageUniform3d, FoliageVertex3d,
@@ -1483,6 +1483,38 @@ pub struct Frame3dStats {
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
     pub active_features: Vec<String>,
+}
+
+impl Frame3dStats {
+    /// Fixed-width `u32` total GPU draw-call count across all executed 3D geometry and post-process
+    /// passes in this frame (feeding [`engine_gpu::GpuDiagnosticsSnapshot::draw_calls_last_frame`]).
+    #[must_use]
+    pub fn total_draw_calls(&self) -> u32 {
+        let mut draws = 1_u32; // sky + tonemap baseline
+        draws = draws.saturating_add(self.shadow_draws);
+        draws = draws.saturating_add(self.spot_shadow_draws);
+        draws = draws.saturating_add(self.point_shadow_draws);
+        draws = draws.saturating_add(self.forward_draws);
+        draws = draws.saturating_add(self.transparent_draws);
+        draws = draws.saturating_add(self.outline_draws);
+        draws = draws.saturating_add(self.instanced_batches_drawn);
+        draws = draws.saturating_add(self.debris_forward_draws);
+        draws = draws.saturating_add(self.debris_shadow_draws);
+        draws = draws.saturating_add(u32::from(self.debug_line_segments_drawn > 0));
+        draws = draws.saturating_add(u32::from(self.billboard_quads_drawn > 0));
+        draws = draws.saturating_add(self.decals_drawn);
+        draws = draws.saturating_add(self.water_planes_drawn);
+        draws = draws.saturating_add(u32::from(self.foliage_instances_drawn > 0));
+        draws = draws.saturating_add(u32::from(self.ssao_enabled).saturating_mul(4));
+        draws = draws.saturating_add(u32::from(self.ssr_enabled).saturating_mul(2));
+        draws = draws.saturating_add(u32::from(self.volumetric_light_enabled).saturating_mul(3));
+        draws = draws.saturating_add(u32::from(self.dof_enabled).saturating_mul(2));
+        draws = draws.saturating_add(u32::from(self.bloom_enabled).saturating_mul(3));
+        draws = draws.saturating_add(u32::from(self.fxaa_enabled));
+        draws = draws.saturating_add(u32::from(self.selection_outline_enabled).saturating_mul(2));
+        draws = draws.saturating_add(1); // tonemap pass
+        draws
+    }
 }
 
 /// Byte stride of [`InstanceGpu3d`] on Vertex Buffer Slot 1 (`96` bytes).
@@ -4005,8 +4037,7 @@ fn sample_color_lut_3d(srgb_in: vec3<f32>) -> vec3<f32> {
     return mix(s0, s1, frac_b);
 }
 
-@fragment
-fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
+fn eval_tonemap_srgb(in: TmVsOut) -> vec4<f32> {
     let sample_rgba = textureSample(hdr_tex, hdr_sampler, in.uv);
     let bloom_rgb = max(textureSample(bloom_tex, hdr_sampler, in.uv).rgb * params.hdr_decode_scale, vec3<f32>(0.0));
     let ssr_sample = textureSample(ssr_tex, hdr_sampler, in.uv);
@@ -4020,7 +4051,7 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
             linear_to_srgb_channel(raw_ssr.g),
             linear_to_srgb_channel(raw_ssr.b),
         );
-        return tonemap_encode_output(vec4<f32>(srgb_ssr, 1.0));
+        return vec4<f32>(srgb_ssr, 1.0);
     }
 
     if (params.debug_bypass > 0.5) {
@@ -4030,7 +4061,7 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
             linear_to_srgb_channel(raw_dbg.g),
             linear_to_srgb_channel(raw_dbg.b),
         );
-        return tonemap_encode_output(vec4<f32>(srgb_dbg, 1.0));
+        return vec4<f32>(srgb_dbg, 1.0);
     }
 
     var base_hdr = max(sample_rgba.rgb * params.hdr_decode_scale, vec3<f32>(0.0));
@@ -4111,7 +4142,23 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
         let graded = sample_color_lut_3d(srgb);
         srgb = clamp(mix(srgb, graded, lut_w), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    return tonemap_encode_output(vec4<f32>(srgb, 1.0));
+    return vec4<f32>(srgb, 1.0);
+}
+
+@fragment
+fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
+    return tonemap_encode_output(eval_tonemap_srgb(in));
+}
+
+@fragment
+fn fs_tonemap_srgb_target(in: TmVsOut) -> @location(0) vec4<f32> {
+    let srgb_rgba = eval_tonemap_srgb(in);
+    return vec4<f32>(
+        srgb_to_linear_channel(srgb_rgba.r),
+        srgb_to_linear_channel(srgb_rgba.g),
+        srgb_to_linear_channel(srgb_rgba.b),
+        srgb_rgba.a,
+    );
 }
 "#;
 
@@ -7614,11 +7661,16 @@ impl Renderer3d {
             sample_count: 1,
         })?;
         let tonemap_present_pipeline = if let Some(surface_fmt) = config.present_format {
+            let frag_entry = if surface_fmt.is_srgb() {
+                "fs_tonemap_srgb_target"
+            } else {
+                "fs_tonemap"
+            };
             Some(gpu.create_render_pipeline(&RenderPipelineDesc {
                 label: "tonemap_present_pipeline_3d".to_owned(),
                 shader: tonemap_shader,
                 vertex_entry: "vs_tonemap".to_owned(),
-                fragment_entry: Some("fs_tonemap".to_owned()),
+                fragment_entry: Some(frag_entry.to_owned()),
                 bind_group_layouts: vec![tonemap_bgl],
                 vertex_buffers: Vec::new(),
                 color_targets: vec![ColorTargetState {
@@ -11444,6 +11496,13 @@ impl Renderer3d {
         let frame_ubo = self.frame_uniform_buf;
         let obj_bgl = self.object_bgl;
         let lin_samp = self.linear_sampler;
+        let use_ba = self.use_binding_array_materials;
+        let mat_bgl = if use_ba {
+            self.texture_table.bind_group_layout()
+        } else {
+            self.material_bounded_bgl
+                .expect("bounded material bgl present when not binding-array")
+        };
         let mut rb = ResourceInitRollback3d::default();
         let built = (|| -> Result<Dof3dResources, GpuError> {
             let prepass_tex = rb.tex(gpu.create_texture(&TextureDesc {
@@ -11491,9 +11550,14 @@ impl Renderer3d {
                     },
                 }],
             })?);
+            let dof_prepass_wgsl = if use_ba {
+                DOF_PREPASS_BINDING_ARRAY_3D_WGSL
+            } else {
+                DOF_PREPASS_3D_WGSL
+            };
             let prepass_shader = rb.shader(gpu.create_shader(&ShaderDesc {
                 label: "dof_prepass_3d".to_owned(),
-                wgsl: SSAO_PREPASS_WGSL.to_owned(),
+                wgsl: dof_prepass_wgsl.to_owned(),
             })?);
             let prepass_vtx_layout = VertexBufferLayout {
                 array_stride: 56,
@@ -11508,6 +11572,11 @@ impl Renderer3d {
                         offset: 12,
                         shader_location: 1,
                         format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 24,
+                        shader_location: 2,
+                        format: VertexFormat::Float32x2,
                     },
                     VertexAttribute {
                         offset: 48,
@@ -11560,9 +11629,9 @@ impl Renderer3d {
             let dof_desc_back = RenderPipelineDesc {
                 label: "dof_prepass_pipeline_3d".to_owned(),
                 shader: prepass_shader,
-                vertex_entry: "vs_ssao_prepass".to_owned(),
-                fragment_entry: Some("fs_ssao_prepass".to_owned()),
-                bind_group_layouts: vec![prepass_frame_bgl, obj_bgl],
+                vertex_entry: "vs_dof_prepass".to_owned(),
+                fragment_entry: Some("fs_dof_prepass".to_owned()),
+                bind_group_layouts: vec![prepass_frame_bgl, obj_bgl, mat_bgl],
                 vertex_buffers: vec![prepass_vtx_layout.clone(), inst_layout.clone()],
                 color_targets: vec![ColorTargetState {
                     format: TextureFormat::Rgba8Unorm,
@@ -11589,9 +11658,9 @@ impl Renderer3d {
             let dof_desc_ds = RenderPipelineDesc {
                 label: "dof_prepass_ds_pipeline_3d".to_owned(),
                 shader: prepass_shader,
-                vertex_entry: "vs_ssao_prepass".to_owned(),
-                fragment_entry: Some("fs_ssao_prepass".to_owned()),
-                bind_group_layouts: vec![prepass_frame_bgl, obj_bgl],
+                vertex_entry: "vs_dof_prepass".to_owned(),
+                fragment_entry: Some("fs_dof_prepass".to_owned()),
+                bind_group_layouts: vec![prepass_frame_bgl, obj_bgl, mat_bgl],
                 vertex_buffers: vec![prepass_vtx_layout, inst_layout],
                 color_targets: vec![ColorTargetState {
                     format: TextureFormat::Rgba8Unorm,
@@ -11834,11 +11903,16 @@ impl Renderer3d {
                 sample_count: 1,
             })?);
             let fxaa_present_pipeline = if let Some(surface_fmt) = present_format {
+                let frag_entry = if surface_fmt.is_srgb() {
+                    "fs_fxaa_srgb_target"
+                } else {
+                    "fs_fxaa"
+                };
                 Some(rb.pipe(gpu.create_render_pipeline(&RenderPipelineDesc {
                     label: "fxaa_present_pipeline_3d".to_owned(),
                     shader: fxaa_shader,
                     vertex_entry: "vs_fxaa".to_owned(),
-                    fragment_entry: Some("fs_fxaa".to_owned()),
+                    fragment_entry: Some(frag_entry.to_owned()),
                     bind_group_layouts: vec![fxaa_bgl],
                     vertex_buffers: Vec::new(),
                     color_targets: vec![ColorTargetState {
@@ -12193,11 +12267,16 @@ impl Renderer3d {
                     sample_count: 1,
                 })?);
             let outline_present_pipeline = if let Some(surface_fmt) = present_fmt {
+                let frag_entry = if surface_fmt.is_srgb() {
+                    "fs_selection_outline_srgb_target"
+                } else {
+                    "fs_selection_outline"
+                };
                 Some(rb.pipe(gpu.create_render_pipeline(&RenderPipelineDesc {
                     label: "selection_outline_present_pipeline_3d".to_owned(),
                     shader: outline_shader,
                     vertex_entry: "vs_selection_outline".to_owned(),
-                    fragment_entry: Some("fs_selection_outline".to_owned()),
+                    fragment_entry: Some(frag_entry.to_owned()),
                     bind_group_layouts: vec![outline_bgl],
                     vertex_buffers: Vec::new(),
                     color_targets: vec![ColorTargetState {
@@ -15809,11 +15888,16 @@ impl Renderer3d {
         {
             return Ok(p);
         }
+        let frag_entry = if format.is_srgb() {
+            "fs_tonemap_srgb_target"
+        } else {
+            "fs_tonemap"
+        };
         let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
             label: format!("tonemap_ext_{format:?}_pipeline_3d"),
             shader: self.tonemap_shader,
             vertex_entry: "vs_tonemap".to_owned(),
-            fragment_entry: Some("fs_tonemap".to_owned()),
+            fragment_entry: Some(frag_entry.to_owned()),
             bind_group_layouts: vec![self.tonemap_bgl],
             vertex_buffers: Vec::new(),
             color_targets: vec![ColorTargetState {
@@ -15848,11 +15932,16 @@ impl Renderer3d {
         if let Some(&(_, p)) = fxaa.fxaa_ext_pipelines.iter().find(|&&(f, _)| f == format) {
             return Ok(p);
         }
+        let frag_entry = if format.is_srgb() {
+            "fs_fxaa_srgb_target"
+        } else {
+            "fs_fxaa"
+        };
         let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
             label: format!("fxaa_ext_{format:?}_pipeline_3d"),
             shader: fxaa.fxaa_shader,
             vertex_entry: "vs_fxaa".to_owned(),
-            fragment_entry: Some("fs_fxaa".to_owned()),
+            fragment_entry: Some(frag_entry.to_owned()),
             bind_group_layouts: vec![fxaa.fxaa_bgl],
             vertex_buffers: Vec::new(),
             color_targets: vec![ColorTargetState {
@@ -15894,11 +15983,16 @@ impl Renderer3d {
         {
             return Ok(p);
         }
+        let frag_entry = if format.is_srgb() {
+            "fs_selection_outline_srgb_target"
+        } else {
+            "fs_selection_outline"
+        };
         let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
             label: format!("selection_outline_ext_{format:?}_pipeline_3d"),
             shader: sel.outline_shader,
             vertex_entry: "vs_selection_outline".to_owned(),
-            fragment_entry: Some("fs_selection_outline".to_owned()),
+            fragment_entry: Some(frag_entry.to_owned()),
             bind_group_layouts: vec![sel.outline_bgl],
             vertex_buffers: Vec::new(),
             color_targets: vec![ColorTargetState {
@@ -16795,11 +16889,7 @@ impl Renderer3d {
             lens_params: [
                 clean_f32_3d(pfx.vignette_smoothness, 0.5, 0.05, 1.0),
                 clean_f32_3d(pfx.chromatic_aberration, 0.0, 0.0, 0.05),
-                if ext_tonemap_terminal && ext_is_srgb {
-                    1.0
-                } else {
-                    0.0
-                },
+                0.0,
                 0.0,
             ],
         };
@@ -17049,10 +17139,7 @@ impl Renderer3d {
         if fxaa_enabled {
             self.ensure_fxaa_resources(gpu)?;
             if let Some(fxaa) = &self.fxaa {
-                let mut fxaa_u = scene.fxaa.to_uniform(self.config.width, self.config.height);
-                if ext_fxaa_terminal && ext_is_srgb {
-                    fxaa_u.subpix_pad[1] = 1.0;
-                }
+                let fxaa_u = scene.fxaa.to_uniform(self.config.width, self.config.height);
                 gpu.write_buffer(fxaa.fxaa_ubo, 0, bytemuck::bytes_of(&fxaa_u))?;
             }
         }
@@ -17060,16 +17147,14 @@ impl Renderer3d {
             self.ensure_selection_id_resources(gpu)?;
             if let Some(sel) = &self.selection_id {
                 let id_u = scene.selection.to_id_pass_uniform();
-                let mut out_u = scene
+                let out_u = scene
                     .selection
                     .to_outline_uniform(self.config.width, self.config.height);
-                if ext_sel_terminal && ext_is_srgb {
-                    out_u.inv_wh_width_pad[3] = 1.0;
-                }
                 gpu.write_buffer(sel.id_pass_ubo, 0, bytemuck::bytes_of(&id_u))?;
                 gpu.write_buffer(sel.outline_ubo, 0, bytemuck::bytes_of(&out_u))?;
             }
         }
+        let _ = ext_is_srgb;
         let ext_terminal_pipe = if let Some(ext) = external_target {
             if ext_sel_terminal {
                 Some(self.ensure_selection_outline_ext_pipeline(gpu, ext.format)?)
@@ -17103,9 +17188,28 @@ impl Renderer3d {
                         continue;
                     }
                     let rel = scene.camera.relative_position(inst.position_world);
-                    let bound_r = (inst.scale.max(0.1) * inst.height_scale.max(0.1))
-                        .max(inst.scale.max(0.1))
-                        * 1.35;
+                    let clean_s = if inst.scale.is_finite() {
+                        inst.scale.clamp(0.05, 64.0)
+                    } else {
+                        1.0
+                    };
+                    let clean_hs = if inst.height_scale.is_finite() {
+                        inst.height_scale.clamp(0.05, 64.0)
+                    } else {
+                        1.0
+                    };
+                    let wind_margin = if field.wind_strength.is_finite() {
+                        field.wind_strength.abs().clamp(0.0, 16.0)
+                    } else {
+                        0.32
+                    };
+                    let trample_margin = if field.trample_world.is_some() {
+                        clean_s * 0.85
+                    } else {
+                        0.0
+                    };
+                    let bound_r =
+                        (clean_s * clean_hs).max(clean_s) * 1.35 + wind_margin + trample_margin;
                     if rel.length_squared() > max_d_sq
                         || !frustum_planes.sphere_visible(
                             (rel + Vec3::new(0.0, bound_r * 0.4, 0.0)).to_array(),
@@ -19262,12 +19366,18 @@ impl Renderer3d {
             };
             enc.render_pass(gpu, None, &dof_prepass_desc, |pass| {
                 let mut active_pipe = dof.prepass_pipeline;
+                let mut bound_mat_bg =
+                    self.resolve_material_bind_group(MaterialTexturesHandle3d::default());
                 pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, dof.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
+                pass.set_bind_group(2, bound_mat_bg)?;
                 if let Some(ring_slice) = instance_slice {
                     for (i, item) in scene.items[..active_item_count].iter().enumerate() {
-                        if !matches!(item.material.alpha_mode, AlphaMode3d::Opaque) {
+                        if !matches!(
+                            item.material.alpha_mode,
+                            AlphaMode3d::Opaque | AlphaMode3d::Mask { .. }
+                        ) {
                             continue;
                         }
                         if let Some(cpu_batch) = &cpu_cull_batch
@@ -19286,6 +19396,14 @@ impl Renderer3d {
                         if target_pipe != active_pipe {
                             active_pipe = target_pipe;
                             pass.set_pipeline(target_pipe)?;
+                        }
+                        if matches!(item.material.alpha_mode, AlphaMode3d::Mask { .. }) {
+                            let target_bg =
+                                self.resolve_material_bind_group(item.material.textures);
+                            if target_bg != bound_mat_bg {
+                                pass.set_bind_group(2, target_bg)?;
+                                bound_mat_bg = target_bg;
+                            }
                         }
                         let mesh = self
                             .meshes
@@ -19320,8 +19438,10 @@ impl Renderer3d {
                     }
                 }
                 for batch in &prepared_batches {
-                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Opaque)
-                        || batch.visible_count == 0
+                    if !matches!(
+                        batch.material.alpha_mode,
+                        AlphaMode3d::Opaque | AlphaMode3d::Mask { .. }
+                    ) || batch.visible_count == 0
                     {
                         continue;
                     }
@@ -19337,6 +19457,14 @@ impl Renderer3d {
                         if target_pipe != active_pipe {
                             active_pipe = target_pipe;
                             pass.set_pipeline(target_pipe)?;
+                        }
+                        if matches!(batch.material.alpha_mode, AlphaMode3d::Mask { .. }) {
+                            let target_bg =
+                                self.resolve_material_bind_group(batch.material.textures);
+                            if target_bg != bound_mat_bg {
+                                pass.set_bind_group(2, target_bg)?;
+                                bound_mat_bg = target_bg;
+                            }
                         }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -19360,7 +19488,10 @@ impl Renderer3d {
                             continue;
                         }
                         let mat = dplan.mat_materials[m_idx];
-                        if !matches!(mat.alpha_mode, AlphaMode3d::Opaque) {
+                        if !matches!(
+                            mat.alpha_mode,
+                            AlphaMode3d::Opaque | AlphaMode3d::Mask { .. }
+                        ) {
                             continue;
                         }
                         let target_pipe = if mat.double_sided {
@@ -19371,6 +19502,13 @@ impl Renderer3d {
                         if target_pipe != active_pipe {
                             active_pipe = target_pipe;
                             pass.set_pipeline(target_pipe)?;
+                        }
+                        if matches!(mat.alpha_mode, AlphaMode3d::Mask { .. }) {
+                            let target_bg = self.resolve_material_bind_group(mat.textures);
+                            if target_bg != bound_mat_bg {
+                                pass.set_bind_group(2, target_bg)?;
+                                bound_mat_bg = target_bg;
+                            }
                         }
                         let mesh_idx = if bucket.lod == 0 {
                             dplan.mat_lod0_mesh[m_idx]
@@ -19485,7 +19623,24 @@ impl Renderer3d {
             store: StoreOp::Store,
         };
 
-        // Pass D: Declared TonemapPass -> offscreen LDR (or external target when Tonemap is terminal)
+        // Pass D: Declared TonemapPass -> always populate offscreen LDR (`self.ldr_color_tex`),
+        // plus external target when Tonemap is terminal.
+        {
+            let tonemap_desc = RenderPassDesc {
+                label: "tonemap_ldr_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    self.ldr_color_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &tonemap_desc, |pass| {
+                pass.set_pipeline(self.tonemap_ldr_pipeline)?;
+                pass.set_bind_group(0, self.tonemap_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+        }
         if let (true, Some(ext), Some(ext_pipe)) =
             (ext_tonemap_terminal, external_target, ext_terminal_pipe)
         {
@@ -19510,24 +19665,9 @@ impl Renderer3d {
                 pass.draw(0..3, 0..1);
                 Ok(())
             })?;
-        } else {
-            let tonemap_desc = RenderPassDesc {
-                label: "tonemap_ldr_3d".to_owned(),
-                color_attachments: vec![ColorAttachment::clear_texture(
-                    self.ldr_color_tex,
-                    ClearColor::BLACK,
-                )],
-                depth_attachment: None,
-            };
-            enc.render_pass(gpu, None, &tonemap_desc, |pass| {
-                pass.set_pipeline(self.tonemap_ldr_pipeline)?;
-                pass.set_bind_group(0, self.tonemap_bg)?;
-                pass.draw(0..3, 0..1);
-                Ok(())
-            })?;
         }
 
-        // Optional FXAA 3.11 pass on tonemapped LDR (or external target when FXAA is terminal)
+        // Optional FXAA 3.11 pass on tonemapped LDR (always keeps `self.ldr_color_tex` current, plus external target when FXAA is terminal)
         if fxaa_enabled && let Some(fxaa) = &self.fxaa {
             enc.copy_texture_to_texture_mip(
                 gpu,
@@ -19538,6 +19678,20 @@ impl Renderer3d {
                 self.config.width,
                 self.config.height,
             )?;
+            let fxaa_ldr_desc = RenderPassDesc {
+                label: "fxaa_ldr_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    self.ldr_color_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &fxaa_ldr_desc, |pass| {
+                pass.set_pipeline(fxaa.fxaa_ldr_pipeline)?;
+                pass.set_bind_group(0, fxaa.fxaa_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
             if let (true, Some(ext), Some(ext_pipe)) =
                 (ext_fxaa_terminal, external_target, ext_terminal_pipe)
             {
@@ -19558,21 +19712,6 @@ impl Renderer3d {
                     );
                     pass.set_scissor_rect(vp_x, vp_y, vp_w, vp_h);
                     pass.set_pipeline(ext_pipe)?;
-                    pass.set_bind_group(0, fxaa.fxaa_bg)?;
-                    pass.draw(0..3, 0..1);
-                    Ok(())
-                })?;
-            } else {
-                let fxaa_desc = RenderPassDesc {
-                    label: "fxaa_ldr_3d".to_owned(),
-                    color_attachments: vec![ColorAttachment::clear_texture(
-                        self.ldr_color_tex,
-                        ClearColor::BLACK,
-                    )],
-                    depth_attachment: None,
-                };
-                enc.render_pass(gpu, None, &fxaa_desc, |pass| {
-                    pass.set_pipeline(fxaa.fxaa_ldr_pipeline)?;
                     pass.set_bind_group(0, fxaa.fxaa_bg)?;
                     pass.draw(0..3, 0..1);
                     Ok(())
@@ -19624,7 +19763,13 @@ impl Renderer3d {
                                 bound_mat_bg = target_bg;
                             }
                         }
-                        let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
                         let inst_off = ring_slice
                             .offset
                             .checked_add(
@@ -19751,6 +19896,20 @@ impl Renderer3d {
                 self.config.width,
                 self.config.height,
             )?;
+            let sel_ldr_desc = RenderPassDesc {
+                label: "selection_outline_ldr_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    self.ldr_color_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &sel_ldr_desc, |pass| {
+                pass.set_pipeline(sel.outline_ldr_pipeline)?;
+                pass.set_bind_group(0, sel.outline_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
             if let (true, Some(ext), Some(ext_pipe)) =
                 (ext_sel_terminal, external_target, ext_terminal_pipe)
             {
@@ -19771,21 +19930,6 @@ impl Renderer3d {
                     );
                     pass.set_scissor_rect(vp_x, vp_y, vp_w, vp_h);
                     pass.set_pipeline(ext_pipe)?;
-                    pass.set_bind_group(0, sel.outline_bg)?;
-                    pass.draw(0..3, 0..1);
-                    Ok(())
-                })?;
-            } else {
-                let sel_desc = RenderPassDesc {
-                    label: "selection_outline_ldr_3d".to_owned(),
-                    color_attachments: vec![ColorAttachment::clear_texture(
-                        self.ldr_color_tex,
-                        ClearColor::BLACK,
-                    )],
-                    depth_attachment: None,
-                };
-                enc.render_pass(gpu, None, &sel_desc, |pass| {
-                    pass.set_pipeline(sel.outline_ldr_pipeline)?;
                     pass.set_bind_group(0, sel.outline_bg)?;
                     pass.draw(0..3, 0..1);
                     Ok(())
@@ -20621,6 +20765,7 @@ mod shader_contract_tests {
             entry_points: vec![
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_tonemap"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_tonemap"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_tonemap_srgb_target"),
             ],
             ..ShaderContract::default()
         })
@@ -21107,6 +21252,36 @@ mod shader_contract_tests {
             )
             .unwrap();
 
+        let dof_prepass_val = validate_contract(&ShaderContract {
+            name: "dof_prepass_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: DOF_PREPASS_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_dof_prepass"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_dof_prepass"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("dof_prepass_3d must validate for GLSL ES 3.00");
+        validate_contract(&ShaderContract {
+            name: "dof_prepass_binding_array_3d".to_owned(),
+            tier: ShaderTier::NativeModern,
+            wgsl: DOF_PREPASS_BINDING_ARRAY_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_dof_prepass"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_dof_prepass"),
+            ],
+            fallback_shader: Some("dof_prepass_3d".to_owned()),
+            ..ShaderContract::default()
+        })
+        .expect("dof_prepass_binding_array_3d must validate for NativeModern");
+        dof_prepass_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        dof_prepass_val
+            .assert_struct_layout::<ObjectUniform3d>("ObjectUniform3d", obj_fields)
+            .unwrap();
+
         let dof_val = validate_contract(&ShaderContract {
             name: "dof_bokeh_3d".to_owned(),
             tier: ShaderTier::WebGl2Compat,
@@ -21142,6 +21317,7 @@ mod shader_contract_tests {
             entry_points: vec![
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_fxaa"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_fxaa"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_fxaa_srgb_target"),
             ],
             ..ShaderContract::default()
         })
@@ -21310,6 +21486,7 @@ mod shader_contract_tests {
             entry_points: vec![
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_selection_outline"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_selection_outline"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_selection_outline_srgb_target"),
             ],
             ..ShaderContract::default()
         })

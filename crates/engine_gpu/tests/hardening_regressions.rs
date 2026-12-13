@@ -4541,3 +4541,287 @@ fn repro_s45_bug2_multihop_and_diamond_fallback_cascade_skip_and_zero_pass_optio
         "enabled zero-pass optional feature was falsely downgraded to Disabled"
     );
 }
+
+#[test]
+fn repro_s46_bug1_tier0_attachment_and_stride_limits_storage_size_align_and_reload_cap_guard() {
+    use engine_gpu::{
+        BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind,
+        BindingResource, BlendMode, BufferDesc, BufferUsage, ColorTargetState, CompareOp, CullMode,
+        DepthBias, DepthState, GpuDevice, GpuError, GpuTier, NegotiationPolicy, PrimitiveTopology,
+        RenderPipelineDesc, ShaderDesc, ShaderStages, TextureFormat, VertexAttribute,
+        VertexBufferLayout, VertexFormat, VertexStepMode,
+    };
+
+    let policy_t0 = NegotiationPolicy {
+        force_tier0_compat: true,
+        ..NegotiationPolicy::default()
+    };
+    let Ok(mut gpu_t0) = GpuDevice::new_headless_blocking(&policy_t0) else {
+        return;
+    };
+    let sh = gpu_t0
+        .create_shader(&ShaderDesc {
+            label: "s46_t0_mrt_sh".to_owned(),
+            wgsl: "
+                @vertex fn vs(@location(0) p: vec4<f32>) -> @builtin(position) vec4<f32> { return p; }
+                struct Out5 {
+                    @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32>,
+                    @location(2) c2: vec4<f32>, @location(3) c3: vec4<f32>,
+                    @location(4) c4: vec4<f32>,
+                }
+                @fragment fn fs() -> Out5 {
+                    return Out5(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+                }
+            "
+            .to_owned(),
+        })
+        .unwrap();
+    let five_targets = vec![
+        ColorTargetState {
+            format: TextureFormat::R8Unorm,
+            blend: BlendMode::Opaque,
+        };
+        5
+    ];
+    let res_5mrt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gpu_t0.create_render_pipeline(&RenderPipelineDesc {
+            label: "s46_t0_5mrt".to_owned(),
+            shader: sh,
+            vertex_entry: "vs".to_owned(),
+            fragment_entry: Some("fs".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: vec![VertexBufferLayout {
+                array_stride: 16,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x4,
+                }],
+            }],
+            color_targets: five_targets,
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+    }));
+    assert!(
+        matches!(
+            res_5mrt,
+            Ok(Err(GpuError::InvalidDescriptor {
+                field: "RenderPipelineDesc.color_targets",
+                ..
+            }))
+        ),
+        "Tier0 5-MRT pipeline must return structured Err(InvalidDescriptor), got {res_5mrt:?}"
+    );
+
+    let res_stride256 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gpu_t0.create_render_pipeline(&RenderPipelineDesc {
+            label: "s46_t0_stride256".to_owned(),
+            shader: sh,
+            vertex_entry: "vs".to_owned(),
+            fragment_entry: None,
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: vec![VertexBufferLayout {
+                array_stride: 256,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x4,
+                }],
+            }],
+            color_targets: Vec::new(),
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::Less,
+                bias: DepthBias::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+    }));
+    assert!(
+        matches!(
+            res_stride256,
+            Ok(Err(GpuError::InvalidDescriptor {
+                field: "VertexBufferLayout.array_stride",
+                ..
+            }))
+        ),
+        "Tier0 stride 256 (> 255) must return structured Err(InvalidDescriptor), got {res_stride256:?}"
+    );
+
+    #[cfg(feature = "hot-reload")]
+    {
+        use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier};
+        let nm = ShaderContract {
+            name: "s46_nm_ba".to_owned(),
+            tier: ShaderTier::NativeModern,
+            wgsl: "
+                enable wgpu_binding_array;
+                @group(0) @binding(0) var texs: binding_array<texture_2d<f32>, 4>;
+                @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4(0.0); }
+                @fragment fn fs() -> @location(0) vec4<f32> { return textureLoad(texs[0], vec2(0, 0), 0); }
+            "
+            .to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs"),
+            ],
+            fallback_shader: Some("s46_t0_fb".to_owned()),
+            ..ShaderContract::default()
+        };
+        let reload_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gpu_t0.reload_shader(sh, &nm)
+        }));
+        assert!(
+            matches!(reload_res, Ok(Err(GpuError::HotReloadRejected { .. }))),
+            "hot-reloading NativeModern binding_array onto Tier0 device must return HotReloadRejected without panicking, got {reload_res:?}"
+        );
+    }
+
+    let mut enc_empty = gpu_t0.create_encoder("s46_lost_timings");
+    let ts_sub = enc_empty.resolve_timestamps(&gpu_t0);
+    gpu_t0.submit(enc_empty);
+    gpu_t0.simulate_device_loss();
+    assert!(
+        matches!(
+            gpu_t0.readback_timings(&ts_sub),
+            Err(GpuError::DeviceLost { .. })
+        ),
+        "readback_timings on lost device must fail fast with Err(DeviceLost)"
+    );
+
+    if let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        && gpu.capabilities().tier >= GpuTier::Tier1WebGpuCore
+    {
+        let s_bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "s46_storage_bgl".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::COMPUTE,
+                    kind: BindingKind::StorageBufferReadOnly,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+        let s_buf = gpu
+            .create_buffer(&BufferDesc {
+                label: "s46_storage_buf".to_owned(),
+                size_bytes: 16,
+                usage: BufferUsage::STORAGE,
+            })
+            .unwrap();
+        let unaligned_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "s46_unaligned_storage_size".to_owned(),
+                layout: s_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: s_buf,
+                        offset: 0,
+                        size: Some(6),
+                    },
+                }],
+            })
+        }));
+        assert!(
+            matches!(
+                unaligned_res,
+                Ok(Err(GpuError::InvalidDescriptor {
+                    field: "BindGroupEntry.resource",
+                    ..
+                }))
+            ),
+            "storage buffer binding size=6 (% 4 != 0) must return structured Err(InvalidDescriptor), got {unaligned_res:?}"
+        );
+        gpu.destroy_buffer(s_buf).unwrap();
+        gpu.destroy_bind_group_layout(s_bgl).unwrap();
+    }
+}
+
+#[cfg(feature = "naga-validate")]
+#[test]
+fn repro_s46_bug2_shader_contract_rejects_webgl2_texture_gather_1d_fine_derivatives_and_oversized_ubo()
+ {
+    use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract};
+
+    let gather_wgsl = "
+        @group(0) @binding(0) var t: texture_2d<f32>;
+        @group(0) @binding(1) var s: sampler;
+        @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4(0.0); }
+        @fragment fn fs() -> @location(0) vec4<f32> { return textureGather(0, t, s, vec2(0.5)); }
+    ";
+    assert!(
+        validate_contract(&ShaderContract {
+            name: "s46_bad_gather_t0".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: gather_wgsl.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs"),
+            ],
+            ..ShaderContract::default()
+        })
+        .is_err(),
+        "WebGl2Compat must reject GLSL ES 3.10+ textureGather"
+    );
+    assert!(
+        validate_contract(&ShaderContract {
+            name: "s46_gather_t1_no_fallback".to_owned(),
+            tier: ShaderTier::WebGpuCore,
+            wgsl: gather_wgsl.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs"),
+            ],
+            fallback_shader: None,
+            ..ShaderContract::default()
+        })
+        .is_err(),
+        "WebGpuCore using textureGather without fallback_shader must be rejected"
+    );
+
+    for (label, bad_wgsl) in [
+        (
+            "texture_1d",
+            "@group(0) @binding(0) var t: texture_1d<f32>;
+             @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4(f32(textureDimensions(t)), 0.0, 0.0, 1.0); }
+             @fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }",
+        ),
+        (
+            "dpdxFine",
+            "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4(0.0); }
+             @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return vec4(dpdxFine(p.x)); }",
+        ),
+        (
+            "ubo_over_16kib",
+            "struct Big { data: array<vec4<f32>, 1025>, }
+             @group(0) @binding(0) var<uniform> u: Big;
+             @vertex fn vs() -> @builtin(position) vec4<f32> { return u.data[0]; }
+             @fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }",
+        ),
+    ] {
+        assert!(
+            validate_contract(&ShaderContract {
+                name: format!("s46_bad_webgl2_{label}"),
+                tier: ShaderTier::WebGl2Compat,
+                wgsl: bad_wgsl.to_owned(),
+                entry_points: vec![
+                    EntryPointSpec::new(ShaderStage::Vertex, "vs"),
+                    EntryPointSpec::new(ShaderStage::Fragment, "fs"),
+                ],
+                ..ShaderContract::default()
+            })
+            .is_err(),
+            "WebGl2Compat must reject {label}"
+        );
+    }
+}

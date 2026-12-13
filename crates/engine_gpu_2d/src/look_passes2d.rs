@@ -822,6 +822,23 @@ pub struct LookFrameStats2d {
     pub debug_overlay_draws: u32,
 }
 
+impl LookFrameStats2d {
+    /// Conservative fixed-width `u32` total GPU draw-call count across all executed phases in this
+    /// frame (feeding [`engine_gpu::GpuDiagnosticsSnapshot::draw_calls_last_frame`]).
+    #[must_use]
+    pub fn total_draw_calls_estimate(&self) -> u32 {
+        let mut draws = 0_u32;
+        draws = draws.saturating_add(self.executed_phases.len().try_into().unwrap_or(u32::MAX));
+        draws = draws.saturating_add(self.lighting.occlusion_maps_built);
+        draws = draws.saturating_add(u32::from(self.lighting.shadow_resolved));
+        draws = draws.saturating_add(self.bloom_levels.saturating_mul(2));
+        draws = draws.saturating_add(self.custom_post_draws);
+        draws = draws.saturating_add(self.mask_draws);
+        draws = draws.saturating_add(self.debug_overlay_draws);
+        draws
+    }
+}
+
 /// Frame inputs supplied to [`LookPasses2d::encode_frame`] and [`LookPasses2d::render_frame`].
 #[derive(Debug, Clone, Copy)]
 pub struct LookFrame2d<'a> {

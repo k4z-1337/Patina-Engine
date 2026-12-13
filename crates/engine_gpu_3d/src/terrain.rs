@@ -314,20 +314,22 @@ impl Heightfield3d {
         self.heights.get(idx).copied().unwrap_or(0.0)
     }
 
-    /// Computes the smooth central-difference surface normal at grid sample `(ix, iz)`.
-    #[must_use]
-    pub fn normal_at_grid(&self, ix: u32, iz: u32) -> [f32; 3] {
-        let x0 = ix.saturating_sub(1);
-        let x1 = (ix + 1).min(self.width - 1);
-        let z0 = iz.saturating_sub(1);
-        let z1 = (iz + 1).min(self.depth - 1);
+    fn normal_from_neighbors(
+        &self,
+        ix: u32,
+        iz: u32,
+        x0: u32,
+        x1: u32,
+        z0: u32,
+        z1: u32,
+    ) -> [f32; 3] {
         let cs = if self.cell_size.is_finite() && self.cell_size > 0.0 {
             f64::from(self.cell_size)
         } else {
             return [0.0, 1.0, 0.0];
         };
-        let dx = f64::from(x1 - x0) * cs;
-        let dz = f64::from(z1 - z0) * cs;
+        let dx = f64::from(x1.saturating_sub(x0)) * cs;
+        let dz = f64::from(z1.saturating_sub(z0)) * cs;
         let dh_dx = if dx > 0.0 {
             (f64::from(self.height_at_grid(x1, iz)) - f64::from(self.height_at_grid(x0, iz))) / dx
         } else {
@@ -350,6 +352,16 @@ impl Heightfield3d {
         } else {
             [0.0, 1.0, 0.0]
         }
+    }
+
+    /// Computes the smooth central-difference surface normal at grid sample `(ix, iz)`.
+    #[must_use]
+    pub fn normal_at_grid(&self, ix: u32, iz: u32) -> [f32; 3] {
+        let x0 = ix.saturating_sub(1);
+        let x1 = (ix + 1).min(self.width - 1);
+        let z0 = iz.saturating_sub(1);
+        let z1 = (iz + 1).min(self.depth - 1);
+        self.normal_from_neighbors(ix, iz, x0, x1, z0, z1)
     }
 
     fn sample_local_height_at_grid_coords(&self, gx: f64, gz: f64) -> Option<f64> {
@@ -525,7 +537,13 @@ impl Heightfield3d {
         #[allow(clippy::cast_possible_truncation)]
         let inv_max_z = (1.0 / f64::from((self.depth - 1).max(1))) as f32;
 
-        let make_vertex = |ix: u32, iz: u32, y_drop: f32| -> Vertex3d {
+        let make_vertex = |ci: usize, ri: usize, y_drop: f32| -> Vertex3d {
+            let ix = xs[ci];
+            let iz = zs[ri];
+            let x0 = xs[ci.saturating_sub(1)];
+            let x1 = xs[(ci + 1).min(xs.len() - 1)];
+            let z0 = zs[ri.saturating_sub(1)];
+            let z1 = zs[(ri + 1).min(zs.len() - 1)];
             #[allow(clippy::cast_possible_truncation)]
             let fx = f64::from(ix) as f32;
             #[allow(clippy::cast_possible_truncation)]
@@ -540,7 +558,7 @@ impl Heightfield3d {
             #[allow(clippy::cast_possible_truncation)]
             let y = (f64::from(self.height_at_grid(ix, iz)) - f64::from(y_drop))
                 .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
-            let n_arr = self.normal_at_grid(ix, iz);
+            let n_arr = self.normal_from_neighbors(ix, iz, x0, x1, z0, z1);
             let nd = glam::DVec3::new(
                 f64::from(n_arr[0]),
                 f64::from(n_arr[1]),
@@ -566,9 +584,9 @@ impl Heightfield3d {
             usize::try_from(cols * rows).unwrap_or(4)
                 + usize::try_from(2 * (cols + rows)).unwrap_or(8),
         );
-        for &iz in &zs {
-            for &ix in &xs {
-                vertices.push(make_vertex(ix, iz, 0.0));
+        for ri in 0..zs.len() {
+            for ci in 0..xs.len() {
+                vertices.push(make_vertex(ci, ri, 0.0));
             }
         }
 
@@ -592,10 +610,10 @@ impl Heightfield3d {
             0.0
         };
         if drop > 1e-4 {
-            let mut add_skirt_edge = |edge_indices: &[(u32, u32, u32)]| {
+            let mut add_skirt_edge = |edge_indices: &[(usize, usize, u32)]| {
                 let base_v = u32::try_from(vertices.len()).unwrap_or(0);
-                for &(ix, iz, _) in edge_indices {
-                    vertices.push(make_vertex(ix, iz, drop));
+                for &(ci, ri, _) in edge_indices {
+                    vertices.push(make_vertex(ci, ri, drop));
                 }
                 for k in 0..edge_indices.len().saturating_sub(1) {
                     let k_u = u32::try_from(k).unwrap_or(0);
@@ -608,17 +626,18 @@ impl Heightfield3d {
             };
 
             // North edge (z = 0, x increasing): outward normal points -Z.
-            let north: Vec<(u32, u32, u32)> = (0..cols)
-                .map(|c| (xs[usize::try_from(c).unwrap_or(0)], zs[0], c))
+            let north: Vec<(usize, usize, u32)> = (0..cols)
+                .map(|c| (usize::try_from(c).unwrap_or(0), 0, c))
                 .collect();
             add_skirt_edge(&north);
 
             // East edge (x = max, z increasing): outward normal points +X.
-            let east: Vec<(u32, u32, u32)> = (0..rows)
+            let east_ci = usize::try_from(cols - 1).unwrap_or(0);
+            let east: Vec<(usize, usize, u32)> = (0..rows)
                 .map(|r| {
                     (
-                        xs[usize::try_from(cols - 1).unwrap_or(0)],
-                        zs[usize::try_from(r).unwrap_or(0)],
+                        east_ci,
+                        usize::try_from(r).unwrap_or(0),
                         r * cols + (cols - 1),
                     )
                 })
@@ -626,12 +645,13 @@ impl Heightfield3d {
             add_skirt_edge(&east);
 
             // South edge (z = max, x decreasing): outward normal points +Z.
-            let south: Vec<(u32, u32, u32)> = (0..cols)
+            let south_ri = usize::try_from(rows - 1).unwrap_or(0);
+            let south: Vec<(usize, usize, u32)> = (0..cols)
                 .rev()
                 .map(|c| {
                     (
-                        xs[usize::try_from(c).unwrap_or(0)],
-                        zs[usize::try_from(rows - 1).unwrap_or(0)],
+                        usize::try_from(c).unwrap_or(0),
+                        south_ri,
                         (rows - 1) * cols + c,
                     )
                 })
@@ -639,9 +659,9 @@ impl Heightfield3d {
             add_skirt_edge(&south);
 
             // West edge (x = 0, z decreasing): outward normal points -X.
-            let west: Vec<(u32, u32, u32)> = (0..rows)
+            let west: Vec<(usize, usize, u32)> = (0..rows)
                 .rev()
-                .map(|r| (xs[0], zs[usize::try_from(r).unwrap_or(0)], r * cols))
+                .map(|r| (0, usize::try_from(r).unwrap_or(0), r * cols))
                 .collect();
             add_skirt_edge(&west);
         }

@@ -801,7 +801,7 @@ struct MeshVsOut {
 
 @vertex
 fn vs_main(in: MeshVsIn) -> MeshVsOut {
-    let screen_uv = (in.pos_px - camera.origin_inv_size.xy) * camera.origin_inv_size.zw;
+    let screen_uv = in.pos_px * camera.origin_inv_size.zw;
     let ndc_x = screen_uv.x * 2.0 - 1.0;
     let ndc_y = 1.0 - screen_uv.y * 2.0;
 

@@ -143,6 +143,24 @@ impl Default for TextureTableDesc {
     }
 }
 
+/// Fixed-width (`u32`, zero `usize`) slot occupancy telemetry for a [`TextureTable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextureTableStats {
+    /// Debug label of the texture table.
+    pub label: String,
+    /// Active lowering mode (`CompatBatched`, `WebGpuBounded`, or `NativeBindingArray`).
+    pub mode: ResourceTableMode,
+    /// Total configured slots (`>= 2`, including reserved error slot `0`).
+    pub max_slots: u32,
+    /// User-allocated live texture slots (`0..max_slots - 1`).
+    pub live_slots: u32,
+    /// Removed slots currently waiting for their retirement window before reuse.
+    pub pending_retirements: u32,
+    /// Immediately allocatable free user slots.
+    pub free_slots: u32,
+}
+
 /// Physical binding information resolved for a logical slot on the active lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedTextureBinding {
@@ -744,6 +762,21 @@ impl TextureTable {
             self.retire_or_destroy_bind_group(gpu, old_bg);
         }
         flush_res
+    }
+
+    /// Captures a fixed-width [`TextureTableStats`] occupancy snapshot (`u32`, zero `usize`).
+    #[must_use]
+    pub fn occupancy_stats(&self) -> TextureTableStats {
+        let pending = u32::try_from(self.retired_queue.len()).unwrap_or(u32::MAX);
+        let free = u32::try_from(self.free_list.len()).unwrap_or(u32::MAX);
+        TextureTableStats {
+            label: self.label.clone(),
+            mode: self.mode,
+            max_slots: self.max_slots,
+            live_slots: self.live_user_slots,
+            pending_retirements: pending,
+            free_slots: free,
+        }
     }
 
     /// Destroys all GPU bind groups, layout, default sampler, and the built-in error texture

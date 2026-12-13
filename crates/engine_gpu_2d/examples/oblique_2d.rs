@@ -288,6 +288,16 @@ fn verify_adr0009_camera_rig_digest() -> Result<u64, String> {
             ));
         }
     }
+    // Slice 46 (`DiagnosticsHudOverlay2d` `#version 300 es` contract + `RollingFrameProfiler` quantile check):
+    engine_gpu_2d::DiagnosticsHudOverlay2d::validate_webgl2_contract()
+        .map_err(|e| format!("DiagnosticsHudOverlay2d WebGL2 contract failed: {e}"))?;
+    let mut prof = engine_gpu::RollingFrameProfiler::new(60);
+    for ms in 1..=60_u64 {
+        prof.record_frame_ns(ms * 250_000, engine_gpu::TimingSource::CpuOnly);
+    }
+    if prof.frame_percentiles().map(|p| p.p95_ns) != Some(57 * 250_000) {
+        return Err("Slice 46 RollingFrameProfiler p95 ceiling-rank mismatch".to_owned());
+    }
     Ok(digest)
 }
 

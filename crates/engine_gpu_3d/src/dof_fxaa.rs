@@ -348,6 +348,229 @@ const _: () = {
     assert!(std::mem::size_of::<FxaaUniform3d>() == 32);
 };
 
+macro_rules! dof_prepass_3d_wgsl {
+    ($preamble:expr, $mat_bindings:expr, $mat_sampler:expr) => {
+        concat!(
+            $preamble,
+            r#"
+struct FrameUniform3d {
+    view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    light_view_projs: array<mat4x4<f32>, 4>,
+    sun_dir_intensity: vec4<f32>,
+    sun_color_shadow: vec4<f32>,
+    sky_horizon_near: vec4<f32>,
+    sky_zenith_far: vec4<f32>,
+    ground_ambient_hdr_scale: vec4<f32>,
+    viewport_cluster: vec4<f32>,
+    counts: vec4<u32>,
+    debug_params: vec4<f32>,
+    csm_params: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_sun_scatter: vec4<f32>,
+};
+
+struct ObjectUniform3d {
+    model: mat4x4<f32>,
+    normal_c0_metallic: vec4<f32>,
+    normal_c1_roughness: vec4<f32>,
+    normal_c2_checker: vec4<f32>,
+    base_color_tonemap: vec4<f32>,
+    emissive_style: vec4<f32>,
+    cel_params: vec4<f32>,
+    outline_color_pad: vec4<f32>,
+    texture_slots: vec4<u32>,
+    uv_normal_params: vec4<f32>,
+    pbr_ext: vec4<f32>,
+    triplanar_phase_sharp: vec4<f32>,
+};
+
+struct ObjectTable3d {
+    items: array<ObjectUniform3d, 64>,
+};
+
+struct SkinPalette3d {
+    joints: array<mat4x4<f32>, 64>,
+};
+
+@group(0) @binding(0) var<uniform> frame: FrameUniform3d;
+@group(1) @binding(0) var<uniform> objects: ObjectTable3d;
+@group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
+"#,
+            $mat_bindings,
+            r#"
+
+struct DofPrepassOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) view_normal: vec3<f32>,
+    @location(1) view_depth: f32,
+    @location(2) uv: vec2<f32>,
+    @location(3) rel_world_pos: vec3<f32>,
+    @location(4) world_normal: vec3<f32>,
+    @location(5) @interpolate(flat) object_index: u32,
+};
+
+fn eval_dof_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
+    if (skin_flag < 0.5) {
+        return mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
+    }
+    let base = u32(floor(skin_flag + 0.5)) - 1u;
+    let j0 = min(base + (joints_packed & 0xffu), 63u);
+    let j1 = min(base + ((joints_packed >> 8u) & 0xffu), 63u);
+    let j2 = min(base + ((joints_packed >> 16u) & 0xffu), 63u);
+    let j3 = min(base + ((joints_packed >> 24u) & 0xffu), 63u);
+    let w_sum = weights.x + weights.y + weights.z + weights.w;
+    if (w_sum <= 1e-4) {
+        return skin_palette.joints[j0];
+    }
+    let nw = weights / w_sum;
+    return skin_palette.joints[j0] * nw.x
+        + skin_palette.joints[j1] * nw.y
+        + skin_palette.joints[j2] * nw.z
+        + skin_palette.joints[j3] * nw.w;
+}
+
+fn dof_oct_encode_view_n(n_in: vec3<f32>) -> vec2<f32> {
+    let n = normalize(n_in);
+    let denom = max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    var p = vec2<f32>(n.x / denom, n.y / denom);
+    if (n.z < 0.0) {
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sy = select(-1.0, 1.0, p.y >= 0.0);
+        p = vec2<f32>((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sy);
+    }
+    return clamp(p * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+@vertex
+fn vs_dof_prepass(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) object_index: u32,
+    @location(5) joints_packed: u32,
+    @location(6) weights: vec4<f32>,
+    @location(7) inst_c0: vec4<f32>,
+    @location(8) inst_c1: vec4<f32>,
+    @location(9) inst_c2: vec4<f32>,
+    @location(10) inst_c3: vec4<f32>,
+    @location(11) inst_tint: vec4<f32>,
+) -> DofPrepassOut {
+    let idx = min(object_index, 63u);
+    let obj = objects.items[idx];
+    let skin_mat = eval_dof_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
+    let skin_mat3 = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
+    var active_model = obj.model;
+    var nmat = mat3x3<f32>(
+        obj.normal_c0_metallic.xyz,
+        obj.normal_c1_roughness.xyz,
+        obj.normal_c2_checker.xyz,
+    );
+    if (inst_tint.w > 0.5) {
+        active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
+        let c0 = inst_c0.xyz;
+        let c1 = inst_c1.xyz;
+        let c2 = inst_c2.xyz;
+        let cof0 = cross(c1, c2);
+        let cof1 = cross(c2, c0);
+        let cof2 = cross(c0, c1);
+        let det_inst = dot(c0, cof0);
+        let inv_det = select(1.0, 1.0 / det_inst, abs(det_inst) > 1e-8);
+        nmat = mat3x3<f32>(cof0 * inv_det, cof1 * inv_det, cof2 * inv_det);
+    }
+    let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
+    let raw_n = nmat * (skin_mat3 * normal);
+    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-12);
+    let view_pos = (frame.view * rel_world).xyz;
+    let view_n = normalize((frame.view * vec4<f32>(world_n, 0.0)).xyz);
+
+    var out: DofPrepassOut;
+    out.clip_pos = frame.view_proj * rel_world;
+    out.view_normal = view_n;
+    // Camera-to-surface focal-plane depth `-view_pos.z` across Perspective, Orthographic, AND Oblique2p5d!
+    out.view_depth = -view_pos.z;
+    out.uv = uv;
+    out.rel_world_pos = rel_world.xyz;
+    out.world_normal = world_n;
+    out.object_index = idx;
+    return out;
+}
+"#,
+            $mat_sampler,
+            r#"
+@fragment
+fn fs_dof_prepass(
+    in: DofPrepassOut,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    let obj = objects.items[in.object_index];
+    let cutoff_milli = obj.texture_slots.w & 0xFFFFu;
+    if (cutoff_milli > 0u) {
+        let uv_scale_xy = vec2<f32>(obj.uv_normal_params.x, obj.uv_normal_params.z);
+        let tex_uv = in.uv * uv_scale_xy + obj.cel_params.yz;
+        var raw_a = sample_dof_cutout_albedo_lod0(tex_uv, obj.texture_slots.x);
+        let tri_scale = obj.pbr_ext.z;
+        if (tri_scale > 0.0001) {
+            let n_geom = normalize(in.world_normal);
+            let tri_p = in.rel_world_pos * tri_scale + obj.triplanar_phase_sharp.xyz;
+            let sharpness = clamp(obj.triplanar_phase_sharp.w, 1.0, 16.0);
+            let bw_raw = pow(max(abs(n_geom), vec3<f32>(1e-4)), vec3<f32>(sharpness));
+            let bw = bw_raw / max(bw_raw.x + bw_raw.y + bw_raw.z, 1e-4);
+            raw_a = sample_dof_cutout_albedo_lod0(tri_p.zy, obj.texture_slots.x) * bw.x
+                + sample_dof_cutout_albedo_lod0(tri_p.xz, obj.texture_slots.x) * bw.y
+                + sample_dof_cutout_albedo_lod0(tri_p.xy, obj.texture_slots.x) * bw.z;
+        }
+        let base_alpha = clamp(raw_a * obj.outline_color_pad.w, 0.0, 1.0);
+        if (base_alpha < f32(cutoff_milli) * 0.001) {
+            discard;
+        }
+    }
+    let face_n = select(-in.view_normal, in.view_normal, front_facing);
+    let enc_n = dof_oct_encode_view_n(face_n);
+    let max_d = max(frame.sky_zenith_far.w, 1.0);
+    let d_norm = clamp(max(in.view_depth, 0.0) / max_d, 0.0, 0.996);
+    let scaled = d_norm * 255.0;
+    let d_hi = floor(scaled) / 255.0;
+    let d_lo = fract(scaled);
+    return vec4<f32>(enc_n.x, enc_n.y, d_hi, d_lo);
+}
+"#
+        )
+    };
+}
+
+/// Full-resolution linear focal-plane depth prepass shader for Cinema Bokeh DoF using bounded
+/// `@group(2)` material maps (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean, honors `AlphaMode3d::Mask`
+/// alpha-cutout discard and camera-look-axis depth across `Perspective`, `Orthographic`, and `Oblique2p5d`).
+pub const DOF_PREPASS_3D_WGSL: &str = dof_prepass_3d_wgsl!(
+    "",
+    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;\n@group(2) @binding(4) var emissive_tex: texture_2d<f32>;",
+    r#"
+fn sample_dof_cutout_albedo_lod0(uv: vec2<f32>, _slot: u32) -> f32 {
+    return textureSampleLevel(albedo_tex, mat_sampler, uv, 0.0).a;
+}
+"#
+);
+
+/// Full-resolution linear focal-plane depth prepass shader for Cinema Bokeh DoF using native
+/// `binding_array` (`Tier3NativeModern`).
+pub const DOF_PREPASS_BINDING_ARRAY_3D_WGSL: &str = dof_prepass_3d_wgsl!(
+    "enable wgpu_binding_array;\n",
+    "@group(2) @binding(0) var mat_textures: binding_array<texture_2d<f32>, 32>;\n@group(2) @binding(1) var mat_sampler: sampler;",
+    r#"
+fn sample_dof_cutout_albedo_lod0(uv: vec2<f32>, slot: u32) -> f32 {
+    return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0).a;
+}
+"#
+);
+
 /// 16-tap golden-angle Vogel-disk Cinema Bokeh Depth-of-Field WGSL shader
 /// (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean, uniform `textureSampleLevel`).
 pub const DOF_BOKEH_3D_WGSL: &str = r#"
@@ -383,9 +606,7 @@ fn vs_dof(@builtin(vertex_index) vid: u32) -> DofVsOut {
 }
 
 fn dof_unpack_depth(ba: vec2<f32>, far_plane: f32) -> f32 {
-    let hi = floor(ba.x * 255.0 + 0.5);
-    let lo = floor(ba.y * 255.0 + 0.5);
-    return ((hi * 256.0 + lo) / 65535.0) * far_plane;
+    return clamp(ba.x + ba.y / 255.0, 0.0, 1.0) * far_plane;
 }
 
 fn dof_signed_coc(depth: f32) -> f32 {
@@ -515,8 +736,7 @@ fn fxaa_encode_output(srgb_rgba: vec4<f32>) -> vec4<f32> {
     return srgb_rgba;
 }
 
-@fragment
-fn fs_fxaa(in: FxaaVsOut) -> @location(0) vec4<f32> {
+fn eval_fxaa_srgb(in: FxaaVsOut) -> vec4<f32> {
     let inv = fxaa.inv_wh_thresh_min.xy;
     let edge_thresh = fxaa.inv_wh_thresh_min.z;
     let edge_thresh_min = fxaa.inv_wh_thresh_min.w;
@@ -540,7 +760,7 @@ fn fs_fxaa(in: FxaaVsOut) -> @location(0) vec4<f32> {
 
     // Early exit: flat interiors & low-contrast gradients stay 100% bit-identical!
     if (luma_range < max(edge_thresh_min, luma_max * edge_thresh)) {
-        return fxaa_encode_output(rgba_m);
+        return rgba_m;
     }
 
     let luma_nw = fxaa_luma(textureSampleLevel(ldr_snap_tex, linear_sampler, clamp(in.uv + vec2<f32>(-inv.x, -inv.y), vec2<f32>(0.0005), vec2<f32>(0.9995)), 0.0).rgb);
@@ -631,7 +851,23 @@ fn fs_fxaa(in: FxaaVsOut) -> @location(0) vec4<f32> {
         clamp(final_uv, vec2<f32>(0.0005), vec2<f32>(0.9995)),
         0.0,
     ).rgb;
-    return fxaa_encode_output(vec4<f32>(final_rgb, rgba_m.a));
+    return vec4<f32>(final_rgb, rgba_m.a);
+}
+
+@fragment
+fn fs_fxaa(in: FxaaVsOut) -> @location(0) vec4<f32> {
+    return fxaa_encode_output(eval_fxaa_srgb(in));
+}
+
+@fragment
+fn fs_fxaa_srgb_target(in: FxaaVsOut) -> @location(0) vec4<f32> {
+    let srgb_rgba = eval_fxaa_srgb(in);
+    return vec4<f32>(
+        fxaa_srgb_to_linear_channel(srgb_rgba.r),
+        fxaa_srgb_to_linear_channel(srgb_rgba.g),
+        fxaa_srgb_to_linear_channel(srgb_rgba.b),
+        srgb_rgba.a,
+    );
 }
 "#;
 

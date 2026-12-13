@@ -474,10 +474,11 @@ const _: () = {
     assert!(std::mem::size_of::<GpuSdfShape2d>() == 112);
 };
 
-/// Packs a [`VectorShape2d`] into its `112`-byte GPU instance payload with conservative quad padding
+/// Packs a [`VectorShape2d`] into its `112`-byte GPU instance payload relative to `cam_origin_f64`
+/// (exact `f64` camera-relative subtraction for `+100 km` precision) with conservative quad padding
 /// so strokes, anti-aliasing fringes, capsule end-caps, and drop shadows never clip.
 #[must_use]
-pub fn pack_gpu_sdf_shape(shape: &VectorShape2d) -> GpuSdfShape2d {
+pub fn pack_gpu_sdf_shape_rel(shape: &VectorShape2d, cam_origin_f64: [f64; 2]) -> GpuSdfShape2d {
     let fin = |v: f32, def: f32| -> f32 { if v.is_finite() { v } else { def } };
     let fin_clamp = |v: f32, lo: f32, hi: f32, def: f32| -> f32 {
         if v.is_finite() { v.clamp(lo, hi) } else { def }
@@ -490,8 +491,28 @@ pub fn pack_gpu_sdf_shape(shape: &VectorShape2d) -> GpuSdfShape2d {
     let (rot_sin_f64, rot_cos_f64) = clean_rot.sin_cos();
     #[allow(clippy::cast_possible_truncation)]
     let (rot_sin, rot_cos) = (rot_sin_f64 as f32, rot_cos_f64 as f32);
-    let cx = fin_clamp(shape.center_px[0], -1.0e12, 1.0e12, 0.0);
-    let cy = fin_clamp(shape.center_px[1], -1.0e12, 1.0e12, 0.0);
+    let ox = if cam_origin_f64[0].is_finite() {
+        cam_origin_f64[0]
+    } else {
+        0.0
+    };
+    let oy = if cam_origin_f64[1].is_finite() {
+        cam_origin_f64[1]
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let cx = if shape.center_px[0].is_finite() {
+        (f64::from(shape.center_px[0]) - ox).clamp(-1.0e12, 1.0e12) as f32
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let cy = if shape.center_px[1].is_finite() {
+        (f64::from(shape.center_px[1]) - oy).clamp(-1.0e12, 1.0e12) as f32
+    } else {
+        0.0
+    };
     let hx = fin_clamp(shape.half_extents_px[0], 0.0, 1.0e9, 0.0);
     let hy = fin_clamp(shape.half_extents_px[1], 0.0, 1.0e9, 0.0);
     let stroke_w = fin_clamp(shape.stroke_width_px, 0.0, 1.0e6, 0.0);
@@ -531,6 +552,12 @@ pub fn pack_gpu_sdf_shape(shape: &VectorShape2d) -> GpuSdfShape2d {
         stroke_rgba: shape.stroke_rgba.map(|c| fin_clamp(c, 0.0, 16.0, 0.0)),
         shadow_rgba: clean_shadow_rgba,
     }
+}
+
+/// Packs a [`VectorShape2d`] into its `112`-byte GPU instance payload at world origin `[0.0, 0.0]`.
+#[must_use]
+pub fn pack_gpu_sdf_shape(shape: &VectorShape2d) -> GpuSdfShape2d {
+    pack_gpu_sdf_shape_rel(shape, [0.0, 0.0])
 }
 
 /// WebGL2 / WebGPU / Vulkan portable instanced 2D SDF vector shape shader.
@@ -579,10 +606,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     let local_p = corner * expand_half;
     let c = inst.rot_kind_param.x;
     let s = inst.rot_kind_param.y;
-    let world_px = inst.center_half.xy
+    let rel_px = inst.center_half.xy
         + vec2<f32>(local_p.x * c - local_p.y * s, local_p.x * s + local_p.y * c);
-    let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
-    let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+    let ndc_x = rel_px.x * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - rel_px.y * camera.origin_inv_size.w * 2.0;
 
     // Rotate world drop-shadow offset into local shape coordinates so shadow direction stays world-aligned.
     let sh = inst.shadow_offset_pad.xy;

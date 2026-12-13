@@ -8,9 +8,11 @@
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::capabilities::{
     AdapterProbe, DiagnosticReport, GpuCapabilities, NegotiationPolicy, freeze_capabilities,
@@ -21,11 +23,7 @@ use crate::handle::{
     BindGroupHandle, BindGroupLayoutHandle, BufferHandle, ComputePipelineHandle,
     RenderPipelineHandle, SamplerHandle, ShaderHandle, SlotMap, TextureHandle,
 };
-use crate::profiler::TimingSource;
-#[cfg(not(target_family = "wasm"))]
-use crate::profiler::ticks_to_nanos;
-#[cfg(not(target_family = "wasm"))]
-use crate::profiler::{FrameTimings, PassTiming};
+use crate::profiler::{FrameTimings, PassTiming, TimingSource, ticks_to_nanos};
 #[cfg(feature = "hot-reload")]
 use crate::shader_contract::ShaderStage;
 #[cfg(feature = "naga-validate")]
@@ -239,7 +237,8 @@ pub struct ReloadReport {
 }
 
 /// Live counts of GPU objects currently owned by a [`GpuDevice`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceStats {
     /// Live buffer handles.
     pub buffers: u32,
@@ -259,6 +258,397 @@ pub struct ResourceStats {
     pub compute_pipelines: u32,
 }
 
+/// Fixed-width (`u32`/`u64`, zero `usize`) live and high-water GPU/CPU memory telemetry for [`GpuDevice`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceMemoryStats {
+    /// Live GPU buffer allocation total (`u64` bytes).
+    pub live_buffer_bytes: u64,
+    /// High-water mark of [`Self::live_buffer_bytes`] since creation or [`GpuDevice::reset_memory_peaks`].
+    pub peak_buffer_bytes: u64,
+    /// Live estimated GPU texture VRAM total (`u64` bytes across all mips and MSAA samples).
+    pub live_texture_bytes: u64,
+    /// High-water mark of [`Self::live_texture_bytes`] since creation or [`GpuDevice::reset_memory_peaks`].
+    pub peak_texture_bytes: u64,
+    /// Droppable CPU shadow bytes currently retained for device-loss recovery.
+    pub retained_cpu_bytes: u64,
+    /// Monotonic device recovery epoch (`0` initially, incremented on each [`GpuDevice::recreate_device`]).
+    pub recovery_epoch: u32,
+}
+
+impl ResourceMemoryStats {
+    /// Combined live buffer + texture GPU memory footprint (`u64` bytes, saturating).
+    #[must_use]
+    pub const fn total_live_vram_bytes(&self) -> u64 {
+        self.live_buffer_bytes
+            .saturating_add(self.live_texture_bytes)
+    }
+
+    /// Combined peak buffer + texture GPU memory footprint (`u64` bytes, saturating).
+    #[must_use]
+    pub const fn total_peak_vram_bytes(&self) -> u64 {
+        self.peak_buffer_bytes
+            .saturating_add(self.peak_texture_bytes)
+    }
+}
+
+fn estimate_texture_vram_bytes(desc: &TextureDesc) -> u64 {
+    let bpt = desc.format.estimated_vram_bytes_per_texel();
+    let samples = u64::from(desc.sample_count.max(1));
+    let mut total = 0_u64;
+    for mip in 0..desc.mip_levels.max(1) {
+        let (mw, mh) = mip_extent_2d(desc.width, desc.height, mip);
+        let mip_bytes = u64::from(mw)
+            .saturating_mul(u64::from(mh))
+            .saturating_mul(bpt)
+            .saturating_mul(samples);
+        total = total.saturating_add(mip_bytes);
+    }
+    total
+}
+
+const TS_MAP_PENDING: u8 = 0;
+const TS_MAP_READY: u8 = 1;
+const TS_MAP_FAILED: u8 = 2;
+
+#[derive(Debug)]
+enum AsyncTimestampSlotPhase {
+    Free,
+    Submitted {
+        frame_tag: u64,
+        submission: TimestampSubmission,
+        byte_len: u64,
+        period_ns: f32,
+    },
+    Mapping {
+        frame_tag: u64,
+        submission: TimestampSubmission,
+        byte_len: u64,
+        period_ns: f32,
+        state: Arc<AtomicU8>,
+    },
+}
+
+#[derive(Debug)]
+struct AsyncTimestampSlot {
+    buffer: Option<wgpu::Buffer>,
+    capacity_bytes: u64,
+    device_epoch: u32,
+    phase: AsyncTimestampSlotPhase,
+}
+
+impl AsyncTimestampSlot {
+    const fn new() -> Self {
+        Self {
+            buffer: None,
+            capacity_bytes: 0,
+            device_epoch: 0,
+            phase: AsyncTimestampSlotPhase::Free,
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(buf) = self.buffer.take() {
+            buf.destroy();
+        }
+        self.capacity_bytes = 0;
+        self.phase = AsyncTimestampSlotPhase::Free;
+    }
+}
+
+/// Non-blocking multi-slot async GPU timestamp readback ring (native and `wasm32`).
+///
+/// Modeled on [`crate::CaptureRing`] + `origin/main:gpu_timing.rs`: never stalls the live game
+/// loop on `PollType::wait_indefinitely()`, degrades cleanly to [`TimingSource::CpuOnly`] when
+/// the active adapter lacks `TIMESTAMP_QUERY`, and automatically resets across device loss/recovery.
+#[derive(Debug)]
+pub struct AsyncTimestampRing {
+    slots: Vec<AsyncTimestampSlot>,
+    immediate_cpu_queue: Vec<(u64, FrameTimings)>,
+}
+
+impl Default for AsyncTimestampRing {
+    fn default() -> Self {
+        Self::new(2)
+    }
+}
+
+impl AsyncTimestampRing {
+    /// Creates a non-blocking timestamp readback ring with `slot_count` (`1..=8`, clamped).
+    #[must_use]
+    pub fn new(slot_count: u32) -> Self {
+        let count = usize::try_from(slot_count.clamp(1, 8)).unwrap_or(2);
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            slots.push(AsyncTimestampSlot::new());
+        }
+        Self {
+            slots,
+            immediate_cpu_queue: Vec::new(),
+        }
+    }
+
+    /// Resolves timestamps on `encoder`, copies the query resolve buffer into the next free
+    /// staging slot (if any), and submits `encoder` to `gpu` in a single queue submission.
+    ///
+    /// Returns `Ok(true)` when a timing readback was queued (either async GPU query readback or
+    /// immediate `CpuOnly` fallback) and `Ok(false)` when all GPU staging slots were busy (the
+    /// rendering commands in `encoder` are still submitted normally without stalling!).
+    pub fn submit_timed_async(
+        &mut self,
+        gpu: &GpuDevice,
+        frame_tag: u64,
+        mut encoder: FrameEncoder,
+    ) -> Result<bool, GpuError> {
+        if gpu.is_device_lost() {
+            return Err(GpuError::DeviceLost {
+                detail:
+                    "cannot submit timed commands while GPU device is lost; call recreate_device()"
+                        .to_owned(),
+            });
+        }
+        let submission = encoder.resolve_timestamps(gpu);
+        let Some(pool) = gpu.timestamps.as_ref() else {
+            let passes = submission
+                .passes
+                .iter()
+                .map(|(name, _)| PassTiming {
+                    pass_name: name.clone(),
+                    gpu_ns: None,
+                    source: TimingSource::CpuOnly,
+                })
+                .collect();
+            self.immediate_cpu_queue.push((
+                frame_tag,
+                FrameTimings {
+                    source: TimingSource::CpuOnly,
+                    timestamp_period_ns: 0.0,
+                    passes,
+                },
+            ));
+            gpu.try_submit(encoder)?;
+            return Ok(true);
+        };
+        if submission.query_count == 0 {
+            self.immediate_cpu_queue.push((
+                frame_tag,
+                FrameTimings {
+                    source: TimingSource::GpuTimestamp,
+                    timestamp_period_ns: pool.period_ns,
+                    passes: Vec::new(),
+                },
+            ));
+            gpu.try_submit(encoder)?;
+            return Ok(true);
+        }
+
+        let cur_epoch = gpu.recovery_epoch();
+        for s in &mut self.slots {
+            if s.buffer.is_some() && s.device_epoch != cur_epoch {
+                s.reset();
+            }
+        }
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|s| matches!(s.phase, AsyncTimestampSlotPhase::Free))
+        else {
+            gpu.try_submit(encoder)?;
+            return Ok(false);
+        };
+
+        let byte_len = u64::from(submission.query_count) * u64::from(wgpu::QUERY_SIZE);
+        if slot.buffer.is_none() || slot.capacity_bytes < byte_len {
+            if let Some(old) = slot.buffer.take() {
+                old.destroy();
+            }
+            let cap = byte_len.max(64 * u64::from(wgpu::QUERY_SIZE));
+            slot.buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("engine_gpu_async_timestamp_staging"),
+                size: cap,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            slot.capacity_bytes = cap;
+            slot.device_epoch = cur_epoch;
+        }
+        if let Some(staging) = slot.buffer.as_ref() {
+            encoder
+                .encoder
+                .copy_buffer_to_buffer(&pool.resolve_buffer, 0, staging, 0, byte_len);
+        }
+        gpu.try_submit(encoder)?;
+        slot.phase = AsyncTimestampSlotPhase::Submitted {
+            frame_tag,
+            submission,
+            byte_len,
+            period_ns: pool.period_ns,
+        };
+        Ok(true)
+    }
+
+    fn drain_internal(
+        &mut self,
+        gpu: &GpuDevice,
+        blocking_wait: bool,
+    ) -> Result<Vec<(u64, FrameTimings)>, GpuError> {
+        if gpu.is_device_lost() {
+            for s in &mut self.slots {
+                s.reset();
+            }
+            self.immediate_cpu_queue.clear();
+            return Err(GpuError::DeviceLost {
+                detail: "cannot poll AsyncTimestampRing while GPU device is lost; call recreate_device()".to_owned(),
+            });
+        }
+        let mut out = std::mem::take(&mut self.immediate_cpu_queue);
+        let cur_epoch = gpu.recovery_epoch();
+        let mut any_in_flight = false;
+        for slot in &mut self.slots {
+            if slot.buffer.is_some() && slot.device_epoch != cur_epoch {
+                slot.reset();
+                continue;
+            }
+            if matches!(slot.phase, AsyncTimestampSlotPhase::Submitted { .. }) {
+                let prev = std::mem::replace(&mut slot.phase, AsyncTimestampSlotPhase::Free);
+                if let AsyncTimestampSlotPhase::Submitted {
+                    frame_tag,
+                    submission,
+                    byte_len,
+                    period_ns,
+                } = prev
+                    && let Some(buf) = slot.buffer.as_ref()
+                {
+                    let state = Arc::new(AtomicU8::new(TS_MAP_PENDING));
+                    let state_cb = Arc::clone(&state);
+                    buf.slice(..byte_len)
+                        .map_async(wgpu::MapMode::Read, move |res| {
+                            let code = if res.is_ok() {
+                                TS_MAP_READY
+                            } else {
+                                TS_MAP_FAILED
+                            };
+                            state_cb.store(code, Ordering::Release);
+                        });
+                    slot.phase = AsyncTimestampSlotPhase::Mapping {
+                        frame_tag,
+                        submission,
+                        byte_len,
+                        period_ns,
+                        state,
+                    };
+                    any_in_flight = true;
+                }
+            } else if matches!(slot.phase, AsyncTimestampSlotPhase::Mapping { .. }) {
+                any_in_flight = true;
+            }
+        }
+
+        if any_in_flight {
+            let poll_ty = if blocking_wait {
+                wgpu::PollType::wait_indefinitely()
+            } else {
+                wgpu::PollType::Poll
+            };
+            gpu.device
+                .poll(poll_ty)
+                .map_err(|e| GpuError::ReadbackFailed {
+                    detail: format!("AsyncTimestampRing poll failed: {e}"),
+                })?;
+        }
+
+        for slot in &mut self.slots {
+            let code = match &slot.phase {
+                AsyncTimestampSlotPhase::Mapping { state, .. } => state.load(Ordering::Acquire),
+                _ => continue,
+            };
+            if code == TS_MAP_PENDING {
+                continue;
+            }
+            let finished = std::mem::replace(&mut slot.phase, AsyncTimestampSlotPhase::Free);
+            if code == TS_MAP_READY
+                && let AsyncTimestampSlotPhase::Mapping {
+                    frame_tag,
+                    submission,
+                    byte_len,
+                    period_ns,
+                    ..
+                } = finished
+                && let Some(buf) = slot.buffer.as_ref()
+            {
+                let ticks_opt: Option<Vec<u64>> =
+                    buf.slice(..byte_len).get_mapped_range().ok().map(|mapped| {
+                        mapped
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| u64::from_le_bytes(*c))
+                            .collect()
+                    });
+                buf.unmap();
+                if let Some(ticks) = ticks_opt {
+                    let passes = submission
+                        .passes
+                        .iter()
+                        .map(|(name, pair)| {
+                            let gpu_ns = pair.and_then(|(b_idx, e_idx)| {
+                                let b = *ticks.get(usize::try_from(b_idx).ok()?)?;
+                                let e = *ticks.get(usize::try_from(e_idx).ok()?)?;
+                                Some(ticks_to_nanos(b, e, period_ns))
+                            });
+                            PassTiming {
+                                pass_name: name.clone(),
+                                gpu_ns,
+                                source: if gpu_ns.is_some() {
+                                    TimingSource::GpuTimestamp
+                                } else {
+                                    TimingSource::CpuOnly
+                                },
+                            }
+                        })
+                        .collect();
+                    out.push((
+                        frame_tag,
+                        FrameTimings {
+                            source: TimingSource::GpuTimestamp,
+                            timestamp_period_ns: period_ns,
+                            passes,
+                        },
+                    ));
+                }
+            }
+        }
+        out.sort_by_key(|(tag, _)| *tag);
+        Ok(out)
+    }
+
+    /// Non-blocking poll returning all completed `(frame_tag, FrameTimings)` pairs ready so far
+    /// (native and `wasm32`).
+    pub fn poll_completed(
+        &mut self,
+        gpu: &GpuDevice,
+    ) -> Result<Vec<(u64, FrameTimings)>, GpuError> {
+        self.drain_internal(gpu, false)
+    }
+
+    /// Blocking flush waiting for all in-flight timestamp slots to complete (native tests/CLI).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn flush_blocking(
+        &mut self,
+        gpu: &GpuDevice,
+    ) -> Result<Vec<(u64, FrameTimings)>, GpuError> {
+        self.drain_internal(gpu, true)
+    }
+
+    /// Destroys all staging buffers owned by this ring.
+    pub fn destroy(&mut self) {
+        for s in &mut self.slots {
+            s.reset();
+        }
+        self.immediate_cpu_queue.clear();
+    }
+}
+
 /// Concrete lean GPU device owning `wgpu` objects behind fixed-width generational handles.
 #[derive(Debug)]
 pub struct GpuDevice {
@@ -270,6 +660,10 @@ pub struct GpuDevice {
     device_lost: Arc<AtomicBool>,
     recovery_epoch: u32,
     retained_cpu_bytes: u64,
+    live_buffer_bytes: u64,
+    peak_buffer_bytes: u64,
+    live_texture_bytes: u64,
+    peak_texture_bytes: u64,
     capabilities: GpuCapabilities,
     report: DiagnosticReport,
     timestamps: Option<TimestampPool>,
@@ -422,6 +816,10 @@ impl GpuDevice {
             device_lost,
             recovery_epoch: 0,
             retained_cpu_bytes: 0,
+            live_buffer_bytes: 0,
+            peak_buffer_bytes: 0,
+            live_texture_bytes: 0,
+            peak_texture_bytes: 0,
             capabilities,
             report,
             timestamps,
@@ -1121,6 +1519,26 @@ impl GpuDevice {
         }
     }
 
+    /// Fixed-width (`u32`/`u64`, zero `usize`) live and high-water GPU/CPU memory telemetry.
+    #[must_use]
+    pub fn memory_stats(&self) -> ResourceMemoryStats {
+        ResourceMemoryStats {
+            live_buffer_bytes: self.live_buffer_bytes,
+            peak_buffer_bytes: self.peak_buffer_bytes,
+            live_texture_bytes: self.live_texture_bytes,
+            peak_texture_bytes: self.peak_texture_bytes,
+            retained_cpu_bytes: self.retained_cpu_bytes,
+            recovery_epoch: self.recovery_epoch,
+        }
+    }
+
+    /// Resets [`ResourceMemoryStats::peak_buffer_bytes`] and [`ResourceMemoryStats::peak_texture_bytes`]
+    /// back to the currently live byte totals.
+    pub const fn reset_memory_peaks(&mut self) {
+        self.peak_buffer_bytes = self.live_buffer_bytes;
+        self.peak_texture_bytes = self.live_texture_bytes;
+    }
+
     /// Executes `init_fn` transactionally: if `init_fn` returns `Err`, every GPU resource handle
     /// newly allocated during `init_fn` (and still live on `self`) is automatically destroyed in
     /// reverse dependency order (`compute_pipelines`, `render_pipelines`, `bind_groups`,
@@ -1161,6 +1579,8 @@ impl GpuDevice {
         let before_bf: BTreeSet<(u32, u32)> =
             self.buffers.iter_live().map(|(i, g, _)| (i, g)).collect();
 
+        let saved_peak_buf = self.peak_buffer_bytes;
+        let saved_peak_tex = self.peak_texture_bytes;
         match init_fn(self) {
             Ok(val) => Ok(val),
             Err(err) => {
@@ -1239,6 +1659,8 @@ impl GpuDevice {
                 for (i, g) in new_bf.into_iter().rev() {
                     let _ = self.destroy_buffer(BufferHandle::from_raw_parts(i, g));
                 }
+                self.peak_buffer_bytes = saved_peak_buf.max(self.live_buffer_bytes);
+                self.peak_texture_bytes = saved_peak_tex.max(self.live_texture_bytes);
                 Err(err)
             }
         }
@@ -1313,6 +1735,10 @@ impl GpuDevice {
             desc: desc.clone(),
             retained_bytes: None,
         })?;
+        self.live_buffer_bytes = self.live_buffer_bytes.saturating_add(desc.size_bytes);
+        if self.live_buffer_bytes > self.peak_buffer_bytes {
+            self.peak_buffer_bytes = self.live_buffer_bytes;
+        }
         Ok(BufferHandle::from_raw_parts(idx, generation))
     }
 
@@ -1436,6 +1862,7 @@ impl GpuDevice {
     /// Destroys a buffer handle and invalidates all copies of that generation.
     pub fn destroy_buffer(&mut self, handle: BufferHandle) -> Result<(), GpuError> {
         let entry = self.buffers.remove(handle.index(), handle.generation())?;
+        self.live_buffer_bytes = self.live_buffer_bytes.saturating_sub(entry.desc.size_bytes);
         if let Some(retained) = entry.retained_bytes {
             let freed = u64::try_from(retained.len()).unwrap_or(0);
             self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_sub(freed);
@@ -1636,12 +2063,17 @@ impl GpuDevice {
         let mut stored_desc = desc.clone();
         stored_desc.mip_levels = mip_levels;
         stored_desc.sample_count = desc.sample_count.max(1);
+        let tex_bytes = estimate_texture_vram_bytes(&stored_desc);
         let (idx, generation) = self.textures.insert(TextureEntry {
             raw,
             view,
             desc: stored_desc,
             retained_mips: Vec::new(),
         })?;
+        self.live_texture_bytes = self.live_texture_bytes.saturating_add(tex_bytes);
+        if self.live_texture_bytes > self.peak_texture_bytes {
+            self.peak_texture_bytes = self.live_texture_bytes;
+        }
         Ok(TextureHandle::from_raw_parts(idx, generation))
     }
 
@@ -1928,6 +2360,8 @@ impl GpuDevice {
     /// Destroys a texture handle and invalidates all copies of that generation.
     pub fn destroy_texture(&mut self, handle: TextureHandle) -> Result<(), GpuError> {
         let entry = self.textures.remove(handle.index(), handle.generation())?;
+        let tex_bytes = estimate_texture_vram_bytes(&entry.desc);
+        self.live_texture_bytes = self.live_texture_bytes.saturating_sub(tex_bytes);
         for (_, retained) in entry.retained_mips {
             let freed = u64::try_from(retained.len()).unwrap_or(0);
             self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_sub(freed);
@@ -2048,7 +2482,7 @@ impl GpuDevice {
         // 1. Ensure the target shader handle is currently live.
         let _ = self.shaders.get(handle.index(), handle.generation())?;
 
-        // 2. Validate WGSL + tier contract before touching any GPU object.
+        // 2. Validate WGSL + tier contract AND active device capabilities before touching any GPU object.
         let validated = validate_contract(contract).map_err(|err| match err {
             GpuError::ShaderValidation { name, detail } => {
                 GpuError::HotReloadRejected { name, detail }
@@ -2058,6 +2492,31 @@ impl GpuDevice {
                 detail: other.to_string(),
             },
         })?;
+        {
+            let module = wgpu::naga::front::wgsl::parse_str(&contract.wgsl).map_err(|e| {
+                GpuError::HotReloadRejected {
+                    name: contract.name.clone(),
+                    detail: format!("WGSL parse error:\n{}", e.emit_to_string(&contract.wgsl)),
+                }
+            })?;
+            let mut naga_caps = wgpu::naga::valid::Capabilities::empty();
+            if self.capabilities.has_texture_binding_arrays {
+                naga_caps |= wgpu::naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                    | wgpu::naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+            }
+            if self.capabilities.has_subgroups {
+                naga_caps |= wgpu::naga::valid::Capabilities::SUBGROUP;
+            }
+            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), naga_caps)
+                .validate(&module)
+                .map_err(|e| GpuError::HotReloadRejected {
+                    name: contract.name.clone(),
+                    detail: format!(
+                        "shader requires capabilities not supported by active {:?} device: {e}",
+                        self.capabilities.tier
+                    ),
+                })?;
+        }
 
         // 3. Collect dependent pipelines and verify all required entry points still exist.
         let dep_render: Vec<(
@@ -2151,12 +2610,15 @@ impl GpuDevice {
 
         let mut staged_render = Vec::with_capacity(dep_render.len());
         for (idx, generation, desc, ext, layout_descs) in dep_render {
-            let (raw, _) = self.compile_render_pipeline_raw(
-                &desc,
-                &ext,
-                Some(&staged_shader),
-                Some(&layout_descs),
-            )?;
+            let (raw, _) = self
+                .compile_render_pipeline_raw(&desc, &ext, Some(&staged_shader), Some(&layout_descs))
+                .map_err(|e| GpuError::HotReloadRejected {
+                    name: contract.name.clone(),
+                    detail: format!(
+                        "dependent render pipeline `{}` rebuild failed: {e}",
+                        desc.label
+                    ),
+                })?;
             staged_render.push((
                 idx,
                 generation,
@@ -2172,11 +2634,15 @@ impl GpuDevice {
 
         let mut staged_compute = Vec::with_capacity(dep_compute.len());
         for (idx, generation, desc, layout_descs) in dep_compute {
-            let (raw, _) = self.compile_compute_pipeline_raw(
-                &desc,
-                Some(&staged_shader),
-                Some(&layout_descs),
-            )?;
+            let (raw, _) = self
+                .compile_compute_pipeline_raw(&desc, Some(&staged_shader), Some(&layout_descs))
+                .map_err(|e| GpuError::HotReloadRejected {
+                    name: contract.name.clone(),
+                    detail: format!(
+                        "dependent compute pipeline `{}` rebuild failed: {e}",
+                        desc.label
+                    ),
+                })?;
             staged_compute.push((
                 idx,
                 generation,
@@ -2872,6 +3338,16 @@ impl GpuDevice {
                                     ),
                                 });
                             }
+                            const STORAGE_BINDING_SIZE_ALIGNMENT_BYTES: u64 = 4;
+                            if !bound_size.is_multiple_of(STORAGE_BINDING_SIZE_ALIGNMENT_BYTES) {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "storage buffer `{}` bound size {bound_size} must be a multiple of {STORAGE_BINDING_SIZE_ALIGNMENT_BYTES} bytes",
+                                        buf_desc.label
+                                    ),
+                                });
+                            }
                             if bound_size > capabilities.max_storage_buffer_binding_bytes {
                                 return Err(GpuError::SizeOutOfBounds {
                                     label: format!("{}.binding[{}]", desc.label, entry.binding),
@@ -3267,11 +3743,15 @@ impl GpuDevice {
                 });
             }
         }
-        if desc.color_targets.len() > 8 {
+        let device_limits = device.limits();
+        let max_color_attachments =
+            usize::try_from(device_limits.max_color_attachments.min(8)).unwrap_or(4);
+        let max_vb_stride = u64::from(device_limits.max_vertex_buffer_array_stride).min(2048);
+        if desc.color_targets.len() > max_color_attachments {
             return Err(GpuError::InvalidDescriptor {
                 field: "RenderPipelineDesc.color_targets",
                 detail: format!(
-                    "render pipeline `{}` declares {} color targets, exceeding WebGPU maximum 8",
+                    "render pipeline `{}` declares {} color targets, exceeding active device limit {max_color_attachments}",
                     desc.label,
                     desc.color_targets.len()
                 ),
@@ -3289,11 +3769,11 @@ impl GpuDevice {
         }
         let mut seen_vertex_locations: u32 = 0;
         for (slot, vb) in desc.vertex_buffers.iter().enumerate() {
-            if vb.array_stride > 2048 || vb.array_stride % 4 != 0 {
+            if vb.array_stride > max_vb_stride || !vb.array_stride.is_multiple_of(4) {
                 return Err(GpuError::InvalidDescriptor {
                     field: "VertexBufferLayout.array_stride",
                     detail: format!(
-                        "render pipeline `{}` vertex buffer {slot}: array_stride {} must be a 4-byte multiple <= 2048",
+                        "render pipeline `{}` vertex buffer {slot}: array_stride {} must be a 4-byte multiple <= {max_vb_stride}",
                         desc.label, vb.array_stride
                     ),
                 });
@@ -3762,6 +4242,12 @@ impl GpuDevice {
         &self,
         submission: &TimestampSubmission,
     ) -> Result<FrameTimings, GpuError> {
+        if self.is_device_lost() {
+            return Err(GpuError::DeviceLost {
+                detail: "cannot readback timings while GPU device is lost; call recreate_device()"
+                    .to_owned(),
+            });
+        }
         let Some(pool) = self.timestamps.as_ref() else {
             return Ok(FrameTimings {
                 source: TimingSource::CpuOnly,
@@ -4485,11 +4971,13 @@ impl FrameEncoder {
                 ),
             });
         }
-        if desc.color_attachments.len() > 8 {
+        let max_color_attachments =
+            usize::try_from(gpu.device.limits().max_color_attachments.min(8)).unwrap_or(4);
+        if desc.color_attachments.len() > max_color_attachments {
             return Err(GpuError::InvalidDescriptor {
                 field: "RenderPassDesc.color_attachments",
                 detail: format!(
-                    "render pass `{}` declares {} color attachments, exceeding WebGPU maximum 8",
+                    "render pass `{}` declares {} color attachments, exceeding active device limit {max_color_attachments}",
                     desc.label,
                     desc.color_attachments.len()
                 ),
