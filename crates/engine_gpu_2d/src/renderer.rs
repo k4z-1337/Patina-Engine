@@ -31,6 +31,10 @@ use crate::look2d::{
     Look2dGpuResources, ScreenTransition2d, TransitionKind2d, TransitionUniformGpu,
 };
 use crate::mesh2d::{MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, Vertex2d};
+use crate::oblique::{
+    GpuObliqueSpriteInstance2d, GpuObliqueVertex2d, MAX_OBLIQUE_PROXIES_2D, Oblique2dResources,
+    ObliqueMesh2d, ObliqueSprite2d, expand_oblique_meshes_2d, pack_proxy_part_vec4s,
+};
 use crate::postfx::{
     COLOR_LUT_STRIP_HEIGHT_2D, COLOR_LUT_STRIP_WIDTH_2D, ColorLut2d, GpuBloom2dUniform,
     POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL, PostFx2dSettings,
@@ -1417,6 +1421,12 @@ pub struct FrameStats2d {
     /// Whether the lazy 2D screen transition pass (`Fade`, `Wipe`, `Mosaic`, `Flash`) executed this frame.
     #[serde(default)]
     pub transition_active: bool,
+    /// Number of 2.5D `(X, Y, H)` [`ObliqueMesh2d`] instances drawn (`0` when unused).
+    #[serde(default)]
+    pub oblique_mesh_count: u32,
+    /// Total 2.5D `(X, Y, H)` [`ObliqueMesh2d`] triangles drawn (`0` when unused).
+    #[serde(default)]
+    pub oblique_triangle_count: u32,
 }
 
 struct CoreSprites2dFeature;
@@ -4981,6 +4991,7 @@ pub struct Renderer2d {
     stencil: Option<StencilMask2dResources>,
     shadow: Option<Shadow2dGpuResources>,
     look: Option<Look2dGpuResources>,
+    oblique: Option<Oblique2dResources>,
     grade_luts: Vec<GradeLutSlot2d>,
     flash_limiter: FlashLimiter2d,
     index_textures: Vec<IndexTexSlot2d>,
@@ -5354,6 +5365,7 @@ impl Renderer2d {
             stencil: None,
             shadow: None,
             look: None,
+            oblique: None,
             grade_luts: Vec::new(),
             flash_limiter: FlashLimiter2d::new(),
             index_textures: Vec::new(),
@@ -5726,6 +5738,9 @@ impl Renderer2d {
         if let Some(mesh2d) = self.mesh2d.as_mut() {
             mesh2d.invalidate_slot(gpu, slot.index())?;
         }
+        if let Some(oblique) = self.oblique.as_mut() {
+            oblique.invalidate_slot(gpu, slot.index())?;
+        }
         if let Some(old_tex) = self.slot_textures.insert(slot.index(), new_tex) {
             gpu.destroy_texture(old_tex)?;
         }
@@ -5742,6 +5757,9 @@ impl Renderer2d {
         self.table.remove(gpu, slot)?;
         if let Some(mesh2d) = self.mesh2d.as_mut() {
             mesh2d.invalidate_slot(gpu, slot.index())?;
+        }
+        if let Some(oblique) = self.oblique.as_mut() {
+            oblique.invalidate_slot(gpu, slot.index())?;
         }
         if let Some(old_tex) = self.slot_textures.remove(&slot.index()) {
             gpu.destroy_texture(old_tex)?;
@@ -6074,9 +6092,22 @@ impl Renderer2d {
     /// Resizes viewport-dependent 2D render targets (`scene_color`, `lit_color`) without
     /// reloading sprite textures or pipelines, destroying old target handles cleanly.
     pub fn resize(&mut self, gpu: &mut GpuDevice, width: u32, height: u32) -> Result<(), GpuError> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "Renderer2d::resize(width/height)",
+                detail: format!("width ({width}) and height ({height}) must both be >= 1"),
+            });
+        }
         let max_dim = gpu.capabilities().max_texture_dimension_2d.max(64);
-        let new_w = width.clamp(16, max_dim);
-        let new_h = height.clamp(16, max_dim);
+        if width > max_dim || height > max_dim {
+            return Err(GpuError::SizeOutOfBounds {
+                label: "renderer2d_scene_color".to_owned(),
+                requested: u64::from(width.max(height)),
+                limit: u64::from(max_dim),
+            });
+        }
+        let new_w = width;
+        let new_h = height;
         if new_w == self.config.width && new_h == self.config.height {
             return Ok(());
         }
@@ -6088,43 +6119,84 @@ impl Renderer2d {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
-        let new_normal = gpu.create_texture(&TextureDesc {
+        let new_normal = match gpu.create_texture(&TextureDesc {
             label: "renderer2d_scene_normal".to_owned(),
             width: new_w,
             height: new_h,
             format: TextureFormat::Rgba8Unorm,
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
-        })?;
-        let new_lit = gpu.create_texture(&TextureDesc {
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = gpu.destroy_texture(new_scene);
+                return Err(e);
+            }
+        };
+        let new_lit = match gpu.create_texture(&TextureDesc {
             label: "renderer2d_lit_color".to_owned(),
             width: new_w,
             height: new_h,
             format: TextureFormat::Rgba8Unorm,
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
-        })?;
-        if let Some(lighting) = self.lighting.as_mut() {
-            lighting.rebind_scene_textures(gpu, new_scene, new_normal, self.nearest_sampler)?;
-        }
-        self.postfx.resize(gpu, new_w, new_h, new_scene, new_lit)?;
-        if let Some(water) = self.water.as_mut() {
-            water.resize(gpu, new_w, new_h)?;
-        }
-        if let Some(distortion) = self.distortion.as_mut() {
-            distortion.resize(gpu, new_w, new_h)?;
-        }
-        if let Some(fow) = self.fog_of_war.as_mut() {
-            fow.resize(gpu, new_w, new_h)?;
-        }
-        if let Some(stencil) = self.stencil.as_mut() {
-            stencil.resize(gpu, new_w, new_h)?;
-        }
-        if let Some(shadow) = self.shadow.as_mut() {
-            shadow.resize(gpu, new_w, new_h)?;
-        }
-        if let Some(look) = self.look.as_mut() {
-            look.resize(gpu, new_w, new_h)?;
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = gpu.destroy_texture(new_normal);
+                let _ = gpu.destroy_texture(new_scene);
+                return Err(e);
+            }
+        };
+        let sub_res: Result<(), GpuError> = (|| {
+            if let Some(lighting) = self.lighting.as_mut() {
+                lighting.rebind_scene_textures(gpu, new_scene, new_normal, self.nearest_sampler)?;
+            }
+            self.postfx.resize(gpu, new_w, new_h, new_scene, new_lit)?;
+            if let Some(water) = self.water.as_mut() {
+                water.resize(gpu, new_w, new_h)?;
+            }
+            if let Some(distortion) = self.distortion.as_mut() {
+                distortion.resize(gpu, new_w, new_h)?;
+            }
+            if let Some(fow) = self.fog_of_war.as_mut() {
+                fow.resize(gpu, new_w, new_h)?;
+            }
+            if let Some(stencil) = self.stencil.as_mut() {
+                stencil.resize(gpu, new_w, new_h)?;
+            }
+            if let Some(shadow) = self.shadow.as_mut() {
+                shadow.resize(gpu, new_w, new_h)?;
+            }
+            if let Some(look) = self.look.as_mut() {
+                look.resize(gpu, new_w, new_h)?;
+            }
+            if let Some(oblique) = self.oblique.as_mut() {
+                oblique.resize(gpu, new_w, new_h)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = sub_res {
+            // Restore lighting/postfx bindings to the still-live old targets before freeing new ones.
+            if let Some(lighting) = self.lighting.as_mut() {
+                let _ = lighting.rebind_scene_textures(
+                    gpu,
+                    self.scene_color,
+                    self.scene_normal,
+                    self.nearest_sampler,
+                );
+            }
+            let _ = self.postfx.resize(
+                gpu,
+                self.config.width,
+                self.config.height,
+                self.scene_color,
+                self.lit_color,
+            );
+            let _ = gpu.destroy_texture(new_lit);
+            let _ = gpu.destroy_texture(new_normal);
+            let _ = gpu.destroy_texture(new_scene);
+            return Err(e);
         }
         let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
         let old_normal = std::mem::replace(&mut self.scene_normal, new_normal);
@@ -6140,7 +6212,11 @@ impl Renderer2d {
     /// Sets the virtual 3D elevation height (in logical pixels above the 2D plane, default `24.0`)
     /// used when computing `N·L` lighting for sprites with [`Sprite2d::normal_texture`].
     pub fn set_normal_light_height_px(&mut self, height_px: f32) {
-        self.normal_light_height_px = height_px.max(1.0);
+        self.normal_light_height_px = if height_px.is_finite() {
+            height_px.max(1.0)
+        } else {
+            24.0
+        };
     }
 
     /// Uploads a packed `16×16×16` [`ColorLut2d`] (`256×16` `Rgba8Unorm` strip) into the live 2D
@@ -6841,6 +6917,440 @@ impl Renderer2d {
             now_ns,
             flash_enabled,
         )
+    }
+
+    /// Renders a 2.5D scene combining `(X, Y, H)` [`ObliqueMesh2d`] geometry with ground, crossing
+    /// `YSort2d` / [`crate::LightProxy2d`] actor sprites, and UI overlays (`ADR-0008` + `engine_render::oblique`
+    /// parity; strict zero GPU allocations/passes when `oblique_meshes.is_empty()`).
+    pub fn render_with_oblique(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        oblique_meshes: &[ObliqueMesh2d],
+        sprites: &[ObliqueSprite2d],
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        if oblique_meshes.is_empty() {
+            let plain: Vec<Sprite2d> = sprites.iter().map(|s| s.sprite).collect();
+            return self.render(gpu, camera, &plain, None);
+        }
+        let cam_u = camera.to_uniform();
+        let mut ob_verts: Vec<GpuObliqueVertex2d> = Vec::new();
+        let mut ob_batches: Vec<(Option<TextureSlotHandle>, std::ops::Range<u32>)> = Vec::new();
+        let drawn_meshes =
+            expand_oblique_meshes_2d(cam_u, oblique_meshes, &mut ob_verts, &mut ob_batches);
+        if drawn_meshes == 0 || ob_verts.is_empty() {
+            let plain: Vec<Sprite2d> = sprites.iter().map(|s| s.sprite).collect();
+            return self.render(gpu, camera, &plain, None);
+        }
+
+        if self.oblique.is_none() {
+            self.oblique = Some(Oblique2dResources::new(
+                gpu,
+                self.config.width,
+                self.config.height,
+                self.nearest_sampler,
+            )?);
+        }
+
+        let ox = f64::from(cam_u.origin_inv_size[0]);
+        let oy = f64::from(cam_u.origin_inv_size[1]);
+        let anchors =
+            collect_shared_group_anchors_raw_2d(sprites.iter().enumerate().map(|(seq, os)| {
+                (
+                    seq,
+                    os.sprite.sorting_group,
+                    os.sprite.ysort,
+                    os.sprite.blend,
+                    os.sprite.sort_y,
+                    os.sprite.stable_id,
+                )
+            }));
+
+        let mut ground_list: Vec<(SortKey2d, u64, usize)> = Vec::new();
+        let mut actor_list: Vec<(SortKey2d, u64, usize)> = Vec::new();
+        let mut ui_list: Vec<(SortKey2d, u64, usize)> = Vec::new();
+        for (seq, os) in sprites.iter().enumerate() {
+            let key = resolve_sprite_sort_key_2d(&os.sprite, seq, &anchors);
+            let rl = key.outer_layer();
+            if rl >= RenderLayer2d::UI {
+                ui_list.push((key, os.sprite.stable_id, seq));
+            } else if rl < RenderLayer2d::ACTORS {
+                ground_list.push((key, os.sprite.stable_id, seq));
+            } else {
+                actor_list.push((key, os.sprite.stable_id, seq));
+            }
+        }
+        ground_list.sort_unstable_by_key(|&(k, id, s)| (k, id, s));
+        actor_list.sort_unstable_by_key(|&(k, id, s)| (k, id, s));
+        ui_list.sort_unstable_by_key(|&(k, id, s)| (k, id, s));
+
+        let mut proxy_bank: Vec<[f32; 4]> = Vec::new();
+        let max_proxies = usize::try_from(MAX_OBLIQUE_PROXIES_2D).unwrap_or(32);
+        let mut used_proxies = 0usize;
+
+        type ObliqueSpriteBatchList2d = (
+            Vec<GpuObliqueSpriteInstance2d>,
+            Vec<(u32, BlendMode, std::ops::Range<u32>)>,
+        );
+        let mut pack_oblique_list =
+            |list: &[(SortKey2d, u64, usize)], allow_proxy: bool| -> ObliqueSpriteBatchList2d {
+                let mut insts = Vec::with_capacity(list.len());
+                let mut batches: Vec<(u32, BlendMode, std::ops::Range<u32>)> = Vec::new();
+                for &(_, _, idx) in list {
+                    let os = &sprites[idx];
+                    let sp = &os.sprite;
+                    if !sp.pos_px[0].is_finite()
+                        || !sp.pos_px[1].is_finite()
+                        || !sp.size_px[0].is_finite()
+                        || !sp.size_px[1].is_finite()
+                        || sp.size_px[0] <= 0.0
+                        || sp.size_px[1] <= 0.0
+                    {
+                        continue;
+                    }
+                    let Ok(inst_u32) = u32::try_from(insts.len()) else {
+                        break;
+                    };
+                    let (mut u0, mut u1) = (sp.uv_rect[0], sp.uv_rect[2]);
+                    let (mut v0, mut v1) = (sp.uv_rect[1], sp.uv_rect[3]);
+                    if sp.flip_x {
+                        std::mem::swap(&mut u0, &mut u1);
+                    }
+                    if sp.flip_y {
+                        std::mem::swap(&mut v0, &mut v1);
+                    }
+                    let eff_piv = sp.effective_pivot_uv();
+                    let rot = if sp.rotation_rad.is_finite() {
+                        sp.rotation_rad
+                    } else {
+                        0.0
+                    };
+                    let shear = if sp.sway_shear_x.is_finite() {
+                        sp.sway_shear_x
+                    } else {
+                        0.0
+                    };
+                    let foot = os.resolved_foot_f64();
+                    let base_h = if os.base_height.is_finite() {
+                        os.base_height
+                    } else {
+                        0.0
+                    };
+                    let flip_sign = if sp.flip_x { -1.0 } else { 1.0 };
+
+                    let mut inv_ts = 1.0_f32;
+                    let mut ts = 1.0_f32;
+                    let mut p_base = 0.0_f32;
+                    let mut p_count = 0.0_f32;
+                    if allow_proxy
+                        && used_proxies < max_proxies
+                        && let Some(proxy) = os.proxy.as_ref().filter(|p| p.validate().is_ok())
+                        && !proxy.parts.is_empty()
+                    {
+                        if proxy_bank.is_empty() {
+                            proxy_bank.resize(max_proxies * 8 * 3, [0.0; 4]);
+                        }
+                        let base_vec = used_proxies * 8 * 3;
+                        for (pi, part) in proxy.parts.iter().take(8).enumerate() {
+                            let packed = pack_proxy_part_vec4s(&part.shape);
+                            proxy_bank[base_vec + pi * 3] = packed[0];
+                            proxy_bank[base_vec + pi * 3 + 1] = packed[1];
+                            proxy_bank[base_vec + pi * 3 + 2] = packed[2];
+                        }
+                        inv_ts = 1.0 / proxy.texel_scale;
+                        ts = proxy.texel_scale;
+                        #[allow(clippy::cast_precision_loss)]
+                        {
+                            p_base = base_vec as f32;
+                            p_count = proxy.parts.len().min(8) as f32;
+                        }
+                        used_proxies += 1;
+                    }
+
+                    #[allow(clippy::cast_possible_truncation)]
+                    let pos_rel = [
+                        (f64::from(sp.pos_px[0]) - ox) as f32,
+                        (f64::from(sp.pos_px[1]) - oy) as f32,
+                        sp.size_px[0],
+                        sp.size_px[1],
+                    ];
+                    #[allow(clippy::cast_possible_truncation)]
+                    let foot_rel = [(foot[0] - ox) as f32, (foot[1] - oy) as f32];
+                    let slot_idx = sp.texture.index();
+                    let blend = match sp.blend {
+                        BlendMode::Opaque => BlendMode::Opaque,
+                        BlendMode::Additive => BlendMode::Additive,
+                        _ => BlendMode::AlphaBlend,
+                    };
+                    insts.push(GpuObliqueSpriteInstance2d {
+                        pos_size_rel: pos_rel,
+                        uv_rect: [u0, v0, u1, v1],
+                        tint: sp.tint,
+                        rot_pivot_shear: [rot, eff_piv[0], eff_piv[1], shear],
+                        foot_base: [foot_rel[0], foot_rel[1], base_h, flip_sign],
+                        proxy_params: [inv_ts, ts, p_base, p_count],
+                    });
+                    if let Some((ls, lb, lr)) = batches.last_mut()
+                        && *ls == slot_idx
+                        && *lb == blend
+                        && lr.end == inst_u32
+                    {
+                        lr.end = inst_u32 + 1;
+                    } else {
+                        batches.push((slot_idx, blend, inst_u32..inst_u32 + 1));
+                    }
+                }
+                (insts, batches)
+            };
+
+        let (ground_insts, ground_batches) = pack_oblique_list(&ground_list, false);
+        let (actor_insts, actor_batches) = pack_oblique_list(&actor_list, true);
+        let (ui_insts, ui_batches) = pack_oblique_list(&ui_list, false);
+
+        let total_sprites = u32::try_from(
+            ground_insts
+                .len()
+                .saturating_add(actor_insts.len())
+                .saturating_add(ui_insts.len()),
+        )
+        .unwrap_or(u32::MAX);
+        let total_sprite_draws = u32::try_from(
+            ground_batches
+                .len()
+                .saturating_add(actor_batches.len())
+                .saturating_add(ui_batches.len()),
+        )
+        .unwrap_or(u32::MAX);
+        let oblique_tris = u32::try_from(ob_verts.len() / 3).unwrap_or(u32::MAX);
+
+        let (
+            depth_tex,
+            mesh_pipe,
+            mesh_cam_bg,
+            mesh_slice,
+            resolved_mesh_batches,
+            sp_pipes,
+            sp_cam_bg,
+            ground_slice,
+            resolved_ground,
+            actor_slice,
+            resolved_actor,
+            ui_slice,
+            resolved_ui,
+        ) = {
+            let ob = self.oblique.as_mut().expect("oblique initialized");
+            ob.mesh_ring.begin_frame();
+            ob.sprite_ring.begin_frame();
+            ob.write_frame_uniforms(gpu, cam_u, &proxy_bank)?;
+            let mesh_slice = ob.mesh_ring.write_slice(gpu, &ob_verts)?;
+
+            let mut resolved_mesh_batches = Vec::with_capacity(ob_batches.len());
+            for (tex_opt, range) in ob_batches {
+                let bg = match tex_opt {
+                    Some(slot) => {
+                        if let Some(&tex) = self.slot_textures.get(&slot.index()) {
+                            ob.ensure_slot_bg(gpu, slot.index(), tex, self.nearest_sampler)?
+                        } else {
+                            ob.white_bg
+                        }
+                    }
+                    None => ob.white_bg,
+                };
+                resolved_mesh_batches.push((bg, range));
+            }
+
+            let ground_slice = if ground_insts.is_empty() {
+                None
+            } else {
+                Some(ob.sprite_ring.write_slice(gpu, &ground_insts)?)
+            };
+            let actor_slice = if actor_insts.is_empty() {
+                None
+            } else {
+                Some(ob.sprite_ring.write_slice(gpu, &actor_insts)?)
+            };
+            let ui_slice = if ui_insts.is_empty() {
+                None
+            } else {
+                Some(ob.sprite_ring.write_slice(gpu, &ui_insts)?)
+            };
+
+            let mut resolve_sp = |batches: Vec<(u32, BlendMode, std::ops::Range<u32>)>| -> Result<
+                Vec<(BindGroupHandle, usize, std::ops::Range<u32>)>,
+                GpuError,
+            > {
+                let mut out = Vec::with_capacity(batches.len());
+                for (slot_idx, blend, range) in batches {
+                    let bg = if let Some(&tex) = self.slot_textures.get(&slot_idx) {
+                        ob.ensure_slot_bg(gpu, slot_idx, tex, self.nearest_sampler)?
+                    } else {
+                        ob.white_bg
+                    };
+                    let p_idx = match blend {
+                        BlendMode::Opaque => 0,
+                        BlendMode::Additive => 2,
+                        _ => 1,
+                    };
+                    out.push((bg, p_idx, range));
+                }
+                Ok(out)
+            };
+
+            let resolved_ground = resolve_sp(ground_batches)?;
+            let resolved_actor = resolve_sp(actor_batches)?;
+            let resolved_ui = resolve_sp(ui_batches)?;
+            (
+                ob.depth_tex,
+                ob.mesh_pipe,
+                ob.mesh_cam_bg,
+                mesh_slice,
+                resolved_mesh_batches,
+                ob.sprite_pipes,
+                ob.sprite_cam_bg,
+                ground_slice,
+                resolved_ground,
+                actor_slice,
+                resolved_actor,
+                ui_slice,
+                resolved_ui,
+            )
+        };
+
+        let clear = ClearColor::from_rgba8(
+            self.config.clear_rgba8[0],
+            self.config.clear_rgba8[1],
+            self.config.clear_rgba8[2],
+            self.config.clear_rgba8[3],
+        );
+        let mut enc = gpu.create_encoder("renderer2d_oblique");
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "oblique_world_2d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(self.scene_color, clear)],
+                depth_attachment: Some(DepthAttachment {
+                    texture: depth_tex,
+                    load: LoadOp::Clear(1.0),
+                    store: StoreOp::Discard,
+                    stencil: None,
+                }),
+            },
+            |pass| {
+                if let Some(gs) = ground_slice {
+                    pass.set_bind_group(0, sp_cam_bg)?;
+                    pass.set_vertex_buffer_slice(0, gs.buffer, gs.offset, Some(gs.size_bytes))?;
+                    for (bg, p_idx, range) in &resolved_ground {
+                        pass.set_pipeline(sp_pipes[*p_idx])?;
+                        pass.set_bind_group(1, *bg)?;
+                        pass.draw(0..6, range.clone());
+                    }
+                }
+
+                pass.set_pipeline(mesh_pipe)?;
+                pass.set_bind_group(0, mesh_cam_bg)?;
+                pass.set_vertex_buffer_slice(
+                    0,
+                    mesh_slice.buffer,
+                    mesh_slice.offset,
+                    Some(mesh_slice.size_bytes),
+                )?;
+                for (bg, range) in &resolved_mesh_batches {
+                    pass.set_bind_group(1, *bg)?;
+                    pass.draw(range.clone(), 0..1);
+                }
+
+                if let Some(aslice) = actor_slice {
+                    pass.set_bind_group(0, sp_cam_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        aslice.buffer,
+                        aslice.offset,
+                        Some(aslice.size_bytes),
+                    )?;
+                    for (bg, p_idx, range) in &resolved_actor {
+                        pass.set_pipeline(sp_pipes[*p_idx])?;
+                        pass.set_bind_group(1, *bg)?;
+                        pass.draw(0..6, range.clone());
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        if let Some(uslice) = ui_slice {
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "oblique_ui_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(self.scene_color),
+                        resolve_target: None,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: Some(DepthAttachment {
+                        texture: depth_tex,
+                        load: LoadOp::Clear(1.0),
+                        store: StoreOp::Discard,
+                        stencil: None,
+                    }),
+                },
+                |pass| {
+                    pass.set_bind_group(0, sp_cam_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        uslice.buffer,
+                        uslice.offset,
+                        Some(uslice.size_bytes),
+                    )?;
+                    for (bg, p_idx, range) in &resolved_ui {
+                        pass.set_pipeline(sp_pipes[*p_idx])?;
+                        pass.set_bind_group(1, *bg)?;
+                        pass.draw(0..6, range.clone());
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+
+        gpu.try_submit(enc)?;
+
+        Ok((
+            self.scene_color,
+            FrameStats2d {
+                sprite_count: total_sprites,
+                sprite_draw_calls: total_sprite_draws,
+                indexed_sprite_count: 0,
+                indexed_sprite_draw_calls: 0,
+                shape_count: 0,
+                shape_draw_calls: 0,
+                sdf_glyph_count: 0,
+                sdf_glyph_draw_calls: 0,
+                water_region_count: 0,
+                distortion_count: 0,
+                mesh_count: 0,
+                mesh_triangle_count: 0,
+                scissor_changes: 0,
+                mask_count: 0,
+                mask_draw_calls: 0,
+                active_mask_channels: 0,
+                table_mode: self.table.mode(),
+                lighting_active: false,
+                used_compute_lighting: false,
+                postfx_active: false,
+                fog_of_war_active: false,
+                weather_active: false,
+                shadow_active: false,
+                shadow_quad_count: 0,
+                shadow_draw_calls: 0,
+                grade_active: false,
+                transition_active: false,
+                oblique_mesh_count: drawn_meshes,
+                oblique_triangle_count: oblique_tris,
+            },
+        ))
     }
 
     /// Renders a 2D scene into this renderer's `(W + 2) × (H + 2)` sub-texel margin target (when
@@ -8358,11 +8868,15 @@ impl Renderer2d {
                 let mut need_sdf = false;
                 let mut need_sdf_text = false;
                 let mut need_mesh = false;
-                let ops_iter = world_ops.iter().chain(if ui_uses_stencil {
-                    ui_ops.as_slice()
-                } else {
-                    &[]
-                });
+                let ops_iter =
+                    world_receiver_ops
+                        .iter()
+                        .chain(world_ops.iter())
+                        .chain(if ui_uses_stencil {
+                            ui_ops.as_slice()
+                        } else {
+                            &[]
+                        });
                 for op in ops_iter {
                     match *op {
                         DrawOp::Sprite { blend, mask, .. } => {
@@ -9610,6 +10124,8 @@ impl Renderer2d {
                 shadow_draw_calls,
                 grade_active,
                 transition_active,
+                oblique_mesh_count: 0,
+                oblique_triangle_count: 0,
             },
         ))
     }
@@ -9719,6 +10235,9 @@ impl Renderer2d {
         }
         if let Some(look) = self.look.take() {
             look.destroy(gpu)?;
+        }
+        if let Some(oblique) = self.oblique.take() {
+            oblique.destroy(gpu)?;
         }
         for slot in self.grade_luts.drain(..) {
             if let Some((tex, _)) = slot.live {

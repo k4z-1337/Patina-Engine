@@ -399,11 +399,18 @@ pub fn pack_raw_lights_with_normal_height(
         } else {
             0.0
         };
-        dst.pos_inv_r2_intensity = [src.pos_px[0], src.pos_px[1], clean_r, clean_int];
+        let clean_coord = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let clean_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        dst.pos_inv_r2_intensity = [
+            clean_coord(src.pos_px[0]),
+            clean_coord(src.pos_px[1]),
+            clean_r,
+            clean_int,
+        ];
         dst.color_source_radius = [
-            src.color_rgb[0],
-            src.color_rgb[1],
-            src.color_rgb[2],
+            clean_nonneg(src.color_rgb[0]),
+            clean_nonneg(src.color_rgb[1]),
+            clean_nonneg(src.color_rgb[2]),
             clean_src_r,
         ];
         let outer = src.spot_outer_half_angle_rad;
@@ -427,13 +434,21 @@ pub fn pack_raw_lights_with_normal_height(
             dst.spot_dir_cos = [dir_rad.cos(), dir_rad.sin(), cos_outer, inv_span];
         }
     }
-    let occ_count = settings.occluders.len().min(MAX_SHADOW_SEGMENTS_2D);
+    let clean_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
     let mut occluders = [[0.0_f32; 4]; MAX_SHADOW_SEGMENTS_2D];
-    for (dst, seg) in occluders
-        .iter_mut()
-        .zip(settings.occluders.iter().take(occ_count))
-    {
-        *dst = [seg.a_px[0], seg.a_px[1], seg.b_px[0], seg.b_px[1]];
+    let mut occ_count = 0usize;
+    for seg in &settings.occluders {
+        if occ_count >= MAX_SHADOW_SEGMENTS_2D {
+            break;
+        }
+        if seg.a_px[0].is_finite()
+            && seg.a_px[1].is_finite()
+            && seg.b_px[0].is_finite()
+            && seg.b_px[1].is_finite()
+        {
+            occluders[occ_count] = [seg.a_px[0], seg.a_px[1], seg.b_px[0], seg.b_px[1]];
+            occ_count += 1;
+        }
     }
     #[allow(clippy::cast_precision_loss)]
     let count_f32 = count as f32;
@@ -444,13 +459,13 @@ pub fn pack_raw_lights_with_normal_height(
         viewport_px[0].max(1) as f32,
         viewport_px[1].max(1) as f32,
         occ_count_f32,
-        normal_light_height_px.max(0.0),
+        clean_nonneg(normal_light_height_px),
     ];
     GpuLighting2dBlock {
         ambient_count: [
-            settings.ambient_rgb[0].max(0.0),
-            settings.ambient_rgb[1].max(0.0),
-            settings.ambient_rgb[2].max(0.0),
+            clean_nonneg(settings.ambient_rgb[0]),
+            clean_nonneg(settings.ambient_rgb[1]),
+            clean_nonneg(settings.ambient_rgb[2]),
             count_f32,
         ],
         viewport_pad: vp,
@@ -462,18 +477,30 @@ pub fn pack_raw_lights_with_normal_height(
 /// CPU fallback mirror of the `Tier1+` compute light preprocessing pass (produces identical data).
 #[must_use]
 pub fn preprocess_lights_cpu(raw: &GpuLighting2dBlock) -> GpuLighting2dBlock {
+    let clean_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let clean_coord = |v: f32| if v.is_finite() { v } else { 0.0 };
     let mut out = *raw;
+    for c in 0..3 {
+        out.ambient_count[c] = clean_nonneg(out.ambient_count[c]);
+    }
+    out.viewport_pad[3] = clean_nonneg(out.viewport_pad[3]);
+    let raw_count = clean_nonneg(raw.ambient_count[3]);
+    let max_lights_f = f32::from(u16::try_from(MAX_LIGHTS_2D).unwrap_or(16));
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let count = (raw.ambient_count[3].max(0.0) + 0.5) as usize;
+    let count = (raw_count.min(max_lights_f) + 0.5) as usize;
     let active = count.min(MAX_LIGHTS_2D);
+    out.ambient_count[3] = u16::try_from(active).unwrap_or(0).into();
     for light in &mut out.lights[..active] {
-        let r = light.pos_inv_r2_intensity[2].max(1.0);
-        let intensity = light.pos_inv_r2_intensity[3].max(0.0);
+        light.pos_inv_r2_intensity[0] = clean_coord(light.pos_inv_r2_intensity[0]);
+        light.pos_inv_r2_intensity[1] = clean_coord(light.pos_inv_r2_intensity[1]);
+        let r = clean_nonneg(light.pos_inv_r2_intensity[2]).max(1.0);
+        let intensity = clean_nonneg(light.pos_inv_r2_intensity[3]);
         light.pos_inv_r2_intensity[2] = 1.0 / (r * r);
-        light.color_source_radius[0] *= intensity;
-        light.color_source_radius[1] *= intensity;
-        light.color_source_radius[2] *= intensity;
-        light.color_source_radius[3] = light.color_source_radius[3].max(0.0);
+        light.pos_inv_r2_intensity[3] = intensity;
+        light.color_source_radius[0] = clean_nonneg(light.color_source_radius[0]) * intensity;
+        light.color_source_radius[1] = clean_nonneg(light.color_source_radius[1]) * intensity;
+        light.color_source_radius[2] = clean_nonneg(light.color_source_radius[2]) * intensity;
+        light.color_source_radius[3] = clean_nonneg(light.color_source_radius[3]);
     }
     out
 }

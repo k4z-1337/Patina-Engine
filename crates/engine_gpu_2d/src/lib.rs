@@ -22,9 +22,11 @@ pub mod composite;
 pub mod destruction2d;
 pub mod destruction_fx2d;
 pub mod distortion;
+pub mod light_proxy2d;
 pub mod lighting;
 pub mod look2d;
 pub mod mesh2d;
+pub mod oblique;
 pub mod particles;
 pub mod postfx;
 pub mod psd;
@@ -43,6 +45,7 @@ pub mod ui;
 pub mod visibility2d;
 pub mod water;
 pub mod weather2d;
+pub mod world_space;
 
 pub use anim::{
     ClipFrame2d, FrameRect2d, LoopMode2d, MAX_SPRITE_GRID_DIM_2D, SpriteAnimator2d, SpriteClip2d,
@@ -58,7 +61,9 @@ pub use atlas::{
     MAX_SIDE_WEBGL2, PackedAtlas2d, exceeds_webgl2_texture_side, pack_sprite_atlas,
     pack_sprite_atlas_webgl2_first, slice_rgba8_grid,
 };
-pub use camera::{Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d};
+pub use camera::{
+    Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d, mul_mat4_vec4_2d,
+};
 pub use composite::{
     COMPOSITE_UPSCALE_2D_WGSL, CompositeUniform2d, CompositeUpscaler2d, ScalingMode2d,
     ViewportConfig2d, ViewportLayout2d, composite_clear_color_2d,
@@ -86,6 +91,19 @@ pub use destruction2d::{
 pub use distortion::{
     DISTORTION_2D_WGSL, Distortion2d, DistortionShape2d, GpuDistortion2d, MAX_DISTORTIONS_2D,
 };
+pub use light_proxy2d::{
+    AoSettings2d, CAMERA_RAY_DIR_2D, CARD_NORMAL_2D, DEFAULT_PROXY_ALPHA_CUTOFF_2D,
+    DirectionalRigLight2d, ExitGroup2d, GableAxis2d, LUMA709_2D, LightProxy2d, LightingSettings2d,
+    LightingTier2d, MAX_PROXY_PARTS_2D, PaintedLightingRig2d, PartInterval2d, PartShape2d,
+    PointLampRig2d, ProxyError2d, ProxyPart2d, ProxyReconstruction2d, ReceiverMask2d,
+    ReferenceFromRatio2d, ReferenceRig2d, SHADOW_BIAS_PX_DEFAULT_2D, ShadeIn2d, ShadeOut2d,
+    SkyRig2d, SrgbTables2d, UP_NORMAL_2D, band_2d, dot3_2d, e_ref_2d, exit_height_2d,
+    exposure_from_ratio_2d, ground_ratio_2d, light_band_2d, luma709_2d, normalise_intensity_2d,
+    normalise_terms_2d, np_clip_2d, np_max_2d, np_min_2d, part_aabb_2d, part_cover_2d,
+    part_interval_2d, raycast_camera_proxy_2d, reconstruct_proxy_2d, reference_from_ratio_2d,
+    shade_painted_art_2d, sky_term_2d, srgb_decode_2d, srgb_decode_f64_2d, srgb_encode_2d,
+    srgb_tables_2d, sum3_2d, unit_tint_2d, wrap_2d,
+};
 pub use lighting::{
     DynamicLighting2dFeature, GpuLight2d, GpuLighting2dBlock, Lighting2dSettings, MAX_LIGHTS_2D,
     MAX_NORMAL_MAP_DIM_2D, MAX_SHADOW_SEGMENTS_2D, PointLight2d, ShadowSegment2d,
@@ -103,6 +121,11 @@ pub use look2d::{
 pub use mesh2d::{
     LightningArc2d, MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, RibbonTrail2d,
     Vertex2d,
+};
+pub use oblique::{
+    GpuObliqueVertex2d, MAX_OBLIQUE_PROXIES_2D, MAX_OBLIQUE_VERTICES_2D, OBLIQUE_MESH_2D_WGSL,
+    OBLIQUE_SPRITE_2D_WGSL, ObliqueGeometry2d, ObliqueGeometryError2d, ObliqueMesh2d,
+    ObliqueSprite2d, ObliqueVertex2d, rasterize_oblique_scene_cpu_2d,
 };
 pub use particles::{MAX_PARTICLES_2D, Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
 pub use postfx::{
@@ -191,3 +214,11 @@ pub use visibility2d::{
 };
 pub use water::{GpuWater2d, MAX_WATER_REGIONS_2D, WATER_2D_WGSL, Water2dRegion};
 pub use weather2d::{GpuWeather2dUniform, WEATHER_2D_WGSL, Weather2dSettings};
+pub use world_space::{
+    DEPTH_RANGE_2D, OBLIQUE_HEIGHT_RANGE_2D, PixelsPerMeter2d, XYH_YUP_REFLECTION_MATRIX_2D,
+    depth_key_2d, from_plane_2d, from_shadow_screen_angle_2d, ground_under_2d,
+    light_azimuth_deg_2d, light_direction_2d, light_direction_yup_2d, light_elevation_deg_2d,
+    oblique_point_for_order_2d, quat_xyh_to_yup_2d, quat_yup_to_xyh_2d, shadow_ground_point_2d,
+    shadow_offset_per_height_2d, to_plane_2d, xyh_to_yup_2d, xyh_to_yup_meters_2d,
+    yup_meters_to_xyh_2d, yup_to_xyh_2d,
+};

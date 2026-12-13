@@ -312,17 +312,20 @@ impl RibbonTrail2d {
             };
         }
 
-        // Compute cumulative arc length for clean uniform UV and width ramps.
+        // Compute cumulative arc length in f64 so large spans never overflow f32 squares.
         let mut cum_len = Vec::with_capacity(n);
-        cum_len.push(0.0_f32);
-        let mut total_len = 0.0_f32;
+        cum_len.push(0.0_f64);
+        let mut total_len = 0.0_f64;
         for i in 1..n {
-            let dx = self.points_px[i][0] - self.points_px[i - 1][0];
-            let dy = self.points_px[i][1] - self.points_px[i - 1][1];
-            total_len += (dx * dx + dy * dy).sqrt();
+            let dx = f64::from(self.points_px[i][0]) - f64::from(self.points_px[i - 1][0]);
+            let dy = f64::from(self.points_px[i][1]) - f64::from(self.points_px[i - 1][1]);
+            let seg = dx.hypot(dy);
+            if seg.is_finite() {
+                total_len += seg;
+            }
             cum_len.push(total_len);
         }
-        let inv_total = if total_len > 1e-4 {
+        let inv_total = if total_len.is_finite() && total_len > 1e-4 {
             1.0 / total_len
         } else {
             0.0
@@ -331,38 +334,53 @@ impl RibbonTrail2d {
         let mut vertices = Vec::with_capacity(n * 2);
         let mut indices = Vec::with_capacity((n - 1) * 6);
 
-        for (i, (&p, &dist_i)) in self.points_px.iter().zip(cum_len.iter()).enumerate() {
+        for (i, (&p_raw, &dist_i)) in self.points_px.iter().zip(cum_len.iter()).enumerate() {
+            let p = [
+                if p_raw[0].is_finite() {
+                    p_raw[0].clamp(f32::MIN * 0.5, f32::MAX * 0.5)
+                } else {
+                    0.0
+                },
+                if p_raw[1].is_finite() {
+                    p_raw[1].clamp(f32::MIN * 0.5, f32::MAX * 0.5)
+                } else {
+                    0.0
+                },
+            ];
             let dir = if i == 0 {
-                norm2([self.points_px[1][0] - p[0], self.points_px[1][1] - p[1]])
+                norm2_f64(
+                    f64::from(self.points_px[1][0]) - f64::from(p_raw[0]),
+                    f64::from(self.points_px[1][1]) - f64::from(p_raw[1]),
+                )
             } else if i + 1 == n {
-                norm2([
-                    p[0] - self.points_px[i - 1][0],
-                    p[1] - self.points_px[i - 1][1],
-                ])
+                norm2_f64(
+                    f64::from(p_raw[0]) - f64::from(self.points_px[i - 1][0]),
+                    f64::from(p_raw[1]) - f64::from(self.points_px[i - 1][1]),
+                )
             } else {
-                let d0 = norm2([
-                    p[0] - self.points_px[i - 1][0],
-                    p[1] - self.points_px[i - 1][1],
-                ]);
-                let d1 = norm2([
-                    self.points_px[i + 1][0] - p[0],
-                    self.points_px[i + 1][1] - p[1],
-                ]);
+                let d0 = norm2_f64(
+                    f64::from(p_raw[0]) - f64::from(self.points_px[i - 1][0]),
+                    f64::from(p_raw[1]) - f64::from(self.points_px[i - 1][1]),
+                );
+                let d1 = norm2_f64(
+                    f64::from(self.points_px[i + 1][0]) - f64::from(p_raw[0]),
+                    f64::from(self.points_px[i + 1][1]) - f64::from(p_raw[1]),
+                );
                 let avg = [d0[0] + d1[0], d0[1] + d1[1]];
-                if (avg[0] * avg[0] + avg[1] * avg[1]) > 1e-6 {
+                if f64::from(avg[0]).hypot(f64::from(avg[1])) > 1e-3 {
                     norm2(avg)
                 } else {
                     d1
                 }
             };
             let perp = [-dir[1], dir[0]];
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
             let t = if inv_total > 0.0 {
-                (dist_i * inv_total).clamp(0.0, 1.0)
+                ((dist_i * inv_total).clamp(0.0, 1.0)) as f32
             } else {
-                let iu = u32::try_from(i).unwrap_or(0);
-                let nu = u32::try_from(n - 1).unwrap_or(1);
-                f32::from(u16::try_from(iu).unwrap_or(0))
-                    / f32::from(u16::try_from(nu).unwrap_or(1))
+                let iu = u64::try_from(i).unwrap_or(0);
+                let nu = u64::try_from(n - 1).unwrap_or(1).max(1);
+                ((iu as f64 / nu as f64).clamp(0.0, 1.0)) as f32
             };
             let half_w =
                 0.5 * (self.tail_width_px + (self.head_width_px - self.tail_width_px) * t).max(0.0);
@@ -452,9 +470,27 @@ impl LightningArc2d {
     #[must_use]
     pub fn build_mesh(&self) -> Mesh2d {
         let segs = self.segments.clamp(2, 64);
-        let dx = self.end_px[0] - self.start_px[0];
-        let dy = self.end_px[1] - self.start_px[1];
-        let dir = norm2([dx, dy]);
+        let sx = if self.start_px[0].is_finite() {
+            f64::from(self.start_px[0])
+        } else {
+            0.0
+        };
+        let sy = if self.start_px[1].is_finite() {
+            f64::from(self.start_px[1])
+        } else {
+            0.0
+        };
+        let ex = if self.end_px[0].is_finite() {
+            f64::from(self.end_px[0])
+        } else {
+            0.0
+        };
+        let ey = if self.end_px[1].is_finite() {
+            f64::from(self.end_px[1])
+        } else {
+            0.0
+        };
+        let dir = norm2_f64(ex - sx, ey - sy);
         let perp = [-dir[1], dir[0]];
 
         let mut rng = if self.seed == 0 { 1 } else { self.seed };
@@ -473,18 +509,26 @@ impl LightningArc2d {
 
         let segs_f = f32::from(u16::try_from(segs).unwrap_or(2));
         let mut pts = Vec::with_capacity(usize::try_from(segs + 1).unwrap_or(3));
+        let jit = if self.jitter_px.is_finite() {
+            self.jitter_px
+        } else {
+            0.0
+        };
         for i in 0..=segs {
             let t = f32::from(u16::try_from(i).unwrap_or(0)) / segs_f;
+            let td = f64::from(t);
             let env = (t * std::f32::consts::PI).sin();
             let offset = if i == 0 || i == segs {
                 0.0
             } else {
-                next_signed(&mut rng) * self.jitter_px * env
+                f64::from(next_signed(&mut rng) * jit * env)
             };
-            pts.push([
-                self.start_px[0] + dx * t + perp[0] * offset,
-                self.start_px[1] + dy * t + perp[1] * offset,
-            ]);
+            let px = ((1.0 - td) * sx + td * ex + f64::from(perp[0]) * offset)
+                .clamp(f64::from(f32::MIN) * 0.5, f64::from(f32::MAX) * 0.5);
+            let py = ((1.0 - td) * sy + td * ey + f64::from(perp[1]) * offset)
+                .clamp(f64::from(f32::MIN) * 0.5, f64::from(f32::MAX) * 0.5);
+            #[allow(clippy::cast_possible_truncation)]
+            pts.push([px as f32, py as f32]);
         }
 
         let glow = RibbonTrail2d {
@@ -536,9 +580,18 @@ impl LightningArc2d {
 
 #[inline]
 fn norm2(v: [f32; 2]) -> [f32; 2] {
-    let len = (v[0] * v[0] + v[1] * v[1]).sqrt();
-    if len > 1e-5 {
-        [v[0] / len, v[1] / len]
+    norm2_f64(f64::from(v[0]), f64::from(v[1]))
+}
+
+#[inline]
+fn norm2_f64(vx: f64, vy: f64) -> [f32; 2] {
+    if !vx.is_finite() || !vy.is_finite() {
+        return [1.0, 0.0];
+    }
+    let len = vx.hypot(vy);
+    if len.is_finite() && len > 1e-5 {
+        #[allow(clippy::cast_possible_truncation)]
+        [(vx / len) as f32, (vy / len) as f32]
     } else {
         [1.0, 0.0]
     }

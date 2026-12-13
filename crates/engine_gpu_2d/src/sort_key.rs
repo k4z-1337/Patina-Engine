@@ -257,8 +257,10 @@ impl SortKey2d {
                 0.0
             }
         });
+        #[allow(clippy::cast_possible_truncation)]
         let foot_y = if world_y.is_finite() {
-            wy + fy_off
+            (f64::from(wy) + f64::from(fy_off)).clamp(f64::from(f32::MIN), f64::from(f32::MAX))
+                as f32
         } else {
             0.0
         };

@@ -9490,3 +9490,950 @@ fn tile_phase_hash_2d_and_custom_data_schema_desync_tiles() {
         synced_out.iter().map(|s| s.uv_rect[0].to_bits()).collect();
     assert_eq!(synced_u0.len(), 1, "synced tiles must step in lockstep");
 }
+
+// ============================================================================
+// Slice 24 — 5 Reproduced Hardening Regressions + ADR-0007/0008/0010 WorldSpace,
+// LightProxy2d, Painted-Art Relative Lighting & 2.5D ObliqueMesh2d Proofs
+// ============================================================================
+
+#[test]
+fn repro_s24_bug1_stencil_mask_plus_active_shadow2d_renders_masked_and_indexed_ground_receivers() {
+    if std::env::var("ENGINE_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    use engine_gpu_2d::{
+        IndexedSprite2d, PaletteStrip2d, ShadowCaster2d, ShadowSettings2d, SpriteMask2d,
+        SpriteMaskInteraction, SpriteShadowCaster2d,
+    };
+    const W: u32 = 32;
+    const H: u32 = 32;
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [10, 12, 18, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let white_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "mask_white",
+            2,
+            2,
+            &[255, 255, 255, 255].repeat(4),
+        )
+        .unwrap();
+    let stone_tex = renderer
+        .register_rgba8_texture(&mut gpu, "stone", 2, 2, &[180, 170, 150, 255].repeat(4))
+        .unwrap();
+    let pal = Palette2d {
+        entries: vec![[0, 0, 0, 0], [80, 200, 120, 255]],
+    };
+    let strip = PaletteStrip2d::from_palette(&pal).unwrap();
+    let idx_img = IndexedImage2d {
+        width: 2,
+        height: 2,
+        indices: vec![1u8; 4],
+    };
+    let idx_tex = renderer
+        .register_index_texture(&mut gpu, "ground_idx", &idx_img)
+        .unwrap();
+    let pal_tex = renderer
+        .register_palette_strip(&mut gpu, "ground_pal", &strip)
+        .unwrap();
+
+    // Channel 0 stencil mask covering [0..24, 0..32].
+    let mask0 = SpriteMask2d::new(white_tex, [0.0, 0.0], [24.0, 32.0], 0);
+
+    // Ground receivers (< RenderLayer2d::ACTORS):
+    // 1) Masked RGBA8 ground sprite on [0..16, 0..32]
+    let mut masked_ground = Sprite2d::new(stone_tex, [0.0, 0.0], [16.0, 32.0])
+        .with_mask_interaction(SpriteMaskInteraction::visible_inside(0));
+    masked_ground.layer = Layer2d::GROUND;
+    masked_ground.stable_id = 1;
+
+    // 2) Indexed ground sprite on [16..32, 0..32] (no indexed sprite in `world_ops`!)
+    let mut indexed_ground = IndexedSprite2d::new(idx_tex, pal_tex, 0, [16.0, 0.0], [16.0, 32.0]);
+    indexed_ground.layer = Layer2d::GROUND;
+    indexed_ground.stable_id = 2;
+
+    // Actor shadow caster on Layer2d::ACTORS (`[6..12, 6..14]`, foot at y = 14).
+    let mut actor = Sprite2d::new(white_tex, [6.0, 6.0], [6.0, 8.0]).with_pivot_uv([0.5, 1.0]);
+    actor.layer = Layer2d::ACTORS;
+    actor.stable_id = 3;
+    let caster = SpriteShadowCaster2d::new(actor, [2, 2], ShadowCaster2d::new(0.5));
+    let shadow_cfg = ShadowSettings2d::enabled_default();
+
+    let cam = Camera2d {
+        center: [16.0, 16.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    let (tex, _stats) = renderer
+        .render_with_look(
+            &mut gpu,
+            &cam,
+            &[mask0],
+            &[],
+            &[masked_ground, actor],
+            &[indexed_ground],
+            &[caster],
+            &[],
+            Some(&shadow_cfg),
+            None,
+            None,
+            0,
+            true,
+        )
+        .expect("masked + indexed ground receivers must render cleanly when shadows + stencil masks are both active");
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * W + x) * 4).unwrap();
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    // Inside mask0 on masked RGBA8 ground: stone [180, 170, 150, 255].
+    assert_eq!(px(2, 2), [180, 170, 150, 255]);
+    // Unmasked indexed ground receiver at (28, 2): emerald [80, 200, 120, 255] (NOT clear [10, 12, 18]!).
+    assert_eq!(px(28, 2), [80, 200, 120, 255]);
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s24_bug2_lighting2d_sanitizes_infinite_and_nan_light_colors_ambient_and_occluders() {
+    let settings = Lighting2dSettings {
+        ambient_rgb: [f32::INFINITY, f32::NAN, -0.5],
+        lights: vec![PointLight2d {
+            pos_px: [f32::NAN, f32::INFINITY],
+            radius_px: 64.0,
+            intensity: 0.0,
+            color_rgb: [f32::INFINITY, f32::NAN, -2.0],
+            source_radius_px: f32::INFINITY,
+            ..PointLight2d::point([0.0, 0.0], 64.0, 0.0, [1.0, 1.0, 1.0])
+        }],
+        occluders: vec![engine_gpu_2d::ShadowSegment2d {
+            a_px: [f32::NAN, 0.0],
+            b_px: [10.0, f32::INFINITY],
+        }],
+    };
+    let raw =
+        engine_gpu_2d::pack_raw_lights_with_normal_height(&settings, [160, 90], f32::INFINITY);
+    let processed = engine_gpu_2d::preprocess_lights_cpu(&raw);
+    assert!(
+        processed
+            .ambient_count
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0),
+        "ambient_count contained non-finite/negative values: {:?}",
+        processed.ambient_count
+    );
+    assert!(
+        processed
+            .viewport_pad
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0),
+        "viewport_pad contained non-finite values: {:?}",
+        processed.viewport_pad
+    );
+    let l0 = processed.lights[0];
+    assert!(
+        l0.pos_inv_r2_intensity.iter().all(|v| v.is_finite())
+            && l0
+                .color_source_radius
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0),
+        "processed light0 poisoned with NaN/Inf: {l0:?}"
+    );
+    assert!(
+        processed.occluders[0].iter().all(|v| v.is_finite()),
+        "occluder0 contained non-finite endpoints: {:?}",
+        processed.occluders[0]
+    );
+}
+
+#[test]
+fn repro_s24_bug3_mesh2d_large_coord_norm2_preserves_width_and_zero_length_ribbon_clamps_t() {
+    use engine_gpu_2d::{LightningArc2d, RibbonTrail2d};
+    // 1. `2.0e19` chord must not overflow `v.x^2 + v.y^2` to `+Inf` and collapse bolt width to 0!
+    let bolt = LightningArc2d {
+        start_px: [0.0, 0.0],
+        end_px: [2.0e19, 0.0],
+        segments: 4,
+        jitter_px: 0.0,
+        core_width_px: 6.0,
+        glow_width_px: 12.0,
+        ..LightningArc2d::default()
+    }
+    .build_mesh();
+    assert!(
+        bolt.vertices
+            .iter()
+            .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite()),
+        "bolt vertices must be finite"
+    );
+    let max_y = bolt
+        .vertices
+        .iter()
+        .map(|v| v.pos_px[1].abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        (max_y - 6.0).abs() < 1e-3,
+        "expected non-zero half-width 6.0 at 2e19 span, got max_y={max_y}"
+    );
+
+    // Extreme `[-2.0e38, 2.0e38]` chord must never emit NaN or Inf vertices.
+    let extreme_bolt = LightningArc2d {
+        start_px: [-2.0e38, 0.0],
+        end_px: [2.0e38, 0.0],
+        segments: 4,
+        ..LightningArc2d::default()
+    }
+    .build_mesh();
+    assert!(
+        extreme_bolt.vertices.iter().all(|v| v.pos_px[0].is_finite()
+            && v.pos_px[1].is_finite()
+            && v.color.iter().all(|c| c.is_finite())),
+        "extreme [-2e38, 2e38] bolt emitted non-finite vertices"
+    );
+
+    // 2. Degenerate zero-length RibbonTrail2d with 65,537 coincident points (`n - 1 == 65,536 > u16::MAX`)
+    // must keep `t` strictly in `[0.0, 1.0]` rather than collapsing `denom` to `1.0` and exploding width/color by 65,535x!
+    let trail = RibbonTrail2d {
+        points_px: vec![[5.0, 5.0]; 65_537],
+        tail_width_px: 2.0,
+        head_width_px: 10.0,
+        tail_color: [0.2, 0.3, 0.4, 0.5],
+        head_color: [0.8, 0.9, 1.0, 1.0],
+        ..RibbonTrail2d::default()
+    }
+    .build_mesh();
+    for v in &trail.vertices {
+        let dy = (v.pos_px[1] - 5.0).abs();
+        assert!(
+            dy <= 5.01 && v.color.iter().all(|&c| (0.0..=1.001).contains(&c)),
+            "zero-length >65536-point RibbonTrail2d extrapolated t outside [0, 1]: pos={:?}, col={:?}",
+            v.pos_px,
+            v.color
+        );
+    }
+}
+
+#[test]
+fn repro_s24_bug4_sort_key_from_ysort_large_foot_offset_never_overflows_order_to_zero() {
+    use engine_gpu_2d::{RenderLayer2d, SortKey2d, YSort2d};
+    let k_mid = SortKey2d::from_ysort(
+        RenderLayer2d::ACTORS,
+        engine_gpu::BlendMode::AlphaBlend,
+        None,
+        10.0,
+        0,
+        0,
+    );
+    let k_extreme_front = SortKey2d::from_ysort(
+        RenderLayer2d::ACTORS,
+        engine_gpu::BlendMode::AlphaBlend,
+        Some(YSort2d {
+            foot_offset_y: 2.0e38,
+            elevation: 0.0,
+            z_bias: 0,
+        }),
+        2.0e38,
+        0,
+        0,
+    );
+    let k_extreme_back = SortKey2d::from_ysort(
+        RenderLayer2d::ACTORS,
+        engine_gpu::BlendMode::AlphaBlend,
+        Some(YSort2d {
+            foot_offset_y: -2.0e38,
+            elevation: 0.0,
+            z_bias: 0,
+        }),
+        -2.0e38,
+        0,
+        0,
+    );
+    assert!(
+        k_extreme_back < k_mid && k_mid < k_extreme_front,
+        "f32 overflow in SortKey2d::from_ysort inverted foreground/background order: back={k_extreme_back:?} mid={k_mid:?} front={k_extreme_front:?}"
+    );
+}
+
+#[test]
+fn repro_s24_bug5_renderer2d_resize_rejects_zero_or_oversized_and_allows_small_viewports_without_clamping()
+ {
+    if std::env::var("ENGINE_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let max_dim = gpu.capabilities().max_texture_dimension_2d;
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 32,
+            height: 32,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let stats_before = gpu.resource_stats();
+
+    // 1. Small valid viewport `8x8` (accepted by `Renderer2d::new`) must NOT be silently clamped to `16x16`!
+    renderer.resize(&mut gpu, 8, 8).unwrap();
+    assert_eq!(renderer.dimensions(), (8, 8));
+
+    // 2. Zero width/height must return `Err(GpuError::InvalidDescriptor)` without mutating dimensions or leaking handles!
+    assert!(matches!(
+        renderer.resize(&mut gpu, 0, 16),
+        Err(engine_gpu::GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        renderer.resize(&mut gpu, 16, 0),
+        Err(engine_gpu::GpuError::InvalidDescriptor { .. })
+    ));
+    assert_eq!(renderer.dimensions(), (8, 8));
+    assert_eq!(gpu.resource_stats().textures, stats_before.textures);
+
+    // 3. Oversized width/height (`> max_texture_dimension_2d`) must return `Err(GpuError::SizeOutOfBounds)`!
+    assert!(matches!(
+        renderer.resize(&mut gpu, max_dim.saturating_add(1), 16),
+        Err(engine_gpu::GpuError::SizeOutOfBounds { .. })
+    ));
+    assert_eq!(renderer.dimensions(), (8, 8));
+    assert_eq!(gpu.resource_stats().textures, stats_before.textures);
+
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn world_space_2d_and_oblique_camera_projection_parity() {
+    use engine_gpu_2d::{
+        OBLIQUE_HEIGHT_RANGE_2D, OBLIQUE_MESH_2D_WGSL, OBLIQUE_SPRITE_2D_WGSL, PixelsPerMeter2d,
+        XYH_YUP_REFLECTION_MATRIX_2D, depth_key_2d, from_plane_2d, from_shadow_screen_angle_2d,
+        ground_under_2d, light_azimuth_deg_2d, light_direction_2d, light_direction_yup_2d,
+        light_elevation_deg_2d, mul_mat4_vec4_2d, oblique_point_for_order_2d, quat_xyh_to_yup_2d,
+        quat_yup_to_xyh_2d, shadow_ground_point_2d, shadow_offset_per_height_2d, to_plane_2d,
+        xyh_to_yup_2d, yup_to_xyh_2d,
+    };
+
+    let _ = (OBLIQUE_MESH_2D_WGSL, OBLIQUE_SPRITE_2D_WGSL);
+    #[cfg(feature = "naga-validate")]
+    {
+        use engine_gpu::{
+            EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract,
+        };
+        for (name, wgsl, vs, fs) in [
+            (
+                "oblique_mesh_2d",
+                OBLIQUE_MESH_2D_WGSL,
+                "vs_oblique_mesh",
+                "fs_oblique_mesh",
+            ),
+            (
+                "oblique_sprite_2d",
+                OBLIQUE_SPRITE_2D_WGSL,
+                "vs_oblique_sprite",
+                "fs_oblique_sprite",
+            ),
+        ] {
+            for tier in [ShaderTier::WebGl2Compat, ShaderTier::NativeModern] {
+                validate_contract(&ShaderContract {
+                    name: format!("{name}_{tier:?}"),
+                    tier,
+                    wgsl: wgsl.to_owned(),
+                    entry_points: vec![
+                        EntryPointSpec::new(ShaderStage::Vertex, vs),
+                        EntryPointSpec::new(ShaderStage::Fragment, fs),
+                    ],
+                    ..ShaderContract::default()
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    // 1. Plane / ground / depth_key round-trips (ADR-0008 §1).
+    assert_eq!(to_plane_2d([10.0, 50.0, 20.0]), [10.0, 30.0]);
+    assert_eq!(to_plane_2d([-3.0, 7.5, 0.0]), [-3.0, 7.5]);
+    assert_eq!(from_plane_2d([10.0, 30.0], 20.0), [10.0, 50.0, 20.0]);
+    assert_eq!(ground_under_2d([10.0, 30.0], 20.0), [10.0, 50.0]);
+    assert_eq!(depth_key_2d([0.0, 10.0, 5.0]), 15.0);
+    let ordered = oblique_point_for_order_2d([12.0, 30.0], 42.0);
+    assert_eq!(to_plane_2d(ordered), [12.0, 30.0]);
+    assert_eq!(depth_key_2d(ordered), 42.0);
+
+    let mut last_k = f32::NEG_INFINITY;
+    for t in [-8.0_f32, 0.0, 1.0, 2.5, 16.0, 300.0] {
+        let p = [12.0, -40.0 + t, t];
+        assert_eq!(to_plane_2d(p), [12.0, -40.0]);
+        let k = depth_key_2d(p);
+        assert!(k > last_k);
+        last_k = k;
+    }
+
+    // 2. Light direction & shadow offset golden vectors (ADR-0008 §2).
+    let l14 = from_shadow_screen_angle_2d(14.0, 60.0);
+    let d14 = shadow_offset_per_height_2d(l14).unwrap();
+    assert!((d14[0] - 0.5602).abs() < 1e-4 && (d14[1] - 0.1397).abs() < 1e-4);
+    let len14 = (l14[0] * l14[0] + l14[1] * l14[1] + l14[2] * l14[2]).sqrt();
+    assert!((len14 - 1.0).abs() < 1e-6);
+    assert!((l14[0] - (-0.485_147_86)).abs() < 1e-6);
+    assert!((l14[1] - (-0.120_960_94)).abs() < 1e-6);
+    assert!((l14[2] - 0.866_025_4).abs() < 1e-6);
+
+    let d48 = shadow_offset_per_height_2d(from_shadow_screen_angle_2d(48.0, 60.0)).unwrap();
+    assert!((d48[0] - 0.3863).abs() < 1e-4 && (d48[1] - 0.4291).abs() < 1e-4);
+    assert_eq!(
+        shadow_offset_per_height_2d(light_direction_2d(90.0, 0.0)),
+        None
+    );
+    assert_eq!(
+        shadow_offset_per_height_2d([0.0, 0.0, 1.0]),
+        Some([0.0, 0.0])
+    );
+    assert_eq!(
+        shadow_ground_point_2d([10.0, 20.0, 5.0], [0.5, 0.2]),
+        [12.5, 21.0]
+    );
+    for az in [0.0_f32, 45.0, 135.0, 270.0, 345.0] {
+        for el in [-60.0_f32, 0.0, 30.0, 60.0] {
+            let l = light_direction_2d(az, el);
+            let diff_az = (light_azimuth_deg_2d(l) - az).rem_euclid(360.0);
+            assert!(diff_az.min(360.0 - diff_az) < 1e-3);
+            assert!((light_elevation_deg_2d(l) - el).abs() < 1e-3);
+            assert_eq!(light_direction_yup_2d(az, el), xyh_to_yup_2d(l));
+        }
+    }
+
+    // 3. Y-up reflection & power-of-two PixelsPerMeter2d (ADR-0010 §2.2).
+    let m = XYH_YUP_REFLECTION_MATRIX_2D;
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]);
+    assert_eq!(det, -1.0);
+    let s = [12.5_f32, -34.25, 64.0];
+    assert_eq!(xyh_to_yup_2d(s), [12.5, 64.0, -34.25]);
+    assert_eq!(
+        yup_to_xyh_2d(xyh_to_yup_2d(s)).map(f32::to_bits),
+        s.map(f32::to_bits)
+    );
+    let q = [0.25_f32, -0.5, 0.75, 0.35];
+    assert_eq!(
+        quat_yup_to_xyh_2d(quat_xyh_to_yup_2d(q)).map(f32::to_bits),
+        q.map(f32::to_bits)
+    );
+    assert_eq!(PixelsPerMeter2d::DEFAULT.get(), 32);
+    for bad in [0_u32, 3, 5, 6, 12, 24, 30, 48, 100] {
+        assert!(PixelsPerMeter2d::new(bad).is_none());
+    }
+    for shift in 0..=10_u32 {
+        let ppm = PixelsPerMeter2d::new(1_u32 << shift).unwrap();
+        let sample = [32.25_f32, -64.5, 48.125];
+        assert_eq!(
+            ppm.yup_meters_to_xyh(ppm.xyh_to_yup_meters(sample))
+                .map(f32::to_bits),
+            sample.map(f32::to_bits)
+        );
+    }
+
+    // 4. Oblique view_proj & camera-relative depth invariance even at `[98_765.5, -70_123.25]`.
+    for (center, vp) in [
+        ([4.0_f32, 3.0], [8_u32, 6]),
+        ([100.25, 50.5], [640, 360]),
+        ([98_765.5, -70_123.25], [640, 360]),
+    ] {
+        let cam = Camera2d {
+            center,
+            viewport_px: vp,
+            snap_to_texels: true,
+        };
+        let u = cam.to_uniform();
+        let flat = u.view_proj_2d();
+        let ob = u.view_proj_oblique();
+        let rect = cam.visible_world_rect();
+        let c_flat = mul_mat4_vec4_2d(flat, [rect[0] + 5.0, rect[1] + 5.0, 0.0, 1.0]);
+        let c_ob = mul_mat4_vec4_2d(ob, [rect[0] + 5.0, rect[1] + 5.0, 0.0, 1.0]);
+        assert_eq!(
+            [c_flat[0], c_flat[1], c_flat[3]],
+            [c_ob[0], c_ob[1], c_ob[3]]
+        );
+        assert!(
+            u.oblique_depth(rect[3] + 2.0 * OBLIQUE_HEIGHT_RANGE_2D)
+                .abs()
+                < 1e-6
+        );
+        assert!((u.oblique_depth(rect[1] - 2.0 * OBLIQUE_HEIGHT_RANGE_2D) - 1.0).abs() < 1e-6);
+
+        // Camera-relative matrix achieves sub-1/64-px precision even at `98_765.5, -70_123.25`!
+        let ob_rel = u.view_proj_oblique_camera_relative();
+        let [dz, wz_rel] = u.oblique_depth_camera_relative();
+        let (_, span) = u.oblique_depth_params();
+        let h = 17.5_f32;
+        let rel_plane_y = 24.5_f32;
+        let p_rel = from_plane_2d([12.0, rel_plane_y], h);
+        let clip_z = mul_mat4_vec4_2d(ob_rel, [p_rel[0], p_rel[1], p_rel[2], 1.0])[2];
+        let sp_z = (rel_plane_y + 2.0 * h) * dz + wz_rel;
+        assert!(
+            ((f64::from(clip_z) - f64::from(sp_z)).abs() * span) < (1.0 / 64.0),
+            "camera-relative mesh vs sprite depth drift exceeded 1/64 px"
+        );
+    }
+}
+
+#[test]
+fn light_proxy_2d_and_relative_painted_art_lighting_parity() {
+    use engine_gpu_2d::{
+        AoSettings2d, DEFAULT_PROXY_ALPHA_CUTOFF_2D, DirectionalRigLight2d, ExitGroup2d,
+        GableAxis2d, LightProxy2d, LightingSettings2d, LightingTier2d, LookQuality2d,
+        MAX_PROXY_PARTS_2D, PaintedLightingRig2d, PartShape2d, PointLampRig2d, ProxyError2d,
+        ProxyPart2d, ReferenceRig2d, ShadeIn2d, SkyRig2d, UP_NORMAL_2D, exposure_from_ratio_2d,
+        from_shadow_screen_angle_2d, ground_ratio_2d, normalise_intensity_2d, normalise_terms_2d,
+        part_aabb_2d, part_cover_2d, part_interval_2d, reconstruct_proxy_2d,
+        reference_from_ratio_2d, shade_painted_art_2d, shadow_offset_per_height_2d,
+    };
+
+    const DOWN: [f32; 3] = [0.0, 0.0, 1.0];
+
+    // 1. Closed-form part intervals (Box, Ellipsoid, Cylinder, Gable, Capsule, signed-zero miss).
+    let b = PartShape2d::Box {
+        min: [-2.0, -3.0, 0.0],
+        max: [2.0, 0.0, 5.0],
+    };
+    let iv_b = part_interval_2d(&b, [0.0, -1.0, 0.0], DOWN);
+    assert!(iv_b.hit && (iv_b.t0, iv_b.t1, iv_b.n1) == (0.0, 5.0, [0.0, 0.0, 1.0]));
+
+    let e = PartShape2d::Ellipsoid {
+        center: [0.0, 0.0, 10.0],
+        radii: [4.0, 4.0, 2.0],
+    };
+    let iv_e = part_interval_2d(&e, [0.0, 0.0, 0.0], DOWN);
+    assert!(iv_e.hit && (iv_e.t0, iv_e.t1) == (8.0, 12.0));
+    let miss_e = part_interval_2d(&e, [-4.0, 0.0, 9.0], [0.0, -1.0, 0.0]);
+    assert!(!miss_e.hit && (miss_e.t0.to_bits(), miss_e.t1.to_bits()) == (0x8000_0000, 0));
+
+    let g = PartShape2d::Gable {
+        min: [-10.0, -4.0],
+        max: [10.0, 0.0],
+        eave: 6.0,
+        ridge: 16.0,
+        axis: GableAxis2d::Y,
+    };
+    assert_eq!(part_interval_2d(&g, [0.0, -1.0, 0.0], DOWN).t1, 16.0);
+    assert_eq!(part_interval_2d(&g, [5.0, -1.0, 0.0], DOWN).t1, 11.0);
+
+    let low_cap = PartShape2d::Capsule {
+        center: [0.0, 0.0],
+        radius: 4.0,
+        h: [10.0, 13.0],
+    };
+    let iv_cap = part_interval_2d(&low_cap, [0.0, 0.0, 0.0], DOWN);
+    assert!(iv_cap.hit && (iv_cap.t0, iv_cap.t1) == (10.0, 13.0));
+    let unit_b = PartShape2d::Box {
+        min: [-1.0, -1.0, 0.0],
+        max: [1.0, 1.0, 1.0],
+    };
+    assert_eq!(
+        part_cover_2d(&unit_b, [0.0, 0.0, 0.0], DOWN),
+        Some((0.0, 1.0))
+    );
+    assert_eq!(part_cover_2d(&unit_b, [0.0, 0.0, 5.0], DOWN), None);
+    assert_eq!(
+        part_cover_2d(&unit_b, [0.0, 0.0, -5.0], DOWN),
+        Some((5.0, 6.0))
+    );
+    assert_eq!(
+        part_aabb_2d(&PartShape2d::Ellipsoid {
+            center: [0.0, -4.0, 3.0],
+            radii: [2.0, 1.0, 5.0]
+        }),
+        ([-2.0, -5.0, 0.0], [2.0, -3.0, 8.0])
+    );
+
+    // 2. LightProxy2d validation & camera-ray reconstruction.
+    let trunk = ProxyPart2d::new(PartShape2d::Cylinder {
+        center: [0.0, -7.0],
+        radii: [12.0, 7.0],
+        h: [0.0, 82.0],
+    })
+    .in_exit_group(ExitGroup2d(0));
+    let canopy = ProxyPart2d::new(PartShape2d::Ellipsoid {
+        center: [0.0, -4.0, 115.0],
+        radii: [78.0, 50.0, 50.0],
+    })
+    .carved()
+    .in_exit_group(ExitGroup2d(1));
+    let proxy = LightProxy2d::new(vec![trunk, canopy]);
+    assert_eq!(
+        proxy.alpha_cutoff.to_bits(),
+        DEFAULT_PROXY_ALPHA_CUTOFF_2D.to_bits()
+    );
+    assert_eq!(proxy.validate(), Ok(()));
+    let too_many = LightProxy2d::new(vec![
+        trunk;
+        usize::try_from(MAX_PROXY_PARTS_2D).unwrap() + 1
+    ]);
+    assert_eq!(too_many.validate(), Err(ProxyError2d::TooManyParts(9)));
+
+    let rec_miss = reconstruct_proxy_2d(
+        &proxy.parts,
+        false,
+        Some((false, ExitGroup2d(0))),
+        75.0,
+        -20.5,
+    );
+    assert!(rec_miss.part.is_none() && rec_miss.h == 20.5);
+
+    // 3. LightingSettings2d defaults, tier matrix, reference rig calibration & painted-art passthrough!
+    let s = LightingSettings2d::default();
+    assert!(!s.enabled && s.sun_bands == 3 && s.wrap == 0.5 && s.shadow_bias_px == 0.468_75);
+    assert_eq!(
+        s.ao,
+        AoSettings2d {
+            reach: 7.75,
+            strength: 0.5,
+            bands: 2
+        }
+    );
+    let en = LightingSettings2d { enabled: true, ..s };
+    assert_eq!(en.tier(LookQuality2d::Low), LightingTier2d::ProxyMask);
+    assert_eq!(en.tier(LookQuality2d::High), LightingTier2d::Lit);
+
+    let r = [
+        f32::from_bits(0x3eed_9168),
+        f32::from_bits(0x3f00_624e),
+        f32::from_bits(0x3f45_6042),
+    ];
+    let sun_raw = [
+        1.0,
+        f32::from_bits(0x3f7a_e148),
+        f32::from_bits(0x3f70_a3d7),
+    ];
+    let l_dir = from_shadow_screen_angle_2d(14.0, 60.0);
+    let d_off = shadow_offset_per_height_2d(l_dir).unwrap();
+    let cal = reference_from_ratio_2d(r, sun_raw, l_dir[2], 0.5, 3, f32::from_bits(0x3f19_999a));
+    assert!((cal.normalisation - 2.099_019).abs() < 1e-6);
+
+    let sun_int = normalise_intensity_2d(1.0, cal.normalisation);
+    let dir_light = DirectionalRigLight2d {
+        l: l_dir,
+        d: d_off,
+        ci: [
+            sun_raw[0] * sun_int,
+            sun_raw[1] * sun_int,
+            sun_raw[2] * sun_int,
+        ],
+    };
+    let sky = SkyRig2d {
+        sky: normalise_terms_2d(cal.sky_raw, cal.normalisation),
+        bounce: normalise_terms_2d(cal.bounce_raw, cal.normalisation),
+    };
+    let ref_rig = ReferenceRig2d {
+        lights: vec![dir_light],
+        sky,
+    };
+    let rig = PaintedLightingRig2d {
+        lights: vec![dir_light],
+        sky,
+        lamp_scale: 0.0,
+        exposure: 1.0,
+        is_reference: true,
+        reference: ref_rig.clone(),
+    };
+    let kp = ground_ratio_2d(&rig, 0.5, 3);
+    assert_eq!(kp, [1.0, 1.0, 1.0]);
+    assert_eq!(exposure_from_ratio_2d(kp), 1.0);
+
+    // Unshadowed texel under reference rig preserves painted albedo byte-for-byte!
+    let painted = [120_u8, 140, 90];
+    let lit = shade_painted_art_2d(
+        &ShadeIn2d {
+            albedo: painted,
+            n: UP_NORMAL_2D,
+            p: [10.0, 20.0, 0.0],
+            h: 0.0,
+            vis: &[1.0],
+            ao_contact: false,
+            wrap: 0.5,
+            emissive: 0.0,
+            floor: 0.0,
+            relative: true,
+            tint_unit: None,
+        },
+        &rig,
+        &[],
+        &en,
+    );
+    assert!(lit.passthrough && lit.out == painted && lit.share == 0);
+
+    // Shadowed texel (`vis = [0.0]`) darkens cleanly and activates local point lamp when `lamp_scale = 1.0`.
+    let night_rig = PaintedLightingRig2d {
+        lamp_scale: 1.0,
+        is_reference: false,
+        ..rig
+    };
+    let lamp = PointLampRig2d {
+        pos: [10.0, 20.0, 6.0],
+        color: [1.0, 0.8, 0.4],
+        intensity: 1.5,
+        radius: 24.0,
+        bands: 3,
+    };
+    let shadowed = shade_painted_art_2d(
+        &ShadeIn2d {
+            albedo: painted,
+            n: UP_NORMAL_2D,
+            p: [10.0, 20.0, 0.0],
+            h: 0.0,
+            vis: &[0.0],
+            ao_contact: false,
+            wrap: 0.5,
+            emissive: 0.0,
+            floor: 0.0,
+            relative: true,
+            tint_unit: None,
+        },
+        &night_rig,
+        &[],
+        &en,
+    );
+    let lamp_lit = shade_painted_art_2d(
+        &ShadeIn2d {
+            albedo: painted,
+            n: UP_NORMAL_2D,
+            p: [10.0, 20.0, 0.0],
+            h: 0.0,
+            vis: &[0.0],
+            ao_contact: false,
+            wrap: 0.5,
+            emissive: 0.0,
+            floor: 0.0,
+            relative: true,
+            tint_unit: None,
+        },
+        &night_rig,
+        &[lamp],
+        &en,
+    );
+    assert!(!shadowed.passthrough && shadowed.out[0] < painted[0]);
+    assert!(lamp_lit.lamp_reach && lamp_lit.out[0] > shadowed.out[0] && lamp_lit.share > 0);
+}
+
+#[test]
+fn live_2d_oblique_mesh_ysort_and_light_proxy_depth_crossing_and_100km_parity() {
+    if std::env::var("ENGINE_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    use engine_gpu_2d::{
+        LightProxy2d, ObliqueGeometry2d, ObliqueGeometryError2d, ObliqueMesh2d, ObliqueSprite2d,
+        PartShape2d, ProxyPart2d, RenderLayer2d, from_plane_2d, rasterize_oblique_scene_cpu_2d,
+    };
+    use std::sync::Arc;
+
+    // Validation error checks first.
+    assert!(matches!(
+        ObliqueGeometry2d::new(Vec::new(), Vec::new()),
+        Err(ObliqueGeometryError2d::EmptyOrNonTriangularIndices { index_count: 0 })
+    ));
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Verify zero-cost bypass when `oblique_meshes` is empty (`oblique_mesh_count == 0`).
+    let idle_cam = Camera2d {
+        center: [16.0, 16.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let (_, idle_stats) = renderer
+        .render_with_oblique(&mut gpu, &idle_cam, &[], &[])
+        .unwrap();
+    assert_eq!(idle_stats.oblique_mesh_count, 0);
+    assert_eq!(idle_stats.oblique_triangle_count, 0);
+
+    let green_bytes = [0_u8, 50, 0, 255].repeat(4);
+    let red_half_bytes = [255_u8, 0, 0, 128].repeat(4);
+    let blue_bytes = [0_u8, 0, 240, 255].repeat(4);
+    // 4x1 yellow ramp texture with right-quarter alpha hole (`x in [21, 26]`).
+    let mut ramp_bytes = Vec::new();
+    for _ in 0..3 {
+        ramp_bytes.extend_from_slice(&[240, 200, 0, 255]);
+    }
+    ramp_bytes.extend_from_slice(&[240, 200, 0, 0]);
+
+    let green_tex = renderer
+        .register_rgba8_texture(&mut gpu, "ob_green", 2, 2, &green_bytes)
+        .unwrap();
+    let red_tex = renderer
+        .register_rgba8_texture(&mut gpu, "ob_red_half", 2, 2, &red_half_bytes)
+        .unwrap();
+    let blue_tex = renderer
+        .register_rgba8_texture(&mut gpu, "ob_blue", 2, 2, &blue_bytes)
+        .unwrap();
+    let ramp_tex = renderer
+        .register_rgba8_texture(&mut gpu, "ob_yellow_cutout", 4, 1, &ramp_bytes)
+        .unwrap();
+
+    // Run the golden ramp-crossing scene at BOTH origin `(0, 0)` AND `+100 km` (`100_000.0, -70_000.0`)
+    // to prove camera-relative `(X, Y, H)` depth invariance!
+    for [off_x, off_y] in [[0.0_f32, 0.0], [100_000.0, -70_000.0]] {
+        let cam = Camera2d {
+            center: [off_x + 16.0, off_y + 16.0],
+            viewport_px: [W, H],
+            snap_to_texels: true,
+        };
+
+        let mut ground = Sprite2d::new(green_tex, [off_x, off_y], [32.0, 32.0])
+            .with_render_layer(RenderLayer2d(-100));
+        ground.stable_id = 1;
+
+        let mut red_card = Sprite2d::new(red_tex, [off_x + 6.0, off_y + 8.0], [20.0, 10.0]);
+        red_card.layer = Layer2d::ACTORS;
+        red_card.stable_id = 2;
+
+        // Sloped yellow cutout ramp: plane x in [6, 26], plane y in [8, 20], H ramps 1.0 -> 11.0.
+        let ramp_geom = Arc::new(
+            ObliqueGeometry2d::quad(
+                [
+                    from_plane_2d([6.0, 8.0], 1.0),
+                    from_plane_2d([26.0, 8.0], 11.0),
+                    from_plane_2d([26.0, 20.0], 11.0),
+                    from_plane_2d([6.0, 20.0], 1.0),
+                ],
+                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                [1.0; 4],
+            )
+            .unwrap(),
+        );
+        let ramp_mesh = ObliqueMesh2d::new(ramp_geom, Some(ramp_tex))
+            .with_translation([off_x, off_y])
+            .with_stable_id(10);
+
+        // Blue floor mesh at H = 0.1 submitted AFTER yellow ramp (`stable_id = 20`), visible only
+        // through the cutout hole in the right quarter of the yellow ramp!
+        let floor_geom = Arc::new(
+            ObliqueGeometry2d::quad(
+                [
+                    from_plane_2d([6.0, 8.0], 0.1),
+                    from_plane_2d([26.0, 8.0], 0.1),
+                    from_plane_2d([26.0, 20.0], 0.1),
+                    from_plane_2d([6.0, 20.0], 0.1),
+                ],
+                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                [1.0; 4],
+            )
+            .unwrap(),
+        );
+        let floor_mesh = ObliqueMesh2d::new(floor_geom, Some(blue_tex))
+            .with_translation([off_x, off_y])
+            .with_stable_id(20);
+
+        let meshes = [ramp_mesh, floor_mesh];
+        let sprites_card = [ObliqueSprite2d::new(ground), ObliqueSprite2d::new(red_card)];
+
+        let (tex, stats) = renderer
+            .render_with_oblique(&mut gpu, &cam, &meshes, &sprites_card)
+            .unwrap();
+        assert_eq!(stats.oblique_mesh_count, 2);
+        assert_eq!(stats.oblique_triangle_count, 4);
+        let gpu_rgba = gpu.readback_rgba8(tex).unwrap();
+
+        let mut cpu_rgba = vec![0u8; usize::try_from(W * H * 4).unwrap()];
+        rasterize_oblique_scene_cpu_2d(
+            &cam,
+            [0, 0, 0, 255],
+            &meshes,
+            &sprites_card,
+            |slot| {
+                if slot == green_tex {
+                    Some((2, 2, &green_bytes))
+                } else if slot == red_tex {
+                    Some((2, 2, &red_half_bytes))
+                } else if slot == blue_tex {
+                    Some((2, 2, &blue_bytes))
+                } else if slot == ramp_tex {
+                    Some((4, 1, &ramp_bytes))
+                } else {
+                    None
+                }
+            },
+            &mut cpu_rgba,
+            W,
+            H,
+        );
+
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = usize::try_from((y * W + x) * 4).unwrap();
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        // (1, 1): ground green [0, 50, 0, 255].
+        assert_eq!(px(&gpu_rgba, 1, 1), [0, 50, 0, 255]);
+        // (19, 13): ramp H=7.75 > card H=4.5 -> opaque yellow ramp occludes translucent red card!
+        assert_eq!(px(&gpu_rgba, 19, 13), [240, 200, 0, 255]);
+        // (9, 13): ramp H=2.75 < card H=4.5 -> 50% red blends over yellow (~[248, 100, 0, 255])!
+        let p_low = px(&gpu_rgba, 9, 13);
+        assert!(p_low[0].abs_diff(248) <= 2 && p_low[1].abs_diff(100) <= 2 && p_low[2] <= 2);
+        // (23, 13): cutout hole reveals blue floor H=0.1 < card H=4.5 -> 50% red over blue (~[128, 0, 120, 255])!
+        let p_hole = px(&gpu_rgba, 23, 13);
+        assert!(p_hole[0].abs_diff(128) <= 2 && p_hole[1] <= 2 && p_hole[2].abs_diff(120) <= 2);
+
+        let mismatches = gpu_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_rgba.as_chunks::<4>().0.iter())
+            .filter(|(g, c)| (0..3).any(|k| g[k].abs_diff(c[k]) > 2))
+            .count();
+        assert_eq!(
+            mismatches, 0,
+            "GPU vs CPU ObliqueMesh2d mismatch at offset [{off_x}, {off_y}]: {mismatches}"
+        );
+
+        // Now attach a tall convex `LightProxy2d` (`Box H = 15.0 > 7.75`) to `red_card`, proving
+        // GPU `OBLIQUE_SPRITE_2D_WGSL` reconstructs `H = 15.0` and flips `(19, 13)` in front of the ramp!
+        let tall_proxy = LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
+            min: [-10.0, -1.0, 0.0],
+            max: [10.0, 12.0, 15.0],
+        })]);
+        let sprites_proxied = [
+            ObliqueSprite2d::new(ground),
+            ObliqueSprite2d::new(red_card).with_proxy(tall_proxy),
+        ];
+        let (ptex, _) = renderer
+            .render_with_oblique(&mut gpu, &cam, &meshes, &sprites_proxied)
+            .unwrap();
+        let p_rgba = gpu.readback_rgba8(ptex).unwrap();
+        let flipped = px(&p_rgba, 19, 13);
+        assert!(
+            flipped[0].abs_diff(248) <= 2 && flipped[1].abs_diff(100) <= 2 && flipped[2] <= 2,
+            "tall LightProxy2d (H=15 > 7.75) should bring (19, 13) in front of yellow ramp, got {flipped:?}"
+        );
+    }
+
+    // Verify live resize + device-loss recovery with active `Oblique2dResources`!
+    renderer.resize(&mut gpu, 48, 48).unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    gpu.simulate_device_loss();
+    gpu.recreate_device_blocking().unwrap();
+    let (_, rec_stats) = renderer
+        .render_with_oblique(&mut gpu, &idle_cam, &[], &[])
+        .unwrap();
+    assert_eq!(rec_stats.oblique_mesh_count, 0);
+    renderer.destroy(&mut gpu).unwrap();
+}

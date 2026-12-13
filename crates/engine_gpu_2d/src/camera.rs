@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::renderer::Sprite2d;
 use crate::sort_key::Layer2d;
+use crate::world_space::{DEPTH_RANGE_2D, OBLIQUE_HEIGHT_RANGE_2D};
 
 /// Pixel-perfect 2D orthographic camera operating in world pixels (origin top-left, `+Y` down).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -51,6 +52,118 @@ const _: () = {
     assert!(std::mem::size_of::<Camera2dUniform>() == 16);
 };
 
+/// Multiplies a column-major `4×4` matrix `m` by `v = [x, y, z, w]`.
+#[inline]
+#[must_use]
+pub const fn mul_mat4_vec4_2d(m: [[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2] + m[3][0] * v[3],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2] + m[3][1] * v[3],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2] + m[3][2] * v[3],
+        m[0][3] * v[0] + m[1][3] * v[1] + m[2][3] * v[2] + m[3][3] * v[3],
+    ]
+}
+
+impl Camera2dUniform {
+    /// Column-major orthographic `view_proj` mapping 2D world pixels (`+Y` down, `z` in
+    /// `[-DEPTH_RANGE_2D, DEPTH_RANGE_2D]`) into NDC (`x, y ∈ [-1, 1]`, `depth ∈ [0, 1]`).
+    #[must_use]
+    pub fn view_proj_2d(self) -> [[f32; 4]; 4] {
+        let ox = f64::from(self.origin_inv_size[0]);
+        let oy = f64::from(self.origin_inv_size[1]);
+        let inv_w = f64::from(self.origin_inv_size[2]);
+        let inv_h = f64::from(self.origin_inv_size[3]);
+        let sx = 2.0 * inv_w;
+        let sy = -2.0 * inv_h;
+        let tx = -2.0 * ox * inv_w - 1.0;
+        let ty = 2.0 * oy * inv_h + 1.0;
+        let sz = -0.5 / f64::from(DEPTH_RANGE_2D);
+        #[allow(clippy::cast_possible_truncation)]
+        [
+            [sx as f32, 0.0, 0.0, 0.0],
+            [0.0, sy as f32, 0.0, 0.0],
+            [0.0, 0.0, sz as f32, 0.0],
+            [tx as f32, ty as f32, 0.5, 1.0],
+        ]
+    }
+
+    /// `(near, span)` mapping `depth_key = Y + H` onto `[0, 1]` for [`Self::view_proj_oblique`].
+    #[must_use]
+    pub fn oblique_depth_params(self) -> (f64, f64) {
+        let oy = f64::from(self.origin_inv_size[1]);
+        let inv_h = f64::from(self.origin_inv_size[3]);
+        let view_h = if inv_h.is_finite() && inv_h > 0.0 {
+            1.0 / inv_h
+        } else {
+            1.0
+        };
+        let top = oy;
+        let bottom = oy + view_h;
+        let reach = 2.0 * f64::from(OBLIQUE_HEIGHT_RANGE_2D);
+        let near = bottom + reach;
+        let span = (bottom - top) + 2.0 * reach;
+        (near, span)
+    }
+
+    /// Column-major oblique 2.5D projection matrix (`ADR-0008`, `engine_render::SceneView::view_proj_oblique`
+    /// parity) mapping `(X, Y, H, 1)` so `clip.xy` matches `to_plane_2d([X, Y, H]) = (X, Y - H)`
+    /// and `clip.z` maps `depth_key_2d([X, Y, H]) = Y + H` onto `[0, 1]` (larger `Y + H` = smaller depth).
+    #[must_use]
+    pub fn view_proj_oblique(self) -> [[f32; 4]; 4] {
+        let mut m = self.view_proj_2d();
+        let (near, span) = self.oblique_depth_params();
+        #[allow(clippy::cast_possible_truncation)]
+        let dz = (-1.0 / span) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let wz = (near / span) as f32;
+        m[1][2] = dz;
+        m[2] = [0.0, -m[1][1], dz, 0.0];
+        m[3][2] = wz;
+        m
+    }
+
+    /// Normalized `[0, 1]` depth assigned by [`Self::view_proj_oblique`] to `depth_key = Y + H`,
+    /// evaluated in `f64` (`(near - depth_key) / span`).
+    #[must_use]
+    pub fn oblique_depth(self, depth_key: f32) -> f32 {
+        let (near, span) = self.oblique_depth_params();
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            ((near - f64::from(depth_key)) / span) as f32
+        }
+    }
+
+    /// `(dz, wz_rel)` camera-relative depth coefficients centered at `origin_y = self.origin_inv_size[1]`
+    /// so `+100,000 km` worlds never lose `f32` mantissa precision when evaluating
+    /// `((plane_y - origin_y) + 2.0 * h) * dz + wz_rel`.
+    #[must_use]
+    pub fn oblique_depth_camera_relative(self) -> [f32; 2] {
+        let (near, span) = self.oblique_depth_params();
+        let oy = f64::from(self.origin_inv_size[1]);
+        #[allow(clippy::cast_possible_truncation)]
+        [(-1.0 / span) as f32, ((near - oy) / span) as f32]
+    }
+
+    /// Camera-relative `4×4` oblique 2.5D projection matrix for `xyh_rel = [X - origin_x, Y - origin_y, H]`
+    /// computed in `f64`, eliminating catastrophic `f32` cancellation at `+100,000 km` world coordinates.
+    #[must_use]
+    pub fn view_proj_oblique_camera_relative(self) -> [[f32; 4]; 4] {
+        let inv_w = f64::from(self.origin_inv_size[2]);
+        let inv_h = f64::from(self.origin_inv_size[3]);
+        let sx = 2.0 * inv_w;
+        let sy = -2.0 * inv_h;
+        let [dz, wz_rel] = self.oblique_depth_camera_relative();
+        #[allow(clippy::cast_possible_truncation)]
+        let (sxf, syf) = (sx as f32, sy as f32);
+        [
+            [sxf, 0.0, 0.0, 0.0],
+            [0.0, syf, dz, 0.0],
+            [0.0, -syf, dz, 0.0],
+            [-1.0, 1.0, wz_rel, 1.0],
+        ]
+    }
+}
+
 impl Camera2d {
     /// Resolves world-space top-left origin and sub-texel remainder cleanly without a GPU.
     #[must_use]
@@ -86,6 +199,24 @@ impl Camera2d {
         Camera2dUniform {
             origin_inv_size: [r.origin[0], r.origin[1], 1.0 / r.size[0], 1.0 / r.size[1]],
         }
+    }
+
+    /// Column-major flat 2D orthographic `view_proj` for this camera.
+    #[must_use]
+    pub fn view_proj_2d(&self) -> [[f32; 4]; 4] {
+        self.to_uniform().view_proj_2d()
+    }
+
+    /// Column-major oblique 2.5D `(X, Y, H)` `view_proj_oblique` for this camera (`ADR-0008`).
+    #[must_use]
+    pub fn view_proj_oblique(&self) -> [[f32; 4]; 4] {
+        self.to_uniform().view_proj_oblique()
+    }
+
+    /// Normalized `[0, 1]` oblique depth for `depth_key = Y + H` (`ADR-0008`).
+    #[must_use]
+    pub fn oblique_depth(&self, depth_key: f32) -> f32 {
+        self.to_uniform().oblique_depth(depth_key)
     }
 
     /// Packs the camera for a `(W + 2) × (H + 2)` sub-texel margin scene target (`1`-texel margin
