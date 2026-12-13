@@ -6718,3 +6718,330 @@ fn live_2d_destruction_atlas_subframe_binding_presets_and_pdj1_wire_parity() {
     assert_eq!(leaked.buffers, 0);
     assert_eq!(leaked.bind_groups, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_sprite_arbitrary_pivot_flip_mirroring_ysort_elevation_and_sorting_groups() {
+    use engine_gpu_2d::{
+        RenderLayer2d, SortingGroup2d, SwayClock2d, YSort2d, pick_top_sprite_2d,
+        rasterize_masked_sprites_2d, sprite_contains_world_point, sway_offset_2d,
+    };
+
+    const W: u32 = 224;
+    const H: u32 = 80;
+    const CLEAR: [u8; 4] = [14, 18, 28, 255];
+
+    // Verify whole-texel sway quantization and non-finite safety first.
+    let clock = SwayClock2d {
+        time_secs: 0.73,
+        texel_zoom: 4.0,
+        ..SwayClock2d::default()
+    };
+    for x in [-37.5f32, 0.0, 13.25, 128.75] {
+        let off = sway_offset_2d(3.5, x, clock);
+        assert!(off.is_finite());
+        let quarter_steps = off * 4.0;
+        assert!(
+            (quarter_steps - quarter_steps.round()).abs() < 1e-5,
+            "sway_offset_2d must snap to 1/texel_zoom steps, got {off}"
+        );
+    }
+    assert_eq!(sway_offset_2d(f32::NAN, 10.0, clock), 0.0);
+    assert_eq!(
+        sway_offset_2d(
+            3.0,
+            10.0,
+            SwayClock2d {
+                time_secs: f32::INFINITY,
+                ..clock
+            }
+        ),
+        0.0
+    );
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: CLEAR,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Two-tone 24x8 blade texture: left 8 px hilt = gold [240, 200, 40], right 16 px blade = cyan [40, 220, 245].
+    let mut blade_rgba = vec![0u8; 24 * 8 * 4];
+    for y in 0..8usize {
+        for x in 0..24usize {
+            let c = if x < 8 {
+                [240, 200, 40, 255]
+            } else {
+                [40, 220, 245, 255]
+            };
+            let idx = (y * 24 + x) * 4;
+            blade_rgba[idx..idx + 4].copy_from_slice(&c);
+        }
+    }
+    let blade_tex = renderer
+        .register_rgba8_texture(&mut gpu, "pivot_blade", 24, 8, &blade_rgba)
+        .unwrap();
+    let crimson_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "ysort_crimson",
+            2,
+            2,
+            &make_solid([228, 44, 52, 255]),
+        )
+        .unwrap();
+    let gold_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "ysort_gold",
+            2,
+            2,
+            &make_solid([244, 196, 36, 255]),
+        )
+        .unwrap();
+    let azure_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "group_body_azure",
+            2,
+            2,
+            &make_solid([48, 128, 244, 255]),
+        )
+        .unwrap();
+    let emerald_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "group_hat_emerald",
+            2,
+            2,
+            &make_solid([40, 220, 108, 255]),
+        )
+        .unwrap();
+    let magenta_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "ungrouped_pillar_magenta",
+            2,
+            2,
+            &make_solid([220, 48, 212, 255]),
+        )
+        .unwrap();
+
+    // 1. Unflipped blade anchored at hilt pivot (4, 4) -> world (36, 40), rotated +90 deg:
+    //    hilt stays at (36, 40); cyan blade tip swings DOWN (+Y) to (36, 56), leaving (36, 22) clear.
+    let mut blade_down = Sprite2d::new(blade_tex, [0.0, 0.0], [24.0, 8.0])
+        .with_pivot_px([4.0, 4.0])
+        .at_pivot_world_px([36.0, 40.0]);
+    blade_down.rotation_rad = std::f32::consts::FRAC_PI_2;
+    blade_down.stable_id = 1;
+
+    // 2. Horizontally flipped blade (`flip_x = true` mirrors pivot u -> 1 - 4/24 = 20/24) anchored at
+    //    world (84, 40) and rotated +90 deg:
+    //    hilt stays at (84, 40); cyan blade tip swings UP (-Y) to (84, 24), leaving (84, 56) clear.
+    let mut blade_flipped_up =
+        Sprite2d::new(blade_tex, [0.0, 0.0], [24.0, 8.0]).with_pivot_px([4.0, 4.0]);
+    blade_flipped_up.flip_x = true;
+    blade_flipped_up = blade_flipped_up.at_pivot_world_px([84.0, 40.0]);
+    blade_flipped_up.rotation_rad = std::f32::consts::FRAC_PI_2;
+    blade_flipped_up.stable_id = 2;
+
+    // 3. YSort2d elevation tiering at x = 124..148:
+    //    crimson ground sprite has higher sort_y (68.0) at elevation 0.0;
+    //    gold bridge sprite has lower sort_y (22.0) at elevation 1.0 -> gold MUST render & pick on top!
+    let mut ground_actor = Sprite2d::new(crimson_tex, [124.0, 24.0], [24.0, 24.0])
+        .with_render_layer(RenderLayer2d::ACTORS)
+        .with_ysort(YSort2d::new(0.0, 0.0, 0));
+    ground_actor.sort_y = 68.0;
+    ground_actor.stable_id = 3;
+
+    let mut bridge_actor = Sprite2d::new(gold_tex, [124.0, 24.0], [24.0, 24.0])
+        .with_render_layer(RenderLayer2d::ACTORS)
+        .with_ysort(YSort2d::new(0.0, 1.0, 0));
+    bridge_actor.sort_y = 22.0;
+    bridge_actor.stable_id = 4;
+
+    // 4. Atomic SortingGroup2d::shared(7, RenderLayer2d::ACTORS, 0) at x = 168..204:
+    //    - Body (stable_id = 10, sort_y = 60.0, azure) covers y = 38..62.
+    //    - Hat  (stable_id = 11, sort_y = 26.0, emerald) covers y = 18..42.
+    //    - Ungrouped magenta pillar (stable_id = 12, sort_y = 45.0) covers y = 18..62.
+    //    Without SortingGroup2d, pillar (45.0) draws over hat (26.0) at y = 26!
+    //    With shared group 7 anchored on lowest stable_id = 10 (sort_y = 60.0), BOTH hat and body
+    //    sort ahead of the pillar (60.0 > 45.0), and hat (inner z_bias = 1 at overlap y = 40) stays intact.
+    let shared_group = SortingGroup2d::shared(7, RenderLayer2d::ACTORS, 0);
+    let mut char_body = Sprite2d::new(azure_tex, [172.0, 38.0], [24.0, 24.0])
+        .with_sorting_group(shared_group)
+        .with_ysort(YSort2d::new(0.0, 0.0, 0));
+    char_body.sort_y = 60.0;
+    char_body.stable_id = 10;
+
+    let mut char_hat = Sprite2d::new(emerald_tex, [172.0, 18.0], [24.0, 24.0])
+        .with_sorting_group(shared_group)
+        .with_ysort(YSort2d::new(0.0, 0.0, 1));
+    char_hat.sort_y = 26.0;
+    char_hat.stable_id = 11;
+
+    let mut ungrouped_pillar = Sprite2d::new(magenta_tex, [168.0, 18.0], [32.0, 44.0])
+        .with_render_layer(RenderLayer2d::ACTORS)
+        .with_ysort(YSort2d::new(0.0, 0.0, 0));
+    ungrouped_pillar.sort_y = 45.0;
+    ungrouped_pillar.stable_id = 12;
+
+    let sprites = [
+        blade_down,
+        blade_flipped_up,
+        ground_actor,
+        bridge_actor,
+        ungrouped_pillar,
+        char_hat,
+        char_body,
+    ];
+
+    let cam = Camera2d {
+        center: [W as f32 * 0.5, H as f32 * 0.5],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let (out_tex, _stats) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    let gpu_rgba = gpu.readback_rgba8(out_tex).unwrap();
+
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // Blade 1 (unflipped, +90 deg around hilt (36, 40)):
+    let hilt_1 = px_at(&gpu_rgba, 36, 40);
+    let tip_1_down = px_at(&gpu_rgba, 36, 56);
+    let above_1 = px_at(&gpu_rgba, 36, 22);
+    assert!(
+        hilt_1[0] > 210 && hilt_1[1] > 170 && hilt_1[2] < 80,
+        "expected gold hilt pinned at (36, 40), got {hilt_1:?}"
+    );
+    assert!(
+        tip_1_down[0] < 80 && tip_1_down[1] > 190 && tip_1_down[2] > 210,
+        "expected cyan blade swung down to (36, 56), got {tip_1_down:?}"
+    );
+    assert_eq!(above_1, CLEAR, "above unflipped hilt must stay clear");
+
+    // Blade 2 (flip_x = true, +90 deg around mirrored hilt (84, 40)):
+    let hilt_2 = px_at(&gpu_rgba, 84, 40);
+    let tip_2_up = px_at(&gpu_rgba, 84, 24);
+    let below_2 = px_at(&gpu_rgba, 84, 56);
+    assert!(
+        hilt_2[0] > 210 && hilt_2[1] > 170 && hilt_2[2] < 80,
+        "expected mirrored gold hilt pinned at (84, 40), got {hilt_2:?}"
+    );
+    assert!(
+        tip_2_up[0] < 80 && tip_2_up[1] > 190 && tip_2_up[2] > 210,
+        "expected flipped cyan blade swung up to (84, 24), got {tip_2_up:?}"
+    );
+    assert_eq!(below_2, CLEAR, "below flipped hilt must stay clear");
+
+    // YSort2d elevation: gold bridge (elevation 1.0, sort_y 22) beats crimson ground (elevation 0.0, sort_y 68).
+    let bridge_px = px_at(&gpu_rgba, 136, 36);
+    assert!(
+        bridge_px[0] > 220 && bridge_px[1] > 170 && bridge_px[2] < 70,
+        "expected gold bridge elevation 1.0 over crimson ground, got {bridge_px:?}"
+    );
+
+    // Atomic SortingGroup2d: emerald hat (sort_y 26, grouped with body at sort_y 60) beats magenta pillar (sort_y 45)!
+    let hat_px = px_at(&gpu_rgba, 184, 26);
+    let body_px = px_at(&gpu_rgba, 184, 52);
+    assert!(
+        hat_px[1] > 190 && hat_px[0] < 80,
+        "expected emerald hat in shared group 7 to draw over ungrouped pillar (sort_y 45), got {hat_px:?}"
+    );
+    assert!(
+        body_px[2] > 210 && body_px[0] < 90,
+        "expected azure body in shared group 7 to draw over ungrouped pillar, got {body_px:?}"
+    );
+
+    // Verify CPU reference rasterizer parity across arbitrary pivots + flip_x + YSort2d + SortingGroup2d!
+    let solid_2x2 = |c: [u8; 4]| -> (u32, u32, Vec<u8>) { (2, 2, make_solid(c)) };
+    let crimson_img = solid_2x2([228, 44, 52, 255]);
+    let gold_img = solid_2x2([244, 196, 36, 255]);
+    let azure_img = solid_2x2([48, 128, 244, 255]);
+    let emerald_img = solid_2x2([40, 220, 108, 255]);
+    let magenta_img = solid_2x2([220, 48, 212, 255]);
+    let mut cpu_rgba = vec![0u8; (W * H * 4) as usize];
+    rasterize_masked_sprites_2d(
+        &cam,
+        CLEAR,
+        &[],
+        &sprites,
+        |slot| {
+            if slot == blade_tex {
+                Some((24, 8, blade_rgba.as_slice()))
+            } else if slot == crimson_tex {
+                Some((crimson_img.0, crimson_img.1, crimson_img.2.as_slice()))
+            } else if slot == gold_tex {
+                Some((gold_img.0, gold_img.1, gold_img.2.as_slice()))
+            } else if slot == azure_tex {
+                Some((azure_img.0, azure_img.1, azure_img.2.as_slice()))
+            } else if slot == emerald_tex {
+                Some((emerald_img.0, emerald_img.1, emerald_img.2.as_slice()))
+            } else if slot == magenta_tex {
+                Some((magenta_img.0, magenta_img.1, magenta_img.2.as_slice()))
+            } else {
+                None
+            }
+        },
+        &mut cpu_rgba,
+        W,
+        H,
+    );
+    let total_px = (W * H) as usize;
+    let matching_px = (0..total_px)
+        .filter(|&p| {
+            let i = p * 4;
+            gpu_rgba[i..i + 4]
+                .iter()
+                .zip(&cpu_rgba[i..i + 4])
+                .all(|(&a, &b)| a.abs_diff(b) <= 4)
+        })
+        .count();
+    assert!(
+        matching_px * 1000 >= total_px * 995,
+        "GPU vs CPU pivot/sorting rasterizer parity {matching_px}/{total_px} < 99.5%"
+    );
+
+    // Verify CPU picking agrees with arbitrary pivots, flip_x mirroring, YSort2d elevation, and SortingGroup2d!
+    assert!(sprite_contains_world_point(&blade_down, [36.0, 56.0]).is_some());
+    assert!(sprite_contains_world_point(&blade_down, [36.0, 22.0]).is_none());
+    assert!(sprite_contains_world_point(&blade_flipped_up, [84.0, 24.0]).is_some());
+    assert!(sprite_contains_world_point(&blade_flipped_up, [84.0, 56.0]).is_none());
+    assert_eq!(
+        pick_top_sprite_2d([36.0, 56.0], &sprites).map(|h| h.stable_id),
+        Some(1)
+    );
+    assert_eq!(
+        pick_top_sprite_2d([84.0, 24.0], &sprites).map(|h| h.stable_id),
+        Some(2)
+    );
+    assert_eq!(
+        pick_top_sprite_2d([136.0, 36.0], &sprites).map(|h| h.stable_id),
+        Some(4),
+        "pick_top_sprite_2d must honor YSort2d::elevation"
+    );
+    assert_eq!(
+        pick_top_sprite_2d([184.0, 26.0], &sprites).map(|h| h.stable_id),
+        Some(11),
+        "pick_top_sprite_2d must honor shared SortingGroup2d outer anchor"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}

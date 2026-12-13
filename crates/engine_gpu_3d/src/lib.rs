@@ -64,8 +64,9 @@ pub mod volumetric;
 pub mod water3d;
 
 pub use camera3d::{
-    Camera3d, DirectionalLight3d, Fog3dSettings, PointLight3d, SpotLight3d,
-    normal_matrix_from_model,
+    Camera3d, DirectionalLight3d, Fog3dSettings, OBLIQUE_HEIGHT_RANGE_3D, PointLight3d,
+    ProjectionMode3d, SpotLight3d, normal_matrix_from_model, oblique_view_proj_xyh,
+    oblique_view_proj_yup_meters,
 };
 pub use cluster::{
     CLUSTER_COUNT, CLUSTER_CULL_COMPUTE_WGSL, CLUSTER_PACKED_VEC4S, CLUSTER_X, CLUSTER_Y,
@@ -122,7 +123,8 @@ pub use gltf_glb::{
     MAX_GLB_JSON_BYTES, MAX_GLB_NODES, MAX_GLB_PRIMITIVES, MAX_GLB_SCENE_DEPTH,
     MAX_GLB_SCENE_INSTANCES, MAX_GLB_TOTAL_IMAGE_BYTES, MAX_GLB_TOTAL_INDICES,
     MAX_GLB_TOTAL_MORPH_DELTAS, MAX_GLB_TOTAL_VERTICES, MAX_GLB_VERTICES, encode_glb,
-    encode_glb_scene, encode_glb_with_morph_targets, encode_glb_with_textures, parse_glb,
+    encode_glb_scene, encode_glb_with_morph_targets, encode_glb_with_pbr_and_emissive_textures,
+    encode_glb_with_textures, is_mirrored_winding, parse_glb,
 };
 pub use ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_COMPUTE_WGSL,

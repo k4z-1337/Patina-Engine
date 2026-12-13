@@ -14,7 +14,9 @@
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
-use crate::camera3d::{Camera3d, f64_to_f32_camera_rel, normal_matrix_from_model};
+use crate::camera3d::{
+    Camera3d, ProjectionMode3d, f64_to_f32_camera_rel, normal_matrix_from_model,
+};
 use crate::debris3d::{DebrisBatchPool3d, DebrisChunkInput3d, DebrisMaterialEntry3d};
 use crate::geometry::MeshData3d;
 use crate::renderer3d::{MeshHandle3d, Scene3d};
@@ -248,12 +250,79 @@ impl Camera3d {
     /// (`ndc_x in [-1, 1]` left-to-right, `ndc_y in [-1, 1]` bottom-to-top) and viewport `aspect`.
     #[must_use]
     pub fn ndc_to_ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Ray3d {
-        let (right, up, forward) = self.basis_vectors();
-        let (tan_x, tan_y) = self.frustum_tangents(aspect);
-        let dir = (forward + right * (ndc_x * tan_x) + up * (ndc_y * tan_y)).normalize_or(forward);
-        Ray3d {
-            origin_world: self.position_world,
-            direction: dir.to_array(),
+        self.ndc_to_ray_with_projection(ndc_x, ndc_y, aspect, ProjectionMode3d::Perspective)
+    }
+
+    /// Builds a world-space picking [`Ray3d`] from normalized device coordinates for `mode`
+    /// (`Perspective` diverging rays vs `Orthographic` / `Oblique2p5d` parallel rays whose origins
+    /// vary across the near clip plane).
+    #[must_use]
+    pub fn ndc_to_ray_with_projection(
+        &self,
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+        mode: ProjectionMode3d,
+    ) -> Ray3d {
+        let nx = if ndc_x.is_finite() { ndc_x } else { 0.0 };
+        let ny = if ndc_y.is_finite() { ndc_y } else { 0.0 };
+        let clean_aspect = if aspect.is_finite() {
+            aspect.clamp(0.05, 100.0)
+        } else {
+            1.0
+        };
+        match mode {
+            ProjectionMode3d::Perspective => {
+                let (right, up, forward) = self.basis_vectors();
+                let (tan_x, tan_y) = self.frustum_tangents(clean_aspect);
+                let dir =
+                    (forward + right * (nx * tan_x) + up * (ny * tan_y)).normalize_or(forward);
+                Ray3d {
+                    origin_world: self.position_world,
+                    direction: dir.to_array(),
+                }
+            }
+            ProjectionMode3d::Orthographic { vertical_size } => {
+                let (right, up, forward) = self.basis_vectors();
+                let (near, _far) = self.safe_clip_planes();
+                let half_h = 0.5 * ProjectionMode3d::sanitized_ortho_vertical_size(vertical_size);
+                let half_w = half_h * clean_aspect;
+                let rel_origin = right * (nx * half_w) + up * (ny * half_h) + forward * near;
+                Ray3d {
+                    origin_world: [
+                        self.position_world[0] + f64::from(rel_origin.x),
+                        self.position_world[1] + f64::from(rel_origin.y),
+                        self.position_world[2] + f64::from(rel_origin.z),
+                    ],
+                    direction: forward.to_array(),
+                }
+            }
+            ProjectionMode3d::Oblique2p5d {
+                vertical_size,
+                height_range_meters,
+            } => {
+                let (v_size, h_range) =
+                    ProjectionMode3d::sanitized_oblique_params(vertical_size, height_range_meters);
+                let half_h = 0.5 * v_size;
+                let half_w = half_h * clean_aspect;
+                let reach_m = 2.0 * h_range;
+                let near_m = half_h + reach_m;
+                let (rel_target, r_east, f_north) = self.oblique_ground_frame();
+                let s_south = -f_north;
+                let x0 = nx * half_w;
+                let y0 = 0.5 * (ny * half_h + near_m);
+                let z0 = 0.5 * (near_m - ny * half_h);
+                let rel_origin = rel_target + r_east * x0 + Vec3::Y * y0 + s_south * z0;
+                let dir = (-Vec3::Y + f_north).normalize_or(Vec3::NEG_Z);
+                Ray3d {
+                    origin_world: [
+                        self.position_world[0] + f64::from(rel_origin.x),
+                        self.position_world[1] + f64::from(rel_origin.y),
+                        self.position_world[2] + f64::from(rel_origin.z),
+                    ],
+                    direction: dir.to_array(),
+                }
+            }
         }
     }
 
@@ -270,11 +339,30 @@ impl Camera3d {
         viewport_width: u32,
         viewport_height: u32,
     ) -> Ray3d {
+        self.screen_pixel_to_ray_with_projection(
+            pixel_x,
+            pixel_y,
+            viewport_width,
+            viewport_height,
+            ProjectionMode3d::Perspective,
+        )
+    }
+
+    /// Builds a world-space picking [`Ray3d`] from top-left screen pixel coordinates for `mode`.
+    #[must_use]
+    pub fn screen_pixel_to_ray_with_projection(
+        &self,
+        pixel_x: f32,
+        pixel_y: f32,
+        viewport_width: u32,
+        viewport_height: u32,
+        mode: ProjectionMode3d,
+    ) -> Ray3d {
         let w = f32::from(u16::try_from(viewport_width.max(1)).unwrap_or(u16::MAX));
         let h = f32::from(u16::try_from(viewport_height.max(1)).unwrap_or(u16::MAX));
         let ndc_x = (pixel_x / w) * 2.0 - 1.0;
         let ndc_y = 1.0 - (pixel_y / h) * 2.0;
-        self.ndc_to_ray(ndc_x, ndc_y, w / h)
+        self.ndc_to_ray_with_projection(ndc_x, ndc_y, w / h, mode)
     }
 
     /// Projects an `f64` world-space point into top-left viewport pixel coordinates and WebGPU
@@ -288,10 +376,31 @@ impl Camera3d {
         viewport_width: u32,
         viewport_height: u32,
     ) -> Option<[f32; 3]> {
+        self.project_world_to_screen_with_projection(
+            world_pos,
+            viewport_width,
+            viewport_height,
+            ProjectionMode3d::Perspective,
+        )
+    }
+
+    /// Projects an `f64` world-space point into top-left viewport pixel coordinates and WebGPU
+    /// `[0, 1]` NDC depth for `mode`: `Some([pixel_x, pixel_y, ndc_z])`, or `None` if behind the
+    /// active camera's near plane (`ndc_z < 0` for `Orthographic`/`Oblique2p5d`, `clip.w <= 0` for
+    /// `Perspective`).
+    #[must_use]
+    pub fn project_world_to_screen_with_projection(
+        &self,
+        world_pos: [f64; 3],
+        viewport_width: u32,
+        viewport_height: u32,
+        mode: ProjectionMode3d,
+    ) -> Option<[f32; 3]> {
         let w = f32::from(u16::try_from(viewport_width.max(1)).unwrap_or(u16::MAX));
         let h = f32::from(u16::try_from(viewport_height.max(1)).unwrap_or(u16::MAX));
         let rel = self.relative_position(world_pos);
-        let clip: Vec4 = self.view_proj_camera_relative(w / h) * rel.extend(1.0);
+        let clip: Vec4 =
+            self.view_proj_camera_relative_with_projection(w / h, mode) * rel.extend(1.0);
         if clip.w <= 1e-6 || !clip.w.is_finite() {
             return None;
         }
@@ -299,6 +408,12 @@ impl Camera3d {
         let ndc_x = clip.x * inv_w;
         let ndc_y = clip.y * inv_w;
         let ndc_z = clip.z * inv_w;
+        if !ndc_z.is_finite() {
+            return None;
+        }
+        if !matches!(mode, ProjectionMode3d::Perspective) && ndc_z < -1e-5 {
+            return None;
+        }
         let pixel_x = (ndc_x * 0.5 + 0.5) * w;
         let pixel_y = (0.5 - ndc_y * 0.5) * h;
         Some([pixel_x, pixel_y, ndc_z])
@@ -1332,6 +1447,80 @@ mod tests {
             assert_eq!(hit_n.hit.distance.to_bits(), hit_f.hit.distance.to_bits());
             assert_eq!(hit_n.hit.normal_world, hit_f.hit.normal_world);
             assert_eq!(hit_n.hit.triangle_index, hit_f.hit.triangle_index);
+        }
+    }
+
+    #[test]
+    fn orthographic_and_oblique_screen_rays_are_parallel_invert_exact_and_invariant_at_100km() {
+        let shift = [100_000.0, -5_000.0, 100_000.0];
+        let cam_near = Camera3d {
+            position_world: [0.0, 2.2, 6.2],
+            target_world: [0.0, 0.85, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 45.0_f32.to_radians(),
+            near: 0.25,
+            far: 60.0,
+        };
+        let cam_far = Camera3d {
+            position_world: [
+                cam_near.position_world[0] + shift[0],
+                cam_near.position_world[1] + shift[1],
+                cam_near.position_world[2] + shift[2],
+            ],
+            target_world: [
+                cam_near.target_world[0] + shift[0],
+                cam_near.target_world[1] + shift[1],
+                cam_near.target_world[2] + shift[2],
+            ],
+            ..cam_near
+        };
+        let modes = [
+            ProjectionMode3d::Orthographic { vertical_size: 9.0 },
+            ProjectionMode3d::Oblique2p5d {
+                vertical_size: 11.25,
+                height_range_meters: 128.0,
+            },
+        ];
+        for mode in modes {
+            let center_ray =
+                cam_near.screen_pixel_to_ray_with_projection(160.0, 90.0, 320, 180, mode);
+            for (px, py) in [(16.5_f32, 12.5_f32), (160.0, 90.0), (299.5, 162.5)] {
+                let ray_n = cam_near.screen_pixel_to_ray_with_projection(px, py, 320, 180, mode);
+                let ray_f = cam_far.screen_pixel_to_ray_with_projection(px, py, 320, 180, mode);
+                // Parallel direction across all pixels and bit-identical at +100 km!
+                assert_eq!(ray_n.direction, center_ray.direction);
+                assert_eq!(ray_n.direction, ray_f.direction);
+
+                for t in [0.0_f64, 4.5, 18.0] {
+                    let pt_n = ray_n.point_at(t);
+                    let pt_f = ray_f.point_at(t);
+                    let proj_n = cam_near
+                        .project_world_to_screen_with_projection(pt_n, 320, 180, mode)
+                        .expect("in-frustum ray point must project");
+                    let proj_f = cam_far
+                        .project_world_to_screen_with_projection(pt_f, 320, 180, mode)
+                        .expect("in-frustum +100 km ray point must project");
+                    assert!(
+                        (proj_n[0] - px).abs() < 1e-3 && (proj_n[1] - py).abs() < 1e-3,
+                        "mode {mode:?} roundtrip mismatch: got {:?}, expected ({px}, {py})",
+                        proj_n
+                    );
+                    assert!(proj_n[2] >= -1e-5 && proj_n[2] <= 1.0 + 1e-5);
+                    assert!(
+                        (proj_n[0] - proj_f[0]).abs() < 1e-4
+                            && (proj_n[1] - proj_f[1]).abs() < 1e-4
+                            && (proj_n[2] - proj_f[2]).abs() < 1e-5,
+                        "+100 km drift under {mode:?}: {proj_n:?} vs {proj_f:?}"
+                    );
+                }
+            }
+            // Point behind the near clip plane (t = -2.0 along ray) MUST be rejected!
+            let behind = center_ray.point_at(-2.0);
+            assert_eq!(
+                cam_near.project_world_to_screen_with_projection(behind, 320, 180, mode),
+                None,
+                "point behind near plane must return None under {mode:?}"
+            );
         }
     }
 }

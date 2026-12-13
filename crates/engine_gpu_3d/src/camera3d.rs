@@ -48,6 +48,146 @@ fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, f
     )
 }
 
+/// Height half-range (in world pixels) used by the 2.5D oblique projection depth mapping,
+/// matching `engine_mesh::projection::OBLIQUE_HEIGHT_RANGE_3D` (`4_096.0` px).
+pub const OBLIQUE_HEIGHT_RANGE_3D: f32 = 4_096.0;
+
+/// 3D camera projection mode mapping right-handed Y-up metres onto WebGPU `[0, 1]` NDC depth.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ProjectionMode3d {
+    /// Symmetric perspective frustum driven by [`Camera3d::fov_y_radians`], `near`, and `far`.
+    #[default]
+    Perspective,
+    /// Symmetric orthographic frustum using [`Camera3d::near`] and [`Camera3d::far`].
+    Orthographic {
+        /// Full vertical frustum height in world metres (`> 0.0`, clamped to `0.05..=1.0e6`).
+        vertical_size: f32,
+    },
+    /// 2.5D top-down oblique projection (`ADR-0010` §2.2 Mode 2) preserving `FrontFace::Ccw`
+    /// NDC winding and mapping `+Y` elevation up screen `+Y` and `+Z` south down screen `-Y`.
+    Oblique2p5d {
+        /// Full vertical frustum span in world metres (`> 0.0`).
+        vertical_size: f32,
+        /// Elevation half-range in world metres (`OBLIQUE_HEIGHT_RANGE_3D / pixels_per_meter`).
+        height_range_meters: f32,
+    },
+}
+
+impl ProjectionMode3d {
+    pub(crate) fn sanitized_ortho_vertical_size(vertical_size: f32) -> f32 {
+        if vertical_size.is_finite() {
+            vertical_size.abs().clamp(0.05, 1.0e6)
+        } else {
+            10.0
+        }
+    }
+
+    pub(crate) fn sanitized_oblique_params(
+        vertical_size: f32,
+        height_range_meters: f32,
+    ) -> (f32, f32) {
+        let v_size = Self::sanitized_ortho_vertical_size(vertical_size);
+        let h_range = if height_range_meters.is_finite() {
+            height_range_meters.abs().clamp(1.0, 1.0e6)
+        } else {
+            128.0
+        };
+        (v_size, h_range)
+    }
+}
+
+/// Exact GPU-free equivalent of `engine_mesh::projection::oblique_view_proj_xyh` mapping
+/// `ADR-0008` `(X, Y, H)` world pixels onto `[0, 1]` clip space for a target of `logical_size`
+/// (with `SceneTarget`'s `+2` texel margin) centred on `camera_xy_px` at integer `zoom`.
+#[must_use]
+pub fn oblique_view_proj_xyh(camera_xy_px: [f32; 2], zoom: u32, logical_size: [u32; 2]) -> Mat4 {
+    let z = zoom.max(1);
+    let logical_w = logical_size[0].max(1);
+    let logical_h = logical_size[1].max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let (zf_f32, half_x, half_y) = (z as f32, (logical_w / 2) as f32, (logical_h / 2) as f32);
+    let cx = if camera_xy_px[0].is_finite() {
+        camera_xy_px[0]
+    } else {
+        0.0
+    };
+    let cy = if camera_xy_px[1].is_finite() {
+        camera_xy_px[1]
+    } else {
+        0.0
+    };
+    let texel_x = cx * zf_f32 - half_x;
+    let texel_y = cy * zf_f32 - half_y;
+    let floor_clamped_i32 = |v: f32| -> i32 {
+        if !v.is_finite() {
+            return -1;
+        }
+        let clamped = f64::from(v.floor()).clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX));
+        // Bound proven by `clamp(i32::MIN + 1, i32::MAX)` above.
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (clamped as i32) - 1
+        }
+    };
+    let orig_ix = floor_clamped_i32(texel_x);
+    let orig_iy = floor_clamped_i32(texel_y);
+    let target_w = logical_w.saturating_add(2);
+    let target_h = logical_h.saturating_add(2);
+
+    let size_x = f64::from(target_w);
+    let size_y = f64::from(target_h);
+    let orig_x = f64::from(orig_ix);
+    let orig_y = f64::from(orig_iy);
+    let zf = f64::from(z);
+
+    let top = orig_y / zf;
+    let bottom = (orig_y + size_y) / zf;
+    let reach = 2.0 * f64::from(OBLIQUE_HEIGHT_RANGE_3D);
+    let near = bottom + reach;
+    let span = (bottom - top) + 2.0 * reach;
+
+    #[allow(clippy::cast_possible_truncation)]
+    let (sx, sy, tx, ty, dz, tz) = (
+        (2.0 * zf / size_x) as f32,
+        (-2.0 * zf / size_y) as f32,
+        (-2.0 * orig_x / size_x - 1.0) as f32,
+        (2.0 * orig_y / size_y + 1.0) as f32,
+        (-1.0 / span) as f32,
+        (near / span) as f32,
+    );
+
+    Mat4::from_cols(
+        Vec4::new(sx, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, sy, dz, 0.0),
+        Vec4::new(0.0, -sy, dz, 0.0),
+        Vec4::new(tx, ty, tz, 1.0),
+    )
+}
+
+/// Composes [`oblique_view_proj_xyh`] with the right-handed Y-up metres -> `(X, Y, H)` scale
+/// (`ADR-0010` §2.2 Mode 2), projecting Y-up mesh vertices directly into `[0, 1]` clip space
+/// while preserving `FrontFace::Ccw` NDC winding.
+#[must_use]
+pub fn oblique_view_proj_yup_meters(
+    camera_xy_px: [f32; 2],
+    zoom: u32,
+    logical_size: [u32; 2],
+    pixels_per_meter: f32,
+) -> Mat4 {
+    let s = if pixels_per_meter.is_finite() && pixels_per_meter > 0.0 {
+        pixels_per_meter
+    } else {
+        32.0
+    };
+    let yup_to_xyh_px = Mat4::from_cols(
+        Vec4::new(s, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, s, 0.0),
+        Vec4::new(0.0, s, 0.0, 0.0),
+        Vec4::W,
+    );
+    oblique_view_proj_xyh(camera_xy_px, zoom, logical_size) * yup_to_xyh_px
+}
+
 /// Narrows a camera-relative `f64` delta (within view frustum precision) to `f32` for GPU matrices.
 #[allow(clippy::cast_possible_truncation)]
 #[inline]
@@ -144,19 +284,100 @@ impl Camera3d {
     /// Right-handed perspective projection matrix using WebGPU `[0, 1]` NDC depth.
     #[must_use]
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        let (near, far) = self.safe_clip_planes();
+        self.proj_matrix_with_projection(aspect, ProjectionMode3d::Perspective)
+    }
+
+    /// Right-handed projection matrix for `mode` (`Perspective`, `Orthographic`, or `Oblique2p5d`)
+    /// using WebGPU `[0, 1]` NDC depth.
+    #[must_use]
+    pub fn proj_matrix_with_projection(&self, aspect: f32, mode: ProjectionMode3d) -> Mat4 {
         let clean_aspect = if aspect.is_finite() {
             aspect.clamp(0.05, 100.0)
         } else {
             1.0
         };
-        perspective_rh_zo(self.safe_fov_y(), clean_aspect, near, far)
+        match mode {
+            ProjectionMode3d::Perspective => {
+                let (near, far) = self.safe_clip_planes();
+                perspective_rh_zo(self.safe_fov_y(), clean_aspect, near, far)
+            }
+            ProjectionMode3d::Orthographic { vertical_size } => {
+                let (near, far) = self.safe_clip_planes();
+                let half_h = 0.5 * ProjectionMode3d::sanitized_ortho_vertical_size(vertical_size);
+                let half_w = half_h * clean_aspect;
+                orthographic_rh_zo(-half_w, half_w, -half_h, half_h, near, far)
+            }
+            ProjectionMode3d::Oblique2p5d {
+                vertical_size,
+                height_range_meters,
+            } => {
+                let (v_size, h_range) =
+                    ProjectionMode3d::sanitized_oblique_params(vertical_size, height_range_meters);
+                let half_h = 0.5 * v_size;
+                let half_w = half_h * clean_aspect;
+                let reach_m = 2.0 * h_range;
+                let near_m = half_h + reach_m;
+                let span_m = 2.0 * half_h + 2.0 * reach_m;
+                Mat4::from_cols(
+                    Vec4::new(1.0 / half_w, 0.0, 0.0, 0.0),
+                    Vec4::new(0.0, 1.0 / half_h, -1.0 / span_m, 0.0),
+                    Vec4::new(0.0, -1.0 / half_h, -1.0 / span_m, 0.0),
+                    Vec4::new(0.0, 0.0, near_m / span_m, 1.0),
+                )
+            }
+        }
+    }
+
+    /// Horizontal ground yaw frame `(rel_target, r_east, f_north)` centered on `target_world`
+    /// for camera-relative [`ProjectionMode3d::Oblique2p5d`] evaluation.
+    pub(crate) fn oblique_ground_frame(&self) -> (Vec3, Vec3, Vec3) {
+        let rel_target = self.relative_position(self.target_world);
+        let horiz = Vec3::new(rel_target.x, 0.0, rel_target.z);
+        let f_north = if horiz.length_squared() > 1e-8 {
+            horiz.normalize()
+        } else {
+            Vec3::NEG_Z
+        };
+        let r_east = f_north.cross(Vec3::Y).normalize_or(Vec3::X);
+        (rel_target, r_east, f_north)
     }
 
     /// Combined `proj * view` in camera-relative coordinates.
     #[must_use]
     pub fn view_proj_camera_relative(&self, aspect: f32) -> Mat4 {
-        self.proj_matrix(aspect) * self.view_matrix_camera_relative()
+        self.view_proj_camera_relative_with_projection(aspect, ProjectionMode3d::Perspective)
+    }
+
+    /// Combined `proj * view` in camera-relative coordinates for `mode`
+    /// (`Perspective`, `Orthographic`, or `Oblique2p5d`).
+    #[must_use]
+    pub fn view_proj_camera_relative_with_projection(
+        &self,
+        aspect: f32,
+        mode: ProjectionMode3d,
+    ) -> Mat4 {
+        let proj = self.proj_matrix_with_projection(aspect, mode);
+        match mode {
+            ProjectionMode3d::Perspective | ProjectionMode3d::Orthographic { .. } => {
+                proj * self.view_matrix_camera_relative()
+            }
+            ProjectionMode3d::Oblique2p5d { .. } => {
+                let (rel_target, r_east, f_north) = self.oblique_ground_frame();
+                let s_south = -f_north;
+                let v_oblique_rel = Mat4::from_cols(
+                    Vec4::new(r_east.x, 0.0, s_south.x, 0.0),
+                    Vec4::new(0.0, 1.0, 0.0, 0.0),
+                    Vec4::new(r_east.z, 0.0, s_south.z, 0.0),
+                    Vec4::new(
+                        -r_east.dot(rel_target),
+                        -rel_target.y,
+                        -s_south.dot(rel_target),
+                        1.0,
+                    ),
+                );
+                proj * v_oblique_rel
+            }
+        }
     }
 
     /// Builds a camera-relative model matrix (`T_rel * R_y * S`).
@@ -638,6 +859,69 @@ mod tests {
         assert!(
             (dv_texels - dv_texels.round()).abs() < 1e-3,
             "expected integer V texel shift, got {dv_texels}"
+        );
+    }
+
+    #[test]
+    fn orthographic_and_oblique_projections_preserve_ccw_winding_and_100km_invariance() {
+        let modes = [
+            ProjectionMode3d::Perspective,
+            ProjectionMode3d::Orthographic { vertical_size: 8.0 },
+            ProjectionMode3d::Oblique2p5d {
+                vertical_size: 11.3125,
+                height_range_meters: OBLIQUE_HEIGHT_RANGE_3D / 32.0,
+            },
+        ];
+        let shift = [100_000.0, -5_000.0, 100_000.0];
+        let cam_near = Camera3d::default();
+        let cam_far = Camera3d {
+            position_world: [
+                cam_near.position_world[0] + shift[0],
+                cam_near.position_world[1] + shift[1],
+                cam_near.position_world[2] + shift[2],
+            ],
+            target_world: [
+                cam_near.target_world[0] + shift[0],
+                cam_near.target_world[1] + shift[1],
+                cam_near.target_world[2] + shift[2],
+            ],
+            ..cam_near
+        };
+        for mode in modes {
+            let vp_near = cam_near.view_proj_camera_relative_with_projection(16.0 / 9.0, mode);
+            let vp_far = cam_far.view_proj_camera_relative_with_projection(16.0 / 9.0, mode);
+            assert_eq!(
+                vp_near.to_cols_array(),
+                vp_far.to_cols_array(),
+                "projection mode {mode:?} must be bit-identical at +100 km"
+            );
+
+            // Front-facing +Z quad triangle in Y-up world space must stay CCW (area > 0) in NDC.
+            let tri = [[0.0, 0.85, 0.0], [1.0, 0.85, 0.0], [0.0, 1.85, 0.0]];
+            let ndc: Vec<[f32; 2]> = tri
+                .iter()
+                .map(|&p| {
+                    let c = vp_near * cam_near.relative_position(p).extend(1.0);
+                    [c.x / c.w, c.y / c.w]
+                })
+                .collect();
+            let area2 = (ndc[1][0] - ndc[0][0]) * (ndc[2][1] - ndc[0][1])
+                - (ndc[1][1] - ndc[0][1]) * (ndc[2][0] - ndc[0][0]);
+            assert!(
+                area2 > 0.0,
+                "CCW Y-up triangle must stay CCW in NDC under {mode:?}, got area2={area2}"
+            );
+        }
+
+        // Verify oblique_view_proj_yup_meters matches canonical SceneTarget equations.
+        let vp_yup = oblique_view_proj_yup_meters([0.0, 0.0], 2, [320, 180], 32.0);
+        let origin_clip = vp_yup * Vec4::new(0.0, 0.0, 0.0, 1.0);
+        assert!(origin_clip.x.abs() < 0.02 && origin_clip.y.abs() < 0.02);
+        assert!(origin_clip.z >= 0.0 && origin_clip.z <= 1.0);
+        let higher_clip = vp_yup * Vec4::new(0.0, 1.0, 0.0, 1.0);
+        assert!(
+            higher_clip.y > origin_clip.y && higher_clip.z < origin_clip.z,
+            "+Y elevation must project higher on screen and closer in [0, 1] depth"
         );
     }
 }

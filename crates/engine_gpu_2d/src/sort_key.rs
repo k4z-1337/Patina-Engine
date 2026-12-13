@@ -1,4 +1,5 @@
-//! Deterministic 64-bit bgfx-style 2D sort keys (painter order default for transparent art).
+//! Deterministic 2D draw sort keys supporting both `Layer2d` (`u8`) and `origin/main` signed
+//! `RenderLayer2d(i16)` + `YSort2d` (`foot_offset_y`, `elevation`, `z_bias`) + `SortingGroup2d`.
 
 use engine_gpu::BlendMode;
 use serde::{Deserialize, Serialize};
@@ -20,23 +21,196 @@ impl Layer2d {
     pub const UI: Self = Self(224);
 }
 
-/// Packed 64-bit sort key for deterministic 2D draw ordering.
-///
-/// Bit layout (MSB -> LSB):
-/// - `[63..56]` `layer: u8`
-/// - `[55..53]` `blend_bucket: u8` (`0` = Opaque, `1` = AlphaBlend/Premultiplied, `2` = Additive)
-/// - `[52..32]` `order_21: u32` (quantized Y / painter order; sequential mode preserves exact back-to-front art order)
-/// - `[31..16]` `texture_bucket: u16` (batches identical textures when layer + blend + order match)
-/// - `[15..0]`  `sequence: u16` (deterministic submission tie-breaker)
+/// Signed 2D / 2.5D coarse render layer (`i16`) mirroring `engine_core::RenderLayer` on `origin/main`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub struct RenderLayer2d(pub i16);
+
+impl RenderLayer2d {
+    /// Distant parallax / sky backdrop (`-20`).
+    pub const PARALLAX_BG: Self = Self(-20);
+    /// Ground tile layers (`-10`).
+    pub const GROUND: Self = Self(-10);
+    /// Main Y-sorted actors, props, and tall grass (`0`).
+    pub const ACTORS: Self = Self(0);
+    /// Overhead tree canopies / bridge roofs (`10`).
+    pub const OVERHEAD: Self = Self(10);
+    /// Weather / screen-space world VFX (`20`).
+    pub const VFX: Self = Self(20);
+    /// Unlit crisp UI overlay threshold (`128 == 224 - 96`, aligned with [`Layer2d::UI`]).
+    pub const UI: Self = Self(128);
+}
+
+impl From<Layer2d> for RenderLayer2d {
+    #[inline]
+    fn from(layer: Layer2d) -> Self {
+        Self(i16::from(layer.0) - 96)
+    }
+}
+
+/// Top-down 2.5D depth and Y-sorting parameters mirroring `engine_core::YSort` on `origin/main`.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct YSort2d {
+    /// Local Y offset from sprite reference `sort_y` to ground-contact foot pivot.
+    pub foot_offset_y: f32,
+    /// Ledge/bridge elevation tier (higher elevation sorts strictly above lower elevation).
+    pub elevation: f32,
+    /// Deterministic tie-breaker within identical `(elevation, foot_y)`.
+    pub z_bias: i16,
+}
+
+impl YSort2d {
+    /// Creates a [`YSort2d`] descriptor.
+    #[must_use]
+    pub const fn new(foot_offset_y: f32, elevation: f32, z_bias: i16) -> Self {
+        Self {
+            foot_offset_y,
+            elevation,
+            z_bias,
+        }
+    }
+
+    /// Packed monotonic signed 64-bit sort key matching `engine_core::YSort::sort_key` bit-for-bit.
+    #[must_use]
+    pub fn sort_key(&self, layer: RenderLayer2d, world_y: f32) -> i64 {
+        let l_i32 = i32::from(layer.0).clamp(-2048, 2047) + 2048;
+        let l = u64::try_from(l_i32).unwrap_or(0);
+        let e_f = if self.elevation.is_finite() {
+            (f64::from(self.elevation) * 16.0)
+                .round()
+                .clamp(-32_768.0, 32_767.0)
+        } else {
+            0.0
+        };
+        let wy = if world_y.is_finite() {
+            f64::from(world_y)
+        } else {
+            0.0
+        };
+        let fy = if self.foot_offset_y.is_finite() {
+            f64::from(self.foot_offset_y)
+        } else {
+            0.0
+        };
+        let y_f = ((wy + fy) * 16.0)
+            .round()
+            .clamp(-134_217_728.0, 134_217_727.0);
+        let b_i32 = i32::from(self.z_bias).clamp(-128, 127) + 128;
+        let b = u64::try_from(b_i32).unwrap_or(0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (e, y) = ((e_f + 32_768.0) as u64, (y_f + 134_217_728.0) as u64);
+        let packed = (l << 52) | (e << 36) | (y << 8) | b;
+        i64::from_ne_bytes((packed ^ 0x8000_0000_0000_0000).to_ne_bytes())
+    }
+}
+
+/// Atomic multi-sprite sorting group mirroring `engine_core::SortingGroup` on `origin/main`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SortingGroup2d {
+    /// Coarse outer render layer for the group.
+    pub layer: RenderLayer2d,
+    /// Outer `z_bias` order within `layer`.
+    pub order: i16,
+    /// `0` = per-entity/hierarchy group; `!= 0` = shared scene group across all sprites with `group_id`.
+    pub group_id: u32,
+    /// When `true`, all members share the deterministic group anchor's outer `(elevation, foot_y)`.
+    pub sort_at_root: bool,
+}
+
+impl Default for SortingGroup2d {
+    fn default() -> Self {
+        Self {
+            layer: RenderLayer2d::ACTORS,
+            order: 0,
+            group_id: 0,
+            sort_at_root: true,
+        }
+    }
+}
+
+impl SortingGroup2d {
+    /// Creates a hierarchy-scoped sorting group (`group_id = 0`, `sort_at_root = true`).
+    #[must_use]
+    pub const fn new(layer: RenderLayer2d, order: i16) -> Self {
+        Self {
+            layer,
+            order,
+            group_id: 0,
+            sort_at_root: true,
+        }
+    }
+
+    /// Creates a shared scene sorting group (`group_id != 0`, `sort_at_root = true`).
+    #[must_use]
+    pub const fn shared(group_id: u32, layer: RenderLayer2d, order: i16) -> Self {
+        Self {
+            layer,
+            order,
+            group_id,
+            sort_at_root: true,
+        }
+    }
+
+    /// Configures whether members sort together at the group anchor's outer Y/elevation.
+    #[must_use]
+    pub const fn with_sort_at_root(mut self, sort_at_root: bool) -> Self {
+        self.sort_at_root = sort_at_root;
+        self
+    }
+}
+
+/// Order-preserving `f32 -> u32` bijection canonicalizing `-0.0` and non-finite values (`NaN`, `±Inf`)
+/// to `0.0` (`0x8000_0000`).
+#[inline]
+#[must_use]
+pub fn ordered_f32_bits(value: f32) -> u32 {
+    let v = if value.is_finite() { value + 0.0 } else { 0.0 };
+    let bits = v.to_bits();
+    if (bits & 0x8000_0000) != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000
+    }
+}
+
+#[inline]
+const fn blend_bucket(blend: BlendMode) -> u8 {
+    match blend {
+        BlendMode::Opaque => 0,
+        BlendMode::Additive => 2,
+        _ => 1,
+    }
+}
+
+/// Deterministic 2D sort key supporting legacy `Layer2d` painter keys, `RenderLayer2d` + `YSort2d`,
+/// and two-level atomic `SortingGroup2d` ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct SortKey2d(u64);
+pub struct SortKey2d {
+    outer_layer: i16,
+    outer_blend: u8,
+    outer_elevation: u32,
+    outer_foot_y: u32,
+    outer_z_bias: i16,
+    group_token: u64,
+    inner_layer: i16,
+    inner_elevation: u32,
+    inner_foot_y: u32,
+    inner_z_bias: i16,
+    inner_blend: u8,
+    texture_bucket: u16,
+    sequence: u16,
+    raw_legacy: u64,
+}
 
 impl SortKey2d {
     const ORDER_MAX: u32 = (1u32 << 21) - 1;
     const ORDER_BIAS: f32 = 16_384.0;
     const ORDER_SCALE: f32 = 16.0;
 
-    /// Builds a deterministic 64-bit sort key.
+    /// Builds a deterministic sort key from a [`Layer2d`].
     #[must_use]
     pub fn new(
         layer: Layer2d,
@@ -45,25 +219,106 @@ impl SortKey2d {
         texture_bucket: u16,
         sequence: u16,
     ) -> Self {
-        let blend_bits: u64 = match blend {
-            BlendMode::Opaque => 0,
-            BlendMode::AlphaBlend | BlendMode::PremultipliedAlpha => 1,
-            BlendMode::Additive => 2,
-            _ => 1,
-        };
+        let mut key = Self::from_ysort(
+            RenderLayer2d::from(layer),
+            blend,
+            None,
+            sort_y,
+            texture_bucket,
+            sequence,
+        );
+        let blend_bits = u64::from(blend_bucket(blend));
         let quantized = quantize_sort_y(sort_y);
-        let key = (u64::from(layer.0) << 56)
+        key.raw_legacy = (u64::from(layer.0) << 56)
             | (blend_bits << 53)
             | (u64::from(quantized) << 32)
             | (u64::from(texture_bucket) << 16)
             | u64::from(sequence);
-        Self(key)
+        key
     }
 
-    /// Raw packed `u64` sort key.
+    /// Builds a deterministic sort key from signed [`RenderLayer2d`] and optional [`YSort2d`].
+    #[must_use]
+    pub fn from_ysort(
+        layer: RenderLayer2d,
+        blend: BlendMode,
+        ysort: Option<YSort2d>,
+        world_y: f32,
+        texture_bucket: u16,
+        sequence: u16,
+    ) -> Self {
+        let b_bucket = blend_bucket(blend);
+        let elev = ysort.map_or(0.0, |y| y.elevation);
+        let wy = if world_y.is_finite() { world_y } else { 0.0 };
+        let fy_off = ysort.map_or(0.0, |y| {
+            if y.foot_offset_y.is_finite() {
+                y.foot_offset_y
+            } else {
+                0.0
+            }
+        });
+        let foot_y = if world_y.is_finite() {
+            wy + fy_off
+        } else {
+            0.0
+        };
+        let z_bias = ysort.map_or(0, |y| y.z_bias);
+        let u8_layer = u8::try_from((i32::from(layer.0) + 96).clamp(0, 255)).unwrap_or(96);
+        let quantized = quantize_sort_y(foot_y);
+        let raw_legacy = (u64::from(u8_layer) << 56)
+            | (u64::from(b_bucket) << 53)
+            | (u64::from(quantized) << 32)
+            | (u64::from(texture_bucket) << 16)
+            | u64::from(sequence);
+        Self {
+            outer_layer: layer.0,
+            outer_blend: b_bucket,
+            outer_elevation: ordered_f32_bits(elev),
+            outer_foot_y: ordered_f32_bits(foot_y),
+            outer_z_bias: z_bias,
+            group_token: 0,
+            inner_layer: 0,
+            inner_elevation: 0,
+            inner_foot_y: 0,
+            inner_z_bias: 0,
+            inner_blend: 0,
+            texture_bucket,
+            sequence,
+            raw_legacy,
+        }
+    }
+
+    /// Combines an outer group sort key with an inner member sort key under `group_token` (`>= 1`).
+    #[must_use]
+    pub fn in_group(outer: Self, group_token: u64, inner: Self) -> Self {
+        Self {
+            outer_layer: outer.outer_layer,
+            outer_blend: outer.outer_blend,
+            outer_elevation: outer.outer_elevation,
+            outer_foot_y: outer.outer_foot_y,
+            outer_z_bias: outer.outer_z_bias,
+            group_token: group_token.max(1),
+            inner_layer: inner.outer_layer,
+            inner_elevation: inner.outer_elevation,
+            inner_foot_y: inner.outer_foot_y,
+            inner_z_bias: inner.outer_z_bias,
+            inner_blend: inner.outer_blend,
+            texture_bucket: inner.texture_bucket,
+            sequence: inner.sequence,
+            raw_legacy: outer.raw_legacy,
+        }
+    }
+
+    /// Resolved outer signed [`RenderLayer2d`] (`>= RenderLayer2d::UI` routes to the unlit UI pass).
+    #[must_use]
+    pub const fn outer_layer(self) -> RenderLayer2d {
+        RenderLayer2d(self.outer_layer)
+    }
+
+    /// Raw packed 64-bit legacy sort key.
     #[must_use]
     pub const fn raw(self) -> u64 {
-        self.0
+        self.raw_legacy
     }
 }
 
@@ -107,5 +362,95 @@ mod tests {
             SortKey2d::new(Layer2d::ACTORS, BlendMode::Opaque, f32::NAN, 0, 0)
         );
         assert_eq!(inf, nan);
+    }
+
+    #[test]
+    fn signed_render_layer_ysort_elevation_and_sorting_group_order_atomically() {
+        let parallax = SortKey2d::from_ysort(
+            RenderLayer2d::PARALLAX_BG,
+            BlendMode::AlphaBlend,
+            None,
+            500.0,
+            0,
+            0,
+        );
+        let low_bridge = SortKey2d::from_ysort(
+            RenderLayer2d::ACTORS,
+            BlendMode::AlphaBlend,
+            Some(YSort2d::new(0.0, 0.0, 0)),
+            200.0,
+            0,
+            0,
+        );
+        let high_bridge = SortKey2d::from_ysort(
+            RenderLayer2d::ACTORS,
+            BlendMode::AlphaBlend,
+            Some(YSort2d::new(0.0, 1.0, 0)),
+            10.0,
+            0,
+            1,
+        );
+        assert!(parallax < low_bridge);
+        assert!(
+            low_bridge < high_bridge,
+            "higher YSort2d::elevation must sort above lower elevation regardless of Y"
+        );
+        assert!(
+            YSort2d::new(4.0, 0.0, 0).sort_key(RenderLayer2d::ACTORS, 10.0)
+                < YSort2d::new(4.0, 1.0, 0).sort_key(RenderLayer2d::ACTORS, 2.0)
+        );
+
+        // Two members of group_token=7 at anchor Y=50 stay strictly contiguous vs an ungrouped bystander at Y=50!
+        let grp_outer = SortKey2d::from_ysort(
+            RenderLayer2d::ACTORS,
+            BlendMode::AlphaBlend,
+            None,
+            50.0,
+            0,
+            0,
+        );
+        let cape_back = SortKey2d::in_group(
+            grp_outer,
+            7,
+            SortKey2d::from_ysort(
+                RenderLayer2d::GROUND,
+                BlendMode::AlphaBlend,
+                None,
+                999.0,
+                1,
+                0,
+            ),
+        );
+        let hero_front = SortKey2d::in_group(
+            grp_outer,
+            7,
+            SortKey2d::from_ysort(
+                RenderLayer2d::OVERHEAD,
+                BlendMode::Additive,
+                None,
+                -50.0,
+                2,
+                1,
+            ),
+        );
+        let bystander_before = SortKey2d::from_ysort(
+            RenderLayer2d::ACTORS,
+            BlendMode::AlphaBlend,
+            None,
+            49.0,
+            3,
+            2,
+        );
+        let bystander_after = SortKey2d::from_ysort(
+            RenderLayer2d::ACTORS,
+            BlendMode::AlphaBlend,
+            None,
+            51.0,
+            3,
+            3,
+        );
+        assert!(bystander_before < cape_back);
+        assert!(cape_back < hero_front);
+        assert!(hero_front < bystander_after);
     }
 }

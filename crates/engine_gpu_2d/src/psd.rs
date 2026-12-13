@@ -332,11 +332,15 @@ pub fn emit_psd_layer_sprites(
             blend: l.blend_mode.to_gpu_blend_mode(),
             sort_y: base_sort_y + idx_f * 0.01,
             rotation_rad: 0.0,
+            pivot_uv: [0.5, 0.5],
             flip_x: false,
             flip_y: false,
             fx: crate::renderer::SpriteFx2d::default(),
             mask_interaction: crate::renderer::SpriteMaskInteraction::NONE,
             clip_rect_px: None,
+            render_layer: None,
+            ysort: None,
+            sorting_group: None,
             stable_id: stable_id_base.saturating_add(idx_u64),
         });
     }

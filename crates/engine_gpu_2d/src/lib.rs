@@ -103,7 +103,7 @@ pub use psd::{
 pub use renderer::{
     FrameStats2d, MAX_MASK_CHANNEL, MaskInteraction, Renderer2d, Renderer2dConfig,
     SPRITE_TABLE_SLOTS, Sprite2d, SpriteFx2d, SpriteMask, SpriteMask2d, SpriteMaskInteraction,
-    rasterize_masked_sprites_2d,
+    SwayClock2d, rasterize_masked_sprites_2d, sway_offset_2d,
 };
 pub use rig::{
     Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, FabrikIk2d, FabrikIkResult2d, Rig2d,
@@ -124,7 +124,7 @@ pub use shapes::{
 pub use skinned_mesh::{
     MAX_MESH_CAGE_CELLS_2D, MAX_SKINNED_GRID_SUBDIV_2D, MeshCage2d, SkinnedMesh2d, SkinnedVertex2d,
 };
-pub use sort_key::{Layer2d, SortKey2d};
+pub use sort_key::{Layer2d, RenderLayer2d, SortKey2d, SortingGroup2d, YSort2d, ordered_f32_bits};
 pub use spline::{
     Spline2d, SplineRibbonStyle2d, SplineSample2d, SplineTerrainStyle2d,
     emit_spline_ribbon_sprites, emit_spline_terrain_sprites,

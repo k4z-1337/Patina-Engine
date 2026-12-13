@@ -1,6 +1,8 @@
 //! Lean 2D sprite batching and removable dual-tier 2D lighting renderer built purely on
 //! `engine_gpu` with zero direct `wgpu` dependency.
 
+use std::collections::BTreeMap;
+
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
@@ -33,7 +35,7 @@ use crate::sdf_font::{
     SdfGlyphQuad2d, pack_gpu_sdf_glyph,
 };
 use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
-use crate::sort_key::{Layer2d, SortKey2d};
+use crate::sort_key::{Layer2d, RenderLayer2d, SortKey2d, SortingGroup2d, YSort2d};
 use crate::visibility2d::{
     FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWarGrid2d, GpuFogOfWar2dUniform,
     MAX_VISIBILITY_INDICES_2D, MAX_VISIBILITY_VERTICES_2D, VISIBILITY_MASK_2D_WGSL,
@@ -364,8 +366,12 @@ pub struct Sprite2d {
     pub blend: BlendMode,
     /// Painter/Y-sort coordinate (larger values draw in front within the same layer/blend).
     pub sort_y: f32,
-    /// Clockwise rotation around the sprite center in radians (`0.0` = axis-aligned).
+    /// Clockwise rotation around [`Self::effective_pivot_uv`] in radians (`0.0` = axis-aligned).
     pub rotation_rad: f32,
+    /// Normalized pivot `[u, v]` in unflipped sprite-frame coordinates (`[0.5, 0.5]` = center,
+    /// `[0.5, 1.0]` = bottom-center foot). Automatically mirrors across `1.0 - u` / `1.0 - v`
+    /// when `flip_x` / `flip_y` is enabled (`engine_render::Sprite` parity).
+    pub pivot_uv: [f32; 2],
     /// Mirror texture UVs horizontally (`u0 <-> u1`).
     pub flip_x: bool,
     /// Mirror texture UVs vertically (`v0 <-> v1`).
@@ -376,6 +382,12 @@ pub struct Sprite2d {
     pub mask_interaction: SpriteMaskInteraction,
     /// Optional render-target pixel scissor rectangle `[x, y, width, height]` (`None` = full viewport).
     pub clip_rect_px: Option<[u32; 4]>,
+    /// Optional signed 2D render layer override (`engine_core::RenderLayer` parity; overrides `layer` when `Some`).
+    pub render_layer: Option<RenderLayer2d>,
+    /// Optional 2.5D depth/elevation & foot-offset sorting (`engine_core::YSort` parity).
+    pub ysort: Option<YSort2d>,
+    /// Optional atomic multi-sprite sorting group (`engine_core::SortingGroup` parity).
+    pub sorting_group: Option<SortingGroup2d>,
     /// Stable deterministic tie-breaker ID.
     pub stable_id: u64,
 }
@@ -395,13 +407,123 @@ impl Sprite2d {
             blend: BlendMode::AlphaBlend,
             sort_y: pos_px[1] + size_px[1],
             rotation_rad: 0.0,
+            pivot_uv: [0.5, 0.5],
             flip_x: false,
             flip_y: false,
             fx: SpriteFx2d::default(),
             mask_interaction: SpriteMaskInteraction::NONE,
             clip_rect_px: None,
+            render_layer: None,
+            ysort: None,
+            sorting_group: None,
             stable_id: 0,
         }
+    }
+
+    /// Sets normalized unflipped pivot `[u, v]` (`[0.5, 0.5]` = center, `[0.5, 1.0]` = bottom-center).
+    #[must_use]
+    pub const fn with_pivot_uv(mut self, pivot_uv: [f32; 2]) -> Self {
+        self.pivot_uv = pivot_uv;
+        self
+    }
+
+    /// Sets `pivot_uv` from a pixel offset `[px, py]` measured from the top-left of the unflipped
+    /// sprite (`self.size_px`). `flip_x` / `flip_y` automatically mirror this pivot at draw/pick time.
+    #[must_use]
+    pub fn with_pivot_px(mut self, pivot_px: [f32; 2]) -> Self {
+        let u = if self.size_px[0].is_finite() && self.size_px[0] > 0.0 && pivot_px[0].is_finite() {
+            pivot_px[0] / self.size_px[0]
+        } else {
+            0.5
+        };
+        let v = if self.size_px[1].is_finite() && self.size_px[1] > 0.0 && pivot_px[1].is_finite() {
+            pivot_px[1] / self.size_px[1]
+        } else {
+            0.5
+        };
+        self.pivot_uv = [u, v];
+        self
+    }
+
+    /// Positions `pos_px` so the flip-mirrored pivot lands exactly at `anchor_world_px`
+    /// (`engine_render::Sprite` world-anchor placement parity).
+    #[must_use]
+    pub fn at_pivot_world_px(mut self, anchor_world_px: [f32; 2]) -> Self {
+        let [pu, pv] = self.effective_pivot_uv();
+        self.pos_px = [
+            anchor_world_px[0] - pu * self.size_px[0],
+            anchor_world_px[1] - pv * self.size_px[1],
+        ];
+        self
+    }
+
+    /// Effective quad-local pivot `[u, v]` after applying `flip_x` (`1.0 - u`) and `flip_y` (`1.0 - v`).
+    #[must_use]
+    pub fn effective_pivot_uv(&self) -> [f32; 2] {
+        let u = if self.pivot_uv[0].is_finite() {
+            self.pivot_uv[0]
+        } else {
+            0.5
+        };
+        let v = if self.pivot_uv[1].is_finite() {
+            self.pivot_uv[1]
+        } else {
+            0.5
+        };
+        [
+            if self.flip_x { 1.0 - u } else { u },
+            if self.flip_y { 1.0 - v } else { v },
+        ]
+    }
+
+    /// Effective `pos_size.xy` uploaded to `SpriteInstanceGpu` so the center-pivot WGSL shader
+    /// rotates around `pos_px + effective_pivot_uv() * size_px` with 0-ULP drift on default sprites.
+    #[must_use]
+    pub fn packed_gpu_pos_px(&self) -> [f32; 2] {
+        let [pu, pv] = self.effective_pivot_uv();
+        if !self.rotation_rad.is_finite()
+            || self.rotation_rad == 0.0
+            || ((pu - 0.5).abs() <= f32::EPSILON && (pv - 0.5).abs() <= f32::EPSILON)
+        {
+            return self.pos_px;
+        }
+        let (s, c) = self.rotation_rad.sin_cos();
+        let (w, h) = (self.size_px[0], self.size_px[1]);
+        let anchor_x = self.pos_px[0] + pu * w;
+        let anchor_y = self.pos_px[1] + pv * h;
+        let off_x = (0.5 - pu) * w;
+        let off_y = (0.5 - pv) * h;
+        let cx = anchor_x + (off_x * c - off_y * s);
+        let cy = anchor_y + (off_x * s + off_y * c);
+        [cx - 0.5 * w, cy - 0.5 * h]
+    }
+
+    /// Assigns a signed [`RenderLayer2d`] (`engine_core::RenderLayer` parity).
+    #[must_use]
+    pub const fn with_render_layer(mut self, render_layer: RenderLayer2d) -> Self {
+        self.render_layer = Some(render_layer);
+        self
+    }
+
+    /// Assigns 2.5D [`YSort2d`] elevation, foot offset, and `z_bias` (`engine_core::YSort` parity).
+    #[must_use]
+    pub const fn with_ysort(mut self, ysort: YSort2d) -> Self {
+        self.ysort = Some(ysort);
+        self
+    }
+
+    /// Assigns an atomic [`SortingGroup2d`] (`engine_core::SortingGroup` parity).
+    #[must_use]
+    pub const fn with_sorting_group(mut self, group: SortingGroup2d) -> Self {
+        self.sorting_group = Some(group);
+        self
+    }
+
+    /// Resolved inner [`RenderLayer2d`] (`self.render_layer` if set, else `RenderLayer2d::from(self.layer)`).
+    #[must_use]
+    pub fn effective_inner_layer(&self) -> RenderLayer2d {
+        self.render_layer
+            .unwrap_or_else(|| RenderLayer2d::from(self.layer))
     }
 
     /// Attaches a tangent-space 2D normal-map texture slot for dynamic bump lighting.
@@ -431,6 +553,147 @@ impl Sprite2d {
         self.clip_rect_px = clip_rect_px;
         self
     }
+}
+
+/// Whole-texel foliage sway clock mirroring `engine_render::sway::SwayClock` on `origin/main`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SwayClock2d {
+    /// Elapsed wind simulation time in seconds.
+    pub time_secs: f32,
+    /// Temporal oscillation frequency in radians/sec (default `1.3`).
+    pub frequency: f32,
+    /// World-X phase spatial frequency in radians/px (default `0.05`).
+    pub spatial_frequency: f32,
+    /// Effective texel zoom (`camera_zoom * scene_density`, clamped `>= 1.0`).
+    pub texel_zoom: f32,
+}
+
+impl Default for SwayClock2d {
+    fn default() -> Self {
+        Self {
+            time_secs: 0.0,
+            frequency: 1.3,
+            spatial_frequency: 0.05,
+            texel_zoom: 1.0,
+        }
+    }
+}
+
+/// Computes the deterministic whole-texel horizontal sway offset in world pixels at `world_x`
+/// (`engine_render::sway::sway_offset` parity; `0.0` on non-finite inputs).
+#[must_use]
+pub fn sway_offset_2d(amplitude_px: f32, world_x: f32, clock: SwayClock2d) -> f32 {
+    if !amplitude_px.is_finite()
+        || !world_x.is_finite()
+        || !clock.time_secs.is_finite()
+        || !clock.frequency.is_finite()
+        || !clock.spatial_frequency.is_finite()
+        || !clock.texel_zoom.is_finite()
+    {
+        return 0.0;
+    }
+    let zt = clock.texel_zoom.max(1.0);
+    let phase = clock.time_secs * clock.frequency + world_x * clock.spatial_frequency;
+    if !phase.is_finite() {
+        return 0.0;
+    }
+    let raw = (amplitude_px * phase.sin() * zt).round() / zt;
+    if raw.is_finite() { raw } else { 0.0 }
+}
+
+pub(crate) fn collect_shared_group_anchors_2d<'a>(
+    items: impl Iterator<Item = (usize, &'a Sprite2d)>,
+) -> BTreeMap<u32, SortKey2d> {
+    let mut best: BTreeMap<u32, ((u8, u64, u64), SortKey2d)> = BTreeMap::new();
+    for (seq, s) in items {
+        let Some(group) = s.sorting_group else {
+            continue;
+        };
+        if group.group_id == 0 {
+            continue;
+        }
+        let seq_u64 = u64::try_from(seq).unwrap_or(u64::MAX);
+        let rank = if s.stable_id != 0 {
+            (0u8, s.stable_id, seq_u64)
+        } else {
+            (1u8, seq_u64, seq_u64)
+        };
+        let outer = SortKey2d::from_ysort(
+            group.layer,
+            s.blend,
+            Some(YSort2d {
+                foot_offset_y: s.ysort.map_or(0.0, |y| y.foot_offset_y),
+                elevation: s.ysort.map_or(0.0, |y| y.elevation),
+                z_bias: group.order,
+            }),
+            s.sort_y,
+            0,
+            0,
+        );
+        match best.get_mut(&group.group_id) {
+            Some((cur_rank, cur_outer)) if rank < *cur_rank => {
+                *cur_rank = rank;
+                *cur_outer = outer;
+            }
+            None => {
+                best.insert(group.group_id, (rank, outer));
+            }
+            _ => {}
+        }
+    }
+    best.into_iter().map(|(id, (_, k))| (id, k)).collect()
+}
+
+pub(crate) fn resolve_sprite_sort_key_2d(
+    s: &Sprite2d,
+    seq: usize,
+    anchors: &BTreeMap<u32, SortKey2d>,
+) -> SortKey2d {
+    let tex_bucket = u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+    let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+    if s.sorting_group.is_none() && s.render_layer.is_none() && s.ysort.is_none() {
+        return SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16);
+    }
+    let inner = SortKey2d::from_ysort(
+        s.effective_inner_layer(),
+        s.blend,
+        s.ysort,
+        s.sort_y,
+        tex_bucket,
+        seq_u16,
+    );
+    let Some(group) = s.sorting_group else {
+        return inner;
+    };
+    let seq_u64 = u64::try_from(seq).unwrap_or(u64::MAX);
+    let token = if group.group_id != 0 {
+        u64::from(group.group_id)
+    } else if s.stable_id != 0 {
+        (1u64 << 63) | s.stable_id
+    } else {
+        (3u64 << 62) | seq_u64
+    };
+    let member_outer = SortKey2d::from_ysort(
+        group.layer,
+        s.blend,
+        Some(YSort2d {
+            foot_offset_y: s.ysort.map_or(0.0, |y| y.foot_offset_y),
+            elevation: s.ysort.map_or(0.0, |y| y.elevation),
+            z_bias: group.order,
+        }),
+        s.sort_y,
+        0,
+        0,
+    );
+    let outer = if group.sort_at_root && group.group_id != 0 {
+        anchors
+            .get(&group.group_id)
+            .copied()
+            .unwrap_or(member_outer)
+    } else {
+        member_outer
+    };
+    SortKey2d::in_group(outer, token, inner)
 }
 
 /// One 2D hardware stencil mask quad submitted to [`Renderer2d::render_with_masks`].
@@ -4996,10 +5259,11 @@ impl Renderer2d {
             let (fv0, fv1) = if m.sprite.flip_y { (v1, v0) } else { (v0, v1) };
             let (rot_sin, rot_cos) = m.sprite.rotation_rad.sin_cos();
             let cutoff = m.mask.clamped_alpha_cutoff();
+            let gpu_pos = m.sprite.packed_gpu_pos_px();
             mask_instances.push(SpriteInstanceGpu {
                 pos_size: [
-                    m.sprite.pos_px[0],
-                    m.sprite.pos_px[1],
+                    gpu_pos[0],
+                    gpu_pos[1],
                     m.sprite.size_px[0],
                     m.sprite.size_px[1],
                 ],
@@ -5029,6 +5293,15 @@ impl Renderer2d {
 
         // Sort sprites (including `mask.draw_sprite` masks), SDF shapes, and SDF text glyphs
         // deterministically by (64-bit SortKey2d, stable_id).
+        let shared_group_anchors = collect_shared_group_anchors_2d(
+            sprites.iter().enumerate().chain(
+                masks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.mask.draw_sprite)
+                    .map(|(m_idx, m)| (sprites.len().saturating_add(m_idx), &m.sprite)),
+            ),
+        );
         let mut keyed: Vec<(SortKey2d, u64, DrawItem<'_>)> = Vec::with_capacity(
             sprites
                 .len()
@@ -5037,10 +5310,7 @@ impl Renderer2d {
                 .saturating_add(sdf_glyphs.len()),
         );
         for (seq, s) in sprites.iter().enumerate() {
-            let tex_bucket =
-                u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
-            let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-            let key = SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16);
+            let key = resolve_sprite_sort_key_2d(s, seq, &shared_group_anchors);
             keyed.push((key, s.stable_id, DrawItem::Sprite(s)));
         }
         for (m_idx, m) in masks.iter().enumerate() {
@@ -5049,10 +5319,7 @@ impl Renderer2d {
             }
             let s = &m.sprite;
             let seq = sprites.len().saturating_add(m_idx);
-            let tex_bucket =
-                u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
-            let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-            let key = SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16);
+            let key = resolve_sprite_sort_key_2d(s, seq, &shared_group_anchors);
             keyed.push((key, s.stable_id, DrawItem::Sprite(s)));
         }
         for (seq, sh) in shapes.iter().enumerate() {
@@ -5102,7 +5369,7 @@ impl Renderer2d {
         let mut sdf_glyph_draw_calls: u32 = 0;
         let mut mesh_count: u32 = 0;
 
-        for (_, _, item) in &keyed {
+        for (item_sort_key, _, item) in &keyed {
             match item {
                 DrawItem::Sprite(sprite) => {
                     let Some(scissor) = clamp_scissor(sprite.clip_rect_px) else {
@@ -5139,14 +5406,10 @@ impl Renderer2d {
                     let (fu0, fu1) = if sprite.flip_x { (u1, u0) } else { (u0, u1) };
                     let (fv0, fv1) = if sprite.flip_y { (v1, v0) } else { (v0, v1) };
                     let (rot_sin, rot_cos) = sprite.rotation_rad.sin_cos();
+                    let gpu_pos = sprite.packed_gpu_pos_px();
                     let fx = sprite.fx;
                     instances.push(SpriteInstanceGpu {
-                        pos_size: [
-                            sprite.pos_px[0],
-                            sprite.pos_px[1],
-                            sprite.size_px[0],
-                            sprite.size_px[1],
-                        ],
+                        pos_size: [gpu_pos[0], gpu_pos[1], sprite.size_px[0], sprite.size_px[1]],
                         uv_rect: [fu0, fv0, fu1, fv1],
                         tint: sprite.tint,
                         tex_index: resolved.shader_index,
@@ -5173,7 +5436,8 @@ impl Renderer2d {
                             fx.dissolve_scale.max(0.5),
                         ],
                     });
-                    let is_ui_unlit = defer_ui_overlay && sprite.layer >= Layer2d::UI;
+                    let is_ui_unlit =
+                        defer_ui_overlay && item_sort_key.outer_layer() >= RenderLayer2d::UI;
                     if lighting_active
                         && !is_ui_unlit
                         && let Some(norm_slot) = sprite.normal_texture
@@ -5188,8 +5452,8 @@ impl Renderer2d {
                         let flip_y_sign = if sprite.flip_y { -1.0 } else { 1.0 };
                         normal_instances.push(SpriteInstanceGpu {
                             pos_size: [
-                                sprite.pos_px[0],
-                                sprite.pos_px[1],
+                                gpu_pos[0],
+                                gpu_pos[1],
                                 sprite.size_px[0],
                                 sprite.size_px[1],
                             ],
@@ -6589,6 +6853,8 @@ pub fn rasterize_masked_sprites_2d<'a>(
             || !sp.pos_px[0].is_finite()
             || !sp.pos_px[1].is_finite()
             || !sp.rotation_rad.is_finite()
+            || !sp.pivot_uv[0].is_finite()
+            || !sp.pivot_uv[1].is_finite()
         {
             return None;
         }
@@ -6605,15 +6871,16 @@ pub fn rasterize_masked_sprites_2d<'a>(
         if tex_bytes.len() < need {
             return None;
         }
-        let cx = sp.pos_px[0] + sp.size_px[0] * 0.5;
-        let cy = sp.pos_px[1] + sp.size_px[1] * 0.5;
-        let dx = world_x - cx;
-        let dy = world_y - cy;
+        let [pu, pv] = sp.effective_pivot_uv();
+        let anchor_x = sp.pos_px[0] + sp.size_px[0] * pu;
+        let anchor_y = sp.pos_px[1] + sp.size_px[1] * pv;
+        let dx = world_x - anchor_x;
+        let dy = world_y - anchor_y;
         let (s, c) = sp.rotation_rad.sin_cos();
         let local_x = dx * c + dy * s;
         let local_y = -dx * s + dy * c;
-        let corner_x = local_x / sp.size_px[0] + 0.5;
-        let corner_y = local_y / sp.size_px[1] + 0.5;
+        let corner_x = local_x / sp.size_px[0] + pu;
+        let corner_y = local_y / sp.size_px[1] + pv;
         if !(0.0..1.0).contains(&corner_x) || !(0.0..1.0).contains(&corner_y) {
             return None;
         }
@@ -6687,14 +6954,20 @@ pub fn rasterize_masked_sprites_2d<'a>(
         Some(st)
     };
 
+    let shared_group_anchors = collect_shared_group_anchors_2d(
+        sprites.iter().enumerate().chain(
+            masks
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.mask.draw_sprite)
+                .map(|(m_idx, m)| (sprites.len().saturating_add(m_idx), &m.sprite)),
+        ),
+    );
     let mut sorted: Vec<(SortKey2d, u64, &Sprite2d)> =
         Vec::with_capacity(sprites.len().saturating_add(masks.len()));
     for (seq, s) in sprites.iter().enumerate() {
-        let tex_bucket =
-            u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
-        let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
         sorted.push((
-            SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16),
+            resolve_sprite_sort_key_2d(s, seq, &shared_group_anchors),
             s.stable_id,
             s,
         ));
@@ -6705,11 +6978,8 @@ pub fn rasterize_masked_sprites_2d<'a>(
         }
         let s = &m.sprite;
         let seq = sprites.len().saturating_add(m_idx);
-        let tex_bucket =
-            u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
-        let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
         sorted.push((
-            SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16),
+            resolve_sprite_sort_key_2d(s, seq, &shared_group_anchors),
             s.stable_id,
             s,
         ));

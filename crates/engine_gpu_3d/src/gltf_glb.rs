@@ -156,6 +156,8 @@ pub struct GlbMaterialTextures3d {
     pub metallic_roughness_image: Option<u32>,
     /// `occlusionTexture` image index (`R = ambient occlusion`).
     pub occlusion_image: Option<u32>,
+    /// `emissiveTexture` image index (`RGB` sRGB emissive map).
+    pub emissive_image: Option<u32>,
 }
 
 /// One imported primitive mesh paired with its parsed PBR material and embedded texture indices.
@@ -227,6 +229,18 @@ pub struct GlbSceneInstance3d {
     pub rotation: [f32; 4],
     /// Decomposed world scale `[sx, sy, sz]`.
     pub scale: [f32; 3],
+    /// `true` when `world_matrix` reverses 3D triangle winding (`det(M_3x3) < 0.0` -> `FrontFace::Cw`).
+    pub is_mirrored_winding: bool,
+}
+
+/// Returns `true` when `world_matrix` reverses 3D triangle orientation (`det(M_3x3) < 0.0`),
+/// matching `engine_mesh::vertex::is_mirrored_winding` (`ADR-0010` §3.2: requires `FrontFace::Cw`
+/// and negated tangent handedness `tangent.w * -1.0`).
+#[must_use]
+#[inline]
+pub fn is_mirrored_winding(world_matrix: [[f32; 4]; 4]) -> bool {
+    let det = glam::Mat3::from_mat4(Mat4::from_cols_array_2d(&world_matrix)).determinant();
+    det.is_finite() && det < 0.0
 }
 
 /// Result of importing a glTF 2.0 `.glb` binary asset via [`parse_glb`].
@@ -348,6 +362,30 @@ impl GlbAsset3d {
         })
     }
 
+    /// Returns the validated embedded RGBA8 `emissiveTexture` image for `primitives[prim_index]`,
+    /// or `None` if no valid `emissiveTexture` is bound.
+    #[must_use]
+    pub fn build_emissive_image(&self, prim_index: usize) -> Option<&GlbImageRgba8> {
+        let prim = self.primitives.get(prim_index)?;
+        let raw_idx = prim.textures.emissive_image?;
+        let i = usize::try_from(raw_idx).ok()?;
+        let img = self.images.get(i)?;
+        if img.width == 0
+            || img.height == 0
+            || img.width > MAX_GLB_IMAGE_DIM
+            || img.height > MAX_GLB_IMAGE_DIM
+        {
+            return None;
+        }
+        let expected = u64::from(img.width)
+            .checked_mul(u64::from(img.height))
+            .and_then(|px| px.checked_mul(4))?;
+        if u64::try_from(img.rgba8.len()).ok() != Some(expected) {
+            return None;
+        }
+        Some(img)
+    }
+
     /// Evaluates the glTF 2.0 scene node hierarchy starting from [`Self::scene_roots`], composing
     /// parent-to-child transforms into world-space [`GlbSceneInstance3d`] placements.
     ///
@@ -415,6 +453,8 @@ impl GlbAsset3d {
         };
 
         if let Some(mesh_idx) = node.mesh_index {
+            let world_cols = world.to_cols_array_2d();
+            let mirrored = is_mirrored_winding(world_cols);
             let (scale, rotation, translation) = decompose_world_trs_safe(world);
             for (prim_i, prim) in self.primitives.iter().enumerate() {
                 if prim.mesh_index == mesh_idx {
@@ -433,10 +473,11 @@ impl GlbAsset3d {
                         node_name: node.name.clone(),
                         primitive_index: u32::try_from(prim_i).unwrap_or(0),
                         skin_index: node.skin_index,
-                        world_matrix: world.to_cols_array_2d(),
+                        world_matrix: world_cols,
                         translation,
                         rotation,
                         scale,
+                        is_mirrored_winding: mirrored,
                     });
                 }
             }
@@ -573,6 +614,12 @@ struct GltfMaterial {
     normal_texture: Option<GltfNormalTextureInfo>,
     #[serde(default, rename = "occlusionTexture")]
     occlusion_texture: Option<GltfTextureInfo>,
+    #[serde(
+        default,
+        rename = "emissiveTexture",
+        skip_serializing_if = "Option::is_none"
+    )]
+    emissive_texture: Option<GltfTextureInfo>,
     #[serde(default, rename = "emissiveFactor")]
     emissive_factor: Option<[f32; 3]>,
     #[serde(default, rename = "alphaMode")]
@@ -1710,6 +1757,10 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     Some(info) => resolve_tex_image(info.index)?,
                     None => None,
                 };
+                let emissive_image = match gm.emissive_texture.as_ref() {
+                    Some(info) => resolve_tex_image(info.index)?,
+                    None => None,
+                };
                 if metallic_roughness_image.is_some() || occlusion_image.is_some() {
                     mat.use_orm_maps = true;
                 }
@@ -1722,6 +1773,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                         normal_image,
                         metallic_roughness_image,
                         occlusion_image,
+                        emissive_image,
                     },
                     ds,
                 )
@@ -2122,7 +2174,43 @@ pub fn encode_glb_with_textures(
     skeleton: Option<&Skeleton3d>,
     clip: Option<&AnimationClip3d>,
 ) -> Vec<u8> {
-    encode_glb_internal(name, mesh, &[], &[], material, pbr_textures, skeleton, clip)
+    encode_glb_internal(
+        name,
+        mesh,
+        &[],
+        &[],
+        material,
+        pbr_textures,
+        None,
+        skeleton,
+        clip,
+    )
+}
+
+/// Encodes a single mesh, PBR material, optional embedded PNG [`PbrTextureSet`] (Albedo, Normal,
+/// and ORM), optional embedded PNG `emissiveTexture`, optional skeleton, and optional animation
+/// clip into a spec-compliant glTF 2.0 `.glb`.
+#[must_use]
+pub fn encode_glb_with_pbr_and_emissive_textures(
+    name: &str,
+    mesh: &MeshData3d,
+    material: &Material3d,
+    pbr_textures: Option<&PbrTextureSet>,
+    emissive_image: Option<&GlbImageRgba8>,
+    skeleton: Option<&Skeleton3d>,
+    clip: Option<&AnimationClip3d>,
+) -> Vec<u8> {
+    encode_glb_internal(
+        name,
+        mesh,
+        &[],
+        &[],
+        material,
+        pbr_textures,
+        emissive_image,
+        skeleton,
+        clip,
+    )
 }
 
 /// Encodes a [`MorphMesh3d`] (base mesh + morph targets + default weights + `extras.targetNames`),
@@ -2144,6 +2232,7 @@ pub fn encode_glb_with_morph_targets(
         &morph_mesh.default_weights,
         material,
         pbr_textures,
+        None,
         skeleton,
         clip,
     )
@@ -2157,6 +2246,7 @@ fn encode_glb_internal(
     morph_weights: &[f32],
     material: &Material3d,
     pbr_textures: Option<&PbrTextureSet>,
+    emissive_image: Option<&GlbImageRgba8>,
     skeleton: Option<&Skeleton3d>,
     clip: Option<&AnimationClip3d>,
 ) -> Vec<u8> {
@@ -2410,6 +2500,34 @@ fn encode_glb_internal(
     let mut normal_texture = None;
     let mut metallic_roughness_texture = None;
     let mut occlusion_texture = None;
+    let mut emissive_texture = None;
+
+    let mut push_png_bytes = |label: String, png_bytes: &[u8]| -> u32 {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let byte_offset = u64::try_from(bin.len()).unwrap_or(0);
+        bin.extend_from_slice(png_bytes);
+        let byte_length = u64::try_from(png_bytes.len()).unwrap_or(0);
+        let bv_idx = u32::try_from(buffer_views.len()).unwrap_or(0);
+        buffer_views.push(GltfBufferView {
+            buffer: 0,
+            byte_offset,
+            byte_length,
+            byte_stride: None,
+        });
+        let img_idx = u32::try_from(images.len()).unwrap_or(0);
+        images.push(GltfImage {
+            name: Some(label),
+            buffer_view: Some(bv_idx),
+            mime_type: Some("image/png".to_owned()),
+        });
+        let tex_idx = u32::try_from(textures.len()).unwrap_or(0);
+        textures.push(GltfTexture {
+            source: Some(img_idx),
+        });
+        tex_idx
+    };
 
     if let Some(tex_set) = pbr_textures
         && let (Some(alb_png), Some(nrm_png), Some(orm_png)) = (
@@ -2418,33 +2536,6 @@ fn encode_glb_internal(
             try_encode_rgba8_to_png(tex_set.width, tex_set.height, &tex_set.orm_rgba8),
         )
     {
-        let mut push_png_bytes = |label: String, png_bytes: &[u8]| -> u32 {
-            while !bin.len().is_multiple_of(4) {
-                bin.push(0);
-            }
-            let byte_offset = u64::try_from(bin.len()).unwrap_or(0);
-            bin.extend_from_slice(png_bytes);
-            let byte_length = u64::try_from(png_bytes.len()).unwrap_or(0);
-            let bv_idx = u32::try_from(buffer_views.len()).unwrap_or(0);
-            buffer_views.push(GltfBufferView {
-                buffer: 0,
-                byte_offset,
-                byte_length,
-                byte_stride: None,
-            });
-            let img_idx = u32::try_from(images.len()).unwrap_or(0);
-            images.push(GltfImage {
-                name: Some(label),
-                buffer_view: Some(bv_idx),
-                mime_type: Some("image/png".to_owned()),
-            });
-            let tex_idx = u32::try_from(textures.len()).unwrap_or(0);
-            textures.push(GltfTexture {
-                source: Some(img_idx),
-            });
-            tex_idx
-        };
-
         let alb_tex = push_png_bytes(format!("{name}_albedo"), &alb_png);
         let nrm_tex = push_png_bytes(format!("{name}_normal"), &nrm_png);
         let orm_tex = push_png_bytes(format!("{name}_orm"), &orm_png);
@@ -2455,6 +2546,18 @@ fn encode_glb_internal(
         });
         metallic_roughness_texture = Some(GltfTextureInfo { index: orm_tex });
         occlusion_texture = Some(GltfTextureInfo { index: orm_tex });
+    }
+
+    if let Some(em_img) = emissive_image
+        && let Some(em_png) = try_encode_rgba8_to_png(em_img.width, em_img.height, &em_img.rgba8)
+    {
+        let em_label = if em_img.name.is_empty() {
+            format!("{name}_emissive")
+        } else {
+            em_img.name.clone()
+        };
+        let em_tex = push_png_bytes(em_label, &em_png);
+        emissive_texture = Some(GltfTextureInfo { index: em_tex });
     }
 
     while !bin.len().is_multiple_of(4) {
@@ -2591,6 +2694,7 @@ fn encode_glb_internal(
             }),
             normal_texture,
             occlusion_texture,
+            emissive_texture,
             emissive_factor: Some(material.emissive_or_rim),
             alpha_mode: match material.alpha_mode {
                 AlphaMode3d::Opaque => Some("OPAQUE".to_owned()),
@@ -2801,6 +2905,7 @@ pub fn encode_glb_scene(
             }),
             normal_texture: None,
             occlusion_texture: None,
+            emissive_texture: None,
             emissive_factor: Some(mat.emissive_or_rim),
             alpha_mode: match mat.alpha_mode {
                 AlphaMode3d::Opaque => Some("OPAQUE".to_owned()),
@@ -3182,6 +3287,115 @@ mod tests {
         assert_eq!(
             rebuilt.state_digest_u64(&[0.35, 0.65]),
             morph.state_digest_u64(&[0.35, 0.65])
+        );
+    }
+
+    #[test]
+    fn glb_roundtrips_emissive_texture_and_reports_mirrored_winding_across_hierarchy() {
+        let mesh = crate::geometry::generate_box([0.5, 0.5, 0.5]);
+        let mut mat = Material3d::pbr([0.75, 0.75, 0.8], 0.1, 0.45);
+        mat.emissive_or_rim = [1.0, 0.55, 0.15];
+        let emissive = GlbImageRgba8 {
+            name: "rune_glow".to_owned(),
+            width: 2,
+            height: 2,
+            rgba8: vec![
+                255, 140, 20, 255, 20, 240, 220, 255, 10, 10, 15, 255, 250, 220, 80, 255,
+            ],
+        };
+        let pbr = crate::textures::generate_brushed_stone_textures(4);
+
+        // 1. Emissive-only material (no PbrTextureSet).
+        let glb_em_only = encode_glb_with_pbr_and_emissive_textures(
+            "emissive_only",
+            &mesh,
+            &mat,
+            None,
+            Some(&emissive),
+            None,
+            None,
+        );
+        let parsed_em_only = parse_glb(&glb_em_only).expect("emissive-only GLB must parse");
+        assert_eq!(
+            parsed_em_only.primitives[0].textures.emissive_image,
+            Some(0)
+        );
+        let em_decoded = parsed_em_only
+            .build_emissive_image(0)
+            .expect("decoded emissive image");
+        assert_eq!(em_decoded.width, 2);
+        assert_eq!(em_decoded.height, 2);
+        assert_eq!(em_decoded.rgba8, emissive.rgba8);
+
+        // 2. Full PBR + Emissive material (Albedo + Normal + ORM + Emissive = 4 images).
+        let glb_full = encode_glb_with_pbr_and_emissive_textures(
+            "pbr_plus_emissive",
+            &mesh,
+            &mat,
+            Some(&pbr),
+            Some(&emissive),
+            None,
+            None,
+        );
+        let parsed_full = parse_glb(&glb_full).expect("PBR + emissive GLB must parse");
+        assert_eq!(parsed_full.images.len(), 4);
+        assert_eq!(parsed_full.primitives[0].textures.emissive_image, Some(3));
+        assert!(parsed_full.build_pbr_texture_set(0).is_some());
+        assert_eq!(
+            parsed_full.build_emissive_image(0).unwrap().rgba8,
+            emissive.rgba8
+        );
+
+        // 3. Negative-scale mirrored winding detection (`det(M_3x3) < 0.0`):
+        //    - root_unmirrored: scale [1, 1, 1] -> det = +1 -> false
+        //    - parent_flip_x:   scale [-1, 1, 1] -> det = -1 -> true
+        //    - child_double_flip under parent_flip_x: scale [1, -1, 1] -> det = (-1)*(-1) = +1 -> false!
+        let scene_glb = encode_glb_scene(
+            &[GlbSceneMeshInput {
+                name: "pillar",
+                mesh: &mesh,
+                material: &mat,
+            }],
+            &[
+                GlbSceneNodeInput {
+                    name: "normal_node",
+                    mesh_index: Some(0),
+                    parent: None,
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, 1.0, 1.0],
+                },
+                GlbSceneNodeInput {
+                    name: "mirrored_parent",
+                    mesh_index: Some(0),
+                    parent: None,
+                    translation: [3.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [-1.5, 1.0, 1.0],
+                },
+                GlbSceneNodeInput {
+                    name: "double_flipped_child",
+                    mesh_index: Some(0),
+                    parent: Some(1),
+                    translation: [0.0, 2.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, -2.0, 1.0],
+                },
+            ],
+        );
+        let scene_parsed = parse_glb(&scene_glb).expect("scene GLB must parse");
+        let instances = scene_parsed
+            .resolve_scene_instances()
+            .expect("resolve instances");
+        assert_eq!(instances.len(), 3);
+        assert_eq!(instances[0].node_name, "normal_node");
+        assert!(!instances[0].is_mirrored_winding);
+        assert_eq!(instances[1].node_name, "mirrored_parent");
+        assert!(instances[1].is_mirrored_winding);
+        assert_eq!(instances[2].node_name, "double_flipped_child");
+        assert!(
+            !instances[2].is_mirrored_winding,
+            "two negative axes restore positive determinant (+3.0)"
         );
     }
 }

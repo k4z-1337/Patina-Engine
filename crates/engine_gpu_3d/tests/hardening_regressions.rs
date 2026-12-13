@@ -54,6 +54,7 @@ fn build_pbr_texture_set_rejects_short_or_zero_dim_glb_images_without_panicking(
             normal_image: None,
             metallic_roughness_image: None,
             occlusion_image: None,
+            emissive_image: None,
         },
         double_sided: false,
         morph_targets: Vec::new(),

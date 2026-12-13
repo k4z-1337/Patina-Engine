@@ -350,11 +350,15 @@ impl Rig2d {
                 blend: BlendMode::AlphaBlend,
                 sort_y: sort_y + f32::from(att.z_order) * 0.001,
                 rotation_rad: bone.rotation_rad + att.rotation_offset_rad * handedness,
+                pivot_uv: [0.5, 0.5],
                 flip_x: att.flip_x ^ (sx < 0.0),
                 flip_y: att.flip_y ^ (sy < 0.0),
                 fx: crate::renderer::SpriteFx2d::default(),
                 mask_interaction: crate::renderer::SpriteMaskInteraction::NONE,
                 clip_rect_px: None,
+                render_layer: None,
+                ysort: None,
+                sorting_group: None,
                 stable_id: stable_id_base.saturating_add(seq_u64),
             });
         }

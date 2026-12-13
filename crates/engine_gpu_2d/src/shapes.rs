@@ -543,8 +543,9 @@ pub struct ShapePickHit2d {
     pub sort_key: SortKey2d,
 }
 
-/// Tests whether `world_px` lies inside the oriented bounding box of `sprite` (matching
-/// `SPRITE_BOUNDED_WGSL`'s center-pivot rotation) and returns the sampled texture UV on hit.
+/// Tests whether `world_px` lies inside the oriented bounding box of `sprite` (honoring
+/// `sprite.pivot_uv` with `flip_x`/`flip_y` mirroring, matching `Renderer2d`) and returns the
+/// sampled texture UV on hit.
 #[must_use]
 pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Option<[f32; 2]> {
     if !world_px[0].is_finite()
@@ -554,6 +555,8 @@ pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Opt
         || !sprite.size_px[0].is_finite()
         || !sprite.size_px[1].is_finite()
         || !sprite.rotation_rad.is_finite()
+        || !sprite.pivot_uv[0].is_finite()
+        || !sprite.pivot_uv[1].is_finite()
         || !sprite.uv_rect.iter().all(|v| v.is_finite())
     {
         return None;
@@ -563,27 +566,27 @@ pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Opt
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let half_w = w * 0.5;
-    let half_h = h * 0.5;
-    let cx = sprite.pos_px[0] + half_w;
-    let cy = sprite.pos_px[1] + half_h;
-    let dx = world_px[0] - cx;
-    let dy = world_px[1] - cy;
+    let [pu, pv] = sprite.effective_pivot_uv();
+    let anchor_x = sprite.pos_px[0] + pu * w;
+    let anchor_y = sprite.pos_px[1] + pv * h;
+    let dx = world_px[0] - anchor_x;
+    let dy = world_px[1] - anchor_y;
     let (s, c) = sprite.rotation_rad.sin_cos();
-    // Exact inverse of shader rotation: R(local) = (lx*c - ly*s, lx*s + ly*c).
+    // Exact inverse of shader rotation around the effective pivot anchor.
     let lx = dx * c + dy * s;
     let ly = -dx * s + dy * c;
-    if !lx.is_finite()
-        || !ly.is_finite()
-        || lx < -half_w
-        || lx > half_w
-        || ly < -half_h
-        || ly > half_h
+    if !lx.is_finite() || !ly.is_finite() {
+        return None;
+    }
+    let corner_u = (lx / w) + pu;
+    let corner_v = (ly / h) + pv;
+    if !corner_u.is_finite()
+        || !corner_v.is_finite()
+        || !(0.0..=1.0).contains(&corner_u)
+        || !(0.0..=1.0).contains(&corner_v)
     {
         return None;
     }
-    let corner_u = (lx / w) + 0.5;
-    let corner_v = (ly / h) + 0.5;
     let [u0, v0, u1, v1] = sprite.uv_rect;
     let (fu0, fu1) = if sprite.flip_x { (u1, u0) } else { (u0, u1) };
     let (fv0, fv1) = if sprite.flip_y { (v1, v0) } else { (v0, v1) };
@@ -594,6 +597,7 @@ pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Opt
 /// of [`crate::Renderer2d`]'s deterministic `(SortKey2d, stable_id)` painter draw order).
 #[must_use]
 pub fn pick_sprites_2d(world_px: [f32; 2], sprites: &[Sprite2d]) -> Vec<PickHit2d> {
+    let anchors = crate::renderer::collect_shared_group_anchors_2d(sprites.iter().enumerate());
     let mut hits = Vec::new();
     for (seq, sprite) in sprites.iter().enumerate() {
         let Some(local_uv) = sprite_contains_world_point(sprite, world_px) else {
@@ -602,16 +606,7 @@ pub fn pick_sprites_2d(world_px: [f32; 2], sprites: &[Sprite2d]) -> Vec<PickHit2
         let Ok(sprite_index) = u32::try_from(seq) else {
             break;
         };
-        let tex_bucket =
-            u16::try_from(sprite.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
-        let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-        let sort_key = SortKey2d::new(
-            sprite.layer,
-            sprite.blend,
-            sprite.sort_y,
-            tex_bucket,
-            seq_u16,
-        );
+        let sort_key = crate::renderer::resolve_sprite_sort_key_2d(sprite, seq, &anchors);
         hits.push(PickHit2d {
             sprite_index,
             stable_id: sprite.stable_id,
