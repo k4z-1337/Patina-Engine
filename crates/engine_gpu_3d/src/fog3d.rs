@@ -1,5 +1,5 @@
 //! Singularity-free analytical 3D exponential height-fog line integral and CPU reference oracle
-//! (`ADR-0010` Milestone `M6` / `origin/main` `evaluate_exponential_height_fog_cpu` parity).
+//! (`ADR-0010` Milestone `M6` / `engine_mesh::evaluate_exponential_height_fog_cpu` parity).
 //!
 //! Integrates $\sigma(y) = \sigma_0 \exp(-k_h (y - y_{\text{base}}))$ along $P(t) = C + t D$
 //! over $t \in [t_{\text{start}}, d]$ by factoring out the lower-altitude endpoint
@@ -77,7 +77,7 @@ pub fn expm1_neg_abs_over_abs_3d(abs_u: f32) -> f32 {
     }
 }
 
-/// Analytical 3D exponential height-fog configuration (`ADR-0010` `M6` / `origin/main` parity).
+/// Analytical 3D exponential height-fog configuration (`ADR-0010` `M6` / `engine_mesh::HeightFogEvalParams3d` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HeightFogSettings3d {
     /// Whether height fog is active.
@@ -421,7 +421,7 @@ pub fn compute_base_fog_inscatter_linear(
 }
 
 /// Pure GPU-free CPU reference mirror of Patina's singularity-free analytical 3D exponential
-/// height-fog line integral (`ADR-0010` Milestone `M6` / `origin/main` parity).
+/// height-fog line integral (`ADR-0010` Milestone `M6` / `engine_mesh::evaluate_exponential_height_fog_cpu` parity).
 #[must_use]
 pub fn evaluate_exponential_height_fog_cpu(params: &HeightFogEvalParams3d) -> HeightFogSample3d {
     let cfg = params.settings.sanitized();

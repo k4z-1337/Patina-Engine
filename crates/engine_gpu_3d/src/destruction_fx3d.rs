@@ -1,6 +1,6 @@
 //! Optional local cosmetic destruction effects seeded from destruction journal events.
 //!
-//! `docs/destruction.md` on `origin/main` says cosmetic debris is not replicated: the journal
+//! `docs/destruction.md` says cosmetic debris is not replicated: the journal
 //! event's seed is enough, and cosmetic shards have no stable piece ID and are never saved or
 //! sent. This module turns those events into render-only effects for the existing passes:
 //!

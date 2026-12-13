@@ -19,7 +19,7 @@ use crate::device::{GpuDevice, ResourceMemoryStats, ResourceStats};
 use crate::resource_table::TextureTableStats;
 use crate::ring::BufferRingStats;
 
-/// Default rolling frame window length (`60` frames = 1 second at 60 Hz; `origin/main:gpu_timing.rs` parity).
+/// Default rolling frame window length (`60` frames = 1 second at 60 Hz; `engine_render::gpu_timing::FrameTimer` parity).
 pub const DEFAULT_PROFILER_WINDOW_FRAMES: u32 = 60;
 
 /// Hard cap on rolling frame window length (`600` frames = 10 seconds at 60 Hz).
@@ -133,7 +133,7 @@ pub fn ticks_to_nanos(begin_tick: u64, end_tick: u64, period_ns: f32) -> u64 {
 }
 
 /// Exact integer ceiling-rank quantile (`rank = ceil(n * pct / 100) - 1`) over a non-empty sorted
-/// `&[u64]` slice (`origin/main:gpu_timing.rs` parity, pointer-width clean).
+/// `&[u64]` slice (`engine_render::gpu_timing` parity, pointer-width clean).
 #[must_use]
 pub fn percentile_ceil_rank_ns(sorted_ns: &[u64], pct: u32) -> u64 {
     if sorted_ns.is_empty() {
@@ -197,7 +197,7 @@ pub struct PassTimingSummary {
 }
 
 /// Rolling frame-time and per-pass GPU/CPU profiler with warmup-safe in-flight readback discard
-/// (`origin/main:gpu_timing.rs` superset).
+/// (`engine_render::gpu_timing::FrameTimer` superset).
 #[derive(Debug, Clone)]
 pub struct RollingFrameProfiler {
     window_capacity: u32,

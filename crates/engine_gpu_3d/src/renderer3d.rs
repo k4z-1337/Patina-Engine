@@ -404,7 +404,7 @@ pub enum TonemapMode {
     PbrNeutral,
     /// Soft stylized shoulder curve preserving cel saturation.
     StylizedCel,
-    /// Clamped `[0, 1]` linear-to-sRGB bypass without highlight compression (`origin/main` `Tonemap3d::None` parity).
+    /// Clamped `[0, 1]` linear-to-sRGB bypass without highlight compression (`engine_render::mesh3d::Tonemap3d::None` parity).
     None,
 }
 

@@ -685,7 +685,7 @@ fn unpack_row_indices_2d(packed: &[u8], width: u32, bit_depth: u8, dst: &mut [u8
 /// ([`IndexedImage2d`]) and its embedded [`Palette2d`] (if `color_type == 3`).
 ///
 /// Preserves distinct palette slot indices even when multiple `PLTE` entries share identical RGB
-/// bytes (matching `engine_render::palette::decode_indexed_png` on `origin/main`) with zero extra
+/// bytes (matching `engine_render::palette::decode_indexed_png`) with zero extra
 /// runtime crate dependencies on both native and `wasm32`.
 pub fn decode_indexed_png_2d(
     png_bytes: &[u8],

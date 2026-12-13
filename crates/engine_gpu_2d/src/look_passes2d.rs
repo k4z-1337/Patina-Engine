@@ -1,5 +1,5 @@
 //! Unified end-to-end 2.5D frame orchestrator (`LookSettings2d`, `ActiveLook2d`, `RenderPhase2d`,
-//! `LookPasses2d`) achieving `origin/main:engine_render::{look, look_passes, phases}` parity on top
+//! `LookPasses2d`) achieving `engine_render::{look, look_passes, phases}` parity on top
 //! of [`engine_gpu`] (`#![forbid(unsafe_code)]`, pointer-width clean, zero GPU allocations when
 //! disabled, `+100 km` camera-origin invariant across WebGPU, WebGL2, Vulkan, and OpenGL).
 
@@ -177,7 +177,7 @@ struct SceneCacheSlot2d {
     last_used_tick: u64,
 }
 
-/// 4-slot LRU offscreen `SceneTarget` pool (`origin/main:engine_render::scene_cache::SceneCache` parity).
+/// 4-slot LRU offscreen `SceneTarget` pool (`engine_render::scene_cache::SceneCache` parity).
 ///
 /// Pins `slot 0` for the unzoomed base `[W*D + 2, H*D + 2]` resolution and LRU-caches up to `3`
 /// zoomed targets in `slots 1..4` so discrete camera zoom oscillations (`zoom_steps: 0 -> 1 -> 2 -> 3 -> 0`)
@@ -434,7 +434,7 @@ impl SceneCache2d {
     }
 }
 
-/// Fixed 2D/2.5D/3D-coexistence frame execution contract (`origin/main:engine_render::phases::RenderPhase` parity).
+/// Fixed 2D/2.5D/3D-coexistence frame execution contract (`engine_render::phases::RenderPhase` parity).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -472,11 +472,11 @@ pub enum RenderPhase2d {
 }
 
 impl RenderPhase2d {
-    /// Alias matching `origin/main:RenderPhase::CompositeUpscale`.
+    /// Alias matching `engine_render::phases::RenderPhase::CompositeUpscale`.
     #[allow(non_upper_case_globals)]
     pub const CompositeUpscale: Self = Self::Composite;
 
-    /// Canonical 12-phase frame execution order (`ADR-0010` §4 & `origin/main:RenderPhase::ORDERED` parity).
+    /// Canonical 12-phase frame execution order (`ADR-0010` §4 & `engine_render::phases::RenderPhase::ORDERED` parity).
     pub const ORDERED: [Self; 12] = [
         Self::Opaque3d,
         Self::World2d,
@@ -492,7 +492,7 @@ impl RenderPhase2d {
         Self::DebugOverlay,
     ];
 
-    /// Canonical 5-stage native-resolution post-composite stack (`origin/main:RenderPhase::POST_STACK` parity).
+    /// Canonical 5-stage native-resolution post-composite stack (`engine_render::phases::RenderPhase::POST_STACK` parity).
     pub const POST_STACK: [Self; 5] = [
         Self::PostLights,
         Self::PostContactShadows,
@@ -546,7 +546,7 @@ pub struct RegisteredPostMaterial2d {
 }
 
 /// Master toggle and global intensity for post-composite 2D lights (`Off`/`ProxyMask`) and
-/// `LightGlow2d` halos + local-lamp scale (`Lit`) (`origin/main:engine_render::look::LightSettings` parity).
+/// `LightGlow2d` halos + local-lamp scale (`Lit`) (`engine_render::look::LightSettings` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LightSettings2d {
     /// Master enable switch (`false` by default).
@@ -564,7 +564,7 @@ impl Default for LightSettings2d {
     }
 }
 
-/// Global 2D wind settings driving GPU particle drift and foliage sway (`origin/main` parity).
+/// Global 2D wind settings driving GPU particle drift and foliage sway (`engine_render::look::WindSettings` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindSettings2d {
     /// Wind direction vector in world `(X, Y)` (normalized automatically in `f64`).
@@ -607,7 +607,7 @@ impl WindSettings2d {
     }
 }
 
-/// Unified 2D/2.5D Look-stack settings (`origin/main:engine_render::look::LookSettings` parity).
+/// Unified 2D/2.5D Look-stack settings (`engine_render::look::LookSettings` parity).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LookSettings2d {
     /// Active Look quality cap (`Off`, `Low`, `Medium`, `High`).
@@ -632,7 +632,7 @@ pub struct LookSettings2d {
     pub reduced_motion: bool,
 }
 
-/// Per-frame resolved Look-stack activation flags (`origin/main:engine_render::look::ActiveLook` parity).
+/// Per-frame resolved Look-stack activation flags (`engine_render::look::ActiveLook` parity).
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveLook2d {
@@ -928,7 +928,7 @@ pub struct LookFrameMaterials2d<'a> {
 }
 
 /// Lazy, zero-overhead-when-disabled 2.5D Look-stack frame orchestrator
-/// (`origin/main:engine_render::look_passes::LookPasses` parity).
+/// (`engine_render::look_passes::LookPasses` parity).
 #[derive(Default)]
 pub struct LookPasses2d {
     shadow_directions: ShadowDirections2d,
@@ -1642,7 +1642,7 @@ impl LookPasses2d {
             || opaque_route == Some(Opaque3dRoute2d::ObliqueSharedDepth)
             || eff_world_clear.is_some();
 
-        // Physical caster separation (`origin/main` `LookFrame::caster_sprites()` parity):
+        // Physical caster separation (`engine_render::look_passes::LookFrame::caster_sprites()` parity):
         // `Shadow2dPass`, `ProxyMask2dPass`, and `OcclusionMap2dPass` above consumed `frame.sprites`
         // (authored unshaded textures + palettes). Now `SurfaceCache2d` repaints only `Lit2dPass`
         // display albedo when `surface_spans` is non-empty!

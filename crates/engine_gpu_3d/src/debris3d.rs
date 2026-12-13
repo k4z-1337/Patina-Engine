@@ -190,7 +190,7 @@ pub fn stress_tint_linear_rgb(stress: f32) -> [f32; 3] {
 
 /// Computes the untextured debug-box sRGB colour for `state`, lerping stressed
 /// [`PieceState3d::Intact`] pieces (`stress > 0.5`) from `[168, 168, 160]` toward `[230, 60, 40]`
-/// in exact parity with `engine_destruction_2d::DrawBody::colour` on `origin/main`.
+/// in exact parity with `engine_destruction_2d::DrawBody::colour`.
 #[must_use]
 pub fn debug_piece_colour_rgba8(state: PieceState3d, stress: f32) -> [u8; 4] {
     let base = state.debug_colour_rgba8();
@@ -2142,7 +2142,7 @@ mod tests {
         assert_eq!(full_desk.max_rubble_chunks, 1_024);
         assert_eq!(full_desk.max_total_draws, 48);
 
-        // Stress tint & debug colours match origin/main ramps and guard NaN.
+        // Stress tint & debug colours match engine_destruction_2d::DrawBody::colour ramps and guard NaN.
         assert_eq!(stress_tint_rgba8(f32::NAN), [255, 255, 255, 255]);
         assert_eq!(stress_tint_rgba8(0.5), [255, 255, 255, 255]);
         assert_eq!(stress_tint_rgba8(0.75), [255, 172, 172, 255]);

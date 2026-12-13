@@ -2,7 +2,7 @@
 //! [`ScreenTransition2d`] (`Fade`, `Wipe`, `Mosaic`, WCAG-gated `Flash`) and programmable
 //! `Stage::Post*` custom transition materials on `scene_target` after `LightingAndGrade` and
 //! strictly before `Composite`, `POST_STACK`, and `RenderPhase2d::Ui`
-//! (`origin/main:engine_render::transitions` parity, `#![forbid(unsafe_code)]`).
+//! (`engine_render::transitions` parity, `#![forbid(unsafe_code)]`).
 
 use std::collections::BTreeMap;
 

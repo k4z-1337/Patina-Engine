@@ -46,7 +46,7 @@
 
 - Not yet wired into `engine_render`, `engine_editor` (Studio), or `engine_mcp` (intentionally isolated until proven and reviewed).
 - No desktop windowing (`winit`) surface wrapper inside `engine_gpu` (window policy belongs outside `engine_gpu`).
-- No `wasm32` async texture/timestamp readback helper yet (native blocking readback exists; browser verification uses canvas presentation + Chromium CDP screenshots).
+- No `wasm32` async texture pixel readback helper yet (non-blocking `wasm32` GPU timestamp readback is implemented via `AsyncTimestampRing`; native blocking texture readback exists, and browser pixel verification uses canvas presentation + Chromium CDP screenshots).
 - No experimental unsafe `wgpu` extensions (mesh shaders, ray queries, cooperative matrices).
 
 ## Running Tests
@@ -64,4 +64,16 @@ ENGINE_GPU_TESTS=1 WGPU_BACKEND=vulkan VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/
 # Live GPU proof on Mesa GL (llvmpipe) -> Tier0WebGl2Compat raster fallback
 ENGINE_GPU_TESTS=1 WGPU_BACKEND=gl EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 \
   cargo test -p engine_gpu --test gpu_proof -- --test-threads=1 --show-output
+
+# Build all 9 Wasm examples and run the 18 Chromium WebGPU + WebGL2 browser gates
+CARGO_INCREMENTAL=0 cargo build --target wasm32-unknown-unknown --release \
+  -p engine_gpu --example lean_proof \
+  -p engine_gpu_2d --example courtyard_2d --example village_2d --example sprite_mask_2d \
+    --example look_shadow_2d --example oblique_2d --example destruction_2d \
+  -p engine_gpu_3d --example forward_plus_3d --example debris_3d
+for ex in lean_proof courtyard_2d village_2d sprite_mask_2d look_shadow_2d oblique_2d destruction_2d forward_plus_3d debris_3d; do
+  wasm-bindgen --target web --no-typescript --out-dir target/web-dist \
+    "target/wasm32-unknown-unknown/release/examples/${ex}.wasm"
+  python3 crates/engine_gpu/scripts/verify_browser.py target/web-dist --scene "${ex}" --backends webgpu,webgl2
+done
 ```

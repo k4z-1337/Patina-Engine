@@ -1773,7 +1773,7 @@ fn repro_s29_bug1_generate_rgba8_mip_chain_preserves_npot_odd_trailing_texels_an
         "NPOT 3x1 -> 1x1 mip must average all 3 texels instead of dropping trailing odd column"
     );
 
-    // 2. Alpha-weighted sRGB cutout fringe immunity (`origin/main` contract):
+    // 2. Alpha-weighted sRGB cutout fringe immunity (`engine_render::mesh3d::build_cpu_mipmap_chain` contract):
     //    1 opaque green leaf texel `[0, 255, 0, 255]` + 3 transparent black `[0, 0, 0, 0]` texels
     //    must preserve pure green RGB `[0, 255, 0]` with alpha `64` at mip 1 (zero dark fringe bleed!).
     let cutout_2x2 = [

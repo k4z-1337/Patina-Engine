@@ -1738,8 +1738,8 @@ pub enum CollapsePhase2d {
 
 /// Deterministically synthesizes the `4.0 m × 2.0 m` (`128 × 64` px at `32 px/m`, pivot `[64, 64]`)
 /// 210-brick running-bond masonry wall fixture (`10` even courses of `10` full `12×3`/`13×3` px
-/// bricks + `10` odd courses of `9` full + `2` half-end bricks = `210` bricks) matching `origin/main`
-/// `engine_destruction_2d/tests/blast.rs`.
+/// bricks + `10` odd courses of `9` full + `2` half-end bricks = `210` bricks) matching
+/// `crates/engine_destruction_2d/tests/runtime.rs`.
 #[must_use]
 pub fn generate_brick_wall_210_fixture(
     structure: u64,
@@ -1906,8 +1906,8 @@ pub fn generate_brick_wall_210_fixture(
 }
 
 /// Deterministically synthesizes the 2-storey concrete dollhouse fixture (`26` structural column
-/// and floor-slab pieces + `PieceId(0)` anchor = `27`-piece structure matching `origin/main`
-/// `engine_destruction_2d/tests/dollhouse.rs`) at `16 px/m` (`80 × 72` px art, pivot `[40, 72]`).
+/// and floor-slab pieces + `PieceId(0)` anchor = `27`-piece structure matching
+/// `crates/engine_destruction_2d/tests/dollhouse.rs`) at `16 px/m` (`80 × 72` px art, pivot `[40, 72]`).
 #[must_use]
 pub fn generate_dollhouse_27_fixture(
     structure: u64,
@@ -2131,7 +2131,7 @@ mod tests {
 
     #[test]
     fn cpu_rasterize_matches_origin_main_oracle_and_standing_wall_reconstructs_art_bit_for_bit() {
-        // 1. Exact origin/main 4x2 red/blue half-quad rotation & tint oracle test
+        // 1. Exact engine_destruction_2d::art 4x2 red/blue half-quad rotation & tint oracle test
         let mut px = Vec::new();
         for _ in 0..2 {
             for x in 0..4 {

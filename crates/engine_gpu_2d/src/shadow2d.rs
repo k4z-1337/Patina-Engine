@@ -2803,7 +2803,7 @@ pub fn shadow_mask_standalone_cpu_2d<'a>(
 
 /// Public standalone composable GPU executor for 2D `R8Unorm` `Max`-blend cast-silhouette &
 /// Pillow-exact contact-ellipse shadows and `Rgba8Unorm` alpha-over shadow resolve
-/// (`origin/main:engine_render::shadow::ShadowPass` parity, `+100 km` `0-LSB` invariant,
+/// (`engine_render::shadow::ShadowPass` parity, `+100 km` `0-LSB` invariant,
 /// `ShaderTier::WebGl2Compat` clean with zero samplers).
 pub struct Shadow2dPass {
     mask_tex: TextureHandle,

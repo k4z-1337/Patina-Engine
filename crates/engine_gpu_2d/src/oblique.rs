@@ -444,7 +444,7 @@ impl ObliqueSprite2d {
     }
 }
 
-/// Expanded `56`-byte GPU vertex for [`OBLIQUE_MESH_2D_WGSL`] (`origin/main:oblique/pass.rs` layout).
+/// Expanded `56`-byte GPU vertex for [`OBLIQUE_MESH_2D_WGSL`] (`engine_render::oblique::pass` layout).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuObliqueVertex2d {
@@ -536,7 +536,7 @@ pub struct ObliqueMeshInput2d {
     /// Optional directional wrap override (`None` uses [`crate::LightingSettings2d::wrap`]).
     pub wrap_override: Option<f32>,
     /// Hardware face culling for forward lit drawing (`CullMode::None` default; shadow casting
-    /// always uses `CullMode::None` per `origin/main`).
+    /// always uses `CullMode::None` per `engine_render::oblique`).
     pub cull_mode: CullMode,
 }
 

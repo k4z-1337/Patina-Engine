@@ -394,7 +394,7 @@ impl AsyncTimestampSlot {
 
 /// Non-blocking multi-slot async GPU timestamp readback ring (native and `wasm32`).
 ///
-/// Modeled on [`crate::CaptureRing`] + `origin/main:gpu_timing.rs`: never stalls the live game
+/// Modeled on [`crate::CaptureRing`] + `engine_render::gpu_timing::FrameTimer`: never stalls the live game
 /// loop on `PollType::wait_indefinitely()`, degrades cleanly to [`TimingSource::CpuOnly`] when
 /// the active adapter lacks `TIMESTAMP_QUERY`, and automatically resets across device loss/recovery.
 #[derive(Debug)]

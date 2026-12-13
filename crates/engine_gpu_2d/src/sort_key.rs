@@ -1,4 +1,4 @@
-//! Deterministic 2D draw sort keys supporting both `Layer2d` (`u8`) and `origin/main` signed
+//! Deterministic 2D draw sort keys supporting both `Layer2d` (`u8`) and `engine_core::RenderLayer`-compatible signed
 //! `RenderLayer2d(i16)` + `YSort2d` (`foot_offset_y`, `elevation`, `z_bias`) + `SortingGroup2d`.
 
 use engine_gpu::BlendMode;
@@ -21,7 +21,7 @@ impl Layer2d {
     pub const UI: Self = Self(224);
 }
 
-/// Signed 2D / 2.5D coarse render layer (`i16`) mirroring `engine_core::RenderLayer` on `origin/main`.
+/// Signed 2D / 2.5D coarse render layer (`i16`) mirroring `engine_core::RenderLayer`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -49,7 +49,7 @@ impl From<Layer2d> for RenderLayer2d {
     }
 }
 
-/// Top-down 2.5D depth and Y-sorting parameters mirroring `engine_core::YSort` on `origin/main`.
+/// Top-down 2.5D depth and Y-sorting parameters mirroring `engine_core::YSort`.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct YSort2d {
@@ -106,7 +106,7 @@ impl YSort2d {
     }
 }
 
-/// Atomic multi-sprite sorting group mirroring `engine_core::SortingGroup` on `origin/main`.
+/// Atomic multi-sprite sorting group mirroring `engine_core::SortingGroup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SortingGroup2d {

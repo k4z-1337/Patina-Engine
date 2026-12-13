@@ -1,5 +1,5 @@
 //! Deterministic dual-grid `WangCorners` (15-case) and 8-neighbor `Blob47` (47-tile) autotiler
-//! and incremental [`TilemapChunk2d`] delta applier (`origin/main:crates/engine_terrain` +
+//! and incremental [`TilemapChunk2d`] delta applier (`engine_terrain` +
 //! `crates/engine_tilemap/src/render_terrain.rs` bit-exact parity).
 //!
 //! Terrain IDs (`u16`, `0` = empty) describe logical gameplay ground (solid collision, navigation
@@ -231,7 +231,7 @@ fn sample_mask_2d<const N: usize>(samples: [u16; N], id: u16) -> u8 {
     })
 }
 
-/// Bit-exact SplitMix64 terrain variant selector (`origin/main:engine_terrain::variant_hash`).
+/// Bit-exact SplitMix64 terrain variant selector (`engine_terrain::variant_hash`).
 #[inline]
 #[must_use]
 pub fn terrain_variant_hash_2d(seed: u64, [x, y]: TerrainCell2d, id: u16) -> u64 {
@@ -288,7 +288,7 @@ pub fn affected_terrain_cells_2d(
 }
 
 /// Sparse, undo-friendly 2D autotile terrain layer storing logical `u16` terrain cells and derived
-/// one-based `i32` atlas tiles (`origin/main:engine_terrain::AutotileLayer` parity).
+/// one-based `i32` atlas tiles (`engine_terrain::AutotileLayer` parity).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutotileLayer2d {
     set: TerrainSet2d,
@@ -517,7 +517,7 @@ impl AutotileLayer2d {
 }
 
 /// Applies incremental [`TerrainChanges2d`] atlas deltas onto a [`TilemapChunk2d`] anchored at
-/// `chunk_cell_origin` (`origin/main:engine_tilemap::Tilemap::apply_terrain_changes` parity).
+/// `chunk_cell_origin` (`engine_tilemap::Tilemap::apply_terrain_changes` parity).
 ///
 /// Pre-validates every changed tile ID against `chunk`'s atlas capacity (`tileset_cols * tileset_rows`)
 /// and `TILE_ID_MASK` before mutating `chunk`, leaving unchanged cells untouched and returning the
