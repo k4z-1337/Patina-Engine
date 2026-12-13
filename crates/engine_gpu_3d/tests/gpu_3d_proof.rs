@@ -7065,6 +7065,7 @@ fn live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km()
         outline_color: [1.0, 0.55, 0.05, 1.0],
         outline_width_px: 2.0,
         fill_tint: [1.0, 0.65, 0.15, 0.15],
+        ..engine_gpu_3d::SelectionOutline3dSettings::default()
     };
     let scene_sel = build_scene([0.0, 0.0, 0.0], sel_cfg.clone(), false);
     let (stats_sel, _) = renderer
@@ -8637,9 +8638,159 @@ fn live_3d_destruction_chunk3_cues_preset_budgets_and_piece_key_picking() {
         "Selection-outlined 3D debris scene must render 100% bit-identically at +100 km (max_diff={max_ldr_diff})!"
     );
 
+    // 5. Studio selection by individual PieceKey, by whole structure, and by single instance.
+    let id_px = |bytes: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
+        [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+    };
+    let sx = struct_screen[0].floor() as u32;
+    let sy = struct_screen[1].floor() as u32;
+    let cx = cosm_screen[0].floor() as u32;
+    let cy = cosm_screen[1].floor() as u32;
+
+    let mut scene_pk = build_scene([0.0, 0.0, 0.0], false);
+    scene_pk.selection = SelectionOutline3dSettings::piece_keys(vec![struct_key]);
+    let tex_pk = renderer
+        .render_object_id_buffer_with_debris(
+            &mut gpu,
+            &scene_pk,
+            &mut pool,
+            &materials,
+            &pick_chunks_origin,
+            &active_budget,
+        )
+        .unwrap();
+    let bytes_pk = gpu.readback_rgba8(tex_pk).unwrap();
+    let (pk_struct, pk_rubble, pk_cosm) = (
+        id_px(&bytes_pk, sx, sy),
+        id_px(&bytes_pk, rub_x, rub_y),
+        id_px(&bytes_pk, cx, cy),
+    );
+    assert!(
+        pk_struct[0] >= 192 && pk_struct[3] == 255,
+        "selected PieceKey chunk must encode selected debris ID: {pk_struct:?}"
+    );
+    assert!(
+        pk_rubble[0] >= 192 && pk_rubble[3] == 128,
+        "unselected rubble PieceKey must stay unselected: {pk_rubble:?}"
+    );
+    assert!(
+        pk_cosm[0] >= 192 && pk_cosm[3] == 128,
+        "cosmetic shard (no PieceKey) must never be selected: {pk_cosm:?}"
+    );
+
+    let mut scene_st = build_scene([0.0, 0.0, 0.0], false);
+    scene_st.selection = SelectionOutline3dSettings::structures(vec![rubble_key.structure]);
+    let tex_st = renderer
+        .render_object_id_buffer_with_debris(
+            &mut gpu,
+            &scene_st,
+            &mut pool,
+            &materials,
+            &pick_chunks_origin,
+            &active_budget,
+        )
+        .unwrap();
+    let bytes_st = gpu.readback_rgba8(tex_st).unwrap();
+    assert_eq!(id_px(&bytes_st, rub_x, rub_y)[3], 255);
+    assert_eq!(id_px(&bytes_st, sx, sy)[3], 128);
+
+    // The rendered outline highlights only the selected chunk: its centre changes, rubble stays exact.
+    let scene_none = build_scene([0.0, 0.0, 0.0], false);
+    renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_none,
+            None,
+            &mut pool,
+            &materials,
+            &pick_chunks_origin,
+            &active_budget,
+        )
+        .unwrap();
+    let ldr_none = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let (stats_pk, _) = renderer
+        .render_frame_with_debris(
+            &mut gpu,
+            &scene_pk,
+            None,
+            &mut pool,
+            &materials,
+            &pick_chunks_origin,
+            &active_budget,
+        )
+        .unwrap();
+    assert!(stats_pk.selection_outline_enabled);
+    let ldr_pk = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_ne!(
+        id_px(&ldr_none, sx, sy),
+        id_px(&ldr_pk, sx, sy),
+        "selected PieceKey chunk must receive the Studio fill tint"
+    );
+    assert_eq!(
+        id_px(&ldr_none, rub_x, rub_y),
+        id_px(&ldr_pk, rub_x, rub_y),
+        "unselected rubble centre must stay bit-identical"
+    );
+    let pk_outline_px = ldr_none
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(ldr_pk.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        pk_outline_px > 40,
+        "PieceKey selection must draw a visible outline, diff_px={pk_outline_px}"
+    );
+
+    // Single-instance selection inside an InstancedBatch3d leaves sibling instances unselected.
+    let mut scene_inst = build_scene([0.0, 0.0, 0.0], false);
+    scene_inst.items.clear();
+    scene_inst.instanced_batches = vec![InstancedBatch3d {
+        mesh: pillar_mesh,
+        material: Material3d::pbr([0.4, 0.5, 0.6], 0.0, 0.8),
+        casts_shadow: false,
+        instances: vec![
+            MeshInstance3d {
+                position_world: [-1.4, 1.5, -1.0],
+                ..MeshInstance3d::default()
+            },
+            MeshInstance3d {
+                position_world: [1.4, 1.5, -1.0],
+                ..MeshInstance3d::default()
+            },
+        ],
+    }];
+    scene_inst.selection = SelectionOutline3dSettings::instances(vec![(0, 1)]);
+    let tex_inst = renderer
+        .render_object_id_buffer(&mut gpu, &scene_inst)
+        .unwrap();
+    let bytes_inst = gpu.readback_rgba8(tex_inst).unwrap();
+    let i0 = scene_inst
+        .camera
+        .project_world_to_screen([-1.4, 1.5, -1.0], w, h)
+        .unwrap();
+    let i1 = scene_inst
+        .camera
+        .project_world_to_screen([1.4, 1.5, -1.0], w, h)
+        .unwrap();
+    let px_i0 = id_px(&bytes_inst, i0[0].floor() as u32, i0[1].floor() as u32);
+    let px_i1 = id_px(&bytes_inst, i1[0].floor() as u32, i1[1].floor() as u32);
+    assert_eq!(
+        engine_gpu_3d::decode_object_id_rgba8(px_i1),
+        Some(GpuObjectPick3d::Instance {
+            batch_index: 0,
+            instance_index: 1
+        })
+    );
+    assert_eq!(px_i1[3], 255, "selected instance must be marked selected");
+    assert_eq!(px_i0[3], 128, "sibling instance must stay unselected");
+
     eprintln!(
         "[gpu_3d_proof] live_debris_piece_key_picking_ok: backend={:?} tier={:?} cue_diff_px={cue_diff_px} \
-         mp_weak=(struct={} rubble={} draws={}) cosm_only_drawn={} gpu_cpu_piece_key_parity=true 100km_id_exact=true",
+         mp_weak=(struct={} rubble={} draws={}) cosm_only_drawn={} gpu_cpu_piece_key_parity=true 100km_id_exact=true \
+         piece_key_outline_px={pk_outline_px} structure_and_instance_selection=true",
         gpu.capabilities().backend,
         gpu.capabilities().tier,
         mp_stats.debris_structural_drawn,

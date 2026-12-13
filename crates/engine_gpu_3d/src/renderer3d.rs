@@ -1076,6 +1076,27 @@ impl InstanceGpu3d {
         model: Mat4,
         tint: [f32; 3],
     ) -> Self {
+        Self::batched_with_pick_id_and_selection(
+            object_index,
+            batch_index,
+            instance_index,
+            model,
+            tint,
+            false,
+        )
+    }
+
+    /// Builds a hardware-instanced record preserving pre-cull `batch_index` and `instance_index`
+    /// plus per-instance selection flag (`tint_flag[3] = 2.0` selected vs `1.0` unselected).
+    #[must_use]
+    pub fn batched_with_pick_id_and_selection(
+        object_index: u32,
+        batch_index: u32,
+        instance_index: u32,
+        model: Mat4,
+        tint: [f32; 3],
+        selected: bool,
+    ) -> Self {
         let cols = model.to_cols_array_2d();
         Self {
             object_index,
@@ -1086,7 +1107,7 @@ impl InstanceGpu3d {
             model_c1: cols[1],
             model_c2: cols[2],
             model_c3: cols[3],
-            tint_flag: [tint[0], tint[1], tint[2], 1.0],
+            tint_flag: [tint[0], tint[1], tint[2], if selected { 2.0 } else { 1.0 }],
         }
     }
 }
@@ -10152,12 +10173,16 @@ impl Renderer3d {
                 );
                 if frustum_planes.sphere_visible([sphere[0], sphere[1], sphere[2]], sphere[3]) {
                     let inst_idx_u32 = u32::try_from(inst_idx).unwrap_or(0);
-                    visible_records.push(InstanceGpu3d::batched_with_pick_id(
+                    let inst_sel = scene
+                        .selection
+                        .is_instance_selected(batch_idx_u32, inst_idx_u32);
+                    visible_records.push(InstanceGpu3d::batched_with_pick_id_and_selection(
                         obj_slot_u32,
                         batch_idx_u32,
                         inst_idx_u32,
                         model,
                         inst.tint,
+                        inst_sel,
                     ));
                 }
             }
@@ -10225,13 +10250,14 @@ impl Renderer3d {
                     );
                 }
 
-                let _ = pool.prepare_frame(
+                let _ = pool.prepare_frame_with_selection(
                     &scene.camera,
                     &frustum_planes,
                     mat_count,
                     chunks,
                     budget,
                     debris_obj_slot_base_u32,
+                    scene.selection.enabled.then_some(&scene.selection),
                 );
                 if !pool.visible_instances().is_empty() {
                     self.ensure_debris_resources(gpu)?;
@@ -11039,12 +11065,16 @@ impl Renderer3d {
                     inst.scale,
                 );
                 let inst_idx_u32 = u32::try_from(inst_idx).unwrap_or(0);
-                let rec = InstanceGpu3d::batched_with_pick_id(
+                let inst_sel = scene
+                    .selection
+                    .is_instance_selected(batch_idx_u32, inst_idx_u32);
+                let rec = InstanceGpu3d::batched_with_pick_id_and_selection(
                     obj_slot_u32,
                     batch_idx_u32,
                     inst_idx_u32,
                     model,
                     inst.tint,
+                    inst_sel,
                 );
                 if batch.casts_shadow {
                     shadow_records.push(rec);
@@ -11175,13 +11205,14 @@ impl Renderer3d {
                 next_obj_slot += mat_count;
                 let _ = next_obj_slot;
 
-                debris_report = pool.prepare_frame(
+                debris_report = pool.prepare_frame_with_selection(
                     &scene.camera,
                     &frustum_planes,
                     mat_count,
                     chunks,
                     budget,
                     debris_obj_slot_base_u32,
+                    scene.selection.enabled.then_some(&scene.selection),
                 );
                 if !pool.visible_instances().is_empty() || !pool.shadow_instances().is_empty() {
                     self.ensure_debris_resources(gpu)?;

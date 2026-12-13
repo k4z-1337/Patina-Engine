@@ -736,6 +736,32 @@ impl DebrisBatchPool3d {
         budget: &DebrisBudget3d,
         object_slot_base: u32,
     ) -> DebrisPrepareReport3d {
+        self.prepare_frame_with_selection(
+            camera,
+            frustum,
+            material_count,
+            chunks,
+            budget,
+            object_slot_base,
+            None,
+        )
+    }
+
+    /// Builds instanced draw buckets for one frame while marking chunks matching `selection`
+    /// (`selected_piece_keys` or `selected_structures`) via `InstanceGpu3d::tint_flag[3] = 2.0` so
+    /// [`crate::OBJECT_ID_3D_WGSL`] / [`crate::SELECTION_OUTLINE_3D_WGSL`] highlight individual
+    /// picked [`PieceKey`] chunks or structures with zero extra GPU buffers or passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_frame_with_selection(
+        &mut self,
+        camera: &Camera3d,
+        frustum: &FrustumPlanes3d,
+        material_count: usize,
+        chunks: &[DebrisChunkInput3d],
+        budget: &DebrisBudget3d,
+        object_slot_base: u32,
+        selection: Option<&crate::selection3d::SelectionOutline3dSettings>,
+    ) -> DebrisPrepareReport3d {
         let vis_cap_before = self.visible_instances.capacity();
         let shd_cap_before = self.shadow_instances.capacity();
         let acc_cap_before = self.accepted.capacity();
@@ -1036,12 +1062,14 @@ impl DebrisBatchPool3d {
             let pick_batch_id =
                 DEBRIS_PICK_BATCH_BASE_3D.saturating_add(u32::from(meta.bucket_idx));
             let pick_instance_id = u32::try_from(admitted_idx).unwrap_or(u32::MAX);
-            let rec = InstanceGpu3d::batched_with_pick_id(
+            let is_selected = selection.is_some_and(|sel| sel.is_piece_key_selected(meta.key));
+            let rec = InstanceGpu3d::batched_with_pick_id_and_selection(
                 obj_slot,
                 pick_batch_id,
                 pick_instance_id,
                 model,
                 chunk.tint,
+                is_selected,
             );
             let vc = vis_cursors[b_idx];
             if vc < self.visible_instances.len() {

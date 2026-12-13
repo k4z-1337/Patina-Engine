@@ -16,6 +16,8 @@
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
+use crate::debris3d::PieceKey;
+
 /// Result decoded from a pixel of the GPU `object_id_tex` buffer via [`decode_object_id_rgba8`]
 /// or [`crate::Renderer3d::pick_object_at_pixel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,8 +64,20 @@ pub struct SelectionOutline3dSettings {
     pub enabled: bool,
     /// Zero-based indices into `Scene3d::items` (`0..64`) to highlight with a selection silhouette.
     pub selected_items: Vec<u32>,
-    /// Zero-based indices into `Scene3d::instanced_batches` (`0..64`) to highlight.
+    /// Zero-based indices into `Scene3d::instanced_batches` (`0..64`) to highlight as whole batches.
     pub selected_batches: Vec<u32>,
+    /// Specific `(batch_index, instance_index)` pairs in `Scene3d::instanced_batches` to highlight
+    /// individually without outlining sibling instances in the same batch.
+    #[serde(default)]
+    pub selected_instances: Vec<(u32, u32)>,
+    /// Authoritative 3D destruction [`PieceKey`]s (`{ structure: u64, piece: u32 }`) to highlight
+    /// individually with a Studio selection silhouette.
+    #[serde(default)]
+    pub selected_piece_keys: Vec<PieceKey>,
+    /// Owning destructible `structure: u64` IDs whose authoritative 3D structural/rubble chunks
+    /// should all be highlighted together.
+    #[serde(default)]
+    pub selected_structures: Vec<u64>,
     /// Screen-space outline RGBA color (default vibrant Studio orange `[1.0, 0.62, 0.10, 1.0]`).
     pub outline_color: [f32; 4],
     /// Outline thickness in viewport pixels (`1.0..=5.0`, default `2.0`).
@@ -78,6 +92,9 @@ impl Default for SelectionOutline3dSettings {
             enabled: false,
             selected_items: Vec::new(),
             selected_batches: Vec::new(),
+            selected_instances: Vec::new(),
+            selected_piece_keys: Vec::new(),
+            selected_structures: Vec::new(),
             outline_color: [1.0, 0.62, 0.10, 1.0],
             outline_width_px: 2.0,
             fill_tint: [1.0, 0.65, 0.15, 0.12],
@@ -106,10 +123,76 @@ impl SelectionOutline3dSettings {
         }
     }
 
+    /// Creates an enabled selection outline targeting specific `(batch_index, instance_index)` pairs.
+    #[must_use]
+    pub fn instances(selected_instances: Vec<(u32, u32)>) -> Self {
+        Self {
+            enabled: true,
+            selected_instances,
+            ..Self::default()
+        }
+    }
+
+    /// Creates an enabled selection outline targeting specific 3D destruction [`PieceKey`]s.
+    #[must_use]
+    pub fn piece_keys(selected_piece_keys: Vec<PieceKey>) -> Self {
+        Self {
+            enabled: true,
+            selected_piece_keys,
+            ..Self::default()
+        }
+    }
+
+    /// Creates an enabled selection outline targeting all authoritative chunks of `selected_structures`.
+    #[must_use]
+    pub fn structures(selected_structures: Vec<u64>) -> Self {
+        Self {
+            enabled: true,
+            selected_structures,
+            ..Self::default()
+        }
+    }
+
     /// Returns `true` when the selection outline pass should execute this frame.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.enabled && (!self.selected_items.is_empty() || !self.selected_batches.is_empty())
+        self.enabled
+            && (!self.selected_items.is_empty()
+                || !self.selected_batches.is_empty()
+                || !self.selected_instances.is_empty()
+                || !self.selected_piece_keys.is_empty()
+                || !self.selected_structures.is_empty())
+    }
+
+    /// Returns `true` when `(batch_index, instance_index)` is individually selected via
+    /// [`Self::selected_instances`].
+    #[must_use]
+    pub fn is_instance_selected(&self, batch_index: u32, instance_index: u32) -> bool {
+        self.enabled
+            && self
+                .selected_instances
+                .contains(&(batch_index, instance_index))
+    }
+
+    /// Returns `true` when at least one [`PieceKey`] or `structure` filter is active.
+    #[must_use]
+    pub fn has_debris_selection(&self) -> bool {
+        self.enabled
+            && (!self.selected_piece_keys.is_empty() || !self.selected_structures.is_empty())
+    }
+
+    /// Returns `true` when `key` (`Some(PieceKey)` on authoritative structural/rubble chunks;
+    /// `None` on local cosmetic shards) matches [`Self::selected_piece_keys`] or
+    /// [`Self::selected_structures`].
+    #[must_use]
+    pub fn is_piece_key_selected(&self, key: Option<PieceKey>) -> bool {
+        if !self.has_debris_selection() {
+            return false;
+        }
+        let Some(k) = key else {
+            return false;
+        };
+        self.selected_piece_keys.contains(&k) || self.selected_structures.contains(&k.structure)
     }
 
     /// Packs the selected item & batch indices into the 16-byte GPU bitmask uniform.
@@ -194,6 +277,35 @@ impl SelectionOutline3dSettings {
             let bits = if *v == 0.0 { 0u32 } else { v.to_bits() };
             mix(&mut h, &bits.to_le_bytes());
         }
+        mix(
+            &mut h,
+            &u64::try_from(self.selected_instances.len())
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        for &(b, i) in &self.selected_instances {
+            mix(&mut h, &b.to_le_bytes());
+            mix(&mut h, &i.to_le_bytes());
+        }
+        mix(
+            &mut h,
+            &u64::try_from(self.selected_piece_keys.len())
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        for k in &self.selected_piece_keys {
+            mix(&mut h, &k.structure.to_le_bytes());
+            mix(&mut h, &k.piece.to_le_bytes());
+        }
+        mix(
+            &mut h,
+            &u64::try_from(self.selected_structures.len())
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        for &s in &self.selected_structures {
+            mix(&mut h, &s.to_le_bytes());
+        }
         h
     }
 }
@@ -248,14 +360,25 @@ pub fn encode_instance_id_rgba8(batch_index: u32, instance_index: u32, selected:
 }
 
 /// Encodes a hardware-instanced 3D destruction debris chunk (`bucket_index` in `0..63`,
-/// `admitted_index` in `0..65_536`) into `Rgba8Unorm` bytes (`R = 192..=254`).
+/// `admitted_index` in `0..65_536`) into `Rgba8Unorm` bytes (`R = 192..=254`, unselected `A = 128`).
 #[must_use]
 pub fn encode_debris_id_rgba8(bucket_index: u32, admitted_index: u32) -> [u8; 4] {
+    encode_debris_id_rgba8_with_selection(bucket_index, admitted_index, false)
+}
+
+/// Encodes a hardware-instanced 3D destruction debris chunk (`bucket_index` in `0..63`,
+/// `admitted_index` in `0..65_536`) + selection flag into `Rgba8Unorm` bytes (`R = 192..=254`).
+#[must_use]
+pub fn encode_debris_id_rgba8_with_selection(
+    bucket_index: u32,
+    admitted_index: u32,
+    selected: bool,
+) -> [u8; 4] {
     let r = u8::try_from(192 + bucket_index.min(62)).unwrap_or(254);
     let inst = admitted_index.min(65_535);
     let g = u8::try_from(inst & 0xFF).unwrap_or(0);
     let b = u8::try_from((inst >> 8) & 0xFF).unwrap_or(0);
-    [r, g, b, 128]
+    [r, g, b, if selected { 255 } else { 128 }]
 }
 
 /// Decodes an `Rgba8Unorm` pixel read back from `object_id_tex` into a [`GpuObjectPick3d`]
@@ -406,7 +529,7 @@ fn vs_object_id(
         active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
         let b_idx = min(pick_batch_id, 126u);
         let i_idx = min(pick_inst_id, 65535u);
-        let sel = bit_is_set(id_u.selected_batch_lo, id_u.selected_batch_hi, b_idx);
+        let sel = (inst_tint.w > 1.5) || bit_is_set(id_u.selected_batch_lo, id_u.selected_batch_hi, b_idx);
         let a_val = select(128.0 / 255.0, 1.0, sel);
         encoded = vec4<f32>(
             f32(128u + b_idx) / 255.0,
@@ -532,20 +655,6 @@ mod tests {
                 assert_eq!(px[3] > 200, sel);
             }
         }
-        for bucket_idx in 0u32..16u32 {
-            for admitted_idx in [0u32, 1, 255, 256, 1023, 2047] {
-                let px = encode_debris_id_rgba8(bucket_idx, admitted_idx);
-                let decoded = decode_object_id_rgba8(px).expect("debris ID decodes");
-                assert!(decoded.is_debris());
-                assert_eq!(
-                    decoded,
-                    GpuObjectPick3d::Debris {
-                        bucket_index: bucket_idx,
-                        admitted_index: admitted_idx,
-                    }
-                );
-            }
-        }
         for (batch_idx, inst_idx) in [(0u32, 0u32), (0, 47), (5, 1024), (63, 65_535)] {
             for sel in [false, true] {
                 let px = encode_instance_id_rgba8(batch_idx, inst_idx, sel);
@@ -561,16 +670,19 @@ mod tests {
         }
         for bucket_idx in 0u32..16u32 {
             for admitted_idx in [0u32, 1, 255, 256, 1023, 2047] {
-                let px = encode_debris_id_rgba8(bucket_idx, admitted_idx);
-                let decoded = decode_object_id_rgba8(px).expect("debris ID decodes");
-                assert!(decoded.is_debris());
-                assert_eq!(
-                    decoded,
-                    GpuObjectPick3d::Debris {
-                        bucket_index: bucket_idx,
-                        admitted_index: admitted_idx,
-                    }
-                );
+                for sel in [false, true] {
+                    let px = encode_debris_id_rgba8_with_selection(bucket_idx, admitted_idx, sel);
+                    let decoded = decode_object_id_rgba8(px).expect("debris ID decodes");
+                    assert!(decoded.is_debris());
+                    assert_eq!(px[3] > 200, sel);
+                    assert_eq!(
+                        decoded,
+                        GpuObjectPick3d::Debris {
+                            bucket_index: bucket_idx,
+                            admitted_index: admitted_idx,
+                        }
+                    );
+                }
             }
         }
 
@@ -586,5 +698,24 @@ mod tests {
             s.state_digest_u64(),
             SelectionOutline3dSettings::default().state_digest_u64()
         );
+
+        let pk = PieceKey::new(0x0001_0000_0000_0009, 42);
+        let pk_other = PieceKey::new(0x0002_0000_0000_0009, 42);
+        let s_pk = SelectionOutline3dSettings::piece_keys(vec![pk]);
+        assert!(s_pk.is_active());
+        assert!(s_pk.is_piece_key_selected(Some(pk)));
+        assert!(!s_pk.is_piece_key_selected(Some(pk_other)));
+        assert!(!s_pk.is_piece_key_selected(None));
+
+        let s_struct = SelectionOutline3dSettings::structures(vec![pk_other.structure]);
+        assert!(s_struct.is_active());
+        assert!(s_struct.is_piece_key_selected(Some(pk_other)));
+        assert!(!s_struct.is_piece_key_selected(Some(pk)));
+        assert_ne!(s_pk.state_digest_u64(), s_struct.state_digest_u64());
+
+        let s_inst = SelectionOutline3dSettings::instances(vec![(2, 17)]);
+        assert!(s_inst.is_active());
+        assert!(s_inst.is_instance_selected(2, 17));
+        assert!(!s_inst.is_instance_selected(2, 18));
     }
 }

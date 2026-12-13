@@ -161,7 +161,8 @@ pub use renderer3d::{
 pub use selection3d::{
     GpuObjectPick3d, OBJECT_ID_3D_WGSL, ObjectIdPassUniform3d, SELECTION_OUTLINE_3D_WGSL,
     SelectionOutline3dSettings, SelectionOutlineUniform3d, decode_object_id_rgba8,
-    encode_debris_id_rgba8, encode_instance_id_rgba8, encode_item_id_rgba8,
+    encode_debris_id_rgba8, encode_debris_id_rgba8_with_selection, encode_instance_id_rgba8,
+    encode_item_id_rgba8,
 };
 pub use skinning::{
     AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, FabrikIk3d,
