@@ -1222,3 +1222,204 @@ fn repro_s26_bug4_camera2d_and_rig_sanitize_nan_inf_subtexel_frac_and_signed_zer
     };
     assert_eq!(rig_pos0.state_digest_u64(), rig_neg0.state_digest_u64());
 }
+
+#[test]
+fn repro_s27_bug5_postfx2d_and_sprite_fx2d_sanitize_nan_inf_and_signed_zero_digest() {
+    use engine_gpu_2d::{PostFx2dSettings, SpriteFx2d};
+
+    // 1. `PostFx2dSettings` with NaN/Inf fields must report `is_identity() == true` when all non-NaN
+    //    effects are neutral, `uses_bloom() == false` on non-finite `bloom_intensity`, and emit strictly
+    //    finite `GpuPostFx2dUniform` lanes (preserving neutral `1.0` saturation & contrast on NaN!).
+    let pfx_nan = PostFx2dSettings {
+        bloom_intensity: f32::NAN,
+        bloom_threshold: f32::NAN,
+        saturation: f32::NAN,
+        contrast: f32::NAN,
+        temperature: f32::NAN,
+        tint: f32::NAN,
+        vignette_intensity: f32::NAN,
+        vignette_smoothness: f32::NAN,
+        screen_flash_rgba: [f32::NAN; 4],
+        lut_intensity: f32::NAN,
+        scanline_intensity: f32::NAN,
+        scanline_count: f32::NAN,
+        crt_curvature: f32::NAN,
+        affect_ui: false,
+    };
+    assert!(
+        pfx_nan.is_identity(),
+        "all-NaN PostFx2dSettings must fall back to neutral identity instead of running a NaN post-FX pass"
+    );
+    let pfx_inf = PostFx2dSettings {
+        bloom_intensity: f32::INFINITY,
+        saturation: f32::INFINITY,
+        contrast: f32::INFINITY,
+        ..pfx_nan
+    };
+    let u = pfx_inf.to_uniform();
+    let lanes: &[f32] = bytemuck::cast_slice(bytemuck::bytes_of(&u));
+    assert!(
+        lanes.iter().all(|v| v.is_finite()),
+        "PostFx2dSettings::to_uniform must emit strictly finite lanes: {u:?}"
+    );
+    let u_nan = pfx_nan.to_uniform();
+    assert_eq!(u_nan.bloom_sat_contrast_temp[1], 1.0);
+    assert_eq!(u_nan.bloom_sat_contrast_temp[2], 1.0);
+
+    // 2. `SpriteFx2d` constructors (`hit_flash`, `outline`, `dissolve`, `grayscale`) must sanitize
+    //    non-finite arguments, and `state_digest_u64` must canonicalize `-0.0` vs `+0.0`.
+    let flash = SpriteFx2d::hit_flash([f32::INFINITY, f32::NAN, -1.0], f32::NAN);
+    assert!(flash.flash_color.iter().all(|v| v.is_finite()) && flash.flash_amount.is_finite());
+    assert!(flash.is_identity());
+
+    let outline = SpriteFx2d::outline([1.0, 1.0, 1.0, f32::NAN], f32::INFINITY);
+    assert!(
+        outline.outline_color.iter().all(|v| v.is_finite()) && outline.outline_width_px.is_finite()
+    );
+
+    let dissolve = SpriteFx2d::dissolve(f32::NAN, f32::NAN, [f32::INFINITY; 3], f32::INFINITY);
+    assert!(
+        dissolve.dissolve_amount.is_finite()
+            && dissolve.dissolve_edge_width.is_finite()
+            && dissolve.dissolve_scale.is_finite()
+            && dissolve.dissolve_edge_color.iter().all(|v| v.is_finite())
+    );
+
+    let gray = SpriteFx2d::grayscale(f32::NAN);
+    assert!(gray.desaturate.is_finite() && gray.is_identity());
+
+    let fx_pos = SpriteFx2d::default();
+    let fx_neg = SpriteFx2d {
+        flash_amount: -0.0,
+        dissolve_amount: -0.0,
+        ..SpriteFx2d::default()
+    };
+    assert_eq!(
+        fx_pos.state_digest_u64(),
+        fx_neg.state_digest_u64(),
+        "SpriteFx2d::state_digest_u64 must canonicalize -0.0"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn repro_s27_bug6_lazy_renderer2d_subresources_roll_back_allocated_handles_on_partial_init_error() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{
+        Camera2d, FogOfWar2dPass, FogOfWar2dSettings, Layer2d, Mesh2d, Renderer2d,
+        Renderer2dConfig, compute_visibility_polygon_2d,
+    };
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    // Policy caps single buffers at 400 KB: `Renderer2d::new` with `max_sprites_per_frame = 32`
+    // succeeds cleanly (`sdf_text_ring` is ~328 KB), while lazy `Mesh2dResources::new`
+    // (`16384 * 32 = 524,288` B VBO) fails mid-init AFTER allocating `white_tex` + `linear_sampler`!
+    let policy = NegotiationPolicy {
+        max_requested_buffer_bytes: 400_000,
+        ..NegotiationPolicy::default()
+    };
+    let mut gpu = GpuDevice::new_headless_blocking(&policy).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 32,
+            height: 32,
+            max_sprites_per_frame: 32,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let cam = Camera2d {
+        center: [16.0, 16.0],
+        viewport_px: [32, 32],
+        snap_to_texels: true,
+    };
+
+    let baseline = gpu.resource_stats();
+
+    // 1. Trigger lazy `Mesh2dResources::new` partial-init failure (`524,288 > 400,000`).
+    let tri = Mesh2d::solid_polygon(
+        &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]],
+        [1.0; 4],
+        Layer2d::GROUND,
+    );
+    let err_mesh = renderer.render_scene_2d_complete(
+        &mut gpu,
+        &cam,
+        &[],
+        &[],
+        &[],
+        std::slice::from_ref(&tri),
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert!(err_mesh.is_err());
+    assert_eq!(
+        gpu.resource_stats(),
+        baseline,
+        "Mesh2dResources::new must roll back white_tex + linear_sampler on mid-init buffer error"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+
+    // 2. Also test `FogOfWar2dResources::new` partial-init failure under a 110 KB buffer cap on a
+    //    second device? Even tighter: `FogOfWar2dResources::new` allocates 3 textures + 1 sampler,
+    //    then `vtx_buf` (`8192 * 16 = 131,072` B); and `Renderer2d` with `max_requested_texture_dim_2d = 256`
+    //    plus an oversized `300x16` `FogOfWarGrid2d` or `300x32` resize exercises texture-cap rollback too!
+    let tex_cap_policy = NegotiationPolicy {
+        max_requested_texture_dim_2d: 256,
+        ..NegotiationPolicy::default()
+    };
+    let mut gpu2 = GpuDevice::new_headless_blocking(&tex_cap_policy).unwrap();
+    assert_eq!(gpu2.capabilities().max_texture_dimension_2d, 256);
+    let mut renderer2 = Renderer2d::new(
+        &mut gpu2,
+        Renderer2dConfig {
+            width: 32,
+            height: 32,
+            max_sprites_per_frame: 32,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let poly = compute_visibility_polygon_2d([16.0, 16.0], 12.0, &[], None, 0.1);
+    let fow = FogOfWar2dPass {
+        settings: FogOfWar2dSettings::tactical_rpg(),
+        polygons: std::slice::from_ref(&poly),
+        explored_grid: None,
+    };
+    renderer2
+        .render_scene_2d_with_fog_of_war(
+            &mut gpu2,
+            &cam,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&fow),
+        )
+        .unwrap();
+    let after_fow = gpu2.resource_stats();
+    assert!(renderer2.resize(&mut gpu2, 300, 32).is_err());
+    assert_eq!(
+        gpu2.resource_stats(),
+        after_fow,
+        "oversized resize with active FogOfWar2dResources must roll back without leaking textures"
+    );
+
+    renderer2.destroy(&mut gpu2).unwrap();
+}

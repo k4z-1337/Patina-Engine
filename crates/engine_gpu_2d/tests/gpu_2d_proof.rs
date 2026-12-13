@@ -10996,3 +10996,336 @@ fn live_2d_look_fog_and_vignette_gpu_cpu_parity_large_origin_and_recovery() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+fn adr0009_camera_rig_subpixel_view_info_and_replay_parity() {
+    use engine_gpu_2d::{
+        BoundsConfig, BoundsExtents, BoundsTransition, CameraCommand, CameraMotionPrefs,
+        CameraRigConfig, CameraTarget, FollowConfig, FollowMode, KickEvent, KickPreset,
+        MIN_KICK_HOLD_TICKS, MIN_RUMBLE_STEP_TICKS, MovingQuantize, QuantizeConfig, RecordedRig,
+        ReplayLog, RigInput, RumbleEvent, RumblePreset, SUBPIXEL_GRID, ScalingMode2d,
+        StampedCommand, ViewportConfig2d, ViewportLayout2d, ZoomMode, ZoomRequest, ZoomStop,
+        camera_pose_digest_u64, camera_trace_digest_u64, camera_view_info_2d,
+        camera_view_info_for_mode_2d,
+    };
+
+    assert_eq!(SUBPIXEL_GRID, 256);
+
+    // 1. `ViewportLayout2d` -> `ViewInfo` parity for `Letterbox` AND `IntegerCrop` + `zoomed(steps)`.
+    let crop_cfg = ViewportConfig2d {
+        internal_size_px: [160, 90],
+        scaling_mode: ScalingMode2d::IntegerCrop,
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    // Surface 450x260: smallest covering integer scale is S = 3 (160*3=480 >= 450, 90*3=270 >= 260).
+    let crop_layout = ViewportLayout2d::compute(&crop_cfg, [450, 260]);
+    assert_eq!(crop_layout.scale, 3);
+    let full_view = camera_view_info_2d(&crop_layout, 1);
+    assert_eq!(full_view.logical_size, glam::UVec2::new(160, 90));
+    assert!(full_view.crop.is_none());
+
+    let crop_view = camera_view_info_for_mode_2d(&crop_layout, ScalingMode2d::IntegerCrop, 1);
+    // `min(160, ceil(450/3) + 1) = 151`, `min(90, ceil(260/3) + 1) = 88`!
+    assert_eq!(crop_view.logical_size, glam::UVec2::new(151, 88));
+    assert!(crop_view.crop.is_some());
+
+    // Zoomed layout by 1 step -> S' = 4 (`ceil(480/4) = 120`, `ceil(270/4) = 68`), preserving unzoomed scissor!
+    let z_layout = crop_layout.zoomed(1);
+    assert_eq!(z_layout.scale, 4);
+    assert_eq!(z_layout.logical_size_px, [120, 68]);
+    assert_eq!(z_layout.scissor_rect_px, crop_layout.scissor_rect_px);
+
+    // 2. Deterministic 30-tick `RecordedRig` exercising 2nd-order `libm::expf` spring follow,
+    //    `1/256` `SubPixel` quantization, `BoundsExtents::Exact` odd-width inward clamping,
+    //    `ZoomStop::Steps(1)`, photosensitivity-held `Kick` + `Rumble` bounded inside level bounds,
+    //    JSONL-clean `ReplayLog` round-trip, and cross-width `u64` trace digest!
+    let cfg = CameraRigConfig {
+        step_secs: 1.0 / 60.0,
+        follow: FollowConfig {
+            mode: FollowMode::Spring { omega: 14.0 },
+            dead_zone: glam::Vec2::new(4.0, 3.0),
+            max_speed: Some(360.0),
+            offset: glam::Vec2::new(0.0, -2.0),
+        },
+        bounds: BoundsConfig {
+            soft_band_px: 6.0,
+            extents: BoundsExtents::Exact,
+        },
+        quantize: QuantizeConfig {
+            rest_quantum_px: None,
+            moving: MovingQuantize::SubPixel,
+        },
+        zoom: engine_gpu_2d::ZoomConfig {
+            max_ratio: 2.0,
+            ..engine_gpu_2d::ZoomConfig::default()
+        },
+        interpolate: true,
+        ..CameraRigConfig::default()
+    };
+
+    let mut rec = RecordedRig::new(cfg);
+    rec.enable_trace(30);
+    rec.command(StampedCommand::now(CameraCommand::SetBounds {
+        rect: Some((glam::Vec2::ZERO, glam::Vec2::new(320.0, 180.0))),
+        transition: BoundsTransition::Cut,
+    }));
+    rec.command(StampedCommand::now(CameraCommand::Cut {
+        focus: glam::Vec3::new(90.0, 55.0, 0.0),
+    }));
+
+    for tick in 1..=30_u64 {
+        if tick == 6 {
+            rec.command(StampedCommand::now(CameraCommand::Kick(KickEvent {
+                preset: KickPreset {
+                    x: vec![4, -3, 2, -1],
+                    y: vec![-2, 2, -1, 0],
+                    hold_ticks: MIN_KICK_HOLD_TICKS,
+                },
+                mirror_x: false,
+            })));
+            rec.command(StampedCommand::now(CameraCommand::Rumble(RumbleEvent {
+                preset: RumblePreset {
+                    max_offset_px: glam::Vec2::new(3.0, 2.0),
+                    decay_per_tick: 1.0 / 24.0,
+                    bias: glam::Vec2::ONE,
+                    step_ticks: MIN_RUMBLE_STEP_TICKS,
+                    exponent: 2,
+                },
+                trauma: 0.85,
+                seed: 0x09c0_ffee,
+            })));
+        }
+        if tick == 14 {
+            rec.command(StampedCommand::now(CameraCommand::Zoom(ZoomRequest {
+                stop: ZoomStop::Steps(1),
+                mode: ZoomMode::Cut,
+            })));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let tf = tick as f32;
+        // Drive target all the way past the right wall (x > 320) to verify bounded shake never leaks!
+        let target = CameraTarget {
+            position: glam::Vec3::new(90.0 + tf * 10.5, 55.0 + tf * 1.25, 4.0),
+            screen: None,
+            weight: 1.0,
+            velocity_hint: None,
+            step_started: tick == 1,
+        };
+        let pose = rec.step(&RigInput {
+            tick,
+            targets: std::slice::from_ref(&target),
+            view: crop_view,
+            prefs: CameraMotionPrefs::FULL,
+        });
+        // Every quantized center coordinate must lie strictly on the `1/256` subpixel grid!
+        let cx256 = (f64::from(pose.center.x) * 256.0).round();
+        let cy256 = (f64::from(pose.center.y) * 256.0).round();
+        assert!((f64::from(pose.center.x) * 256.0 - cx256).abs() < 1e-4);
+        assert!((f64::from(pose.center.y) * 256.0 - cy256).abs() < 1e-4);
+
+        // Final shook camera position must stay inside exact `[0, 320] x [0, 180]` level bounds!
+        let active_view = crop_view.zoomed(pose.zoom_steps);
+        let (lo_half, hi_half) = active_view.half_extents(BoundsExtents::Exact);
+        let pos = pose.position();
+        assert!(
+            pos.x >= lo_half.x - 1e-4 && pos.x <= 320.0 - hi_half.x + 1e-4,
+            "tick {tick}: shook pos.x={} leaked outside Exact bounds [{}, {}]",
+            pos.x,
+            lo_half.x,
+            320.0 - hi_half.x
+        );
+        assert!(
+            pos.y >= lo_half.y - 1e-4 && pos.y <= 180.0 - hi_half.y + 1e-4,
+            "tick {tick}: shook pos.y={} leaked outside Exact bounds [{}, {}]",
+            pos.y,
+            lo_half.y,
+            180.0 - hi_half.y
+        );
+    }
+
+    let live_trace = rec.rig().trace().unwrap().clone();
+    let sample_half = rec.rig().sample(0.5);
+    let pose_digest = camera_pose_digest_u64(&sample_half);
+    let trace_digest = camera_trace_digest_u64(&live_trace);
+
+    // Round-trip `ReplayLog` through JSON and verify bit-identical `CameraTrace`!
+    let log_json = serde_json::to_string(rec.log()).unwrap();
+    let decoded_log: ReplayLog = serde_json::from_str(&log_json).unwrap();
+    let replayed_trace = decoded_log.replay();
+    assert_eq!(replayed_trace, live_trace);
+    assert_eq!(camera_trace_digest_u64(&replayed_trace), trace_digest);
+    assert_eq!(trace_digest, 0x9ed0_7d07_e718_6110);
+    assert_eq!(pose_digest, 0xa503_bbcd_2ef3_0a14);
+    eprintln!(
+        "[gpu_2d_proof] adr0009_camera_rig_ok: trace_digest=0x{trace_digest:016x} sample_half_digest=0x{pose_digest:016x}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_adr0009_camera_rig_sub_texel_composite_gpu_cpu_parity() {
+    use engine_gpu::{TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        CameraCommand, CameraMotionPrefs, CameraRig, CameraRigConfig, CameraTarget, FollowMode,
+        RigInput, ScalingMode2d, StampedCommand, ViewportConfig2d, ViewportLayout2d,
+        composite_upscale_cpu_2d,
+    };
+
+    const LOG_W: u32 = 64;
+    const LOG_H: u32 = 36;
+    const SURF_W: u32 = 256; // exact 4x integer upscale: 1/4-px sub-texel motion steps physical pixels!
+    const SURF_H: u32 = 144;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let vp_cfg = ViewportConfig2d {
+        internal_size_px: [LOG_W, LOG_H],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [12, 16, 24, 255],
+        },
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&vp_cfg, [SURF_W, SURF_H]);
+    assert_eq!(layout.scale, 4);
+    assert_eq!(layout.scene_target_size_px(), [LOG_W + 2, LOG_H + 2]);
+
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: LOG_W + 2,
+            height: LOG_H + 2,
+            clear_rgba8: [24, 34, 52, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let dst_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "adr0009_composite_out".to_owned(),
+            width: SURF_W,
+            height: SURF_H,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let gold_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "adr0009_gold",
+            2,
+            2,
+            &make_solid([244, 198, 52, 255]),
+        )
+        .unwrap();
+    let mut marker = Sprite2d::new(gold_tex, [28.0, 14.0], [8.0, 8.0]);
+    marker.layer = Layer2d::ACTORS;
+    marker.stable_id = 1;
+    let sprites = [marker];
+
+    let view = layout.camera_view_info(1);
+    let mut spring_cfg = CameraRigConfig::interpolated_lock();
+    spring_cfg.follow.mode = FollowMode::Spring { omega: 30.0 };
+    spring_cfg.follow.dead_zone = glam::Vec2::ZERO;
+    let mut rig = CameraRig::new(spring_cfg);
+    rig.command(StampedCommand::now(CameraCommand::Cut {
+        focus: glam::Vec3::new(32.0, 18.0, 0.0),
+    }));
+    rig.step(&RigInput {
+        tick: 1,
+        targets: &[CameraTarget::at_plane(glam::Vec2::new(32.0, 18.0))],
+        view,
+        prefs: CameraMotionPrefs::FULL,
+    });
+    // Spring step toward (48.0, 20.0) advances > 1.4 world px on tick 2 so `sample(alpha)` walks
+    // `1/256`-subpixel phases and steps 4x physical pixels monotonically!
+    rig.step(&RigInput {
+        tick: 2,
+        targets: &[CameraTarget::at_plane(glam::Vec2::new(48.0, 20.0))],
+        view,
+        prefs: CameraMotionPrefs::FULL,
+    });
+
+    let mut prev_x_centroid = None::<f64>;
+    for alpha in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        let pose = rig.sample(alpha);
+        let (scene_margin_tex, sub_texel_frac, _) = renderer
+            .render_sub_texel_margin_with_pose(
+                &mut gpu,
+                &pose,
+                layout.logical_size_px,
+                layout.scene_density,
+                &[],
+                &sprites,
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        renderer
+            .composite_upscale_to_texture(
+                &mut gpu,
+                scene_margin_tex,
+                dst_tex,
+                TextureFormat::Rgba8Unorm,
+                &layout,
+                sub_texel_frac,
+            )
+            .unwrap();
+        let gpu_out = gpu.readback_rgba8(dst_tex).unwrap();
+        let scene_rgba = gpu.readback_rgba8(scene_margin_tex).unwrap();
+        let mut cpu_out = vec![0u8; usize::try_from(SURF_W * SURF_H * 4).unwrap()];
+        composite_upscale_cpu_2d(
+            &scene_rgba,
+            [LOG_W + 2, LOG_H + 2],
+            &layout,
+            sub_texel_frac,
+            &mut cpu_out,
+        );
+        assert_eq!(
+            gpu_out, cpu_out,
+            "ADR-0009 CameraRig sample({alpha}) -> CompositeUpscale GPU vs CPU mismatch (frac={sub_texel_frac:?})"
+        );
+
+        // Verify physical-pixel smooth sub-texel shift moves the gold sprite leftward monotonically as camera pans right!
+        let mut sum_x = 0.0_f64;
+        let mut gold_cnt = 0_u64;
+        for py in 0..SURF_H {
+            for px in 0..SURF_W {
+                let i = usize::try_from((py * SURF_W + px) * 4).unwrap();
+                if gpu_out[i] == 244 && gpu_out[i + 1] == 198 {
+                    sum_x += f64::from(px);
+                    gold_cnt += 1;
+                }
+            }
+        }
+        assert_eq!(
+            gold_cnt,
+            8 * 4 * 8 * 4,
+            "4x integer block area must stay constant 1024 px across sub-texel shifts"
+        );
+        let cx = sum_x / (gold_cnt as f64);
+        if let Some(prev) = prev_x_centroid {
+            assert!(
+                cx < prev - 0.5,
+                "alpha={alpha}: 4x sub-pixel shift must step physical sprite centroid smoothly (prev={prev}, cur={cx})"
+            );
+        }
+        prev_x_centroid = Some(cx);
+    }
+
+    gpu.destroy_texture(dst_tex).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}

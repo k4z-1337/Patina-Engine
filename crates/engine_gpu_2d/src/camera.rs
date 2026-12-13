@@ -1,6 +1,20 @@
-//! GPU-free pixel-perfect 2D camera policy and texel snapping.
+//! GPU-free pixel-perfect 2D camera policy, texel snapping, and `ADR-0009` `1/256`-subpixel
+//! deterministic [`engine_camera::CameraRig`] integration.
 
 use bytemuck::{Pod, Zeroable};
+pub use engine_camera;
+pub use engine_camera::{
+    BoundsConfig, BoundsExtents, BoundsTransition, CameraCommand, CameraMotionPrefs, CameraPose,
+    CameraRig, CameraRigConfig, CameraTarget, CameraTrace, EaseCurve, Engage, FocusMode,
+    FollowConfig, FollowMode, KickEvent, KickPreset, LookaheadConfig, MAX_KICK_LEN,
+    MAX_PENDING_COMMANDS, MAX_SHAKE_SOURCES, MAX_SHOTS, MAX_STARTS_PER_S_CAP, MIN_KICK_HOLD_TICKS,
+    MIN_RUMBLE_STEP_TICKS, MovingQuantize, QuantizeConfig, RecordedRig, ReplayEvent, ReplayHeader,
+    ReplayLog, RigInput, RigInputRecord, RigSnapshot, RigStats, RumbleEvent, RumblePreset,
+    SUBPIXEL_GRID, ShakeConfig, ShakeLevel, Shot, ShotFocus, ShotHold, ShotId, ShotMove,
+    ShotReduced, StampedCommand, StopPolicy, TraceRecord, ViewCrop, ViewInfo, ZoomConfig, ZoomMode,
+    ZoomRequest, ZoomResolution, ZoomScales, ZoomStop, allowed_zoom_scales,
+    replay as replay_camera_rig, resolve_zoom, zoom_step_count, zoomed_scale,
+};
 use engine_gpu::{BlendMode, TextureSlotHandle};
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +41,110 @@ impl Default for Camera2d {
             snap_to_texels: true,
         }
     }
+}
+
+impl Camera2d {
+    /// Builds a [`Camera2d`] directly from an `ADR-0009` [`CameraPose`] (`center + shake * shake_quantum`
+    /// quantized on the `1/256` subpixel / rest grid) for `viewport_px`.
+    #[must_use]
+    pub fn from_pose(pose: &CameraPose, viewport_px: [u32; 2], snap_to_texels: bool) -> Self {
+        let p = pose.position();
+        let cx = if p.x.is_finite() {
+            p.x.clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let cy = if p.y.is_finite() {
+            p.y.clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        Self {
+            center: [cx, cy],
+            viewport_px: [viewport_px[0].max(1), viewport_px[1].max(1)],
+            snap_to_texels,
+        }
+    }
+}
+
+/// Deterministic fixed-width `u64` FNV-1a digest of an `ADR-0009` [`CameraPose`] (canonicalizing
+/// `-0.0` and `NaN` for cross-width `x86_64` vs `wasm32` replay proofs).
+#[must_use]
+pub fn camera_pose_digest_u64(pose: &CameraPose) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let mix_f32 = |h: &mut u64, v: f32| {
+        let bits = if v == 0.0 {
+            0.0_f32.to_bits()
+        } else if v.is_nan() {
+            0x7fc0_0000_u32
+        } else {
+            v.to_bits()
+        };
+        mix(h, &bits.to_le_bytes());
+    };
+    for v in [
+        pose.focus.x,
+        pose.focus.y,
+        pose.focus.z,
+        pose.look_at.x,
+        pose.look_at.y,
+        pose.look_at.z,
+        pose.center.x,
+        pose.center.y,
+        pose.shake_quantum,
+        pose.lead.x,
+        pose.lead.y,
+    ] {
+        mix_f32(&mut h, v);
+    }
+    mix(&mut h, &pose.shake.x.to_le_bytes());
+    mix(&mut h, &pose.shake.y.to_le_bytes());
+    mix(&mut h, &pose.zoom_steps.to_le_bytes());
+    match pose.shot {
+        Some(ShotId(id)) => {
+            mix(&mut h, &[1]);
+            mix(&mut h, &id.to_le_bytes());
+        }
+        None => mix(&mut h, &[0]),
+    }
+    h
+}
+
+/// Deterministic fixed-width `u64` FNV-1a digest over all [`TraceRecord`] entries in an
+/// `ADR-0009` [`CameraTrace`].
+#[must_use]
+pub fn camera_trace_digest_u64(trace: &CameraTrace) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let count = u64::try_from(trace.len()).unwrap_or(0);
+    mix(&mut h, &count.to_le_bytes());
+    for r in trace.records() {
+        mix(&mut h, &r.tick.to_le_bytes());
+        mix(&mut h, &r.center_256.x.to_le_bytes());
+        mix(&mut h, &r.center_256.y.to_le_bytes());
+        mix(&mut h, &r.shake.x.to_le_bytes());
+        mix(&mut h, &r.shake.y.to_le_bytes());
+        mix(&mut h, &r.zoom_steps.to_le_bytes());
+        match r.shot {
+            Some(id) => {
+                mix(&mut h, &[1]);
+                mix(&mut h, &id.to_le_bytes());
+            }
+            None => mix(&mut h, &[0]),
+        }
+    }
+    h
 }
 
 /// Resolved camera projection parameters for one frame.

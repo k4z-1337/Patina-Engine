@@ -19,7 +19,7 @@ use engine_gpu::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::camera::{Camera2d, Camera2dRig, Camera2dUniform};
+use crate::camera::{Camera2d, Camera2dRig, Camera2dUniform, CameraPose};
 use crate::composite::{CompositeUpscaler2d, ViewportLayout2d};
 use crate::distortion::{DISTORTION_2D_WGSL, Distortion2d, GpuDistortion2d, MAX_DISTORTIONS_2D};
 use crate::lighting::{
@@ -280,14 +280,64 @@ impl Default for SpriteFx2d {
 }
 
 impl SpriteFx2d {
+    /// Returns a copy with all fields sanitized into finite physical bounds (`NaN`/`Inf` fall back
+    /// to neutral [`Self::default`] values).
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let def = Self::default();
+        let clean = |v: f32, lo: f32, hi: f32, fb: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        Self {
+            flash_color: [
+                clean(self.flash_color[0], 0.0, 16.0, def.flash_color[0]),
+                clean(self.flash_color[1], 0.0, 16.0, def.flash_color[1]),
+                clean(self.flash_color[2], 0.0, 16.0, def.flash_color[2]),
+            ],
+            flash_amount: clean(self.flash_amount, 0.0, 1.0, 0.0),
+            outline_color: [
+                clean(self.outline_color[0], 0.0, 16.0, 0.0),
+                clean(self.outline_color[1], 0.0, 16.0, 0.0),
+                clean(self.outline_color[2], 0.0, 16.0, 0.0),
+                clean(self.outline_color[3], 0.0, 1.0, 0.0),
+            ],
+            outline_width_px: clean(self.outline_width_px, 0.0, 64.0, 0.0),
+            dissolve_amount: clean(self.dissolve_amount, 0.0, 1.0, 0.0),
+            dissolve_edge_width: clean(self.dissolve_edge_width, 0.0, 0.5, def.dissolve_edge_width),
+            dissolve_edge_color: [
+                clean(
+                    self.dissolve_edge_color[0],
+                    0.0,
+                    16.0,
+                    def.dissolve_edge_color[0],
+                ),
+                clean(
+                    self.dissolve_edge_color[1],
+                    0.0,
+                    16.0,
+                    def.dissolve_edge_color[1],
+                ),
+                clean(
+                    self.dissolve_edge_color[2],
+                    0.0,
+                    16.0,
+                    def.dissolve_edge_color[2],
+                ),
+            ],
+            dissolve_scale: clean(self.dissolve_scale, 0.5, 256.0, def.dissolve_scale),
+            desaturate: clean(self.desaturate, 0.0, 1.0, 0.0),
+        }
+    }
+
     /// Convenience builder for a solid hit-flash effect (e.g. damage flash white).
     #[must_use]
     pub fn hit_flash(color: [f32; 3], amount: f32) -> Self {
         Self {
             flash_color: color,
-            flash_amount: amount.clamp(0.0, 1.0),
+            flash_amount: amount,
             ..Self::default()
         }
+        .sanitized()
     }
 
     /// Convenience builder for an atlas-safe crisp 4-neighbor pixel-art silhouette outline.
@@ -295,39 +345,43 @@ impl SpriteFx2d {
     pub fn outline(color: [f32; 4], width_px: f32) -> Self {
         Self {
             outline_color: color,
-            outline_width_px: width_px.max(0.0),
+            outline_width_px: width_px,
             ..Self::default()
         }
+        .sanitized()
     }
 
     /// Convenience builder for a procedural value-noise dissolve with glowing burn edge.
     #[must_use]
     pub fn dissolve(amount: f32, edge_width: f32, edge_color: [f32; 3], scale: f32) -> Self {
         Self {
-            dissolve_amount: amount.clamp(0.0, 1.0),
-            dissolve_edge_width: edge_width.clamp(0.0, 0.5),
+            dissolve_amount: amount,
+            dissolve_edge_width: edge_width,
             dissolve_edge_color: edge_color,
-            dissolve_scale: scale.max(0.5),
+            dissolve_scale: scale,
             ..Self::default()
         }
+        .sanitized()
     }
 
     /// Convenience builder for Rec.709 grayscale / frozen / disabled desaturation.
     #[must_use]
     pub fn grayscale(amount: f32) -> Self {
         Self {
-            desaturate: amount.clamp(0.0, 1.0),
+            desaturate: amount,
             ..Self::default()
         }
+        .sanitized()
     }
 
     /// Returns `true` when all material effects are inactive (exact identity).
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.flash_amount <= 0.0
-            && (self.outline_width_px <= 0.0 || self.outline_color[3] <= 0.0)
-            && self.dissolve_amount <= 0.0
-            && self.desaturate <= 0.0
+        let s = self.sanitized();
+        s.flash_amount <= 0.0
+            && (s.outline_width_px <= 0.0 || s.outline_color[3] <= 0.0)
+            && s.dissolve_amount <= 0.0
+            && s.desaturate <= 0.0
     }
 
     /// Deterministic pointer-width-independent 64-bit FNV-1a digest of these FX parameters.
@@ -335,7 +389,14 @@ impl SpriteFx2d {
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, v: f32| {
-            for b in v.to_bits().to_le_bytes() {
+            let bits = if v == 0.0 {
+                0.0_f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000_u32
+            } else {
+                v.to_bits()
+            };
+            for b in bits.to_le_bytes() {
                 *h ^= u64::from(b);
                 *h = h.wrapping_mul(0x0100_0000_01b3);
             }
@@ -3129,6 +3190,104 @@ struct Water2dResources {
     pipe: RenderPipelineHandle,
 }
 
+#[derive(Default)]
+struct ResourceInitRollback2d {
+    textures: Vec<TextureHandle>,
+    samplers: Vec<SamplerHandle>,
+    buffers: Vec<BufferHandle>,
+    bgls: Vec<BindGroupLayoutHandle>,
+    bgs: Vec<BindGroupHandle>,
+    shaders: Vec<engine_gpu::ShaderHandle>,
+    pipes: Vec<RenderPipelineHandle>,
+}
+
+impl ResourceInitRollback2d {
+    fn run<T>(
+        gpu: &mut GpuDevice,
+        f: impl FnOnce(&mut GpuDevice, &mut Self) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let mut rb = Self::default();
+        match f(gpu, &mut rb) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                for h in rb.pipes.into_iter().rev() {
+                    let _ = gpu.destroy_render_pipeline(h);
+                }
+                for h in rb.shaders.into_iter().rev() {
+                    let _ = gpu.destroy_shader(h);
+                }
+                for h in rb.bgs.into_iter().rev() {
+                    let _ = gpu.destroy_bind_group(h);
+                }
+                for h in rb.bgls.into_iter().rev() {
+                    let _ = gpu.destroy_bind_group_layout(h);
+                }
+                for h in rb.buffers.into_iter().rev() {
+                    let _ = gpu.destroy_buffer(h);
+                }
+                for h in rb.samplers.into_iter().rev() {
+                    let _ = gpu.destroy_sampler(h);
+                }
+                for h in rb.textures.into_iter().rev() {
+                    let _ = gpu.destroy_texture(h);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn tex(&mut self, res: Result<TextureHandle, GpuError>) -> Result<TextureHandle, GpuError> {
+        let h = res?;
+        self.textures.push(h);
+        Ok(h)
+    }
+
+    fn sampler(&mut self, res: Result<SamplerHandle, GpuError>) -> Result<SamplerHandle, GpuError> {
+        let h = res?;
+        self.samplers.push(h);
+        Ok(h)
+    }
+
+    fn buf(&mut self, res: Result<BufferHandle, GpuError>) -> Result<BufferHandle, GpuError> {
+        let h = res?;
+        self.buffers.push(h);
+        Ok(h)
+    }
+
+    fn bgl(
+        &mut self,
+        res: Result<BindGroupLayoutHandle, GpuError>,
+    ) -> Result<BindGroupLayoutHandle, GpuError> {
+        let h = res?;
+        self.bgls.push(h);
+        Ok(h)
+    }
+
+    fn bg(&mut self, res: Result<BindGroupHandle, GpuError>) -> Result<BindGroupHandle, GpuError> {
+        let h = res?;
+        self.bgs.push(h);
+        Ok(h)
+    }
+
+    fn shader(
+        &mut self,
+        res: Result<engine_gpu::ShaderHandle, GpuError>,
+    ) -> Result<engine_gpu::ShaderHandle, GpuError> {
+        let h = res?;
+        self.shaders.push(h);
+        Ok(h)
+    }
+
+    fn pipe(
+        &mut self,
+        res: Result<RenderPipelineHandle, GpuError>,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        let h = res?;
+        self.pipes.push(h);
+        Ok(h)
+    }
+}
+
 impl Water2dResources {
     fn new(
         gpu: &mut GpuDevice,
@@ -3136,125 +3295,127 @@ impl Water2dResources {
         height: u32,
         camera_bgl: BindGroupLayoutHandle,
     ) -> Result<Self, GpuError> {
-        let snapshot_tex = gpu.create_texture(&TextureDesc {
-            label: "water2d_world_snapshot".to_owned(),
-            width,
-            height,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
-            ..TextureDesc::default()
-        })?;
-        let linear_sampler = gpu.create_sampler(&SamplerDesc {
-            label: "water2d_linear".to_owned(),
-            min_filter: FilterMode::Linear,
-            mag_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
-            address_u: AddressMode::ClampToEdge,
-            address_v: AddressMode::ClampToEdge,
-            ..SamplerDesc::default()
-        })?;
-        let cap_bytes = u64::from(MAX_WATER_REGIONS_2D)
-            * u64::try_from(std::mem::size_of::<GpuWater2d>()).unwrap_or(96);
-        let inst_buf = gpu.create_buffer(&BufferDesc {
-            label: "water2d_instances".to_owned(),
-            size_bytes: cap_bytes,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
-        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-            label: "water2d_bgl".to_owned(),
-            entries: vec![
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Texture2d,
-                    array_count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Sampler,
-                    array_count: None,
-                },
-            ],
-        })?;
-        let bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "water2d_bg".to_owned(),
-            layout: bgl,
-            entries: vec![
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::Texture(snapshot_tex),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(linear_sampler),
-                },
-            ],
-        })?;
-        let shader = gpu.create_shader(&ShaderDesc {
-            label: "water2d_wgsl".to_owned(),
-            wgsl: WATER_2D_WGSL.to_owned(),
-        })?;
-        let inst_layout = VertexBufferLayout {
-            array_stride: u64::try_from(std::mem::size_of::<GpuWater2d>()).unwrap_or(96),
-            step_mode: VertexStepMode::Instance,
-            attributes: vec![
-                VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: VertexFormat::Float32x4,
-                },
-                VertexAttribute {
-                    offset: 16,
-                    shader_location: 1,
-                    format: VertexFormat::Float32x4,
-                },
-                VertexAttribute {
-                    offset: 32,
-                    shader_location: 2,
-                    format: VertexFormat::Float32x4,
-                },
-                VertexAttribute {
-                    offset: 48,
-                    shader_location: 3,
-                    format: VertexFormat::Float32x4,
-                },
-                VertexAttribute {
-                    offset: 64,
-                    shader_location: 4,
-                    format: VertexFormat::Float32x4,
-                },
-                VertexAttribute {
-                    offset: 80,
-                    shader_location: 5,
-                    format: VertexFormat::Float32x4,
-                },
-            ],
-        };
-        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "water2d_pipe".to_owned(),
-            shader,
-            vertex_entry: "vs_main".to_owned(),
-            fragment_entry: Some("fs_main".to_owned()),
-            bind_group_layouts: vec![camera_bgl, bgl],
-            vertex_buffers: vec![inst_layout],
-            color_targets: vec![ColorTargetState {
+        ResourceInitRollback2d::run(gpu, |gpu, rb| {
+            let snapshot_tex = rb.tex(gpu.create_texture(&TextureDesc {
+                label: "water2d_world_snapshot".to_owned(),
+                width,
+                height,
                 format: TextureFormat::Rgba8Unorm,
-                blend: BlendMode::Opaque,
-            }],
-            depth: None,
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        })?;
-        Ok(Self {
-            snapshot_tex,
-            linear_sampler,
-            inst_buf,
-            bgl,
-            bg,
-            shader,
-            pipe,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            }))?;
+            let linear_sampler = rb.sampler(gpu.create_sampler(&SamplerDesc {
+                label: "water2d_linear".to_owned(),
+                min_filter: FilterMode::Linear,
+                mag_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Nearest,
+                address_u: AddressMode::ClampToEdge,
+                address_v: AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            }))?;
+            let cap_bytes = u64::from(MAX_WATER_REGIONS_2D)
+                * u64::try_from(std::mem::size_of::<GpuWater2d>()).unwrap_or(96);
+            let inst_buf = rb.buf(gpu.create_buffer(&BufferDesc {
+                label: "water2d_instances".to_owned(),
+                size_bytes: cap_bytes,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            }))?;
+            let bgl = rb.bgl(gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "water2d_bgl".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                ],
+            }))?;
+            let bg = rb.bg(gpu.create_bind_group(&BindGroupDesc {
+                label: "water2d_bg".to_owned(),
+                layout: bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(snapshot_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                ],
+            }))?;
+            let shader = rb.shader(gpu.create_shader(&ShaderDesc {
+                label: "water2d_wgsl".to_owned(),
+                wgsl: WATER_2D_WGSL.to_owned(),
+            }))?;
+            let inst_layout = VertexBufferLayout {
+                array_stride: u64::try_from(std::mem::size_of::<GpuWater2d>()).unwrap_or(96),
+                step_mode: VertexStepMode::Instance,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 16,
+                        shader_location: 1,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 32,
+                        shader_location: 2,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 48,
+                        shader_location: 3,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 64,
+                        shader_location: 4,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 80,
+                        shader_location: 5,
+                        format: VertexFormat::Float32x4,
+                    },
+                ],
+            };
+            let pipe = rb.pipe(gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "water2d_pipe".to_owned(),
+                shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![camera_bgl, bgl],
+                vertex_buffers: vec![inst_layout],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            }))?;
+            Ok(Self {
+                snapshot_tex,
+                linear_sampler,
+                inst_buf,
+                bgl,
+                bg,
+                shader,
+                pipe,
+            })
         })
     }
 
@@ -3267,7 +3428,7 @@ impl Water2dResources {
             usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
             ..TextureDesc::default()
         })?;
-        let new_bg = gpu.create_bind_group(&BindGroupDesc {
+        let new_bg = match gpu.create_bind_group(&BindGroupDesc {
             label: "water2d_bg".to_owned(),
             layout: self.bgl,
             entries: vec![
@@ -3280,7 +3441,13 @@ impl Water2dResources {
                     resource: BindingResource::Sampler(self.linear_sampler),
                 },
             ],
-        })?;
+        }) {
+            Ok(bg) => bg,
+            Err(err) => {
+                let _ = gpu.destroy_texture(new_snap);
+                return Err(err);
+            }
+        };
         let old_bg = std::mem::replace(&mut self.bg, new_bg);
         let old_snap = std::mem::replace(&mut self.snapshot_tex, new_snap);
         gpu.destroy_bind_group(old_bg)?;
@@ -3317,115 +3484,117 @@ impl Distortion2dResources {
         height: u32,
         camera_bgl: BindGroupLayoutHandle,
     ) -> Result<Self, GpuError> {
-        let snapshot_tex = gpu.create_texture(&TextureDesc {
-            label: "distortion2d_world_snapshot".to_owned(),
-            width,
-            height,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
-            ..TextureDesc::default()
-        })?;
-        let linear_sampler = gpu.create_sampler(&SamplerDesc {
-            label: "distortion2d_linear".to_owned(),
-            min_filter: FilterMode::Linear,
-            mag_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
-            address_u: AddressMode::ClampToEdge,
-            address_v: AddressMode::ClampToEdge,
-            ..SamplerDesc::default()
-        })?;
-        let cap_bytes = u64::from(MAX_DISTORTIONS_2D)
-            * u64::try_from(std::mem::size_of::<GpuDistortion2d>()).unwrap_or(64);
-        let inst_buf = gpu.create_buffer(&BufferDesc {
-            label: "distortion2d_instances".to_owned(),
-            size_bytes: cap_bytes,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
-        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-            label: "distortion2d_bgl".to_owned(),
-            entries: vec![
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Texture2d,
-                    array_count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Sampler,
-                    array_count: None,
-                },
-            ],
-        })?;
-        let bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "distortion2d_bg".to_owned(),
-            layout: bgl,
-            entries: vec![
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::Texture(snapshot_tex),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(linear_sampler),
-                },
-            ],
-        })?;
-        let shader = gpu.create_shader(&ShaderDesc {
-            label: "distortion2d_wgsl".to_owned(),
-            wgsl: DISTORTION_2D_WGSL.to_owned(),
-        })?;
-        let inst_layout = VertexBufferLayout {
-            array_stride: u64::try_from(std::mem::size_of::<GpuDistortion2d>()).unwrap_or(64),
-            step_mode: VertexStepMode::Instance,
-            attributes: vec![
-                VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: VertexFormat::Float32x4,
-                },
-                VertexAttribute {
-                    offset: 16,
-                    shader_location: 1,
-                    format: VertexFormat::Float32x4,
-                },
-                VertexAttribute {
-                    offset: 32,
-                    shader_location: 2,
-                    format: VertexFormat::Float32x4,
-                },
-                VertexAttribute {
-                    offset: 48,
-                    shader_location: 3,
-                    format: VertexFormat::Float32x4,
-                },
-            ],
-        };
-        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "distortion2d_pipe".to_owned(),
-            shader,
-            vertex_entry: "vs_main".to_owned(),
-            fragment_entry: Some("fs_main".to_owned()),
-            bind_group_layouts: vec![camera_bgl, bgl],
-            vertex_buffers: vec![inst_layout],
-            color_targets: vec![ColorTargetState {
+        ResourceInitRollback2d::run(gpu, |gpu, rb| {
+            let snapshot_tex = rb.tex(gpu.create_texture(&TextureDesc {
+                label: "distortion2d_world_snapshot".to_owned(),
+                width,
+                height,
                 format: TextureFormat::Rgba8Unorm,
-                blend: BlendMode::AlphaBlend,
-            }],
-            depth: None,
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        })?;
-        Ok(Self {
-            snapshot_tex,
-            linear_sampler,
-            inst_buf,
-            bgl,
-            bg,
-            shader,
-            pipe,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            }))?;
+            let linear_sampler = rb.sampler(gpu.create_sampler(&SamplerDesc {
+                label: "distortion2d_linear".to_owned(),
+                min_filter: FilterMode::Linear,
+                mag_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Nearest,
+                address_u: AddressMode::ClampToEdge,
+                address_v: AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            }))?;
+            let cap_bytes = u64::from(MAX_DISTORTIONS_2D)
+                * u64::try_from(std::mem::size_of::<GpuDistortion2d>()).unwrap_or(64);
+            let inst_buf = rb.buf(gpu.create_buffer(&BufferDesc {
+                label: "distortion2d_instances".to_owned(),
+                size_bytes: cap_bytes,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            }))?;
+            let bgl = rb.bgl(gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "distortion2d_bgl".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                ],
+            }))?;
+            let bg = rb.bg(gpu.create_bind_group(&BindGroupDesc {
+                label: "distortion2d_bg".to_owned(),
+                layout: bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(snapshot_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                ],
+            }))?;
+            let shader = rb.shader(gpu.create_shader(&ShaderDesc {
+                label: "distortion2d_wgsl".to_owned(),
+                wgsl: DISTORTION_2D_WGSL.to_owned(),
+            }))?;
+            let inst_layout = VertexBufferLayout {
+                array_stride: u64::try_from(std::mem::size_of::<GpuDistortion2d>()).unwrap_or(64),
+                step_mode: VertexStepMode::Instance,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 16,
+                        shader_location: 1,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 32,
+                        shader_location: 2,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 48,
+                        shader_location: 3,
+                        format: VertexFormat::Float32x4,
+                    },
+                ],
+            };
+            let pipe = rb.pipe(gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "distortion2d_pipe".to_owned(),
+                shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![camera_bgl, bgl],
+                vertex_buffers: vec![inst_layout],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::AlphaBlend,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            }))?;
+            Ok(Self {
+                snapshot_tex,
+                linear_sampler,
+                inst_buf,
+                bgl,
+                bg,
+                shader,
+                pipe,
+            })
         })
     }
 
@@ -3438,7 +3607,7 @@ impl Distortion2dResources {
             usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
             ..TextureDesc::default()
         })?;
-        let new_bg = gpu.create_bind_group(&BindGroupDesc {
+        let new_bg = match gpu.create_bind_group(&BindGroupDesc {
             label: "distortion2d_bg".to_owned(),
             layout: self.bgl,
             entries: vec![
@@ -3451,7 +3620,13 @@ impl Distortion2dResources {
                     resource: BindingResource::Sampler(self.linear_sampler),
                 },
             ],
-        })?;
+        }) {
+            Ok(bg) => bg,
+            Err(err) => {
+                let _ = gpu.destroy_texture(new_snap);
+                return Err(err);
+            }
+        };
         let old_bg = std::mem::replace(&mut self.bg, new_bg);
         let old_snap = std::mem::replace(&mut self.snapshot_tex, new_snap);
         gpu.destroy_bind_group(old_bg)?;
@@ -3486,124 +3661,127 @@ struct Mesh2dResources {
 
 impl Mesh2dResources {
     fn new(gpu: &mut GpuDevice, camera_bgl: BindGroupLayoutHandle) -> Result<Self, GpuError> {
-        let white_tex = gpu.create_texture(&TextureDesc {
-            label: "mesh2d_white_fallback".to_owned(),
-            width: 1,
-            height: 1,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ..TextureDesc::default()
-        })?;
-        gpu.write_texture_2d(white_tex, &[255, 255, 255, 255])?;
-        let linear_sampler = gpu.create_sampler(&SamplerDesc {
-            label: "mesh2d_linear".to_owned(),
-            min_filter: FilterMode::Linear,
-            mag_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
-            address_u: AddressMode::Repeat,
-            address_v: AddressMode::ClampToEdge,
-            ..SamplerDesc::default()
-        })?;
-        let vtx_bytes = u64::from(MAX_MESH_VERTICES_2D)
-            * u64::try_from(std::mem::size_of::<Vertex2d>()).unwrap_or(32);
-        let idx_bytes = u64::from(MAX_MESH_INDICES_2D) * 4;
-        let vtx_buf = gpu.create_buffer(&BufferDesc {
-            label: "mesh2d_vertices".to_owned(),
-            size_bytes: vtx_bytes,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
-        let idx_buf = gpu.create_buffer(&BufferDesc {
-            label: "mesh2d_indices".to_owned(),
-            size_bytes: idx_bytes,
-            usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
-        })?;
-        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-            label: "mesh2d_tex_bgl".to_owned(),
-            entries: vec![
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Texture2d,
-                    array_count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Sampler,
-                    array_count: None,
-                },
-            ],
-        })?;
-        let white_bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "mesh2d_white_bg".to_owned(),
-            layout: bgl,
-            entries: vec![
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::Texture(white_tex),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(linear_sampler),
-                },
-            ],
-        })?;
-        let shader = gpu.create_shader(&ShaderDesc {
-            label: "mesh2d_wgsl".to_owned(),
-            wgsl: MESH_2D_WGSL.to_owned(),
-        })?;
-        let vtx_layout = VertexBufferLayout {
-            array_stride: u64::try_from(std::mem::size_of::<Vertex2d>()).unwrap_or(32),
-            step_mode: VertexStepMode::Vertex,
-            attributes: vec![
-                VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: VertexFormat::Float32x2,
-                },
-                VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: VertexFormat::Float32x2,
-                },
-                VertexAttribute {
-                    offset: 16,
-                    shader_location: 2,
-                    format: VertexFormat::Float32x4,
-                },
-            ],
-        };
-        let make_pipe = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
-            gpu.create_render_pipeline(&RenderPipelineDesc {
-                label: label.to_owned(),
+        ResourceInitRollback2d::run(gpu, |gpu, rb| {
+            let white_tex = rb.tex(gpu.create_texture(&TextureDesc {
+                label: "mesh2d_white_fallback".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            }))?;
+            gpu.write_texture_2d(white_tex, &[255, 255, 255, 255])?;
+            let linear_sampler = rb.sampler(gpu.create_sampler(&SamplerDesc {
+                label: "mesh2d_linear".to_owned(),
+                min_filter: FilterMode::Linear,
+                mag_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Nearest,
+                address_u: AddressMode::Repeat,
+                address_v: AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            }))?;
+            let vtx_bytes = u64::from(MAX_MESH_VERTICES_2D)
+                * u64::try_from(std::mem::size_of::<Vertex2d>()).unwrap_or(32);
+            let idx_bytes = u64::from(MAX_MESH_INDICES_2D) * 4;
+            let vtx_buf = rb.buf(gpu.create_buffer(&BufferDesc {
+                label: "mesh2d_vertices".to_owned(),
+                size_bytes: vtx_bytes,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            }))?;
+            let idx_buf = rb.buf(gpu.create_buffer(&BufferDesc {
+                label: "mesh2d_indices".to_owned(),
+                size_bytes: idx_bytes,
+                usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
+            }))?;
+            let bgl = rb.bgl(gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "mesh2d_tex_bgl".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                ],
+            }))?;
+            let white_bg = rb.bg(gpu.create_bind_group(&BindGroupDesc {
+                label: "mesh2d_white_bg".to_owned(),
+                layout: bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(white_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                ],
+            }))?;
+            let shader = rb.shader(gpu.create_shader(&ShaderDesc {
+                label: "mesh2d_wgsl".to_owned(),
+                wgsl: MESH_2D_WGSL.to_owned(),
+            }))?;
+            let vtx_layout = VertexBufferLayout {
+                array_stride: u64::try_from(std::mem::size_of::<Vertex2d>()).unwrap_or(32),
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x2,
+                    },
+                    VertexAttribute {
+                        offset: 8,
+                        shader_location: 1,
+                        format: VertexFormat::Float32x2,
+                    },
+                    VertexAttribute {
+                        offset: 16,
+                        shader_location: 2,
+                        format: VertexFormat::Float32x4,
+                    },
+                ],
+            };
+            let make_pipe = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
+                gpu.create_render_pipeline(&RenderPipelineDesc {
+                    label: label.to_owned(),
+                    shader,
+                    vertex_entry: "vs_main".to_owned(),
+                    fragment_entry: Some("fs_main".to_owned()),
+                    bind_group_layouts: vec![camera_bgl, bgl],
+                    vertex_buffers: vec![vtx_layout.clone()],
+                    color_targets: vec![ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend,
+                    }],
+                    depth: None,
+                    topology: PrimitiveTopology::TriangleList,
+                    cull_mode: CullMode::None,
+                    sample_count: 1,
+                })
+            };
+            let pipe_alpha = rb.pipe(make_pipe(gpu, "mesh2d_alpha_pipe", BlendMode::AlphaBlend))?;
+            let pipe_additive =
+                rb.pipe(make_pipe(gpu, "mesh2d_additive_pipe", BlendMode::Additive))?;
+            Ok(Self {
+                white_tex,
+                linear_sampler,
+                vtx_buf,
+                idx_buf,
+                bgl,
+                white_bg,
+                slot_bgs: std::collections::BTreeMap::new(),
                 shader,
-                vertex_entry: "vs_main".to_owned(),
-                fragment_entry: Some("fs_main".to_owned()),
-                bind_group_layouts: vec![camera_bgl, bgl],
-                vertex_buffers: vec![vtx_layout.clone()],
-                color_targets: vec![ColorTargetState {
-                    format: TextureFormat::Rgba8Unorm,
-                    blend,
-                }],
-                depth: None,
-                topology: PrimitiveTopology::TriangleList,
-                cull_mode: CullMode::None,
-                sample_count: 1,
+                pipe_alpha,
+                pipe_additive,
             })
-        };
-        let pipe_alpha = make_pipe(gpu, "mesh2d_alpha_pipe", BlendMode::AlphaBlend)?;
-        let pipe_additive = make_pipe(gpu, "mesh2d_additive_pipe", BlendMode::Additive)?;
-        Ok(Self {
-            white_tex,
-            linear_sampler,
-            vtx_buf,
-            idx_buf,
-            bgl,
-            white_bg,
-            slot_bgs: std::collections::BTreeMap::new(),
-            shader,
-            pipe_alpha,
-            pipe_additive,
         })
     }
 
@@ -3682,166 +3860,169 @@ impl FogOfWar2dResources {
         height: u32,
         camera_bgl: BindGroupLayoutHandle,
     ) -> Result<Self, GpuError> {
-        let vis_mask_tex = gpu.create_texture(&TextureDesc {
-            label: "fow2d_visibility_mask".to_owned(),
-            width,
-            height,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
-            ..TextureDesc::default()
-        })?;
-        let snapshot_tex = gpu.create_texture(&TextureDesc {
-            label: "fow2d_world_snapshot".to_owned(),
-            width,
-            height,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
-            ..TextureDesc::default()
-        })?;
-        let explored_tex = gpu.create_texture(&TextureDesc {
-            label: "fow2d_explored_grid".to_owned(),
-            width: 1,
-            height: 1,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
-            ..TextureDesc::default()
-        })?;
-        gpu.write_texture_2d(explored_tex, &[0, 0, 0, 255])?;
-        let linear_sampler = gpu.create_sampler(&SamplerDesc {
-            label: "fow2d_linear".to_owned(),
-            min_filter: FilterMode::Linear,
-            mag_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
-            address_u: AddressMode::ClampToEdge,
-            address_v: AddressMode::ClampToEdge,
-            ..SamplerDesc::default()
-        })?;
-        let vtx_cap = u64::from(MAX_VISIBILITY_VERTICES_2D)
-            * u64::try_from(std::mem::size_of::<VisibilityVertex2d>()).unwrap_or(16);
-        let vtx_buf = gpu.create_buffer(&BufferDesc {
-            label: "fow2d_vis_vbo".to_owned(),
-            size_bytes: vtx_cap,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
-        let idx_cap = u64::from(MAX_VISIBILITY_INDICES_2D) * 4;
-        let idx_buf = gpu.create_buffer(&BufferDesc {
-            label: "fow2d_vis_ibo".to_owned(),
-            size_bytes: idx_cap,
-            usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
-        })?;
-        let fog_ubo = gpu.create_buffer_init(
-            "fow2d_ubo",
-            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-            bytemuck::bytes_of(&GpuFogOfWar2dUniform::default()),
-        )?;
-        let mask_shader = gpu.create_shader(&ShaderDesc {
-            label: "visibility_mask_2d_wgsl".to_owned(),
-            wgsl: VISIBILITY_MASK_2D_WGSL.to_owned(),
-        })?;
-        let vtx_layout = VertexBufferLayout {
-            array_stride: u64::try_from(std::mem::size_of::<VisibilityVertex2d>()).unwrap_or(16),
-            step_mode: VertexStepMode::Vertex,
-            attributes: vec![VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: VertexFormat::Float32x4,
-            }],
-        };
-        let mask_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "visibility_mask_2d_pipe".to_owned(),
-            shader: mask_shader,
-            vertex_entry: "vs_visibility_mask".to_owned(),
-            fragment_entry: Some("fs_visibility_mask".to_owned()),
-            bind_group_layouts: vec![camera_bgl],
-            vertex_buffers: vec![vtx_layout],
-            color_targets: vec![ColorTargetState {
+        ResourceInitRollback2d::run(gpu, |gpu, rb| {
+            let vis_mask_tex = rb.tex(gpu.create_texture(&TextureDesc {
+                label: "fow2d_visibility_mask".to_owned(),
+                width,
+                height,
                 format: TextureFormat::Rgba8Unorm,
-                blend: BlendMode::Additive,
-            }],
-            depth: None,
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        })?;
-        let comp_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-            label: "fow2d_comp_bgl".to_owned(),
-            entries: vec![
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Texture2d,
-                    array_count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Texture2d,
-                    array_count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Texture2d,
-                    array_count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::Sampler,
-                    array_count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::UniformBuffer,
-                    array_count: None,
-                },
-            ],
-        })?;
-        let comp_bg = Self::build_comp_bg(
-            gpu,
-            comp_bgl,
-            snapshot_tex,
-            vis_mask_tex,
-            explored_tex,
-            linear_sampler,
-            fog_ubo,
-        )?;
-        let comp_shader = gpu.create_shader(&ShaderDesc {
-            label: "fog_of_war_2d_wgsl".to_owned(),
-            wgsl: FOG_OF_WAR_2D_WGSL.to_owned(),
-        })?;
-        let comp_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "fog_of_war_2d_pipe".to_owned(),
-            shader: comp_shader,
-            vertex_entry: "vs_fog_of_war".to_owned(),
-            fragment_entry: Some("fs_fog_of_war".to_owned()),
-            bind_group_layouts: vec![camera_bgl, comp_bgl],
-            vertex_buffers: Vec::new(),
-            color_targets: vec![ColorTargetState {
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            }))?;
+            let snapshot_tex = rb.tex(gpu.create_texture(&TextureDesc {
+                label: "fow2d_world_snapshot".to_owned(),
+                width,
+                height,
                 format: TextureFormat::Rgba8Unorm,
-                blend: BlendMode::Opaque,
-            }],
-            depth: None,
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        })?;
-        Ok(Self {
-            vis_mask_tex,
-            snapshot_tex,
-            explored_tex,
-            explored_dim: [1, 1],
-            linear_sampler,
-            vtx_buf,
-            idx_buf,
-            fog_ubo,
-            mask_shader,
-            mask_pipe,
-            comp_bgl,
-            comp_bg,
-            comp_shader,
-            comp_pipe,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            }))?;
+            let explored_tex = rb.tex(gpu.create_texture(&TextureDesc {
+                label: "fow2d_explored_grid".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            }))?;
+            gpu.write_texture_2d(explored_tex, &[0, 0, 0, 255])?;
+            let linear_sampler = rb.sampler(gpu.create_sampler(&SamplerDesc {
+                label: "fow2d_linear".to_owned(),
+                min_filter: FilterMode::Linear,
+                mag_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Nearest,
+                address_u: AddressMode::ClampToEdge,
+                address_v: AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            }))?;
+            let vtx_cap = u64::from(MAX_VISIBILITY_VERTICES_2D)
+                * u64::try_from(std::mem::size_of::<VisibilityVertex2d>()).unwrap_or(16);
+            let vtx_buf = rb.buf(gpu.create_buffer(&BufferDesc {
+                label: "fow2d_vis_vbo".to_owned(),
+                size_bytes: vtx_cap,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            }))?;
+            let idx_cap = u64::from(MAX_VISIBILITY_INDICES_2D) * 4;
+            let idx_buf = rb.buf(gpu.create_buffer(&BufferDesc {
+                label: "fow2d_vis_ibo".to_owned(),
+                size_bytes: idx_cap,
+                usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
+            }))?;
+            let fog_ubo = rb.buf(gpu.create_buffer_init(
+                "fow2d_ubo",
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+                bytemuck::bytes_of(&GpuFogOfWar2dUniform::default()),
+            ))?;
+            let mask_shader = rb.shader(gpu.create_shader(&ShaderDesc {
+                label: "visibility_mask_2d_wgsl".to_owned(),
+                wgsl: VISIBILITY_MASK_2D_WGSL.to_owned(),
+            }))?;
+            let vtx_layout = VertexBufferLayout {
+                array_stride: u64::try_from(std::mem::size_of::<VisibilityVertex2d>())
+                    .unwrap_or(16),
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x4,
+                }],
+            };
+            let mask_pipe = rb.pipe(gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "visibility_mask_2d_pipe".to_owned(),
+                shader: mask_shader,
+                vertex_entry: "vs_visibility_mask".to_owned(),
+                fragment_entry: Some("fs_visibility_mask".to_owned()),
+                bind_group_layouts: vec![camera_bgl],
+                vertex_buffers: vec![vtx_layout],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Additive,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            }))?;
+            let comp_bgl = rb.bgl(gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "fow2d_comp_bgl".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                ],
+            }))?;
+            let comp_bg = rb.bg(Self::build_comp_bg(
+                gpu,
+                comp_bgl,
+                snapshot_tex,
+                vis_mask_tex,
+                explored_tex,
+                linear_sampler,
+                fog_ubo,
+            ))?;
+            let comp_shader = rb.shader(gpu.create_shader(&ShaderDesc {
+                label: "fog_of_war_2d_wgsl".to_owned(),
+                wgsl: FOG_OF_WAR_2D_WGSL.to_owned(),
+            }))?;
+            let comp_pipe = rb.pipe(gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "fog_of_war_2d_pipe".to_owned(),
+                shader: comp_shader,
+                vertex_entry: "vs_fog_of_war".to_owned(),
+                fragment_entry: Some("fs_fog_of_war".to_owned()),
+                bind_group_layouts: vec![camera_bgl, comp_bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            }))?;
+            Ok(Self {
+                vis_mask_tex,
+                snapshot_tex,
+                explored_tex,
+                explored_dim: [1, 1],
+                linear_sampler,
+                vtx_buf,
+                idx_buf,
+                fog_ubo,
+                mask_shader,
+                mask_pipe,
+                comp_bgl,
+                comp_bg,
+                comp_shader,
+                comp_pipe,
+            })
         })
     }
 
@@ -3904,7 +4085,7 @@ impl FogOfWar2dResources {
                 usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
                 ..TextureDesc::default()
             })?;
-            let new_bg = Self::build_comp_bg(
+            let new_bg = match Self::build_comp_bg(
                 gpu,
                 self.comp_bgl,
                 self.snapshot_tex,
@@ -3912,7 +4093,13 @@ impl FogOfWar2dResources {
                 new_tex,
                 self.linear_sampler,
                 self.fog_ubo,
-            )?;
+            ) {
+                Ok(bg) => bg,
+                Err(err) => {
+                    let _ = gpu.destroy_texture(new_tex);
+                    return Err(err);
+                }
+            };
             let old_bg = std::mem::replace(&mut self.comp_bg, new_bg);
             let old_tex = std::mem::replace(&mut self.explored_tex, new_tex);
             self.explored_dim = dim;
@@ -3932,15 +4119,21 @@ impl FogOfWar2dResources {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
             ..TextureDesc::default()
         })?;
-        let new_snap = gpu.create_texture(&TextureDesc {
+        let new_snap = match gpu.create_texture(&TextureDesc {
             label: "fow2d_world_snapshot".to_owned(),
             width: new_w,
             height: new_h,
             format: TextureFormat::Rgba8Unorm,
             usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
             ..TextureDesc::default()
-        })?;
-        let new_bg = Self::build_comp_bg(
+        }) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = gpu.destroy_texture(new_vis);
+                return Err(err);
+            }
+        };
+        let new_bg = match Self::build_comp_bg(
             gpu,
             self.comp_bgl,
             new_snap,
@@ -3948,7 +4141,14 @@ impl FogOfWar2dResources {
             self.explored_tex,
             self.linear_sampler,
             self.fog_ubo,
-        )?;
+        ) {
+            Ok(bg) => bg,
+            Err(err) => {
+                let _ = gpu.destroy_texture(new_snap);
+                let _ = gpu.destroy_texture(new_vis);
+                return Err(err);
+            }
+        };
         let old_bg = std::mem::replace(&mut self.comp_bg, new_bg);
         let old_snap = std::mem::replace(&mut self.snapshot_tex, new_snap);
         let old_vis = std::mem::replace(&mut self.vis_mask_tex, new_vis);
@@ -3986,58 +4186,60 @@ struct Weather2dResources {
 
 impl Weather2dResources {
     fn new(gpu: &mut GpuDevice, camera_bgl: BindGroupLayoutHandle) -> Result<Self, GpuError> {
-        let ubo = gpu.create_buffer_init(
-            "weather2d_ubo",
-            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-            bytemuck::bytes_of(&GpuWeather2dUniform::default()),
-        )?;
-        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-            label: "weather2d_bgl".to_owned(),
-            entries: vec![BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::FRAGMENT,
-                kind: BindingKind::UniformBuffer,
-                array_count: None,
-            }],
-        })?;
-        let bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "weather2d_bg".to_owned(),
-            layout: bgl,
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer {
-                    buffer: ubo,
-                    offset: 0,
-                    size: None,
-                },
-            }],
-        })?;
-        let shader = gpu.create_shader(&ShaderDesc {
-            label: "weather2d_wgsl".to_owned(),
-            wgsl: WEATHER_2D_WGSL.to_owned(),
-        })?;
-        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "weather2d_pipe".to_owned(),
-            shader,
-            vertex_entry: "vs_weather_2d".to_owned(),
-            fragment_entry: Some("fs_weather_2d".to_owned()),
-            bind_group_layouts: vec![camera_bgl, bgl],
-            vertex_buffers: Vec::new(),
-            color_targets: vec![ColorTargetState {
-                format: TextureFormat::Rgba8Unorm,
-                blend: BlendMode::PremultipliedAlpha,
-            }],
-            depth: None,
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        })?;
-        Ok(Self {
-            ubo,
-            bgl,
-            bg,
-            shader,
-            pipe,
+        ResourceInitRollback2d::run(gpu, |gpu, rb| {
+            let ubo = rb.buf(gpu.create_buffer_init(
+                "weather2d_ubo",
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+                bytemuck::bytes_of(&GpuWeather2dUniform::default()),
+            ))?;
+            let bgl = rb.bgl(gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "weather2d_bgl".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                }],
+            }))?;
+            let bg = rb.bg(gpu.create_bind_group(&BindGroupDesc {
+                label: "weather2d_bg".to_owned(),
+                layout: bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            }))?;
+            let shader = rb.shader(gpu.create_shader(&ShaderDesc {
+                label: "weather2d_wgsl".to_owned(),
+                wgsl: WEATHER_2D_WGSL.to_owned(),
+            }))?;
+            let pipe = rb.pipe(gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "weather2d_pipe".to_owned(),
+                shader,
+                vertex_entry: "vs_weather_2d".to_owned(),
+                fragment_entry: Some("fs_weather_2d".to_owned()),
+                bind_group_layouts: vec![camera_bgl, bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::PremultipliedAlpha,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            }))?;
+            Ok(Self {
+                ubo,
+                bgl,
+                bg,
+                shader,
+                pipe,
+            })
         })
     }
 
@@ -4187,48 +4389,62 @@ impl StencilMask2dResources {
         camera_bgl: BindGroupLayoutHandle,
         table_bgl: BindGroupLayoutHandle,
     ) -> Result<Self, GpuError> {
-        let stencil_tex = gpu.create_texture(&TextureDesc {
-            label: "renderer2d_stencil_mask".to_owned(),
-            width,
-            height,
-            format: TextureFormat::Depth24PlusStencil8,
-            usage: TextureUsage::RENDER_ATTACHMENT,
-            ..TextureDesc::default()
-        })?;
-        let inst_layout = sprite_instance_layout();
-        let make_passthrough = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
-            gpu.create_render_pipeline(&RenderPipelineDesc {
-                label: label.to_owned(),
-                shader: sprite_shader,
-                vertex_entry: "vs_main".to_owned(),
-                fragment_entry: Some("fs_main".to_owned()),
-                bind_group_layouts: vec![camera_bgl, table_bgl],
-                vertex_buffers: vec![inst_layout.clone()],
-                color_targets: vec![ColorTargetState {
-                    format: TextureFormat::Rgba8Unorm,
-                    blend,
-                }],
-                depth: Some(Self::stencil_depth_state()),
-                topology: PrimitiveTopology::TriangleList,
-                cull_mode: CullMode::None,
-                sample_count: 1,
+        ResourceInitRollback2d::run(gpu, |gpu, rb| {
+            let stencil_tex = rb.tex(gpu.create_texture(&TextureDesc {
+                label: "renderer2d_stencil_mask".to_owned(),
+                width,
+                height,
+                format: TextureFormat::Depth24PlusStencil8,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            }))?;
+            let inst_layout = sprite_instance_layout();
+            let make_passthrough = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
+                gpu.create_render_pipeline(&RenderPipelineDesc {
+                    label: label.to_owned(),
+                    shader: sprite_shader,
+                    vertex_entry: "vs_main".to_owned(),
+                    fragment_entry: Some("fs_main".to_owned()),
+                    bind_group_layouts: vec![camera_bgl, table_bgl],
+                    vertex_buffers: vec![inst_layout.clone()],
+                    color_targets: vec![ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend,
+                    }],
+                    depth: Some(Self::stencil_depth_state()),
+                    topology: PrimitiveTopology::TriangleList,
+                    cull_mode: CullMode::None,
+                    sample_count: 1,
+                })
+            };
+            let sprite_passthrough_pipes = [
+                rb.pipe(make_passthrough(
+                    gpu,
+                    "renderer2d_stencil_opaque",
+                    BlendMode::Opaque,
+                ))?,
+                rb.pipe(make_passthrough(
+                    gpu,
+                    "renderer2d_stencil_alpha",
+                    BlendMode::AlphaBlend,
+                ))?,
+                rb.pipe(make_passthrough(
+                    gpu,
+                    "renderer2d_stencil_additive",
+                    BlendMode::Additive,
+                ))?,
+            ];
+            Ok(Self {
+                stencil_tex,
+                mask_write_pipes: [None; 8],
+                sprite_passthrough_pipes,
+                sprite_test_pipes: [[None; 8]; 3],
+                normal_passthrough_pipe: None,
+                normal_test_pipes: [None; 8],
+                sdf_passthrough_pipes: None,
+                sdf_text_passthrough_pipe: None,
+                mesh2d_passthrough_pipes: None,
             })
-        };
-        let sprite_passthrough_pipes = [
-            make_passthrough(gpu, "renderer2d_stencil_opaque", BlendMode::Opaque)?,
-            make_passthrough(gpu, "renderer2d_stencil_alpha", BlendMode::AlphaBlend)?,
-            make_passthrough(gpu, "renderer2d_stencil_additive", BlendMode::Additive)?,
-        ];
-        Ok(Self {
-            stencil_tex,
-            mask_write_pipes: [None; 8],
-            sprite_passthrough_pipes,
-            sprite_test_pipes: [[None; 8]; 3],
-            normal_passthrough_pipe: None,
-            normal_test_pipes: [None; 8],
-            sdf_passthrough_pipes: None,
-            sdf_text_passthrough_pipe: None,
-            mesh2d_passthrough_pipes: None,
         })
     }
 
@@ -4423,14 +4639,19 @@ impl StencilMask2dResources {
                 sample_count: 1,
             })
         };
-        let pair = [
-            make(
-                gpu,
-                "renderer2d_sdf_stencil_alpha",
-                BlendMode::PremultipliedAlpha,
-            )?,
-            make(gpu, "renderer2d_sdf_stencil_additive", BlendMode::Additive)?,
-        ];
+        let p0 = make(
+            gpu,
+            "renderer2d_sdf_stencil_alpha",
+            BlendMode::PremultipliedAlpha,
+        )?;
+        let p1 = match make(gpu, "renderer2d_sdf_stencil_additive", BlendMode::Additive) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = gpu.destroy_render_pipeline(p0);
+                return Err(err);
+            }
+        };
+        let pair = [p0, p1];
         self.sdf_passthrough_pipes = Some(pair);
         Ok(pair)
     }
@@ -4525,10 +4746,15 @@ impl StencilMask2dResources {
                 sample_count: 1,
             })
         };
-        let pair = [
-            make(gpu, "mesh2d_stencil_alpha_pipe", BlendMode::AlphaBlend)?,
-            make(gpu, "mesh2d_stencil_additive_pipe", BlendMode::Additive)?,
-        ];
+        let p0 = make(gpu, "mesh2d_stencil_alpha_pipe", BlendMode::AlphaBlend)?;
+        let p1 = match make(gpu, "mesh2d_stencil_additive_pipe", BlendMode::Additive) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = gpu.destroy_render_pipeline(p0);
+                return Err(err);
+            }
+        };
+        let pair = [p0, p1];
         self.mesh2d_passthrough_pipes = Some(pair);
         Ok(pair)
     }
@@ -7438,6 +7664,37 @@ impl Renderer2d {
         ))
     }
 
+    /// Renders a 2D scene into this renderer's `(W * D + 2) × (H * D + 2)` sub-texel margin target
+    /// driven directly by an `ADR-0009` `1/256`-subpixel [`CameraPose`] (e.g. `rig.sample(alpha)`
+    /// or `rig.pose()`) for `logical_viewport_px` at `scene_density`, returning
+    /// `(scene_margin_tex, sub_texel_frac, stats)` ready for [`Self::composite_upscale_to_texture`]
+    /// or [`Self::present_composite_to_surface`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sub_texel_margin_with_pose(
+        &mut self,
+        gpu: &mut GpuDevice,
+        pose: &CameraPose,
+        logical_viewport_px: [u32; 2],
+        scene_density: u32,
+        masks: &[SpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, [f32; 2], FrameStats2d), GpuError> {
+        let cam = Camera2d::from_pose(pose, logical_viewport_px, true);
+        self.render_sub_texel_margin_with_density(
+            gpu,
+            &cam,
+            scene_density,
+            masks,
+            sprites,
+            indexed_sprites,
+            lighting_settings,
+            post_fx,
+        )
+    }
+
     /// Renders a 2D scene into this renderer's `(W + 2) × (H + 2)` sub-texel margin target (when
     /// `self.dimensions() == (camera.viewport_px[0] + 2, camera.viewport_px[1] + 2)`) using
     /// [`Camera2d::to_uniform_sub_texel_margin`], returning `(scene_margin_tex, sub_texel_frac, stats)`
@@ -8446,25 +8703,34 @@ impl Renderer2d {
                         rot_cos,
                         rot_sin,
                         shear_x: isprite.sway_shear_x,
-                        fx_flash: [
-                            fx.flash_color[0],
-                            fx.flash_color[1],
-                            fx.flash_color[2],
-                            fx.flash_amount.clamp(0.0, 1.0),
-                        ],
-                        fx_outline: fx.outline_color,
-                        fx_dissolve_color_desat: [
-                            fx.dissolve_edge_color[0],
-                            fx.dissolve_edge_color[1],
-                            fx.dissolve_edge_color[2],
-                            fx.desaturate.clamp(0.0, 1.0),
-                        ],
-                        fx_params: [
-                            fx.outline_width_px.max(0.0),
-                            fx.dissolve_amount.clamp(0.0, 1.0),
-                            fx.dissolve_edge_width.clamp(0.0, 0.5),
-                            fx.dissolve_scale.max(0.5),
-                        ],
+                        fx_flash: {
+                            let sfx = fx.sanitized();
+                            [
+                                sfx.flash_color[0],
+                                sfx.flash_color[1],
+                                sfx.flash_color[2],
+                                sfx.flash_amount,
+                            ]
+                        },
+                        fx_outline: fx.sanitized().outline_color,
+                        fx_dissolve_color_desat: {
+                            let sfx = fx.sanitized();
+                            [
+                                sfx.dissolve_edge_color[0],
+                                sfx.dissolve_edge_color[1],
+                                sfx.dissolve_edge_color[2],
+                                sfx.desaturate,
+                            ]
+                        },
+                        fx_params: {
+                            let sfx = fx.sanitized();
+                            [
+                                sfx.outline_width_px,
+                                sfx.dissolve_amount,
+                                sfx.dissolve_edge_width,
+                                sfx.dissolve_scale,
+                            ]
+                        },
                     });
                     let is_ui_unlit =
                         defer_ui_overlay && item_sort_key.outer_layer() >= RenderLayer2d::UI;
@@ -8542,7 +8808,7 @@ impl Renderer2d {
                     let (fv0, fv1) = if sprite.flip_y { (v1, v0) } else { (v0, v1) };
                     let (rot_sin, rot_cos) = sprite.rotation_rad.sin_cos();
                     let gpu_pos = sprite.packed_gpu_pos_px();
-                    let fx = sprite.fx;
+                    let fx = sprite.fx.sanitized();
                     instances.push(SpriteInstanceGpu {
                         pos_size: [gpu_pos[0], gpu_pos[1], sprite.size_px[0], sprite.size_px[1]],
                         uv_rect: [fu0, fv0, fu1, fv1],
@@ -8555,20 +8821,20 @@ impl Renderer2d {
                             fx.flash_color[0],
                             fx.flash_color[1],
                             fx.flash_color[2],
-                            fx.flash_amount.clamp(0.0, 1.0),
+                            fx.flash_amount,
                         ],
                         fx_outline: fx.outline_color,
                         fx_dissolve_color_desat: [
                             fx.dissolve_edge_color[0],
                             fx.dissolve_edge_color[1],
                             fx.dissolve_edge_color[2],
-                            fx.desaturate.clamp(0.0, 1.0),
+                            fx.desaturate,
                         ],
                         fx_params: [
-                            fx.outline_width_px.max(0.0),
-                            fx.dissolve_amount.clamp(0.0, 1.0),
-                            fx.dissolve_edge_width.clamp(0.0, 0.5),
-                            fx.dissolve_scale.max(0.5),
+                            fx.outline_width_px,
+                            fx.dissolve_amount,
+                            fx.dissolve_edge_width,
+                            fx.dissolve_scale,
                         ],
                     });
                     let is_ui_unlit =
@@ -10193,7 +10459,7 @@ impl Renderer2d {
             let from_lit = output_tex == self.lit_color;
             if pfx.uses_bloom() {
                 let ext_u = GpuBloom2dUniform {
-                    params: [pfx.bloom_threshold.clamp(0.0, 0.99), 0.22, 0.0, 0.0],
+                    params: [pfx.sanitized().bloom_threshold, 0.22, 0.0, 0.0],
                 };
                 gpu.write_buffer(self.postfx.extract_ubo, 0, bytemuck::bytes_of(&ext_u))?;
                 let ext_bg = if from_lit {

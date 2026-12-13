@@ -154,14 +154,79 @@ impl Decal3d {
         color: [f32; 4],
         emissive: [f32; 3],
     ) -> Self {
-        let r = radius.max(0.05);
+        let clean_pos = [
+            if position_world[0].is_finite() {
+                position_world[0]
+            } else {
+                0.0
+            },
+            if position_world[1].is_finite() {
+                position_world[1]
+            } else {
+                0.0
+            },
+            if position_world[2].is_finite() {
+                position_world[2]
+            } else {
+                0.0
+            },
+        ];
+        let r = if radius.is_finite() {
+            radius.clamp(0.05, 1_000.0)
+        } else {
+            0.5
+        };
+        let dh = if depth_half.is_finite() {
+            depth_half.clamp(0.05, 1_000.0)
+        } else {
+            0.5
+        };
+        let clean_c = [
+            if color[0].is_finite() {
+                color[0].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+            if color[1].is_finite() {
+                color[1].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+            if color[2].is_finite() {
+                color[2].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+            if color[3].is_finite() {
+                color[3].clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        ];
+        let clean_e = [
+            if emissive[0].is_finite() {
+                emissive[0].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+            if emissive[1].is_finite() {
+                emissive[1].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+            if emissive[2].is_finite() {
+                emissive[2].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+        ];
         Self {
-            position_world,
-            half_extents: [r, depth_half.max(0.05), r],
-            color,
-            emissive,
+            position_world: clean_pos,
+            half_extents: [r, dh, r],
+            color: clean_c,
+            emissive: clean_e,
             shape: DecalShape3d::Ring,
-            blend: if emissive[0] + emissive[1] + emissive[2] > 0.01 {
+            blend: if clean_e[0] + clean_e[1] + clean_e[2] > 0.01 {
                 DecalBlend3d::Additive
             } else {
                 DecalBlend3d::Alpha
@@ -175,11 +240,42 @@ impl Decal3d {
     /// Convenience constructor for an alpha-blended charred impact scorch decal on ground/terrain.
     #[must_use]
     pub fn scorch(position_world: [f64; 3], radius: f32, depth_half: f32, opacity: f32) -> Self {
-        let r = radius.max(0.05);
+        let clean_pos = [
+            if position_world[0].is_finite() {
+                position_world[0]
+            } else {
+                0.0
+            },
+            if position_world[1].is_finite() {
+                position_world[1]
+            } else {
+                0.0
+            },
+            if position_world[2].is_finite() {
+                position_world[2]
+            } else {
+                0.0
+            },
+        ];
+        let r = if radius.is_finite() {
+            radius.clamp(0.05, 1_000.0)
+        } else {
+            0.5
+        };
+        let dh = if depth_half.is_finite() {
+            depth_half.clamp(0.05, 1_000.0)
+        } else {
+            0.5
+        };
+        let op = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.85
+        };
         Self {
-            position_world,
-            half_extents: [r, depth_half.max(0.05), r],
-            color: [0.04, 0.035, 0.03, opacity.clamp(0.0, 1.0)],
+            position_world: clean_pos,
+            half_extents: [r, dh, r],
+            color: [0.04, 0.035, 0.03, op],
             emissive: [0.0, 0.0, 0.0],
             shape: DecalShape3d::ScorchBurst,
             blend: DecalBlend3d::Alpha,
@@ -199,28 +295,84 @@ impl Decal3d {
         shape: DecalShape3d,
         color: [f32; 4],
     ) -> Self {
+        let clean_pos = [
+            if position_world[0].is_finite() {
+                position_world[0]
+            } else {
+                0.0
+            },
+            if position_world[1].is_finite() {
+                position_world[1]
+            } else {
+                0.0
+            },
+            if position_world[2].is_finite() {
+                position_world[2]
+            } else {
+                0.0
+            },
+        ];
         let n = if surface_normal.iter().all(|v| v.is_finite()) {
-            Vec3::from_array(surface_normal).normalize_or(Vec3::Y)
+            let nx = f64::from(surface_normal[0]);
+            let ny = f64::from(surface_normal[1]);
+            let nz = f64::from(surface_normal[2]);
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if len > 1e-18 {
+                #[allow(clippy::cast_possible_truncation)]
+                Vec3::new((nx / len) as f32, (ny / len) as f32, (nz / len) as f32)
+            } else {
+                Vec3::Y
+            }
         } else {
             Vec3::Y
         };
         let align = Quat::from_rotation_arc(Vec3::Y, n);
+        #[allow(clippy::cast_possible_truncation)]
         let clean_yaw = if yaw_radians.is_finite() {
-            yaw_radians
+            f64::from(yaw_radians).rem_euclid(std::f64::consts::TAU) as f32
         } else {
             0.0
         };
         let spin = Quat::from_axis_angle(n, clean_yaw);
         let q = (spin * align).normalize();
+        let clean_ext = |v: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(0.02, 1_000.0)
+            } else {
+                0.5
+            }
+        };
+        let clean_c = [
+            if color[0].is_finite() {
+                color[0].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+            if color[1].is_finite() {
+                color[1].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+            if color[2].is_finite() {
+                color[2].clamp(0.0, 64.0)
+            } else {
+                0.0
+            },
+            if color[3].is_finite() {
+                color[3].clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        ];
         Self {
-            position_world,
+            position_world: clean_pos,
             rotation: q.to_array(),
             half_extents: [
-                half_extents[0].max(0.02),
-                half_extents[1].max(0.02),
-                half_extents[2].max(0.02),
+                clean_ext(half_extents[0]),
+                clean_ext(half_extents[1]),
+                clean_ext(half_extents[2]),
             ],
-            color,
+            color: clean_c,
             shape,
             ..Self::default()
         }
@@ -313,7 +465,21 @@ impl Decal3d {
             Mat4::IDENTITY
         };
         let axis_world = self.unit_rotation() * Vec3::Y;
-        let axis_view = view.transform_vector3(axis_world).normalize_or(Vec3::Y);
+        let raw_av = view.transform_vector3(axis_world);
+        let axis_view = if raw_av.is_finite() {
+            let ax = f64::from(raw_av.x);
+            let ay = f64::from(raw_av.y);
+            let az = f64::from(raw_av.z);
+            let len = (ax * ax + ay * ay + az * az).sqrt();
+            if len > 1e-18 {
+                #[allow(clippy::cast_possible_truncation)]
+                Vec3::new((ax / len) as f32, (ay / len) as f32, (az / len) as f32)
+            } else {
+                Vec3::Y
+            }
+        } else {
+            Vec3::Y
+        };
         DecalGpu3d {
             model: model.to_cols_array_2d(),
             inv_mv: inv_mv.to_cols_array_2d(),
@@ -391,33 +557,53 @@ impl DecalBatch3d {
                 *h = h.wrapping_mul(0x0100_0000_01b3);
             }
         };
+        let mix_f64 = |h: &mut u64, v: f64| {
+            let bits = if v == 0.0 {
+                0.0_f64.to_bits()
+            } else if v.is_nan() {
+                0x7ff8_0000_0000_0000_u64
+            } else {
+                v.to_bits()
+            };
+            mix(h, &bits.to_le_bytes());
+        };
+        let mix_f32 = |h: &mut u64, v: f32| {
+            let bits = if v == 0.0 {
+                0.0_f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000_u32
+            } else {
+                v.to_bits()
+            };
+            mix(h, &bits.to_le_bytes());
+        };
         let count = u64::try_from(self.decals.len()).unwrap_or(0);
         mix(&mut h, &count.to_le_bytes());
         for d in &self.decals {
             for v in d.position_world {
-                mix(&mut h, &v.to_bits().to_le_bytes());
+                mix_f64(&mut h, v);
             }
             for v in d.rotation {
-                mix(&mut h, &v.to_bits().to_le_bytes());
+                mix_f32(&mut h, v);
             }
             for v in d.half_extents {
-                mix(&mut h, &v.to_bits().to_le_bytes());
+                mix_f32(&mut h, v);
             }
             for v in d.color {
-                mix(&mut h, &v.to_bits().to_le_bytes());
+                mix_f32(&mut h, v);
             }
             for v in d.emissive {
-                mix(&mut h, &v.to_bits().to_le_bytes());
+                mix_f32(&mut h, v);
             }
             mix(
                 &mut h,
                 &[d.shape.digest_u8(), d.blend.digest_u8(), u8::from(d.unlit)],
             );
             mix(&mut h, &d.textures.index().to_le_bytes());
-            mix(&mut h, &d.normal_fade.to_bits().to_le_bytes());
-            mix(&mut h, &d.edge_softness.to_bits().to_le_bytes());
-            mix(&mut h, &d.ring_inner.to_bits().to_le_bytes());
-            mix(&mut h, &d.uv_scale.to_bits().to_le_bytes());
+            mix_f32(&mut h, d.normal_fade);
+            mix_f32(&mut h, d.edge_softness);
+            mix_f32(&mut h, d.ring_inner);
+            mix_f32(&mut h, d.uv_scale);
             mix(&mut h, &d.sort_order.to_le_bytes());
         }
         h

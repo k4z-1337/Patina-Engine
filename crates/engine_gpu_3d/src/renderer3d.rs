@@ -13206,23 +13206,46 @@ impl Renderer3d {
                 (0.0, 0.0, (-Vec3::Y + f_north).normalize_or(cam_fwd))
             }
         };
-        let atmo = scene.sky_atmosphere;
+        let atmo = scene.sky_atmosphere.sanitized();
         let atmo_sun = atmo.sun_direction();
+        let clean_rgb = |rgb: [f32; 3], fb: [f32; 3]| -> [f32; 3] {
+            [
+                if rgb[0].is_finite() {
+                    rgb[0].clamp(0.0, 16.0)
+                } else {
+                    fb[0]
+                },
+                if rgb[1].is_finite() {
+                    rgb[1].clamp(0.0, 16.0)
+                } else {
+                    fb[1]
+                },
+                if rgb[2].is_finite() {
+                    rgb[2].clamp(0.0, 16.0)
+                } else {
+                    fb[2]
+                },
+            ]
+        };
         let (eff_horizon, eff_zenith, eff_ground) = if atmo.enabled {
             (atmo.horizon_tint, atmo.zenith_tint, atmo.ground_color)
         } else {
-            (scene.sky_horizon, scene.sky_zenith, scene.ground_ambient)
+            (
+                clean_rgb(scene.sky_horizon, [0.55, 0.72, 0.90]),
+                clean_rgb(scene.sky_zenith, [0.16, 0.34, 0.68]),
+                clean_rgb(scene.ground_ambient, [0.10, 0.09, 0.08]),
+            )
+        };
+        let sun_int = if scene.sun.intensity.is_finite() {
+            scene.sun.intensity.clamp(0.0, 256.0)
+        } else {
+            0.0
         };
         let sky_u = SkyUniform3d {
             cam_right_tan_x: [cam_right.x, cam_right.y, cam_right.z, sky_tan_x],
             cam_up_tan_y: [cam_up.x, cam_up.y, cam_up.z, sky_tan_y],
             cam_forward_hdr_scale: [sky_fwd.x, sky_fwd.y, sky_fwd.z, self.hdr_encode_scale],
-            sun_dir_intensity: [
-                sun_dir.x,
-                sun_dir.y,
-                sun_dir.z,
-                scene.sun.intensity.max(0.0),
-            ],
+            sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, sun_int],
             sky_horizon: [eff_horizon[0], eff_horizon[1], eff_horizon[2], 0.0],
             sky_zenith: [eff_zenith[0], eff_zenith[1], eff_zenith[2], 0.0],
             ground_color: [eff_ground[0], eff_ground[1], eff_ground[2], 0.0],

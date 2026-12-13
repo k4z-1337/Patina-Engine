@@ -251,10 +251,37 @@ impl FoliageField3d {
             v
         };
 
-        let s_min = cfg.scale_range[0].max(0.1);
-        let s_max = cfg.scale_range[1].max(s_min);
-        let h_min = cfg.height_scale_range[0].max(0.1);
-        let h_max = cfg.height_scale_range[1].max(h_min);
+        let clean_scale = |v: f32, fb: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(0.1, 32.0)
+            } else {
+                fb
+            }
+        };
+        let s_min = clean_scale(cfg.scale_range[0], 0.85);
+        let s_max = clean_scale(cfg.scale_range[1], 1.35).max(s_min);
+        let h_min = clean_scale(cfg.height_scale_range[0], 0.80);
+        let h_max = clean_scale(cfg.height_scale_range[1], 1.45).max(h_min);
+        let clean_embed = if cfg.base_embed_y.is_finite() {
+            cfg.base_embed_y.clamp(-16.0, 16.0)
+        } else {
+            0.03
+        };
+        let clean_max_slope = if cfg.max_slope.is_finite() {
+            cfg.max_slope.clamp(0.0, 1.0)
+        } else {
+            0.48
+        };
+        let clean_min_h = if cfg.min_height_world.is_nan() {
+            f64::NEG_INFINITY
+        } else {
+            cfg.min_height_world
+        };
+        let clean_max_h = if cfg.max_height_world.is_nan() {
+            f64::INFINITY
+        } else {
+            cfg.max_height_world
+        };
         let max_attempts = cap.saturating_mul(6).max(cap);
 
         for _ in 0..max_attempts {
@@ -268,11 +295,11 @@ impl FoliageField3d {
             let Some(wy) = terrain.sample_height_world(wx, wz) else {
                 continue;
             };
-            if wy < cfg.min_height_world || wy > cfg.max_height_world {
+            if wy < clean_min_h || wy > clean_max_h {
                 continue;
-            }
+            };
             let slope = terrain.slope_at_world(wx, wz).unwrap_or(1.0);
-            if slope > cfg.max_slope {
+            if slope > clean_max_slope {
                 continue;
             }
             let yaw = next_f32(&mut rng) * std::f32::consts::TAU;
@@ -282,7 +309,7 @@ impl FoliageField3d {
             let warm = 0.92 + 0.16 * next_f32(&mut rng);
             let stiffness = 0.80 + 0.45 * next_f32(&mut rng);
             field.instances.push(FoliageInstance3d {
-                position_world: [wx, wy - cfg.base_embed_y, wz],
+                position_world: [wx, wy - clean_embed, wz],
                 yaw_radians: yaw,
                 scale,
                 height_scale,
@@ -293,14 +320,18 @@ impl FoliageField3d {
         field
     }
 
-    /// Normalized XZ wind direction vector.
+    /// Normalized XZ wind direction vector (`f64`-normalized so `[1e20, 0.0]` never overflows `f32`).
     #[must_use]
     pub fn normalized_wind_xz(&self) -> [f32; 2] {
         let x = self.wind_direction_xz[0];
         let z = self.wind_direction_xz[1];
-        let len = (x * x + z * z).sqrt();
-        if len > 1e-5 {
-            [x / len, z / len]
+        if !x.is_finite() || !z.is_finite() {
+            return [1.0, 0.0];
+        }
+        let len = f64::from(x).hypot(f64::from(z));
+        if len > 1e-12 {
+            #[allow(clippy::cast_possible_truncation)]
+            [(f64::from(x) / len) as f32, (f64::from(z) / len) as f32]
         } else {
             [1.0, 0.0]
         }
@@ -315,50 +346,76 @@ impl FoliageField3d {
         shadows_enabled: bool,
         fog_height_base_world: f64,
     ) -> FoliageUniform3d {
+        let clean = |v: f32, lo: f32, hi: f32, fb: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
         let [wdx, wdz] = self.normalized_wind_xz();
-        let (trample_rel, trample_rad) = if let Some(tp) = self.trample_world {
+        let (trample_rel, trample_rad) = if let Some(tp) = self.trample_world
+            && tp.iter().all(|v| v.is_finite())
+        {
             let rel = camera.relative_position(tp);
-            ([rel.x, rel.y, rel.z], self.trample_radius.max(0.0))
+            (
+                [rel.x, rel.y, rel.z],
+                clean(self.trample_radius, 0.0, 1_000.0, 0.0),
+            )
         } else {
             ([0.0, -10_000.0, 0.0], 0.0)
         };
-        let cam_y_minus_fog =
-            f64_to_f32_camera_rel(camera.position_world[1] - fog_height_base_world);
-        let max_d = if self.max_draw_distance > 0.0 {
-            self.max_draw_distance
+        let cam_y = if camera.position_world[1].is_finite() {
+            camera.position_world[1]
+        } else {
+            0.0
+        };
+        let fog_base = if fog_height_base_world.is_finite() {
+            fog_height_base_world
+        } else {
+            0.0
+        };
+        let cam_y_minus_fog = f64_to_f32_camera_rel(cam_y - fog_base);
+        let max_d = if self.max_draw_distance.is_finite() && self.max_draw_distance > 0.0 {
+            self.max_draw_distance.min(100_000.0)
         } else {
             10_000.0
         };
+        let clean_time = if self.time_secs.is_finite() {
+            f64::from(self.time_secs)
+        } else {
+            0.0
+        };
+        let clean_speed = f64::from(clean(self.wind_speed, -64.0, 64.0, 2.4));
+        #[allow(clippy::cast_possible_truncation)]
+        let wind_phase_time =
+            (clean_time * clean_speed).rem_euclid(std::f64::consts::TAU * 1024.0) as f32;
         FoliageUniform3d {
             wind_dir_strength_time: [
                 wdx,
                 wdz,
-                self.wind_strength.max(0.0),
-                self.time_secs * self.wind_speed,
+                clean(self.wind_strength, 0.0, 16.0, 0.32),
+                wind_phase_time,
             ],
             wind_freq_gust_cel_sub: [
-                self.wind_frequency.max(0.01),
-                self.gust_strength.clamp(0.0, 1.5),
+                clean(self.wind_frequency, 0.01, 64.0, 0.65),
+                clean(self.gust_strength, 0.0, 1.5, 0.45),
                 if self.stylized_cel { 1.0 } else { 0.0 },
-                self.subsurface_strength.clamp(0.0, 3.0),
+                clean(self.subsurface_strength, 0.0, 3.0, 0.65),
             ],
             trample_rel_radius: [trample_rel[0], trample_rel[1], trample_rel[2], trample_rad],
             trample_hdr_shadow_fog: [
-                self.trample_strength.clamp(0.0, 3.0),
-                hdr_encode_scale,
+                clean(self.trample_strength, 0.0, 3.0, 1.15),
+                clean(hdr_encode_scale, 1e-4, 64.0, 1.0),
                 if shadows_enabled { 1.0 } else { 0.0 },
                 cam_y_minus_fog,
             ],
             root_color_ao: [
-                self.root_color[0].max(0.0),
-                self.root_color[1].max(0.0),
-                self.root_color[2].max(0.0),
-                self.root_ao.clamp(0.0, 1.0),
+                clean(self.root_color[0], 0.0, 16.0, 0.06),
+                clean(self.root_color[1], 0.0, 16.0, 0.24),
+                clean(self.root_color[2], 0.0, 16.0, 0.07),
+                clean(self.root_ao, 0.0, 1.0, 0.42),
             ],
             tip_color_pad: [
-                self.tip_color[0].max(0.0),
-                self.tip_color[1].max(0.0),
-                self.tip_color[2].max(0.0),
+                clean(self.tip_color[0], 0.0, 16.0, 0.22),
+                clean(self.tip_color[1], 0.0, 16.0, 0.64),
+                clean(self.tip_color[2], 0.0, 16.0, 0.16),
                 0.0,
             ],
             dist_fade_pad: [max_d, max_d * 0.82, 0.0, 0.0],
@@ -373,24 +430,71 @@ impl FoliageField3d {
         inst: &FoliageInstance3d,
         camera: &Camera3d,
     ) -> FoliageInstanceGpu3d {
-        let rel: Vec3 = camera.relative_position(inst.position_world);
+        let clean = |v: f32, lo: f32, hi: f32, fb: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        let safe_pos = [
+            if inst.position_world[0].is_finite() {
+                inst.position_world[0]
+            } else {
+                0.0
+            },
+            if inst.position_world[1].is_finite() {
+                inst.position_world[1]
+            } else {
+                0.0
+            },
+            if inst.position_world[2].is_finite() {
+                inst.position_world[2]
+            } else {
+                0.0
+            },
+        ];
+        let safe_orig = [
+            if self.origin_world[0].is_finite() {
+                self.origin_world[0]
+            } else {
+                0.0
+            },
+            if self.origin_world[2].is_finite() {
+                self.origin_world[2]
+            } else {
+                0.0
+            },
+        ];
+        let rel: Vec3 = camera.relative_position(safe_pos);
         let [wdx, wdz] = self.normalized_wind_xz();
-        let dx_f64 = inst.position_world[0] - self.origin_world[0];
-        let dz_f64 = inst.position_world[2] - self.origin_world[2];
+        let dx_f64 = safe_pos[0] - safe_orig[0];
+        let dz_f64 = safe_pos[2] - safe_orig[1];
         let proj = dx_f64 * f64::from(wdx) + dz_f64 * f64::from(wdz);
-        let phase_f64 =
-            (proj * f64::from(self.wind_frequency.max(0.01))).rem_euclid(std::f64::consts::TAU);
+        let freq = f64::from(clean(self.wind_frequency, 0.01, 64.0, 0.65));
+        let phase_f64 = if proj.is_finite() {
+            (proj * freq).rem_euclid(std::f64::consts::TAU)
+        } else {
+            0.0
+        };
         let wrapped_phase = f64_to_f32_camera_rel(phase_f64);
-        let (sin_y, cos_y) = inst.yaw_radians.sin_cos();
+        #[allow(clippy::cast_possible_truncation)]
+        let yaw = if inst.yaw_radians.is_finite() {
+            f64::from(inst.yaw_radians).rem_euclid(std::f64::consts::TAU) as f32
+        } else {
+            0.0
+        };
+        let (sin_y, cos_y) = yaw.sin_cos();
 
         FoliageInstanceGpu3d {
-            rel_pos_scale: [rel.x, rel.y, rel.z, inst.scale.max(0.05)],
-            rot_height_phase: [cos_y, sin_y, inst.height_scale.max(0.05), wrapped_phase],
+            rel_pos_scale: [rel.x, rel.y, rel.z, clean(inst.scale, 0.05, 64.0, 1.0)],
+            rot_height_phase: [
+                cos_y,
+                sin_y,
+                clean(inst.height_scale, 0.05, 64.0, 1.0),
+                wrapped_phase,
+            ],
             tint_stiffness: [
-                inst.tint[0].max(0.0),
-                inst.tint[1].max(0.0),
-                inst.tint[2].max(0.0),
-                inst.stiffness.max(0.25),
+                clean(inst.tint[0], 0.0, 16.0, 1.0),
+                clean(inst.tint[1], 0.0, 16.0, 1.0),
+                clean(inst.tint[2], 0.0, 16.0, 1.0),
+                clean(inst.stiffness, 0.25, 16.0, 1.0),
             ],
         }
     }
@@ -398,32 +502,68 @@ impl FoliageField3d {
     /// CPU mirror of the GPU wind + trample tip displacement for a tuft at normalized height `tip_t`.
     #[must_use]
     pub fn evaluate_wind_offset_cpu(&self, inst: &FoliageInstance3d, tip_t: f32) -> [f32; 3] {
-        let t = tip_t.clamp(0.0, 1.0);
+        let clean = |v: f32, lo: f32, hi: f32, fb: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        let t = clean(tip_t, 0.0, 1.0, 0.0);
         let [wdx, wdz] = self.normalized_wind_xz();
-        let dx_f64 = inst.position_world[0] - self.origin_world[0];
-        let dz_f64 = inst.position_world[2] - self.origin_world[2];
-        let phase_f64 = ((dx_f64 * f64::from(wdx) + dz_f64 * f64::from(wdz))
-            * f64::from(self.wind_frequency.max(0.01)))
-        .rem_euclid(std::f64::consts::TAU);
+        let px = if inst.position_world[0].is_finite() {
+            inst.position_world[0]
+        } else {
+            0.0
+        };
+        let pz = if inst.position_world[2].is_finite() {
+            inst.position_world[2]
+        } else {
+            0.0
+        };
+        let ox0 = if self.origin_world[0].is_finite() {
+            self.origin_world[0]
+        } else {
+            0.0
+        };
+        let oz0 = if self.origin_world[2].is_finite() {
+            self.origin_world[2]
+        } else {
+            0.0
+        };
+        let dx_f64 = px - ox0;
+        let dz_f64 = pz - oz0;
+        let freq = f64::from(clean(self.wind_frequency, 0.01, 64.0, 0.65));
+        let proj = dx_f64 * f64::from(wdx) + dz_f64 * f64::from(wdz);
+        let phase_f64 = if proj.is_finite() {
+            (proj * freq).rem_euclid(std::f64::consts::TAU)
+        } else {
+            0.0
+        };
         let phase = f64_to_f32_camera_rel(phase_f64);
-        let tw = self.time_secs * self.wind_speed;
-        let wave = (phase - tw).sin()
-            + self.gust_strength.clamp(0.0, 1.5) * (phase * 2.13 - tw * 1.73).sin() * 0.45;
-        let bend_w = (t * t) / inst.stiffness.max(0.25);
-        let disp = wave * self.wind_strength.max(0.0) * bend_w;
+        let clean_time = if self.time_secs.is_finite() {
+            f64::from(self.time_secs)
+        } else {
+            0.0
+        };
+        let clean_speed = f64::from(clean(self.wind_speed, -64.0, 64.0, 2.4));
+        #[allow(clippy::cast_possible_truncation)]
+        let tw = (clean_time * clean_speed).rem_euclid(std::f64::consts::TAU * 1024.0) as f32;
+        let gust = clean(self.gust_strength, 0.0, 1.5, 0.45);
+        let wave = (phase - tw).sin() + gust * (phase * 2.13 - tw * 1.73).sin() * 0.45;
+        let bend_w = (t * t) / clean(inst.stiffness, 0.25, 16.0, 1.0);
+        let disp = wave * clean(self.wind_strength, 0.0, 16.0, 0.32) * bend_w;
         let mut ox = wdx * disp;
         let mut oz = wdz * disp;
         let mut oy = -disp.abs() * 0.24;
 
+        let trample_r = clean(self.trample_radius, 0.0, 1_000.0, 0.0);
         if let Some(tp) = self.trample_world
-            && self.trample_radius > 0.01
+            && tp.iter().all(|v| v.is_finite())
+            && trample_r > 0.01
         {
-            let rx = f64_to_f32_camera_rel(inst.position_world[0] - tp[0]);
-            let rz = f64_to_f32_camera_rel(inst.position_world[2] - tp[2]);
+            let rx = f64_to_f32_camera_rel(px - tp[0]);
+            let rz = f64_to_f32_camera_rel(pz - tp[2]);
             let d = (rx * rx + rz * rz).sqrt();
-            if d < self.trample_radius {
-                let fall = 1.0 - d / self.trample_radius;
-                let push = fall * fall * self.trample_strength.clamp(0.0, 3.0) * t;
+            if d < trample_r {
+                let fall = 1.0 - d / trample_r;
+                let push = fall * fall * clean(self.trample_strength, 0.0, 3.0, 1.15) * t;
                 let (nx, nz) = if d > 1e-4 {
                     (rx / d, rz / d)
                 } else {
@@ -437,7 +577,7 @@ impl FoliageField3d {
         [ox, oy, oz]
     }
 
-    /// Deterministic cross-width `u64` FNV-1a state digest of field parameters and instance count.
+    /// Deterministic cross-width `u64` FNV-1a state digest of all field parameters and instances.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -447,8 +587,45 @@ impl FoliageField3d {
                 *state = state.wrapping_mul(0x0100_0000_01b3);
             }
         };
+        let mix_f32 = |state: &mut u64, v: f32| {
+            let bits = if v == 0.0 {
+                0.0_f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000_u32
+            } else {
+                v.to_bits()
+            };
+            mix(state, &bits.to_le_bytes());
+        };
+        let mix_f64 = |state: &mut u64, v: f64| {
+            let bits = if v == 0.0 {
+                0.0_f64.to_bits()
+            } else if v.is_nan() {
+                0x7ff8_0000_0000_0000_u64
+            } else {
+                v.to_bits()
+            };
+            mix(state, &bits.to_le_bytes());
+        };
         let count_u64 = u64::try_from(self.instances.len()).unwrap_or(0);
         mix(&mut h, &count_u64.to_le_bytes());
+        let safe_orig = [
+            if self.origin_world[0].is_finite() {
+                self.origin_world[0]
+            } else {
+                0.0
+            },
+            if self.origin_world[1].is_finite() {
+                self.origin_world[1]
+            } else {
+                0.0
+            },
+            if self.origin_world[2].is_finite() {
+                self.origin_world[2]
+            } else {
+                0.0
+            },
+        ];
         for v in [
             self.wind_direction_xz[0],
             self.wind_direction_xz[1],
@@ -457,18 +634,41 @@ impl FoliageField3d {
             self.wind_frequency,
             self.gust_strength,
             self.time_secs,
+            self.root_color[0],
+            self.root_color[1],
+            self.root_color[2],
+            self.tip_color[0],
+            self.tip_color[1],
+            self.tip_color[2],
+            self.root_ao,
+            self.subsurface_strength,
+            self.trample_radius,
+            self.trample_strength,
+            self.max_draw_distance,
         ] {
-            mix(&mut h, &v.to_bits().to_le_bytes());
+            mix_f32(&mut h, v);
+        }
+        mix(&mut h, &[u8::from(self.stylized_cel)]);
+        match self.trample_world {
+            Some(tp) => {
+                mix(&mut h, &[1]);
+                for (&t, &o) in tp.iter().zip(safe_orig.iter()) {
+                    mix_f64(&mut h, t - o);
+                }
+            }
+            None => mix(&mut h, &[0]),
         }
         for inst in &self.instances {
-            let dx = f64_to_f32_camera_rel(inst.position_world[0] - self.origin_world[0]);
-            let dy = f64_to_f32_camera_rel(inst.position_world[1] - self.origin_world[1]);
-            let dz = f64_to_f32_camera_rel(inst.position_world[2] - self.origin_world[2]);
-            mix(&mut h, &dx.to_bits().to_le_bytes());
-            mix(&mut h, &dy.to_bits().to_le_bytes());
-            mix(&mut h, &dz.to_bits().to_le_bytes());
-            mix(&mut h, &inst.yaw_radians.to_bits().to_le_bytes());
-            mix(&mut h, &inst.scale.to_bits().to_le_bytes());
+            for (&p, &o) in inst.position_world.iter().zip(safe_orig.iter()) {
+                mix_f32(&mut h, f64_to_f32_camera_rel(p - o));
+            }
+            mix_f32(&mut h, inst.yaw_radians);
+            mix_f32(&mut h, inst.scale);
+            mix_f32(&mut h, inst.height_scale);
+            for c in inst.tint {
+                mix_f32(&mut h, c);
+            }
+            mix_f32(&mut h, inst.stiffness);
         }
         h
     }

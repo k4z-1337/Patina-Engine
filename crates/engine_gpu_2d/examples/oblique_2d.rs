@@ -6,13 +6,20 @@ use std::sync::Arc;
 
 use engine_gpu::{GpuDevice, NegotiationPolicy};
 use engine_gpu_2d::{
-    Camera2d, DirectionalRigLight2d, Layer2d, LightProxy2d, LightingSettings2d, ObliqueGeometry2d,
-    ObliqueMesh2d, ObliqueSprite2d, PaintedLightingRig2d, PartShape2d, PixelsPerMeter2d,
-    ProxyPart2d, ReferenceRig2d, RenderLayer2d, Renderer2d, Renderer2dConfig, ShadeIn2d, SkyRig2d,
-    Sprite2d, UP_NORMAL_2D, from_plane_2d, from_shadow_screen_angle_2d, ground_ratio_2d,
+    BoundsConfig, BoundsExtents, BoundsTransition, Camera2d, CameraCommand, CameraMotionPrefs,
+    CameraRigConfig, CameraTarget, DirectionalRigLight2d, FollowConfig, FollowMode, KickEvent,
+    KickPreset, Layer2d, LightProxy2d, LightingSettings2d, MIN_KICK_HOLD_TICKS,
+    MIN_RUMBLE_STEP_TICKS, MovingQuantize, ObliqueGeometry2d, ObliqueMesh2d, ObliqueSprite2d,
+    PaintedLightingRig2d, PartShape2d, PixelsPerMeter2d, ProxyPart2d, QuantizeConfig, RecordedRig,
+    ReferenceRig2d, RenderLayer2d, Renderer2d, Renderer2dConfig, RigInput, RumbleEvent,
+    RumblePreset, ScalingMode2d, ShadeIn2d, SkyRig2d, Sprite2d, StampedCommand, UP_NORMAL_2D,
+    ViewportConfig2d, ViewportLayout2d, ZoomMode, ZoomRequest, ZoomStop, camera_trace_digest_u64,
+    camera_view_info_for_mode_2d, from_plane_2d, from_shadow_screen_angle_2d, ground_ratio_2d,
     normalise_intensity_2d, normalise_terms_2d, rasterize_oblique_scene_cpu_2d,
     reference_from_ratio_2d, shade_painted_art_2d, shadow_offset_per_height_2d,
 };
+
+const PINNED_ADR0009_CAMERA_TRACE_DIGEST: u64 = 0x9ed0_7d07_e718_6110;
 
 const W: u32 = 160;
 const H: u32 = 90;
@@ -102,6 +109,109 @@ fn verify_world_space_and_painted_rig() -> Result<(), String> {
         return Err("reference painted-art passthrough failed".to_owned());
     }
     Ok(())
+}
+
+fn verify_adr0009_camera_rig_digest() -> Result<u64, String> {
+    let crop_cfg = ViewportConfig2d {
+        internal_size_px: [160, 90],
+        scaling_mode: ScalingMode2d::IntegerCrop,
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let crop_layout = ViewportLayout2d::compute(&crop_cfg, [450, 260]);
+    let crop_view = camera_view_info_for_mode_2d(&crop_layout, ScalingMode2d::IntegerCrop, 1);
+
+    let cfg = CameraRigConfig {
+        step_secs: 1.0 / 60.0,
+        follow: FollowConfig {
+            mode: FollowMode::Spring { omega: 14.0 },
+            dead_zone: glam::Vec2::new(4.0, 3.0),
+            max_speed: Some(360.0),
+            offset: glam::Vec2::new(0.0, -2.0),
+        },
+        bounds: BoundsConfig {
+            soft_band_px: 6.0,
+            extents: BoundsExtents::Exact,
+        },
+        quantize: QuantizeConfig {
+            rest_quantum_px: None,
+            moving: MovingQuantize::SubPixel,
+        },
+        zoom: engine_gpu_2d::ZoomConfig {
+            max_ratio: 2.0,
+            ..engine_gpu_2d::ZoomConfig::default()
+        },
+        interpolate: true,
+        ..CameraRigConfig::default()
+    };
+
+    let mut rec = RecordedRig::new(cfg);
+    rec.enable_trace(30);
+    rec.command(StampedCommand::now(CameraCommand::SetBounds {
+        rect: Some((glam::Vec2::ZERO, glam::Vec2::new(320.0, 180.0))),
+        transition: BoundsTransition::Cut,
+    }));
+    rec.command(StampedCommand::now(CameraCommand::Cut {
+        focus: glam::Vec3::new(90.0, 55.0, 0.0),
+    }));
+
+    for tick in 1..=30_u64 {
+        if tick == 6 {
+            rec.command(StampedCommand::now(CameraCommand::Kick(KickEvent {
+                preset: KickPreset {
+                    x: vec![4, -3, 2, -1],
+                    y: vec![-2, 2, -1, 0],
+                    hold_ticks: MIN_KICK_HOLD_TICKS,
+                },
+                mirror_x: false,
+            })));
+            rec.command(StampedCommand::now(CameraCommand::Rumble(RumbleEvent {
+                preset: RumblePreset {
+                    max_offset_px: glam::Vec2::new(3.0, 2.0),
+                    decay_per_tick: 1.0 / 24.0,
+                    bias: glam::Vec2::ONE,
+                    step_ticks: MIN_RUMBLE_STEP_TICKS,
+                    exponent: 2,
+                },
+                trauma: 0.85,
+                seed: 0x09c0_ffee,
+            })));
+        }
+        if tick == 14 {
+            rec.command(StampedCommand::now(CameraCommand::Zoom(ZoomRequest {
+                stop: ZoomStop::Steps(1),
+                mode: ZoomMode::Cut,
+            })));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let tf = tick as f32;
+        let target = CameraTarget {
+            position: glam::Vec3::new(90.0 + tf * 10.5, 55.0 + tf * 1.25, 4.0),
+            screen: None,
+            weight: 1.0,
+            velocity_hint: None,
+            step_started: tick == 1,
+        };
+        rec.step(&RigInput {
+            tick,
+            targets: std::slice::from_ref(&target),
+            view: crop_view,
+            prefs: CameraMotionPrefs::FULL,
+        });
+    }
+
+    let live_trace = rec.rig().trace().ok_or("missing trace")?.clone();
+    let replayed = rec.log().replay();
+    if replayed != live_trace {
+        return Err("ADR-0009 ReplayLog replay diverged from live CameraTrace".to_owned());
+    }
+    let digest = camera_trace_digest_u64(&live_trace);
+    if digest != PINNED_ADR0009_CAMERA_TRACE_DIGEST {
+        return Err(format!(
+            "ADR-0009 CameraRig digest mismatch: got 0x{digest:016x}, expected 0x{PINNED_ADR0009_CAMERA_TRACE_DIGEST:016x}"
+        ));
+    }
+    Ok(digest)
 }
 
 fn build_scene(gpu: &mut GpuDevice) -> Result<ObliqueDemoScene, engine_gpu::GpuError> {
@@ -219,6 +329,7 @@ fn build_scene(gpu: &mut GpuDevice) -> Result<ObliqueDemoScene, engine_gpu::GpuE
 fn main() {
     env_logger::init();
     verify_world_space_and_painted_rig().expect("world_space + painted rig");
+    verify_adr0009_camera_rig_digest().expect("ADR-0009 CameraRig digest");
     let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
         .expect("headless GPU device");
     println!("{}", gpu.diagnostic_report());
@@ -403,8 +514,18 @@ fn main() {
             return;
         }
 
+        let cam_digest = match verify_adr0009_camera_rig_digest() {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = canvas.set_attribute("data-patina-gpu-error", &err);
+                return;
+            }
+        };
+
         let ptr_bits = usize::BITS;
-        let golden = format!("ptr_bits={ptr_bits}:ppm=32:oblique_tris=4:rig_passthrough=1");
+        let golden = format!(
+            "ptr_bits={ptr_bits}:ppm=32:oblique_tris=4:rig_passthrough=1:cam_rig=0x{cam_digest:016x}"
+        );
         let report_json = serde_json::to_string(gpu.diagnostic_report()).unwrap_or_default();
         let stats_json = serde_json::to_string(&stats).unwrap_or_default();
         let _ = canvas.set_attribute("data-patina-32bit-golden", &golden);

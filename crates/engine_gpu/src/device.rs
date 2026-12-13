@@ -353,6 +353,7 @@ impl GpuDevice {
         let granted_limits = device.limits();
         let capabilities = freeze_capabilities(
             &probe,
+            policy,
             granted_features,
             &granted_limits,
             forced_compat,
@@ -499,6 +500,7 @@ impl GpuDevice {
         let granted_limits = device.limits();
         let capabilities = freeze_capabilities(
             &probe,
+            &self.policy,
             granted_features,
             &granted_limits,
             forced_compat,

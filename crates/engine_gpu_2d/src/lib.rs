@@ -62,13 +62,24 @@ pub use atlas::{
     pack_sprite_atlas_webgl2_first, slice_rgba8_grid,
 };
 pub use camera::{
-    Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d, mul_mat4_vec4_2d,
+    BoundsConfig, BoundsExtents, BoundsTransition, Camera2d, Camera2dRig, Camera2dUniform,
+    CameraCommand, CameraMotionPrefs, CameraPose, CameraRig, CameraRigConfig, CameraTarget,
+    CameraTrace, EaseCurve, Engage, FocusMode, FollowConfig, FollowMode, KickEvent, KickPreset,
+    LookaheadConfig, MAX_KICK_LEN, MAX_PENDING_COMMANDS, MAX_SHAKE_SOURCES, MAX_SHOTS,
+    MAX_STARTS_PER_S_CAP, MIN_KICK_HOLD_TICKS, MIN_RUMBLE_STEP_TICKS, MovingQuantize,
+    ParallaxLayer2d, QuantizeConfig, RecordedRig, ReplayEvent, ReplayHeader, ReplayLog,
+    ResolvedCamera2d, RigInput, RigInputRecord, RigSnapshot, RigStats, RumbleEvent, RumblePreset,
+    SUBPIXEL_GRID, ShakeConfig, ShakeLevel, Shot, ShotFocus, ShotHold, ShotId, ShotMove,
+    ShotReduced, StampedCommand, StopPolicy, TraceRecord, ViewCrop, ViewInfo, ZoomConfig, ZoomMode,
+    ZoomRequest, ZoomResolution, ZoomScales, ZoomStop, allowed_zoom_scales, camera_pose_digest_u64,
+    camera_trace_digest_u64, engine_camera, mul_mat4_vec4_2d, replay_camera_rig, resolve_zoom,
+    zoom_step_count, zoomed_scale,
 };
 pub use composite::{
     COMPOSITE_UPSCALE_2D_WGSL, CompositeUniform2d, CompositeUpscaler2d, ScalingMode2d,
-    ViewportConfig2d, ViewportLayout2d, composite_clear_color_2d,
-    composite_sharp_bilinear_sample_2d, composite_source_texel_2d, composite_upscale_cpu_2d,
-    sub_pixel_shift_2d,
+    ViewportConfig2d, ViewportLayout2d, camera_view_info_2d, camera_view_info_for_mode_2d,
+    composite_clear_color_2d, composite_sharp_bilinear_sample_2d, composite_source_texel_2d,
+    composite_upscale_cpu_2d, sub_pixel_shift_2d,
 };
 pub use destruction_fx2d::{
     COSMETIC_FX_2D_TICK_SECONDS, CosmeticFxBudget2d, CosmeticFxPool2d, DamageKind2d,

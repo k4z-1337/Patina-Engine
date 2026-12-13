@@ -232,29 +232,93 @@ impl SkyAtmosphere3d {
         blended.enabled = true;
         blended.sun_elevation_rad = elev;
         blended.sun_azimuth_rad = azim;
-        blended.time_secs = time_secs;
+        blended.time_secs = if time_secs.is_finite() {
+            time_secs
+        } else {
+            0.0
+        };
         blended
+    }
+
+    /// Returns a copy with every scalar and RGB field clamped to a finite physical range
+    /// (preventing deserialized `NaN`/`Inf` values from poisoning CPU sky sampling, L2 SH
+    /// irradiance quadrature, or GPU uniform uploads).
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let def = Self::noon();
+        let clean = |v: f32, lo: f32, hi: f32, fb: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        let clean_rgb = |rgb: [f32; 3], fb: [f32; 3]| -> [f32; 3] {
+            [
+                clean(rgb[0], 0.0, 16.0, fb[0]),
+                clean(rgb[1], 0.0, 16.0, fb[1]),
+                clean(rgb[2], 0.0, 16.0, fb[2]),
+            ]
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let clean_time = if self.time_secs.is_finite() {
+            f64::from(self.time_secs).rem_euclid(86_400.0) as f32
+        } else {
+            0.0
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let clean_azim = if self.sun_azimuth_rad.is_finite() {
+            f64::from(self.sun_azimuth_rad).rem_euclid(std::f64::consts::TAU) as f32
+        } else {
+            def.sun_azimuth_rad
+        };
+        Self {
+            enabled: self.enabled,
+            sun_elevation_rad: clean(
+                self.sun_elevation_rad,
+                -std::f32::consts::FRAC_PI_2 + 0.001,
+                std::f32::consts::FRAC_PI_2 - 0.001,
+                def.sun_elevation_rad,
+            ),
+            sun_azimuth_rad: clean_azim,
+            rayleigh_strength: clean(self.rayleigh_strength, 0.25, 8.0, def.rayleigh_strength),
+            mie_strength: clean(self.mie_strength, 0.0, 16.0, def.mie_strength),
+            mie_g: clean(self.mie_g, 0.0, 0.95, def.mie_g),
+            sun_disk_cos_radius: clean(
+                self.sun_disk_cos_radius,
+                0.95,
+                0.9999,
+                def.sun_disk_cos_radius,
+            ),
+            sun_disk_intensity: clean(self.sun_disk_intensity, 0.0, 128.0, def.sun_disk_intensity),
+            cloud_coverage: clean(self.cloud_coverage, 0.0, 1.0, 0.0),
+            cloud_density: clean(self.cloud_density, 0.0, 2.0, def.cloud_density),
+            cloud_altitude: clean(self.cloud_altitude, 0.2, 64.0, def.cloud_altitude),
+            cloud_speed: clean(self.cloud_speed, -64.0, 64.0, def.cloud_speed),
+            time_secs: clean_time,
+            star_intensity: clean(self.star_intensity, 0.0, 16.0, def.star_intensity),
+            exposure_scale: clean(self.exposure_scale, 0.0, 16.0, def.exposure_scale),
+            zenith_tint: clean_rgb(self.zenith_tint, def.zenith_tint),
+            horizon_tint: clean_rgb(self.horizon_tint, def.horizon_tint),
+            sunset_tint: clean_rgb(self.sunset_tint, def.sunset_tint),
+            cloud_color: clean_rgb(self.cloud_color, def.cloud_color),
+            ground_color: clean_rgb(self.ground_color, def.ground_color),
+        }
     }
 
     /// Unit world-space direction pointing toward the sun.
     #[must_use]
     pub fn sun_direction(&self) -> Vec3 {
-        let elev = self.sun_elevation_rad.clamp(
-            -std::f32::consts::FRAC_PI_2 + 0.001,
-            std::f32::consts::FRAC_PI_2 - 0.001,
-        );
-        let cos_e = elev.cos();
-        let sin_e = elev.sin();
-        let sin_a = self.sun_azimuth_rad.sin();
-        let cos_a = self.sun_azimuth_rad.cos();
-        Vec3::new(cos_e * sin_a, sin_e, cos_e * cos_a).normalize_or_zero()
+        let s = self.sanitized();
+        let cos_e = s.sun_elevation_rad.cos();
+        let sin_e = s.sun_elevation_rad.sin();
+        let sin_a = s.sun_azimuth_rad.sin();
+        let cos_a = s.sun_azimuth_rad.cos();
+        Vec3::new(cos_e * sin_a, sin_e, cos_e * cos_a).normalize_or(Vec3::Y)
     }
 
     /// Smooth night visibility factor in `[0.0, 1.0]` (`0.0` daytime, `1.0` full night).
     #[must_use]
     pub fn night_factor(&self) -> f32 {
-        let sin_e = self.sun_elevation_rad.sin();
-        1.0 - smoothstep(-0.22, 0.08, sin_e)
+        let s = self.sanitized();
+        let sin_e = s.sun_elevation_rad.sin();
+        (1.0 - smoothstep(-0.22, 0.08, sin_e)).clamp(0.0, 1.0)
     }
 
     /// Builds a matching [`DirectionalLight3d`] for this atmospheric time of day.
@@ -271,7 +335,9 @@ impl SkyAtmosphere3d {
 
         let mut light = DirectionalLight3d::default();
         if sin_e > -0.05 {
-            light.direction_to_light = [sun_dir.x, sun_dir.y.max(0.08), sun_dir.z];
+            light.direction_to_light = Vec3::new(sun_dir.x, sun_dir.y.max(0.08), sun_dir.z)
+                .normalize_or(Vec3::Y)
+                .to_array();
             let noon_col = Vec3::new(1.0, 0.97, 0.92);
             let sunset_col = Vec3::new(1.0, 0.56, 0.24);
             let c = sunset_col.lerp(noon_col, day_t) + Vec3::new(0.15, 0.05, 0.0) * twilight_t;
@@ -279,7 +345,8 @@ impl SkyAtmosphere3d {
             light.intensity = 1.4 + 2.0 * day_t;
         } else {
             // Nighttime cool moonlight from the opposite upper sky hemisphere.
-            let moon_dir = Vec3::new(-sun_dir.x, (-sun_dir.y).max(0.32), -sun_dir.z).normalize();
+            let moon_dir =
+                Vec3::new(-sun_dir.x, (-sun_dir.y).max(0.32), -sun_dir.z).normalize_or(Vec3::Y);
             light.direction_to_light = moon_dir.to_array();
             light.color = [0.42, 0.56, 0.88];
             light.intensity = 0.45;
@@ -293,21 +360,26 @@ impl SkyAtmosphere3d {
     /// scattering, crisp solar disk, 3-octave trig-free FBM clouds, and 3D cell-hashed stars.
     #[must_use]
     pub fn sample_cpu_radiance(&self, ray_dir: Vec3) -> Vec3 {
-        let ray = ray_dir.normalize_or_zero();
-        let sun_dir = self.sun_direction();
+        let s = self.sanitized();
+        let ray = if ray_dir.is_finite() {
+            ray_dir.normalize_or(Vec3::Y)
+        } else {
+            Vec3::Y
+        };
+        let sun_dir = s.sun_direction();
         let sun_elev_sin = sun_dir.y;
         let sun_dot = ray.dot(sun_dir);
         let sun_dot_pos = sun_dot.max(0.0);
 
         let up_t = ray.y.clamp(0.0, 1.0);
-        let rayleigh_exp = 0.52 / self.rayleigh_strength.max(0.25);
+        let rayleigh_exp = 0.52 / s.rayleigh_strength.max(0.25);
         let rayleigh_t = up_t.powf(rayleigh_exp).clamp(0.0, 1.0);
 
-        let horizon = Vec3::from_array(self.horizon_tint);
-        let zenith = Vec3::from_array(self.zenith_tint);
-        let sunset_col = Vec3::from_array(self.sunset_tint);
-        let cloud_col = Vec3::from_array(self.cloud_color);
-        let ground_col = Vec3::from_array(self.ground_color);
+        let horizon = Vec3::from_array(s.horizon_tint);
+        let zenith = Vec3::from_array(s.zenith_tint);
+        let sunset_col = Vec3::from_array(s.sunset_tint);
+        let cloud_col = Vec3::from_array(s.cloud_color);
+        let ground_col = Vec3::from_array(s.ground_color);
 
         let mut sky_col = horizon.lerp(zenith, rayleigh_t);
 
@@ -320,7 +392,7 @@ impl SkyAtmosphere3d {
 
         // Henyey-Greenstein Mie forward scattering glow around sun.
         let day_vis = smoothstep(-0.14, 0.08, sun_elev_sin);
-        let g = self.mie_g.clamp(0.0, 0.95);
+        let g = s.mie_g.clamp(0.0, 0.95);
         let g2 = g * g;
         let denom = (1.0 + g2 - 2.0 * g * sun_dot).max(0.02);
         let hg = ((1.0 - g2) / (4.0 * std::f32::consts::PI * denom * denom.sqrt())).min(4.5);
@@ -328,32 +400,33 @@ impl SkyAtmosphere3d {
             Vec3::new(1.0, 0.96, 0.88),
             smoothstep(0.05, 0.45, sun_elev_sin),
         );
-        sky_col +=
-            mie_tint * (hg * self.mie_strength.max(0.0) * day_vis * (0.45 + 0.55 * horizon_band));
+        sky_col += mie_tint * (hg * s.mie_strength * day_vis * (0.45 + 0.55 * horizon_band));
 
         // Crisp HDR sun disk (visible above horizon when sun is up).
-        let disk_cos = self.sun_disk_cos_radius.clamp(0.95, 0.9999);
+        let disk_cos = s.sun_disk_cos_radius;
         let disk_mask = smoothstep(disk_cos - 0.0012, disk_cos + 0.0005, sun_dot)
             * smoothstep(-0.04, 0.02, ray.y)
             * smoothstep(-0.06, 0.02, sun_elev_sin);
-        sky_col += mie_tint * (disk_mask * self.sun_disk_intensity.max(0.0));
+        sky_col += mie_tint * (disk_mask * s.sun_disk_intensity);
 
         // Procedural 3-octave trig-free value-noise FBM cloud dome.
         let mut cloud_alpha = 0.0_f32;
-        if self.cloud_coverage > 0.001 && self.cloud_density > 0.001 && ray.y > 0.015 {
-            let proj_scale = self.cloud_altitude.max(0.2) / (ray.y + 0.16);
-            let wind = Vec2::new(
-                self.time_secs * self.cloud_speed,
-                self.time_secs * self.cloud_speed * 0.43,
-            );
+        if s.cloud_coverage > 0.001 && s.cloud_density > 0.001 && ray.y > 0.015 {
+            let proj_scale = s.cloud_altitude / (ray.y + 0.16);
+            #[allow(clippy::cast_possible_truncation)]
+            let wx =
+                (f64::from(s.time_secs) * f64::from(s.cloud_speed)).rem_euclid(10_000.0) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let wz = (f64::from(s.time_secs) * f64::from(s.cloud_speed) * 0.43).rem_euclid(10_000.0)
+                as f32;
+            let wind = Vec2::new(wx, wz);
             let cuv = Vec2::new(ray.x, ray.z) * proj_scale + wind;
             let fbm = sky_fbm3_cpu(cuv);
-            let cov = self.cloud_coverage.clamp(0.0, 1.0);
+            let cov = s.cloud_coverage;
             let threshold = 1.0 - cov;
             let raw_mask = smoothstep(threshold, threshold + 0.34, fbm);
             let horizon_fade = smoothstep(0.015, 0.18, ray.y);
-            cloud_alpha =
-                (raw_mask * self.cloud_density.clamp(0.0, 2.0) * horizon_fade).clamp(0.0, 0.94);
+            cloud_alpha = (raw_mask * s.cloud_density * horizon_fade).clamp(0.0, 0.94);
 
             let silver = sun_dot_pos.powf(6.0) * 0.65 * day_vis;
             let lit_top = (0.55 + 0.45 * fbm).clamp(0.0, 1.0);
@@ -363,20 +436,18 @@ impl SkyAtmosphere3d {
         }
 
         // Procedural 3D cell-hashed twinkling night starfield (attenuated by clouds & horizon).
-        let night = self.night_factor();
-        if night * self.star_intensity > 0.001 && ray.y > 0.02 {
-            let star_vis = night
-                * self.star_intensity.max(0.0)
-                * (1.0 - cloud_alpha)
-                * smoothstep(0.02, 0.16, ray.y);
-            let star_rgb = sample_stars_cpu(ray, self.time_secs);
+        let night = s.night_factor();
+        if night * s.star_intensity > 0.001 && ray.y > 0.02 {
+            let star_vis =
+                night * s.star_intensity * (1.0 - cloud_alpha) * smoothstep(0.02, 0.16, ray.y);
+            let star_rgb = sample_stars_cpu(ray, s.time_secs);
             sky_col += star_rgb * star_vis;
         }
 
         // Lower hemisphere ground transition.
         let below_t = (-ray.y * 5.0).clamp(0.0, 1.0);
         let final_col = sky_col.lerp(ground_col, below_t);
-        final_col * self.exposure_scale.max(0.0)
+        final_col * s.exposure_scale
     }
 
     /// Projects this atmospheric sky dome into an Order-2 Spherical Harmonics diffuse irradiance probe.
@@ -385,9 +456,17 @@ impl SkyAtmosphere3d {
     /// bounce remains smooth and energy-conserving while direct shadows carry the hard sun highlight.
     #[must_use]
     pub fn compute_sh_irradiance(&self) -> ShIrradianceL2 {
+        let s = self.sanitized();
+        let cap = |c: f32| -> f32 {
+            if c.is_finite() {
+                c.clamp(0.0, 2.5)
+            } else {
+                0.0
+            }
+        };
         ShIrradianceL2::project(|dir| {
-            let r = self.sample_cpu_radiance(dir);
-            Vec3::new(r.x.min(2.5), r.y.min(2.5), r.z.min(2.5))
+            let r = s.sample_cpu_radiance(dir);
+            Vec3::new(cap(r.x), cap(r.y), cap(r.z))
         })
     }
 
@@ -402,6 +481,8 @@ impl SkyAtmosphere3d {
         let mix_f32 = |state: &mut u64, v: f32| {
             let bits = if v == 0.0 {
                 0.0_f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000_u32
             } else {
                 v.to_bits()
             };

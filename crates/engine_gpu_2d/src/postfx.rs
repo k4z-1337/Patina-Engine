@@ -562,54 +562,77 @@ impl Default for PostFx2dSettings {
 }
 
 impl PostFx2dSettings {
+    /// Returns a copy with every field clamped to a finite safe range (`NaN`/`Inf` fall back to
+    /// neutral [`Self::default`] values so deserialized bad payloads never upload `NaN`/`Inf`).
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let def = Self::default();
+        let clean = |v: f32, lo: f32, hi: f32, fb: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        Self {
+            bloom_intensity: clean(self.bloom_intensity, 0.0, 16.0, def.bloom_intensity),
+            bloom_threshold: clean(self.bloom_threshold, 0.0, 0.99, def.bloom_threshold),
+            saturation: clean(self.saturation, 0.0, 8.0, def.saturation),
+            contrast: clean(self.contrast, 0.0, 8.0, def.contrast),
+            temperature: clean(self.temperature, -1.0, 1.0, def.temperature),
+            tint: clean(self.tint, -1.0, 1.0, def.tint),
+            vignette_intensity: clean(self.vignette_intensity, 0.0, 1.0, def.vignette_intensity),
+            vignette_smoothness: clean(
+                self.vignette_smoothness,
+                0.05,
+                1.0,
+                def.vignette_smoothness,
+            ),
+            screen_flash_rgba: [
+                clean(self.screen_flash_rgba[0], 0.0, 1.0, 0.0),
+                clean(self.screen_flash_rgba[1], 0.0, 1.0, 0.0),
+                clean(self.screen_flash_rgba[2], 0.0, 1.0, 0.0),
+                clean(self.screen_flash_rgba[3], 0.0, 1.0, 0.0),
+            ],
+            lut_intensity: clean(self.lut_intensity, 0.0, 1.0, def.lut_intensity),
+            scanline_intensity: clean(self.scanline_intensity, 0.0, 1.0, def.scanline_intensity),
+            scanline_count: clean(self.scanline_count, 16.0, 1080.0, def.scanline_count),
+            crt_curvature: clean(self.crt_curvature, 0.0, 0.35, def.crt_curvature),
+            affect_ui: self.affect_ui,
+        }
+    }
+
     /// Returns `true` when all post-FX parameters are neutral and every pass can be skipped.
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.bloom_intensity <= 0.0001
-            && (self.saturation - 1.0).abs() <= 0.0001
-            && (self.contrast - 1.0).abs() <= 0.0001
-            && self.temperature.abs() <= 0.0001
-            && self.tint.abs() <= 0.0001
-            && self.vignette_intensity <= 0.0001
-            && self.screen_flash_rgba[3] <= 0.0001
-            && self.lut_intensity <= 0.0001
-            && self.scanline_intensity <= 0.0001
-            && self.crt_curvature <= 0.0001
+        let s = self.sanitized();
+        s.bloom_intensity <= 0.0001
+            && (s.saturation - 1.0).abs() <= 0.0001
+            && (s.contrast - 1.0).abs() <= 0.0001
+            && s.temperature.abs() <= 0.0001
+            && s.tint.abs() <= 0.0001
+            && s.vignette_intensity <= 0.0001
+            && s.screen_flash_rgba[3] <= 0.0001
+            && s.lut_intensity <= 0.0001
+            && s.scanline_intensity <= 0.0001
+            && s.crt_curvature <= 0.0001
     }
 
     /// Returns `true` when half-res bloom extraction & separable Gaussian blur should execute.
     #[must_use]
     pub fn uses_bloom(&self) -> bool {
-        self.bloom_intensity > 0.0001
+        self.sanitized().bloom_intensity > 0.0001
     }
 
     /// Packs post-FX grading parameters into its 64-byte GPU uniform.
     #[must_use]
     pub fn to_uniform(&self) -> GpuPostFx2dUniform {
+        let s = self.sanitized();
         GpuPostFx2dUniform {
-            bloom_sat_contrast_temp: [
-                self.bloom_intensity.max(0.0),
-                self.saturation.max(0.0),
-                self.contrast.max(0.0),
-                self.temperature.clamp(-1.0, 1.0),
-            ],
-            tint_vig_smooth_pad: [
-                self.tint.clamp(-1.0, 1.0),
-                self.vignette_intensity.clamp(0.0, 1.0),
-                self.vignette_smoothness.clamp(0.05, 1.0),
-                0.0,
-            ],
-            flash_rgba: [
-                self.screen_flash_rgba[0].clamp(0.0, 1.0),
-                self.screen_flash_rgba[1].clamp(0.0, 1.0),
-                self.screen_flash_rgba[2].clamp(0.0, 1.0),
-                self.screen_flash_rgba[3].clamp(0.0, 1.0),
-            ],
+            bloom_sat_contrast_temp: [s.bloom_intensity, s.saturation, s.contrast, s.temperature],
+            tint_vig_smooth_pad: [s.tint, s.vignette_intensity, s.vignette_smoothness, 0.0],
+            flash_rgba: s.screen_flash_rgba,
             lut_crt_params: [
-                self.lut_intensity.clamp(0.0, 1.0),
-                self.scanline_intensity.clamp(0.0, 1.0),
-                self.scanline_count.clamp(16.0, 1080.0),
-                self.crt_curvature.clamp(0.0, 0.35),
+                s.lut_intensity,
+                s.scanline_intensity,
+                s.scanline_count,
+                s.crt_curvature,
             ],
         }
     }

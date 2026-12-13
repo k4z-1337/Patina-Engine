@@ -5,6 +5,7 @@
 //! reference oracle ([`composite_upscale_cpu_2d`]).
 
 use bytemuck::{Pod, Zeroable};
+use engine_camera::{ViewCrop, ViewInfo, zoomed_scale};
 use engine_gpu::{
     BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferDesc, BufferHandle,
@@ -378,6 +379,114 @@ impl ViewportLayout2d {
         (!self.is_fractional_upscale() && self.scale.is_multiple_of(d))
             .then(|| (self.scale / d).max(1))
     }
+
+    /// Applies `steps` whole-number `ADR-0009` §10 composite zoom steps (`S' = D * (S/D + steps)`),
+    /// shrinking `logical_size_px` to `ceil(aperture / S')` while preserving the unzoomed
+    /// `scissor_rect_px` (`engine_render::ViewportLayout::zoomed` parity).
+    #[must_use]
+    pub fn zoomed(&self, steps: u32) -> Self {
+        if steps == 0 || self.is_fractional_upscale() {
+            return *self;
+        }
+        let d = self.scene_density.max(1);
+        let Some(s2) = zoomed_scale(self.scale, d, steps) else {
+            return *self;
+        };
+        let aperture = self.dst_size_px;
+        let logical = [
+            aperture[0].div_ceil(s2).max(1),
+            aperture[1].div_ceil(s2).max(1),
+        ];
+        let size = |l: u32| i32::try_from(u64::from(l) * u64::from(s2)).ok();
+        let origin = |o: i32, a: u32, z: i32| {
+            i32::try_from(i64::from(o) + (i64::from(a) - i64::from(z)) / 2).ok()
+        };
+        let (Some(w), Some(h)) = (size(logical[0]), size(logical[1])) else {
+            return *self;
+        };
+        let (Some(ox), Some(oy)) = (
+            origin(self.dst_origin_px[0], aperture[0], w),
+            origin(self.dst_origin_px[1], aperture[1], h),
+        ) else {
+            return *self;
+        };
+        Self {
+            surface_size_px: self.surface_size_px,
+            logical_size_px: logical,
+            scale: s2,
+            scene_density: self.scene_density,
+            dst_origin_px: [ox, oy],
+            dst_size_px: [w.unsigned_abs(), h.unsigned_abs()],
+            bar_rgba8: self.bar_rgba8,
+            scissor_rect_px: self.scissor_rect_px,
+        }
+    }
+
+    /// Builds [`engine_camera::ViewInfo`] for this layout at whole-number `camera_zoom` under
+    /// `Letterbox` / `Expand` (`engine_render::camera_view_info` parity).
+    #[must_use]
+    pub fn camera_view_info(&self, camera_zoom: u32) -> ViewInfo {
+        camera_view_info_2d(self, camera_zoom)
+    }
+
+    /// Builds [`engine_camera::ViewInfo`] for this layout under `scaling_mode` at whole-number
+    /// `camera_zoom`, computing the cropped visible aperture + [`ViewCrop`] under
+    /// [`ScalingMode2d::IntegerCrop`] (`ADR-0009` §10, `engine_render::camera_view_info_for_mode`
+    /// parity).
+    #[must_use]
+    pub fn camera_view_info_for_mode(
+        &self,
+        scaling_mode: ScalingMode2d,
+        camera_zoom: u32,
+    ) -> ViewInfo {
+        camera_view_info_for_mode_2d(self, scaling_mode, camera_zoom)
+    }
+}
+
+/// Builds [`engine_camera::ViewInfo`] from `layout` at whole-number `camera_zoom` with full
+/// `logical_size_px` (`engine_render::camera_view_info` parity).
+#[must_use]
+pub fn camera_view_info_2d(layout: &ViewportLayout2d, camera_zoom: u32) -> ViewInfo {
+    ViewInfo {
+        logical_size: glam::UVec2::from_array(layout.logical_size_px),
+        scale: layout.scale,
+        scene_density: layout.scene_density,
+        camera_zoom: camera_zoom.max(1),
+        texel_upscale: layout.texel_upscale(),
+        fractional: layout.is_fractional_upscale(),
+        crop: None,
+    }
+}
+
+/// Builds [`engine_camera::ViewInfo`] from `layout` and `scaling_mode` at whole-number
+/// `camera_zoom`, populating [`ViewCrop`] (`min(logical, ceil(surface / S) + 1)`) under
+/// [`ScalingMode2d::IntegerCrop`] on integer paths (`engine_render::camera_view_info_for_mode`
+/// parity).
+#[must_use]
+pub fn camera_view_info_for_mode_2d(
+    layout: &ViewportLayout2d,
+    scaling_mode: ScalingMode2d,
+    camera_zoom: u32,
+) -> ViewInfo {
+    let mut view = camera_view_info_2d(layout, camera_zoom);
+    if matches!(scaling_mode, ScalingMode2d::IntegerCrop) && !layout.is_fractional_upscale() {
+        let s = layout.scale.max(1);
+        let visible = |surface: u32, logical: u32| {
+            surface
+                .max(1)
+                .div_ceil(s)
+                .saturating_add(1)
+                .min(logical.max(1))
+        };
+        let surf = glam::UVec2::from_array(layout.surface_size_px).max(glam::UVec2::ONE);
+        let full = glam::UVec2::from_array(layout.logical_size_px).max(glam::UVec2::ONE);
+        view.logical_size = glam::UVec2::new(visible(surf.x, full.x), visible(surf.y, full.y));
+        view.crop = Some(ViewCrop {
+            surface_size: surf,
+            full_logical_size: full,
+        });
+    }
+    view
 }
 
 /// Physical-pixel shift applied at integer upscale: `round(clamp(frac, 0..1) * scale)` in `[0, scale]`.

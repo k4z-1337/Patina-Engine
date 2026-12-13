@@ -1695,3 +1695,278 @@ fn repro_s26_bug6_billboard_planar_depth_sort_particle_pool_digest_and_terrain_e
     let biome = hf.generate_biome_pbr_textures(16);
     assert_eq!(biome.normal_rgba8.len(), 16 * 16 * 4);
 }
+
+#[test]
+fn repro_s27_bug1_sky_atmosphere_sanitizes_nan_inf_time_elevation_and_sh_irradiance() {
+    use engine_gpu_3d::SkyAtmosphere3d;
+
+    // 1. `from_time_of_day` with `time_secs = f32::INFINITY` previously left `blended.time_secs = Inf`,
+    //    poisoning `sample_cpu_radiance` cloud FBM (`Inf - Inf = NaN`) and night stars (`cos(Inf) = NaN`).
+    let inf_clock_sky = SkyAtmosphere3d::from_time_of_day(12.0, f32::INFINITY);
+    assert!(
+        inf_clock_sky.time_secs.is_finite(),
+        "SkyAtmosphere3d::from_time_of_day must sanitize non-finite time_secs"
+    );
+    let rad_inf_clock = inf_clock_sky.sample_cpu_radiance(glam::Vec3::Y);
+    assert!(
+        rad_inf_clock.is_finite(),
+        "sample_cpu_radiance after from_time_of_day(12.0, Inf) must be finite, got {rad_inf_clock:?}"
+    );
+
+    // 2. Deserialized/corrupted non-finite sky parameters (`sun_elevation_rad = NaN`, `mie_g = NaN`,
+    //    `exposure_scale = Inf`, `zenith_tint = [-Inf; 3]`) must produce finite `night_factor`,
+    //    normalized `matching_sun_light`, finite `sample_cpu_radiance`, and non-glare `compute_sh_irradiance`.
+    let bad_sky = SkyAtmosphere3d {
+        sun_elevation_rad: f32::NAN,
+        sun_azimuth_rad: f32::INFINITY,
+        rayleigh_strength: f32::NAN,
+        mie_strength: f32::INFINITY,
+        mie_g: f32::NAN,
+        sun_disk_cos_radius: f32::NAN,
+        sun_disk_intensity: f32::INFINITY,
+        cloud_coverage: f32::NAN,
+        cloud_density: f32::INFINITY,
+        cloud_altitude: f32::INFINITY,
+        cloud_speed: f32::INFINITY,
+        time_secs: f32::NAN,
+        star_intensity: f32::INFINITY,
+        exposure_scale: f32::INFINITY,
+        zenith_tint: [f32::NEG_INFINITY; 3],
+        ..SkyAtmosphere3d::noon()
+    };
+    let nf = bad_sky.night_factor();
+    assert!(
+        nf.is_finite() && (0.0..=1.0).contains(&nf),
+        "night_factor must remain in [0, 1] on NaN elevation, got {nf}"
+    );
+    let sun_dir = glam::Vec3::from_array(bad_sky.matching_sun_light().direction_to_light);
+    assert!(
+        sun_dir.is_finite() && (sun_dir.length() - 1.0).abs() < 1e-4,
+        "matching_sun_light direction_to_light must be finite unit vector, got {sun_dir:?}"
+    );
+    let sample = bad_sky.sample_cpu_radiance(glam::Vec3::new(0.2, 0.8, 0.4));
+    assert!(
+        sample.is_finite() && sample.cmplt(glam::Vec3::splat(200.0)).all(),
+        "sample_cpu_radiance must sanitize non-finite fields, got {sample:?}"
+    );
+    let sh = bad_sky.compute_sh_irradiance();
+    assert!(
+        sh.coeffs.iter().flatten().all(|v| v.is_finite()) && sh.coeffs[0][0] < 2.2,
+        "compute_sh_irradiance must not collapse NaN.min(2.5) to max-glare 2.5 L0 SH, got {:?}",
+        sh.coeffs[0]
+    );
+
+    // 3. Canonicalize distinct NaN payloads in `state_digest_u64`.
+    let nan_a = SkyAtmosphere3d {
+        time_secs: f32::from_bits(0x7fc0_0001),
+        ..SkyAtmosphere3d::noon()
+    };
+    let nan_b = SkyAtmosphere3d {
+        time_secs: f32::from_bits(0x7fc0_0099),
+        ..SkyAtmosphere3d::noon()
+    };
+    assert_eq!(nan_a.state_digest_u64(), nan_b.state_digest_u64());
+}
+
+#[test]
+fn repro_s27_bug2_water_plane3d_sanitizes_nan_inf_wide_u32_viewports_and_signed_zero_digest() {
+    use engine_gpu_3d::{Camera3d, WaterPlane3d};
+
+    // 1. Wide `u32` viewport (`70_000 x 35_000`, `> u16::MAX`) previously overflowed `u16::try_from`
+    //    and collapsed `screen_far_foam[0..2]` to `[1.0, 1.0]`!
+    let default_water = WaterPlane3d::default();
+    let wide_u = default_water.to_uniform(&Camera3d::default(), 70_000, 35_000, 80.0, 1.0);
+    assert!(
+        (wide_u.screen_far_foam[0] - 1.0 / 70_000.0).abs() < 1e-8
+            && (wide_u.screen_far_foam[1] - 1.0 / 35_000.0).abs() < 1e-8,
+        "WaterPlane3d::to_uniform must support u32 viewports > u16::MAX, got {:?}",
+        wide_u.screen_far_foam
+    );
+
+    // 2. Non-finite wave directions / time / steepness / wavelength / amplitudes must not poison
+    //    `sample_height_and_normal_world` or `to_uniform`.
+    let mut bad_water = WaterPlane3d {
+        time_sec: f32::INFINITY,
+        specular_power: f32::NAN,
+        ibl_reflection_strength: f32::NAN,
+        roughness: f32::NAN,
+        ..WaterPlane3d::default()
+    };
+    bad_water.waves[0].direction_xz = [f32::INFINITY, 0.0];
+    bad_water.waves[0].steepness = f32::NAN;
+    bad_water.waves[0].wavelength_m = f32::INFINITY;
+    bad_water.waves[0].speed_scale = f32::INFINITY;
+    bad_water.waves[0].amplitude_m = f32::INFINITY;
+    let (h, n) = bad_water.sample_height_and_normal_world(3.0, -2.0);
+    assert!(
+        h.is_finite() && n.iter().all(|v| v.is_finite()),
+        "WaterPlane3d::sample_height_and_normal_world must stay finite, got h={h}, n={n:?}"
+    );
+    let bad_u = bad_water.to_uniform(&Camera3d::default(), 320, 180, f32::NAN, f32::INFINITY);
+    let bytes_f32: &[f32] = bytemuck::cast_slice(bytemuck::bytes_of(&bad_u));
+    assert!(
+        bytes_f32.iter().all(|v| v.is_finite()),
+        "WaterPlane3d::to_uniform must emit strictly finite lanes: {bad_u:?}"
+    );
+
+    // 3. `-0.0` vs `+0.0` in `center_world` and `time_sec` must produce identical `state_digest_u64`.
+    let w_pos = WaterPlane3d {
+        center_world: [0.0, 0.0, 0.0],
+        time_sec: 0.0,
+        ..WaterPlane3d::default()
+    };
+    let w_neg = WaterPlane3d {
+        center_world: [-0.0, -0.0, -0.0],
+        time_sec: -0.0,
+        ..WaterPlane3d::default()
+    };
+    assert_eq!(
+        w_pos.state_digest_u64(),
+        w_neg.state_digest_u64(),
+        "WaterPlane3d::state_digest_u64 must canonicalize -0.0"
+    );
+}
+
+#[test]
+fn repro_s27_bug3_foliage_wind_norm_overflow_scatter_sanitize_and_complete_state_digest() {
+    use engine_gpu_3d::{
+        Camera3d, FoliageField3d, FoliageInstance3d, FoliageScatterConfig3d, Heightfield3d,
+    };
+
+    // 1. `normalized_wind_xz` with large finite `[1e20, 0.0]` previously overflowed `x * x` to `Inf`
+    //    and returned `[0.0, 0.0]` instead of `[1.0, 0.0]`; `[Inf, 0.0]` returned `[NaN, 0.0]`.
+    let mut field = FoliageField3d::meadow([0.0; 3]);
+    field.wind_direction_xz = [1.0e20, 0.0];
+    assert_eq!(field.normalized_wind_xz(), [1.0, 0.0]);
+    field.wind_direction_xz = [f32::INFINITY, 0.0];
+    assert_eq!(field.normalized_wind_xz(), [1.0, 0.0]);
+
+    // 2. `scatter_on_heightfield` with `base_embed_y = NaN` or `scale_range = [0.5, Inf]` must
+    //    produce strictly finite scattered instances.
+    let hf = Heightfield3d::new(4, 4, 2.0, [0.0; 3], vec![0.0; 16]).unwrap();
+    let scattered = FoliageField3d::scatter_on_heightfield(
+        &hf,
+        &FoliageScatterConfig3d {
+            count: 8,
+            base_embed_y: f64::NAN,
+            scale_range: [0.5, f32::INFINITY],
+            height_scale_range: [0.5, f32::INFINITY],
+            max_slope: f32::NAN,
+            ..FoliageScatterConfig3d::default()
+        },
+    );
+    assert!(!scattered.instances.is_empty());
+    assert!(
+        scattered.instances.iter().all(|inst| {
+            inst.position_world.iter().all(|v| v.is_finite())
+                && inst.scale.is_finite()
+                && inst.height_scale.is_finite()
+                && inst.yaw_radians.is_finite()
+        }),
+        "scatter_on_heightfield must emit strictly finite instances"
+    );
+
+    // 3. `to_uniform` / `pack_instance_gpu` sanitize non-finite wind/time/trample, and `state_digest_u64`
+    //    includes `tip_color`, `stylized_cel`, `trample_world`, `height_scale`, and `-0.0` canonicalization.
+    let mut f_a = FoliageField3d::meadow([0.0; 3]);
+    f_a.instances.push(FoliageInstance3d::default());
+    let mut f_neg0 = f_a.clone();
+    f_neg0.time_secs = -0.0;
+    assert_eq!(f_a.state_digest_u64(), f_neg0.state_digest_u64());
+
+    let mut f_cel = f_a.clone();
+    f_cel.stylized_cel = true;
+    assert_ne!(
+        f_a.state_digest_u64(),
+        f_cel.state_digest_u64(),
+        "FoliageField3d::state_digest_u64 must include stylized_cel"
+    );
+    let mut f_trample = f_a.clone();
+    f_trample.trample_world = Some([2.0, 0.0, 3.0]);
+    assert_ne!(
+        f_a.state_digest_u64(),
+        f_trample.state_digest_u64(),
+        "FoliageField3d::state_digest_u64 must include trample_world"
+    );
+    let mut f_tall = f_a.clone();
+    f_tall.instances[0].height_scale = 2.5;
+    assert_ne!(
+        f_a.state_digest_u64(),
+        f_tall.state_digest_u64(),
+        "FoliageField3d::state_digest_u64 must include instance height_scale"
+    );
+
+    let mut f_bad = f_a;
+    f_bad.time_secs = 0.0;
+    f_bad.wind_speed = f32::INFINITY;
+    f_bad.gust_strength = f32::NAN;
+    f_bad.max_draw_distance = f32::INFINITY;
+    let u = f_bad.to_uniform(&Camera3d::default(), f32::NAN, true, f64::NAN);
+    let u_lanes: &[f32] = bytemuck::cast_slice(bytemuck::bytes_of(&u));
+    assert!(u_lanes.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn repro_s27_bug4_decal3d_on_surface_large_normal_constructor_sanitize_and_signed_zero_digest() {
+    use engine_gpu_3d::{Decal3d, DecalBatch3d, DecalShape3d};
+
+    // 1. `Decal3d::on_surface` with large finite normal `[1e20, 0.0, 0.0]` previously overflowed
+    //    `f32` `length_squared()` inside `glam::Vec3::normalize_or(Vec3::Y)` and silently pointed `+Y`
+    //    instead of `+X`!
+    let wall_decal = Decal3d::on_surface(
+        [0.0, 1.0, 0.0],
+        [1.0e20, 0.0, 0.0],
+        0.0,
+        [f32::INFINITY, 0.5, 0.5],
+        DecalShape3d::ScorchBurst,
+        [0.5, 0.5, 0.5, f32::NAN],
+    );
+    let axis = wall_decal.unit_rotation() * glam::Vec3::Y;
+    assert!(
+        (axis.x - 1.0).abs() < 1e-4 && axis.y.abs() < 1e-4 && axis.z.abs() < 1e-4,
+        "Decal3d::on_surface([1e20, 0, 0]) must align decal +Y projection axis to +X wall normal, got {axis:?}"
+    );
+    assert!(
+        wall_decal.half_extents.iter().all(|v| v.is_finite())
+            && wall_decal.color.iter().all(|v| v.is_finite()),
+        "Decal3d::on_surface must sanitize non-finite half_extents and color"
+    );
+
+    // 2. `Decal3d::scorch` & `Decal3d::ground_ring` must sanitize non-finite radius/depth/opacity/colors.
+    let scorch = Decal3d::scorch([0.0; 3], f32::INFINITY, f32::NAN, f32::NAN);
+    assert!(
+        scorch.half_extents.iter().all(|v| v.is_finite())
+            && scorch.color.iter().all(|v| v.is_finite())
+    );
+    let ring = Decal3d::ground_ring(
+        [0.0; 3],
+        f32::INFINITY,
+        f32::INFINITY,
+        [f32::NAN; 4],
+        [f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+    );
+    assert!(
+        ring.half_extents.iter().all(|v| v.is_finite())
+            && ring.color.iter().all(|v| v.is_finite())
+            && ring.emissive.iter().all(|v| v.is_finite())
+    );
+
+    // 3. `DecalBatch3d::state_digest_u64` must canonicalize `-0.0` vs `+0.0`.
+    let mut b_pos = DecalBatch3d::new();
+    b_pos.push(Decal3d {
+        position_world: [0.0, 0.0, 0.0],
+        normal_fade: 0.0,
+        ..Decal3d::default()
+    });
+    let mut b_neg = DecalBatch3d::new();
+    b_neg.push(Decal3d {
+        position_world: [-0.0, -0.0, -0.0],
+        normal_fade: -0.0,
+        ..Decal3d::default()
+    });
+    assert_eq!(
+        b_pos.state_digest_u64(),
+        b_neg.state_digest_u64(),
+        "DecalBatch3d::state_digest_u64 must canonicalize -0.0"
+    );
+}

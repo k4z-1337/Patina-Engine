@@ -39,27 +39,42 @@ pub struct WaterWave3d {
 }
 
 impl WaterWave3d {
-    /// Normalized 2D wave travel direction `(dx, dz)`.
+    /// Normalized 2D wave travel direction `(dx, dz)` (safe against non-finite or `f32`-overflowing inputs).
     #[must_use]
     pub fn normalized_dir(&self) -> [f32; 2] {
-        let len = self.direction_xz[0].hypot(self.direction_xz[1]);
-        if len > 1e-6 {
-            [self.direction_xz[0] / len, self.direction_xz[1] / len]
+        let [x, z] = self.direction_xz;
+        if !x.is_finite() || !z.is_finite() {
+            return [1.0, 0.0];
+        }
+        let len = f64::from(x).hypot(f64::from(z));
+        if len > 1e-12 {
+            #[allow(clippy::cast_possible_truncation)]
+            [(f64::from(x) / len) as f32, (f64::from(z) / len) as f32]
         } else {
             [1.0, 0.0]
         }
     }
 
-    /// Wave number `k = 2*pi / wavelength`.
+    /// Wave number `k = 2*pi / wavelength` (sanitizing non-finite or sub-minimum wavelengths).
     #[must_use]
     pub fn wave_number(&self) -> f32 {
-        std::f32::consts::TAU / self.wavelength_m.max(0.25)
+        let wl = if self.wavelength_m.is_finite() {
+            self.wavelength_m.clamp(0.25, 10_000.0)
+        } else {
+            4.0
+        };
+        std::f32::consts::TAU / wl
     }
 
-    /// Angular frequency `omega = sqrt(9.81 * k) * speed_scale`.
+    /// Angular frequency `omega = sqrt(9.81 * k) * speed_scale` (sanitizing non-finite speeds).
     #[must_use]
     pub fn angular_speed(&self) -> f32 {
-        (9.81_f32 * self.wave_number()).sqrt() * self.speed_scale.max(0.0)
+        let spd = if self.speed_scale.is_finite() {
+            self.speed_scale.clamp(0.0, 64.0)
+        } else {
+            1.0
+        };
+        (9.81_f32 * self.wave_number()).sqrt() * spd
     }
 }
 
@@ -156,18 +171,51 @@ impl WaterPlane3d {
     /// physics, floating boats, and swimming characters (invariant at `+100 km`).
     #[must_use]
     pub fn sample_height_and_normal_world(&self, world_x: f64, world_z: f64) -> (f64, [f32; 3]) {
+        let cx = if self.center_world[0].is_finite() {
+            self.center_world[0]
+        } else {
+            0.0
+        };
+        let cy = if self.center_world[1].is_finite() {
+            self.center_world[1]
+        } else {
+            0.0
+        };
+        let cz = if self.center_world[2].is_finite() {
+            self.center_world[2]
+        } else {
+            0.0
+        };
+        let wx = if world_x.is_finite() { world_x } else { cx };
+        let wz = if world_z.is_finite() { world_z } else { cz };
         #[allow(clippy::cast_possible_truncation)]
-        let lx = (world_x - self.center_world[0]) as f32;
+        let lx = (wx - cx).clamp(-1.0e6, 1.0e6) as f32;
         #[allow(clippy::cast_possible_truncation)]
-        let lz = (world_z - self.center_world[2]) as f32;
+        let lz = (wz - cz).clamp(-1.0e6, 1.0e6) as f32;
         let (disp, normal) = self.evaluate_gerstner_local(lx, lz);
-        (self.center_world[1] + f64::from(disp.y), normal.to_array())
+        (cy + f64::from(disp.y), normal.to_array())
     }
 
     /// Evaluates the exact 4-wave Gerstner displacement vector and analytical unit normal at
     /// plane-local coordinates `(local_x, local_z)` in meters.
     #[must_use]
     pub fn evaluate_gerstner_local(&self, local_x: f32, local_z: f32) -> (Vec3, Vec3) {
+        let lx = if local_x.is_finite() {
+            local_x.clamp(-1.0e6, 1.0e6)
+        } else {
+            0.0
+        };
+        let lz = if local_z.is_finite() {
+            local_z.clamp(-1.0e6, 1.0e6)
+        } else {
+            0.0
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let clean_time = if self.time_sec.is_finite() {
+            f64::from(self.time_sec).rem_euclid(86_400.0) as f32
+        } else {
+            0.0
+        };
         let mut dx = 0.0f32;
         let mut dy = 0.0f32;
         let mut dz = 0.0f32;
@@ -182,17 +230,35 @@ impl WaterPlane3d {
         let mut bz = 1.0f32;
 
         for w in &self.waves {
-            let amp = w.amplitude_m.max(0.0);
+            let amp = if w.amplitude_m.is_finite() {
+                w.amplitude_m.clamp(0.0, 64.0)
+            } else {
+                0.0
+            };
             if amp <= 1e-6 {
                 continue;
             }
             let dir = w.normalized_dir();
             let k = w.wave_number();
             let omega = w.angular_speed();
-            let q = w.steepness.clamp(0.0, 0.45);
-            let phase =
-                k * (dir[0] * local_x + dir[1] * local_z) - omega * self.time_sec + w.phase_offset;
-            let (s, c) = phase.sin_cos();
+            let q = if w.steepness.is_finite() {
+                w.steepness.clamp(0.0, 0.45)
+            } else {
+                0.0
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let ph_off = if w.phase_offset.is_finite() {
+                f64::from(w.phase_offset).rem_euclid(std::f64::consts::TAU) as f32
+            } else {
+                0.0
+            };
+            let phase = (f64::from(k)
+                * (f64::from(dir[0]) * f64::from(lx) + f64::from(dir[1]) * f64::from(lz))
+                - f64::from(omega) * f64::from(clean_time)
+                + f64::from(ph_off))
+            .rem_euclid(std::f64::consts::TAU);
+            #[allow(clippy::cast_possible_truncation)]
+            let (s, c) = (phase as f32).sin_cos();
 
             // Horizontal trochoid displacement is scaled by q / k (bounded by q * amp).
             let h_disp = q * amp;
@@ -214,7 +280,12 @@ impl WaterPlane3d {
         let t_vec = Vec3::new(tx, ty, tz);
         let b_vec = Vec3::new(bx, by, bz);
         // Right-handed Y-up: cross(+Z bitangent, +X tangent) = +Y upward normal!
-        let normal = b_vec.cross(t_vec).normalize_or(Vec3::Y);
+        let cross = b_vec.cross(t_vec);
+        let normal = if cross.is_finite() {
+            cross.normalize_or(Vec3::Y)
+        } else {
+            Vec3::Y
+        };
         (Vec3::new(dx, dy, dz), normal)
     }
 
@@ -228,53 +299,98 @@ impl WaterPlane3d {
         far: f32,
         hdr_encode_scale: f32,
     ) -> Water3dUniform {
-        let rel = camera.relative_position(self.center_world);
-        let wf = f32::from(u16::try_from(width.max(1)).unwrap_or(1));
-        let hf = f32::from(u16::try_from(height.max(1)).unwrap_or(1));
+        let clean = |v: f32, lo: f32, hi: f32, fb: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        let safe_center = [
+            if self.center_world[0].is_finite() {
+                self.center_world[0]
+            } else {
+                0.0
+            },
+            if self.center_world[1].is_finite() {
+                self.center_world[1]
+            } else {
+                0.0
+            },
+            if self.center_world[2].is_finite() {
+                self.center_world[2]
+            } else {
+                0.0
+            },
+        ];
+        let rel = camera.relative_position(safe_center);
+        #[allow(clippy::cast_precision_loss)]
+        let wf = (width.max(1)) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let hf = (height.max(1)) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let clean_time = if self.time_sec.is_finite() {
+            f64::from(self.time_sec).rem_euclid(86_400.0) as f32
+        } else {
+            0.0
+        };
         let mut wave_geom = [[0.0f32; 4]; 4];
         let mut wave_kin = [[0.0f32; 4]; 4];
         for (i, w) in self.waves.iter().enumerate() {
             let d = w.normalized_dir();
-            wave_geom[i] = [d[0], d[1], w.amplitude_m.max(0.0), w.wave_number()];
+            let amp = clean(w.amplitude_m, 0.0, 64.0, 0.0);
+            #[allow(clippy::cast_possible_truncation)]
+            let ph_off = if w.phase_offset.is_finite() {
+                f64::from(w.phase_offset).rem_euclid(std::f64::consts::TAU) as f32
+            } else {
+                0.0
+            };
+            wave_geom[i] = [d[0], d[1], amp, w.wave_number()];
             wave_kin[i] = [
-                w.steepness.clamp(0.0, 0.45),
+                clean(w.steepness, 0.0, 0.45, 0.0),
                 w.angular_speed(),
-                w.phase_offset,
+                ph_off,
                 0.0,
             ];
         }
         Water3dUniform {
-            origin_hx: [rel.x, rel.y, rel.z, self.half_extents_xz[0].max(0.25)],
+            origin_hx: [
+                rel.x,
+                rel.y,
+                rel.z,
+                clean(self.half_extents_xz[0], 0.25, 100_000.0, 12.0),
+            ],
             size_time_scale: [
-                self.half_extents_xz[1].max(0.25),
-                self.time_sec,
-                hdr_encode_scale,
+                clean(self.half_extents_xz[1], 0.25, 100_000.0, 12.0),
+                clean_time,
+                clean(hdr_encode_scale, 1e-4, 64.0, 1.0),
                 if self.stylized_cel { 1.0 } else { 0.0 },
             ],
-            screen_far_foam: [1.0 / wf, 1.0 / hf, far.max(1.0), self.foam_depth_m.max(0.0)],
+            screen_far_foam: [
+                1.0 / wf,
+                1.0 / hf,
+                clean(far, 1.0, 1_000_000.0, 80.0),
+                clean(self.foam_depth_m, 0.0, 64.0, 1.15),
+            ],
             shallow_rgba: [
-                self.shallow_rgba[0].max(0.0),
-                self.shallow_rgba[1].max(0.0),
-                self.shallow_rgba[2].max(0.0),
-                self.shallow_rgba[3].clamp(0.0, 1.0),
+                clean(self.shallow_rgba[0], 0.0, 16.0, 0.06),
+                clean(self.shallow_rgba[1], 0.0, 16.0, 0.56),
+                clean(self.shallow_rgba[2], 0.0, 16.0, 0.58),
+                clean(self.shallow_rgba[3], 0.0, 1.0, 0.52),
             ],
             deep_rgba: [
-                self.deep_rgba[0].max(0.0),
-                self.deep_rgba[1].max(0.0),
-                self.deep_rgba[2].max(0.0),
-                self.deep_rgba[3].clamp(0.0, 1.0),
+                clean(self.deep_rgba[0], 0.0, 16.0, 0.015),
+                clean(self.deep_rgba[1], 0.0, 16.0, 0.09),
+                clean(self.deep_rgba[2], 0.0, 16.0, 0.22),
+                clean(self.deep_rgba[3], 0.0, 1.0, 0.94),
             ],
             foam_absorb: [
-                self.foam_rgb[0].max(0.0),
-                self.foam_rgb[1].max(0.0),
-                self.foam_rgb[2].max(0.0),
-                self.absorption_rate.max(0.01),
+                clean(self.foam_rgb[0], 0.0, 16.0, 0.92),
+                clean(self.foam_rgb[1], 0.0, 16.0, 0.97),
+                clean(self.foam_rgb[2], 0.0, 16.0, 1.0),
+                clean(self.absorption_rate, 0.01, 64.0, 0.55),
             ],
             optical_params: [
-                self.specular_power.clamp(4.0, 512.0),
-                self.specular_intensity.max(0.0),
-                self.ibl_reflection_strength.clamp(0.0, 2.0),
-                self.roughness.clamp(0.02, 0.8),
+                clean(self.specular_power, 4.0, 512.0, 96.0),
+                clean(self.specular_intensity, 0.0, 64.0, 2.6),
+                clean(self.ibl_reflection_strength, 0.0, 2.0, 1.0),
+                clean(self.roughness, 0.02, 0.8, 0.08),
             ],
             wave_geom,
             wave_kin,
@@ -291,11 +407,34 @@ impl WaterPlane3d {
                 *h = h.wrapping_mul(0x0100_0000_01b3);
             }
         };
+        let mix_f64 = |h: &mut u64, v: f64| {
+            let bits = if v == 0.0 {
+                0.0_f64.to_bits()
+            } else if v.is_nan() {
+                0x7ff8_0000_0000_0000_u64
+            } else {
+                v.to_bits()
+            };
+            mix(h, &bits.to_le_bytes());
+        };
+        let mix_f32 = |h: &mut u64, v: f32| {
+            let bits = if v == 0.0 {
+                0.0_f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000_u32
+            } else {
+                v.to_bits()
+            };
+            mix(h, &bits.to_le_bytes());
+        };
         for c in self.center_world {
-            mix(&mut h, &c.to_bits().to_le_bytes());
+            mix_f64(&mut h, c);
         }
         let u = self.to_uniform(&Camera3d::default(), 320, 180, 80.0, 1.0);
-        mix(&mut h, bytemuck::bytes_of(&u));
+        let lanes: &[f32] = bytemuck::cast_slice(bytemuck::bytes_of(&u));
+        for &v in lanes {
+            mix_f32(&mut h, v);
+        }
         h
     }
 }

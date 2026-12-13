@@ -717,9 +717,11 @@ pub(crate) fn plan_device_request(
     }
 }
 
-/// Freezes the immutable [`GpuCapabilities`] snapshot from the actually granted features and limits.
+/// Freezes the immutable [`GpuCapabilities`] snapshot from the actually granted features, limits,
+/// and caller [`NegotiationPolicy`] budget caps.
 pub(crate) fn freeze_capabilities(
     probe: &AdapterProbe,
+    policy: &NegotiationPolicy,
     granted_features: wgpu::Features,
     granted_limits: &wgpu::Limits,
     forced_compat: bool,
@@ -791,7 +793,13 @@ pub(crate) fn freeze_capabilities(
         has_texture_binding_arrays,
         has_subgroups,
         resource_table_mode,
-        max_texture_dimension_2d: granted_limits.max_texture_dimension_2d,
+        max_texture_dimension_2d: if policy.max_requested_texture_dim_2d > 0 {
+            granted_limits
+                .max_texture_dimension_2d
+                .min(policy.max_requested_texture_dim_2d)
+        } else {
+            granted_limits.max_texture_dimension_2d
+        },
         max_texture_array_layers: granted_limits.max_texture_array_layers,
         max_bind_groups: granted_limits.max_bind_groups,
         max_sampled_textures_per_stage: granted_limits.max_sampled_textures_per_shader_stage,
@@ -805,13 +813,31 @@ pub(crate) fn freeze_capabilities(
         } else {
             0
         },
-        max_uniform_buffer_binding_bytes: granted_limits.max_uniform_buffer_binding_size,
+        max_uniform_buffer_binding_bytes: if policy.max_requested_uniform_binding_bytes > 0 {
+            granted_limits
+                .max_uniform_buffer_binding_size
+                .min(policy.max_requested_uniform_binding_bytes)
+        } else {
+            granted_limits.max_uniform_buffer_binding_size
+        },
         max_storage_buffer_binding_bytes: if has_storage_buffers {
-            granted_limits.max_storage_buffer_binding_size
+            if policy.max_requested_storage_binding_bytes > 0 {
+                granted_limits
+                    .max_storage_buffer_binding_size
+                    .min(policy.max_requested_storage_binding_bytes)
+            } else {
+                granted_limits.max_storage_buffer_binding_size
+            }
         } else {
             0
         },
-        max_buffer_size_bytes: granted_limits.max_buffer_size,
+        max_buffer_size_bytes: if policy.max_requested_buffer_bytes > 0 {
+            granted_limits
+                .max_buffer_size
+                .min(policy.max_requested_buffer_bytes)
+        } else {
+            granted_limits.max_buffer_size
+        },
         max_compute_workgroups_per_dim: if has_compute {
             granted_limits.max_compute_workgroups_per_dimension
         } else {
@@ -871,11 +897,13 @@ mod tests {
             wgpu::DownlevelFlags::empty(),
             false,
         );
-        let plan = plan_device_request(&probe, &NegotiationPolicy::default());
+        let default_policy = NegotiationPolicy::default();
+        let plan = plan_device_request(&probe, &default_policy);
         assert!(plan.primary.forced_compat);
         assert!(plan.reduced_retry.is_none());
         let caps = freeze_capabilities(
             &probe,
+            &default_policy,
             plan.primary.required_features,
             &plan.primary.required_limits,
             plan.primary.forced_compat,
@@ -921,6 +949,7 @@ mod tests {
 
         let caps = freeze_capabilities(
             &probe,
+            &policy,
             plan.primary.required_features,
             &plan.primary.required_limits,
             plan.primary.forced_compat,
@@ -951,6 +980,7 @@ mod tests {
         let plan = plan_device_request(&probe, &policy);
         let caps = freeze_capabilities(
             &probe,
+            &policy,
             plan.primary.required_features,
             &plan.primary.required_limits,
             plan.primary.forced_compat,
@@ -995,6 +1025,7 @@ mod tests {
         );
         let caps = freeze_capabilities(
             &probe,
+            &policy,
             plan.primary.required_features,
             &plan.primary.required_limits,
             plan.primary.forced_compat,
@@ -1030,6 +1061,7 @@ mod tests {
         let plan = plan_device_request(&probe, &policy);
         let caps = freeze_capabilities(
             &probe,
+            &policy,
             plan.primary.required_features,
             &plan.primary.required_limits,
             plan.primary.forced_compat,
@@ -1056,9 +1088,11 @@ mod tests {
             wgpu::DownlevelFlags::all(),
             false,
         );
-        let plan = plan_device_request(&probe, &NegotiationPolicy::default());
+        let default_policy = NegotiationPolicy::default();
+        let plan = plan_device_request(&probe, &default_policy);
         let caps = freeze_capabilities(
             &probe,
+            &default_policy,
             plan.primary.required_features,
             &plan.primary.required_limits,
             plan.primary.forced_compat,
