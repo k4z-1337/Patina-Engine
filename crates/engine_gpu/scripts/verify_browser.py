@@ -81,6 +81,7 @@ PIXEL_CHECKS = [
     ("stencil_mask_inside", 120, 128, STENCIL_RGB, 2),
     ("stencil_mask_outside_clear", 136, 128, CLEAR_RGB, 2),
     ("custom_max_blend", 128, 77, (77, 230, 38), 2),
+    ("cw_front_face_culls_ccw", 128, 186, CLEAR_RGB, 2),
 ]
 
 

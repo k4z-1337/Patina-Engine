@@ -20,16 +20,17 @@
 - **Device-loss detection & handle-preserving recovery (`GpuDevice::recreate_device`):** Wires `set_device_lost_callback`, refuses submits cleanly with `GpuError::DeviceLost`, retains bounded droppable CPU copies across all uploaded mip levels (`max_retained_recovery_bytes`, `drop_retained_texture_copy`), and recreates every live buffer, texture (including full mip chains), sampler, shader, bind group, and pipeline behind unchanged handles (`tests/resource_table_and_recovery_proof.rs`).
 - **GPU-driven indirect draw/dispatch (`draw_indirect`, `draw_indexed_indirect`, `dispatch_indirect`):** Gated on `capabilities.has_indirect_draw` with structured `UnsupportedCapability` errors on `Tier0WebGl2Compat`, verified with compute culling + indirect draw matching CPU fallback bit-for-bit (`tests/indirect_hdr_msaa_profiler_proof.rs`).
 - **HDR `Rgba16Float` targets & MSAA 4× hardware resolve (`ColorAttachment::clear_texture_msaa`):** Queried per format (`max_msaa_samples_rgba8`, `max_msaa_samples_hdr`), proven with super-white `(4.0, 2.0, 0.5)` HDR preservation through tonemapping and diagonal MSAA 4× anti-aliasing (`tests/indirect_hdr_msaa_profiler_proof.rs`).
-- **Hardware stencil masks (`Depth24PlusStencil8`, `StencilState`, `ColorWriteMask`, `PipelineStencilExt`):** These are what `engine_render`'s `SceneTarget` and `SpriteMask` batching need.
-  - `GpuDevice::create_render_pipeline_with_stencil` builds stencil-only mask writers (`StencilState::write_reference`, `ColorWriteMask::NONE`) and mask tests (`StencilState::test_equal`). The stencil settings stay with the handle, so device-loss recovery and shader hot-reload rebuild the same pipeline.
+- **Hardware stencil masks & extended pipeline state (`Depth24PlusStencil8`, `StencilState`, `ColorWriteMask`, `FrontFace`, `RenderPipelineExt`):** These cover `engine_render`'s `SceneTarget`, `SpriteMask` batching, and clockwise-wound meshes without breaking `RenderPipelineDesc` struct literals.
+  - `GpuDevice::create_render_pipeline_ext` builds stencil-only mask writers (`StencilState::write_reference`, `ColorWriteMask::NONE`), mask tests (`StencilState::test_equal`), and clockwise front-face pipelines (`FrontFace::Cw`). All `RenderPipelineExt` settings stay with the handle across device-loss recovery and shader hot-reload.
   - `DepthAttachment::clear_depth_stencil` clears the stencil; `stencil: None` loads it from the previous pass.
   - `RenderPassEncoder::set_stencil_reference` sets the reference value.
   - Enabling stencil on a depth-only format, or giving stencil ops to a depth-only texture, returns `GpuError::InvalidDescriptor`.
-  - `create_render_pipeline` behaves exactly as before.
-  - Proven live on Mesa Vulkan and Mesa GL (`tests/stencil_proof.rs`) and in Chromium WebGPU and WebGL2 (the `lean_proof` stencil cut-out).
+  - `create_render_pipeline` behaves exactly as before (`FrontFace::Ccw`, `ColorWriteMask::ALL`, stencil disabled).
+  - Proven live on Mesa Vulkan and Mesa GL (`tests/stencil_proof.rs`, `tests/render_formats_proof.rs`) and in Chromium WebGPU and WebGL2 (`lean_proof`).
 - **More of what `engine_render` needs (all additive):**
   - `BlendMode::Custom(BlendState)`, with `BlendFactor`, `BlendOperation` and `BlendComponent::{REPLACE, ADD, MAX, OVER}`. This covers engine_render's Max shadow mask and its One/One light accumulation on both colour and alpha. Min/Max without `One` factors is refused, and so is any blend into `Rgba32Float`.
   - `BindingKind::Texture2dUnfilterable` and `NonFilteringSampler`. Binding a non-filterable format (`Rgba32Float`) to a filtering `Texture2d` slot returns a structured error.
+  - `SamplerDesc::address_w` (defaults to `AddressMode::ClampToEdge`, serde-defaulted for backward compatibility) so 3D/repeat samplers preserve `address_mode_w` across creation and recovery.
   - New texture formats `Rgba32Float`, `Depth16Unorm` and `Rgb10a2Unorm`. Rendering to `Rgba32Float` is checked against the adapter's format features; Mesa GL / WebGL2 without `EXT_color_buffer_float` refuse it with `UnsupportedCapability`.
   - New vertex formats `Float32` and `Uint32x4`.
   - `GpuDevice::write_texture_region` for padded sub-rectangle uploads. Retained recovery copies are patched too, so device loss restores the updated texels.

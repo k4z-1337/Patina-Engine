@@ -14,12 +14,13 @@
 
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
-    BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind,
-    BindingResource, BlendComponent, BlendFactor, BlendMode, BlendOperation, BlendState,
-    BufferUsage, ClearColor, ColorAttachment, ColorTargetState, CompareOp, DepthAttachment,
-    DepthState, FilterMode, GpuDevice, GpuError, NegotiationPolicy, RenderPassDesc,
-    RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages, TextureDesc, TextureFormat,
-    TextureHandle, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    AddressMode, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
+    BindingKind, BindingResource, BlendComponent, BlendFactor, BlendMode, BlendOperation,
+    BlendState, BufferUsage, ClearColor, ColorAttachment, ColorTargetState, CompareOp, CullMode,
+    DepthAttachment, DepthState, FilterMode, FrontFace, GpuDevice, GpuError, NegotiationPolicy,
+    RenderPassDesc, RenderPipelineDesc, RenderPipelineExt, SamplerDesc, ShaderDesc, ShaderStages,
+    TextureDesc, TextureFormat, TextureHandle, TextureUsage, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexStepMode,
 };
 
 const SIZE: u32 = 8;
@@ -111,6 +112,23 @@ fn full_quad(z: f32, color: [f32; 4]) -> Vec<ColorVertex> {
         [-1.0, -1.0],
         [1.0, 1.0],
         [-1.0, 1.0],
+    ]
+    .iter()
+    .map(|p| ColorVertex {
+        pos: [p[0], p[1], z],
+        color,
+    })
+    .collect()
+}
+
+fn full_quad_cw(z: f32, color: [f32; 4]) -> Vec<ColorVertex> {
+    [
+        [-1.0, -1.0],
+        [1.0, 1.0],
+        [1.0, -1.0],
+        [-1.0, -1.0],
+        [-1.0, 1.0],
+        [1.0, 1.0],
     ]
     .iter()
     .map(|p| ColorVertex {
@@ -321,6 +339,9 @@ fn custom_blends_unfilterable_floats_new_formats_vertex_attrs_and_region_uploads
             min_filter: FilterMode::Nearest,
             mag_filter: FilterMode::Nearest,
             mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::Repeat,
+            address_v: AddressMode::Repeat,
+            address_w: AddressMode::Repeat,
             ..SamplerDesc::default()
         })
         .unwrap();
@@ -742,16 +763,106 @@ fn custom_blends_unfilterable_floats_new_formats_vertex_attrs_and_region_uploads
             ..
         })
     ));
+    // 9. FrontFace::Cw vs FrontFace::Ccw with CullMode::Back, before and after device recovery.
+    let cull_shader = gpu
+        .create_shader(&ShaderDesc {
+            label: "cull_winding".to_owned(),
+            wgsl: COLOR_WGSL.to_owned(),
+        })
+        .unwrap();
+    let cull_desc = RenderPipelineDesc {
+        label: "cull_back".to_owned(),
+        shader: cull_shader,
+        vertex_buffers: vec![color_layout()],
+        color_targets: vec![ColorTargetState {
+            format: TextureFormat::Rgba8Unorm,
+            blend: BlendMode::Opaque,
+        }],
+        cull_mode: CullMode::Back,
+        ..RenderPipelineDesc::default()
+    };
+    let ccw_pipe = gpu.create_render_pipeline(&cull_desc).unwrap();
+    let cw_pipe = gpu
+        .create_render_pipeline_ext(
+            &cull_desc,
+            &RenderPipelineExt {
+                front_face: FrontFace::Cw,
+                ..RenderPipelineExt::default()
+            },
+        )
+        .unwrap();
+    let ccw_vb = gpu
+        .create_buffer_init(
+            "ccw_quad",
+            BufferUsage::VERTEX,
+            bytemuck::cast_slice(&full_quad(0.5, [0.2, 0.9, 0.4, 1.0])),
+        )
+        .unwrap();
+    let cw_vb = gpu
+        .create_buffer_init(
+            "cw_quad",
+            BufferUsage::VERTEX,
+            bytemuck::cast_slice(&full_quad_cw(0.5, [0.9, 0.3, 0.8, 1.0])),
+        )
+        .unwrap();
+    let verify_winding = |gpu: &mut GpuDevice| {
+        let draw_one = |gpu: &mut GpuDevice, pipe, vb| {
+            let mut enc = gpu.create_encoder("winding");
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "winding".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        rgba,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(pipe)?;
+                    pass.set_vertex_buffer(0, vb)?;
+                    pass.draw(0..6, 0..1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            gpu.try_submit(enc).unwrap();
+            first_px(&gpu.readback_rgba8(rgba).unwrap())
+        };
+        assert!(
+            near(draw_one(gpu, ccw_pipe, ccw_vb), [51, 230, 102, 255]),
+            "FrontFace::Ccw + CullMode::Back must draw CCW triangles"
+        );
+        assert_eq!(
+            draw_one(gpu, ccw_pipe, cw_vb),
+            [0, 0, 0, 255],
+            "FrontFace::Ccw + CullMode::Back must cull CW triangles"
+        );
+        assert_eq!(
+            draw_one(gpu, cw_pipe, ccw_vb),
+            [0, 0, 0, 255],
+            "FrontFace::Cw + CullMode::Back must cull CCW triangles"
+        );
+        assert!(
+            near(draw_one(gpu, cw_pipe, cw_vb), [230, 77, 204, 255]),
+            "FrontFace::Cw + CullMode::Back must draw CW triangles"
+        );
+    };
+    verify_winding(&mut gpu);
+
     gpu.recreate_device_blocking().expect("device recovery");
     assert_eq!(
         check(&gpu.readback_rgba8(canvas).unwrap()),
         4,
         "recovery must restore the region-patched texels"
     );
+    verify_winding(&mut gpu);
 
     eprintln!(
         "[render_formats_proof] ok: backend={:?} tier={:?} max={max_px:?} add={add_px:?} float_sample={sampled:?} \
-         rgba32float_target={hdr_result} rgb10a2=({r10},{g10},{b10},{a2}) depth16=true attrs={attr_px:?} region_recovery=true",
+         rgba32float_target={hdr_result} rgb10a2=({r10},{g10},{b10},{a2}) depth16=true attrs={attr_px:?} \
+         front_face_cw=true region_recovery=true",
         gpu.capabilities().backend,
         gpu.capabilities().tier,
     );

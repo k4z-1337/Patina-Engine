@@ -13,9 +13,9 @@ use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindingKind, BindingResource, BlendComponent, BlendMode, BlendState, BufferDesc, BufferUsage,
     ClearColor, ColorAttachment, ColorTargetState, ColorWriteMask, CompareOp, ComputePipelineDesc,
-    CullMode, DeclaredPass, DeclaredTarget, DepthAttachment, DepthState, FilterMode, GpuDevice,
-    GpuTier, IndexFormat, NegotiationPolicy, PassKind, PassPlan, PipelineStencilExt,
-    PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages,
+    CullMode, DeclaredPass, DeclaredTarget, DepthAttachment, DepthState, FilterMode, FrontFace,
+    GpuDevice, GpuTier, IndexFormat, NegotiationPolicy, PassKind, PassPlan, PrimitiveTopology,
+    RenderPassDesc, RenderPipelineDesc, RenderPipelineExt, SamplerDesc, ShaderDesc, ShaderStages,
     StencilState, TextureDesc, TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout,
     VertexFormat, VertexStepMode,
 };
@@ -559,40 +559,54 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
         cull_mode: CullMode::None,
         sample_count: 1,
     };
-    let mask_write_pipe = gpu.create_render_pipeline_with_stencil(
+    let mask_write_pipe = gpu.create_render_pipeline_ext(
         &stencil_desc,
-        &PipelineStencilExt {
+        &RenderPipelineExt {
             stencil: StencilState::write_reference(0x01),
             color_write_mask: ColorWriteMask::NONE,
+            ..RenderPipelineExt::default()
         },
     )?;
-    let mask_test_pipe = gpu.create_render_pipeline_with_stencil(
+    let mask_test_pipe = gpu.create_render_pipeline_ext(
         &stencil_desc,
-        &PipelineStencilExt {
+        &RenderPipelineExt {
             stencil: StencilState::test_equal(0x01),
             color_write_mask: ColorWriteMask::ALL,
+            ..RenderPipelineExt::default()
         },
     )?;
-    // Custom Max blend over the clear colour: max((77, 230, 10), (18, 24, 38)) = (77, 230, 38).
-    let max_blend_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
-        label: "max_blend".to_owned(),
-        fragment_entry: Some("fs_max".to_owned()),
-        color_targets: vec![ColorTargetState {
-            format: TextureFormat::Rgba8Unorm,
-            blend: BlendMode::Custom(BlendState {
-                color: BlendComponent::MAX,
-                alpha: BlendComponent::MAX,
-            }),
-        }],
-        ..stencil_desc.clone()
-    })?;
+    // Custom Max blend over the clear colour: max((77, 230, 10), (18, 24, 38)) = (77, 230, 38),
+    // paired with FrontFace::Cw + CullMode::Back so the CW quad draws and the CCW quad is culled.
+    let max_blend_pipe = gpu.create_render_pipeline_ext(
+        &RenderPipelineDesc {
+            label: "max_blend_cw".to_owned(),
+            fragment_entry: Some("fs_max".to_owned()),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Custom(BlendState {
+                    color: BlendComponent::MAX,
+                    alpha: BlendComponent::MAX,
+                }),
+            }],
+            cull_mode: CullMode::Back,
+            ..stencil_desc.clone()
+        },
+        &RenderPipelineExt {
+            front_face: FrontFace::Cw,
+            ..RenderPipelineExt::default()
+        },
+    )?;
     let stencil_quad = |x0: f32, y0: f32, x1: f32, y1: f32| {
         [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]]
     };
-    let mut stencil_verts: Vec<[f32; 2]> = Vec::with_capacity(18);
+    let stencil_quad_cw = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        [[x0, y0], [x1, y1], [x1, y0], [x0, y0], [x0, y1], [x1, y1]]
+    };
+    let mut stencil_verts: Vec<[f32; 2]> = Vec::with_capacity(24);
     stencil_verts.extend_from_slice(&stencil_quad(-0.12, -0.12, 0.0, 0.12));
     stencil_verts.extend_from_slice(&stencil_quad(-0.12, -0.12, 0.12, 0.12));
-    stencil_verts.extend_from_slice(&stencil_quad(-0.1, 0.3, 0.1, 0.5));
+    stencil_verts.extend_from_slice(&stencil_quad_cw(-0.1, 0.3, 0.1, 0.5));
+    stencil_verts.extend_from_slice(&stencil_quad(-0.08, -0.55, 0.08, -0.35));
     let stencil_vb = gpu.create_buffer_init(
         "stencil_vb",
         BufferUsage::VERTEX,
@@ -686,7 +700,7 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
             pass.set_pipeline(mask_test_pipe)?;
             pass.draw(6..12, 0..1);
             pass.set_pipeline(max_blend_pipe)?;
-            pass.draw(12..18, 0..1);
+            pass.draw(12..24, 0..1);
             Ok(())
         },
     )?;
@@ -734,7 +748,12 @@ fn main() {
     assert_eq!(
         sample(128, 77),
         [77, 230, 38, 255],
-        "custom Max blend over the clear colour"
+        "custom Max blend CW quad drawn under FrontFace::Cw + CullMode::Back"
+    );
+    assert_eq!(
+        sample(128, 186),
+        CLEAR_RGBA,
+        "CCW quad culled under FrontFace::Cw + CullMode::Back"
     );
     assert_eq!(
         sample(120, 128),

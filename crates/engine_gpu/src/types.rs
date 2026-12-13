@@ -448,6 +448,9 @@ pub struct SamplerDesc {
     pub address_u: AddressMode,
     /// Vertical address mode.
     pub address_v: AddressMode,
+    /// Depth / third-axis address mode.
+    #[serde(default)]
+    pub address_w: AddressMode,
     /// Optional depth comparison function (`Some(...)` creates a hardware comparison sampler
     /// for PCF shadow maps bound as [`BindingKind::ComparisonSampler`]).
     pub compare: Option<CompareOp>,
@@ -462,6 +465,7 @@ impl Default for SamplerDesc {
             mipmap_filter: FilterMode::Nearest,
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
+            address_w: AddressMode::ClampToEdge,
             compare: None,
         }
     }
@@ -1128,17 +1132,40 @@ impl Default for ColorWriteMask {
     }
 }
 
-/// Stencil and colour-write settings applied on top of a [`RenderPipelineDesc`] by
-/// [`crate::GpuDevice::create_render_pipeline_with_stencil`].
-///
-/// The default (stencil unused, all colour channels written) is exactly what
-/// [`crate::GpuDevice::create_render_pipeline`] builds.
+/// Which triangle winding counts as front-facing.
+#[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PipelineStencilExt {
+pub enum FrontFace {
+    /// Counter-clockwise triangles face the viewer (WebGPU default).
+    #[default]
+    Ccw,
+    /// Clockwise triangles face the viewer (mirrored meshes, some imported content).
+    Cw,
+}
+
+impl FrontFace {
+    pub(crate) fn to_wgpu(self) -> wgpu::FrontFace {
+        match self {
+            Self::Ccw => wgpu::FrontFace::Ccw,
+            Self::Cw => wgpu::FrontFace::Cw,
+        }
+    }
+}
+
+/// Extra pipeline settings applied on top of a [`RenderPipelineDesc`] by
+/// [`crate::GpuDevice::create_render_pipeline_ext`] (kept separate so existing descriptor
+/// literals keep compiling).
+///
+/// The default (stencil unused, all colour channels written, counter-clockwise front faces)
+/// is exactly what [`crate::GpuDevice::create_render_pipeline`] builds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RenderPipelineExt {
     /// Hardware stencil test and operations (requires a stencil depth format when enabled).
     pub stencil: StencilState,
     /// Colour channels written by every colour target.
     pub color_write_mask: ColorWriteMask,
+    /// Front-face winding used by `CullMode` and `@builtin(front_facing)`.
+    pub front_face: FrontFace,
 }
 
 /// Stencil load and store for a [`DepthAttachment`] on a stencil format.
@@ -1936,5 +1963,36 @@ mod tests {
             "sRGB linear-space mip average of black+white should be ~188, got {}",
             srgb_chain[1].2[0]
         );
+    }
+
+    #[test]
+    fn front_face_and_sampler_address_w_defaults_and_serde_round_trip() {
+        let ext = RenderPipelineExt::default();
+        assert_eq!(ext.front_face, FrontFace::Ccw);
+        assert_eq!(ext.color_write_mask, ColorWriteMask::ALL);
+        assert!(!ext.stencil.is_enabled());
+
+        // Legacy serialized SamplerDesc without address_w defaults to ClampToEdge.
+        let legacy = r#"{
+            "label": "s",
+            "min_filter": "Linear",
+            "mag_filter": "Linear",
+            "mipmap_filter": "Nearest",
+            "address_u": "Repeat",
+            "address_v": "Repeat",
+            "compare": null
+        }"#;
+        let parsed: SamplerDesc = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.address_w, AddressMode::ClampToEdge);
+
+        let repeat_3d = SamplerDesc {
+            address_u: AddressMode::Repeat,
+            address_v: AddressMode::Repeat,
+            address_w: AddressMode::Repeat,
+            ..SamplerDesc::default()
+        };
+        let json = serde_json::to_string(&repeat_3d).unwrap();
+        let round_trip: SamplerDesc = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, repeat_3d);
     }
 }

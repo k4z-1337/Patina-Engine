@@ -257,6 +257,7 @@ impl TextureTable {
             mipmap_filter: desc.filter,
             address_u: desc.address_mode,
             address_v: desc.address_mode,
+            address_w: desc.address_mode,
             ..SamplerDesc::default()
         })?;
 

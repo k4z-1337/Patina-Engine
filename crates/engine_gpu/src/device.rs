@@ -34,9 +34,9 @@ use crate::shader_contract::{ShaderContract, ValidatedShader, validate_contract}
 use crate::types::checked_readback_layout;
 use crate::types::{
     BindGroupDesc, BindGroupLayoutDesc, BindingKind, BindingResource, BlendMode, BufferDesc,
-    BufferUsage, ColorTarget, CompareOp, ComputePipelineDesc, IndexFormat, LoadOp,
-    PipelineStencilExt, RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderDesc, StencilOps,
-    StoreOp, SurfaceConfig, TextureDesc, TextureFormat, TextureUsage, checked_buffer_range,
+    BufferUsage, ColorTarget, CompareOp, ComputePipelineDesc, IndexFormat, LoadOp, RenderPassDesc,
+    RenderPipelineDesc, RenderPipelineExt, SamplerDesc, ShaderDesc, StencilOps, StoreOp,
+    SurfaceConfig, TextureDesc, TextureFormat, TextureUsage, checked_buffer_range,
     checked_texture_byte_size, mip_extent_2d, mip_level_count_2d,
 };
 
@@ -83,7 +83,7 @@ struct BindGroupEntryGpu {
 struct RenderPipelineEntry {
     raw: wgpu::RenderPipeline,
     desc: RenderPipelineDesc,
-    ext: PipelineStencilExt,
+    ext: RenderPipelineExt,
 }
 
 #[derive(Debug)]
@@ -629,7 +629,7 @@ impl GpuDevice {
                 label: Some(&desc.label),
                 address_mode_u: desc.address_u.to_wgpu(),
                 address_mode_v: desc.address_v.to_wgpu(),
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: desc.address_w.to_wgpu(),
                 mag_filter: desc.mag_filter.to_wgpu(),
                 min_filter: desc.min_filter.to_wgpu(),
                 mipmap_filter: desc.mipmap_filter.to_wgpu_mipmap(),
@@ -706,7 +706,7 @@ impl GpuDevice {
         }
 
         // 7. Recreate render pipelines.
-        let live_rpipes: Vec<(u32, u32, RenderPipelineDesc, PipelineStencilExt)> = self
+        let live_rpipes: Vec<(u32, u32, RenderPipelineDesc, RenderPipelineExt)> = self
             .render_pipelines
             .iter_live()
             .map(|(i, g, e)| (i, g, e.desc.clone(), e.ext))
@@ -1325,7 +1325,7 @@ impl GpuDevice {
             label: Some(&desc.label),
             address_mode_u: desc.address_u.to_wgpu(),
             address_mode_v: desc.address_v.to_wgpu(),
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: desc.address_w.to_wgpu(),
             mag_filter: desc.mag_filter.to_wgpu(),
             min_filter: desc.min_filter.to_wgpu(),
             mipmap_filter: desc.mipmap_filter.to_wgpu_mipmap(),
@@ -1409,7 +1409,7 @@ impl GpuDevice {
         })?;
 
         // 3. Collect dependent pipelines and verify all required entry points still exist.
-        let dep_render: Vec<(u32, u32, RenderPipelineDesc, PipelineStencilExt)> = self
+        let dep_render: Vec<(u32, u32, RenderPipelineDesc, RenderPipelineExt)> = self
             .render_pipelines
             .iter_live()
             .filter(|(_, _, entry)| entry.desc.shader == handle)
@@ -1749,17 +1749,18 @@ impl GpuDevice {
         &mut self,
         desc: &RenderPipelineDesc,
     ) -> Result<RenderPipelineHandle, GpuError> {
-        self.create_render_pipeline_with_stencil(desc, &PipelineStencilExt::default())
+        self.create_render_pipeline_ext(desc, &RenderPipelineExt::default())
     }
 
-    /// Creates a graphics render pipeline with hardware stencil state and a colour write mask
+    /// Creates a graphics render pipeline with extra settings: hardware stencil state, a colour
+    /// write mask and the front-face winding
     /// (e.g. a stencil-only mask writer with [`crate::ColorWriteMask::NONE`], or a mask test with
     /// [`crate::StencilState::test_equal`]). The settings are kept with the handle, so device-loss
     /// recovery and shader hot-reload rebuild the same pipeline.
-    pub fn create_render_pipeline_with_stencil(
+    pub fn create_render_pipeline_ext(
         &mut self,
         desc: &RenderPipelineDesc,
-        ext: &PipelineStencilExt,
+        ext: &RenderPipelineExt,
     ) -> Result<RenderPipelineHandle, GpuError> {
         let raw = self.compile_render_pipeline_raw(desc, ext, None)?;
         let (idx, generation) = self.render_pipelines.insert(RenderPipelineEntry {
@@ -1773,7 +1774,7 @@ impl GpuDevice {
     fn compile_render_pipeline_raw(
         &self,
         desc: &RenderPipelineDesc,
-        ext: &PipelineStencilExt,
+        ext: &RenderPipelineExt,
         shader_override: Option<&wgpu::ShaderModule>,
     ) -> Result<wgpu::RenderPipeline, GpuError> {
         for (i, ct) in desc.color_targets.iter().enumerate() {
@@ -1800,7 +1801,7 @@ impl GpuDevice {
         }
         if ext.stencil.is_enabled() && !desc.depth.is_some_and(|d| d.format.has_stencil()) {
             return Err(GpuError::InvalidDescriptor {
-                field: "PipelineStencilExt.stencil",
+                field: "RenderPipelineExt.stencil",
                 detail: format!(
                     "render pipeline `{}` enables stencil but its depth format is {:?}; use TextureFormat::Depth24PlusStencil8",
                     desc.label,
@@ -1919,7 +1920,7 @@ impl GpuDevice {
                 primitive: wgpu::PrimitiveState {
                     topology: desc.topology.to_wgpu(),
                     strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
+                    front_face: ext.front_face.to_wgpu(),
                     cull_mode: desc.cull_mode.to_wgpu(),
                     unclipped_depth: false,
                     polygon_mode: wgpu::PolygonMode::Fill,

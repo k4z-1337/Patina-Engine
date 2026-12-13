@@ -13,10 +13,10 @@
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     BlendMode, BufferUsage, ClearColor, ColorAttachment, ColorTargetState, ColorWriteMask,
-    CompareOp, DepthAttachment, DepthState, GpuDevice, GpuError, NegotiationPolicy,
-    PipelineStencilExt, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, ShaderDesc,
-    StencilFaceState, StencilOperation, StencilState, TextureDesc, TextureFormat, TextureHandle,
-    TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    CompareOp, DepthAttachment, DepthState, GpuDevice, GpuError, NegotiationPolicy, RenderPassDesc,
+    RenderPipelineDesc, RenderPipelineExt, RenderPipelineHandle, ShaderDesc, StencilFaceState,
+    StencilOperation, StencilState, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
 const SIZE: u32 = 64;
@@ -153,13 +153,15 @@ fn build(gpu: &mut GpuDevice) -> Result<Scene, GpuError> {
         }),
         ..RenderPipelineDesc::default()
     };
-    let writer = |bits| PipelineStencilExt {
+    let writer = |bits| RenderPipelineExt {
         stencil: StencilState::write_reference(bits),
         color_write_mask: ColorWriteMask::NONE,
+        ..RenderPipelineExt::default()
     };
-    let tester = |bits| PipelineStencilExt {
+    let tester = |bits| RenderPipelineExt {
         stencil: StencilState::test_equal(bits),
         color_write_mask: ColorWriteMask::ALL,
+        ..RenderPipelineExt::default()
     };
     let outside = StencilFaceState {
         compare: CompareOp::NotEqual,
@@ -172,13 +174,13 @@ fn build(gpu: &mut GpuDevice) -> Result<Scene, GpuError> {
         depth,
         plain_depth,
         vbuf,
-        write_ch1: gpu.create_render_pipeline_with_stencil(&desc, &writer(0x01))?,
-        write_ch2: gpu.create_render_pipeline_with_stencil(&desc, &writer(0x02))?,
-        test_ch1: gpu.create_render_pipeline_with_stencil(&desc, &tester(0x01))?,
-        test_ch2: gpu.create_render_pipeline_with_stencil(&desc, &tester(0x02))?,
-        outside_ch1: gpu.create_render_pipeline_with_stencil(
+        write_ch1: gpu.create_render_pipeline_ext(&desc, &writer(0x01))?,
+        write_ch2: gpu.create_render_pipeline_ext(&desc, &writer(0x02))?,
+        test_ch1: gpu.create_render_pipeline_ext(&desc, &tester(0x01))?,
+        test_ch2: gpu.create_render_pipeline_ext(&desc, &tester(0x02))?,
+        outside_ch1: gpu.create_render_pipeline_ext(
             &desc,
-            &PipelineStencilExt {
+            &RenderPipelineExt {
                 stencil: StencilState {
                     front: outside,
                     back: outside,
@@ -186,6 +188,7 @@ fn build(gpu: &mut GpuDevice) -> Result<Scene, GpuError> {
                     write_mask: 0,
                 },
                 color_write_mask: ColorWriteMask::ALL,
+                ..RenderPipelineExt::default()
             },
         )?,
     })
@@ -352,7 +355,7 @@ fn stencil_masks_write_without_colour_test_by_reference_load_across_passes_and_s
                 wgsl: SHADER.to_owned(),
             })
             .unwrap();
-        gpu.create_render_pipeline_with_stencil(
+        gpu.create_render_pipeline_ext(
             &RenderPipelineDesc {
                 shader,
                 vertex_buffers: vec![VertexBufferLayout {
@@ -374,16 +377,17 @@ fn stencil_masks_write_without_colour_test_by_reference_load_across_passes_and_s
                 depth: Some(DepthState::default()),
                 ..RenderPipelineDesc::default()
             },
-            &PipelineStencilExt {
+            &RenderPipelineExt {
                 stencil: StencilState::test_equal(1),
                 color_write_mask: ColorWriteMask::ALL,
+                ..RenderPipelineExt::default()
             },
         )
     };
     assert!(matches!(
         bad_pipe,
         Err(GpuError::InvalidDescriptor {
-            field: "PipelineStencilExt.stencil",
+            field: "RenderPipelineExt.stencil",
             ..
         })
     ));

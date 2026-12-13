@@ -3709,6 +3709,7 @@ impl Renderer3d {
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
             compare: Some(CompareOp::LessEqual),
+            ..SamplerDesc::default()
         })?;
         let linear_sampler = gpu.create_sampler(&SamplerDesc {
             label: "tonemap_linear_sampler".to_owned(),
@@ -9104,6 +9105,7 @@ impl Renderer3d {
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
             compare: None,
+            ..SamplerDesc::default()
         })?;
         let raymarch_ubo = gpu.create_buffer_init(
             "volumetric_raymarch_ubo_3d",
