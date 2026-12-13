@@ -223,14 +223,8 @@ impl SideView2d {
         if let Some(first) = def.check().into_iter().next() {
             return Err(first);
         }
-        if !(def.gravity[0] == 0.0 && def.gravity[2] == 0.0 && def.gravity[1] < 0.0) {
-            return Err(issue(
-                "destruction.not_side_view",
-                "gravity".into(),
-                "gravity along -y, as recipes cook it",
-                format!("{:?}", def.gravity),
-                "A side view stands structures cooked with y up.",
-            ));
+        if let Some(i) = def.not_side_view() {
+            return Err(i);
         }
         let mut view = Self {
             id: def.id,

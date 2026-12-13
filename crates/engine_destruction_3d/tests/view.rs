@@ -294,3 +294,25 @@ fn a_cap_of_zero_removes_loose_pieces_and_bad_structures_are_refused() {
         Some(PieceShape::Box { .. })
     ));
 }
+
+/// A 3D view stands any gravity: a column turned z-down, which the 2D side view refuses
+/// (`destruction.not_side_view`), stands here, one fixed body per structural piece.
+#[test]
+fn a_structure_cooked_with_any_gravity_stands_in_a_3d_view() {
+    let mut def = grid([0.3, 3.0, 0.3], [1, 3, 1]);
+    def.gravity = [0.0, 0.0, -9.81];
+    assert!(def.check().is_empty());
+    let mut bodies = world();
+    let view = StructureView3d::build(&mut bodies, &def, [0.0; 3], ROOMY);
+    assert!(view.is_ok(), "{:?}", view.err());
+    let structural = def
+        .pieces
+        .iter()
+        .filter(|p| p.role == engine_destruction::Role::Structural)
+        .count();
+    assert_eq!(
+        bodies.ids().count(),
+        structural + 1,
+        "the ground and each piece"
+    );
+}

@@ -402,6 +402,33 @@ fn bad_structures_and_repeated_events_are_refused_without_side_effects() {
         (e.code, e.path.as_str()),
         ("destruction.shapeless_piece", "pieces[3].shape")
     );
+    // Gravity not along -y: the side view's "up" is not the structure's. The structure's own
+    // rule gives the view's refusal, word for word.
+    let mut z_down = dollhouse();
+    z_down.gravity = [0.0, 0.0, -9.81];
+    let e = SideView2d::build(&mut world, &z_down, ORIGIN, budgets)
+        .err()
+        .unwrap();
+    assert_eq!(
+        (
+            e.code,
+            e.path.as_str(),
+            e.expected.as_str(),
+            e.got.as_str(),
+            e.hint.as_str()
+        ),
+        (
+            "destruction.not_side_view",
+            "gravity",
+            "gravity along -y, as recipes cook it",
+            "[0.0, 0.0, -9.81]",
+            "A side view stands structures cooked with y up."
+        )
+    );
+    assert_eq!(z_down.not_side_view(), Some(e));
+    let mut moon = dollhouse();
+    moon.gravity = [0.0, -1.62, 0.0];
+    assert_eq!(moon.not_side_view(), None);
     let far = SideView2d::build(&mut world, &dollhouse(), [2.0e6, 0.0], budgets)
         .err()
         .unwrap();

@@ -154,6 +154,25 @@ impl StructureDef {
             .map(Issue::shapeless_piece)
     }
 
+    /// Why a 2D side view cannot stand this structure: its gravity is not along -y, as recipes
+    /// cook it, so its "up" is not the view's. A 2D-only judgement, built only with the
+    /// `side-view-2d` feature: a 3D view stands any gravity, so it is no part of
+    /// [`Self::check`] or [`Self::validate`]. Zero or non-finite gravity is [`Self::check`]'s.
+    #[cfg(feature = "side-view-2d")]
+    #[must_use]
+    pub fn not_side_view(&self) -> Option<Issue> {
+        let g = self.gravity;
+        (!(g[0] == 0.0 && g[2] == 0.0 && g[1] < 0.0)).then(|| {
+            Issue::new(
+                "destruction.not_side_view",
+                "gravity",
+                "gravity along -y, as recipes cook it",
+                format!("{g:?}"),
+                "A side view stands structures cooked with y up.",
+            )
+        })
+    }
+
     /// Problems with the data itself: limits, unknown references, non-finite or impossible
     /// numbers. Empty when the structure can be built; [`Self::validate`] adds load checks.
     #[must_use]
