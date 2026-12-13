@@ -634,10 +634,10 @@ Rows marked built exist; the others are planned. They are shared, undoable comma
 
 ## Render seam (Antigravity's debris proof, hub #2581)
 
-Antigravity's instanced debris proof is on the `lean-graphics-first-slice` branch at `4cc21a4`, not on main. It takes `DebrisChunkInput3d { stable_piece_id: u64, class, material_slot: u16, position_world: [f64; 3], rotation_quat: [f32; 4], scale, tint, bounding_radius_local }`, with three classes kept apart (`StructuralPiece`, `SettledRubble`, `CosmeticShard`) and cosmetic shards shed first. These match the plan's debris lifecycle, with one correction:
+Antigravity's instanced debris proof is on main in `engine_gpu_3d` (`debris3d.rs`, the `debris_3d` example), merged from the `lean-graphics-first-slice` branch. Nothing uses it yet: the engine's current renderer, Studio and MCP do not draw through it. It takes `DebrisChunkInput3d { key: Option<PieceKey>, class, material_slot: u16, position_world: [f64; 3], rotation_quat: [f32; 4], ... }`, with three classes kept apart (`StructuralPiece`, `SettledRubble`, `CosmeticShard`) and cosmetic shards shed first. These match the plan's debris lifecycle:
 
-- A piece is named by the pair `(StructureId u64, PieceId u32)`, and that pair cannot be packed into one `u64` without loss. The contract is `engine_destruction::PieceKey { structure: StructureId, piece: PieceId }`, which serialises as `{"structure": u64, "piece": u32}`. The render input should carry it, or the same two fields, `structure: u64, piece: u32`, in place of `stable_piece_id: u64`.
-- Cosmetic shards have no stable piece ID. They are seeded from the journal event and are never saved or sent.
+- A piece is named by the pair `(StructureId u64, PieceId u32)`, which cannot be packed into one `u64` without loss. The render input carries `PieceKey { structure: u64, piece: u32 }`, matching `engine_destruction::PieceKey` (an earlier proof used a single `stable_piece_id: u64`).
+- Cosmetic shards have no stable piece ID (`key: None`). They are seeded from the journal event and are never saved or sent.
 
 ## Seams at HEAD, reviewed
 
