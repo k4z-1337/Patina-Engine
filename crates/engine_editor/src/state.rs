@@ -5487,12 +5487,19 @@ end
 
     /// Files' "Open beside Map": opens `rel_path` with the Map and Script side by side. A script
     /// Studio could not load is refused first, as opening it is, so a refusal leaves the layout
-    /// as it was (no split turned on with no script in it); otherwise the split is turned on and
-    /// the file opened as [`Self::open_project_file`] opens it.
+    /// as it was (no split turned on with no script in it). A file that is not there (a Missing
+    /// row) opens its Missing preview as [`Self::open_project_file`] opens it, with the split
+    /// left as it was: there is no script to put beside the map. Otherwise the split is turned
+    /// on and the file opened as [`Self::open_project_file`] opens it.
     pub fn open_project_file_beside_map(&mut self, rel_path: &str) {
+        let norm = rel_path.replace('\\', "/");
+        let missing = self
+            .files
+            .entries
+            .get(&norm)
+            .is_some_and(|entry| entry.is_missing);
         #[cfg(not(target_family = "wasm"))]
         {
-            let norm = rel_path.replace('\\', "/");
             let script =
                 self.files.entries.get(&norm).is_some_and(|entry| {
                     entry.kind == ProjectItemKind::Script && !entry.is_missing
@@ -5501,7 +5508,9 @@ end
                 return;
             }
         }
-        self.files.split_script_beside_map = true;
+        if !missing {
+            self.files.split_script_beside_map = true;
+        }
         self.open_project_file(rel_path);
     }
 

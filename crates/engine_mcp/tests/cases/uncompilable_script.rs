@@ -14,6 +14,7 @@
 //! names, and a script fixed outside Studio with the file's own text; its behavior card judges
 //! a backslash-separated asset as that script. Play refuses every asset validation refuses
 //! (backslashes, absolute, outside the project, ...) in validation's words, never as missing.
+//! "Open beside Map" on a script with no file leaves the split as it was.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1658,11 +1659,104 @@ fn a_refused_open_beside_map_leaves_the_layout_as_it_was() {
     }
 }
 
+/// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
+/// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
+/// script, selection and every held script (text and dirty state) unchanged, and the split left
+/// as it was: off from the map or another script's tab, and still on, showing the script it
+/// showed, when it already was. It used to turn the split on beside the Missing preview, with
+/// no script of its own in the pane. Nothing is written, including after Save All; Play still
+/// calls the script missing and Studio's problems equal MCP's. MCP has no split or open verb;
+/// it reports the same missing script.
+#[test]
+fn open_beside_map_on_a_missing_script_leaves_the_split_as_it_was() {
+    let layout = |s: &StudioState| {
+        let held: std::collections::BTreeSet<(String, String, bool)> = s
+            .scripts
+            .documents
+            .iter()
+            .map(|(path, doc)| (path.clone(), doc.source.clone(), doc.is_dirty()))
+            .collect();
+        (
+            (
+                s.files.split_script_beside_map,
+                s.files.open_tabs.clone(),
+                s.files.active_tab,
+            ),
+            (
+                s.scripts.active_script.clone(),
+                s.scripts.surface,
+                s.selected_entity,
+            ),
+            (s.last_error_banner.clone(), held),
+        )
+    };
+    for start in ["the map", "another script's tab", "a split already on"] {
+        let run = |beside: bool| {
+            let (_p, root) = with_prefabs();
+            std::fs::write(root.join(OTHER), "object Other\nend\n").unwrap();
+            std::fs::remove_file(root.join(GUIDE)).unwrap();
+            let mut s = studio(&root);
+            assert_eq!(s.files.entries.get(GUIDE).map(|e| e.is_missing), Some(true));
+            match start {
+                "another script's tab" => s.open_project_file(OTHER),
+                "a split already on" => s.open_project_file_beside_map(OTHER),
+                _ => {}
+            }
+            let split = start == "a split already on";
+            assert_eq!(s.files.split_script_beside_map, split, "from {start}");
+            let other = s.scripts.active_script.clone();
+            let mut c = open(&root, true);
+            let mcp = mcp_problems(&mut c);
+            drop(c);
+            assert!(
+                mcp.iter().any(|p| p["code"] == "scene.script_missing"),
+                "{mcp:?}"
+            );
+            let before = files(&root);
+            s.last_error_banner = None;
+            if beside {
+                s.open_project_file_beside_map(GUIDE);
+            } else {
+                s.open_project_file(GUIDE);
+            }
+            let after = layout(&s);
+            assert_eq!(
+                s.files.split_script_beside_map, split,
+                "from {start}: as it was"
+            );
+            assert!(
+                matches!(
+                    &s.files.open_tabs[s.files.active_tab],
+                    engine_editor::OpenTabKind::AssetPreview { rel_path, is_missing: true, .. }
+                        if rel_path == GUIDE
+                ),
+                "from {start}: its Missing preview"
+            );
+            assert_eq!(s.scripts.surface, engine_editor::WorkspaceSurface::Map);
+            assert_eq!(
+                s.scripts.active_script, other,
+                "from {start}: the pane's script"
+            );
+            assert!(
+                !s.scripts.documents.contains_key(GUIDE),
+                "from {start}: no draft"
+            );
+            let play = s.start_play().unwrap_err().to_string();
+            assert!(play.ends_with(&format!("`{GUIDE}` (attached to #2) is missing.")));
+            assert_eq!(studio_problems(&s), mcp, "from {start}");
+            s.execute_command_action(engine_editor::CommandAction::SaveAll);
+            assert_eq!(files(&root), before, "from {start}: nothing written");
+            after
+        };
+        assert_eq!(run(true), run(false), "from {start}: as opening it does");
+    }
+}
+
 /// "Open beside Map" keeps its results for other scripts: a held script (clean, with unsaved
 /// edits, or uncompilable) and one fixed outside Studio since the project opened open in a
 /// Script tab beside the map with the split on (the file's own text for the fixed one); a
-/// script with no file opens its Missing preview with the split on, as before; and a plain
-/// open leaves the split off.
+/// script with no file opens its Missing preview with the split left off (item 126); and a
+/// plain open leaves the split off.
 #[test]
 fn open_beside_map_keeps_its_results_for_other_scripts() {
     let beside = |s: &StudioState, case: &str| {
@@ -1730,8 +1824,8 @@ fn open_beside_map_keeps_its_results_for_other_scripts() {
     assert_eq!(s.files.entries.get(GUIDE).map(|e| e.is_missing), Some(true));
     s.open_project_file_beside_map(GUIDE);
     assert!(
-        s.files.split_script_beside_map,
-        "missing: the split is on, as before"
+        !s.files.split_script_beside_map,
+        "missing: the split left off (item 126)"
     );
     assert!(
         matches!(
