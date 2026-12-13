@@ -12,11 +12,14 @@ workspace = true
 [features]
 # The shared core (IDs, materials, presets, the support graph) has no features. These name
 # the dimension-specific budget tables; the 2D and 3D runtimes join them later (Phase 1+).
-side-view-2d = []
+# The 2D side view's stand rules judge with the 2D solver's own body checks and limits,
+# without the solver.
+side-view-2d = ["dep:engine_physics_rapier2d"]
 structure-3d = []
 
 [dependencies]
 serde.workspace = true
+engine_physics_rapier2d = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

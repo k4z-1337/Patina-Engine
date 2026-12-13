@@ -32,7 +32,7 @@ use engine_destruction::{
     Structure, StructureDef, StructureId, journal::DamageKind,
 };
 use engine_physics_rapier2d::{
-    BodyKind, Collider2d, CompoundBody2d, DynamicsWorld, PART_MASS_KG, Part2d, RigidBody2d, Shape,
+    BodyKind, Collider2d, CompoundBody2d, DynamicsWorld, PART_MASS_KG, Part2d, Shape,
 };
 pub use save::{SectionSave, SideViewSave, VIEW_SAVE_VERSION};
 use std::collections::{BTreeMap, VecDeque};
@@ -195,14 +195,7 @@ fn issue(code: &'static str, path: String, expected: &str, got: String, hint: &s
 
 /// `v` as an `f32` pixel value, refused if it is not finite or beyond [`MAX_PX`].
 fn px(v: f64, path: impl FnOnce() -> String) -> Result<f32, Issue> {
-    if !(v.is_finite() && v.abs() <= MAX_PX) {
-        return Err(Issue::out_of_range_2d(path(), v));
-    }
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "bounded to 1e6 above, so this rounds to the nearest f32 and cannot overflow"
-    )]
-    Ok(v as f32)
+    engine_destruction::model::side_view_px(v, path)
 }
 
 impl SideView2d {
@@ -264,6 +257,11 @@ impl SideView2d {
         if let Some(i) = def.out_of_range_2d(origin_px, ppm) {
             return Err(i);
         }
+        // And that the solver takes every body, in this world, judged as the scene check
+        // judges it.
+        if let Some(i) = def.solver_refuses_2d(ppm, world.body_count()) {
+            return Err(i);
+        }
         // Spawn only after every piece is known to fit, and undo a partial spawn.
         let ids: Vec<PieceId> = view.pieces.keys().copied().collect();
         for (n, id) in ids.iter().enumerate() {
@@ -286,7 +284,7 @@ impl SideView2d {
     /// The fixed body of an intact or waiting piece.
     #[must_use]
     pub fn piece_body(&self, piece: PieceId) -> String {
-        format!("destruct-{}-p{}", self.id.0, piece.0)
+        engine_destruction::model::side_view_body_2d(self.id, piece)
     }
 
     /// The body of a loose section, named by its lowest piece.
@@ -812,21 +810,8 @@ impl SideView2d {
     fn spawn_fixed(&self, world: &mut DynamicsWorld, id: PieceId) -> Result<(), Issue> {
         let p = &self.pieces[&id];
         let at = |a| format!("pieces[id={}].centre_of_mass[{a}]", id.0);
-        let half = |a| format!("pieces[id={}].shape.half_m[{a}]", id.0);
-        let body = RigidBody2d {
-            id: self.piece_body(id),
-            kind: BodyKind::Fixed,
-            collider: Collider2d {
-                shape: Shape::Box {
-                    half: [
-                        px(p.half_m[0] * self.ppm, || half(0))?,
-                        px(p.half_m[1] * self.ppm, || half(1))?,
-                    ],
-                },
-                ..Collider2d::default()
-            },
-            ..RigidBody2d::default()
-        };
+        let body =
+            engine_destruction::model::side_view_fixed_body_2d(self.id, id, p.half_m, self.ppm)?;
         let position = [
             px(self.origin_px[0] + p.centre_m[0] * self.ppm, || at(0))?,
             px(self.origin_px[1] - p.centre_m[1] * self.ppm, || at(1))?,
@@ -956,11 +941,5 @@ pub fn debris_hits(views: &[&SideView2d], world: &DynamicsWorld) -> Vec<(Structu
 }
 
 fn solver_refused(id: &str, e: String) -> Issue {
-    issue(
-        "destruction.solver_refused",
-        id.to_owned(),
-        "a body the 2D solver accepts",
-        e,
-        "Check the piece sizes and the world's pixels per metre.",
-    )
+    Issue::solver_refused(id, e)
 }

@@ -313,6 +313,14 @@ pub use simulation::{BodyState, DynamicsWorld, Pair2d, RESTORE_ULPS, RayHit2d, S
 /// Bodies one world may hold, authored and engine-made together.
 pub const MAX_BODIES: u32 = 4096;
 
+/// The solver's refusal of body `id` when its world has no room for it ([`MAX_BODIES`]) or
+/// already holds a body of that ID. Without the solver too, so checks before Play word it
+/// as the solver does.
+#[must_use]
+pub fn body_refused(id: &str) -> String {
+    format!("invalid or duplicate body {id}")
+}
+
 /// Pixels per metre in a world with default settings: the world Studio's Play, MCP's
 /// `debug_session` and an exported game stand a scene in. Without the solver too, so checks
 /// before Play judge with the same scale.

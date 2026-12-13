@@ -1298,6 +1298,7 @@ dependencies = [
 name = "engine_destruction"
 version = "0.1.0"
 dependencies = [
+ "engine_physics_rapier2d",
  "serde",
  "serde_json",
 ]

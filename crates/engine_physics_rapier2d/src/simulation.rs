@@ -133,7 +133,7 @@ impl DynamicsWorld {
             || !finite(position)
             || !angle.is_finite()
         {
-            return Err(format!("invalid or duplicate body {}", def.id));
+            return Err(crate::body_refused(&def.id));
         }
         let mut body = match def.kind {
             BodyKind::Dynamic => RigidBodyBuilder::dynamic(),
@@ -160,6 +160,11 @@ impl DynamicsWorld {
         );
         Ok(())
     }
+    /// Bodies this world holds, authored and engine-made, at most [`MAX_BODIES`].
+    #[must_use]
+    pub fn body_count(&self) -> u32 {
+        u32::try_from(self.entries.len()).unwrap_or(u32::MAX)
+    }
     fn has_room(&self) -> bool {
         u32::try_from(self.entries.len()).is_ok_and(|n| n < MAX_BODIES)
     }
@@ -177,7 +182,7 @@ impl DynamicsWorld {
             || !finite(position)
             || !angle.is_finite()
         {
-            return Err(format!("invalid or duplicate body {}", def.id));
+            return Err(crate::body_refused(&def.id));
         }
         let builders = def
             .parts

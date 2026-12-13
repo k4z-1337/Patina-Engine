@@ -1188,6 +1188,66 @@ fn the_dollhouse_cut_against_the_gates() {
     );
 }
 
+/// A concrete grid recipe, cooked as structure `id`.
+fn grid(size_m: [f64; 3], cells: [u32; 3], id: u64) -> StructureDef {
+    CookSpec {
+        recipe: Recipe::Grid { size_m, cells },
+        material: MaterialPreset::Concrete,
+        origin: [0.0; 3],
+    }
+    .cook(StructureId(id))
+    .unwrap()
+}
+
+/// The 2D solver's refusal, as its view and the structure's own rule word it.
+fn solver_refused(body: &str, got: &str) -> engine_destruction::Issue {
+    engine_destruction::Issue::solver_refused(body, got)
+}
+
+/// The view refuses a body the solver would refuse before it spawns anything, with the
+/// structure's own rule's words (`solver_refuses_2d`), which checks before Play judge with: a
+/// piece wider or higher than the solver takes, and a world with no room for every piece,
+/// counting the bodies already in it. At the solver's limits it stands.
+#[test]
+fn the_solver_refuses_a_body_before_the_view_spawns_anything() {
+    let budgets = Preset::Structural.budgets_2d(false);
+    let mut world = world_with_room();
+    let ppm = world.settings().pixels_per_metre;
+    // A 600 m cell is 300 m, 9,600 px, either side of its centre: the solver takes 8,192.
+    let wide = grid([600.0, 1.0, 1.0], [1, 1, 1], 9);
+    let want = solver_refused(
+        "destruct-9-p1",
+        "invalid shape, offset or velocity for destruct-9-p1",
+    );
+    assert_eq!(wide.solver_refuses_2d(ppm, 0), Some(want.clone()));
+    let refused = SideView2d::build(&mut world, &wide, [0.0, 0.0], budgets);
+    assert_eq!(refused.err(), Some(want));
+    assert_eq!(world.body_count(), 0, "nothing half-built");
+    let widest = grid([512.0, 1.0, 1.0], [1, 1, 1], 9);
+    assert_eq!(widest.solver_refuses_2d(ppm, 0), None);
+    // 4,096 pieces fill a world; one more body has no room, named as the solver names it.
+    let full = grid([64.0, 64.0, 0.2], [64, 64, 1], 10);
+    assert_eq!(full.solver_refuses_2d(ppm, 0), None);
+    assert!(SideView2d::build(&mut world, &full, [0.0, 0.0], budgets).is_ok());
+    assert_eq!(world.body_count(), 4096);
+    let one = grid([1.0, 1.0, 1.0], [1, 1, 1], 11);
+    let want = solver_refused("destruct-11-p1", "invalid or duplicate body destruct-11-p1");
+    assert_eq!(one.solver_refuses_2d(ppm, 0), None, "alone it stands");
+    assert_eq!(one.solver_refuses_2d(ppm, 4096), Some(want.clone()));
+    let refused = SideView2d::build(&mut world, &one, [0.0, 0.0], budgets);
+    assert_eq!(refused.err(), Some(want));
+    assert_eq!(world.body_count(), 4096);
+    let over = grid([64.0, 65.0, 0.2], [64, 65, 1], 12);
+    assert_eq!(
+        over.solver_refuses_2d(ppm, 0),
+        Some(solver_refused(
+            "destruct-12-p4097",
+            "invalid or duplicate body destruct-12-p4097"
+        ))
+    );
+    assert_eq!(full.side_view_bodies_2d(), 4096);
+}
+
 /// A world with nothing in it, for standing structures far from the origin.
 fn world_with_room() -> DynamicsWorld {
     DynamicsWorld::new(Settings::default()).unwrap()

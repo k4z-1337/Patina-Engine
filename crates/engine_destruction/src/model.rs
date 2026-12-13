@@ -155,6 +155,68 @@ impl Issue {
             "Move the structure nearer the origin, or use fewer pixels per metre.",
         )
     }
+
+    /// The 2D solver refused body `body` ([`side_view_body_2d`]) with `got`, its own words.
+    #[cfg(feature = "side-view-2d")]
+    #[must_use]
+    pub fn solver_refused(body: impl Into<String>, got: impl Into<String>) -> Self {
+        Self::new(
+            "destruction.solver_refused",
+            body,
+            "a body the 2D solver accepts",
+            got,
+            "Check the piece sizes and the world's pixels per metre.",
+        )
+    }
+}
+
+/// The name of the fixed body a 2D side view stands piece `piece` of structure `id` as.
+#[cfg(feature = "side-view-2d")]
+#[must_use]
+pub fn side_view_body_2d(id: StructureId, piece: PieceId) -> String {
+    format!("destruct-{}-p{}", id.0, piece.0)
+}
+
+/// `v` pixels as a 2D side view places it: rounded to the nearest `f32`, refused
+/// ([`Issue::out_of_range_2d`] at `path`) when not finite or beyond [`MAX_SIDE_VIEW_PX`].
+#[cfg(feature = "side-view-2d")]
+pub fn side_view_px(v: f64, path: impl FnOnce() -> String) -> Result<f32, Issue> {
+    if !(v.is_finite() && v.abs() <= MAX_SIDE_VIEW_PX) {
+        return Err(Issue::out_of_range_2d(path(), v));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "bounded to 1e6 above, so this rounds to the nearest f32 and cannot overflow"
+    )]
+    Ok(v as f32)
+}
+
+/// The fixed body a 2D side view stands structural piece `piece` of structure `id` as: a box
+/// `half_m` wide and high (`z` is depth) at `ppm` pixels per metre, with the solver's default
+/// collider otherwise. Refused when a half extent is beyond the view's range.
+#[cfg(feature = "side-view-2d")]
+pub fn side_view_fixed_body_2d(
+    id: StructureId,
+    piece: PieceId,
+    half_m: [f64; 3],
+    ppm: f64,
+) -> Result<engine_physics_rapier2d::RigidBody2d, Issue> {
+    use engine_physics_rapier2d::{BodyKind, Collider2d, RigidBody2d, Shape};
+    let half = |a| move || format!("pieces[id={}].shape.half_m[{a}]", piece.0);
+    Ok(RigidBody2d {
+        id: side_view_body_2d(id, piece),
+        kind: BodyKind::Fixed,
+        collider: Collider2d {
+            shape: Shape::Box {
+                half: [
+                    side_view_px(half_m[0] * ppm, half(0))?,
+                    side_view_px(half_m[1] * ppm, half(1))?,
+                ],
+            },
+            ..Collider2d::default()
+        },
+        ..RigidBody2d::default()
+    })
 }
 
 fn count(n: usize) -> u64 {
@@ -204,20 +266,8 @@ impl StructureDef {
     pub fn out_of_range_2d(&self, origin_px: [f32; 2], ppm: f32) -> Option<Issue> {
         let ppm = f64::from(ppm);
         let origin = origin_px.map(f64::from);
-        let mut boxes: Vec<_> = self
-            .pieces
-            .iter()
-            .filter(|p| p.role == Role::Structural)
-            .filter_map(|p| {
-                let Some(PieceShape::Box { half_m }) = &p.shape else {
-                    return None;
-                };
-                Some((p.id, p.centre_of_mass, *half_m))
-            })
-            .collect();
-        boxes.sort_by_key(|(id, _, _)| *id);
         let beyond = |v: f64| !(v.is_finite() && v.abs() <= MAX_SIDE_VIEW_PX);
-        for (id, centre, half) in boxes {
+        for (id, centre, half) in self.side_view_boxes() {
             for (a, v) in [(0, half[0] * ppm), (1, half[1] * ppm)] {
                 if beyond(v) {
                     let path = format!("pieces[id={}].shape.half_m[{a}]", id.0);
@@ -232,6 +282,73 @@ impl StructureDef {
                     let path = format!("pieces[id={}].centre_of_mass[{a}]", id.0);
                     return Some(Issue::out_of_range_2d(path, v));
                 }
+            }
+        }
+        None
+    }
+
+    /// The bodies a 2D side view stands this structure as, in piece ID order: each structural
+    /// piece with a box, its ID, centre and half extents.
+    #[cfg(feature = "side-view-2d")]
+    fn side_view_boxes(&self) -> Vec<(PieceId, [f64; 3], [f64; 3])> {
+        let mut boxes: Vec<_> = self
+            .pieces
+            .iter()
+            .filter(|p| p.role == Role::Structural)
+            .filter_map(|p| {
+                let Some(PieceShape::Box { half_m }) = &p.shape else {
+                    return None;
+                };
+                Some((p.id, p.centre_of_mass, *half_m))
+            })
+            .collect();
+        boxes.sort_by_key(|(id, _, _)| *id);
+        boxes
+    }
+
+    /// How many bodies a 2D side view stands this structure as: one fixed box per structural
+    /// piece with a box. A world counts them against its
+    /// [`engine_physics_rapier2d::MAX_BODIES`] once it stands.
+    #[cfg(feature = "side-view-2d")]
+    #[must_use]
+    pub fn side_view_bodies_2d(&self) -> u32 {
+        let n = self
+            .pieces
+            .iter()
+            .filter(|p| {
+                p.role == Role::Structural && matches!(p.shape, Some(PieceShape::Box { .. }))
+            })
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
+    /// The first body the 2D solver would refuse as a 2D side view stands this structure, at
+    /// `ppm` pixels per metre in a world already holding `standing` bodies
+    /// ([`Issue::solver_refused`], in the solver's own words): for each structural piece with
+    /// a box, in piece ID order, as the view spawns them, its fixed body
+    /// ([`side_view_fixed_body_2d`]) failing the solver's own check (a half extent outside
+    /// what it accepts), then the world having no room for it
+    /// ([`engine_physics_rapier2d::MAX_BODIES`]). Judged without a solver, after
+    /// [`Self::out_of_range_2d`], as the view judges it before spawning: where nothing is out
+    /// of range, the solver refuses nothing else of a fixed box in a world. A 2D-only
+    /// judgement, built only with the `side-view-2d` feature: no part of [`Self::check`] or
+    /// [`Self::validate`], and a 3D view has its own solver.
+    #[cfg(feature = "side-view-2d")]
+    #[must_use]
+    pub fn solver_refuses_2d(&self, ppm: f32, standing: u32) -> Option<Issue> {
+        let ppm = f64::from(ppm);
+        let room = u64::from(engine_physics_rapier2d::MAX_BODIES);
+        for (n, (piece, _, half)) in self.side_view_boxes().into_iter().enumerate() {
+            let body = match side_view_fixed_body_2d(self.id, piece, half, ppm) {
+                Ok(body) => body,
+                Err(i) => return Some(i),
+            };
+            if let Err(e) = body.validate() {
+                return Some(Issue::solver_refused(body.id, e));
+            }
+            if u64::from(standing).saturating_add(count(n)) >= room {
+                let got = engine_physics_rapier2d::body_refused(&body.id);
+                return Some(Issue::solver_refused(body.id, got));
             }
         }
         None
