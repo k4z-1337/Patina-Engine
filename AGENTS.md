@@ -218,6 +218,15 @@ Cargo does not garbage-collect old hashed test executables, debug examples, or p
 5. **Screenshots and captions must not mislead.** After a material UI change, a README screenshot or caption that no longer honestly represents the product is replaced, re-captioned, or removed in the same slice — or, if a fresh screenshot genuinely cannot land in that slice, named plainly as remaining in the check-in.
 6. **Honest and concise.** No inflated, planned, or unproven claims; no transient disk/CI bookkeeping, task codes, or AI boilerplate in the README. Claims are verified against code at the HEAD being pushed, not against older docs.
 
+## HARD RULE — COMMIT, PUSH AND MERGE OFTEN (Matthew, 2026-12-13)
+
+Work that exists only in one checkout can be lost. Every agent working on Patina — Claude, Antigravity, Codex, or anyone else — keeps work committed, pushed and integrated:
+
+1. **Commit and push every finished slice.** Checkpoint-commit and push sooner when a slice runs long or touches many files. No long-lived pile of uncommitted work.
+2. **Integrate branches into `main` often.** Merge a branch in verified increments, at least daily and sooner after a few slices. Never let a branch drift for hundreds of commits. After a merge, sync the branch with current `main` before more branch work.
+3. **Frequent never means broken.** Every push and merge keeps its gates honest. The README and HANDOFF rules still apply, commits stay attributed to Matthew with no AI boilerplate, and disk bookkeeping stays out of git. If a full merge is unsafe, merge the largest safe verified increment and name what remains.
+4. **Say what is not yet integrated.** Every check-in names any uncommitted, unpushed or unmerged work, and how long it has been outstanding.
+
 ## Handoff and changes
 
 Keep [the living handoff](docs/HANDOFF.md) current when starting work, discovering a blocker, and before every push. Use short, focused commits. Preserve authorship and licenses. Finish the standalone 2D engine first.
