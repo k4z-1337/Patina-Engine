@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705), and a destructible placed beyond the side view's 1,000,000 px is judged once, where its transform places it, before Play (item 96, hub #2708), a body the 2D solver would refuse is judged once, in the world every host stands destructibles in, before Play (item 97, hub #2712), a recipe alone whose cooked structure its check refuses is reported before Play (item 98, hub #2719), and Studio offers a map's crash-recovery copy only while recovering it would be accepted (item 99, hub #2722). MCP map recovery was blocked on a decision (item 100, hub #2727); on Peter's ruling, map recovery is one undoable entry in Studio and over MCP's `scene_recover` (item 101, hub #2730), and MCP's `scene_save` clears the map's recovery copy as Studio's save does (item 102, hub #2734), and, for a map opened through a link, MCP offers, recovers and clears the link's own copy, as Studio does (item 103, hub #2737). The `destruction` tool and Studio's inspector now call an uncooked destructible an error, as Play, validation and export do (item 104, hub #2740), and lead with a missing transform as validation and export do (item 105, hub #2743).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705), and a destructible placed beyond the side view's 1,000,000 px is judged once, where its transform places it, before Play (item 96, hub #2708), a body the 2D solver would refuse is judged once, in the world every host stands destructibles in, before Play (item 97, hub #2712), a recipe alone whose cooked structure its check refuses is reported before Play (item 98, hub #2719), and Studio offers a map's crash-recovery copy only while recovering it would be accepted (item 99, hub #2722). MCP map recovery was blocked on a decision (item 100, hub #2727); on Peter's ruling, map recovery is one undoable entry in Studio and over MCP's `scene_recover` (item 101, hub #2730), and MCP's `scene_save` clears the map's recovery copy as Studio's save does (item 102, hub #2734), and, for a map opened through a link, MCP offers, recovers and clears the link's own copy, as Studio does (item 103, hub #2737). The `destruction` tool and Studio's inspector now call an uncooked destructible an error, as Play, validation and export do (item 104, hub #2740), and lead with a missing transform as validation and export do (item 105, hub #2743). Studio's Play and MCP's `debug_session` list a destructible with no transform once instead of skipping it silently (item 106, hub #2746).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -3072,7 +3072,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Item 104's test now expects the missing transform for its uncooked, no-transform case.
       - **Old code and mutations (rerun on the final code):** the sources at `5311775`, and `judge` with the placement check dropped, each fail 3 MCP tests and the inspector test. Dropping the `component_invalid` finding after the missing transform fails the eleven-case test.
     - **Still different (named, not taken):**
-      - Play and `debug_session` skip an unplaced destructible without listing it (item 80, unchanged).
+      - Play and `debug_session` skip an unplaced destructible without listing it (item 80, unchanged). Taken in item 106.
       - For settings that do not read, validation leads with the registry's problem, the tool leads with the missing transform and then `component_invalid`, and export gives the missing transform alone.
     - **Not proven:** Studio's inspector is checked through its report, not by pixels; ran on 64-bit native Linux only.
     - **Run:**
@@ -3101,11 +3101,90 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - the check-to-use link race, and the two MCP-only link refusals.
       - **New:** the two differences named above.
 
+106. **Studio's Play and MCP's `debug_session` list a destructible with no transform once, as `scene.destructible_no_transform` (hub #2746, queue item 3).**
+    - **From code at `fd70d65`:**
+      - Studio's Play, MCP's `debug_session` and the game's runtime (`engine::destruction2d::start_from` / the exported player) all stand destructibles with `engine_destruction_2d::runtime::Destruction2d::build_from`.
+      - `build_from` skipped an entity with a `Destructible` but no ECS `Transform` with a bare `continue`. Only the registry's `engine.transform` puts a `Transform` on an entity, so this is exactly a destructible whose resolved components have no `engine.transform`.
+      - Every other refused destructible goes to `skipped`, in scene ID order, one entry per finding. Studio's Play logs each entry ("Destructible N does not stand in Play: …"), `debug_session inspect` lists them, and the exported player logs them. `skipped` is in no digest, save or replay.
+      - Validation, export, the inspector and the tool report the missing transform (items 80 and 105).
+      - Settings that do not read stop Play and `debug_session` before they stand anything.
+      - **Not deliberate:** item 80 recorded "logs nothing" as an observation, and item 105 named it as a difference. `docs/destruction.md` only said the runtime stands destructibles "with a transform".
+    - **Reproduced at `fd70d65`** (real sessions: `lone` fixture #20; `debug_session` with `--execute`; Studio `start_play`):
+      - **Unplaced good recipe, good file, uncooked, or both sources:** `debug_session` gave `stood: 0, skipped: []`, Studio's Play stood nothing and logged nothing, and validation reported `scene.destructible_no_transform`.
+      - **Unplaced, settings that do not read:** both refuse to start, with the registry's words.
+      - **Mixed (item 77's placed wall #4, plus an unplaced recipe #20):** `stood: 1, skipped: []`, Play stood #4 and logged nothing.
+      - **Placed neighbours, already listed:**
+        - a recipe stands and is not listed;
+        - uncooked is listed once as `not_cooked`;
+        - a recipe at x = 1,000,000 px is listed once as `out_of_range_2d`.
+    - **Fix (shared code):**
+      - `engine_scene::destruction::no_place` (the finding the inspector and the tool give) is now public.
+      - `build_from` lists an entity with no `Transform` through it (`skip_findings`), so it appears once, in scene ID order:
+        - code `scene.destructible_no_transform`;
+        - path `scene/entities/<id>/components/engine.transform`;
+        - message "expected an engine.transform, got none";
+        - hint "Give it a position.".
+      - It still adds no body, its structure is not judged, and nothing else changes: whether Play and `debug_session` start, unreadable settings' refusal, what counts as a transform, the out-of-range rules, and validation, export, the tool and the inspector.
+      - Digests, saves and replays are unchanged, since `skipped` is in none of them.
+      - `tools/list` is unchanged.
+    - **Proof:**
+      - `structure_files::play_and_debug_session_list_a_destructible_with_nowhere_to_stand_once`:
+        - each of the four readable unplaced cases is one `debug_session` skipped entry equal, field for field, to the tool's finding, standing nothing, plus Play's one exact log line;
+        - the mixed scene stands #4 and lists only #20, in both hosts;
+        - unreadable settings still refuse to start in both;
+        - placed neighbours keep their results (a recipe stands unlisted; uncooked and out of range are listed once with their own codes, with no `no_transform` line).
+      - `giving_it_a_transform_stands_it_in_play_and_debug_session_and_undo_lists_it_again`: over MCP (`transaction_apply`, then `undo`, in one `--execute` session) and in Studio (`set_entity_property`, then Undo), a transform makes it stand unlisted, and Undo lists it again.
+      - `engine_destruction_2d` runtime `a_destructible_with_no_transform_is_listed_once_and_stands_nothing`: two unplaced entities (a good wall and an uncooked one) are listed after the existing uncooked #6, in ID order, with exact fields, adding no body. The placed wall stands.
+      - Item 80's and item 105's tests now expect the one listing instead of silence.
+      - **Old code and mutations:**
+        - `runtime.rs` at `fd70d65` fails 4 MCP tests, and the runtime test (with `ecs`);
+        - dropping the listing fails the same;
+        - listing it twice fails the 4 MCP tests.
+    - **Still different (named, not taken):**
+      - For settings that do not read, the leading finding differs: validation leads with the registry's problem, the tool with the missing transform then `component_invalid`, and export gives the transform alone (item 105).
+      - Validation's problem carries the code and its own message with no `finding`, and export refuses in its own sentence. Only the inspector, the tool, Play and `debug_session` carry the `no_place` finding itself.
+    - **Not proven:**
+      - The exported player's log line is not run end to end. It logs `skipped` through the same `build_from`, and export refuses an unplaced destructible first, so an exported game never meets one.
+      - Ran on 64-bit native Linux only.
+    - **Run:**
+      - The full verify (verify 48), all green:
+        - `cargo fmt --all --check`;
+        - `engine_script` 53; `engine_scene` 27 / 39 / 49; `engine_mcp` 243; `engine_editor` 170; `engine_sprite` 23 and 31; `area_streaming` 5; `destruction2d` 6; `engine_playtest` 4;
+        - 11 clippy runs `-D warnings`, including wasm32;
+        - `cargo check --workspace --all-targets`;
+        - the browser gates, 10 on WebGPU and 10 on WebGL2, each asserting its backend.
+      - Also:
+        - `engine_destruction_2d --features ecs` (36 passed);
+        - clippy on `engine_destruction_2d` with all features and on wasm32 with `ecs`, on `engine_scene` with all features, and on `engine_mcp`.
+      - A read-only review (6 agents) found only wording: a stale test comment, and comments and docs saying validation and export give the `no_place` finding (they give the code). These were fixed afterwards and the affected tests rerun (`structure_files` 50, the runtime tests 8).
+    - **Remains:** item 105's remains, unchanged:
+      - the unreadable-settings leading-finding difference;
+      - run-time and save refusals;
+      - authored bodies after destructibles;
+      - Play logging every error finding while validation, export and the tool lead with the first;
+      - other pixels-per-metre scales judged only at run time;
+      - torn reads under the limit, and write by path;
+      - ordinary map open and load unbounded, and Studio saving and autosaving at any size;
+      - the open-time FIFO race and its `libc` dependency decision;
+      - no device/inode check off Unix;
+      - the aggregate export limits;
+      - browser Studio not reporting destructibles;
+      - export's `component_files` wording;
+      - the over-limit script held-copy difference, the registry difference, the non-UTF-8 wording, held-copy differences and held drafts unsaved;
+      - number spelling;
+      - the general `UnknownField` decision;
+      - no Studio dry-run UI;
+      - MCP loop preview and no held draft over MCP;
+      - decoding bounded only by the file limit;
+      - the MCP-only tile-chunk refusal;
+      - the check-to-use link race, and the two MCP-only link refusals.
+      - **New:** validation's and export's missing-transform reports carrying the code but not the `no_place` finding, above.
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-105).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-106).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
