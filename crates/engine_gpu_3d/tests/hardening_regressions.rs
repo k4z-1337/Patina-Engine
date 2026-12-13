@@ -863,3 +863,536 @@ fn cosmetic_fx_budget_3d_deserialize_enforces_clamped_caps_and_lifetimes() {
     .unwrap();
     assert_eq!(b, b.clamped());
 }
+
+#[test]
+fn repro_s25_bug4_selection_outline_and_picking_support_wide_u32_viewports_and_sanitize_nan() {
+    use engine_gpu_3d::{Camera3d, SelectionOutline3dSettings};
+
+    let bad_sel = SelectionOutline3dSettings {
+        enabled: true,
+        outline_width_px: f32::NAN,
+        outline_color: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+        fill_tint: [f32::NAN, -1.0, 2.0, f32::NAN],
+        ..SelectionOutline3dSettings::default()
+    };
+    let u = bad_sel.to_outline_uniform(70_000, 100);
+    assert!(
+        u.inv_wh_width_pad.iter().all(|v| v.is_finite())
+            && u.outline_color.iter().all(|v| v.is_finite())
+            && u.fill_tint.iter().all(|v| v.is_finite()),
+        "SelectionOutline3dSettings::to_outline_uniform must sanitize NaN/Inf fields: {u:?}"
+    );
+    let expected_inv_w = 1.0 / 70_000.0_f32;
+    assert!(
+        (u.inv_wh_width_pad[0] - expected_inv_w).abs() < 1e-8,
+        "viewport width 70,000 > u16::MAX must not truncate to 1.0 (got {}, expected {})",
+        u.inv_wh_width_pad[0],
+        expected_inv_w
+    );
+
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 5.0],
+        target_world: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_radians: 45.0_f32.to_radians(),
+        near: 0.1,
+        far: 50.0,
+    };
+    let center_screen = cam
+        .project_world_to_screen([0.0, 0.0, 0.0], 70_000, 100)
+        .expect("origin in front of camera");
+    assert!(
+        (center_screen[0] - 35_000.0).abs() < 0.05,
+        "project_world_to_screen must honor u32 viewport_width = 70,000 without u16::MAX truncation (got {})",
+        center_screen[0]
+    );
+    let center_ray = cam.screen_pixel_to_ray(35_000.0, 50.0, 70_000, 100);
+    assert!(
+        center_ray.direction[0].abs() < 1e-5 && (center_ray.direction[2] + 1.0).abs() < 1e-5,
+        "screen_pixel_to_ray at center of 70,000px viewport must point straight along -Z, got {:?}",
+        center_ray.direction
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn repro_s25_bug3_gpu_object_id_picking_and_outlines_discard_alpha_mask_cutout_holes() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        AlphaMode3d, Camera3d, DrawItem3d, GpuObjectPick3d, PbrTextureSet, Renderer3d,
+        Renderer3dConfig, Scene3d, SelectionOutline3dSettings,
+    };
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            enable_shadows: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let quad_box = renderer
+        .upload_mesh(&mut gpu, "cutout_box", &generate_box([1.2, 1.2, 0.05]))
+        .unwrap();
+
+    // Build an 8x8 frame texture: opaque border (x<=1||x>=6||y<=1||y>=6 -> alpha=255),
+    // transparent center hole (x in 2..6, y in 2..6 -> alpha=0).
+    let mut albedo = vec![0u8; 8 * 8 * 4];
+    let mut normal = vec![0u8; 8 * 8 * 4];
+    let mut orm = vec![0u8; 8 * 8 * 4];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let i = (y * 8 + x) * 4;
+            let border = x <= 1 || x >= 6 || y <= 1 || y >= 6;
+            albedo[i..i + 4].copy_from_slice(&[240, 200, 80, if border { 255 } else { 0 }]);
+            normal[i..i + 4].copy_from_slice(&[128, 128, 255, 255]);
+            orm[i..i + 4].copy_from_slice(&[255, 200, 0, 255]);
+        }
+    }
+    let cutout_tex = renderer
+        .upload_pbr_texture_set(
+            &mut gpu,
+            "frame_cutout_tex",
+            &PbrTextureSet {
+                width: 8,
+                height: 8,
+                albedo_rgba8: albedo,
+                normal_rgba8: normal,
+                orm_rgba8: orm,
+            },
+        )
+        .unwrap();
+
+    let back_mat = Material3d::pbr([0.2, 0.4, 0.9], 0.0, 0.6);
+    let mut front_cutout_mat =
+        Material3d::pbr([0.9, 0.8, 0.2], 0.0, 0.5).with_textures(cutout_tex, 1.0, 0.0, false);
+    front_cutout_mat.alpha_mode = AlphaMode3d::Mask { cutoff: 0.5 };
+
+    let scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 0.0, 3.2],
+            target_world: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 45.0_f32.to_radians(),
+            near: 0.2,
+            far: 30.0,
+        },
+        selection: SelectionOutline3dSettings {
+            enabled: true,
+            selected_items: vec![1],
+            ..SelectionOutline3dSettings::default()
+        },
+        items: vec![
+            // Item 0: solid backdrop behind the cutout frame
+            DrawItem3d {
+                mesh: quad_box,
+                position_world: [0.0, 0.0, -0.8],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: back_mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            // Item 1: foreground AlphaMode3d::Mask frame with transparent center hole
+            DrawItem3d {
+                mesh: quad_box,
+                position_world: [0.0, 0.0, 0.5],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: front_cutout_mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+        ],
+        ..Scene3d::default()
+    };
+
+    // Center pixel (32, 32) looks straight through Item 1's transparent hole onto solid Item 0!
+    let center_pick = renderer
+        .pick_object_at_pixel(&mut gpu, &scene, 32, 32)
+        .unwrap();
+    assert_eq!(
+        center_pick,
+        Some(GpuObjectPick3d::Item { item_index: 0 }),
+        "GPU Object-ID picking through an AlphaMode3d::Mask transparent hole must pick solid background Item 0, not invisible foreground cutout Item 1"
+    );
+
+    // Opaque frame border of Item 1 at world [0.0, 1.0, 0.5] must still pick foreground Item 1!
+    let border_screen = scene
+        .camera
+        .project_world_to_screen([0.0, 1.0, 0.5], 64, 64)
+        .expect("border point in front of camera");
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (bx, by) = (border_screen[0] as u32, border_screen[1] as u32);
+    let border_pick = renderer
+        .pick_object_at_pixel(&mut gpu, &scene, bx, by)
+        .unwrap();
+    assert_eq!(
+        border_pick,
+        Some(GpuObjectPick3d::Item { item_index: 1 }),
+        "opaque border of AlphaMode3d::Mask item must still pick foreground Item 1"
+    );
+
+    // Selection silhouette outline must NOT tint the center of the transparent cutout hole!
+    let mut unlit_without_sel = scene.clone();
+    unlit_without_sel.selection.enabled = false;
+    renderer
+        .render_frame(&mut gpu, &unlit_without_sel, None)
+        .unwrap();
+    let rgba_no_sel = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    renderer.render_frame(&mut gpu, &scene, None).unwrap();
+    let rgba_with_sel = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let center_idx = (32 * 64 + 32) * 4;
+    assert_eq!(
+        &rgba_with_sel[center_idx..center_idx + 4],
+        &rgba_no_sel[center_idx..center_idx + 4],
+        "center of wide transparent cutout hole must remain untouched by foreground selection fill_tint"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn repro_s25_bug5_renderer3d_resize_rejects_zero_and_oversized_and_preserves_small_viewports() {
+    use engine_gpu::{GpuDevice, GpuError, NegotiationPolicy};
+    use engine_gpu_3d::{Renderer3d, Renderer3dConfig, Scene3d};
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let max_dim = gpu.capabilities().max_texture_dimension_2d;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 32,
+            height: 32,
+            enable_shadows: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        matches!(
+            renderer.resize(&mut gpu, 0, 32),
+            Err(GpuError::InvalidDescriptor { .. })
+        ),
+        "Renderer3d::resize(0, 32) must return InvalidDescriptor instead of silently clamping to 16"
+    );
+    assert!(
+        matches!(
+            renderer.resize(&mut gpu, 32, 0),
+            Err(GpuError::InvalidDescriptor { .. })
+        ),
+        "Renderer3d::resize(32, 0) must return InvalidDescriptor instead of silently clamping to 16"
+    );
+    assert!(
+        matches!(
+            renderer.resize(&mut gpu, max_dim.saturating_add(1), 32),
+            Err(GpuError::SizeOutOfBounds { .. })
+        ),
+        "Renderer3d::resize(max_dim + 1, 32) must return SizeOutOfBounds instead of silently clamping"
+    );
+    assert_eq!(
+        renderer.dimensions(),
+        (32, 32),
+        "failed resize calls must leave Renderer3d dimensions intact"
+    );
+
+    // Valid small 8x8 viewport must resize to 8x8 rather than silently clamping to 16x16.
+    renderer.resize(&mut gpu, 8, 8).unwrap();
+    assert_eq!(renderer.dimensions(), (8, 8));
+    let (_stats, _) = renderer
+        .render_frame(&mut gpu, &Scene3d::default(), None)
+        .unwrap();
+    let pixels = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(pixels.len(), 8 * 8 * 4);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn orthographic_and_oblique2p5d_clustered_forward_plus_picking_and_100km_parity() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        Camera3d, DirectionalLight3d, DrawItem3d, GpuObjectPick3d, MeshCollider3d, PickTarget3d,
+        PointLight3d, ProjectionMode3d, Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2,
+        pick_scene_3d,
+    };
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let (w, h) = (128u32, 128u32);
+    let mut renderer_gpu = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_bloom: false,
+            enable_hiz_occlusion: true,
+            force_cpu_clusters: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let mut renderer_cpu = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_bloom: false,
+            enable_hiz_occlusion: true,
+            force_cpu_clusters: true,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let box_data = generate_box([1.8, 1.8, 1.8]);
+    let box_collider = MeshCollider3d::from_mesh(&box_data);
+    let box_gpu = renderer_gpu
+        .upload_mesh(&mut gpu, "ortho_box", &box_data)
+        .unwrap();
+    let box_cpu = renderer_cpu
+        .upload_mesh(&mut gpu, "ortho_box_cpu", &box_data)
+        .unwrap();
+    let white_pbr = Material3d::pbr([0.92, 0.92, 0.92], 0.0, 0.55);
+
+    let zero_sun = DirectionalLight3d {
+        intensity: 0.0,
+        ..DirectionalLight3d::default()
+    };
+
+    // 1. Orthographic { vertical_size: 40.0 } (`half_h = 20.0`) with camera at z = +5.0:
+    // A perspective 45° frustum at z = 5.0 only covers x in [-2.07, +2.07], so x = +14.0 is way
+    // outside perspective froxels yet well inside the [-20, +20] orthographic frustum!
+    let ortho_mode = ProjectionMode3d::Orthographic {
+        vertical_size: 40.0,
+    };
+    let build_ortho_scene = |mesh: engine_gpu_3d::MeshHandle3d, off: [f64; 3]| -> Scene3d {
+        Scene3d {
+            camera: Camera3d {
+                position_world: [off[0], off[1], 5.0 + off[2]],
+                target_world: [off[0], off[1], off[2]],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.2,
+                far: 60.0,
+            },
+            projection: ortho_mode,
+            sun: zero_sun,
+            sky_horizon: [0.0, 0.0, 0.0],
+            sky_zenith: [0.0, 0.0, 0.0],
+            ground_ambient: [0.0, 0.0, 0.0],
+            custom_sh_irradiance: Some(ShIrradianceL2::default()),
+            point_lights: vec![PointLight3d {
+                position_world: [14.0 + off[0], off[1], 3.0 + off[2]],
+                color: [1.0, 0.45, 0.15],
+                intensity: 18.0,
+                radius: 8.0,
+                casts_shadow: false,
+                shadow_bias: 0.002,
+            }],
+            items: vec![DrawItem3d {
+                mesh,
+                position_world: [14.0 + off[0], off[1], off[2]],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: white_pbr,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    let ortho_origin = build_ortho_scene(box_gpu, [0.0; 3]);
+    let (ortho_stats, _) = renderer_gpu
+        .render_frame(&mut gpu, &ortho_origin, None)
+        .unwrap();
+    assert!(
+        !ortho_stats.used_gpu_hiz_occlusion,
+        "perspective Hi-Z cone occlusion must be disabled on Orthographic projections"
+    );
+    let ortho_rgba_gpu = gpu
+        .readback_rgba8(renderer_gpu.ldr_output_texture())
+        .unwrap();
+
+    let ortho_cpu_scene = build_ortho_scene(box_cpu, [0.0; 3]);
+    renderer_cpu
+        .render_frame(&mut gpu, &ortho_cpu_scene, None)
+        .unwrap();
+    let ortho_rgba_cpu = gpu
+        .readback_rgba8(renderer_cpu.ldr_output_texture())
+        .unwrap();
+    assert_eq!(
+        ortho_rgba_gpu, ortho_rgba_cpu,
+        "GPU @compute and CPU cluster assignment must match bit-for-bit on Orthographic scenes"
+    );
+
+    let proj_px = ortho_origin
+        .camera
+        .project_world_to_screen_with_projection([14.0, 0.0, 1.8], w, h, ortho_mode)
+        .expect("orthographic box in front of camera");
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (ox, oy) = (proj_px[0] as u32, proj_px[1] as u32);
+    let o_idx = usize::try_from((oy * w + ox) * 4).unwrap();
+    assert!(
+        ortho_rgba_gpu[o_idx] > 90,
+        "peripheral Orthographic box at x=+14.0 must be brightly lit by clustered PointLight3d (got RGBA {:?})",
+        &ortho_rgba_gpu[o_idx..o_idx + 4]
+    );
+    assert_eq!(
+        renderer_gpu
+            .pick_object_at_pixel(&mut gpu, &ortho_origin, ox, oy)
+            .unwrap(),
+        Some(GpuObjectPick3d::Item { item_index: 0 })
+    );
+    let ortho_ray = ortho_origin
+        .camera
+        .screen_pixel_to_ray_with_projection(proj_px[0], proj_px[1], w, h, ortho_mode);
+    assert_eq!(
+        pick_scene_3d(&ortho_ray, &ortho_origin, |_| Some(&box_collider), 100.0)
+            .map(|hit| hit.target),
+        Some(PickTarget3d::Item { item_index: 0 })
+    );
+
+    // +100 km camera-relative shift on Orthographic must be 100% bit-identical!
+    let ortho_far = build_ortho_scene(box_gpu, [100_000.0, -50_000.0, 100_000.0]);
+    renderer_gpu
+        .render_frame(&mut gpu, &ortho_far, None)
+        .unwrap();
+    let ortho_rgba_far = gpu
+        .readback_rgba8(renderer_gpu.ldr_output_texture())
+        .unwrap();
+    assert_eq!(
+        ortho_rgba_gpu, ortho_rgba_far,
+        "Orthographic clustered Forward+ must be bit-identical at +100 km"
+    );
+
+    // 2. Oblique2p5d { vertical_size: 24.0, height_range_meters: 128.0 }:
+    let oblique_mode = ProjectionMode3d::Oblique2p5d {
+        vertical_size: 24.0,
+        height_range_meters: 128.0,
+    };
+    let build_oblique_scene = |mesh: engine_gpu_3d::MeshHandle3d, off: [f64; 3]| -> Scene3d {
+        Scene3d {
+            camera: Camera3d {
+                position_world: [off[0], 12.0 + off[1], 12.0 + off[2]],
+                target_world: [off[0], off[1], off[2]],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 42.0_f32.to_radians(),
+                near: 0.2,
+                far: 80.0,
+            },
+            projection: oblique_mode,
+            sun: zero_sun,
+            sky_horizon: [0.0, 0.0, 0.0],
+            sky_zenith: [0.0, 0.0, 0.0],
+            ground_ambient: [0.0, 0.0, 0.0],
+            custom_sh_irradiance: Some(ShIrradianceL2::default()),
+            point_lights: vec![PointLight3d {
+                position_world: [7.5 + off[0], 3.2 + off[1], -3.5 + off[2]],
+                color: [0.25, 0.85, 1.0],
+                intensity: 20.0,
+                radius: 8.5,
+                casts_shadow: false,
+                shadow_bias: 0.002,
+            }],
+            items: vec![DrawItem3d {
+                mesh,
+                position_world: [7.5 + off[0], off[1], -3.5 + off[2]],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: white_pbr,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    let ob_origin = build_oblique_scene(box_gpu, [0.0; 3]);
+    let (ob_stats, _) = renderer_gpu
+        .render_frame(&mut gpu, &ob_origin, None)
+        .unwrap();
+    assert!(!ob_stats.used_gpu_hiz_occlusion);
+    let ob_rgba_gpu = gpu
+        .readback_rgba8(renderer_gpu.ldr_output_texture())
+        .unwrap();
+
+    let ob_cpu_scene = build_oblique_scene(box_cpu, [0.0; 3]);
+    renderer_cpu
+        .render_frame(&mut gpu, &ob_cpu_scene, None)
+        .unwrap();
+    let ob_rgba_cpu = gpu
+        .readback_rgba8(renderer_cpu.ldr_output_texture())
+        .unwrap();
+    assert_eq!(
+        ob_rgba_gpu, ob_rgba_cpu,
+        "GPU @compute and CPU cluster assignment must match bit-for-bit on Oblique2p5d scenes"
+    );
+
+    let ob_px = ob_origin
+        .camera
+        .project_world_to_screen_with_projection([7.5, 1.8, -3.5], w, h, oblique_mode)
+        .expect("oblique box top face in view");
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (bx, by) = (ob_px[0] as u32, ob_px[1] as u32);
+    let b_idx = usize::try_from((by * w + bx) * 4).unwrap();
+    assert!(
+        ob_rgba_gpu[b_idx + 2] > 90,
+        "Oblique2p5d box top face at [7.5, 1.8, -3.5] must be brightly lit by clustered PointLight3d (got RGBA {:?})",
+        &ob_rgba_gpu[b_idx..b_idx + 4]
+    );
+    assert_eq!(
+        renderer_gpu
+            .pick_object_at_pixel(&mut gpu, &ob_origin, bx, by)
+            .unwrap(),
+        Some(GpuObjectPick3d::Item { item_index: 0 })
+    );
+    let ob_ray = ob_origin.camera.screen_pixel_to_ray_with_projection(
+        ob_px[0],
+        ob_px[1],
+        w,
+        h,
+        oblique_mode,
+    );
+    assert_eq!(
+        pick_scene_3d(&ob_ray, &ob_origin, |_| Some(&box_collider), 1000.0).map(|hit| hit.target),
+        Some(PickTarget3d::Item { item_index: 0 })
+    );
+
+    let ob_far = build_oblique_scene(box_gpu, [100_000.0, -50_000.0, 100_000.0]);
+    renderer_gpu.render_frame(&mut gpu, &ob_far, None).unwrap();
+    let ob_rgba_far = gpu
+        .readback_rgba8(renderer_gpu.ldr_output_texture())
+        .unwrap();
+    assert_eq!(
+        ob_rgba_gpu, ob_rgba_far,
+        "Oblique2p5d clustered Forward+ must be bit-identical at +100 km"
+    );
+}

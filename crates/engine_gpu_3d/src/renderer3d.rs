@@ -23,13 +23,13 @@ use glam::{DVec4, Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::camera3d::{
-    Camera3d, DirectionalLight3d, Fog3dSettings, PointLight3d, SpotLight3d, f64_to_f32_camera_rel,
-    normal_matrix_from_model,
+    Camera3d, DirectionalLight3d, Fog3dSettings, PointLight3d, ProjectionMode3d, SpotLight3d,
+    f64_to_f32_camera_rel, normal_matrix_from_model,
 };
 use crate::cluster::{
     CLUSTER_COUNT, CLUSTER_CULL_COMPUTE_WGSL, CLUSTER_X, CLUSTER_Y, CLUSTER_Z,
     ClusterCullUniform3d, ClusterMasks3d, MAX_POINT_LIGHTS_3D, PointLightGpu3d, PointLightTable3d,
-    assign_clusters_cpu,
+    assign_clusters_cpu, assign_clusters_cpu_with_projection,
 };
 use crate::culling::{
     CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, FRUSTUM_CULL_COMPUTE_WGSL,
@@ -79,8 +79,8 @@ use crate::point_shadows::{
 #[cfg(not(target_family = "wasm"))]
 use crate::selection3d::{GpuObjectPick3d, decode_object_id_rgba8};
 use crate::selection3d::{
-    OBJECT_ID_3D_WGSL, ObjectIdPassUniform3d, SELECTION_OUTLINE_3D_WGSL,
-    SelectionOutline3dSettings, SelectionOutlineUniform3d,
+    OBJECT_ID_3D_WGSL, OBJECT_ID_BINDING_ARRAY_3D_WGSL, ObjectIdPassUniform3d,
+    SELECTION_OUTLINE_3D_WGSL, SelectionOutline3dSettings, SelectionOutlineUniform3d,
 };
 use crate::skinning::SkinPalette3d;
 use crate::sky3d::SkyAtmosphere3d;
@@ -938,8 +938,10 @@ impl Default for PostFx3dSettings {
 /// Complete 3D frame description rendered by [`Renderer3d`].
 #[derive(Debug, Clone)]
 pub struct Scene3d {
-    /// Perspective camera with `f64` world origin.
+    /// Camera with `f64` world origin.
     pub camera: Camera3d,
+    /// Active camera projection mode (`Perspective` default, `Orthographic`, or `Oblique2p5d`).
+    pub projection: ProjectionMode3d,
     /// Primary directional sun light (with optional PCF shadows).
     pub sun: DirectionalLight3d,
     /// Procedural sky horizon linear RGB.
@@ -1022,6 +1024,7 @@ impl Default for Scene3d {
     fn default() -> Self {
         Self {
             camera: Camera3d::default(),
+            projection: ProjectionMode3d::Perspective,
             sun: DirectionalLight3d::default(),
             sky_horizon: [0.46, 0.66, 0.92],
             sky_zenith: [0.09, 0.22, 0.56],
@@ -2703,7 +2706,7 @@ fn eval_point_shadow_slot(slot_encoded: f32, point_vis: vec2<f32>) -> f32 {
     return 1.0;
 }
 
-fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
+fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>, clip_z: f32) -> u32 {
     let grid_x = frame.counts.y;
     let grid_y = frame.counts.z;
     let grid_z = frame.counts.w;
@@ -2713,11 +2716,17 @@ fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
     let cx = min(u32(u * f32(grid_x)), grid_x - 1u);
     let cy = min(u32(v * f32(grid_y)), grid_y - 1u);
 
-    let near_p = frame.sky_horizon_near.w;
-    let far_p = frame.sky_zenith_far.w;
-    let view_d = clamp(-view_pos.z, near_p, far_p);
-    let z_norm = clamp(log(view_d / near_p) / max(frame.viewport_cluster.z, 1e-4), 0.0, 0.9999);
-    let cz = min(u32(z_norm * f32(grid_z)), grid_z - 1u);
+    var cz: u32 = 0u;
+    if (frame.debug_params.y > 1.5) {
+        let z_lin = clamp(clip_z, 0.0, 0.9999);
+        cz = min(u32(z_lin * f32(grid_z)), grid_z - 1u);
+    } else {
+        let near_p = frame.sky_horizon_near.w;
+        let far_p = frame.sky_zenith_far.w;
+        let view_d = clamp(-view_pos.z, near_p, far_p);
+        let z_norm = clamp(log(view_d / near_p) / max(frame.viewport_cluster.z, 1e-4), 0.0, 0.9999);
+        cz = min(u32(z_norm * f32(grid_z)), grid_z - 1u);
+    }
 
     let cidx = cz * (grid_x * grid_y) + cy * grid_x + cx;
     let packed = clusters.packed[cidx >> 2u];
@@ -2803,8 +2812,16 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         }
     }
 
-    // Camera is at origin (0, 0, 0) in camera-relative world space!
-    let v = normalize(-in.rel_world_pos);
+    // Camera is at origin (0, 0, 0) in camera-relative world space for Perspective;
+    // Orthographic and Oblique2p5d evaluate parallel view vectors.
+    var v: vec3<f32>;
+    if (frame.debug_params.y < 0.5) {
+        v = normalize(-in.rel_world_pos);
+    } else if (frame.debug_params.y < 1.5) {
+        v = normalize(vec3<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z));
+    } else {
+        v = normalize(vec3<f32>(frame.debug_params.z, 1.0, frame.debug_params.w));
+    }
     let n_dot_v = max(dot(n, v), 1e-4);
 
     // Decode sRGB albedo texture to linear and multiply with authored base_color + per-instance tint.
@@ -2847,7 +2864,7 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
     let cascade_t = csm_eval.y;
     let spot_vis = sample_spot_shadows_pcf(in.rel_world_pos);
     let point_vis = sample_point_shadows_pcf(in.rel_world_pos);
-    let cluster_mask = fetch_cluster_mask(in.clip_pos.xy, in.view_pos);
+    let cluster_mask = fetch_cluster_mask(in.clip_pos.xy, in.view_pos, in.clip_pos.z);
 
     let sun_l = normalize(frame.sun_dir_intensity.xyz);
     let sun_rad = frame.sun_color_shadow.xyz * frame.sun_dir_intensity.w;
@@ -7997,9 +8014,33 @@ impl Renderer3d {
     /// Resizes viewport-dependent render targets (HDR, MSAA, scene depth, bloom, and LDR)
     /// without reloading meshes, material textures, or pipelines, destroying old target handles cleanly.
     pub fn resize(&mut self, gpu: &mut GpuDevice, width: u32, height: u32) -> Result<(), GpuError> {
-        let max_dim = gpu.capabilities().max_texture_dimension_2d.max(64);
-        let new_w = width.clamp(16, max_dim);
-        let new_h = height.clamp(16, max_dim);
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                field: if width == 0 {
+                    "Renderer3d::resize.width"
+                } else {
+                    "Renderer3d::resize.height"
+                },
+                detail: format!("viewport dimensions must be non-zero, got {width}x{height}"),
+            });
+        }
+        let max_dim = u64::from(gpu.capabilities().max_texture_dimension_2d.max(1));
+        if u64::from(width) > max_dim {
+            return Err(GpuError::SizeOutOfBounds {
+                label: "Renderer3d::resize.width".to_owned(),
+                requested: u64::from(width),
+                limit: max_dim,
+            });
+        }
+        if u64::from(height) > max_dim {
+            return Err(GpuError::SizeOutOfBounds {
+                label: "Renderer3d::resize.height".to_owned(),
+                requested: u64::from(height),
+                limit: max_dim,
+            });
+        }
+        let new_w = width;
+        let new_h = height;
         if new_w == self.config.width && new_h == self.config.height {
             return Ok(());
         }
@@ -8010,7 +8051,7 @@ impl Renderer3d {
             TextureFormat::Rgba8Unorm
         };
 
-        // 1. Allocate new viewport-sized targets first so any error leaves existing state intact.
+        // 1. Allocate new viewport-sized targets first and roll back uncommitted handles on any error.
         let new_hdr_msaa = if self.active_msaa_samples > 1 {
             Some(gpu.create_texture(&TextureDesc {
                 label: "hdr_msaa_3d".to_owned(),
@@ -8024,15 +8065,23 @@ impl Renderer3d {
         } else {
             None
         };
-        let new_hdr_color = gpu.create_texture(&TextureDesc {
+        let new_hdr_color = match gpu.create_texture(&TextureDesc {
             label: "hdr_color_3d".to_owned(),
             width: new_w,
             height: new_h,
             format: hdr_format,
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
-        })?;
-        let new_scene_depth = gpu.create_texture(&TextureDesc {
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(msaa) = new_hdr_msaa {
+                    let _ = gpu.destroy_texture(msaa);
+                }
+                return Err(e);
+            }
+        };
+        let new_scene_depth = match gpu.create_texture(&TextureDesc {
             label: "scene_depth_3d".to_owned(),
             width: new_w,
             height: new_h,
@@ -8040,20 +8089,39 @@ impl Renderer3d {
             format: TextureFormat::Depth24Plus,
             usage: TextureUsage::RENDER_ATTACHMENT,
             ..TextureDesc::default()
-        })?;
-        let new_ldr_color = gpu.create_texture(&TextureDesc {
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = gpu.destroy_texture(new_hdr_color);
+                if let Some(msaa) = new_hdr_msaa {
+                    let _ = gpu.destroy_texture(msaa);
+                }
+                return Err(e);
+            }
+        };
+        let new_ldr_color = match gpu.create_texture(&TextureDesc {
             label: "ldr_color_3d".to_owned(),
             width: new_w,
             height: new_h,
             format: TextureFormat::Rgba8Unorm,
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
-        })?;
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = gpu.destroy_texture(new_scene_depth);
+                let _ = gpu.destroy_texture(new_hdr_color);
+                if let Some(msaa) = new_hdr_msaa {
+                    let _ = gpu.destroy_texture(msaa);
+                }
+                return Err(e);
+            }
+        };
 
         // 2. Rebuild half-resolution bloom targets & bind groups if bloom is active.
         let bloom_bound_tex = if let Some(bloom) = &mut self.bloom {
-            let bw = (new_w / 2).max(16);
-            let bh = (new_h / 2).max(16);
+            let bw = (new_w / 2).max(1);
+            let bh = (new_h / 2).max(1);
             let new_ping = gpu.create_texture(&TextureDesc {
                 label: "bloom_ping_3d".to_owned(),
                 width: bw,
@@ -8180,8 +8248,8 @@ impl Renderer3d {
 
         // 2b. Rebuild half-resolution SSAO targets & bind groups + refresh forward_bg_scene if SSAO is active.
         if let Some(ssao) = &mut self.ssao {
-            let sw = (new_w / 2).max(16);
-            let sh = (new_h / 2).max(16);
+            let sw = (new_w / 2).max(1);
+            let sh = (new_h / 2).max(1);
             let sw_f = f32::from(u16::try_from(sw).unwrap_or(160));
             let sh_f = f32::from(u16::try_from(sh).unwrap_or(90));
             let new_prepass = gpu.create_texture(&TextureDesc {
@@ -8400,8 +8468,8 @@ impl Renderer3d {
 
         // 2c. Rebuild half-resolution SSR targets & bind group if SSR is active.
         let ssr_bound_tex = if let Some(ssr) = &mut self.ssr {
-            let sw = (new_w / 2).max(16);
-            let sh = (new_h / 2).max(16);
+            let sw = (new_w / 2).max(1);
+            let sh = (new_h / 2).max(1);
             let new_gbuf_nd = gpu.create_texture(&TextureDesc {
                 label: "ssr_gbuf_nd_3d".to_owned(),
                 width: sw,
@@ -11050,9 +11118,20 @@ impl Renderer3d {
                 },
             ],
         })?;
+        let mat_bgl = if self.use_binding_array_materials {
+            self.texture_table.bind_group_layout()
+        } else {
+            self.material_bounded_bgl
+                .expect("bounded material bgl present when not binding-array")
+        };
+        let id_wgsl = if self.use_binding_array_materials {
+            OBJECT_ID_BINDING_ARRAY_3D_WGSL
+        } else {
+            OBJECT_ID_3D_WGSL
+        };
         let id_shader = gpu.create_shader(&ShaderDesc {
             label: "object_id_3d".to_owned(),
-            wgsl: OBJECT_ID_3D_WGSL.to_owned(),
+            wgsl: id_wgsl.to_owned(),
         })?;
         let id_vtx_layout = VertexBufferLayout {
             array_stride: 56,
@@ -11062,6 +11141,16 @@ impl Renderer3d {
                     offset: 0,
                     shader_location: 0,
                     format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 12,
+                    shader_location: 4,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 24,
+                    shader_location: 12,
+                    format: VertexFormat::Float32x2,
                 },
                 VertexAttribute {
                     offset: 48,
@@ -11126,7 +11215,7 @@ impl Renderer3d {
             shader: id_shader,
             vertex_entry: "vs_object_id".to_owned(),
             fragment_entry: Some("fs_object_id".to_owned()),
-            bind_group_layouts: vec![id_pass_bgl, self.object_bgl],
+            bind_group_layouts: vec![id_pass_bgl, self.object_bgl, mat_bgl],
             vertex_buffers: vec![id_vtx_layout.clone(), id_inst_layout.clone()],
             color_targets: vec![ColorTargetState {
                 format: TextureFormat::Rgba8Unorm,
@@ -11155,7 +11244,7 @@ impl Renderer3d {
             shader: id_shader,
             vertex_entry: "vs_object_id".to_owned(),
             fragment_entry: Some("fs_object_id".to_owned()),
-            bind_group_layouts: vec![id_pass_bgl, self.object_bgl],
+            bind_group_layouts: vec![id_pass_bgl, self.object_bgl, mat_bgl],
             vertex_buffers: vec![id_vtx_layout, id_inst_layout],
             color_targets: vec![ColorTargetState {
                 format: TextureFormat::Rgba8Unorm,
@@ -11336,11 +11425,15 @@ impl Renderer3d {
         )>,
     ) -> Result<TextureHandle, GpuError> {
         self.ensure_selection_id_resources(gpu)?;
-        let width_f = f32::from(u16::try_from(self.config.width).unwrap_or(u16::MAX));
-        let height_f = f32::from(u16::try_from(self.config.height).unwrap_or(u16::MAX));
+        #[allow(clippy::cast_possible_truncation)]
+        let width_f = (f64::from(self.config.width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let height_f = (f64::from(self.config.height.max(1)) as f32).max(1.0);
         let aspect = width_f / height_f.max(1.0);
         let view = scene.camera.view_matrix_camera_relative();
-        let view_proj = scene.camera.view_proj_camera_relative(aspect);
+        let view_proj = scene
+            .camera
+            .view_proj_camera_relative_with_projection(aspect, scene.projection);
         let frustum_planes = FrustumPlanes3d::from_view_proj(view_proj);
 
         let max_objs = usize::try_from(MAX_OBJECTS_3D).unwrap_or(64);
@@ -11379,7 +11472,7 @@ impl Renderer3d {
 
         struct PickBatch {
             mesh_index: usize,
-            double_sided: bool,
+            material: Material3d,
             mirrored: bool,
             visible_slice: engine_gpu::RingSlice,
             visible_count: u32,
@@ -11445,7 +11538,7 @@ impl Renderer3d {
                     .write_bytes(gpu, bytemuck::cast_slice(&visible_ccw))?;
                 pick_batches.push(PickBatch {
                     mesh_index,
-                    double_sided: batch.material.double_sided,
+                    material: batch.material,
                     mirrored: false,
                     visible_slice,
                     visible_count,
@@ -11458,7 +11551,7 @@ impl Renderer3d {
                     .write_bytes(gpu, bytemuck::cast_slice(&visible_cw))?;
                 pick_batches.push(PickBatch {
                     mesh_index,
-                    double_sided: batch.material.double_sided,
+                    material: batch.material,
                     mirrored: true,
                     visible_slice,
                     visible_count,
@@ -11469,7 +11562,7 @@ impl Renderer3d {
         struct DebrisPickPlan {
             buckets: [DebrisDrawBucket3d; MAX_DEBRIS_BUCKETS_3D],
             bucket_count: usize,
-            mat_double_sided: [bool; 8],
+            mat_materials: [Material3d; 8],
             mat_lod0_mesh: [usize; 8],
             mat_lod1_mesh: [usize; 8],
             mat_count: usize,
@@ -11487,7 +11580,7 @@ impl Renderer3d {
             if mat_count > 0 {
                 let debris_obj_slot_base = next_obj_slot;
                 let debris_obj_slot_base_u32 = u32::try_from(debris_obj_slot_base).unwrap_or(0);
-                let mut mat_double_sided = [false; 8];
+                let mut mat_materials = [Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.5); 8];
                 let mut mat_lod0_mesh = [0usize; 8];
                 let mut mat_lod1_mesh = [0usize; 8];
                 for (m_idx, entry) in materials[..mat_count].iter().enumerate() {
@@ -11505,7 +11598,7 @@ impl Renderer3d {
                             detail: format!("unknown MeshHandle3d({})", entry.lod1_mesh.0),
                         });
                     }
-                    mat_double_sided[m_idx] = entry.material.double_sided;
+                    mat_materials[m_idx] = entry.material;
                     mat_lod0_mesh[m_idx] = lod0_idx;
                     mat_lod1_mesh[m_idx] = lod1_idx;
                     object_table.items[debris_obj_slot_base + m_idx] = self.pack_object_uniform(
@@ -11539,7 +11632,7 @@ impl Renderer3d {
                     debris_pick_plan = Some(DebrisPickPlan {
                         buckets: *pool.buckets(),
                         bucket_count: (mat_count * 2).min(MAX_DEBRIS_BUCKETS_3D),
-                        mat_double_sided,
+                        mat_materials,
                         mat_lod0_mesh,
                         mat_lod1_mesh,
                         mat_count,
@@ -11593,11 +11686,19 @@ impl Renderer3d {
         };
         enc.render_pass(gpu, None, &id_desc, |pass| {
             let mut active_pipe = id_pipe;
+            let mut bound_mat_bg =
+                self.resolve_material_bind_group(MaterialTexturesHandle3d::default());
             pass.set_pipeline(active_pipe)?;
             pass.set_bind_group(0, id_pass_bg)?;
             pass.set_bind_group(1, self.object_bg)?;
+            pass.set_bind_group(2, bound_mat_bg)?;
             if let Some(ring_slice) = instance_slice {
                 for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                    if matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                        && item.material.opacity <= 0.001
+                    {
+                        continue;
+                    }
                     let target_pipe = select_3way_cull_pipeline(
                         id_pipe,
                         id_ds_pipe,
@@ -11608,6 +11709,13 @@ impl Renderer3d {
                     if target_pipe != active_pipe {
                         active_pipe = target_pipe;
                         pass.set_pipeline(target_pipe)?;
+                    }
+                    if matches!(item.material.alpha_mode, AlphaMode3d::Mask { .. }) {
+                        let target_bg = self.resolve_material_bind_group(item.material.textures);
+                        if target_bg != bound_mat_bg {
+                            pass.set_bind_group(2, target_bg)?;
+                            bound_mat_bg = target_bg;
+                        }
                     }
                     let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
                     let inst_off = ring_slice
@@ -11632,16 +11740,28 @@ impl Renderer3d {
                 }
             }
             for pb in &pick_batches {
+                if matches!(pb.material.alpha_mode, AlphaMode3d::Blend)
+                    && pb.material.opacity <= 0.001
+                {
+                    continue;
+                }
                 let target_pipe = select_3way_cull_pipeline(
                     id_pipe,
                     id_ds_pipe,
                     id_cw_pipe,
-                    pb.double_sided,
+                    pb.material.double_sided,
                     pb.mirrored,
                 );
                 if target_pipe != active_pipe {
                     active_pipe = target_pipe;
                     pass.set_pipeline(target_pipe)?;
+                }
+                if matches!(pb.material.alpha_mode, AlphaMode3d::Mask { .. }) {
+                    let target_bg = self.resolve_material_bind_group(pb.material.textures);
+                    if target_bg != bound_mat_bg {
+                        pass.set_bind_group(2, target_bg)?;
+                        bound_mat_bg = target_bg;
+                    }
                 }
                 let mesh = &self.meshes[pb.mesh_index];
                 pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -11663,11 +11783,25 @@ impl Renderer3d {
                     if m_idx >= dplan.mat_count {
                         continue;
                     }
-                    let ds = dplan.mat_double_sided[m_idx];
-                    let target_pipe = if ds { id_ds_pipe } else { id_pipe };
+                    let mat = dplan.mat_materials[m_idx];
+                    if matches!(mat.alpha_mode, AlphaMode3d::Blend) && mat.opacity <= 0.001 {
+                        continue;
+                    }
+                    let target_pipe = if mat.double_sided {
+                        id_ds_pipe
+                    } else {
+                        id_pipe
+                    };
                     if target_pipe != active_pipe {
                         active_pipe = target_pipe;
                         pass.set_pipeline(target_pipe)?;
+                    }
+                    if matches!(mat.alpha_mode, AlphaMode3d::Mask { .. }) {
+                        let target_bg = self.resolve_material_bind_group(mat.textures);
+                        if target_bg != bound_mat_bg {
+                            pass.set_bind_group(2, target_bg)?;
+                            bound_mat_bg = target_bg;
+                        }
                     }
                     let mesh_idx = if bucket.lod == 0 {
                         dplan.mat_lod0_mesh[m_idx]
@@ -12417,13 +12551,18 @@ impl Renderer3d {
             &DebrisBudget3d,
         )>,
     ) -> Result<(Frame3dStats, Option<FrameTimings>), GpuError> {
-        let width_f = f32::from(u16::try_from(self.config.width).unwrap_or(u16::MAX));
-        let height_f = f32::from(u16::try_from(self.config.height).unwrap_or(u16::MAX));
+        #[allow(clippy::cast_possible_truncation)]
+        let width_f = (f64::from(self.config.width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let height_f = (f64::from(self.config.height.max(1)) as f32).max(1.0);
         let aspect = width_f / height_f.max(1.0);
+        let is_perspective = matches!(scene.projection, ProjectionMode3d::Perspective);
         let (near, far) = scene.camera.safe_clip_planes();
         let (tan_x, tan_y) = scene.camera.frustum_tangents(aspect);
         let view = scene.camera.view_matrix_camera_relative();
-        let view_proj = scene.camera.view_proj_camera_relative(aspect);
+        let view_proj = scene
+            .camera
+            .view_proj_camera_relative_with_projection(aspect, scene.projection);
         let light_view_projs_4 = scene
             .sun
             .csm_4_view_projs_camera_relative(&scene.camera, self.shadow_tile_dim);
@@ -12919,7 +13058,8 @@ impl Renderer3d {
                 self.compiled_plan.feature_statuses.get("hdr_bloom_3d"),
                 Some(FeatureStatus::Active)
             );
-        let ssr_enabled = self.ssr.is_some()
+        let ssr_enabled = is_perspective
+            && self.ssr.is_some()
             && (matches!(scene.debug_view, DebugView3d::Lit | DebugView3d::Ssr))
             && matches!(
                 self.compiled_plan.feature_statuses.get("ssr_3d"),
@@ -12983,7 +13123,18 @@ impl Renderer3d {
             ],
             viewport_cluster: [width_f, height_f, (far / near).ln(), shadow_texel],
             counts: [active_point_lights, CLUSTER_X, CLUSTER_Y, CLUSTER_Z],
-            debug_params: [scene.debug_view.as_f32(), 0.0, 0.0, 0.0],
+            debug_params: {
+                let (proj_f, sx, sz) = match scene.projection {
+                    ProjectionMode3d::Perspective => (0.0, 0.0, 0.0),
+                    ProjectionMode3d::Orthographic { .. } => (1.0, 0.0, 0.0),
+                    ProjectionMode3d::Oblique2p5d { .. } => {
+                        let (_, _, f_north) = scene.camera.oblique_ground_frame();
+                        let s_south = -f_north;
+                        (2.0, s_south.x, s_south.z)
+                    }
+                };
+                [scene.debug_view.as_f32(), proj_f, sx, sz]
+            },
             csm_params: csm_splits,
             sh_irradiance: sh_probe.coeffs,
             fog_color_density: [
@@ -13047,6 +13198,14 @@ impl Renderer3d {
         }
 
         let (cam_right, cam_up, cam_fwd) = scene.camera.basis_vectors();
+        let (sky_tan_x, sky_tan_y, sky_fwd) = match scene.projection {
+            ProjectionMode3d::Perspective => (tan_x, tan_y, cam_fwd),
+            ProjectionMode3d::Orthographic { .. } => (0.0, 0.0, cam_fwd),
+            ProjectionMode3d::Oblique2p5d { .. } => {
+                let (_, _, f_north) = scene.camera.oblique_ground_frame();
+                (0.0, 0.0, (-Vec3::Y + f_north).normalize_or(cam_fwd))
+            }
+        };
         let atmo = scene.sky_atmosphere;
         let atmo_sun = atmo.sun_direction();
         let (eff_horizon, eff_zenith, eff_ground) = if atmo.enabled {
@@ -13055,9 +13214,9 @@ impl Renderer3d {
             (scene.sky_horizon, scene.sky_zenith, scene.ground_ambient)
         };
         let sky_u = SkyUniform3d {
-            cam_right_tan_x: [cam_right.x, cam_right.y, cam_right.z, tan_x],
-            cam_up_tan_y: [cam_up.x, cam_up.y, cam_up.z, tan_y],
-            cam_forward_hdr_scale: [cam_fwd.x, cam_fwd.y, cam_fwd.z, self.hdr_encode_scale],
+            cam_right_tan_x: [cam_right.x, cam_right.y, cam_right.z, sky_tan_x],
+            cam_up_tan_y: [cam_up.x, cam_up.y, cam_up.z, sky_tan_y],
+            cam_forward_hdr_scale: [sky_fwd.x, sky_fwd.y, sky_fwd.z, self.hdr_encode_scale],
             sun_dir_intensity: [
                 sun_dir.x,
                 sun_dir.y,
@@ -13153,27 +13312,44 @@ impl Renderer3d {
 
         // 4. Cluster culling inputs (Tier1+ upload cull uniform; Tier0 run CPU assignment & upload).
         if let Some(compute) = &self.compute_clusters {
+            let (cull_view, cull_frustum, proj_mode_code) = scene
+                .camera
+                .cluster_cull_inputs_with_projection(aspect, scene.projection);
             let cull_u = ClusterCullUniform3d {
-                view: view.to_cols_array_2d(),
-                frustum: [near, far, tan_x, tan_y],
-                counts: [active_point_lights, CLUSTER_X, CLUSTER_Y, CLUSTER_Z],
+                view: cull_view.to_cols_array_2d(),
+                frustum: cull_frustum,
+                counts: [
+                    active_point_lights | (proj_mode_code << 16),
+                    CLUSTER_X,
+                    CLUSTER_Y,
+                    CLUSTER_Z,
+                ],
             };
             gpu.write_buffer(compute.cull_uniform_buf, 0, bytemuck::bytes_of(&cull_u))?;
         } else {
-            let masks = assign_clusters_cpu(
-                view,
-                near,
-                far,
-                tan_x,
-                tan_y,
-                &light_table.items[..active_light_usize],
-            );
+            let masks = if is_perspective {
+                assign_clusters_cpu(
+                    view,
+                    near,
+                    far,
+                    tan_x,
+                    tan_y,
+                    &light_table.items[..active_light_usize],
+                )
+            } else {
+                assign_clusters_cpu_with_projection(
+                    &scene.camera,
+                    aspect,
+                    scene.projection,
+                    &light_table.items[..active_light_usize],
+                )
+            };
             gpu.write_buffer(self.cluster_masks_buf, 0, bytemuck::bytes_of(&masks))?;
         }
 
         // 4b. Frustum + optional Hi-Z occlusion culling inputs (Tier1+ GPU @compute; Tier0 CPU fallback).
         let used_gpu_hiz_occlusion =
-            self.compute_frustum_cull.is_some() && self.hiz_build.is_some();
+            is_perspective && self.compute_frustum_cull.is_some() && self.hiz_build.is_some();
         let cpu_cull_batch = if let Some(fcull) = &self.compute_frustum_cull {
             let fcull_u = FrustumCullUniform3d {
                 planes: frustum_planes.planes,
@@ -14056,7 +14232,7 @@ impl Renderer3d {
         }
 
         // Pass B1: Tier1+ 64x64 opaque linear-depth prepass + 7-level Hi-Z max-depth pyramid
-        if let Some(hiz) = &self.hiz_build {
+        if used_gpu_hiz_occlusion && let Some(hiz) = &self.hiz_build {
             let hiz_prepass_desc = RenderPassDesc {
                 label: "hiz_prepass_3d".to_owned(),
                 color_attachments: vec![ColorAttachment::clear_texture(
@@ -14181,8 +14357,26 @@ impl Renderer3d {
         }
 
         // Pass B2: Removable half-res SSAO pipeline (prepass -> 12-tap occlusion -> H/V bilateral blur)
-        let ssao_enabled = self.ssao.is_some();
-        if let Some(ssao) = &self.ssao {
+        let ssao_enabled = is_perspective && self.ssao.is_some();
+        if let Some(ssao) = &self.ssao
+            && !is_perspective
+        {
+            let clear_ao_desc = RenderPassDesc {
+                label: "ssao_neutral_clear_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    ssao.ping_tex,
+                    ClearColor {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &clear_ao_desc, |_| Ok(()))?;
+        }
+        if is_perspective && let Some(ssao) = &self.ssao {
             // Clear to neutral view normal + far linear depth (1.0 -> sky skip).
             let prepass_desc = RenderPassDesc {
                 label: "ssao_prepass_3d".to_owned(),
@@ -15656,11 +15850,19 @@ impl Renderer3d {
             };
             enc.render_pass(gpu, None, &id_desc, |pass| {
                 let mut active_pipe = sel.id_pipeline;
+                let mut bound_mat_bg =
+                    self.resolve_material_bind_group(MaterialTexturesHandle3d::default());
                 pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(0, sel.id_pass_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
+                pass.set_bind_group(2, bound_mat_bg)?;
                 if let Some(ring_slice) = instance_slice {
                     for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        if matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                            && item.material.opacity <= 0.001
+                        {
+                            continue;
+                        }
                         let target_pipe = select_3way_cull_pipeline(
                             sel.id_pipeline,
                             sel.id_double_sided_pipeline,
@@ -15671,6 +15873,14 @@ impl Renderer3d {
                         if target_pipe != active_pipe {
                             active_pipe = target_pipe;
                             pass.set_pipeline(target_pipe)?;
+                        }
+                        if matches!(item.material.alpha_mode, AlphaMode3d::Mask { .. }) {
+                            let target_bg =
+                                self.resolve_material_bind_group(item.material.textures);
+                            if target_bg != bound_mat_bg {
+                                pass.set_bind_group(2, target_bg)?;
+                                bound_mat_bg = target_bg;
+                            }
                         }
                         let mesh = &self.meshes[usize::try_from(item.mesh.0).unwrap_or(0)];
                         let inst_off = ring_slice
@@ -15695,6 +15905,11 @@ impl Renderer3d {
                     }
                 }
                 for pb in &prepared_batches {
+                    if matches!(pb.material.alpha_mode, AlphaMode3d::Blend)
+                        && pb.material.opacity <= 0.001
+                    {
+                        continue;
+                    }
                     if let Some(vis_slice) = pb.visible_slice {
                         let target_pipe = select_3way_cull_pipeline(
                             sel.id_pipeline,
@@ -15706,6 +15921,13 @@ impl Renderer3d {
                         if target_pipe != active_pipe {
                             active_pipe = target_pipe;
                             pass.set_pipeline(target_pipe)?;
+                        }
+                        if matches!(pb.material.alpha_mode, AlphaMode3d::Mask { .. }) {
+                            let target_bg = self.resolve_material_bind_group(pb.material.textures);
+                            if target_bg != bound_mat_bg {
+                                pass.set_bind_group(2, target_bg)?;
+                                bound_mat_bg = target_bg;
+                            }
                         }
                         let mesh = &self.meshes[pb.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -15728,8 +15950,11 @@ impl Renderer3d {
                         if m_idx >= dplan.mat_count {
                             continue;
                         }
-                        let ds = dplan.mat_materials[m_idx].double_sided;
-                        let target_pipe = if ds {
+                        let mat = dplan.mat_materials[m_idx];
+                        if matches!(mat.alpha_mode, AlphaMode3d::Blend) && mat.opacity <= 0.001 {
+                            continue;
+                        }
+                        let target_pipe = if mat.double_sided {
                             sel.id_double_sided_pipeline
                         } else {
                             sel.id_pipeline
@@ -15737,6 +15962,13 @@ impl Renderer3d {
                         if target_pipe != active_pipe {
                             active_pipe = target_pipe;
                             pass.set_pipeline(target_pipe)?;
+                        }
+                        if matches!(mat.alpha_mode, AlphaMode3d::Mask { .. }) {
+                            let target_bg = self.resolve_material_bind_group(mat.textures);
+                            if target_bg != bound_mat_bg {
+                                pass.set_bind_group(2, target_bg)?;
+                                bound_mat_bg = target_bg;
+                            }
                         }
                         let mesh_idx = if bucket.lod == 0 {
                             dplan.mat_lod0_mesh[m_idx]
@@ -17244,6 +17476,18 @@ mod shader_contract_tests {
             ..ShaderContract::default()
         })
         .expect("object_id_3d must validate for GLSL ES 3.00");
+        validate_contract(&ShaderContract {
+            name: "object_id_binding_array_3d".to_owned(),
+            tier: ShaderTier::NativeModern,
+            wgsl: OBJECT_ID_BINDING_ARRAY_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_object_id"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_object_id"),
+            ],
+            fallback_shader: Some("object_id_3d".to_owned()),
+            ..ShaderContract::default()
+        })
+        .expect("object_id_binding_array_3d must validate for NativeModern");
         object_id_val
             .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
             .unwrap();

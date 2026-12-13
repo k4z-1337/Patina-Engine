@@ -175,6 +175,7 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
             near: 0.2,
             far: 80.0,
         },
+        projection: engine_gpu_3d::ProjectionMode3d::Perspective,
         sun: DirectionalLight3d {
             direction_to_light: [0.55, 0.92, 0.36],
             color: [1.0, 0.96, 0.88],

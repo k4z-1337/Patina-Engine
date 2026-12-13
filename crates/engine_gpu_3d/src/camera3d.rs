@@ -418,6 +418,76 @@ impl Camera3d {
         let tan_x = tan_y * clean_aspect;
         (tan_x, tan_y)
     }
+
+    /// Computes `(cull_view_matrix, frustum_vec4, mode_code)` for 3D froxel cluster culling
+    /// across [`ProjectionMode3d::Perspective`] (`mode_code = 0`),
+    /// [`ProjectionMode3d::Orthographic`] (`mode_code = 1`), and
+    /// [`ProjectionMode3d::Oblique2p5d`] (`mode_code = 2`).
+    ///
+    /// For `Oblique2p5d`, `cull_view_matrix` is an exact rigid Euclidean isometry (`R^T R = I`)
+    /// so world-space light spheres remain exact spheres without shear distortion while mapping
+    /// `x = ndc_x * half_w`, `y = ndc_y * (half_h / sqrt(2))`, and
+    /// `-z = ndc_z * (span_m / sqrt(2))`.
+    #[must_use]
+    pub fn cluster_cull_inputs_with_projection(
+        &self,
+        aspect: f32,
+        mode: ProjectionMode3d,
+    ) -> (Mat4, [f32; 4], u32) {
+        let clean_aspect = if aspect.is_finite() {
+            aspect.clamp(0.05, 100.0)
+        } else {
+            1.0
+        };
+        match mode {
+            ProjectionMode3d::Perspective => {
+                let (near, far) = self.safe_clip_planes();
+                let (tan_x, tan_y) = self.frustum_tangents(clean_aspect);
+                (
+                    self.view_matrix_camera_relative(),
+                    [near, far, tan_x, tan_y],
+                    0,
+                )
+            }
+            ProjectionMode3d::Orthographic { vertical_size } => {
+                let (near, far) = self.safe_clip_planes();
+                let half_h = 0.5 * ProjectionMode3d::sanitized_ortho_vertical_size(vertical_size);
+                let half_w = half_h * clean_aspect;
+                (
+                    self.view_matrix_camera_relative(),
+                    [near, far, half_w, half_h],
+                    1,
+                )
+            }
+            ProjectionMode3d::Oblique2p5d {
+                vertical_size,
+                height_range_meters,
+            } => {
+                let (v_size, h_range) =
+                    ProjectionMode3d::sanitized_oblique_params(vertical_size, height_range_meters);
+                let half_h = 0.5 * v_size;
+                let half_w = half_h * clean_aspect;
+                let reach_m = 2.0 * h_range;
+                let near_m = half_h + reach_m;
+                let span_m = 2.0 * half_h + 2.0 * reach_m;
+                let (rel_target, r_east, f_north) = self.oblique_ground_frame();
+                let s_south = -f_north;
+                let k = std::f32::consts::FRAC_1_SQRT_2;
+                let iso_view = Mat4::from_cols(
+                    Vec4::new(r_east.x, -s_south.x * k, s_south.x * k, 0.0),
+                    Vec4::new(0.0, k, k, 0.0),
+                    Vec4::new(r_east.z, -s_south.z * k, s_south.z * k, 0.0),
+                    Vec4::new(
+                        -r_east.dot(rel_target),
+                        -(rel_target.y - s_south.dot(rel_target)) * k,
+                        -(rel_target.y + s_south.dot(rel_target) + near_m) * k,
+                        1.0,
+                    ),
+                );
+                (iso_view, [0.0, span_m * k, half_w, half_h * k], 2)
+            }
+        }
+    }
 }
 
 /// Computes the exact column-major `3x3` normal matrix (`inverse(transpose(upper3x3(model)))`).

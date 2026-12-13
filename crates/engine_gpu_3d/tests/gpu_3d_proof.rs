@@ -233,6 +233,7 @@ fn build_showcase_scene(
 
     Scene3d {
         camera,
+        projection: engine_gpu_3d::ProjectionMode3d::Perspective,
         sun,
         sky_horizon: [0.46, 0.68, 0.95],
         sky_zenith: [0.08, 0.22, 0.60],

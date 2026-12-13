@@ -9,6 +9,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 
+use crate::{Camera3d, ProjectionMode3d};
+
 /// Horizontal cluster grid subdivisions across the screen.
 pub const CLUSTER_X: u32 = 8;
 /// Vertical cluster grid subdivisions across the screen.
@@ -194,7 +196,7 @@ pub const fn cluster_index(cx: u32, cy: u32, cz: u32) -> u32 {
     cz * (CLUSTER_X * CLUSTER_Y) + cy * CLUSTER_X + cx
 }
 
-/// Computes the exact view-space conservative AABB `(min, max)` for cluster `(cx, cy, cz)`.
+/// Computes the exact view-space conservative AABB `(min, max)` for perspective cluster `(cx, cy, cz)`.
 #[must_use]
 pub fn cluster_view_aabb(
     cx: u32,
@@ -205,7 +207,20 @@ pub fn cluster_view_aabb(
     tan_half_fov_x: f32,
     tan_half_fov_y: f32,
 ) -> (Vec3, Vec3) {
-    let ratio = far / near;
+    cluster_view_aabb_with_mode(cx, cy, cz, 0, [near, far, tan_half_fov_x, tan_half_fov_y])
+}
+
+/// Computes the exact view/isometry-space conservative AABB `(min, max)` for cluster `(cx, cy, cz)`
+/// across `mode_code` (`0 = Perspective`, `1 = Orthographic`, `2 = Oblique2p5d`).
+#[must_use]
+pub fn cluster_view_aabb_with_mode(
+    cx: u32,
+    cy: u32,
+    cz: u32,
+    mode_code: u32,
+    frustum: [f32; 4],
+) -> (Vec3, Vec3) {
+    let [near, far, param_x, param_y] = frustum;
     let inv_x = 1.0 / f32::from(u16::try_from(CLUSTER_X).unwrap_or(8));
     let inv_y = 1.0 / f32::from(u16::try_from(CLUSTER_Y).unwrap_or(4));
     let inv_z = 1.0 / f32::from(u16::try_from(CLUSTER_Z).unwrap_or(8));
@@ -214,31 +229,47 @@ pub fn cluster_view_aabb(
     let cy_f = f32::from(u16::try_from(cy).unwrap_or(0));
     let cz_f = f32::from(u16::try_from(cz).unwrap_or(0));
 
-    let z_near = near * ratio.powf(cz_f * inv_z);
-    let z_far = near * ratio.powf((cz_f + 1.0) * inv_z);
-
     let ndc_x0 = 2.0 * (cx_f * inv_x) - 1.0;
     let ndc_x1 = 2.0 * ((cx_f + 1.0) * inv_x) - 1.0;
     // Screen Y runs top-to-bottom (`v = 0` top -> `ndc_y = +1`, `v = 1` bottom -> `ndc_y = -1`).
     let ndc_y_top = 1.0 - 2.0 * (cy_f * inv_y);
     let ndc_y_bot = 1.0 - 2.0 * ((cy_f + 1.0) * inv_y);
 
-    let x_near_0 = ndc_x0 * tan_half_fov_x * z_near;
-    let x_near_1 = ndc_x1 * tan_half_fov_x * z_near;
-    let x_far_0 = ndc_x0 * tan_half_fov_x * z_far;
-    let x_far_1 = ndc_x1 * tan_half_fov_x * z_far;
+    if mode_code == 0 {
+        let ratio = far / near;
+        let z_near = near * ratio.powf(cz_f * inv_z);
+        let z_far = near * ratio.powf((cz_f + 1.0) * inv_z);
 
-    let y_near_bot = ndc_y_bot * tan_half_fov_y * z_near;
-    let y_near_top = ndc_y_top * tan_half_fov_y * z_near;
-    let y_far_bot = ndc_y_bot * tan_half_fov_y * z_far;
-    let y_far_top = ndc_y_top * tan_half_fov_y * z_far;
+        let x_near_0 = ndc_x0 * param_x * z_near;
+        let x_near_1 = ndc_x1 * param_x * z_near;
+        let x_far_0 = ndc_x0 * param_x * z_far;
+        let x_far_1 = ndc_x1 * param_x * z_far;
 
-    let min_v = Vec3::new(x_near_0.min(x_far_0), y_near_bot.min(y_far_bot), -z_far);
-    let max_v = Vec3::new(x_near_1.max(x_far_1), y_near_top.max(y_far_top), -z_near);
-    (min_v, max_v)
+        let y_near_bot = ndc_y_bot * param_y * z_near;
+        let y_near_top = ndc_y_top * param_y * z_near;
+        let y_far_bot = ndc_y_bot * param_y * z_far;
+        let y_far_top = ndc_y_top * param_y * z_far;
+
+        let min_v = Vec3::new(x_near_0.min(x_far_0), y_near_bot.min(y_far_bot), -z_far);
+        let max_v = Vec3::new(x_near_1.max(x_far_1), y_near_top.max(y_far_top), -z_near);
+        (min_v, max_v)
+    } else if mode_code == 1 {
+        let ratio = far / near;
+        let z_near = near * ratio.powf(cz_f * inv_z);
+        let z_far = near * ratio.powf((cz_f + 1.0) * inv_z);
+        let min_v = Vec3::new(ndc_x0 * param_x, ndc_y_bot * param_y, -z_far);
+        let max_v = Vec3::new(ndc_x1 * param_x, ndc_y_top * param_y, -z_near);
+        (min_v, max_v)
+    } else {
+        let z_near = far * (cz_f * inv_z);
+        let z_far = far * ((cz_f + 1.0) * inv_z);
+        let min_v = Vec3::new(ndc_x0 * param_x, ndc_y_bot * param_y, -z_far);
+        let max_v = Vec3::new(ndc_x1 * param_x, ndc_y_top * param_y, -z_near);
+        (min_v, max_v)
+    }
 }
 
-/// Pure-Rust CPU cluster assignment matching [`CLUSTER_CULL_COMPUTE_WGSL`] algebraically.
+/// Pure-Rust CPU cluster assignment matching [`CLUSTER_CULL_COMPUTE_WGSL`] algebraically for perspective cameras.
 ///
 /// Used directly on `Tier0WebGl2Compat` (where compute/storage are unavailable) and as the
 /// golden reference for GPU compute cluster verification on `Tier1+`.
@@ -251,16 +282,41 @@ pub fn assign_clusters_cpu(
     tan_half_fov_y: f32,
     lights: &[PointLightGpu3d],
 ) -> ClusterMasks3d {
+    assign_clusters_cpu_raw(view, [near, far, tan_half_fov_x, tan_half_fov_y], 0, lights)
+}
+
+/// Pure-Rust CPU cluster assignment matching [`CLUSTER_CULL_COMPUTE_WGSL`] algebraically across all
+/// [`ProjectionMode3d`] variants (`Perspective`, `Orthographic`, and `Oblique2p5d`).
+#[must_use]
+pub fn assign_clusters_cpu_with_projection(
+    camera: &Camera3d,
+    aspect: f32,
+    mode: ProjectionMode3d,
+    lights: &[PointLightGpu3d],
+) -> ClusterMasks3d {
+    let (cull_view, frustum, mode_code) = camera.cluster_cull_inputs_with_projection(aspect, mode);
+    assign_clusters_cpu_raw(cull_view, frustum, mode_code, lights)
+}
+
+fn assign_clusters_cpu_raw(
+    view: Mat4,
+    frustum: [f32; 4],
+    mode_code: u32,
+    lights: &[PointLightGpu3d],
+) -> ClusterMasks3d {
+    let [near, far, param_x, param_y] = frustum;
     let mut out = ClusterMasks3d::default();
+    let depth_valid = if mode_code >= 2 {
+        near.is_finite() && far.is_finite() && far > 0.0
+    } else {
+        near.is_finite() && far.is_finite() && near > 0.0 && far > near
+    };
     if !view.is_finite()
-        || !near.is_finite()
-        || !far.is_finite()
-        || near <= 0.0
-        || far <= near
-        || !tan_half_fov_x.is_finite()
-        || !tan_half_fov_y.is_finite()
-        || tan_half_fov_x <= 0.0
-        || tan_half_fov_y <= 0.0
+        || !depth_valid
+        || !param_x.is_finite()
+        || !param_y.is_finite()
+        || param_x <= 0.0
+        || param_y <= 0.0
     {
         return out;
     }
@@ -293,7 +349,7 @@ pub fn assign_clusters_cpu(
         for cy in 0..CLUSTER_Y {
             for cx in 0..CLUSTER_X {
                 let (aabb_min, aabb_max) =
-                    cluster_view_aabb(cx, cy, cz, near, far, tan_half_fov_x, tan_half_fov_y);
+                    cluster_view_aabb_with_mode(cx, cy, cz, mode_code, frustum);
                 if !aabb_min.is_finite() || !aabb_max.is_finite() || !aabb_min.cmple(aabb_max).all()
                 {
                     continue;
@@ -358,38 +414,55 @@ fn cull_single_cluster(cluster_idx: u32) -> u32 {
     let cy = rem / grid_x;
     let cx = rem - cy * grid_x;
 
+    let proj_mode = cull_params.counts.x >> 16u;
+    let light_count = min(cull_params.counts.x & 0xFFFFu, 32u);
+
     let near_p = cull_params.frustum.x;
     let far_p = cull_params.frustum.y;
-    let tan_x = cull_params.frustum.z;
-    let tan_y = cull_params.frustum.w;
-    let ratio = far_p / near_p;
+    let param_x = cull_params.frustum.z;
+    let param_y = cull_params.frustum.w;
 
     let inv_x = 1.0 / f32(grid_x);
     let inv_y = 1.0 / f32(grid_y);
     let inv_z = 1.0 / f32(grid_z);
-
-    let z_near = near_p * pow(ratio, f32(cz) * inv_z);
-    let z_far = near_p * pow(ratio, f32(cz + 1u) * inv_z);
 
     let ndc_x0 = 2.0 * (f32(cx) * inv_x) - 1.0;
     let ndc_x1 = 2.0 * (f32(cx + 1u) * inv_x) - 1.0;
     let ndc_y_top = 1.0 - 2.0 * (f32(cy) * inv_y);
     let ndc_y_bot = 1.0 - 2.0 * (f32(cy + 1u) * inv_y);
 
-    let x_near_0 = ndc_x0 * tan_x * z_near;
-    let x_near_1 = ndc_x1 * tan_x * z_near;
-    let x_far_0 = ndc_x0 * tan_x * z_far;
-    let x_far_1 = ndc_x1 * tan_x * z_far;
+    var aabb_min: vec3<f32>;
+    var aabb_max: vec3<f32>;
+    if (proj_mode == 0u) {
+        let ratio = far_p / max(near_p, 1e-4);
+        let z_near = near_p * pow(ratio, f32(cz) * inv_z);
+        let z_far = near_p * pow(ratio, f32(cz + 1u) * inv_z);
 
-    let y_near_bot = ndc_y_bot * tan_y * z_near;
-    let y_near_top = ndc_y_top * tan_y * z_near;
-    let y_far_bot = ndc_y_bot * tan_y * z_far;
-    let y_far_top = ndc_y_top * tan_y * z_far;
+        let x_near_0 = ndc_x0 * param_x * z_near;
+        let x_near_1 = ndc_x1 * param_x * z_near;
+        let x_far_0 = ndc_x0 * param_x * z_far;
+        let x_far_1 = ndc_x1 * param_x * z_far;
 
-    let aabb_min = vec3<f32>(min(x_near_0, x_far_0), min(y_near_bot, y_far_bot), -z_far);
-    let aabb_max = vec3<f32>(max(x_near_1, x_far_1), max(y_near_top, y_far_top), -z_near);
+        let y_near_bot = ndc_y_bot * param_y * z_near;
+        let y_near_top = ndc_y_top * param_y * z_near;
+        let y_far_bot = ndc_y_bot * param_y * z_far;
+        let y_far_top = ndc_y_top * param_y * z_far;
 
-    let light_count = min(cull_params.counts.x, 32u);
+        aabb_min = vec3<f32>(min(x_near_0, x_far_0), min(y_near_bot, y_far_bot), -z_far);
+        aabb_max = vec3<f32>(max(x_near_1, x_far_1), max(y_near_top, y_far_top), -z_near);
+    } else if (proj_mode == 1u) {
+        let ratio = far_p / max(near_p, 1e-4);
+        let z_near = near_p * pow(ratio, f32(cz) * inv_z);
+        let z_far = near_p * pow(ratio, f32(cz + 1u) * inv_z);
+        aabb_min = vec3<f32>(ndc_x0 * param_x, ndc_y_bot * param_y, -z_far);
+        aabb_max = vec3<f32>(ndc_x1 * param_x, ndc_y_top * param_y, -z_near);
+    } else {
+        let z_near = far_p * (f32(cz) * inv_z);
+        let z_far = far_p * (f32(cz + 1u) * inv_z);
+        aabb_min = vec3<f32>(ndc_x0 * param_x, ndc_y_bot * param_y, -z_far);
+        aabb_max = vec3<f32>(ndc_x1 * param_x, ndc_y_top * param_y, -z_near);
+    }
+
     var mask: u32 = 0u;
     for (var i: u32 = 0u; i < light_count; i = i + 1u) {
         let lp = light_table.items[i].rel_pos_radius;

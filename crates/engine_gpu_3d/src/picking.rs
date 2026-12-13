@@ -358,8 +358,11 @@ impl Camera3d {
         viewport_height: u32,
         mode: ProjectionMode3d,
     ) -> Ray3d {
-        let w = f32::from(u16::try_from(viewport_width.max(1)).unwrap_or(u16::MAX));
-        let h = f32::from(u16::try_from(viewport_height.max(1)).unwrap_or(u16::MAX));
+        // Positive u32 pixel counts round cleanly through f64 -> f32 without u16::MAX truncation.
+        #[allow(clippy::cast_possible_truncation)]
+        let w = (f64::from(viewport_width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let h = (f64::from(viewport_height.max(1)) as f32).max(1.0);
         let ndc_x = (pixel_x / w) * 2.0 - 1.0;
         let ndc_y = 1.0 - (pixel_y / h) * 2.0;
         self.ndc_to_ray_with_projection(ndc_x, ndc_y, w / h, mode)
@@ -396,8 +399,10 @@ impl Camera3d {
         viewport_height: u32,
         mode: ProjectionMode3d,
     ) -> Option<[f32; 3]> {
-        let w = f32::from(u16::try_from(viewport_width.max(1)).unwrap_or(u16::MAX));
-        let h = f32::from(u16::try_from(viewport_height.max(1)).unwrap_or(u16::MAX));
+        #[allow(clippy::cast_possible_truncation)]
+        let w = (f64::from(viewport_width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let h = (f64::from(viewport_height.max(1)) as f32).max(1.0);
         let rel = self.relative_position(world_pos);
         let clip: Vec4 =
             self.view_proj_camera_relative_with_projection(w / h, mode) * rel.extend(1.0);

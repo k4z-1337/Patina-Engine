@@ -802,7 +802,7 @@ impl GpuDevice {
                     staged_samplers
                         .iter()
                         .find(|(i, g, _)| *i == h.index() && *g == h.generation())
-                        .map(|(_, _, e)| &e.raw)
+                        .map(|(_, _, e)| (&e.raw, &e.desc))
                         .ok_or(GpuError::InvalidHandle {
                             kind: "sampler",
                             index: h.index(),
@@ -1606,6 +1606,19 @@ impl GpuDevice {
                 depth_or_array_layers: 1,
             },
         );
+        if !entry.retained_mips.iter().any(|(l, _)| *l == mip_level) {
+            let full_mip_bytes = u64::from(mip_w)
+                .checked_mul(u64::from(mip_h))
+                .and_then(|px| px.checked_mul(u64::from(bpp)));
+            if let Some(full_bytes) = full_mip_bytes
+                && let Ok(full_usize) = usize::try_from(full_bytes)
+                && let Some(projected) = self.retained_cpu_bytes.checked_add(full_bytes)
+                && projected <= self.policy.max_retained_recovery_bytes
+            {
+                entry.retained_mips.push((mip_level, vec![0u8; full_usize]));
+                self.retained_cpu_bytes = projected;
+            }
+        }
         if let Some((_, retained)) = entry
             .retained_mips
             .iter_mut()
@@ -2059,7 +2072,11 @@ impl GpuDevice {
                     .get(h.index(), h.generation())
                     .map(|e| (&e.view, &e.desc))
             },
-            |h| self.samplers.get(h.index(), h.generation()).map(|e| &e.raw),
+            |h| {
+                self.samplers
+                    .get(h.index(), h.generation())
+                    .map(|e| (&e.raw, &e.desc))
+            },
         )?;
         Ok((raw, layout_entry.desc.clone()))
     }
@@ -2078,9 +2095,51 @@ impl GpuDevice {
     where
         FBuf: Fn(BufferHandle) -> Result<(&'a wgpu::Buffer, &'a BufferDesc), GpuError>,
         FTex: Fn(TextureHandle) -> Result<(&'a wgpu::TextureView, &'a TextureDesc), GpuError>,
-        FSamp: Fn(SamplerHandle) -> Result<&'a wgpu::Sampler, GpuError>,
+        FSamp: Fn(SamplerHandle) -> Result<(&'a wgpu::Sampler, &'a SamplerDesc), GpuError>,
     {
-        let validate_sampled_tex = |binding: u32, t_desc: &TextureDesc| -> Result<(), GpuError> {
+        for (idx, entry) in desc.entries.iter().enumerate() {
+            if desc.entries[..idx]
+                .iter()
+                .any(|prev| prev.binding == entry.binding)
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "BindGroupDesc.entries",
+                    detail: format!(
+                        "bind group `{}` specifies duplicate binding {}",
+                        desc.label, entry.binding
+                    ),
+                });
+            }
+            if !layout_desc
+                .entries
+                .iter()
+                .any(|le| le.binding == entry.binding)
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "BindGroupDesc.entries",
+                    detail: format!(
+                        "bind group `{}` binding {} does not exist in layout `{}`",
+                        desc.label, entry.binding, layout_desc.label
+                    ),
+                });
+            }
+        }
+        for le in &layout_desc.entries {
+            if !desc.entries.iter().any(|e| e.binding == le.binding) {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "BindGroupDesc.entries",
+                    detail: format!(
+                        "bind group `{}` is missing required layout binding {} ({:?}) from `{}`",
+                        desc.label, le.binding, le.kind, layout_desc.label
+                    ),
+                });
+            }
+        }
+
+        let validate_sampled_tex = |binding: u32,
+                                    kind: BindingKind,
+                                    t_desc: &TextureDesc|
+         -> Result<(), GpuError> {
             if !t_desc.usage.contains(TextureUsage::SAMPLED) {
                 return Err(GpuError::InvalidDescriptor {
                     field: "BindGroupEntry.resource",
@@ -2090,18 +2149,67 @@ impl GpuDevice {
                     ),
                 });
             }
-            let wants_filtering = layout_desc
-                .entries
-                .iter()
-                .any(|e| e.binding == binding && e.kind == BindingKind::Texture2d);
-            if wants_filtering && !t_desc.format.is_filterable() {
+            if t_desc.sample_count.max(1) != 1 {
                 return Err(GpuError::InvalidDescriptor {
                     field: "BindGroupEntry.resource",
                     detail: format!(
-                        "texture `{}` ({:?}) is not filterable but binding {binding} is BindingKind::Texture2d; use BindingKind::Texture2dUnfilterable",
-                        t_desc.label, t_desc.format
+                        "multisampled texture `{}` (sample_count = {}) cannot bind to non-multisampled binding {binding} ({kind:?})",
+                        t_desc.label, t_desc.sample_count
                     ),
                 });
+            }
+            match kind {
+                BindingKind::DepthTexture2d => {
+                    if !t_desc.format.is_depth() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "BindGroupEntry.resource",
+                            detail: format!(
+                                "colour texture `{}` ({:?}) cannot bind to BindingKind::DepthTexture2d at binding {binding}",
+                                t_desc.label, t_desc.format
+                            ),
+                        });
+                    }
+                }
+                BindingKind::Texture2d => {
+                    if t_desc.format.is_depth() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "BindGroupEntry.resource",
+                            detail: format!(
+                                "depth texture `{}` ({:?}) cannot bind to BindingKind::Texture2d at binding {binding}; use BindingKind::DepthTexture2d",
+                                t_desc.label, t_desc.format
+                            ),
+                        });
+                    }
+                    if !t_desc.format.is_filterable() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "BindGroupEntry.resource",
+                            detail: format!(
+                                "texture `{}` ({:?}) is not filterable but binding {binding} is BindingKind::Texture2d; use BindingKind::Texture2dUnfilterable",
+                                t_desc.label, t_desc.format
+                            ),
+                        });
+                    }
+                }
+                BindingKind::Texture2dUnfilterable => {
+                    if t_desc.format.is_depth() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "BindGroupEntry.resource",
+                            detail: format!(
+                                "depth texture `{}` ({:?}) cannot bind to BindingKind::Texture2dUnfilterable at binding {binding}; use BindingKind::DepthTexture2d",
+                                t_desc.label, t_desc.format
+                            ),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "BindGroupEntry.resource",
+                        detail: format!(
+                            "texture `{}` cannot bind to non-texture layout binding {binding} ({kind:?})",
+                            t_desc.label
+                        ),
+                    });
+                }
             }
             Ok(())
         };
@@ -2110,10 +2218,37 @@ impl GpuDevice {
         let mut texture_arrays: Vec<Vec<&'a wgpu::TextureView>> = Vec::new();
         for entry in &desc.entries {
             if let BindingResource::TextureArray(handles) = &entry.resource {
+                let le = layout_desc
+                    .entries
+                    .iter()
+                    .find(|e| e.binding == entry.binding)
+                    .ok_or_else(|| GpuError::InvalidDescriptor {
+                        field: "BindGroupEntry.binding",
+                        detail: format!("unknown binding {}", entry.binding),
+                    })?;
+                let Some(expected_len) = le.array_count else {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "BindGroupEntry.resource",
+                        detail: format!(
+                            "binding {} in `{}` is not a binding_array layout entry",
+                            entry.binding, layout_desc.label
+                        ),
+                    });
+                };
+                if u32::try_from(handles.len()).ok() != Some(expected_len) {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "BindGroupEntry.resource",
+                        detail: format!(
+                            "binding_array at binding {} expects {expected_len} textures, got {}",
+                            entry.binding,
+                            handles.len()
+                        ),
+                    });
+                }
                 let mut views = Vec::with_capacity(handles.len());
                 for &tex in handles {
                     let (view, t_desc) = resolve_texture(tex)?;
-                    validate_sampled_tex(entry.binding, t_desc)?;
+                    validate_sampled_tex(entry.binding, le.kind, t_desc)?;
                     views.push(view);
                 }
                 texture_arrays.push(views);
@@ -2123,6 +2258,25 @@ impl GpuDevice {
         let mut array_cursor = 0usize;
         let mut raw_entries = Vec::with_capacity(desc.entries.len());
         for entry in &desc.entries {
+            let le = layout_desc
+                .entries
+                .iter()
+                .find(|e| e.binding == entry.binding)
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "BindGroupEntry.binding",
+                    detail: format!("unknown binding {}", entry.binding),
+                })?;
+            if le.array_count.is_some()
+                && !matches!(entry.resource, BindingResource::TextureArray(_))
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "BindGroupEntry.resource",
+                    detail: format!(
+                        "binding {} in `{}` requires BindingResource::TextureArray",
+                        entry.binding, layout_desc.label
+                    ),
+                });
+            }
             let resource = match &entry.resource {
                 BindingResource::Buffer {
                     buffer,
@@ -2155,74 +2309,74 @@ impl GpuDevice {
                         bound_size,
                         buf_desc.size_bytes,
                     )?;
-                    if let Some(le) = layout_desc
-                        .entries
-                        .iter()
-                        .find(|e| e.binding == entry.binding)
-                    {
-                        match le.kind {
-                            BindingKind::UniformBuffer => {
-                                if !buf_desc.usage.contains(BufferUsage::UNIFORM) {
-                                    return Err(GpuError::InvalidDescriptor {
-                                        field: "BindGroupEntry.resource",
-                                        detail: format!(
-                                            "buffer `{}` lacks BufferUsage::UNIFORM for binding {}",
-                                            buf_desc.label, entry.binding
-                                        ),
-                                    });
-                                }
-                                let align = u64::from(
-                                    capabilities.min_uniform_buffer_offset_alignment.max(1),
-                                );
-                                if !offset.is_multiple_of(align) {
-                                    return Err(GpuError::InvalidDescriptor {
-                                        field: "BindGroupEntry.resource",
-                                        detail: format!(
-                                            "uniform buffer `{}` offset {offset} must be a multiple of {align}",
-                                            buf_desc.label
-                                        ),
-                                    });
-                                }
-                                if bound_size > capabilities.max_uniform_buffer_binding_bytes {
-                                    return Err(GpuError::SizeOutOfBounds {
-                                        label: format!("{}.binding[{}]", desc.label, entry.binding),
-                                        requested: bound_size,
-                                        limit: capabilities.max_uniform_buffer_binding_bytes,
-                                    });
-                                }
+                    match le.kind {
+                        BindingKind::UniformBuffer => {
+                            if !buf_desc.usage.contains(BufferUsage::UNIFORM) {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "buffer `{}` lacks BufferUsage::UNIFORM for binding {}",
+                                        buf_desc.label, entry.binding
+                                    ),
+                                });
                             }
-                            BindingKind::StorageBufferReadOnly
-                            | BindingKind::StorageBufferReadWrite => {
-                                if !buf_desc.usage.contains(BufferUsage::STORAGE) {
-                                    return Err(GpuError::InvalidDescriptor {
-                                        field: "BindGroupEntry.resource",
-                                        detail: format!(
-                                            "buffer `{}` lacks BufferUsage::STORAGE for binding {}",
-                                            buf_desc.label, entry.binding
-                                        ),
-                                    });
-                                }
-                                let align = u64::from(
-                                    capabilities.min_storage_buffer_offset_alignment.max(1),
-                                );
-                                if !offset.is_multiple_of(align) {
-                                    return Err(GpuError::InvalidDescriptor {
-                                        field: "BindGroupEntry.resource",
-                                        detail: format!(
-                                            "storage buffer `{}` offset {offset} must be a multiple of {align}",
-                                            buf_desc.label
-                                        ),
-                                    });
-                                }
-                                if bound_size > capabilities.max_storage_buffer_binding_bytes {
-                                    return Err(GpuError::SizeOutOfBounds {
-                                        label: format!("{}.binding[{}]", desc.label, entry.binding),
-                                        requested: bound_size,
-                                        limit: capabilities.max_storage_buffer_binding_bytes,
-                                    });
-                                }
+                            let align =
+                                u64::from(capabilities.min_uniform_buffer_offset_alignment.max(1));
+                            if !offset.is_multiple_of(align) {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "uniform buffer `{}` offset {offset} must be a multiple of {align}",
+                                        buf_desc.label
+                                    ),
+                                });
                             }
-                            _ => {}
+                            if bound_size > capabilities.max_uniform_buffer_binding_bytes {
+                                return Err(GpuError::SizeOutOfBounds {
+                                    label: format!("{}.binding[{}]", desc.label, entry.binding),
+                                    requested: bound_size,
+                                    limit: capabilities.max_uniform_buffer_binding_bytes,
+                                });
+                            }
+                        }
+                        BindingKind::StorageBufferReadOnly
+                        | BindingKind::StorageBufferReadWrite => {
+                            if !buf_desc.usage.contains(BufferUsage::STORAGE) {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "buffer `{}` lacks BufferUsage::STORAGE for binding {}",
+                                        buf_desc.label, entry.binding
+                                    ),
+                                });
+                            }
+                            let align =
+                                u64::from(capabilities.min_storage_buffer_offset_alignment.max(1));
+                            if !offset.is_multiple_of(align) {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "storage buffer `{}` offset {offset} must be a multiple of {align}",
+                                        buf_desc.label
+                                    ),
+                                });
+                            }
+                            if bound_size > capabilities.max_storage_buffer_binding_bytes {
+                                return Err(GpuError::SizeOutOfBounds {
+                                    label: format!("{}.binding[{}]", desc.label, entry.binding),
+                                    requested: bound_size,
+                                    limit: capabilities.max_storage_buffer_binding_bytes,
+                                });
+                            }
+                        }
+                        other => {
+                            return Err(GpuError::InvalidDescriptor {
+                                field: "BindGroupEntry.resource",
+                                detail: format!(
+                                    "buffer `{}` cannot bind to non-buffer layout binding {} ({other:?})",
+                                    buf_desc.label, entry.binding
+                                ),
+                            });
                         }
                     }
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -2233,7 +2387,7 @@ impl GpuDevice {
                 }
                 BindingResource::Texture(tex) => {
                     let (view, t_desc) = resolve_texture(*tex)?;
-                    validate_sampled_tex(entry.binding, t_desc)?;
+                    validate_sampled_tex(entry.binding, le.kind, t_desc)?;
                     wgpu::BindingResource::TextureView(view)
                 }
                 BindingResource::TextureArray(_) => {
@@ -2242,7 +2396,63 @@ impl GpuDevice {
                     wgpu::BindingResource::TextureViewArray(views.as_slice())
                 }
                 BindingResource::Sampler(sampler) => {
-                    let raw_samp = resolve_sampler(*sampler)?;
+                    let (raw_samp, s_desc) = resolve_sampler(*sampler)?;
+                    match le.kind {
+                        BindingKind::ComparisonSampler => {
+                            if s_desc.compare.is_none() {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "non-comparison sampler `{}` cannot bind to BindingKind::ComparisonSampler at binding {}",
+                                        s_desc.label, entry.binding
+                                    ),
+                                });
+                            }
+                        }
+                        BindingKind::Sampler => {
+                            if s_desc.compare.is_some() {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "comparison sampler `{}` cannot bind to BindingKind::Sampler at binding {}",
+                                        s_desc.label, entry.binding
+                                    ),
+                                });
+                            }
+                        }
+                        BindingKind::NonFilteringSampler => {
+                            if s_desc.compare.is_some() {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "comparison sampler `{}` cannot bind to BindingKind::NonFilteringSampler at binding {}",
+                                        s_desc.label, entry.binding
+                                    ),
+                                });
+                            }
+                            if s_desc.mag_filter == crate::FilterMode::Linear
+                                || s_desc.min_filter == crate::FilterMode::Linear
+                                || s_desc.mipmap_filter == crate::FilterMode::Linear
+                            {
+                                return Err(GpuError::InvalidDescriptor {
+                                    field: "BindGroupEntry.resource",
+                                    detail: format!(
+                                        "filtering sampler `{}` cannot bind to BindingKind::NonFilteringSampler at binding {}",
+                                        s_desc.label, entry.binding
+                                    ),
+                                });
+                            }
+                        }
+                        other => {
+                            return Err(GpuError::InvalidDescriptor {
+                                field: "BindGroupEntry.resource",
+                                detail: format!(
+                                    "sampler `{}` cannot bind to non-sampler layout binding {} ({other:?})",
+                                    s_desc.label, entry.binding
+                                ),
+                            });
+                        }
+                    }
                     wgpu::BindingResource::Sampler(raw_samp)
                 }
             };

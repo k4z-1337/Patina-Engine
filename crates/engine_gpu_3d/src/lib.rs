@@ -71,7 +71,8 @@ pub use camera3d::{
 pub use cluster::{
     CLUSTER_COUNT, CLUSTER_CULL_COMPUTE_WGSL, CLUSTER_PACKED_VEC4S, CLUSTER_X, CLUSTER_Y,
     CLUSTER_Z, ClusterCullUniform3d, ClusterMasks3d, MAX_POINT_LIGHTS_3D, PointLightGpu3d,
-    PointLightTable3d, assign_clusters_cpu, cluster_index,
+    PointLightTable3d, assign_clusters_cpu, assign_clusters_cpu_with_projection, cluster_index,
+    cluster_view_aabb_with_mode,
 };
 pub use culling::{
     CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, FRUSTUM_CULL_COMPUTE_WGSL,
@@ -174,10 +175,10 @@ pub use renderer3d::{
     cross_width_golden_digest, is_model_mirrored_3d,
 };
 pub use selection3d::{
-    GpuObjectPick3d, OBJECT_ID_3D_WGSL, ObjectIdPassUniform3d, SELECTION_OUTLINE_3D_WGSL,
-    SelectionOutline3dSettings, SelectionOutlineUniform3d, decode_object_id_rgba8,
-    encode_debris_id_rgba8, encode_debris_id_rgba8_with_selection, encode_instance_id_rgba8,
-    encode_item_id_rgba8,
+    GpuObjectPick3d, OBJECT_ID_3D_WGSL, OBJECT_ID_BINDING_ARRAY_3D_WGSL, ObjectIdPassUniform3d,
+    SELECTION_OUTLINE_3D_WGSL, SelectionOutline3dSettings, SelectionOutlineUniform3d,
+    decode_object_id_rgba8, encode_debris_id_rgba8, encode_debris_id_rgba8_with_selection,
+    encode_instance_id_rgba8, encode_item_id_rgba8,
 };
 pub use skinning::{
     AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, FabrikIk3d,

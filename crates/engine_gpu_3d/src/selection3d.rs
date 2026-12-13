@@ -231,26 +231,37 @@ impl SelectionOutline3dSettings {
     /// Packs outline color, width, and interior tint into the 48-byte composite uniform.
     #[must_use]
     pub fn to_outline_uniform(&self, width: u32, height: u32) -> SelectionOutlineUniform3d {
-        let wf = f32::from(u16::try_from(width.max(1)).unwrap_or(1));
-        let hf = f32::from(u16::try_from(height.max(1)).unwrap_or(1));
+        // Positive u32 pixel counts round cleanly through f64 -> f32 without u16::MAX truncation.
+        #[allow(clippy::cast_possible_truncation)]
+        let wf = (f64::from(width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let hf = (f64::from(height.max(1)) as f32).max(1.0);
+        let clean_width = if self.outline_width_px.is_finite() {
+            self.outline_width_px.clamp(1.0, 5.0)
+        } else {
+            2.0
+        };
+        let clean_unit = |v: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                fallback
+            }
+        };
+        let def = Self::default();
         SelectionOutlineUniform3d {
-            inv_wh_width_pad: [
-                1.0 / wf,
-                1.0 / hf,
-                self.outline_width_px.clamp(1.0, 5.0),
-                0.0,
-            ],
+            inv_wh_width_pad: [1.0 / wf, 1.0 / hf, clean_width, 0.0],
             outline_color: [
-                self.outline_color[0].clamp(0.0, 1.0),
-                self.outline_color[1].clamp(0.0, 1.0),
-                self.outline_color[2].clamp(0.0, 1.0),
-                self.outline_color[3].clamp(0.0, 1.0),
+                clean_unit(self.outline_color[0], def.outline_color[0]),
+                clean_unit(self.outline_color[1], def.outline_color[1]),
+                clean_unit(self.outline_color[2], def.outline_color[2]),
+                clean_unit(self.outline_color[3], def.outline_color[3]),
             ],
             fill_tint: [
-                self.fill_tint[0].clamp(0.0, 1.0),
-                self.fill_tint[1].clamp(0.0, 1.0),
-                self.fill_tint[2].clamp(0.0, 1.0),
-                self.fill_tint[3].clamp(0.0, 1.0),
+                clean_unit(self.fill_tint[0], def.fill_tint[0]),
+                clean_unit(self.fill_tint[1], def.fill_tint[1]),
+                clean_unit(self.fill_tint[2], def.fill_tint[2]),
+                clean_unit(self.fill_tint[3], def.fill_tint[3]),
             ],
         }
     }
@@ -409,11 +420,11 @@ pub fn decode_object_id_rgba8(px: [u8; 4]) -> Option<GpuObjectPick3d> {
     }
 }
 
-/// GPU Object/Instance-ID + selection mask shader (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean).
-///
-/// Honors GPU skeletal skinning, dynamic morph targets, hardware instancing (preserving original
-/// pre-cull `pick_batch_id` & `pick_inst_id`), and `Material3d::double_sided`.
-pub const OBJECT_ID_3D_WGSL: &str = r#"
+macro_rules! object_id_3d_wgsl {
+    ($preamble:expr, $mat_bindings:expr, $mat_sampler:expr) => {
+        concat!(
+            $preamble,
+            r#"
 struct FrameUniform3d {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
@@ -467,10 +478,17 @@ struct SkinPalette3d {
 @group(0) @binding(1) var<uniform> id_u: ObjectIdPassUniform3d;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
 @group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
+"#,
+            $mat_bindings,
+            r#"
 
 struct IdVsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) encoded_rgba: vec4<f32>,
+    @location(1) rel_world_pos: vec3<f32>,
+    @location(2) world_normal: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) object_index: u32,
 };
 
 fn eval_id_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
@@ -511,6 +529,7 @@ fn vs_object_id(
     @location(1) pick_batch_id: u32,
     @location(2) pick_inst_id: u32,
     @location(3) object_index: u32,
+    @location(4) normal: vec3<f32>,
     @location(5) joints_packed: u32,
     @location(6) weights: vec4<f32>,
     @location(7) inst_c0: vec4<f32>,
@@ -518,15 +537,31 @@ fn vs_object_id(
     @location(9) inst_c2: vec4<f32>,
     @location(10) inst_c3: vec4<f32>,
     @location(11) inst_tint: vec4<f32>,
+    @location(12) uv: vec2<f32>,
 ) -> IdVsOut {
     let idx = min(object_index, 63u);
     let obj = objects.items[idx];
     let skin_mat = eval_id_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
+    let skin_rot = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
 
     var active_model = obj.model;
+    var nmat = mat3x3<f32>(
+        obj.normal_c0_metallic.xyz,
+        obj.normal_c1_roughness.xyz,
+        obj.normal_c2_checker.xyz,
+    );
     var encoded = vec4<f32>(0.0);
     if (inst_tint.w > 0.5) {
         active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
+        let c0 = inst_c0.xyz;
+        let c1 = inst_c1.xyz;
+        let c2 = inst_c2.xyz;
+        let cof0 = cross(c1, c2);
+        let cof1 = cross(c2, c0);
+        let cof2 = cross(c0, c1);
+        let det_inst = dot(c0, cof0);
+        let inv_det = select(1.0, 1.0 / det_inst, abs(det_inst) > 1e-8);
+        nmat = mat3x3<f32>(cof0 * inv_det, cof1 * inv_det, cof2 * inv_det);
         let b_idx = min(pick_batch_id, 126u);
         let i_idx = min(pick_inst_id, 65535u);
         let sel = (inst_tint.w > 1.5) || bit_is_set(id_u.selected_batch_lo, id_u.selected_batch_hi, b_idx);
@@ -544,17 +579,77 @@ fn vs_object_id(
     }
 
     let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
+    let raw_n = nmat * (skin_rot * normal);
+    let safe_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-12);
     var out: IdVsOut;
     out.clip_pos = frame.view_proj * rel_world;
     out.encoded_rgba = encoded;
+    out.rel_world_pos = rel_world.xyz;
+    out.world_normal = safe_n;
+    out.uv = uv;
+    out.object_index = idx;
     return out;
 }
-
+"#,
+            $mat_sampler,
+            r#"
 @fragment
 fn fs_object_id(in: IdVsOut) -> @location(0) vec4<f32> {
+    let obj = objects.items[in.object_index];
+    let cutoff_milli = obj.texture_slots.w & 0xFFFFu;
+    if (cutoff_milli > 0u) {
+        let uv_scale_xy = vec2<f32>(obj.uv_normal_params.x, obj.uv_normal_params.z);
+        let tex_uv = in.uv * uv_scale_xy + obj.cel_params.yz;
+        var raw_a = sample_id_cutout_albedo_lod0(tex_uv, obj.texture_slots.x);
+        let tri_scale = obj.pbr_ext.z;
+        if (tri_scale > 0.0001) {
+            let n_geom = normalize(in.world_normal);
+            let tri_p = in.rel_world_pos * tri_scale + obj.triplanar_phase_sharp.xyz;
+            let sharpness = clamp(obj.triplanar_phase_sharp.w, 1.0, 16.0);
+            let bw_raw = pow(max(abs(n_geom), vec3<f32>(1e-4)), vec3<f32>(sharpness));
+            let bw = bw_raw / max(bw_raw.x + bw_raw.y + bw_raw.z, 1e-4);
+            raw_a = sample_id_cutout_albedo_lod0(tri_p.zy, obj.texture_slots.x) * bw.x
+                + sample_id_cutout_albedo_lod0(tri_p.xz, obj.texture_slots.x) * bw.y
+                + sample_id_cutout_albedo_lod0(tri_p.xy, obj.texture_slots.x) * bw.z;
+        }
+        let base_alpha = clamp(raw_a * obj.outline_color_pad.w, 0.0, 1.0);
+        if (base_alpha < f32(cutoff_milli) * 0.001) {
+            discard;
+        }
+    }
     return in.encoded_rgba;
 }
-"#;
+"#
+        )
+    };
+}
+
+/// GPU Object/Instance-ID + selection mask shader using bounded `@group(2)` material maps
+/// (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean).
+///
+/// Honors GPU skeletal skinning, dynamic morph targets, hardware instancing (preserving original
+/// pre-cull `pick_batch_id` & `pick_inst_id`), `AlphaMode3d::Mask` alpha-cutout discard (with UV
+/// transform & triplanar projection), and `Material3d::double_sided`.
+pub const OBJECT_ID_3D_WGSL: &str = object_id_3d_wgsl!(
+    "",
+    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;\n@group(2) @binding(4) var emissive_tex: texture_2d<f32>;",
+    r#"
+fn sample_id_cutout_albedo_lod0(uv: vec2<f32>, _slot: u32) -> f32 {
+    return textureSampleLevel(albedo_tex, mat_sampler, uv, 0.0).a;
+}
+"#
+);
+
+/// GPU Object/Instance-ID + selection mask shader using native `binding_array` (`Tier3NativeModern`).
+pub const OBJECT_ID_BINDING_ARRAY_3D_WGSL: &str = object_id_3d_wgsl!(
+    "enable wgpu_binding_array;\n",
+    "@group(2) @binding(0) var mat_textures: binding_array<texture_2d<f32>, 32>;\n@group(2) @binding(1) var mat_sampler: sampler;",
+    r#"
+fn sample_id_cutout_albedo_lod0(uv: vec2<f32>, slot: u32) -> f32 {
+    return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0).a;
+}
+"#
+);
 
 /// Screen-space 3D entity selection silhouette outline shader (`ShaderTier::WebGl2Compat`,
 /// GLSL ES 3.00 clean).

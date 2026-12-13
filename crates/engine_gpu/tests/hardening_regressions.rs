@@ -1080,6 +1080,280 @@ fn fs_main() -> @location(0) vec4<f32> {
             gpu.destroy_shader(cs).unwrap();
         }
     }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn repro_s25_bug1_write_texture_region_retains_subrect_across_device_loss_recovery() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let tex = gpu
+            .create_texture(&TextureDesc {
+                label: "region_only_recoverable_tex".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+
+        // Populate ONLY via write_texture_region (never calling write_texture_2d first),
+        // with padded 32-byte rows uploading a 2x2 sub-rectangle at (1, 1).
+        let mut padded = vec![0u8; 32 * 2];
+        for row in 0..2usize {
+            for col in 0..2usize {
+                let off = row * 32 + col * 4;
+                padded[off..off + 4].copy_from_slice(&[220, 40, 90, 255]);
+            }
+        }
+        gpu.write_texture_region(tex, 0, [1, 1], [2, 2], 32, &padded)
+            .unwrap();
+
+        let before = gpu.readback_rgba8(tex).unwrap();
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        assert_eq!(px(&before, 1, 1), [220, 40, 90, 255]);
+        assert_eq!(px(&before, 2, 2), [220, 40, 90, 255]);
+
+        gpu.simulate_device_loss();
+        let report = gpu.recreate_device_blocking().unwrap();
+        assert_eq!(
+            report.restored_texture_uploads, 1,
+            "write_texture_region must retain mip data for device-loss recovery even without a prior write_texture_2d"
+        );
+        let after = gpu.readback_rgba8(tex).unwrap();
+        assert_eq!(px(&after, 1, 1), [220, 40, 90, 255]);
+        assert_eq!(px(&after, 2, 2), [220, 40, 90, 255]);
+        assert_eq!(px(&after, 0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn repro_s25_bug2_create_bind_group_validates_resource_and_sampler_kinds_without_panicking() {
+        use engine_gpu::{CompareOp, FilterMode, SamplerDesc};
+
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let color_tex = gpu
+            .create_texture(&TextureDesc {
+                label: "bg_color".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let depth_tex = gpu
+            .create_texture(&TextureDesc {
+                label: "bg_depth".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::SAMPLED | TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let ubo = gpu
+            .create_buffer(&BufferDesc {
+                label: "bg_ubo".to_owned(),
+                size_bytes: 16,
+                usage: BufferUsage::UNIFORM,
+            })
+            .unwrap();
+        let linear_sampler = gpu
+            .create_sampler(&SamplerDesc {
+                label: "linear_samp".to_owned(),
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Nearest,
+                ..SamplerDesc::default()
+            })
+            .unwrap();
+        let cmp_sampler = gpu
+            .create_sampler(&SamplerDesc {
+                label: "cmp_samp".to_owned(),
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                compare: Some(CompareOp::LessEqual),
+                ..SamplerDesc::default()
+            })
+            .unwrap();
+
+        let tex_bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "tex_bgl_check".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+        let depth_bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "depth_bgl_check".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::DepthTexture2d,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+        let filt_samp_bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "filt_samp_bgl".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+        let nonfilt_samp_bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "nonfilt_samp_bgl".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::NonFilteringSampler,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+        let cmp_samp_bgl = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "cmp_samp_bgl".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::ComparisonSampler,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+
+        // 1. Missing entry / wrong binding index / duplicate binding / wrong resource kind (buffer for texture).
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "missing_entry_bg".to_owned(),
+                layout: tex_bgl,
+                entries: Vec::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "wrong_kind_buf_on_tex".to_owned(),
+                layout: tex_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .is_err()
+        );
+
+        // 2. Depth texture bound to BindingKind::Texture2d, and color texture bound to BindingKind::DepthTexture2d.
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "depth_on_color_tex_bgl".to_owned(),
+                layout: tex_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(depth_tex),
+                }],
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "color_on_depth_tex_bgl".to_owned(),
+                layout: depth_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(color_tex),
+                }],
+            })
+            .is_err()
+        );
+
+        // 3. Multisampled texture bound to non-multisampled BindingKind::Texture2d.
+        if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+            let msaa_tex = gpu
+                .create_texture(&TextureDesc {
+                    label: "msaa_sampled".to_owned(),
+                    width: 4,
+                    height: 4,
+                    sample_count: 4,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                    ..TextureDesc::default()
+                })
+                .unwrap();
+            assert!(
+                gpu.create_bind_group(&BindGroupDesc {
+                    label: "msaa_on_2d_bgl".to_owned(),
+                    layout: tex_bgl,
+                    entries: vec![BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(msaa_tex),
+                    }],
+                })
+                .is_err()
+            );
+            gpu.destroy_texture(msaa_tex).unwrap();
+        }
+
+        // 4. Sampler mismatches: comparison sampler on FilteringSampler, non-comparison on ComparisonSampler,
+        // and linear-filtering sampler on NonFilteringSampler.
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "cmp_on_filtering".to_owned(),
+                layout: filt_samp_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Sampler(cmp_sampler),
+                }],
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "linear_on_cmp".to_owned(),
+                layout: cmp_samp_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Sampler(linear_sampler),
+                }],
+            })
+            .is_err()
+        );
+        assert!(
+            gpu.create_bind_group(&BindGroupDesc {
+                label: "linear_on_nonfiltering".to_owned(),
+                layout: nonfilt_samp_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Sampler(linear_sampler),
+                }],
+            })
+            .is_err()
+        );
+    }
 }
 
 #[test]
