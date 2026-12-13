@@ -60,19 +60,30 @@ impl ShadowSegment2d {
 /// CPU mirror of the GPU 2D hard ray-segment shadow occlusion test (`true` if `seg` blocks `origin -> target`).
 #[must_use]
 pub fn segment_occludes_ray_2d(origin: [f32; 2], target: [f32; 2], seg: ShadowSegment2d) -> bool {
-    let dx = target[0] - origin[0];
-    let dy = target[1] - origin[1];
-    let ex = seg.b_px[0] - seg.a_px[0];
-    let ey = seg.b_px[1] - seg.a_px[1];
-    let denom = dx * ey - dy * ex;
-    if denom.abs() <= 1e-4 {
+    if !origin[0].is_finite()
+        || !origin[1].is_finite()
+        || !target[0].is_finite()
+        || !target[1].is_finite()
+        || !seg.a_px[0].is_finite()
+        || !seg.a_px[1].is_finite()
+        || !seg.b_px[0].is_finite()
+        || !seg.b_px[1].is_finite()
+    {
         return false;
     }
-    let qx = seg.a_px[0] - origin[0];
-    let qy = seg.a_px[1] - origin[1];
+    let dx = f64::from(target[0]) - f64::from(origin[0]);
+    let dy = f64::from(target[1]) - f64::from(origin[1]);
+    let ex = f64::from(seg.b_px[0]) - f64::from(seg.a_px[0]);
+    let ey = f64::from(seg.b_px[1]) - f64::from(seg.a_px[1]);
+    let denom = dx * ey - dy * ex;
+    if !denom.is_finite() || denom.abs() <= 1e-4 {
+        return false;
+    }
+    let qx = f64::from(seg.a_px[0]) - f64::from(origin[0]);
+    let qy = f64::from(seg.a_px[1]) - f64::from(origin[1]);
     let t = (qx * ey - qy * ex) / denom;
     let u = (qx * dy - qy * dx) / denom;
-    t > 0.002 && t < 0.998 && (0.0..=1.0).contains(&u)
+    t.is_finite() && u.is_finite() && t > 0.002 && t < 0.998 && (0.0..=1.0).contains(&u)
 }
 
 /// CPU mirror of the GPU analytic 2D disk-segment soft penumbra occlusion fraction (`0.0` = lit, `1.0` = full umbra).
@@ -104,10 +115,11 @@ pub fn segment_penumbra_occlusion_2d(
             0.0
         };
     }
-    let tlx = light_pos[0] - frag_px[0];
-    let tly = light_pos[1] - frag_px[1];
-    let dist = (tlx * tlx + tly * tly).sqrt();
-    if dist <= source_radius_px + 0.01 {
+    let tlx = f64::from(light_pos[0]) - f64::from(frag_px[0]);
+    let tly = f64::from(light_pos[1]) - f64::from(frag_px[1]);
+    let dist = tlx.hypot(tly);
+    let src_r = f64::from(source_radius_px);
+    if !dist.is_finite() || dist <= src_r + 0.01 {
         return 0.0;
     }
     let fwd_x = tlx / dist;
@@ -115,17 +127,17 @@ pub fn segment_penumbra_occlusion_2d(
     let perp_x = -fwd_y;
     let perp_y = fwd_x;
 
-    let rax = seg.a_px[0] - frag_px[0];
-    let ray = seg.a_px[1] - frag_px[1];
-    let rbx = seg.b_px[0] - frag_px[0];
-    let rby = seg.b_px[1] - frag_px[1];
+    let rax = f64::from(seg.a_px[0]) - f64::from(frag_px[0]);
+    let ray = f64::from(seg.a_px[1]) - f64::from(frag_px[1]);
+    let rbx = f64::from(seg.b_px[0]) - f64::from(frag_px[0]);
+    let rby = f64::from(seg.b_px[1]) - f64::from(frag_px[1]);
 
     let mut ax = rax * fwd_x + ray * fwd_y;
     let mut ay = rax * perp_x + ray * perp_y;
     let mut bx = rbx * fwd_x + rby * fwd_y;
     let mut by = rbx * perp_x + rby * perp_y;
 
-    let eps = 0.05_f32;
+    let eps = 0.05_f64;
     let x_max = dist - 0.05;
     if (ax <= eps && bx <= eps) || (ax >= x_max && bx >= x_max) {
         return 0.0;
@@ -150,9 +162,11 @@ pub fn segment_penumbra_occlusion_2d(
     }
     let y0 = ay * (dist / ax.max(eps));
     let y1 = by * (dist / bx.max(eps));
-    let lo = y0.min(y1).clamp(-source_radius_px, source_radius_px);
-    let hi = y0.max(y1).clamp(-source_radius_px, source_radius_px);
-    ((hi - lo) / (2.0 * source_radius_px)).clamp(0.0, 1.0)
+    let lo = y0.min(y1).clamp(-src_r, src_r);
+    let hi = y0.max(y1).clamp(-src_r, src_r);
+    #[allow(clippy::cast_possible_truncation)]
+    let out = ((hi - lo) / (2.0 * src_r)).clamp(0.0, 1.0) as f32;
+    if out.is_finite() { out } else { 0.0 }
 }
 
 /// CPU mirror of the GPU 2D smooth Hermite spotlight cone attenuation factor in `[0.0, 1.0]`.
@@ -175,14 +189,15 @@ pub fn spot_cone_attenuation_2d(
     {
         return 0.0;
     }
-    let dx = frag_px[0] - light_pos[0];
-    let dy = frag_px[1] - light_pos[1];
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 1e-6 {
+    let dx = f64::from(frag_px[0]) - f64::from(light_pos[0]);
+    let dy = f64::from(frag_px[1]) - f64::from(light_pos[1]);
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 1e-3 {
         return 1.0;
     }
-    let inv_len = len2.sqrt().recip();
-    let cos_ang = (dx * inv_len) * direction_rad.cos() + (dy * inv_len) * direction_rad.sin();
+    #[allow(clippy::cast_possible_truncation)]
+    let cos_ang = ((dx / len) * f64::from(direction_rad.cos())
+        + (dy / len) * f64::from(direction_rad.sin())) as f32;
     let outer = outer_half_angle_rad.clamp(0.01, std::f32::consts::PI);
     let inner = if inner_half_angle_rad.is_finite() {
         inner_half_angle_rad.clamp(0.0, outer)
@@ -479,10 +494,20 @@ pub fn pack_raw_lights_with_normal_height(
 pub fn preprocess_lights_cpu(raw: &GpuLighting2dBlock) -> GpuLighting2dBlock {
     let clean_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
     let clean_coord = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let clamp_premult = |c: f32, intensity: f32| -> f32 {
+        let p = f64::from(clean_nonneg(c)) * f64::from(intensity);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            p.clamp(0.0, f64::from(f32::MAX)) as f32
+        }
+    };
     let mut out = *raw;
     for c in 0..3 {
         out.ambient_count[c] = clean_nonneg(out.ambient_count[c]);
     }
+    out.viewport_pad[0] = clean_nonneg(out.viewport_pad[0]);
+    out.viewport_pad[1] = clean_nonneg(out.viewport_pad[1]);
+    out.viewport_pad[2] = clean_nonneg(out.viewport_pad[2]);
     out.viewport_pad[3] = clean_nonneg(out.viewport_pad[3]);
     let raw_count = clean_nonneg(raw.ambient_count[3]);
     let max_lights_f = f32::from(u16::try_from(MAX_LIGHTS_2D).unwrap_or(16));
@@ -493,14 +518,27 @@ pub fn preprocess_lights_cpu(raw: &GpuLighting2dBlock) -> GpuLighting2dBlock {
     for light in &mut out.lights[..active] {
         light.pos_inv_r2_intensity[0] = clean_coord(light.pos_inv_r2_intensity[0]);
         light.pos_inv_r2_intensity[1] = clean_coord(light.pos_inv_r2_intensity[1]);
-        let r = clean_nonneg(light.pos_inv_r2_intensity[2]).max(1.0);
+        let r_f64 = f64::from(clean_nonneg(light.pos_inv_r2_intensity[2]).max(1.0));
         let intensity = clean_nonneg(light.pos_inv_r2_intensity[3]);
-        light.pos_inv_r2_intensity[2] = 1.0 / (r * r);
+        #[allow(clippy::cast_possible_truncation)]
+        let inv_r2 = (1.0 / (r_f64 * r_f64)).clamp(0.0, 1.0) as f32;
+        light.pos_inv_r2_intensity[2] = inv_r2;
         light.pos_inv_r2_intensity[3] = intensity;
-        light.color_source_radius[0] = clean_nonneg(light.color_source_radius[0]) * intensity;
-        light.color_source_radius[1] = clean_nonneg(light.color_source_radius[1]) * intensity;
-        light.color_source_radius[2] = clean_nonneg(light.color_source_radius[2]) * intensity;
+        light.color_source_radius[0] = clamp_premult(light.color_source_radius[0], intensity);
+        light.color_source_radius[1] = clamp_premult(light.color_source_radius[1], intensity);
+        light.color_source_radius[2] = clamp_premult(light.color_source_radius[2], intensity);
         light.color_source_radius[3] = clean_nonneg(light.color_source_radius[3]);
+        if !light.spot_dir_cos.iter().all(|v| v.is_finite()) {
+            light.spot_dir_cos = [1.0, 0.0, -2.0, -2.0];
+        }
+    }
+    for inactive in &mut out.lights[active..] {
+        *inactive = GpuLight2d::default();
+    }
+    for occ in &mut out.occluders {
+        if !occ.iter().all(|v| v.is_finite()) {
+            *occ = [0.0; 4];
+        }
     }
     out
 }

@@ -821,7 +821,15 @@ impl TilemapChunk2d {
     }
 
     fn visible_cell_bounds(&self, camera: &Camera2d) -> Option<(u32, u32, u32, u32)> {
-        if self.cols == 0 || self.rows == 0 {
+        if self.cols == 0
+            || self.rows == 0
+            || !self.origin_px[0].is_finite()
+            || !self.origin_px[1].is_finite()
+            || !self.tile_size_px[0].is_finite()
+            || !self.tile_size_px[1].is_finite()
+            || self.tile_size_px[0] <= 0.0
+            || self.tile_size_px[1] <= 0.0
+        {
             return None;
         }
         let resolved = camera.resolve();
@@ -898,7 +906,15 @@ impl TilemapChunk2d {
         tick: u64,
         out: &mut Vec<Sprite2d>,
     ) -> u32 {
-        if self.cols == 0 || self.rows == 0 {
+        if self.cols == 0
+            || self.rows == 0
+            || !self.origin_px[0].is_finite()
+            || !self.origin_px[1].is_finite()
+            || !self.tile_size_px[0].is_finite()
+            || !self.tile_size_px[1].is_finite()
+            || self.tile_size_px[0] <= 0.0
+            || self.tile_size_px[1] <= 0.0
+        {
             return 0;
         }
         let resolved = camera.resolve();
@@ -936,7 +952,9 @@ impl TilemapChunk2d {
                     continue;
                 }
                 let [px, py] = self.cell_to_world_px(col, row, projection);
-                if px + tw <= view_min_x
+                if !px.is_finite()
+                    || !py.is_finite()
+                    || px + tw <= view_min_x
                     || px >= view_max_x
                     || py + th <= view_min_y
                     || py >= view_max_y
@@ -1025,7 +1043,15 @@ impl TilemapChunk2d {
         animate_palettes: bool,
         out: &mut Vec<IndexedSprite2d>,
     ) -> u32 {
-        if self.cols == 0 || self.rows == 0 {
+        if self.cols == 0
+            || self.rows == 0
+            || !self.origin_px[0].is_finite()
+            || !self.origin_px[1].is_finite()
+            || !self.tile_size_px[0].is_finite()
+            || !self.tile_size_px[1].is_finite()
+            || self.tile_size_px[0] <= 0.0
+            || self.tile_size_px[1] <= 0.0
+        {
             return 0;
         }
         let resolved = camera.resolve();
@@ -1068,7 +1094,9 @@ impl TilemapChunk2d {
                     continue;
                 }
                 let [px, py] = self.cell_to_world_px(col, row, projection);
-                if px + tw <= view_min_x
+                if !px.is_finite()
+                    || !py.is_finite()
+                    || px + tw <= view_min_x
                     || px >= view_max_x
                     || py + th <= view_min_y
                     || py >= view_max_y

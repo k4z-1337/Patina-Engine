@@ -1423,3 +1423,482 @@ fn repro_s27_bug6_lazy_renderer2d_subresources_roll_back_allocated_handles_on_pa
 
     renderer2.destroy(&mut gpu2).unwrap();
 }
+
+#[test]
+fn repro_s28_bug2_lighting2d_ray_penumbra_spot_overflow_shadow2d_nan_and_composite_scissor_clip() {
+    use engine_gpu_2d::{
+        Camera2d, GpuLight2d, GpuLighting2dBlock, ShadowCaster2d, ShadowQuad2d, ShadowSegment2d,
+        ShadowSettings2d, ShadowSource2d, Sprite2d, SpriteShadowCaster2d, build_caster_shadow_2d,
+        preprocess_lights_cpu, segment_occludes_ray_2d, segment_penumbra_occlusion_2d,
+        shadow_mask_cpu_2d, spot_cone_attenuation_2d,
+    };
+
+    // 1. Large finite 2D coordinates (`1e20`) previously overflowed `f32` `dx * ey` / `len2`:
+    let bisecting = ShadowSegment2d::new([5.0e19, -1.0e20], [5.0e19, 1.0e20]);
+    assert!(
+        segment_occludes_ray_2d([0.0, 0.0], [1.0e20, 0.0], bisecting),
+        "segment_occludes_ray_2d must detect bisecting occluder at 1e20 without f32 cross-product overflow"
+    );
+    let pen = segment_penumbra_occlusion_2d([0.0, 0.0], 1.0, [1.0e20, 0.0], bisecting);
+    assert!(
+        (pen - 1.0).abs() < 1e-4,
+        "segment_penumbra_occlusion_2d must report full umbra 1.0 at 1e20, got {pen}"
+    );
+    let spot = spot_cone_attenuation_2d([0.0, 0.0], [1.0e20, 0.0], 0.0, 0.3, 0.6);
+    assert!(
+        (spot - 1.0).abs() < 1e-4,
+        "spot_cone_attenuation_2d directly on +X spotlight axis at 1e20 must return 1.0, got {spot}"
+    );
+
+    // 2. `preprocess_lights_cpu` must sanitize `viewport_pad[0..3]`, `spot_dir_cos`, inactive lights,
+    //    occluders, and clamp `color * intensity` overflow (`1e25 * 1e25`) to finite `f32`.
+    let raw_block = GpuLighting2dBlock {
+        ambient_count: [0.1, 0.1, 0.1, 1.0],
+        viewport_pad: [f32::NAN, f32::INFINITY, f32::NAN, f32::NAN],
+        lights: {
+            let mut arr = [GpuLight2d::default(); 16];
+            arr[0].pos_inv_r2_intensity = [0.0, 0.0, 10.0, 1.0e25];
+            arr[0].color_source_radius = [1.0e25, 1.0, 1.0, 0.0];
+            arr[0].spot_dir_cos = [f32::NAN; 4];
+            arr[1].spot_dir_cos = [f32::INFINITY; 4];
+            arr
+        },
+        occluders: [[f32::NAN; 4]; 32],
+    };
+    let clean_block = preprocess_lights_cpu(&raw_block);
+    let block_lanes: &[f32] = bytemuck::cast_slice(bytemuck::bytes_of(&clean_block));
+    assert!(
+        block_lanes.iter().all(|v| v.is_finite()),
+        "preprocess_lights_cpu must emit strictly finite GpuLighting2dBlock lanes"
+    );
+
+    // 3. `build_caster_shadow_2d` with NaN `ShadowSettings2d` fields & `shadow_mask_cpu_2d` with NaN `uv_rect`.
+    let dummy_slot = TextureSlotHandle::invalid();
+    let caster_in = SpriteShadowCaster2d::new(
+        Sprite2d::new(dummy_slot, [10.0, 10.0], [16.0, 16.0]),
+        [16, 16],
+        ShadowCaster2d::default(),
+    );
+    let nan_settings = ShadowSettings2d {
+        shear_x: f32::NAN,
+        ..ShadowSettings2d::enabled_default()
+    };
+    let built = build_caster_shadow_2d(&caster_in, &nan_settings);
+    if let Some(sil) = built.silhouette {
+        assert!(
+            sil.origin_px.iter().all(|v| v.is_finite())
+                && sil.width_px.is_finite()
+                && sil.height_px.is_finite()
+                && sil.shear_dx_px.is_finite(),
+            "build_caster_shadow_2d must never emit NaN ShadowQuad2d vertices: {sil:?}"
+        );
+    }
+
+    let cam = Camera2d {
+        center: [8.0, 8.0],
+        viewport_px: [16, 16],
+        snap_to_texels: true,
+    };
+    let opaque_tex = [255u8; 4 * 4 * 4];
+    let bad_uv_quad = ShadowQuad2d {
+        origin_px: [0.0, 0.0],
+        width_px: 16.0,
+        shear_dx_px: 0.0,
+        height_px: 16.0,
+        uv_rect: [f32::NAN; 4],
+        alpha_cutoff: f32::NAN,
+        palette_row: 0,
+    };
+    let mask = shadow_mask_cpu_2d(
+        &cam,
+        16,
+        16,
+        &ShadowSettings2d::enabled_default(),
+        &[(
+            bad_uv_quad,
+            ShadowSource2d::Rgba8 {
+                width: 4,
+                height: 4,
+                rgba8: &opaque_tex,
+            },
+        )],
+    );
+    assert!(
+        mask.iter().all(|&m| m == 0),
+        "shadow_mask_cpu_2d must skip ShadowQuad2d with NaN uv_rect/alpha_cutoff instead of sampling texel (0,0)"
+    );
+
+    // 4. `CompositeUpscaler2d::upscale_to_texture` must clip oversized or 0-area `scissor_rect_px` cleanly!
+    #[cfg(not(target_family = "wasm"))]
+    if std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
+        use engine_gpu_2d::{CompositeUpscaler2d, ViewportConfig2d, ViewportLayout2d};
+
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let mut upscaler = CompositeUpscaler2d::new(&mut gpu).unwrap();
+        let scene_tex = gpu
+            .create_texture(&TextureDesc {
+                label: "scene_10x10".to_owned(),
+                width: 10,
+                height: 10,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        gpu.write_texture_2d(scene_tex, &[200u8; 10 * 10 * 4])
+            .unwrap();
+        let dst_tex = gpu
+            .create_texture(&TextureDesc {
+                label: "dst_16x16".to_owned(),
+                width: 16,
+                height: 16,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let mut layout_oob = ViewportLayout2d::compute(
+            &ViewportConfig2d {
+                internal_size_px: [8, 8],
+                ..ViewportConfig2d::default()
+            },
+            [16, 16],
+        );
+        layout_oob.scissor_rect_px = Some([0, 0, 64, 64]);
+        upscaler
+            .upscale_to_texture(
+                &mut gpu,
+                scene_tex,
+                dst_tex,
+                TextureFormat::Rgba8Unorm,
+                &layout_oob,
+                [0.0, 0.0],
+            )
+            .unwrap();
+        let mut layout_zero = layout_oob;
+        layout_zero.scissor_rect_px = Some([0, 0, 0, 0]);
+        upscaler
+            .upscale_to_texture(
+                &mut gpu,
+                scene_tex,
+                dst_tex,
+                TextureFormat::Rgba8Unorm,
+                &layout_zero,
+                [0.0, 0.0],
+            )
+            .unwrap();
+        upscaler.destroy(&mut gpu).unwrap();
+        gpu.destroy_texture(dst_tex).unwrap();
+        gpu.destroy_texture(scene_tex).unwrap();
+    }
+}
+
+#[test]
+fn repro_s28_bug3_visibility2d_nan_containment_weather2d_wrap_and_distortion2d_sanitize() {
+    use engine_gpu_2d::{
+        Distortion2d, FogOfWar2dSettings, ShadowSegment2d, VisibilityPolygon2d, Weather2dSettings,
+        compute_visibility_polygon_2d,
+    };
+
+    // 1. `VisibilityPolygon2d::contains_point_world([NaN, 0.0])` previously returned `true`, and
+    //    collinear degenerate triangles tested `true` along the entire infinite line!
+    let poly = VisibilityPolygon2d::circle([0.0, 0.0], 32.0, 16, 0.15);
+    assert!(
+        !poly.contains_point_world([f32::NAN, 0.0]),
+        "contains_point_world([NaN, 0.0]) must return false"
+    );
+    let degen = VisibilityPolygon2d {
+        origin_world: [0.0, 0.0],
+        radius_px: 10.0,
+        feather: 0.1,
+        perimeter_world: vec![[10.0, 0.0], [10.0, 0.0]],
+        closed_ring: false,
+    };
+    assert!(
+        !degen.contains_point_world([-1000.0, 0.0]),
+        "degenerate 0-area fan triangle must not report distant collinear points as inside"
+    );
+
+    // 2. `compute_visibility_polygon_2d` & `circle` with NaN/Inf inputs and distinct fine feather digests.
+    let inf_poly = compute_visibility_polygon_2d(
+        [0.0, 0.0],
+        f32::INFINITY,
+        &[ShadowSegment2d::new([f32::NAN, 0.0], [10.0, 10.0])],
+        Some((f32::NAN, 0.5)),
+        f32::NAN,
+    );
+    assert!(
+        inf_poly.origin_world.iter().all(|v| v.is_finite())
+            && inf_poly.radius_px.is_finite()
+            && inf_poly.feather.is_finite()
+            && inf_poly
+                .perimeter_world
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite()),
+        "compute_visibility_polygon_2d must sanitize non-finite radius, cone, feather, and occluders"
+    );
+    let p_a = VisibilityPolygon2d::circle([0.0, 0.0], 32.0, 16, 0.0200);
+    let p_b = VisibilityPolygon2d::circle([0.0, 0.0], 32.0, 16, 0.0201);
+    assert_ne!(
+        p_a.state_digest_u64(),
+        p_b.state_digest_u64(),
+        "VisibilityPolygon2d::state_digest_u64 must not collide distinct feather values via *1024 quantization"
+    );
+    let fow_u = FogOfWar2dSettings {
+        unexplored_color: [f32::NAN; 3],
+        explored_tint: [f32::NAN; 3],
+        explored_brightness: f32::NAN,
+        explored_desaturation: f32::NAN,
+        ..FogOfWar2dSettings::tactical_rpg()
+    }
+    .to_uniform(None);
+    let fow_lanes: &[f32] = bytemuck::cast_slice(bytemuck::bytes_of(&fow_u));
+    assert!(fow_lanes.iter().all(|v| v.is_finite()));
+
+    // 3. `Weather2dSettings`: `+Inf` `rain_intensity` must align `is_active()` with `to_uniform()`,
+    //    `-1e-30` wrapped time must stay `< 3600.0`, and fine `shaft_frequency` changes must not collide in digest!
+    let inf_weather = Weather2dSettings {
+        enabled: true,
+        rain_intensity: f32::INFINITY,
+        ..Weather2dSettings::default()
+    };
+    assert!(
+        !inf_weather.is_active(),
+        "non-finite rain_intensity sanitized to 0.0 in to_uniform must report is_active() == false"
+    );
+    let neg_tiny_weather = Weather2dSettings {
+        time_secs: -1.0e-30,
+        ..Weather2dSettings::rain_storm(0.0)
+    };
+    let wu = neg_tiny_weather.to_uniform();
+    assert!(
+        wu.time_wind_rain_snow[0] >= 0.0 && wu.time_wind_rain_snow[0] < 3600.0,
+        "wrapped weather time_secs must stay strictly in [0, 3600), got {}",
+        wu.time_wind_rain_snow[0]
+    );
+    let mut w1 = Weather2dSettings::rain_storm(1.0);
+    w1.shaft_frequency = 0.0550;
+    let mut w2 = w1;
+    w2.shaft_frequency = 0.0551;
+    assert_ne!(
+        w1.state_digest_u64(),
+        w2.state_digest_u64(),
+        "Weather2dSettings::state_digest_u64 must hash exact uniform f32 bits without *1024 collisions"
+    );
+
+    // 4. `Distortion2d::to_gpu` NaN/Inf sanitize & `-0.0` `state_digest_u64` canonicalization.
+    let bad_dist = Distortion2d {
+        center_px: [f32::NAN, f32::INFINITY],
+        half_size_px: [f32::INFINITY, f32::NAN],
+        strength_px: f32::NAN,
+        chromatic_aberration_px: f32::INFINITY,
+        time_secs: f32::INFINITY,
+        ring_radius: f32::NAN,
+        ring_thickness: f32::NAN,
+        frequency: f32::INFINITY,
+        speed: f32::NAN,
+        rim_tint: [f32::INFINITY, f32::NAN, -1.0],
+        rim_strength: f32::NAN,
+        ..Distortion2d::default()
+    };
+    let dist_gpu = bad_dist.to_gpu();
+    let dist_lanes: &[f32] = bytemuck::cast_slice(bytemuck::bytes_of(&dist_gpu));
+    assert!(
+        dist_lanes.iter().all(|v| v.is_finite()),
+        "Distortion2d::to_gpu must emit strictly finite lanes: {dist_gpu:?}"
+    );
+    let d_pos = Distortion2d {
+        center_px: [0.0, 0.0],
+        ..Distortion2d::default()
+    };
+    let d_neg = Distortion2d {
+        center_px: [-0.0, -0.0],
+        ..Distortion2d::default()
+    };
+    assert_eq!(
+        d_pos.state_digest_u64(),
+        d_neg.state_digest_u64(),
+        "Distortion2d::state_digest_u64 must canonicalize -0.0"
+    );
+}
+
+#[test]
+fn repro_s28_bug4_particles2d_complete_digest_rig2d_nan_keyframes_and_tilemap2d_nan_culling() {
+    use engine_gpu_2d::{
+        Bone2d, BoneChannel2d, BoneTransform2d, Camera2d, Layer2d, ParticleEmitterConfig2d,
+        ParticlePool2d, Rig2d, RigClip2d, SpriteAttachment2d, TileProjection2d, TilemapChunk2d,
+    };
+
+    let dummy_tex = TextureSlotHandle::invalid();
+
+    // 1. `ParticlePool2d`: distinct `base_vel_px_per_tick` must NOT collide in `state_digest_u64()`,
+    //    `-0.0` `origin_px` must canonicalize, and `emit_sprites` must sanitize `Inf` sizes/colors!
+    let mut pool_slow = ParticlePool2d::new(
+        ParticleEmitterConfig2d {
+            origin_px: [0.0, 0.0],
+            spawn_jitter_px: [0.0, 0.0],
+            base_vel_px_per_tick: [1.0, 0.0],
+            vel_jitter_px_per_tick: [0.0, 0.0],
+            size_start_end_px: [f32::INFINITY, 2.0],
+            color_start: [f32::NAN; 4],
+            color_end: [f32::INFINITY; 4],
+            ..ParticleEmitterConfig2d::default()
+        },
+        16,
+        42,
+    );
+    let mut pool_fast = ParticlePool2d::new(
+        ParticleEmitterConfig2d {
+            origin_px: [-0.0, -0.0],
+            spawn_jitter_px: [0.0, 0.0],
+            base_vel_px_per_tick: [50.0, 0.0],
+            vel_jitter_px_per_tick: [0.0, 0.0],
+            ..ParticleEmitterConfig2d::default()
+        },
+        16,
+        42,
+    );
+    pool_slow.spawn(2);
+    pool_fast.spawn(2);
+    assert_ne!(
+        pool_slow.state_digest_u64(),
+        pool_fast.state_digest_u64(),
+        "ParticlePool2d::state_digest_u64 must include particle velocity"
+    );
+    let mut pool_pos0 = ParticlePool2d::new(
+        ParticleEmitterConfig2d {
+            origin_px: [0.0, 0.0],
+            spawn_jitter_px: [0.0, 0.0],
+            vel_jitter_px_per_tick: [0.0, 0.0],
+            ..ParticleEmitterConfig2d::default()
+        },
+        16,
+        42,
+    );
+    let mut pool_neg0 = ParticlePool2d::new(
+        ParticleEmitterConfig2d {
+            origin_px: [-0.0, -0.0],
+            spawn_jitter_px: [0.0, 0.0],
+            vel_jitter_px_per_tick: [0.0, 0.0],
+            ..ParticleEmitterConfig2d::default()
+        },
+        16,
+        42,
+    );
+    pool_pos0.spawn(1);
+    pool_neg0.spawn(1);
+    assert_eq!(
+        pool_pos0.state_digest_u64(),
+        pool_neg0.state_digest_u64(),
+        "ParticlePool2d::state_digest_u64 must canonicalize -0.0"
+    );
+    let mut particle_sprites = Vec::new();
+    pool_slow.emit_sprites(dummy_tex, 100, &mut particle_sprites);
+    assert!(
+        particle_sprites.iter().all(|sp| {
+            sp.pos_px.iter().all(|v| v.is_finite())
+                && sp.size_px.iter().all(|v| v.is_finite())
+                && sp.tint.iter().all(|v| v.is_finite())
+        }),
+        "ParticlePool2d::emit_sprites must sanitize non-finite size/color fields"
+    );
+
+    // 2. `RigClip2d::sample_pose` with NaN keyframe timestamp & `Inf` looping duration, plus `Rig2d::emit_sprites`.
+    let rig = Rig2d {
+        bones: vec![Bone2d {
+            name: "root".to_owned(),
+            parent: None,
+            length_px: 10.0,
+            rest_local: BoneTransform2d::default(),
+        }],
+        attachments: vec![SpriteAttachment2d {
+            slot_name: "blade".to_owned(),
+            bone_index: 0,
+            texture: dummy_tex,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            size_px: [f32::INFINITY, 10.0],
+            local_offset_px: [0.0, 0.0],
+            pivot_uv: [0.5, 0.5],
+            rotation_offset_rad: 0.0,
+            tint: [1.0; 4],
+            z_order: 0,
+            flip_x: false,
+            flip_y: false,
+        }],
+    };
+    let bad_clip = RigClip2d {
+        name: "bad".to_owned(),
+        duration_secs: f32::INFINITY,
+        channels: vec![BoneChannel2d {
+            bone_index: 0,
+            pos_times: vec![f32::NAN, 1.0],
+            positions: vec![[0.0, 0.0], [10.0, 0.0]],
+            rot_times: vec![0.0, f32::NAN],
+            rotations: vec![0.0, 1.0],
+            scale_times: vec![f32::NAN, 1.0],
+            scales: vec![[1.0, 1.0], [2.0, 2.0]],
+        }],
+    };
+    let sampled = bad_clip.sample_pose(&rig, 0.5, true);
+    assert!(
+        sampled[0].pos_px.iter().all(|v| v.is_finite())
+            && sampled[0].rotation_rad.is_finite()
+            && sampled[0].scale.iter().all(|v| v.is_finite()),
+        "RigClip2d::sample_pose must never produce NaN bone poses from NaN keyframe times: {:?}",
+        sampled[0]
+    );
+    let mut rig_sprites = Vec::new();
+    rig.emit_sprites(
+        [0.0, 0.0],
+        false,
+        &sampled,
+        None,
+        Layer2d::ACTORS,
+        0.0,
+        1,
+        &mut rig_sprites,
+    );
+    assert!(
+        rig_sprites
+            .iter()
+            .all(|s| s.pos_px.iter().all(|v| v.is_finite())
+                && s.size_px.iter().all(|v| v.is_finite())),
+        "Rig2d::emit_sprites must never emit NaN/Inf Sprite2d"
+    );
+
+    // 3. `TilemapChunk2d` with NaN/Inf `tile_size_px` or `origin_px` must never emit NaN sprites/occluders!
+    let mut chunk = TilemapChunk2d::new([0.0, 0.0], [16.0, 16.0], 4, 4, 2, 2, dummy_tex);
+    chunk.set_tile(0, 0, 1);
+    chunk.tile_size_px = [f32::NAN, 16.0];
+    let cam = Camera2d {
+        center: [16.0, 16.0],
+        viewport_px: [64, 64],
+        snap_to_texels: true,
+    };
+    let mut tile_sprites = Vec::new();
+    chunk.emit_visible_sprites(&cam, &mut tile_sprites);
+    chunk.emit_visible_sprites_projected(
+        TileProjection2d::IsometricDiamond,
+        &cam,
+        &[],
+        0,
+        &mut tile_sprites,
+    );
+    assert!(
+        tile_sprites
+            .iter()
+            .all(|s| s.pos_px.iter().all(|v| v.is_finite())
+                && s.size_px.iter().all(|v| v.is_finite())),
+        "TilemapChunk2d with NaN tile_size_px must not emit NaN Sprite2d instances: {tile_sprites:?}"
+    );
+    let occs = chunk.extract_wall_occluders(&cam, |id| id != 0);
+    assert!(
+        occs.iter()
+            .all(|o| o.a_px.iter().all(|v| v.is_finite()) && o.b_px.iter().all(|v| v.is_finite())),
+        "TilemapChunk2d::extract_wall_occluders with NaN tile_size_px must not emit NaN ShadowSegment2d"
+    );
+}

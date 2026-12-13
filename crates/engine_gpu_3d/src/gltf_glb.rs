@@ -1357,7 +1357,21 @@ fn try_encode_rgba8_to_png(width: u32, height: u32, rgba8: &[u8]) -> Option<Vec<
 }
 
 fn fallback_tangent_for_normal(normal: [f32; 3]) -> [f32; 4] {
-    let n = Vec3::from_array(normal).normalize_or(Vec3::Y);
+    let n = if normal.iter().all(|c| c.is_finite()) {
+        let dv = glam::DVec3::new(
+            f64::from(normal[0]),
+            f64::from(normal[1]),
+            f64::from(normal[2]),
+        );
+        let len = dv.length();
+        if len.is_finite() && len > 1e-12 {
+            (dv / len).as_vec3()
+        } else {
+            Vec3::Y
+        }
+    } else {
+        Vec3::Y
+    };
     let ref_axis = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
     let t = ref_axis.cross(n).normalize_or(Vec3::X);
     [t.x, t.y, t.z, 1.0]
@@ -2192,8 +2206,10 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 });
             }
             let times = read_scalars_f32(&times_slice)?;
-            if let Some(&max_t) = times.last() {
-                duration = duration.max(max_t);
+            for &ts in &times {
+                if ts.is_finite() && ts > duration {
+                    duration = ts;
+                }
             }
             let entry = by_joint
                 .entry(joint_index)
@@ -2524,6 +2540,7 @@ fn encode_glb_internal(
         );
 
         let mut joint_node_ids = Vec::with_capacity(skel.joints.len());
+        let fin_f = |v: f32, default: f32| if v.is_finite() { v } else { default };
         for (j_i, joint) in skel.joints.iter().enumerate() {
             joint_node_ids.push(u32::try_from(j_i).unwrap_or(0));
             nodes.push(GltfNode {
@@ -2532,9 +2549,14 @@ fn encode_glb_internal(
                 mesh: None,
                 skin: None,
                 matrix: None,
-                translation: Some(joint.rest_local.translation),
-                rotation: Some(joint.rest_local.rotation),
-                scale: Some(joint.rest_local.scale),
+                translation: Some(joint.rest_local.translation.map(|v| fin_f(v, 0.0))),
+                rotation: Some([
+                    fin_f(joint.rest_local.rotation[0], 0.0),
+                    fin_f(joint.rest_local.rotation[1], 0.0),
+                    fin_f(joint.rest_local.rotation[2], 0.0),
+                    fin_f(joint.rest_local.rotation[3], 1.0),
+                ]),
+                scale: Some(joint.rest_local.scale.map(|v| fin_f(v, 1.0))),
             });
         }
         for (j_i, joint) in skel.joints.iter().enumerate() {
@@ -2554,16 +2576,71 @@ fn encode_glb_internal(
             let mut samplers = Vec::new();
             let mut channels = Vec::new();
             for ch in &anim_clip.channels {
+                if !ch.translation_times.is_empty()
+                    && ch.translation_times.len() == ch.translations.len()
+                {
+                    let t_bytes: Vec<u8> = ch
+                        .translation_times
+                        .iter()
+                        .flat_map(|t| fin_f(*t, 0.0).to_le_bytes())
+                        .collect();
+                    let v_bytes: Vec<u8> = ch
+                        .translations
+                        .iter()
+                        .flat_map(|v| {
+                            let clean = v.map(|c| fin_f(c, 0.0));
+                            bytemuck::bytes_of(&clean).to_vec()
+                        })
+                        .collect();
+                    let in_acc = push_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &t_bytes,
+                        COMP_FLOAT,
+                        u32::try_from(ch.translation_times.len()).unwrap_or(0),
+                        "SCALAR",
+                    );
+                    let out_acc = push_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &v_bytes,
+                        COMP_FLOAT,
+                        u32::try_from(ch.translations.len()).unwrap_or(0),
+                        "VEC3",
+                    );
+                    let samp_idx = u32::try_from(samplers.len()).unwrap_or(0);
+                    samplers.push(GltfAnimSampler {
+                        input: in_acc,
+                        output: out_acc,
+                    });
+                    channels.push(GltfAnimChannel {
+                        sampler: samp_idx,
+                        target: GltfAnimTarget {
+                            node: Some(ch.joint_index),
+                            path: "translation".to_owned(),
+                        },
+                    });
+                }
                 if !ch.rotation_times.is_empty() && ch.rotation_times.len() == ch.rotations.len() {
                     let t_bytes: Vec<u8> = ch
                         .rotation_times
                         .iter()
-                        .flat_map(|t| t.to_le_bytes())
+                        .flat_map(|t| fin_f(*t, 0.0).to_le_bytes())
                         .collect();
                     let r_bytes: Vec<u8> = ch
                         .rotations
                         .iter()
-                        .flat_map(|r| bytemuck::bytes_of(r).iter().copied())
+                        .flat_map(|r| {
+                            let clean = [
+                                fin_f(r[0], 0.0),
+                                fin_f(r[1], 0.0),
+                                fin_f(r[2], 0.0),
+                                fin_f(r[3], 1.0),
+                            ];
+                            bytemuck::bytes_of(&clean).to_vec()
+                        })
                         .collect();
                     let in_acc = push_accessor(
                         &mut bin,
@@ -2596,12 +2673,59 @@ fn encode_glb_internal(
                         },
                     });
                 }
+                if !ch.scale_times.is_empty() && ch.scale_times.len() == ch.scales.len() {
+                    let t_bytes: Vec<u8> = ch
+                        .scale_times
+                        .iter()
+                        .flat_map(|t| fin_f(*t, 0.0).to_le_bytes())
+                        .collect();
+                    let s_bytes: Vec<u8> = ch
+                        .scales
+                        .iter()
+                        .flat_map(|s| {
+                            let clean = s.map(|c| fin_f(c, 1.0));
+                            bytemuck::bytes_of(&clean).to_vec()
+                        })
+                        .collect();
+                    let in_acc = push_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &t_bytes,
+                        COMP_FLOAT,
+                        u32::try_from(ch.scale_times.len()).unwrap_or(0),
+                        "SCALAR",
+                    );
+                    let out_acc = push_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &s_bytes,
+                        COMP_FLOAT,
+                        u32::try_from(ch.scales.len()).unwrap_or(0),
+                        "VEC3",
+                    );
+                    let samp_idx = u32::try_from(samplers.len()).unwrap_or(0);
+                    samplers.push(GltfAnimSampler {
+                        input: in_acc,
+                        output: out_acc,
+                    });
+                    channels.push(GltfAnimChannel {
+                        sampler: samp_idx,
+                        target: GltfAnimTarget {
+                            node: Some(ch.joint_index),
+                            path: "scale".to_owned(),
+                        },
+                    });
+                }
             }
-            animations.push(GltfAnimation {
-                name: Some(anim_clip.name.clone()),
-                channels,
-                samplers,
-            });
+            if !channels.is_empty() {
+                animations.push(GltfAnimation {
+                    name: Some(anim_clip.name.clone()),
+                    channels,
+                    samplers,
+                });
+            }
         }
     }
 
@@ -2789,7 +2913,10 @@ fn encode_glb_internal(
         Vec::new()
     } else {
         (0..active_targets.len())
-            .map(|i| morph_weights.get(i).copied().unwrap_or(0.0))
+            .map(|i| {
+                let w = morph_weights.get(i).copied().unwrap_or(0.0);
+                if w.is_finite() { w } else { 0.0 }
+            })
             .collect()
     };
     let mesh_extras = if encoded_target_names.is_empty() {
@@ -2831,37 +2958,57 @@ fn encode_glb_internal(
         accessors,
         images,
         textures,
-        materials: vec![GltfMaterial {
-            name: Some(format!("{name}_mat")),
-            pbr_metallic_roughness: Some(GltfPbrMr {
-                base_color_factor: Some([
-                    material.base_color[0],
-                    material.base_color[1],
-                    material.base_color[2],
-                    material.opacity.clamp(0.0, 1.0),
+        materials: vec![{
+            let fin_unit = |v: f32, default: f32| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    default
+                }
+            };
+            let fin_hdr = |v: f32, default: f32| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0e4)
+                } else {
+                    default
+                }
+            };
+            GltfMaterial {
+                name: Some(format!("{name}_mat")),
+                pbr_metallic_roughness: Some(GltfPbrMr {
+                    base_color_factor: Some([
+                        fin_unit(material.base_color[0], 1.0),
+                        fin_unit(material.base_color[1], 1.0),
+                        fin_unit(material.base_color[2], 1.0),
+                        fin_unit(material.opacity, 1.0),
+                    ]),
+                    base_color_texture,
+                    metallic_factor: Some(fin_unit(material.metallic, 0.0)),
+                    roughness_factor: Some(fin_unit(material.roughness, 0.5)),
+                    metallic_roughness_texture,
+                }),
+                normal_texture,
+                occlusion_texture,
+                emissive_texture,
+                emissive_factor: Some([
+                    fin_hdr(material.emissive_or_rim[0], 0.0),
+                    fin_hdr(material.emissive_or_rim[1], 0.0),
+                    fin_hdr(material.emissive_or_rim[2], 0.0),
                 ]),
-                base_color_texture,
-                metallic_factor: Some(material.metallic),
-                roughness_factor: Some(material.roughness),
-                metallic_roughness_texture,
-            }),
-            normal_texture,
-            occlusion_texture,
-            emissive_texture,
-            emissive_factor: Some(material.emissive_or_rim),
-            alpha_mode: match material.alpha_mode {
-                AlphaMode3d::Opaque => Some("OPAQUE".to_owned()),
-                AlphaMode3d::Mask { .. } => Some("MASK".to_owned()),
-                AlphaMode3d::Blend => Some("BLEND".to_owned()),
-            },
-            alpha_cutoff: match material.alpha_mode {
-                AlphaMode3d::Mask { cutoff } => Some(cutoff.clamp(0.0, 1.0)),
-                _ => None,
-            },
-            double_sided: material.double_sided.then_some(true),
-            extensions: is_unlit.then_some(GltfMaterialExtensions {
-                khr_materials_unlit: Some(GltfKhrMaterialsUnlit {}),
-            }),
+                alpha_mode: match material.alpha_mode {
+                    AlphaMode3d::Opaque => Some("OPAQUE".to_owned()),
+                    AlphaMode3d::Mask { .. } => Some("MASK".to_owned()),
+                    AlphaMode3d::Blend => Some("BLEND".to_owned()),
+                },
+                alpha_cutoff: match material.alpha_mode {
+                    AlphaMode3d::Mask { cutoff } => Some(fin_unit(cutoff, 0.5)),
+                    _ => None,
+                },
+                double_sided: material.double_sided.then_some(true),
+                extensions: is_unlit.then_some(GltfMaterialExtensions {
+                    khr_materials_unlit: Some(GltfKhrMaterialsUnlit {}),
+                }),
+            }
         }],
         meshes: vec![GltfMesh {
             name: Some(name.to_owned()),
@@ -3045,31 +3192,49 @@ pub fn encode_glb_scene(
         attributes.insert("TANGENT".to_owned(), tan_acc);
 
         let mat = entry.material;
+        let fin_unit = |v: f32, default: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                default
+            }
+        };
+        let fin_hdr = |v: f32, default: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0e4)
+            } else {
+                default
+            }
+        };
         materials.push(GltfMaterial {
             name: Some(format!("{}_mat", entry.name)),
             pbr_metallic_roughness: Some(GltfPbrMr {
                 base_color_factor: Some([
-                    mat.base_color[0],
-                    mat.base_color[1],
-                    mat.base_color[2],
-                    mat.opacity.clamp(0.0, 1.0),
+                    fin_unit(mat.base_color[0], 1.0),
+                    fin_unit(mat.base_color[1], 1.0),
+                    fin_unit(mat.base_color[2], 1.0),
+                    fin_unit(mat.opacity, 1.0),
                 ]),
                 base_color_texture: None,
-                metallic_factor: Some(mat.metallic),
-                roughness_factor: Some(mat.roughness),
+                metallic_factor: Some(fin_unit(mat.metallic, 0.0)),
+                roughness_factor: Some(fin_unit(mat.roughness, 0.5)),
                 metallic_roughness_texture: None,
             }),
             normal_texture: None,
             occlusion_texture: None,
             emissive_texture: None,
-            emissive_factor: Some(mat.emissive_or_rim),
+            emissive_factor: Some([
+                fin_hdr(mat.emissive_or_rim[0], 0.0),
+                fin_hdr(mat.emissive_or_rim[1], 0.0),
+                fin_hdr(mat.emissive_or_rim[2], 0.0),
+            ]),
             alpha_mode: match mat.alpha_mode {
                 AlphaMode3d::Opaque => Some("OPAQUE".to_owned()),
                 AlphaMode3d::Mask { .. } => Some("MASK".to_owned()),
                 AlphaMode3d::Blend => Some("BLEND".to_owned()),
             },
             alpha_cutoff: match mat.alpha_mode {
-                AlphaMode3d::Mask { cutoff } => Some(cutoff.clamp(0.0, 1.0)),
+                AlphaMode3d::Mask { cutoff } => Some(fin_unit(cutoff, 0.5)),
                 _ => None,
             },
             double_sided: mat.double_sided.then_some(true),
@@ -3093,6 +3258,7 @@ pub fn encode_glb_scene(
         });
     }
 
+    let fin_f = |v: f32, default: f32| if v.is_finite() { v } else { default };
     let mut nodes: Vec<GltfNode> = nodes_in
         .iter()
         .map(|n| GltfNode {
@@ -3101,9 +3267,14 @@ pub fn encode_glb_scene(
             mesh: n.mesh_index,
             skin: None,
             matrix: None,
-            translation: Some(n.translation),
-            rotation: Some(n.rotation),
-            scale: Some(n.scale),
+            translation: Some(n.translation.map(|v| fin_f(v, 0.0))),
+            rotation: Some([
+                fin_f(n.rotation[0], 0.0),
+                fin_f(n.rotation[1], 0.0),
+                fin_f(n.rotation[2], 0.0),
+                fin_f(n.rotation[3], 1.0),
+            ]),
+            scale: Some(n.scale.map(|v| fin_f(v, 1.0))),
         })
         .collect();
     let mut scene_roots = Vec::new();

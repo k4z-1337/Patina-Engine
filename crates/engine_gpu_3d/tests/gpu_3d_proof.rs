@@ -10478,3 +10478,104 @@ fn live_3d_cutout_mask_shadows_upstream_pancaking_unlit_and_uv_transform_parity(
     assert_eq!(leaked.render_pipelines, 0);
     assert_eq!(leaked.bind_groups, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
+fn live_3d_tonemap_mode_none_clamped_linear_to_srgb_bypass_parity() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let (w, h) = (64_u32, 64_u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_bloom: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let quad = renderer
+        .upload_mesh(
+            &mut gpu,
+            "tonemap_none_quad",
+            &generate_box([4.0, 4.0, 0.2]),
+        )
+        .unwrap();
+    let mut unlit_mat = Material3d::unlit([0.75, 0.25, 0.0]);
+    unlit_mat.emissive_or_rim = [0.50, 0.0, 0.0];
+
+    let build_scene = |tonemap_mode: TonemapMode| Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 0.0, 3.0],
+            target_world: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 45.0_f32.to_radians(),
+            near: 0.1,
+            far: 20.0,
+        },
+        tonemap_mode,
+        exposure: 1.0,
+        items: vec![DrawItem3d {
+            mesh: quad,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: unlit_mat,
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+
+    renderer
+        .render_frame(&mut gpu, &build_scene(TonemapMode::None), None)
+        .unwrap();
+    let rgba_none = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    renderer
+        .render_frame(&mut gpu, &build_scene(TonemapMode::AcesFitted), None)
+        .unwrap();
+    let rgba_aces = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let ci = usize::try_from((32 * w + 32) * 4).unwrap();
+    let px_none = [
+        rgba_none[ci],
+        rgba_none[ci + 1],
+        rgba_none[ci + 2],
+        rgba_none[ci + 3],
+    ];
+    let px_aces = [
+        rgba_aces[ci],
+        rgba_aces[ci + 1],
+        rgba_aces[ci + 2],
+        rgba_aces[ci + 3],
+    ];
+    assert_eq!(
+        px_none[0], 255,
+        "TonemapMode::None must clamp linear 1.25 directly to 1.0 -> sRGB 255 without filmic shoulder compression, got {px_none:?}"
+    );
+    assert!(
+        px_none[1].abs_diff(137) <= 2 && px_none[2] == 0,
+        "TonemapMode::None must encode linear 0.25 to exact sRGB ~137 and 0.0 to 0, got {px_none:?}"
+    );
+    assert!(
+        px_aces[0] < 248,
+        "AcesFitted must compress linear 1.25 below clamped 255 (got {px_aces:?})"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}

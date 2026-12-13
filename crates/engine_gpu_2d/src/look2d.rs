@@ -895,6 +895,46 @@ impl VignetteSettings2d {
     }
 }
 
+/// Scales an authored logical-pixel vignette ramp width (`width_px` at `base_scale`) for a zoomed
+/// composite scale (`zoomed_scale`): `max(width_px * base_scale / zoomed_scale, 1.0)`, keeping the
+/// physical on-screen vignette border width invariant under `ADR-0009` integer zoom steps
+/// (`engine_render::post::vignette_width_for_zoom` parity).
+#[must_use]
+pub fn vignette_width_for_zoom_2d(width_px: f32, base_scale: u32, zoomed_scale: u32) -> f32 {
+    let clean_w = if width_px.is_finite() {
+        width_px.max(1.0)
+    } else {
+        1.0
+    };
+    if base_scale == zoomed_scale || zoomed_scale == 0 || base_scale == 0 {
+        return clean_w;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let scaled = (f64::from(clean_w) * f64::from(base_scale) / f64::from(zoomed_scale)) as f32;
+    if scaled.is_finite() {
+        scaled.max(1.0)
+    } else {
+        clean_w
+    }
+}
+
+/// Evaluates the linear rectangular-edge vignette blend weight in `[0.0, 1.0]` at
+/// `logical_px_from_edge` (`engine_render::post::vignette_alpha` parity).
+#[must_use]
+pub fn vignette_alpha_2d(edge_opacity: f32, width_px: f32, logical_px_from_edge: f32) -> f32 {
+    if !edge_opacity.is_finite() || !logical_px_from_edge.is_finite() {
+        return 0.0;
+    }
+    let op = edge_opacity.clamp(0.0, 1.0);
+    let w = if width_px.is_finite() {
+        width_px.max(1.0)
+    } else {
+        1.0
+    };
+    let edge = logical_px_from_edge.max(0.0);
+    (op * (1.0 - edge / w).max(0.0)).clamp(0.0, 1.0)
+}
+
 /// Wrapped manual-bilinear red-channel value-noise density lookup in `[0.0, 1.0]`
 /// (`engine_render::fog::fog_density_cpu` + [`FOG_VIGNETTE_2D_WGSL`] parity).
 #[must_use]

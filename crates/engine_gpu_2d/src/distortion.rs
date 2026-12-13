@@ -186,30 +186,48 @@ impl Distortion2d {
     /// Packs this distortion lens into its 64-byte instanced GPU record.
     #[must_use]
     pub fn to_gpu(&self) -> GpuDistortion2d {
+        let fin = |v: f32, default: f32| {
+            let c = if v.is_finite() { v } else { default };
+            if c == 0.0 { 0.0 } else { c }
+        };
+        let clamp_fin = |v: f32, default: f32, lo: f32, hi: f32| {
+            let c = fin(v, default).clamp(lo, hi);
+            if c == 0.0 { 0.0 } else { c }
+        };
+        let t64 = f64::from(fin(self.time_secs, 0.0)).rem_euclid(3600.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let mut t = if t64.is_finite() && (0.0..3600.0).contains(&t64) {
+            t64 as f32
+        } else {
+            0.0
+        };
+        if !(0.0..3600.0).contains(&t) || t == 0.0 {
+            t = 0.0;
+        }
         GpuDistortion2d {
             rect: [
-                self.center_px[0],
-                self.center_px[1],
-                self.half_size_px[0].max(1.0),
-                self.half_size_px[1].max(1.0),
+                fin(self.center_px[0], 0.0),
+                fin(self.center_px[1], 0.0),
+                clamp_fin(self.half_size_px[0], 16.0, 1.0, 1.0e6),
+                clamp_fin(self.half_size_px[1], 16.0, 1.0, 1.0e6),
             ],
             params0: [
                 self.shape.as_f32(),
-                self.strength_px,
-                self.chromatic_aberration_px.max(0.0),
-                self.time_secs,
+                clamp_fin(self.strength_px, 0.0, -512.0, 512.0),
+                clamp_fin(self.chromatic_aberration_px, 0.0, 0.0, 128.0),
+                t,
             ],
             params1: [
-                self.ring_radius.clamp(0.01, 0.98),
-                self.ring_thickness.clamp(0.02, 1.0),
-                self.frequency.max(0.1),
-                self.speed,
+                clamp_fin(self.ring_radius, 0.5, 0.01, 0.98),
+                clamp_fin(self.ring_thickness, 0.2, 0.02, 1.0),
+                clamp_fin(self.frequency, 8.0, 0.1, 1024.0),
+                clamp_fin(self.speed, 0.0, -256.0, 256.0),
             ],
             tint_rim: [
-                self.rim_tint[0].max(0.0),
-                self.rim_tint[1].max(0.0),
-                self.rim_tint[2].max(0.0),
-                self.rim_strength.clamp(0.0, 1.0),
+                clamp_fin(self.rim_tint[0], 0.0, 0.0, 16.0),
+                clamp_fin(self.rim_tint[1], 0.0, 0.0, 16.0),
+                clamp_fin(self.rim_tint[2], 0.0, 0.0, 16.0),
+                clamp_fin(self.rim_strength, 0.0, 0.0, 1.0),
             ],
         }
     }

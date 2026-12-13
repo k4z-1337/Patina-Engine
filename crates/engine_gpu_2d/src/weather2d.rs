@@ -165,11 +165,12 @@ impl Weather2dSettings {
     /// Returns `true` when at least one atmospheric channel is active.
     #[must_use]
     pub fn is_active(&self) -> bool {
+        let active_lane = |v: f32| v.is_finite() && v > 0.001;
         self.enabled
-            && (self.rain_intensity > 0.001
-                || self.snow_intensity > 0.001
-                || self.shaft_intensity > 0.001
-                || self.mist_intensity > 0.001)
+            && (active_lane(self.rain_intensity)
+                || active_lane(self.snow_intensity)
+                || active_lane(self.shaft_intensity)
+                || active_lane(self.mist_intensity))
     }
 
     /// Packs authoring settings into the 112-byte [`GpuWeather2dUniform`].
@@ -184,8 +185,17 @@ impl Weather2dSettings {
             if c == 0.0 { 0.0 } else { c }
         };
         let ang = clamp_fin(self.shaft_angle_rad, 0.0, -1.25, 1.25);
-        // Wrap time smoothly into `[0, 3600)` so `f32` precision stays rock-solid over long sessions.
-        let t = fin(fin(self.time_secs, 0.0).rem_euclid(3600.0), 0.0);
+        // Wrap time smoothly into `[0, 3600)` in `f64` so negative subnormals never round to `3600.0`.
+        let t64 = f64::from(fin(self.time_secs, 0.0)).rem_euclid(3600.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let mut t = if t64.is_finite() && (0.0..3600.0).contains(&t64) {
+            t64 as f32
+        } else {
+            0.0
+        };
+        if !(0.0..3600.0).contains(&t) || t == 0.0 {
+            t = 0.0;
+        }
         GpuWeather2dUniform {
             time_wind_rain_snow: [
                 t,
@@ -254,10 +264,14 @@ impl Weather2dSettings {
             .chain(u.shaft_rgba.iter())
             .chain(u.mist_rgba.iter())
         {
-            let scaled = (f64::from(*lane) * 1024.0).round();
-            #[allow(clippy::cast_possible_truncation)]
-            let q = scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-            mix(&mut h, &q.to_le_bytes());
+            let bits = if lane.is_nan() {
+                0x7fc0_0000
+            } else if *lane == 0.0 {
+                0
+            } else {
+                lane.to_bits()
+            };
+            mix(&mut h, &bits.to_le_bytes());
         }
         h
     }

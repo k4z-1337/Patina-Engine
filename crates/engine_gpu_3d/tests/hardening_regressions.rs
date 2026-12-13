@@ -1970,3 +1970,473 @@ fn repro_s27_bug4_decal3d_on_surface_large_normal_constructor_sanitize_and_signe
         "DecalBatch3d::state_digest_u64 must canonicalize -0.0"
     );
 }
+
+#[test]
+fn repro_s28_bug5_ibl_oct_encode_1e20_sh_sky_inf_and_color_lut_cube_wide_domain() {
+    use engine_gpu_3d::{
+        ColorLut3d, ShIrradianceL2, cube_face_cameras_3d, decode_hdr_reinhard_f32, oct_encode_dir,
+    };
+
+    // 1. `oct_encode_dir(Vec3::new(1e20, 0.0, 0.0))` previously overflowed `f32` `length_squared()`
+    //    and collapsed `+X` (`[1.0, 0.5]`) to `+Y` zenith (`[0.5, 0.5]`)!
+    let uv = oct_encode_dir(glam::Vec3::new(1.0e20, 0.0, 0.0));
+    assert!(
+        (uv[0] - 1.0).abs() < 1e-4 && (uv[1] - 0.5).abs() < 1e-4,
+        "oct_encode_dir([1e20, 0, 0]) must encode +X [1.0, 0.5], got {uv:?}"
+    );
+
+    // 2. `ShIrradianceL2::from_sky(..., f32::INFINITY)` previously produced `0.0 * Inf = NaN` on
+    //    lower-hemisphere rays, poisoning all 9 SH coefficients; and `evaluate([1e20, 0, 0])` overflowed!
+    let sh_inf = ShIrradianceL2::from_sky(
+        [0.1, 0.2, 0.4],
+        [0.3, 0.3, 0.3],
+        [0.1, 0.1, 0.1],
+        [1.0e20, 0.0, 0.0],
+        [1.0, 0.9, 0.8],
+        f32::INFINITY,
+    );
+    assert!(
+        sh_inf.coeffs.iter().flatten().all(|v| v.is_finite()),
+        "ShIrradianceL2::from_sky must emit strictly finite SH coeffs on sun_scatter_strength=Inf, got {:?}",
+        sh_inf.coeffs
+    );
+    let sh_asym = ShIrradianceL2::from_sky(
+        [0.1, 0.1, 0.1],
+        [0.1, 0.1, 0.1],
+        [0.1, 0.1, 0.1],
+        [1.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        2.0,
+    );
+    let eval_unit = sh_asym.evaluate(glam::Vec3::X);
+    let eval_huge = sh_asym.evaluate(glam::Vec3::new(1.0e20, 0.0, 0.0));
+    assert!(
+        (eval_unit - eval_huge).length() < 1e-4,
+        "ShIrradianceL2::evaluate([1e20, 0, 0]) must match unit +X direction, got {eval_huge:?} vs {eval_unit:?}"
+    );
+    assert_eq!(decode_hdr_reinhard_f32(f32::NAN), 0.0);
+
+    let (cams, _) = cube_face_cameras_3d([f64::NAN, 0.0, 0.0], f32::INFINITY, f32::INFINITY, 0.0);
+    assert!(cams.iter().all(|c| {
+        c.position_world.iter().all(|v| v.is_finite())
+            && c.target_world.iter().all(|v| v.is_finite())
+            && c.near.is_finite()
+            && c.far.is_finite()
+            && c.far > c.near
+    }));
+
+    // 3. `ColorLut3d::parse_cube` with wide finite `DOMAIN_MIN -2e38` / `DOMAIN_MAX 2e38` previously
+    //    overflowed `domain_max - domain_min` in `f32` to `+Inf`, collapsing `uvw[0]` to `0.0` instead of `0.5`!
+    let cube_src = b"\
+TITLE \"WideDomain\"
+LUT_3D_SIZE 2
+DOMAIN_MIN -2e38 0.0 0.0
+DOMAIN_MAX 2e38 1.0 1.0
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+";
+    let lut = ColorLut3d::parse_cube(cube_src).unwrap();
+    let mid = lut.sample_cpu([0.0, 0.5, 0.5]);
+    assert!(
+        (mid[0] - 0.5).abs() < 0.05,
+        "ColorLut3d::parse_cube with [-2e38, 2e38] R domain must map R=0.0 to midpoint ~0.5, got {}",
+        mid[0]
+    );
+}
+
+#[test]
+fn repro_s28_bug6_skinning_pack_weights_overflow_ik_1e20_signed_zero_digest_and_morph_sanitize() {
+    use engine_gpu_3d::{
+        AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, FabrikIk3d,
+        Joint3d, JointChannel3d, JointTransform3d, MorphMesh3d, MorphTarget3d, Skeleton3d,
+        TwoBoneIk3d, generate_articulated_pillar, generate_box, pack_joint_weights,
+        solve_fabrik_ik, solve_two_bone_ik,
+    };
+
+    // 1. `pack_joint_weights([2e38, 2e38, 0.0, 0.0])` represents an exact 50% / 50% split on joints 0 & 1,
+    //    but `sum` in `f32` overflowed to `+Inf`, collapsing `q` to `[255, 0, 0, 0]`!
+    let packed = pack_joint_weights([2.0e38, 2.0e38, 0.0, 0.0]);
+    assert!(
+        packed == [128, 127, 0, 0] || packed == [127, 128, 0, 0],
+        "equal [2e38, 2e38, 0, 0] weights must pack to ~50/50 [128, 127, 0, 0], got {packed:?}"
+    );
+    let packed_inf = pack_joint_weights([f32::INFINITY, f32::NAN, -1.0, 0.0]);
+    assert_eq!(
+        u16::from(packed_inf[0])
+            + u16::from(packed_inf[1])
+            + u16::from(packed_inf[2])
+            + u16::from(packed_inf[3]),
+        255
+    );
+
+    // 2. `AnimationBlender3d::state_digest_u64` must canonicalize `-0.0` on `weight` and `joint_mask`.
+    let mut b_pos = AnimationBlender3d::new(0, true, 60);
+    b_pos.layers.push(AnimationLayer3d {
+        clip_index: 1,
+        tick: 0,
+        looping: true,
+        weight: 0.0,
+        mode: BlendLayerMode3d::Override,
+        joint_mask: vec![0.0, 1.0],
+    });
+    let mut b_neg = AnimationBlender3d::new(0, true, 60);
+    b_neg.layers.push(AnimationLayer3d {
+        clip_index: 1,
+        tick: 0,
+        looping: true,
+        weight: -0.0,
+        mode: BlendLayerMode3d::Override,
+        joint_mask: vec![-0.0, 1.0],
+    });
+    assert_eq!(
+        b_pos.state_digest_u64(),
+        b_neg.state_digest_u64(),
+        "AnimationBlender3d::state_digest_u64 must canonicalize -0.0"
+    );
+
+    // 3. `solve_two_bone_ik` & `solve_fabrik_ik` with distant finite target `[1e20, 0.0, 0.0]` must
+    //    stretch along `+X` (`end_position_model[0] > 1.9`) instead of collapsing `t_dir` to `[0, 0, 0]`!
+    let id_mat = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let skel = Skeleton3d {
+        joints: vec![
+            Joint3d {
+                name: "root".to_owned(),
+                parent: None,
+                rest_local: JointTransform3d::default(),
+                inverse_bind_matrix: id_mat,
+            },
+            Joint3d {
+                name: "mid".to_owned(),
+                parent: Some(0),
+                rest_local: JointTransform3d {
+                    translation: [0.0, 1.0, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: id_mat,
+            },
+            Joint3d {
+                name: "end".to_owned(),
+                parent: Some(1),
+                rest_local: JointTransform3d {
+                    translation: [0.0, 1.0, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: id_mat,
+            },
+        ],
+    };
+    let mut poses_2b = skel.rest_pose();
+    let res_2b = solve_two_bone_ik(
+        &skel,
+        &mut poses_2b,
+        TwoBoneIk3d {
+            root_joint: 0,
+            mid_joint: 1,
+            end_joint: 2,
+            target_model_space: [1.0e20, 0.0, 0.0],
+            pole_model_space: [0.0, 0.0, 1.0e20],
+            weight: 1.0,
+        },
+    );
+    assert!(
+        res_2b.solved && res_2b.end_position_model[0] > 1.9,
+        "solve_two_bone_ik toward [1e20, 0, 0] must stretch limb along +X (~2.0), got {res_2b:?}"
+    );
+    let mut poses_fb = skel.rest_pose();
+    let res_fb = solve_fabrik_ik(
+        &skel,
+        &mut poses_fb,
+        &FabrikIk3d {
+            chain_joints: vec![0, 1, 2],
+            target_model_space: [1.0e20, 0.0, 0.0],
+            ..FabrikIk3d::default()
+        },
+    );
+    assert!(
+        res_fb.solved && res_fb.end_position_model[0] > 1.9,
+        "solve_fabrik_ik toward [1e20, 0, 0] must stretch chain along +X (~2.0), got {res_fb:?}"
+    );
+
+    // 4. `AnimationClip3d::sample_pose` NaN keyframe times, `generate_articulated_pillar(Inf, ...)`,
+    //    and `MorphMesh3d::evaluate_into` NaN/`1e20` deltas.
+    let bad_clip = AnimationClip3d {
+        name: "nan_keys".to_owned(),
+        duration_secs: f32::INFINITY,
+        channels: vec![JointChannel3d {
+            joint_index: 0,
+            translation_times: vec![f32::NAN, 1.0],
+            translations: vec![[0.0; 3], [5.0, 0.0, 0.0]],
+            rotation_times: vec![0.0, f32::NAN],
+            rotations: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [
+                    0.0,
+                    core::f32::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    core::f32::consts::FRAC_1_SQRT_2,
+                ],
+            ],
+            scale_times: vec![f32::NAN, 1.0],
+            scales: vec![[1.0; 3], [2.0; 3]],
+        }],
+    };
+    let sp = bad_clip.sample_pose(&skel, 0.5, true);
+    assert!(
+        sp[0].translation.iter().all(|v| v.is_finite())
+            && sp[0].rotation.iter().all(|v| v.is_finite())
+            && sp[0].scale.iter().all(|v| v.is_finite())
+    );
+    let (pillar_mesh, _, _) = generate_articulated_pillar(f32::INFINITY, f32::INFINITY, 8, 6);
+    assert!(
+        pillar_mesh
+            .vertices
+            .iter()
+            .all(|v| v.position.iter().all(|x| x.is_finite()))
+    );
+
+    let base_box = generate_box([1.0, 1.0, 1.0]);
+    let v_len = base_box.vertices.len();
+    let morph = MorphMesh3d::new(
+        base_box,
+        vec![MorphTarget3d {
+            name: "extreme".to_owned(),
+            position_deltas: vec![[f32::NAN, 0.0, 0.0]; v_len],
+            normal_deltas: vec![[1.0e20, 0.0, 0.0]; v_len],
+            tangent_deltas: vec![[0.0, 1.0e20, 0.0]; v_len],
+        }],
+    );
+    let deformed = morph.evaluate(&[1.0]);
+    assert!(
+        deformed.vertices.iter().all(|v| {
+            v.position.iter().all(|x| x.is_finite())
+                && v.normal.iter().all(|x| x.is_finite())
+                && v.tangent.iter().all(|x| x.is_finite())
+                && (v.normal[0] - 1.0).abs() < 1e-3
+        }),
+        "MorphMesh3d::evaluate must sanitize NaN position deltas and normalize 1e20 normal_deltas to +X"
+    );
+}
+
+#[test]
+fn repro_s28_bug7_gltf_glb_roundtrips_translation_scale_channels_sanitizes_nan_and_1e20_tangent() {
+    use engine_gpu_3d::{
+        AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, Material3d, Skeleton3d,
+        encode_glb, generate_box, parse_glb,
+    };
+
+    // 1. `encode_glb` -> `parse_glb` MUST round-trip `translation` and `scale` animation channels
+    //    in addition to `rotation` (previously `encode_glb` silently dropped translation & scale!).
+    let mut mesh = generate_box([1.0, 1.0, 1.0]);
+    mesh.vertices[0].normal = [0.0, 0.0, 1.0e20];
+    let skel = Skeleton3d {
+        joints: vec![Joint3d {
+            name: "root".to_owned(),
+            parent: None,
+            rest_local: JointTransform3d::default(),
+            inverse_bind_matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }],
+    };
+    let clip = AnimationClip3d {
+        name: "trs_clip".to_owned(),
+        duration_secs: 1.0,
+        channels: vec![JointChannel3d {
+            joint_index: 0,
+            translation_times: vec![0.0, 1.0],
+            translations: vec![[0.0, 0.0, 0.0], [2.5, 4.0, -1.5]],
+            rotation_times: vec![0.0, 1.0],
+            rotations: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [
+                    0.0,
+                    core::f32::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    core::f32::consts::FRAC_1_SQRT_2,
+                ],
+            ],
+            scale_times: vec![0.0, 1.0],
+            scales: vec![[1.0, 1.0, 1.0], [1.5, 2.0, 0.75]],
+        }],
+    };
+    let nan_mat = Material3d {
+        base_color: [f32::NAN, 0.5, 0.5],
+        metallic: f32::INFINITY,
+        roughness: f32::NAN,
+        opacity: f32::NAN,
+        ..Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.5)
+    };
+    let glb_bytes = encode_glb("trs_test", &mesh, &nan_mat, Some(&skel), Some(&clip));
+    let parsed = parse_glb(&glb_bytes)
+        .expect("encode_glb with NaN Material3d fields must sanitize instead of writing JSON null");
+    assert_eq!(parsed.animations.len(), 1);
+    let parsed_ch = &parsed.animations[0].channels[0];
+    assert_eq!(
+        parsed_ch.translations.len(),
+        2,
+        "encode_glb must preserve JointChannel3d translations on GLB round-trip"
+    );
+    assert_eq!(
+        parsed_ch.scales.len(),
+        2,
+        "encode_glb must preserve JointChannel3d scales on GLB round-trip"
+    );
+    assert!((parsed_ch.translations[1][0] - 2.5).abs() < 1e-4);
+    assert!((parsed_ch.scales[1][1] - 2.0).abs() < 1e-4);
+
+    // 2. When a GLB mesh lacks `TANGENT` and has normal `[0, 0, 1e20]`, parsed vertex 0 tangent must
+    //    be orthogonal to `+Z` (not parallel `[0, 0, 1, 1]`)!
+    let mut no_tangent_glb = glb_bytes;
+    if let Some(pos) = no_tangent_glb.windows(9).position(|w| w == b"\"TANGENT\"") {
+        no_tangent_glb[pos..pos + 9].copy_from_slice(b"\"_NO_TAN\"");
+    }
+    let parsed_no_tan = parse_glb(&no_tangent_glb).unwrap();
+    let v0 = &parsed_no_tan.primitives[0].mesh.vertices[0];
+    let n0 = glam::Vec3::Z;
+    let t0 = glam::Vec3::new(v0.tangent[0], v0.tangent[1], v0.tangent[2]);
+    assert!(
+        n0.dot(t0).abs() < 1e-3 && (t0.length() - 1.0).abs() < 1e-3,
+        "fallback_tangent_for_normal([0, 0, 1e20]) must produce unit tangent orthogonal to +Z, got {t0:?}"
+    );
+}
+
+#[test]
+fn repro_s28_bug8_blast_push_inf_fractured_chunk_inf_and_renderer3d_lazy_foliage_rollback() {
+    use engine_gpu_3d::{
+        BlastPush3d, DEFAULT_BLAST_PUSH_3D, generate_fractured_chunk_lod0,
+        generate_fractured_chunk_lod1,
+    };
+
+    // 1. `BlastPush3d::speed_mps`: `radius_m = Inf` must return `0.0` (non-finite), negative
+    //    `max_speed_mps` must never return a negative speed, and `distance_m < 0.0` must clamp to `0.0`!
+    let inf_radius_push = BlastPush3d {
+        radius_m: f32::INFINITY,
+        ..DEFAULT_BLAST_PUSH_3D
+    };
+    assert_eq!(
+        inf_radius_push.speed_mps(1000.0, 1.0, 1.0),
+        0.0,
+        "BlastPush3d::speed_mps with non-finite radius_m=Inf must return 0.0"
+    );
+    let neg_cap_push = BlastPush3d {
+        max_speed_mps: -5.0,
+        ..DEFAULT_BLAST_PUSH_3D
+    };
+    assert!(
+        neg_cap_push.speed_mps(1000.0, 0.5, 1.0) >= 0.0,
+        "BlastPush3d::speed_mps must never return a negative launch speed"
+    );
+    let at_zero = DEFAULT_BLAST_PUSH_3D.speed_mps(100.0, 0.0, 10.0);
+    let at_neg = DEFAULT_BLAST_PUSH_3D.speed_mps(100.0, -30.0, 10.0);
+    assert!(
+        (at_neg - at_zero).abs() < 1e-9,
+        "negative distance_m must clamp to 0.0 instead of amplifying blast falloff > 1.0 (got {at_neg} vs {at_zero})"
+    );
+
+    // 2. `generate_fractured_chunk_lod0/1` with infinite half-extents must produce finite vertices!
+    let lod0 = generate_fractured_chunk_lod0([f32::INFINITY, f32::NAN, 1.0]);
+    let lod1 = generate_fractured_chunk_lod1([f32::INFINITY, f32::NAN, 1.0]);
+    assert!(
+        lod0.vertices.iter().chain(lod1.vertices.iter()).all(|v| v
+            .position
+            .iter()
+            .all(|x| x.is_finite())
+            && v.normal.iter().all(|x| x.is_finite())
+            && v.tangent.iter().all(|x| x.is_finite())),
+        "generate_fractured_chunk_lod0/1 must sanitize non-finite half_extents"
+    );
+
+    // 3. `Renderer3d`: lazy `ensure_foliage_resources` failing mid-init on `inst_buf` (`196,608 > 150,000`)
+    //    must roll back `tuft_vtx_buf` + `tuft_idx_buf` without leaking GPU handles, and `PostFx3dSettings`
+    //    with NaN/Inf fields must render cleanly without poisoning `TonemapUniform3d`!
+    #[cfg(not(target_family = "wasm"))]
+    if std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        use engine_gpu::{GpuDevice, NegotiationPolicy};
+        use engine_gpu_3d::{
+            FoliageField3d, FoliageInstance3d, PostFx3dSettings, Renderer3d, Renderer3dConfig,
+            Scene3d,
+        };
+
+        let policy = NegotiationPolicy {
+            max_requested_buffer_bytes: 150_000,
+            ..NegotiationPolicy::default()
+        };
+        let mut gpu = GpuDevice::new_headless_blocking(&policy).unwrap();
+        let mut renderer = Renderer3d::new(
+            &mut gpu,
+            Renderer3dConfig {
+                width: 32,
+                height: 32,
+                enable_shadows: false,
+                enable_bloom: false,
+                enable_ssao: false,
+                enable_ssr: false,
+                enable_hiz_occlusion: false,
+                force_cpu_clusters: true,
+                ..Renderer3dConfig::default()
+            },
+        )
+        .unwrap();
+
+        let baseline = gpu.resource_stats();
+        let mut field = FoliageField3d::meadow([0.0; 3]);
+        field.instances.push(FoliageInstance3d::default());
+        let foliage_scene = Scene3d {
+            foliage_fields: vec![field],
+            ..Scene3d::default()
+        };
+        assert!(
+            renderer
+                .render_frame(&mut gpu, &foliage_scene, None)
+                .is_err()
+        );
+        assert_eq!(
+            gpu.resource_stats(),
+            baseline,
+            "ensure_foliage_resources must roll back tuft_vtx_buf + tuft_idx_buf on mid-init buffer error"
+        );
+
+        let nan_post_scene = Scene3d {
+            exposure: f32::INFINITY,
+            post_fx: PostFx3dSettings {
+                color_filter: [f32::INFINITY, f32::NAN, -1.0],
+                saturation: f32::NAN,
+                contrast: f32::NAN,
+                temperature: f32::NAN,
+                tint: f32::NAN,
+                vignette_intensity: f32::NAN,
+                vignette_smoothness: f32::NAN,
+                chromatic_aberration: f32::NAN,
+                lut_intensity: f32::NAN,
+            },
+            ..Scene3d::default()
+        };
+        renderer
+            .render_frame(&mut gpu, &nan_post_scene, None)
+            .unwrap();
+        let px = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+        // Pure-NaN shader math collapses every RGB pixel to `[0, 0, 0]`; a clean sky render at center is non-black!
+        let c = (16 * 32 + 16) * 4;
+        assert!(
+            px[c] > 0 || px[c + 1] > 0 || px[c + 2] > 0,
+            "Scene3d with NaN PostFx3dSettings must sanitize uniforms so sky output does not collapse to NaN black"
+        );
+    }
+}

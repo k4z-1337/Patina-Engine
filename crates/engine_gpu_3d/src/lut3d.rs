@@ -364,8 +364,13 @@ impl ColorLut3d {
         let sample_src = |rgb_in: [f32; 3]| -> [f32; 3] {
             let mut uvw = [0.0_f32; 3];
             for c in 0..3 {
-                let span = (domain_max[c] - domain_min[c]).max(1e-6);
-                uvw[c] = ((rgb_in[c] - domain_min[c]) / span).clamp(0.0, 1.0);
+                let lo = f64::from(domain_min[c]);
+                let hi = f64::from(domain_max[c]);
+                let span = (hi - lo).max(1e-12);
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    uvw[c] = ((f64::from(rgb_in[c]) - lo) / span).clamp(0.0, 1.0) as f32;
+                }
             }
             trilinear_sample_cube(&entries, src_dim, uvw)
         };

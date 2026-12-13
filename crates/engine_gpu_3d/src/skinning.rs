@@ -85,22 +85,20 @@ impl JointTransform3d {
         } else {
             0.0
         };
-        if w <= 0.0 {
-            return self;
-        }
-        if w >= 1.0 {
-            return other;
-        }
-        let t = Vec3::from_array(self.translation).lerp(Vec3::from_array(other.translation), w);
-        let s = Vec3::from_array(self.scale).lerp(Vec3::from_array(other.scale), w);
+        let ta = clean_vec3(self.translation, 0.0);
+        let tb = clean_vec3(other.translation, 0.0);
+        let sa = clean_vec3(self.scale, 1.0);
+        let sb = clean_vec3(other.scale, 1.0);
+        let t = ta.lerp(tb, w);
+        let s = sa.lerp(sb, w);
         let qa = norm_quat(Quat::from_array(self.rotation));
         let qb = norm_quat(Quat::from_array(other.rotation));
         let qb_aligned = if qa.dot(qb) < 0.0 { -qb } else { qb };
         let r = norm_quat(qa.slerp(qb_aligned, w));
         Self {
-            translation: t.to_array(),
+            translation: clean_vec3(t.to_array(), 0.0).to_array(),
             rotation: r.to_array(),
-            scale: s.to_array(),
+            scale: clean_vec3(s.to_array(), 1.0).to_array(),
         }
     }
 
@@ -112,11 +110,17 @@ impl JointTransform3d {
         } else {
             0.0
         };
+        let base_t = clean_vec3(self.translation, 0.0);
+        let base_s = clean_vec3(self.scale, 1.0);
         if w <= 0.0 {
-            return self;
+            return Self {
+                translation: base_t.to_array(),
+                rotation: norm_quat(Quat::from_array(self.rotation)).to_array(),
+                scale: base_s.to_array(),
+            };
         }
-        let dt = Vec3::from_array(additive.translation) - Vec3::from_array(reference.translation);
-        let ds = Vec3::from_array(additive.scale) - Vec3::from_array(reference.scale);
+        let dt = clean_vec3(additive.translation, 0.0) - clean_vec3(reference.translation, 0.0);
+        let ds = clean_vec3(additive.scale, 1.0) - clean_vec3(reference.scale, 1.0);
         let q_ref = norm_quat(Quat::from_array(reference.rotation));
         let q_add = norm_quat(Quat::from_array(additive.rotation));
         let mut q_delta = norm_quat(q_ref.conjugate() * q_add);
@@ -126,9 +130,9 @@ impl JointTransform3d {
         let q_scaled = norm_quat(Quat::IDENTITY.slerp(q_delta, w));
         let q_out = norm_quat(norm_quat(Quat::from_array(self.rotation)) * q_scaled);
         Self {
-            translation: (Vec3::from_array(self.translation) + dt * w).to_array(),
+            translation: clean_vec3((base_t + dt * w).to_array(), 0.0).to_array(),
             rotation: q_out.to_array(),
-            scale: (Vec3::from_array(self.scale) + ds * w).to_array(),
+            scale: clean_vec3((base_s + ds * w).to_array(), 1.0).to_array(),
         }
     }
 }
@@ -267,22 +271,32 @@ pub struct AnimationClip3d {
 }
 
 fn find_keyframe_segment(times: &[f32], t: f32) -> (usize, usize, f32) {
-    if times.len() <= 1 || t <= times[0] {
+    if times.is_empty() || !t.is_finite() {
         return (0, 0, 0.0);
     }
-    let last = times.len() - 1;
-    if t >= times[last] {
-        return (last, last, 0.0);
-    }
-    for i in 0..last {
-        let t0 = times[i];
-        let t1 = times[i + 1];
-        if t <= t1 {
-            let dt = (t1 - t0).max(1e-6);
-            return (i, i + 1, ((t - t0) / dt).clamp(0.0, 1.0));
+    let mut prev_idx: Option<usize> = None;
+    for (idx, &ts) in times.iter().enumerate() {
+        if !ts.is_finite() {
+            continue;
         }
+        let Some(p_idx) = prev_idx else {
+            if t <= ts {
+                return (idx, idx, 0.0);
+            }
+            prev_idx = Some(idx);
+            continue;
+        };
+        let t0 = times[p_idx];
+        if t <= ts {
+            let dt = (f64::from(ts) - f64::from(t0)).max(1e-6);
+            #[allow(clippy::cast_possible_truncation)]
+            let alpha = ((f64::from(t) - f64::from(t0)) / dt).clamp(0.0, 1.0) as f32;
+            return (p_idx, idx, if alpha.is_finite() { alpha } else { 0.0 });
+        }
+        prev_idx = Some(idx);
     }
-    (last, last, 0.0)
+    let last_valid = prev_idx.unwrap_or(0);
+    (last_valid, last_valid, 0.0)
 }
 
 impl AnimationClip3d {
@@ -300,7 +314,7 @@ impl AnimationClip3d {
         } else {
             0.0
         };
-        let t = if self.duration_secs > 1e-6 {
+        let t = if self.duration_secs.is_finite() && self.duration_secs > 1e-6 {
             if looping {
                 clean_t.rem_euclid(self.duration_secs)
             } else {
@@ -321,9 +335,9 @@ impl AnimationClip3d {
                 && ch.translation_times.len() == ch.translations.len()
             {
                 let (i0, i1, alpha) = find_keyframe_segment(&ch.translation_times, t);
-                let a = Vec3::from_array(ch.translations[i0]);
-                let b = Vec3::from_array(ch.translations[i1]);
-                joint_trs.translation = a.lerp(b, alpha).to_array();
+                let a = clean_vec3(ch.translations[i0], 0.0);
+                let b = clean_vec3(ch.translations[i1], 0.0);
+                joint_trs.translation = clean_vec3(a.lerp(b, alpha).to_array(), 0.0).to_array();
             }
             if !ch.rotation_times.is_empty() && ch.rotation_times.len() == ch.rotations.len() {
                 let (i0, i1, alpha) = find_keyframe_segment(&ch.rotation_times, t);
@@ -335,9 +349,9 @@ impl AnimationClip3d {
             }
             if !ch.scale_times.is_empty() && ch.scale_times.len() == ch.scales.len() {
                 let (i0, i1, alpha) = find_keyframe_segment(&ch.scale_times, t);
-                let a = Vec3::from_array(ch.scales[i0]);
-                let b = Vec3::from_array(ch.scales[i1]);
-                joint_trs.scale = a.lerp(b, alpha).to_array();
+                let a = clean_vec3(ch.scales[i0], 1.0);
+                let b = clean_vec3(ch.scales[i1], 1.0);
+                joint_trs.scale = clean_vec3(a.lerp(b, alpha).to_array(), 1.0).to_array();
             }
         }
         pose
@@ -374,12 +388,20 @@ pub const fn pack_joint_indices(j0: u8, j1: u8, j2: u8, j3: u8) -> u32 {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 #[must_use]
 pub fn pack_joint_weights(w: [f32; 4]) -> [u8; 4] {
-    let c = [w[0].max(0.0), w[1].max(0.0), w[2].max(0.0), w[3].max(0.0)];
+    let clean = |v: f32| -> f64 {
+        if v.is_finite() {
+            f64::from(v.max(0.0))
+        } else {
+            0.0
+        }
+    };
+    let c = [clean(w[0]), clean(w[1]), clean(w[2]), clean(w[3])];
     let sum = c[0] + c[1] + c[2] + c[3];
-    if sum <= 1e-6 {
+    if !sum.is_finite() || sum <= 1e-12 {
         return [255, 0, 0, 0];
     }
     let inv = 255.0 / sum;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let mut q = [
         (c[0] * inv).round().clamp(0.0, 255.0) as u8,
         (c[1] * inv).round().clamp(0.0, 255.0) as u8,
@@ -395,7 +417,10 @@ pub fn pack_joint_weights(w: [f32; 4]) -> [u8; 4] {
             }
         }
         let adjusted = i32::from(q[best]) + (255 - i32::from(total));
-        q[best] = adjusted.clamp(0, 255) as u8;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            q[best] = adjusted.clamp(0, 255) as u8;
+        }
     }
     q
 }
@@ -411,8 +436,16 @@ pub fn generate_articulated_pillar(
 ) -> (MeshData3d, Skeleton3d, AnimationClip3d) {
     let segments = segments.clamp(8, 64);
     let rings = rings.clamp(6, 48);
-    let h = height.max(0.5);
-    let r_base = radius.max(0.08);
+    let h = if height.is_finite() {
+        height.clamp(0.5, 1.0e5)
+    } else {
+        3.0
+    };
+    let r_base = if radius.is_finite() {
+        radius.clamp(0.08, 1.0e4)
+    } else {
+        0.35
+    };
     let stride = segments + 1;
 
     let mut vertices =
@@ -793,13 +826,22 @@ impl AnimationBlender3d {
         } else {
             mix(&[0]);
         }
+        let canon_bits = |v: f32| -> u32 {
+            if v.is_nan() {
+                0x7fc0_0000
+            } else if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            }
+        };
         let layer_count = u32::try_from(self.layers.len()).unwrap_or(u32::MAX);
         mix(&layer_count.to_le_bytes());
         for layer in &self.layers {
             mix(&layer.clip_index.to_le_bytes());
             mix(&layer.tick.to_le_bytes());
             mix(&[u8::from(layer.looping)]);
-            mix(&layer.weight.to_bits().to_le_bytes());
+            mix(&canon_bits(layer.weight).to_le_bytes());
             mix(&[match layer.mode {
                 BlendLayerMode3d::Override => 0,
                 BlendLayerMode3d::Additive => 1,
@@ -807,7 +849,7 @@ impl AnimationBlender3d {
             let mask_len = u32::try_from(layer.joint_mask.len()).unwrap_or(u32::MAX);
             mix(&mask_len.to_le_bytes());
             for &m in &layer.joint_mask {
-                mix(&m.to_bits().to_le_bytes());
+                mix(&canon_bits(m).to_le_bytes());
             }
         }
         h
@@ -947,22 +989,25 @@ pub fn solve_two_bone_ik(
         };
     }
 
-    let to_target = target - p_root;
-    let raw_dist = to_target.length();
+    let to_target_d = target.as_dvec3() - p_root.as_dvec3();
+    let raw_dist_d = to_target_d.length();
     let min_reach = (l1 - l2).abs() + 1e-4;
     let max_reach = (l1 + l2 - 1e-4).max(min_reach);
-    let d = raw_dist.clamp(min_reach, max_reach);
-    let t_dir = if raw_dist > 1e-6 {
-        to_target / raw_dist
+    #[allow(clippy::cast_possible_truncation)]
+    let d = (raw_dist_d.clamp(f64::from(min_reach), f64::from(max_reach))) as f32;
+    let t_dir = if raw_dist_d.is_finite() && raw_dist_d > 1e-6 {
+        (to_target_d / raw_dist_d).as_vec3()
     } else {
         (p_mid - p_root).normalize_or(Vec3::Y)
     };
 
-    // Orthonormal pole-plane direction perpendicular to `t_dir`.
-    let pole_vec = pole - p_root;
-    let pole_proj = pole_vec - t_dir * pole_vec.dot(t_dir);
-    let bend_dir = if pole_proj.length_squared() > 1e-8 {
-        pole_proj.normalize()
+    // Orthonormal pole-plane direction perpendicular to `t_dir` (evaluated in `f64` for large coordinates).
+    let t_dir_d = t_dir.as_dvec3();
+    let pole_vec_d = pole.as_dvec3() - p_root.as_dvec3();
+    let pole_proj_d = pole_vec_d - t_dir_d * pole_vec_d.dot(t_dir_d);
+    let pole_proj_len = pole_proj_d.length();
+    let bend_dir = if pole_proj_len.is_finite() && pole_proj_len > 1e-6 {
+        (pole_proj_d / pole_proj_len).as_vec3()
     } else {
         let fallback = if t_dir.y.abs() < 0.9 {
             Vec3::Y
@@ -1158,30 +1203,36 @@ pub fn solve_fabrik_ik(
         total_reach += len;
     }
 
-    let to_target = target - root_origin;
-    let dist_to_target = to_target.length();
-    let t_dir = if dist_to_target > 1e-6 {
-        to_target / dist_to_target
+    let to_target_d = target.as_dvec3() - root_origin.as_dvec3();
+    let dist_to_target_d = to_target_d.length();
+    #[allow(clippy::cast_possible_truncation)]
+    let dist_to_target = dist_to_target_d.min(f64::from(f32::MAX)) as f32;
+    let t_dir = if dist_to_target_d.is_finite() && dist_to_target_d > 1e-6 {
+        (to_target_d / dist_to_target_d).as_vec3()
     } else {
         (pts[1] - pts[0]).normalize_or(Vec3::Y)
     };
 
-    // Determine optional pole bend plane direction perpendicular to root->target.
+    // Determine optional pole bend plane direction perpendicular to root->target (evaluated in `f64`).
+    let t_dir_d = t_dir.as_dvec3();
     let pole_bend_dir = params
         .pole_model_space
         .map(Vec3::from_array)
         .filter(|p| p.is_finite())
         .map(|pole| {
-            let pv = pole - root_origin;
-            let proj = pv - t_dir * pv.dot(t_dir);
-            proj.try_normalize().unwrap_or_else(|| {
+            let pv = pole.as_dvec3() - root_origin.as_dvec3();
+            let proj = pv - t_dir_d * pv.dot(t_dir_d);
+            let len = proj.length();
+            if len.is_finite() && len > 1e-6 {
+                (proj / len).as_vec3()
+            } else {
                 let helper = if t_dir.y.abs() < 0.9 {
                     Vec3::Y
                 } else {
                     Vec3::X
                 };
                 (helper - t_dir * helper.dot(t_dir)).normalize_or(Vec3::Z)
-            })
+            }
         });
 
     let mut iterations_used = 0u32;

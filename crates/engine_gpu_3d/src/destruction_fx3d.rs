@@ -1399,11 +1399,21 @@ fn finite_unit_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
         return fallback;
     }
     let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    if !(len_sq > 1e-12 && len_sq.is_finite()) {
+    if len_sq.is_finite() {
+        if len_sq <= 1e-12 {
+            return fallback;
+        }
+        let inv = 1.0 / len_sq.sqrt();
+        return [v[0] * inv, v[1] * inv, v[2] * inv];
+    }
+    let dv = glam::DVec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+    let len = dv.length();
+    if !(len > 1e-12 && len.is_finite()) {
         return fallback;
     }
-    let inv = 1.0 / len_sq.sqrt();
-    [v[0] * inv, v[1] * inv, v[2] * inv]
+    let dn = dv / len;
+    #[allow(clippy::cast_possible_truncation)]
+    [dn.x as f32, dn.y as f32, dn.z as f32]
 }
 
 /// Random unit direction biased toward `bias` (rejection sampling, `sqrt` only).

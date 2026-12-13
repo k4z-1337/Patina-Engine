@@ -9,10 +9,12 @@ use engine_gpu_2d::grade_apply_cpu_2d;
 use engine_gpu_2d::{
     Camera2d, FLASH_MIN_ONSET_INTERVAL_NS_2D, FlashLimiter2d, FogSettings2d, FogState2d,
     GRADE_LUT_DEFAULT_SIZE_2D, GradeLut2d, GradeLutHandle2d, GradeSettings2d, IndexedImage2d,
-    IndexedShadowCaster2d, IndexedSprite2d, Layer2d, NineSlice2d, Palette2d, PaletteStrip2d,
-    RenderLayer2d, Renderer2d, Renderer2dConfig, ScreenTransition2d, ShadowCaster2d,
-    ShadowSettings2d, SliceMode2d, Sprite2d, SpriteShadowCaster2d, TransitionDirection2d,
-    TransitionKind2d, VignetteSettings2d, fog_noise_value_2d, pillow_ellipse_rows_2d,
+    IndexedShadowCaster2d, IndexedSprite2d, Layer2d, MaterialBlend2d, MaterialDef, MaterialImage2d,
+    MaterialLibrary2d, MaterialParameter2d, MaterialStage2d, MaterialTextureDef2d,
+    MaterialUniformDef2d, NineSlice2d, Palette2d, PaletteStrip2d, RenderLayer2d, Renderer2d,
+    Renderer2dConfig, ScreenTransition2d, ShadowCaster2d, ShadowSettings2d, SliceMode2d, Sprite2d,
+    SpriteShadowCaster2d, TransitionDirection2d, TransitionKind2d, VignetteSettings2d,
+    fog_noise_value_2d, pillow_ellipse_rows_2d, vignette_width_for_zoom_2d,
 };
 
 const W: u32 = 160;
@@ -141,6 +143,109 @@ fn verify_fog_and_vignette_pass(
             fstats.fog_active, fstats.vignette_active
         ));
     }
+    if (vignette_width_for_zoom_2d(40.0, 3, 4) - 30.0).abs() > 1e-5 {
+        return Err("vignette_width_for_zoom_2d(40.0, 3, 4) != 30.0".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_authored_material_pass(gpu: &mut GpuDevice) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    use engine_gpu::{TextureDesc, TextureFormat, TextureUsage};
+
+    let mut lib = MaterialLibrary2d::new(gpu).map_err(|e| e.to_string())?;
+    let post_def = MaterialDef {
+        id: "browser_post_tint".to_owned(),
+        shader: "materials/browser_post_tint.wgsl".to_owned(),
+        stage: MaterialStage2d::PostFog,
+        blend: MaterialBlend2d::Replace,
+        vertex_hook: false,
+        uniforms: vec![MaterialUniformDef2d {
+            name: "mix_w".to_owned(),
+            default: MaterialParameter2d::Float(0.5),
+        }],
+        textures: vec![MaterialTextureDef2d {
+            name: "mask".to_owned(),
+            path: "textures/mask.png".to_owned(),
+        }],
+    };
+    let post_wgsl = r#"
+fn material_fragment(pixel: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
+    let m = tex_mask(pixel).r;
+    return vec4<f32>(mix(base.rgb, vec3<f32>(0.2, 0.6, 1.0), param_mix_w() * m), base.a);
+}
+"#;
+    lib.register(
+        gpu,
+        post_def,
+        post_wgsl,
+        &[MaterialImage2d::new(2, 2, [255_u8; 16].to_vec())],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let rt = gpu
+        .create_texture(&TextureDesc {
+            label: "look_mat2d_rt".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_DST
+                | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .map_err(|e| e.to_string())?;
+    gpu.write_texture_2d(rt, &[100_u8, 80, 40, 255].repeat(16))
+        .map_err(|e| e.to_string())?;
+    lib.apply_post_material(gpu, "browser_post_tint", &BTreeMap::new(), rt, None)
+        .map_err(|e| e.to_string())?;
+
+    let surf_def = MaterialDef {
+        id: "browser_surface_flash".to_owned(),
+        shader: "materials/browser_surface_flash.wgsl".to_owned(),
+        stage: MaterialStage2d::Surface,
+        blend: MaterialBlend2d::Alpha,
+        vertex_hook: false,
+        uniforms: Vec::new(),
+        textures: Vec::new(),
+    };
+    let surf_wgsl = r#"
+fn material_fragment(_pixel: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(1.0, 1.0, 1.0, 0.5 * base.a);
+}
+"#;
+    lib.register(gpu, surf_def, surf_wgsl, &[])
+        .map_err(|e| e.to_string())?;
+    let surf_out = gpu
+        .create_texture(&TextureDesc {
+            label: "look_mat2d_surf_out".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::COPY_DST
+                | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .map_err(|e| e.to_string())?;
+    lib.shade_surface_frame(
+        gpu,
+        "browser_surface_flash",
+        &BTreeMap::new(),
+        rt,
+        None,
+        None,
+        [0, 0, 2, 2],
+        [1, 1],
+        surf_out,
+    )
+    .map_err(|e| e.to_string())?;
+
+    gpu.destroy_texture(surf_out).map_err(|e| e.to_string())?;
+    gpu.destroy_texture(rt).map_err(|e| e.to_string())?;
+    lib.destroy(gpu).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -285,6 +390,7 @@ fn main() {
     let mut scene = build_scene(&mut gpu).expect("build_scene");
     verify_deterministic_invariants(&scene.grade_lut).expect("deterministic invariants");
     verify_fog_and_vignette_pass(&mut gpu, &mut scene).expect("fog_and_vignette_pass");
+    verify_authored_material_pass(&mut gpu).expect("authored_material_pass");
 
     let grade = GradeSettings2d {
         enabled: true,
@@ -425,6 +531,10 @@ fn main() {
             let _ = canvas.set_attribute("data-patina-gpu-error", &err);
             return;
         }
+        if let Err(err) = verify_authored_material_pass(&mut gpu) {
+            let _ = canvas.set_attribute("data-patina-gpu-error", &err);
+            return;
+        }
 
         let grade = GradeSettings2d {
             enabled: true,
@@ -465,7 +575,7 @@ fn main() {
 
         let ptr_bits = usize::BITS;
         let golden = format!(
-            "ptr_bits={ptr_bits}:meadow_lut32={PINNED_MEADOW_LUT32_SUM}:wcag_flash_ok=1:fog_vignette_ok=1"
+            "ptr_bits={ptr_bits}:meadow_lut32={PINNED_MEADOW_LUT32_SUM}:wcag_flash_ok=1:fog_vignette_ok=1:material_ok=1"
         );
         let report_json = serde_json::to_string(gpu.diagnostic_report()).unwrap_or_default();
         let stats_json = serde_json::to_string(&stats).unwrap_or_default();

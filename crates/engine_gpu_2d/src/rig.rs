@@ -64,26 +64,29 @@ impl BoneTransform2d {
     /// Smoothly blends `self` toward `other` by `weight` (`0.0..=1.0`) with shortest-arc rotation.
     #[must_use]
     pub fn blend(self, other: Self, weight: f32) -> Self {
+        let fin = |v: f32, default: f32| if v.is_finite() { v } else { default };
+        let lerp_fin = |a: f32, b: f32, t: f32, default: f32| -> f32 {
+            let ca = fin(a, default);
+            let cb = fin(b, ca);
+            let r = f64::from(ca) + (f64::from(cb) - f64::from(ca)) * f64::from(t);
+            #[allow(clippy::cast_possible_truncation)]
+            let out = r as f32;
+            fin(out, ca)
+        };
         let w = if weight.is_finite() {
             weight.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        if w <= 0.0 {
-            return self;
-        }
-        if w >= 1.0 {
-            return other;
-        }
         Self {
             pos_px: [
-                self.pos_px[0] + (other.pos_px[0] - self.pos_px[0]) * w,
-                self.pos_px[1] + (other.pos_px[1] - self.pos_px[1]) * w,
+                lerp_fin(self.pos_px[0], other.pos_px[0], w, 0.0),
+                lerp_fin(self.pos_px[1], other.pos_px[1], w, 0.0),
             ],
             rotation_rad: lerp_angle_rad(self.rotation_rad, other.rotation_rad, w),
             scale: [
-                self.scale[0] + (other.scale[0] - self.scale[0]) * w,
-                self.scale[1] + (other.scale[1] - self.scale[1]) * w,
+                lerp_fin(self.scale[0], other.scale[0], w, 1.0),
+                lerp_fin(self.scale[1], other.scale[1], w, 1.0),
             ],
         }
     }
@@ -322,19 +325,25 @@ impl Rig2d {
             let tint = ov.and_then(|o| o.tint).unwrap_or(att.tint);
             let base_size = ov.and_then(|o| o.size_px).unwrap_or(att.size_px);
 
-            let sx = bone.scale[0];
-            let sy = bone.scale[1];
-            let eff_w = (base_size[0] * sx.abs()).max(0.5);
-            let eff_h = (base_size[1] * sy.abs()).max(0.5);
+            let fin = |v: f32, default: f32| if v.is_finite() { v } else { default };
+            let sx = fin(bone.scale[0], 1.0).clamp(-1.0e4, 1.0e4);
+            let sy = fin(bone.scale[1], 1.0).clamp(-1.0e4, 1.0e4);
+            let bs_w = fin(base_size[0], 1.0).clamp(0.0, 1.0e5);
+            let bs_h = fin(base_size[1], 1.0).clamp(0.0, 1.0e5);
+            let eff_w = (bs_w * sx.abs()).clamp(0.5, 1.0e6);
+            let eff_h = (bs_h * sy.abs()).clamp(0.5, 1.0e6);
+            let b_rot = fin(bone.rotation_rad, 0.0);
+            let b_ox = fin(bone.origin_px[0], 0.0);
+            let b_oy = fin(bone.origin_px[1], 0.0);
 
             let local_center = [
-                (att.local_offset_px[0] + (0.5 - att.pivot_uv[0]) * base_size[0]) * sx,
-                (att.local_offset_px[1] + (0.5 - att.pivot_uv[1]) * base_size[1]) * sy,
+                (fin(att.local_offset_px[0], 0.0) + (0.5 - fin(att.pivot_uv[0], 0.5)) * bs_w) * sx,
+                (fin(att.local_offset_px[1], 0.0) + (0.5 - fin(att.pivot_uv[1], 0.5)) * bs_h) * sy,
             ];
-            let world_offset = rotate_2d(local_center, bone.rotation_rad);
+            let world_offset = rotate_2d(local_center, b_rot);
             let center_px = [
-                bone.origin_px[0] + world_offset[0],
-                bone.origin_px[1] + world_offset[1],
+                fin(b_ox + world_offset[0], b_ox),
+                fin(b_oy + world_offset[1], b_oy),
             ];
             let handedness = if (sx * sy) < 0.0 { -1.0 } else { 1.0 };
 
@@ -344,12 +353,12 @@ impl Rig2d {
                 normal_texture: None,
                 pos_px: [center_px[0] - eff_w * 0.5, center_px[1] - eff_h * 0.5],
                 size_px: [eff_w, eff_h],
-                uv_rect,
-                tint,
+                uv_rect: uv_rect.map(|u| fin(u, 0.0)),
+                tint: tint.map(|c| fin(c, 1.0)),
                 layer,
                 blend: BlendMode::AlphaBlend,
-                sort_y: sort_y + f32::from(att.z_order) * 0.001,
-                rotation_rad: bone.rotation_rad + att.rotation_offset_rad * handedness,
+                sort_y: fin(sort_y, 0.0) + f32::from(att.z_order) * 0.001,
+                rotation_rad: b_rot + fin(att.rotation_offset_rad, 0.0) * handedness,
                 sway_shear_x: 0.0,
                 pivot_uv: [0.5, 0.5],
                 flip_x: att.flip_x ^ (sx < 0.0),
@@ -397,22 +406,32 @@ pub struct RigClip2d {
 }
 
 fn find_seg(times: &[f32], t: f32) -> (usize, usize, f32) {
-    if times.len() <= 1 || t <= times[0] {
+    if times.is_empty() || !t.is_finite() {
         return (0, 0, 0.0);
     }
-    let last = times.len() - 1;
-    if t >= times[last] {
-        return (last, last, 0.0);
-    }
-    for i in 0..last {
-        let t0 = times[i];
-        let t1 = times[i + 1];
-        if t <= t1 {
-            let dt = (t1 - t0).max(1e-6);
-            return (i, i + 1, ((t - t0) / dt).clamp(0.0, 1.0));
+    let mut prev_idx: Option<usize> = None;
+    for (idx, &ts) in times.iter().enumerate() {
+        if !ts.is_finite() {
+            continue;
         }
+        let Some(p_idx) = prev_idx else {
+            if t <= ts {
+                return (idx, idx, 0.0);
+            }
+            prev_idx = Some(idx);
+            continue;
+        };
+        let t0 = times[p_idx];
+        if t <= ts {
+            let dt = (f64::from(ts) - f64::from(t0)).max(1e-6);
+            #[allow(clippy::cast_possible_truncation)]
+            let alpha = ((f64::from(t) - f64::from(t0)) / dt).clamp(0.0, 1.0) as f32;
+            return (p_idx, idx, if alpha.is_finite() { alpha } else { 0.0 });
+        }
+        prev_idx = Some(idx);
     }
-    (last, last, 0.0)
+    let last_valid = prev_idx.unwrap_or(0);
+    (last_valid, last_valid, 0.0)
 }
 
 impl RigClip2d {
@@ -425,7 +444,7 @@ impl RigClip2d {
         } else {
             0.0
         };
-        let t = if self.duration_secs > 1e-6 {
+        let t = if self.duration_secs.is_finite() && self.duration_secs > 1e-6 {
             if looping {
                 clean_t.rem_euclid(self.duration_secs)
             } else {
@@ -433,6 +452,13 @@ impl RigClip2d {
             }
         } else {
             0.0
+        };
+        let lerp_fin = |a: f32, b: f32, alpha: f32, fallback: f32| -> f32 {
+            let ca = if a.is_finite() { a } else { fallback };
+            let cb = if b.is_finite() { b } else { ca };
+            #[allow(clippy::cast_possible_truncation)]
+            let out = (f64::from(ca) + (f64::from(cb) - f64::from(ca)) * f64::from(alpha)) as f32;
+            if out.is_finite() { out } else { ca }
         };
 
         for ch in &self.channels {
@@ -442,11 +468,16 @@ impl RigClip2d {
             let Some(dst) = pose.get_mut(idx) else {
                 continue;
             };
+            let rest = dst.pos_px;
+            let rest_scale = dst.scale;
             if !ch.pos_times.is_empty() && ch.pos_times.len() == ch.positions.len() {
                 let (i0, i1, a) = find_seg(&ch.pos_times, t);
                 let p0 = ch.positions[i0];
                 let p1 = ch.positions[i1];
-                dst.pos_px = [p0[0] + (p1[0] - p0[0]) * a, p0[1] + (p1[1] - p0[1]) * a];
+                dst.pos_px = [
+                    lerp_fin(p0[0], p1[0], a, rest[0]),
+                    lerp_fin(p0[1], p1[1], a, rest[1]),
+                ];
             }
             if !ch.rot_times.is_empty() && ch.rot_times.len() == ch.rotations.len() {
                 let (i0, i1, a) = find_seg(&ch.rot_times, t);
@@ -456,7 +487,10 @@ impl RigClip2d {
                 let (i0, i1, a) = find_seg(&ch.scale_times, t);
                 let s0 = ch.scales[i0];
                 let s1 = ch.scales[i1];
-                dst.scale = [s0[0] + (s1[0] - s0[0]) * a, s0[1] + (s1[1] - s0[1]) * a];
+                dst.scale = [
+                    lerp_fin(s0[0], s1[0], a, rest_scale[0]),
+                    lerp_fin(s0[1], s1[1], a, rest_scale[1]),
+                ];
             }
         }
         pose

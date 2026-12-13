@@ -436,11 +436,11 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
             if not (debris and debris.get("fx_golden_exact") and debris.get("fx_digest") == "d8a460352a5548c3"):
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm cosmetic FX golden digest, got {debris}")
         if scene == "village_2d":
-            if not (golden32 and "ptr_bits=32:sim_digest=0xdccd7abb058870b9" in golden32):
+            if not (golden32 and "ptr_bits=32:sim_digest=0x24c2dbe7358586fd" in golden32):
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm 2D sim digest, got {golden32!r}")
         if scene == "look_shadow_2d":
-            if golden32 != "ptr_bits=32:meadow_lut32=1483411827710:wcag_flash_ok=1:fog_vignette_ok=1":
-                raise RuntimeError(f"expected bit-exact 32-bit Wasm Look/WCAG/FogVignette golden proof, got {golden32!r}")
+            if golden32 != "ptr_bits=32:meadow_lut32=1483411827710:wcag_flash_ok=1:fog_vignette_ok=1:material_ok=1":
+                raise RuntimeError(f"expected bit-exact 32-bit Wasm Look/WCAG/FogVignette/Material golden proof, got {golden32!r}")
         if scene == "oblique_2d":
             if golden32 != "ptr_bits=32:ppm=32:oblique_tris=4:rig_passthrough=1:cam_rig=0x9ed07d07e7186110":
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm Oblique/WorldSpace/CameraRig golden proof, got {golden32!r}")

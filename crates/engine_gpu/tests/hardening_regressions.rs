@@ -1354,6 +1354,218 @@ fn fs_main() -> @location(0) vec4<f32> {
             .is_err()
         );
     }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+    )]
+    fn repro_s28_bug1_render_pass_validates_attachment_mismatches_and_viewport_scissor_bounds() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let color_64 = gpu
+            .create_texture(&TextureDesc {
+                label: "c64".to_owned(),
+                width: 64,
+                height: 64,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let color_32 = gpu
+            .create_texture(&TextureDesc {
+                label: "c32".to_owned(),
+                width: 32,
+                height: 32,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let depth_32 = gpu
+            .create_texture(&TextureDesc {
+                label: "d32".to_owned(),
+                width: 32,
+                height: 32,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+
+        // 1. Mismatched color (64x64) + depth (32x32) dimensions must return Err(InvalidDescriptor), not panic on submit!
+        let mut enc = gpu.create_encoder("mismatch_dims");
+        assert!(
+            enc.render_pass(
+                &gpu,
+                None,
+                &RenderPassDesc {
+                    label: "mismatch_color_depth".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        color_64,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: Some(DepthAttachment::clear(depth_32, 1.0)),
+                },
+                |_| Ok(()),
+            )
+            .is_err(),
+            "FrameEncoder::render_pass must reject mismatched color (64x64) and depth (32x32) dimensions"
+        );
+
+        // 2. Non-MSAA (1x) attachment specifying a resolve_target must return Err(InvalidDescriptor).
+        assert!(
+            enc.render_pass(
+                &gpu,
+                None,
+                &RenderPassDesc {
+                    label: "resolve_on_1x".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(color_64),
+                        resolve_target: Some(ColorTarget::Texture(color_32)),
+                        load: LoadOp::Clear(ClearColor::BLACK),
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |_| Ok(()),
+            )
+            .is_err(),
+            "FrameEncoder::render_pass must reject resolve_target on a 1x non-MSAA color target"
+        );
+
+        // 3. MSAA sample_count mismatch (4x color + 1x depth) or mismatched resolve_target dimensions.
+        if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+            let msaa_64 = gpu
+                .create_texture(&TextureDesc {
+                    label: "msaa64".to_owned(),
+                    width: 64,
+                    height: 64,
+                    sample_count: 4,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::RENDER_ATTACHMENT,
+                    ..TextureDesc::default()
+                })
+                .unwrap();
+            let depth_64_1x = gpu
+                .create_texture(&TextureDesc {
+                    label: "d64_1x".to_owned(),
+                    width: 64,
+                    height: 64,
+                    sample_count: 1,
+                    format: TextureFormat::Depth24Plus,
+                    usage: TextureUsage::RENDER_ATTACHMENT,
+                    ..TextureDesc::default()
+                })
+                .unwrap();
+            assert!(
+                enc.render_pass(
+                    &gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "msaa_depth_sample_mismatch".to_owned(),
+                        color_attachments: vec![ColorAttachment::clear_texture(
+                            msaa_64,
+                            ClearColor::BLACK,
+                        )],
+                        depth_attachment: Some(DepthAttachment::clear(depth_64_1x, 1.0)),
+                    },
+                    |_| Ok(()),
+                )
+                .is_err(),
+                "FrameEncoder::render_pass must reject 4x color paired with 1x depth attachment"
+            );
+            assert!(
+                enc.render_pass(
+                    &gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "msaa_resolve_dim_mismatch".to_owned(),
+                        color_attachments: vec![ColorAttachment {
+                            target: ColorTarget::Texture(msaa_64),
+                            resolve_target: Some(ColorTarget::Texture(color_32)),
+                            load: LoadOp::Clear(ClearColor::BLACK),
+                            store: StoreOp::Store,
+                        }],
+                        depth_attachment: None,
+                    },
+                    |_| Ok(()),
+                )
+                .is_err(),
+                "FrameEncoder::render_pass must reject resolve_target with mismatched dimensions"
+            );
+            gpu.destroy_texture(depth_64_1x).unwrap();
+            gpu.destroy_texture(msaa_64).unwrap();
+        }
+
+        // 4. Out-of-bounds or non-finite viewport and scissor_rect inside render_pass must fail cleanly!
+        assert!(
+            enc.render_pass(
+                &gpu,
+                None,
+                &RenderPassDesc {
+                    label: "nan_viewport".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        color_64,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_viewport(f32::NAN, 0.0, 64.0, 64.0, 0.0, 1.0);
+                    Ok(())
+                },
+            )
+            .is_err(),
+            "RenderPassEncoder::set_viewport must reject NaN coordinates"
+        );
+        assert!(
+            enc.render_pass(
+                &gpu,
+                None,
+                &RenderPassDesc {
+                    label: "oob_scissor".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        color_64,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_scissor_rect(0, 0, 128, 128);
+                    Ok(())
+                },
+            )
+            .is_err(),
+            "RenderPassEncoder::set_scissor_rect must reject out-of-bounds [0, 0, 128, 128] on a 64x64 pass"
+        );
+        assert!(
+            enc.render_pass(
+                &gpu,
+                None,
+                &RenderPassDesc {
+                    label: "zero_scissor".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        color_64,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_scissor_rect(0, 0, 0, 0);
+                    Ok(())
+                },
+            )
+            .is_err(),
+            "RenderPassEncoder::set_scissor_rect must reject zero-area scissor rect"
+        );
+        // Encoder itself must remain submittable after rejected render passes!
+        gpu.try_submit(enc).unwrap();
+
+        gpu.destroy_texture(depth_32).unwrap();
+        gpu.destroy_texture(color_32).unwrap();
+        gpu.destroy_texture(color_64).unwrap();
+    }
 }
 
 #[test]

@@ -498,6 +498,11 @@ fn build_caster_shadow_common_2d(
         || !uv_rect.iter().all(|v| v.is_finite())
         || !caster.length.is_finite()
         || !caster.alpha_cutoff.is_finite()
+        || !settings.shear_x.is_finite()
+        || !settings.anchor_offset_y.is_finite()
+        || !settings.contact_pad_x.is_finite()
+        || !settings.contact_height.is_finite()
+        || !settings.contact_offset_y.is_finite()
     {
         return CasterShadow2d::default();
     }
@@ -559,22 +564,30 @@ fn build_caster_shadow_common_2d(
     if caster.length > 0.0 && rows >= 1.0 {
         let drop = snap((foot_rows - bottom) * sy * caster.length);
         let h = (rows * sy * caster.length * zt + 1e-3).floor().max(2.0) / zt;
-        let (mut u0, mut u1) = ((rect_x + bx0) / tw, (rect_x + bx1) / tw);
-        if flip_x {
-            std::mem::swap(&mut u0, &mut u1);
+        let shear_dx = settings.shear_x * h;
+        let ox = snap(left + settings.shear_x * drop);
+        let oy = snap(foot + settings.anchor_offset_y + drop);
+        if drop.is_finite()
+            && h.is_finite()
+            && width.is_finite()
+            && shear_dx.is_finite()
+            && ox.is_finite()
+            && oy.is_finite()
+        {
+            let (mut u0, mut u1) = ((rect_x + bx0) / tw, (rect_x + bx1) / tw);
+            if flip_x {
+                std::mem::swap(&mut u0, &mut u1);
+            }
+            out.silhouette = Some(ShadowQuad2d {
+                origin_px: [ox, oy],
+                width_px: width,
+                shear_dx_px: shear_dx,
+                height_px: h,
+                uv_rect: [u0, (rect_y + bottom) / th, u1, (rect_y + top) / th],
+                alpha_cutoff: cutoff,
+                palette_row,
+            });
         }
-        out.silhouette = Some(ShadowQuad2d {
-            origin_px: [
-                snap(left + settings.shear_x * drop),
-                snap(foot + settings.anchor_offset_y + drop),
-            ],
-            width_px: width,
-            shear_dx_px: settings.shear_x * h,
-            height_px: h,
-            uv_rect: [u0, (rect_y + bottom) / th, u1, (rect_y + top) / th],
-            alpha_cutoff: cutoff,
-            palette_row,
-        });
     }
 
     if caster.contact {
@@ -756,6 +769,8 @@ pub fn shadow_mask_cpu_2d(
             || !q.width_px.is_finite()
             || !q.height_px.is_finite()
             || !q.shear_dx_px.is_finite()
+            || !q.uv_rect.iter().all(|v| v.is_finite())
+            || !q.alpha_cutoff.is_finite()
         {
             continue;
         }

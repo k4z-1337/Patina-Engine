@@ -1370,6 +1370,7 @@ dependencies = [
  "console_log",
  "engine_camera",
  "engine_gpu",
+ "engine_material",
  "env_logger",
  "flate2",
  "glam 0.34.3",

@@ -77,21 +77,44 @@ impl VisibilityPolygon2d {
     /// Builds an unobstructed circular reveal / iris-wipe polygon centered at `origin_world`.
     #[must_use]
     pub fn circle(origin_world: [f32; 2], radius_px: f32, segments: u32, feather: f32) -> Self {
-        let r = radius_px.max(0.0);
+        let clean_orig = [
+            if origin_world[0].is_finite() {
+                origin_world[0]
+            } else {
+                0.0
+            },
+            if origin_world[1].is_finite() {
+                origin_world[1]
+            } else {
+                0.0
+            },
+        ];
+        let r = if radius_px.is_finite() {
+            radius_px.clamp(0.0, 1.0e7)
+        } else {
+            0.0
+        };
+        let clean_feather = if feather.is_finite() {
+            feather.clamp(0.01, 1.0)
+        } else {
+            0.15
+        };
         let segs = segments.clamp(12, 128);
         let mut perimeter_world = Vec::with_capacity(usize::try_from(segs).unwrap_or(32));
-        for i in 0..segs {
-            let angle = (f64::from(i) / f64::from(segs)) * std::f64::consts::TAU;
-            #[allow(clippy::cast_possible_truncation)]
-            let x = origin_world[0] + (f64::from(r) * angle.cos()) as f32;
-            #[allow(clippy::cast_possible_truncation)]
-            let y = origin_world[1] + (f64::from(r) * angle.sin()) as f32;
-            perimeter_world.push([x, y]);
+        if r > 0.0 {
+            for i in 0..segs {
+                let angle = (f64::from(i) / f64::from(segs)) * std::f64::consts::TAU;
+                #[allow(clippy::cast_possible_truncation)]
+                let x = clean_orig[0] + (f64::from(r) * angle.cos()) as f32;
+                #[allow(clippy::cast_possible_truncation)]
+                let y = clean_orig[1] + (f64::from(r) * angle.sin()) as f32;
+                perimeter_world.push([x, y]);
+            }
         }
         Self {
-            origin_world,
+            origin_world: clean_orig,
             radius_px: r,
-            feather: feather.clamp(0.01, 1.0),
+            feather: clean_feather,
             perimeter_world,
             closed_ring: true,
         }
@@ -101,7 +124,14 @@ impl VisibilityPolygon2d {
     #[must_use]
     pub fn contains_point_world(&self, point_world: [f32; 2]) -> bool {
         let n = self.perimeter_world.len();
-        if n < 2 || self.radius_px <= 0.0 {
+        if n < 2
+            || !self.radius_px.is_finite()
+            || self.radius_px <= 0.0
+            || !point_world[0].is_finite()
+            || !point_world[1].is_finite()
+            || !self.origin_world[0].is_finite()
+            || !self.origin_world[1].is_finite()
+        {
             return false;
         }
         let tri_count = if self.closed_ring { n } else { n - 1 };
@@ -113,6 +143,13 @@ impl VisibilityPolygon2d {
         for i in 0..tri_count {
             let a_f = self.perimeter_world[i];
             let b_f = self.perimeter_world[(i + 1) % n];
+            if !a_f[0].is_finite()
+                || !a_f[1].is_finite()
+                || !b_f[0].is_finite()
+                || !b_f[1].is_finite()
+            {
+                continue;
+            }
             let a = [f64::from(a_f[0]), f64::from(a_f[1])];
             let b = [f64::from(b_f[0]), f64::from(b_f[1])];
             if point_in_triangle_f64(p, o, a, b) {
@@ -129,7 +166,16 @@ impl VisibilityPolygon2d {
         out_indices: &mut Vec<u32>,
     ) {
         let n = self.perimeter_world.len();
-        if n < 2 || self.radius_px <= 0.0 {
+        if n < 2
+            || !self.radius_px.is_finite()
+            || self.radius_px <= 0.0
+            || !self.origin_world[0].is_finite()
+            || !self.origin_world[1].is_finite()
+            || !self
+                .perimeter_world
+                .iter()
+                .all(|pt| pt[0].is_finite() && pt[1].is_finite())
+        {
             return;
         }
         let max_v = usize::try_from(MAX_VISIBILITY_VERTICES_2D).unwrap_or(8_192);
@@ -146,20 +192,26 @@ impl VisibilityPolygon2d {
         let Ok(center_idx) = u32::try_from(out_verts.len()) else {
             return;
         };
-        let feather = self.feather.clamp(0.01, 1.0);
+        let feather = if self.feather.is_finite() {
+            self.feather.clamp(0.01, 1.0)
+        } else {
+            0.15
+        };
         out_verts.push(VisibilityVertex2d {
             pos_world: self.origin_world,
             radial_t: 0.0,
             feather,
         });
-        let inv_r = 1.0 / self.radius_px.max(1e-4);
+        let inv_r = 1.0 / f64::from(self.radius_px.max(1e-4));
         for &pt in &self.perimeter_world {
-            let dx = pt[0] - self.origin_world[0];
-            let dy = pt[1] - self.origin_world[1];
-            let dist = (dx * dx + dy * dy).sqrt();
+            let dx = f64::from(pt[0]) - f64::from(self.origin_world[0]);
+            let dy = f64::from(pt[1]) - f64::from(self.origin_world[1]);
+            let dist = dx.hypot(dy);
+            #[allow(clippy::cast_possible_truncation)]
+            let radial_t = (dist * inv_r).clamp(0.0, 1.0) as f32;
             out_verts.push(VisibilityVertex2d {
                 pos_world: pt,
-                radial_t: (dist * inv_r).clamp(0.0, 1.0),
+                radial_t,
                 feather,
             });
         }
@@ -176,7 +228,7 @@ impl VisibilityPolygon2d {
         }
     }
 
-    /// Deterministic cross-width `u64` FNV-1a digest over quantized perimeter vertices.
+    /// Deterministic cross-width `u64` FNV-1a digest over canonical `f32` perimeter vertices.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -195,12 +247,11 @@ impl VisibilityPolygon2d {
             self.radius_px,
             self.feather,
         ] {
-            let q = quantize_f32_i32(v);
-            mix(&mut h, &q.to_le_bytes());
+            mix(&mut h, &canon_f32_bits_vis(v).to_le_bytes());
         }
         for pt in &self.perimeter_world {
-            mix(&mut h, &quantize_f32_i32(pt[0]).to_le_bytes());
-            mix(&mut h, &quantize_f32_i32(pt[1]).to_le_bytes());
+            mix(&mut h, &canon_f32_bits_vis(pt[0]).to_le_bytes());
+            mix(&mut h, &canon_f32_bits_vis(pt[1]).to_le_bytes());
         }
         h
     }
@@ -219,24 +270,54 @@ pub fn compute_visibility_polygon_2d(
     cone: Option<(f32, f32)>,
     feather: f32,
 ) -> VisibilityPolygon2d {
-    let r = radius_px.max(0.0);
+    let clean_orig = [
+        if origin_world[0].is_finite() {
+            origin_world[0]
+        } else {
+            0.0
+        },
+        if origin_world[1].is_finite() {
+            origin_world[1]
+        } else {
+            0.0
+        },
+    ];
+    let clean_feather = if feather.is_finite() {
+        feather.clamp(0.01, 1.0)
+    } else {
+        0.15
+    };
+    let clean_cone = cone.map(|(dir_rad, half_rad)| {
+        let d = if dir_rad.is_finite() { dir_rad } else { 0.0 };
+        let h = if half_rad.is_finite() {
+            half_rad.clamp(0.02, std::f32::consts::PI)
+        } else {
+            0.5
+        };
+        (d, h)
+    });
+    let r = if radius_px.is_finite() {
+        radius_px.clamp(0.0, 1.0e7)
+    } else {
+        0.0
+    };
     if r <= 1e-4 {
         return VisibilityPolygon2d {
-            origin_world,
+            origin_world: clean_orig,
             radius_px: 0.0,
-            feather: feather.clamp(0.01, 1.0),
+            feather: clean_feather,
             perimeter_world: Vec::new(),
-            closed_ring: cone.is_none(),
+            closed_ring: clean_cone.is_none(),
         };
     }
 
-    let ox = f64::from(origin_world[0]);
-    let oy = f64::from(origin_world[1]);
+    let ox = f64::from(clean_orig[0]);
+    let oy = f64::from(clean_orig[1]);
     let r64 = f64::from(r);
 
     // Collect ray angles: uniform arc samples + ±eps jittered rays toward every wall endpoint.
     let mut angles: Vec<f64> = Vec::with_capacity(64 + occluders.len().saturating_mul(6));
-    let closed_ring = match cone {
+    let closed_ring = match clean_cone {
         None => {
             const RING_RAYS: u32 = 48;
             for i in 0..RING_RAYS {
@@ -245,10 +326,17 @@ pub fn compute_visibility_polygon_2d(
                 angles.push(a);
             }
             for seg in occluders {
+                if !seg.a_px[0].is_finite()
+                    || !seg.a_px[1].is_finite()
+                    || !seg.b_px[0].is_finite()
+                    || !seg.b_px[1].is_finite()
+                {
+                    continue;
+                }
                 for ep in [seg.a_px, seg.b_px] {
                     let dx = f64::from(ep[0]) - ox;
                     let dy = f64::from(ep[1]) - oy;
-                    if dx * dx + dy * dy <= 1e-8 {
+                    if !dx.is_finite() || !dy.is_finite() || dx.hypot(dy) <= 1e-4 {
                         continue;
                     }
                     let base = dy.atan2(dx);
@@ -261,7 +349,7 @@ pub fn compute_visibility_polygon_2d(
             true
         }
         Some((dir_rad, half_rad)) => {
-            let half = f64::from(half_rad.clamp(0.02, std::f32::consts::PI));
+            let half = f64::from(half_rad);
             let center = f64::from(dir_rad);
             const CONE_RAYS: u32 = 24;
             // Store relative offsets in `[-half, +half]` so sorting never wraps across ±PI!
@@ -270,10 +358,17 @@ pub fn compute_visibility_polygon_2d(
                 angles.push(-half + t * (2.0 * half));
             }
             for seg in occluders {
+                if !seg.a_px[0].is_finite()
+                    || !seg.a_px[1].is_finite()
+                    || !seg.b_px[0].is_finite()
+                    || !seg.b_px[1].is_finite()
+                {
+                    continue;
+                }
                 for ep in [seg.a_px, seg.b_px] {
                     let dx = f64::from(ep[0]) - ox;
                     let dy = f64::from(ep[1]) - oy;
-                    if dx * dx + dy * dy <= 1e-8 {
+                    if !dx.is_finite() || !dy.is_finite() || dx.hypot(dy) <= 1e-4 {
                         continue;
                     }
                     let rel = wrap_angle_pi(dy.atan2(dx) - center);
@@ -296,7 +391,7 @@ pub fn compute_visibility_polygon_2d(
     // Deduplicate near-identical ray angles to keep triangle fan compact and deterministic.
     let mut dedup: Vec<f64> = Vec::with_capacity(angles.len());
     for a in angles {
-        if dedup.last().is_none_or(|prev| (a - *prev).abs() > 1e-5) {
+        if a.is_finite() && dedup.last().is_none_or(|prev| (a - *prev).abs() > 1e-5) {
             dedup.push(a);
         }
     }
@@ -307,6 +402,13 @@ pub fn compute_visibility_polygon_2d(
         let dir_y = a.sin();
         let mut best_t = r64;
         for seg in occluders {
+            if !seg.a_px[0].is_finite()
+                || !seg.a_px[1].is_finite()
+                || !seg.b_px[0].is_finite()
+                || !seg.b_px[1].is_finite()
+            {
+                continue;
+            }
             if let Some(t) = ray_segment_hit_distance_f64(
                 ox,
                 oy,
@@ -325,13 +427,15 @@ pub fn compute_visibility_polygon_2d(
         let hx = (ox + dir_x * best_t) as f32;
         #[allow(clippy::cast_possible_truncation)]
         let hy = (oy + dir_y * best_t) as f32;
-        perimeter_world.push([hx, hy]);
+        if hx.is_finite() && hy.is_finite() {
+            perimeter_world.push([hx, hy]);
+        }
     }
 
     VisibilityPolygon2d {
-        origin_world,
+        origin_world: clean_orig,
         radius_px: r,
-        feather: feather.clamp(0.01, 1.0),
+        feather: clean_feather,
         perimeter_world,
         closed_ring,
     }
@@ -578,13 +682,13 @@ impl FogOfWarGrid2d {
         mix(&mut h, &self.height.to_le_bytes());
         mix(
             &mut h,
-            &quantize_f32_i32(self.origin_world[0]).to_le_bytes(),
+            &canon_f32_bits_vis(self.origin_world[0]).to_le_bytes(),
         );
         mix(
             &mut h,
-            &quantize_f32_i32(self.origin_world[1]).to_le_bytes(),
+            &canon_f32_bits_vis(self.origin_world[1]).to_le_bytes(),
         );
-        mix(&mut h, &quantize_f32_i32(self.cell_size_px).to_le_bytes());
+        mix(&mut h, &canon_f32_bits_vis(self.cell_size_px).to_le_bytes());
         mix(&mut h, &self.cells);
         h
     }
@@ -662,40 +766,55 @@ impl FogOfWar2dSettings {
     /// Packs uniform parameters for [`FOG_OF_WAR_2D_WGSL`].
     #[must_use]
     pub fn to_uniform(&self, grid: Option<&FogOfWarGrid2d>) -> GpuFogOfWar2dUniform {
+        let unit = |v: f32, default: f32| {
+            let c = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                default
+            };
+            if c == 0.0 { 0.0 } else { c }
+        };
         let (grid_origin_inv_size, has_grid) = if let Some(g) = grid {
             let ws = g.world_size_px();
-            (
-                [
-                    g.origin_world[0],
-                    g.origin_world[1],
-                    1.0 / ws[0].max(1e-4),
-                    1.0 / ws[1].max(1e-4),
-                ],
-                1.0,
-            )
+            let ox = if g.origin_world[0].is_finite() {
+                g.origin_world[0]
+            } else {
+                0.0
+            };
+            let oy = if g.origin_world[1].is_finite() {
+                g.origin_world[1]
+            } else {
+                0.0
+            };
+            let inv_w = if ws[0].is_finite() && ws[0] > 1e-4 {
+                1.0 / ws[0]
+            } else {
+                1.0
+            };
+            let inv_h = if ws[1].is_finite() && ws[1] > 1e-4 {
+                1.0 / ws[1]
+            } else {
+                1.0
+            };
+            ([ox, oy, inv_w, inv_h], 1.0)
         } else {
             ([0.0, 0.0, 1.0, 1.0], 0.0)
         };
         GpuFogOfWar2dUniform {
             unexplored_rgba: [
-                self.unexplored_color[0].clamp(0.0, 1.0),
-                self.unexplored_color[1].clamp(0.0, 1.0),
-                self.unexplored_color[2].clamp(0.0, 1.0),
-                self.unexplored_opacity.clamp(0.0, 1.0),
+                unit(self.unexplored_color[0], 0.03),
+                unit(self.unexplored_color[1], 0.04),
+                unit(self.unexplored_color[2], 0.08),
+                unit(self.unexplored_opacity, 1.0),
             ],
             explored_tint_strength: [
-                self.explored_tint[0].clamp(0.0, 1.0),
-                self.explored_tint[1].clamp(0.0, 1.0),
-                self.explored_tint[2].clamp(0.0, 1.0),
-                self.explored_brightness.clamp(0.0, 1.0),
+                unit(self.explored_tint[0], 0.55),
+                unit(self.explored_tint[1], 0.65),
+                unit(self.explored_tint[2], 0.85),
+                unit(self.explored_brightness, 0.34),
             ],
             grid_origin_inv_size,
-            flags_pad: [
-                has_grid,
-                self.explored_desaturation.clamp(0.0, 1.0),
-                0.0,
-                0.0,
-            ],
+            flags_pad: [has_grid, unit(self.explored_desaturation, 0.60), 0.0, 0.0],
         }
     }
 }
@@ -865,25 +984,44 @@ fn ray_segment_hit_distance_f64(
 }
 
 fn point_in_triangle_f64(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    if !p[0].is_finite()
+        || !p[1].is_finite()
+        || !a[0].is_finite()
+        || !a[1].is_finite()
+        || !b[0].is_finite()
+        || !b[1].is_finite()
+        || !c[0].is_finite()
+        || !c[1].is_finite()
+    {
+        return false;
+    }
     let cross = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| -> f64 {
         (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])
     };
+    let area2 = cross(a, b, c);
+    if !area2.is_finite() || area2.abs() <= 1e-12 {
+        return false;
+    }
     let d1 = cross(p, a, b);
     let d2 = cross(p, b, c);
     let d3 = cross(p, c, a);
+    if !d1.is_finite() || !d2.is_finite() || !d3.is_finite() {
+        return false;
+    }
     let has_neg = (d1 < -1e-7) || (d2 < -1e-7) || (d3 < -1e-7);
     let has_pos = (d1 > 1e-7) || (d2 > 1e-7) || (d3 > 1e-7);
     !(has_neg && has_pos)
 }
 
-fn quantize_f32_i32(v: f32) -> i32 {
-    if !v.is_finite() {
-        return 0;
+#[inline]
+fn canon_f32_bits_vis(v: f32) -> u32 {
+    if v.is_nan() {
+        0x7fc0_0000
+    } else if v == 0.0 {
+        0
+    } else {
+        v.to_bits()
     }
-    let scaled = (f64::from(v) * 1024.0).round();
-    #[allow(clippy::cast_possible_truncation)]
-    let q = scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-    q
 }
 
 #[cfg(test)]

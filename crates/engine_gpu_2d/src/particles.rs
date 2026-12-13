@@ -219,9 +219,13 @@ impl ParticlePool2d {
             let rot = self.next_unit_f32() * std::f32::consts::TAU;
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
+            let px = finite_or_2d(ox + jx, ox);
+            let py = finite_or_2d(oy + jy, oy);
+            let svx = finite_or_2d(vx, bvx);
+            let svy = finite_or_2d(vy, bvy);
             self.particles.push(Particle2d {
-                pos_px: [ox + jx, oy + jy],
-                vel_px: [vx, vy],
+                pos_px: [px, py],
+                vel_px: [svx, svy],
                 rotation_rad: rot,
                 age_ticks: 0,
                 max_ticks: min_life.saturating_add(extra),
@@ -271,13 +275,28 @@ impl ParticlePool2d {
                 *h = h.wrapping_mul(0x0100_0000_01b3);
             }
         };
+        let canon = |v: f32| -> u32 {
+            if v.is_nan() {
+                0x7fc0_0000
+            } else if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            }
+        };
         mix(&mut h, &self.rng_state.to_le_bytes());
+        mix(&mut h, &self.max_particles.to_le_bytes());
+        mix(&mut h, &self.next_id.to_le_bytes());
         mix(&mut h, &self.active_count().to_le_bytes());
         for p in &self.particles {
             mix(&mut h, &p.id.to_le_bytes());
             mix(&mut h, &p.age_ticks.to_le_bytes());
-            mix(&mut h, &p.pos_px[0].to_bits().to_le_bytes());
-            mix(&mut h, &p.pos_px[1].to_bits().to_le_bytes());
+            mix(&mut h, &p.max_ticks.to_le_bytes());
+            mix(&mut h, &canon(p.pos_px[0]).to_le_bytes());
+            mix(&mut h, &canon(p.pos_px[1]).to_le_bytes());
+            mix(&mut h, &canon(p.vel_px[0]).to_le_bytes());
+            mix(&mut h, &canon(p.vel_px[1]).to_le_bytes());
+            mix(&mut h, &canon(p.rotation_rad).to_le_bytes());
         }
         h
     }
@@ -289,13 +308,24 @@ impl ParticlePool2d {
         base_id: u64,
         out: &mut Vec<Sprite2d>,
     ) -> u32 {
-        let s0 = self.config.size_start_end_px[0].max(0.5);
-        let s1 = self.config.size_start_end_px[1].max(0.5);
-        let c0 = self.config.color_start;
-        let c1 = self.config.color_end;
+        let s0 = finite_clamp_2d(self.config.size_start_end_px[0], 0.5, 4096.0, 4.0);
+        let s1 = finite_clamp_2d(self.config.size_start_end_px[1], 0.5, 4096.0, 2.0);
+        let clean_c = |c: [f32; 4]| {
+            [
+                finite_clamp_2d(c[0], 0.0, 16.0, 1.0),
+                finite_clamp_2d(c[1], 0.0, 16.0, 1.0),
+                finite_clamp_2d(c[2], 0.0, 16.0, 1.0),
+                finite_clamp_2d(c[3], 0.0, 1.0, 1.0),
+            ]
+        };
+        let c0 = clean_c(self.config.color_start);
+        let c1 = clean_c(self.config.color_end);
         let mut emitted = 0u32;
 
         for p in &self.particles {
+            if !p.pos_px[0].is_finite() || !p.pos_px[1].is_finite() {
+                continue;
+            }
             #[allow(clippy::cast_precision_loss)]
             let t = (p.age_ticks as f32 / p.max_ticks.max(1) as f32).clamp(0.0, 1.0);
             let sz = s0 + (s1 - s0) * t;
@@ -311,7 +341,7 @@ impl ParticlePool2d {
                 [sz, sz],
             );
             sp.tint = tint;
-            sp.rotation_rad = p.rotation_rad;
+            sp.rotation_rad = finite_or_2d(p.rotation_rad, 0.0);
             sp.layer = self.config.layer;
             sp.blend = self.config.blend;
             sp.sort_y = p.pos_px[1];

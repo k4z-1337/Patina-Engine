@@ -977,7 +977,8 @@ impl CompositeUpscaler2d {
             ],
         })?;
         let clear = composite_clear_color_2d(layout.bar_rgba8, srgb_output);
-        let scissor = layout.scissor_rect_px;
+        let (dst_w, dst_h) = gpu.texture_dimensions(dst_tex)?;
+        let scissor = clip_composite_scissor_2d(layout.scissor_rect_px, dst_w, dst_h);
         let mut enc = gpu.create_encoder("composite_upscale_2d");
         let pass_res = enc.render_pass(
             gpu,
@@ -1040,7 +1041,8 @@ impl CompositeUpscaler2d {
             ],
         })?;
         let clear = composite_clear_color_2d(layout.bar_rgba8, srgb_output);
-        let scissor = layout.scissor_rect_px;
+        let (surf_w, surf_h) = frame.dimensions();
+        let scissor = clip_composite_scissor_2d(layout.scissor_rect_px, surf_w, surf_h);
         let mut enc = gpu.create_encoder("composite_upscale_2d_surface");
         let pass_res = enc.render_pass(
             gpu,
@@ -1079,6 +1081,22 @@ impl CompositeUpscaler2d {
         gpu.destroy_buffer(self.ubo)?;
         Ok(())
     }
+}
+
+fn clip_composite_scissor_2d(
+    scissor: Option<[u32; 4]>,
+    target_w: u32,
+    target_h: u32,
+) -> Option<[u32; 4]> {
+    let [sx, sy, sw, sh] = scissor?;
+    if sx >= target_w || sy >= target_h || sw == 0 || sh == 0 {
+        return None;
+    }
+    let x_end = sx.saturating_add(sw).min(target_w);
+    let y_end = sy.saturating_add(sh).min(target_h);
+    let cw = x_end.saturating_sub(sx);
+    let ch = y_end.saturating_sub(sy);
+    (cw > 0 && ch > 0).then_some([sx, sy, cw, ch])
 }
 
 /// Pure-Rust CPU reference oracle for [`CompositeUpscaler2d`], mirroring both the exact integer

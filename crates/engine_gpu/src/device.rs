@@ -1656,6 +1656,12 @@ impl GpuDevice {
         Ok(())
     }
 
+    /// Queries the `(width, height)` pixel dimensions of a live [`TextureHandle`].
+    pub fn texture_dimensions(&self, handle: TextureHandle) -> Result<(u32, u32), GpuError> {
+        let entry = self.textures.get(handle.index(), handle.generation())?;
+        Ok((entry.desc.width, entry.desc.height))
+    }
+
     /// Creates a GPU sampler.
     pub fn create_sampler(&mut self, desc: &SamplerDesc) -> Result<SamplerHandle, GpuError> {
         let raw = self.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -3324,6 +3330,14 @@ pub struct SurfaceFrame {
     view: wgpu::TextureView,
 }
 
+impl SurfaceFrame {
+    /// Physical pixel `(width, height)` of this acquired swapchain texture.
+    #[must_use]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.texture.texture.width(), self.texture.texture.height())
+    }
+}
+
 impl SurfaceContext {
     #[allow(dead_code)]
     fn new(
@@ -3539,12 +3553,16 @@ impl FrameEncoder {
             });
         }
 
+        let mut pass_extent: Option<(u32, u32, u32)> = None;
         let mut color_attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> =
             Vec::with_capacity(desc.color_attachments.len());
         for attachment in &desc.color_attachments {
             let resolve_view = |target: ColorTarget,
                                 field: &'static str|
-             -> Result<&wgpu::TextureView, GpuError> {
+             -> Result<
+                (&wgpu::TextureView, u32, u32, u32, wgpu::TextureFormat),
+                GpuError,
+            > {
                 match target {
                     ColorTarget::Texture(tex) => {
                         let entry = gpu.textures.get(tex.index(), tex.generation())?;
@@ -3557,7 +3575,13 @@ impl FrameEncoder {
                                 ),
                             });
                         }
-                        Ok(&entry.view)
+                        Ok((
+                            &entry.view,
+                            entry.desc.width,
+                            entry.desc.height,
+                            entry.desc.sample_count,
+                            entry.desc.format.to_wgpu(),
+                        ))
                     }
                     ColorTarget::Surface => {
                         let frame = surface.ok_or_else(|| GpuError::InvalidDescriptor {
@@ -3566,13 +3590,55 @@ impl FrameEncoder {
                                 "ColorTarget::Surface requested but no SurfaceFrame was supplied"
                                     .to_owned(),
                         })?;
-                        Ok(&frame.view)
+                        Ok((
+                            &frame.view,
+                            frame.texture.texture.width(),
+                            frame.texture.texture.height(),
+                            frame.texture.texture.sample_count(),
+                            frame.texture.texture.format(),
+                        ))
                     }
                 }
             };
-            let view = resolve_view(attachment.target, "ColorAttachment.target")?;
+            let (view, tw, th, ts, tfmt) =
+                resolve_view(attachment.target, "ColorAttachment.target")?;
+            if let Some((pw, ph, ps)) = pass_extent {
+                if (tw, th) != (pw, ph) || ts != ps {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "ColorAttachment.target",
+                        detail: format!(
+                            "render pass `{}` color attachment ({tw}x{th}, {ts}x) mismatches pass extent ({pw}x{ph}, {ps}x)",
+                            desc.label
+                        ),
+                    });
+                }
+            } else {
+                pass_extent = Some((tw, th, ts));
+            }
             let resolve_target = match attachment.resolve_target {
-                Some(rt) => Some(resolve_view(rt, "ColorAttachment.resolve_target")?),
+                Some(rt) => {
+                    let (rview, rw, rh, rs, rfmt) =
+                        resolve_view(rt, "ColorAttachment.resolve_target")?;
+                    if ts <= 1 {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "ColorAttachment.resolve_target",
+                            detail: format!(
+                                "render pass `{}` specifies resolve_target on a non-multisampled ({ts}x) attachment",
+                                desc.label
+                            ),
+                        });
+                    }
+                    if rs != 1 || (rw, rh) != (tw, th) || rfmt != tfmt {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "ColorAttachment.resolve_target",
+                            detail: format!(
+                                "render pass `{}` resolve_target ({rw}x{rh}, {rs}x, {rfmt:?}) must be 1x matching ({tw}x{th}, {tfmt:?})",
+                                desc.label
+                            ),
+                        });
+                    }
+                    Some(rview)
+                }
                 None => None,
             };
             let load = match attachment.load {
@@ -3624,6 +3690,20 @@ impl FrameEncoder {
                     ),
                 });
             }
+            let (dw, dh, ds) = (entry.desc.width, entry.desc.height, entry.desc.sample_count);
+            if let Some((pw, ph, ps)) = pass_extent {
+                if (dw, dh) != (pw, ph) || ds != ps {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "DepthAttachment.texture",
+                        detail: format!(
+                            "render pass `{}` depth attachment `{}` ({dw}x{dh}, {ds}x) mismatches color attachment ({pw}x{ph}, {ps}x)",
+                            desc.label, entry.desc.label
+                        ),
+                    });
+                }
+            } else {
+                pass_extent = Some((dw, dh, ds));
+            }
             let depth_load = match depth.load {
                 LoadOp::Clear(v) => {
                     if !v.is_finite() || !(0.0..=1.0).contains(&v) {
@@ -3674,6 +3754,7 @@ impl FrameEncoder {
             None
         };
 
+        let (target_width, target_height, _) = pass_extent.unwrap_or((1, 1, 1));
         let slot = self.alloc_timestamp_slot(gpu, &desc.label);
         let timestamp_writes = slot.and_then(|(begin, end)| {
             gpu.timestamps
@@ -3693,8 +3774,18 @@ impl FrameEncoder {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let mut wrapper = RenderPassEncoder { gpu, pass };
-        record(&mut wrapper)
+        let mut wrapper = RenderPassEncoder {
+            gpu,
+            pass,
+            target_width,
+            target_height,
+            validation_error: None,
+        };
+        record(&mut wrapper)?;
+        if let Some(err) = wrapper.validation_error {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Copies a `u64` byte range between two buffers after checked bounds validation.
@@ -4025,6 +4116,9 @@ impl FrameEncoder {
 pub struct RenderPassEncoder<'a> {
     gpu: &'a GpuDevice,
     pass: wgpu::RenderPass<'a>,
+    target_width: u32,
+    target_height: u32,
+    validation_error: Option<GpuError>,
 }
 
 impl RenderPassEncoder<'_> {
@@ -4119,7 +4213,8 @@ impl RenderPassEncoder<'_> {
         Ok(())
     }
 
-    /// Sets the viewport rectangle.
+    /// Sets the viewport rectangle, recording a structured validation error if non-finite or
+    /// outside the render pass attachment bounds.
     pub fn set_viewport(
         &mut self,
         x: f32,
@@ -4129,12 +4224,55 @@ impl RenderPassEncoder<'_> {
         min_depth: f32,
         max_depth: f32,
     ) {
+        let valid = x.is_finite()
+            && y.is_finite()
+            && width.is_finite()
+            && height.is_finite()
+            && min_depth.is_finite()
+            && max_depth.is_finite()
+            && x >= 0.0
+            && y >= 0.0
+            && width > 0.0
+            && height > 0.0
+            && f64::from(x) + f64::from(width) <= f64::from(self.target_width) + 1e-3
+            && f64::from(y) + f64::from(height) <= f64::from(self.target_height) + 1e-3
+            && (0.0..=1.0).contains(&min_depth)
+            && (0.0..=1.0).contains(&max_depth);
+        if !valid {
+            self.validation_error
+                .get_or_insert_with(|| GpuError::InvalidDescriptor {
+                    field: "RenderPassEncoder::set_viewport",
+                    detail: format!(
+                        "invalid viewport ({x}, {y}, {width}x{height}, depth {min_depth}..{max_depth}) for {}x{} pass",
+                        self.target_width, self.target_height
+                    ),
+                });
+            return;
+        }
         self.pass
             .set_viewport(x, y, width, height, min_depth, max_depth);
     }
 
-    /// Sets the scissor clipping rectangle.
+    /// Sets the scissor clipping rectangle, recording a structured validation error if zero-sized
+    /// or outside the render pass attachment bounds.
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        let valid = width > 0
+            && height > 0
+            && x.checked_add(width)
+                .is_some_and(|ex| ex <= self.target_width)
+            && y.checked_add(height)
+                .is_some_and(|ey| ey <= self.target_height);
+        if !valid {
+            self.validation_error
+                .get_or_insert_with(|| GpuError::InvalidDescriptor {
+                    field: "RenderPassEncoder::set_scissor_rect",
+                    detail: format!(
+                        "invalid scissor rect [{x}, {y}, {width}, {height}] for {}x{} pass",
+                        self.target_width, self.target_height
+                    ),
+                });
+            return;
+        }
         self.pass.set_scissor_rect(x, y, width, height);
     }
 

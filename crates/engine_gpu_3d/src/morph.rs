@@ -8,7 +8,6 @@
 //! Updated vertex buffers can be streamed straight to the GPU without reallocating buffers via
 //! [`crate::Renderer3d::update_mesh_vertices`].
 
-use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{MeshData3d, Vertex3d};
@@ -150,22 +149,33 @@ impl MorphMesh3d {
         }
 
         let mut any_normal_or_tangent_delta = false;
+        let wd_of = |w: f32| f64::from(w);
+        let add_delta = |dst: &mut f32, delta: f32, w: f32| {
+            if dst.is_finite() && delta.is_finite() {
+                let next = f64::from(*dst) + f64::from(delta) * wd_of(w);
+                #[allow(clippy::cast_possible_truncation)]
+                let next_f = next.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+                if next_f.is_finite() {
+                    *dst = next_f;
+                }
+            }
+        };
         for &(k, w) in &active_targets {
             let target = &self.targets[k];
             for (vi, dp) in target.position_deltas.iter().enumerate() {
                 if let Some(v) = out_vertices.get_mut(vi) {
-                    v.position[0] += dp[0] * w;
-                    v.position[1] += dp[1] * w;
-                    v.position[2] += dp[2] * w;
+                    add_delta(&mut v.position[0], dp[0], w);
+                    add_delta(&mut v.position[1], dp[1], w);
+                    add_delta(&mut v.position[2], dp[2], w);
                 }
             }
             if !target.normal_deltas.is_empty() {
                 any_normal_or_tangent_delta = true;
                 for (vi, dn) in target.normal_deltas.iter().enumerate() {
                     if let Some(v) = out_vertices.get_mut(vi) {
-                        v.normal[0] += dn[0] * w;
-                        v.normal[1] += dn[1] * w;
-                        v.normal[2] += dn[2] * w;
+                        add_delta(&mut v.normal[0], dn[0], w);
+                        add_delta(&mut v.normal[1], dn[1], w);
+                        add_delta(&mut v.normal[2], dn[2], w);
                     }
                 }
             }
@@ -173,27 +183,65 @@ impl MorphMesh3d {
                 any_normal_or_tangent_delta = true;
                 for (vi, dt) in target.tangent_deltas.iter().enumerate() {
                     if let Some(v) = out_vertices.get_mut(vi) {
-                        v.tangent[0] += dt[0] * w;
-                        v.tangent[1] += dt[1] * w;
-                        v.tangent[2] += dt[2] * w;
+                        add_delta(&mut v.tangent[0], dt[0], w);
+                        add_delta(&mut v.tangent[1], dt[1], w);
+                        add_delta(&mut v.tangent[2], dt[2], w);
                     }
                 }
             }
         }
 
         if any_normal_or_tangent_delta {
+            let norm_f64 = |v: [f32; 3], fallback: glam::DVec3| -> glam::DVec3 {
+                if !v.iter().all(|c| c.is_finite()) {
+                    return fallback;
+                }
+                let dv = glam::DVec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+                let len = dv.length();
+                if len.is_finite() && len > 1e-12 {
+                    dv / len
+                } else {
+                    fallback
+                }
+            };
             for (v, base) in out_vertices.iter_mut().zip(self.base_mesh.vertices.iter()) {
-                let base_n = Vec3::from_array(base.normal).normalize_or(Vec3::Y);
-                let n = Vec3::from_array(v.normal).normalize_or(base_n);
-                let raw_t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
-                let ortho_t = (raw_t - n * n.dot(raw_t))
-                    .try_normalize()
-                    .unwrap_or_else(|| {
-                        let helper = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
-                        helper.cross(n).normalize_or(Vec3::X)
-                    });
+                let base_n = norm_f64(base.normal, glam::DVec3::Y);
+                let n_d = norm_f64(v.normal, base_n);
+                let raw_t_d = if v.tangent[0].is_finite()
+                    && v.tangent[1].is_finite()
+                    && v.tangent[2].is_finite()
+                {
+                    glam::DVec3::new(
+                        f64::from(v.tangent[0]),
+                        f64::from(v.tangent[1]),
+                        f64::from(v.tangent[2]),
+                    )
+                } else {
+                    glam::DVec3::ZERO
+                };
+                let proj_t = raw_t_d - n_d * n_d.dot(raw_t_d);
+                let proj_len = proj_t.length();
+                let ortho_d = if proj_len.is_finite() && proj_len > 1e-9 {
+                    proj_t / proj_len
+                } else {
+                    let helper = if n_d.y.abs() < 0.99 {
+                        glam::DVec3::Y
+                    } else {
+                        glam::DVec3::X
+                    };
+                    let c = helper.cross(n_d);
+                    let cl = c.length();
+                    if cl > 1e-12 { c / cl } else { glam::DVec3::X }
+                };
+                let n = n_d.as_vec3();
+                let ortho_t = ortho_d.as_vec3();
+                let sign = if base.tangent[3].is_finite() && base.tangent[3] < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
                 v.normal = n.to_array();
-                v.tangent = [ortho_t.x, ortho_t.y, ortho_t.z, base.tangent[3]];
+                v.tangent = [ortho_t.x, ortho_t.y, ortho_t.z, sign];
             }
         }
     }
@@ -361,6 +409,7 @@ impl MorphClip3d {
 mod tests {
     use super::*;
     use crate::geometry::generate_box;
+    use glam::Vec3;
 
     #[test]
     fn morph_mesh_blends_positions_reorthogonalizes_tbn_and_preserves_skin_and_uvs() {

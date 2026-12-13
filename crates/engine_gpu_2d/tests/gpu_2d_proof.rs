@@ -11329,3 +11329,322 @@ fn live_2d_adr0009_camera_rig_sub_texel_composite_gpu_cpu_parity() {
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+fn zoom_vignette_helpers_preserve_on_screen_ramp_width_and_tile_surface_filter_parity() {
+    use engine_gpu_2d::{
+        ScalingMode2d, TileSurfaceFilter, ViewportConfig2d, ViewportLayout2d, vignette_alpha_2d,
+        vignette_width_for_zoom_2d,
+    };
+
+    assert_eq!(vignette_width_for_zoom_2d(40.0, 3, 3), 40.0);
+    assert_eq!(vignette_width_for_zoom_2d(40.0, 3, 4), 30.0);
+    assert_eq!(vignette_width_for_zoom_2d(0.5, 3, 4), 1.0);
+    assert_eq!(vignette_width_for_zoom_2d(f32::NAN, 3, 4), 1.0);
+    assert_eq!(vignette_alpha_2d(f32::NAN, 40.0, 5.0), 0.0);
+
+    let cfg = ViewportConfig2d {
+        internal_size_px: [640, 360],
+        scaling_mode: ScalingMode2d::Expand,
+        min_view_size_px: Some([568, 320]),
+        max_view_size_px: Some([880, 400]),
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let (opacity, width) = (42.0 / 255.0, 40.0);
+    for (w, h) in [(1600_u32, 900_u32), (1920, 1080), (2560, 1440)] {
+        let base = ViewportLayout2d::compute(&cfg, [w, h]);
+        let zoomed = base.zoomed(1);
+        let zoomed_w = vignette_width_for_zoom_2d(width, base.scale, zoomed.scale);
+        // Physical ramp end in screen pixels (`width * S` vs `zoomed_w * S'`) matches within 1 zoomed scale!
+        let end_base_px = width * (base.scale as f32);
+        let end_zoomed_px = zoomed_w * (zoomed.scale as f32);
+        assert!(
+            (end_base_px - end_zoomed_px).abs() <= zoomed.scale as f32,
+            "{w}x{h}: vignette on-screen width drifted under zoom ({end_base_px} vs {end_zoomed_px})"
+        );
+        assert!((vignette_alpha_2d(opacity, width, 0.0) - opacity).abs() < 1e-6);
+        assert_eq!(vignette_alpha_2d(opacity, width, width), 0.0);
+    }
+
+    let all_filter = TileSurfaceFilter::default();
+    assert!(all_filter.matches("ground", 7));
+    let specific = TileSurfaceFilter {
+        layer: "water".to_owned(),
+        tile_id: 12,
+    };
+    assert!(specific.matches("water", 12));
+    assert!(!specific.matches("ground", 12));
+    assert!(!specific.matches("water", 13));
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_authored_engine_material_post_and_surface_gpu_cpu_parity() {
+    use std::collections::BTreeMap;
+
+    use engine_gpu::{TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        MaterialBlend2d, MaterialDef, MaterialImage2d, MaterialInstance2d, MaterialLibrary2d,
+        MaterialParameter2d, MaterialStage2d, MaterialTextureDef2d, MaterialUniformDef2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut lib = MaterialLibrary2d::new(&mut gpu).unwrap();
+
+    // 1. Authored `Stage::PostFog` material with `Parameter::{Float, Vec4}`, `@group(1)` auxiliary
+    //    `tex_mask(p)` lookup, `vertex_hook: true` horizontal flip, and `Blend::Replace`!
+    let post_def = MaterialDef {
+        id: "tint_mask_flip".to_owned(),
+        shader: "materials/tint_mask_flip.wgsl".to_owned(),
+        stage: MaterialStage2d::PostFog,
+        blend: MaterialBlend2d::Replace,
+        vertex_hook: true,
+        uniforms: vec![
+            MaterialUniformDef2d {
+                name: "strength".to_owned(),
+                default: MaterialParameter2d::Float(0.25),
+            },
+            MaterialUniformDef2d {
+                name: "tint".to_owned(),
+                default: MaterialParameter2d::Vec4([0.2, 0.4, 0.8, 1.0]),
+            },
+        ],
+        textures: vec![MaterialTextureDef2d {
+            name: "mask".to_owned(),
+            path: "textures/mask.png".to_owned(),
+        }],
+    };
+    let post_wgsl = r#"
+fn material_vertex(uv: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(1.0 - uv.x, uv.y);
+}
+fn material_fragment(pixel: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
+    let m = tex_mask(pixel).r;
+    let w = clamp(param_strength() * m, 0.0, 1.0);
+    return vec4<f32>(mix(base.rgb, param_tint().rgb, w), base.a);
+}
+"#;
+    // 4x4 mask: top two rows `255` (1.0), bottom two rows `0` (0.0).
+    let mut mask_rgba = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4_u32 {
+        let v = if y < 2 { 255_u8 } else { 0_u8 };
+        for _ in 0..4_u32 {
+            mask_rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let rev1 = lib
+        .register(
+            &mut gpu,
+            post_def.clone(),
+            post_wgsl,
+            &[MaterialImage2d::new(4, 4, mask_rgba)],
+        )
+        .unwrap();
+    assert_eq!(rev1, 1);
+    assert!(lib.ready("tint_mask_flip"));
+
+    // Verify failed hot-reload edit rolls back cleanly and keeps `rev1` live!
+    let stats_before_bad = gpu.resource_stats();
+    assert!(
+        lib.register(
+            &mut gpu,
+            post_def.clone(),
+            "fn broken_syntax( -> vec4<f32> {}",
+            &[MaterialImage2d::new(4, 4, vec![255; 64])],
+        )
+        .is_err()
+    );
+    assert_eq!(gpu.resource_stats(), stats_before_bad);
+    assert!(lib.ready("tint_mask_flip"));
+
+    // Target 4x4 scene: left half (`x < 2`) pure RED `[200, 20, 40, 255]`, right half (`x >= 2`) pure GREEN `[40, 200, 60, 255]`.
+    let target_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "mat2d_post_target".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_DST
+                | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let mut src_4x4 = Vec::with_capacity(4 * 4 * 4);
+    for _y in 0..4_u32 {
+        for x in 0..4_u32 {
+            if x < 2 {
+                src_4x4.extend_from_slice(&[200, 20, 40, 255]);
+            } else {
+                src_4x4.extend_from_slice(&[40, 200, 60, 255]);
+            }
+        }
+    }
+    gpu.write_texture_2d(target_tex, &src_4x4).unwrap();
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("strength".to_owned(), MaterialParameter2d::Float(0.5));
+    overrides.insert(
+        "tint".to_owned(),
+        MaterialParameter2d::Vec4([0.0, 0.0, 1.0, 1.0]),
+    );
+    let inst = MaterialInstance2d {
+        material: "tint_mask_flip".to_owned(),
+        overrides: overrides.clone(),
+    };
+    assert_eq!(
+        inst.parameters(&post_def).unwrap(),
+        [[0.5, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]]
+    );
+
+    let applied_stage = lib
+        .apply_post_material(&mut gpu, "tint_mask_flip", &overrides, target_tex, None)
+        .unwrap();
+    assert_eq!(applied_stage, MaterialStage2d::PostFog);
+    let post_rgba = gpu.readback_rgba8(target_tex).unwrap();
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * 4 + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    // Because `material_vertex` flipped `uv.x -> 1 - uv.x`:
+    // - Output `(x=0, y=0)` reads source `(x=3, y=0)` GREEN `[40, 200, 60]`, and `mask(x=3, y=0) = 1.0`,
+    //   blended 50% toward BLUE `[0, 0, 255]` -> `[20, 100, 158, 255]`!
+    // - Output `(x=3, y=3)` reads source `(x=0, y=3)` RED `[200, 20, 40]`, and `mask(x=3, y=3) = 0.0`
+    //   -> untouched `[200, 20, 40, 255]`!
+    let tl = px(&post_rgba, 0, 0);
+    assert!(
+        tl[0].abs_diff(20) <= 1 && tl[1].abs_diff(100) <= 1 && tl[2].abs_diff(158) <= 1,
+        "Stage::PostFog flipped+masked top-left pixel mismatch: got {tl:?}"
+    );
+    let br = px(&post_rgba, 3, 3);
+    assert_eq!(
+        br,
+        [200, 20, 40, 255],
+        "Stage::PostFog unmasked bottom-right pixel must reflect flipped source RED: got {br:?}"
+    );
+
+    // 2. Authored `Stage::Surface` material shading an indexed sprite frame (`palette_row = 1`) into
+    //    sub-rectangle `[2, 2, 4, 4]` of an `8x8` surface atlas cache texture with `Blend::Alpha`!
+    let surf_def = MaterialDef {
+        id: "hit_flash_surface".to_owned(),
+        shader: "materials/hit_flash_surface.wgsl".to_owned(),
+        stage: MaterialStage2d::Surface,
+        blend: MaterialBlend2d::Alpha,
+        vertex_hook: false,
+        uniforms: vec![MaterialUniformDef2d {
+            name: "flash_rgba".to_owned(),
+            default: MaterialParameter2d::Vec4([1.0, 1.0, 1.0, 0.5]),
+        }],
+        textures: Vec::new(),
+    };
+    let surf_wgsl = r#"
+fn material_fragment(_pixel: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
+    let f = param_flash_rgba();
+    return vec4<f32>(f.rgb, f.a * base.a);
+}
+"#;
+    lib.register(&mut gpu, surf_def, surf_wgsl, &[]).unwrap();
+
+    // Source 4x4 index texture stored in `R`-channel of RGBA8 (`slot = 1` everywhere):
+    let idx_src = gpu
+        .create_texture(&TextureDesc {
+            label: "mat2d_surf_src".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(idx_src, &[1_u8, 0, 0, 255].repeat(16))
+        .unwrap();
+
+    // 2-column x 2-row palette texture: row 0 slot 1 = RED, row 1 slot 1 = GOLD `[240, 180, 40, 255]`.
+    let pal_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "mat2d_surf_pal".to_owned(),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(
+        pal_tex,
+        &[
+            0, 0, 0, 0, 255, 0, 0, 255, // row 0
+            0, 0, 0, 0, 240, 180, 40, 255, // row 1 (slot 1 = GOLD)
+        ],
+    )
+    .unwrap();
+
+    let surf_atlas = gpu
+        .create_texture(&TextureDesc {
+            label: "mat2d_surf_atlas_8x8".to_owned(),
+            width: 8,
+            height: 8,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::COPY_DST
+                | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(surf_atlas, &[0_u8; 8 * 8 * 4])
+        .unwrap();
+
+    lib.shade_surface_frame(
+        &mut gpu,
+        "hit_flash_surface",
+        &BTreeMap::new(),
+        idx_src,
+        Some(pal_tex),
+        Some(1),
+        [0, 0, 4, 4],
+        [2, 2],
+        surf_atlas,
+    )
+    .unwrap();
+    let atlas_rgba = gpu.readback_rgba8(surf_atlas).unwrap();
+    let apx = |x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * 8 + x) * 4).unwrap();
+        [
+            atlas_rgba[i],
+            atlas_rgba[i + 1],
+            atlas_rgba[i + 2],
+            atlas_rgba[i + 3],
+        ]
+    };
+    // Outside `[2..6, 2..6]` stays `[0, 0, 0, 0]`; inside `[2..6, 2..6]` blends 50% white over row-1 GOLD `[240, 180, 40]` -> `[248, 218, 148, 255]`!
+    assert_eq!(apx(0, 0), [0, 0, 0, 0]);
+    assert_eq!(apx(7, 7), [0, 0, 0, 0]);
+    let mid_s = apx(3, 3);
+    assert!(
+        mid_s[0].abs_diff(248) <= 1
+            && mid_s[1].abs_diff(218) <= 1
+            && mid_s[2].abs_diff(148) <= 1
+            && mid_s[3] == 255,
+        "Stage::Surface palette-row=1 Alpha-blend mismatch: got {mid_s:?}"
+    );
+
+    assert!(lib.state_digest_u64() != 0);
+    assert!(lib.unregister(&mut gpu, "tint_mask_flip"));
+    lib.destroy(&mut gpu).unwrap();
+    gpu.destroy_texture(surf_atlas).unwrap();
+    gpu.destroy_texture(pal_tex).unwrap();
+    gpu.destroy_texture(idx_src).unwrap();
+    gpu.destroy_texture(target_tex).unwrap();
+
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}

@@ -13,12 +13,13 @@ workspace = true
 
 [features]
 default = []
-naga-validate = ["engine_gpu/naga-validate"]
+naga-validate = ["engine_gpu/naga-validate", "engine_material/compiler"]
 
 [dependencies]
 # Notice: NO direct `wgpu` dependency — proves `engine_gpu` confines wgpu completely.
 engine_camera.workspace = true
 engine_gpu.workspace = true
+engine_material.workspace = true
 bytemuck.workspace = true
 flate2 = "1"
 glam.workspace = true

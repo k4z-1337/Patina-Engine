@@ -348,15 +348,30 @@ impl BlastPush3d {
     /// explosive charge of `amount_j` Joules (`0.0` out of range, massless, or non-finite).
     #[must_use]
     pub fn speed_mps(&self, amount_j: f64, distance_m: f64, mass_kg: f64) -> f64 {
-        let radius = f64::from(self.radius_m);
-        let falloff = 1.0 - distance_m / radius;
-        if !(falloff > 0.0 && mass_kg > 0.0 && amount_j > 0.0 && radius > 0.0) {
+        if !self.radius_m.is_finite()
+            || !self.fraction.is_finite()
+            || !self.max_speed_mps.is_finite()
+            || !amount_j.is_finite()
+            || !distance_m.is_finite()
+            || !mass_kg.is_finite()
+        {
             return 0.0;
         }
-        let energy = f64::from(self.fraction) * amount_j * falloff;
+        let radius = f64::from(self.radius_m);
+        let frac = f64::from(self.fraction);
+        let max_spd = f64::from(self.max_speed_mps);
+        if radius <= 0.0 || frac <= 0.0 || max_spd <= 0.0 || amount_j <= 0.0 || mass_kg <= 0.0 {
+            return 0.0;
+        }
+        let clamped_dist = distance_m.max(0.0);
+        let falloff = 1.0 - clamped_dist / radius;
+        if !(falloff > 0.0 && falloff.is_finite()) {
+            return 0.0;
+        }
+        let energy = frac * amount_j * falloff;
         let speed = (2.0 * energy / mass_kg).sqrt();
         if speed.is_finite() {
-            speed.min(f64::from(self.max_speed_mps))
+            speed.min(max_spd)
         } else {
             0.0
         }
@@ -923,8 +938,16 @@ impl DebrisBatchPool3d {
             return report;
         }
 
-        let lod0_dist_sq = budget.lod0_max_distance.max(0.5).powi(2);
-        let cos_dist_sq = budget.cosmetic_cull_distance.max(1.0).powi(2);
+        let clean_dist = |d: f32, lo: f32| -> f32 {
+            let v = if d.is_finite() { d.max(lo) } else { lo };
+            let sq = f64::from(v) * f64::from(v);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                sq.min(f64::from(f32::MAX)) as f32
+            }
+        };
+        let lod0_dist_sq = clean_dist(budget.lod0_max_distance, 0.5);
+        let cos_dist_sq = clean_dist(budget.cosmetic_cull_distance, 1.0);
         let hard_cap = self
             .capacity
             .min(usize::try_from(MAX_DEBRIS_CHUNKS_3D).unwrap_or(2_048));
@@ -1325,9 +1348,16 @@ impl DebrisBatchPool3d {
 #[must_use]
 pub fn generate_fractured_chunk_lod0(half_extents: [f32; 3]) -> MeshData3d {
     // 14-vertex beveled octahedron-box hybrid (24 crisp faceted triangles -> authentic rubble silhouette)
-    let hx = half_extents[0].max(0.05);
-    let hy = half_extents[1].max(0.05);
-    let hz = half_extents[2].max(0.05);
+    let clean_ext = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.05, 1.0e4)
+        } else {
+            0.5
+        }
+    };
+    let hx = clean_ext(half_extents[0]);
+    let hy = clean_ext(half_extents[1]);
+    let hz = clean_ext(half_extents[2]);
     let c = 0.72;
     let pts: [[f32; 3]; 14] = [
         [0.0, hy, 0.0],              // 0 top apex
@@ -1409,10 +1439,17 @@ pub fn generate_fractured_chunk_lod0(half_extents: [f32; 3]) -> MeshData3d {
 /// Generates a compact low-poly chunk box (`LOD1`, 12 triangles) for distant debris & cosmetic shards.
 #[must_use]
 pub fn generate_fractured_chunk_lod1(half_extents: [f32; 3]) -> MeshData3d {
+    let clean_ext = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.05, 1.0e4)
+        } else {
+            0.5
+        }
+    };
     generate_box([
-        half_extents[0].max(0.05),
-        half_extents[1].max(0.05),
-        half_extents[2].max(0.05),
+        clean_ext(half_extents[0]),
+        clean_ext(half_extents[1]),
+        clean_ext(half_extents[2]),
     ])
 }
 

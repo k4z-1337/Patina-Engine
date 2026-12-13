@@ -141,17 +141,44 @@ pub fn cube_face_cameras_3d(
         ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),   // 4: +Z
         ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),  // 5: -Z
     ];
+    let clean_orig = [
+        if origin_world[0].is_finite() {
+            origin_world[0]
+        } else {
+            0.0
+        },
+        if origin_world[1].is_finite() {
+            origin_world[1]
+        } else {
+            0.0
+        },
+        if origin_world[2].is_finite() {
+            origin_world[2]
+        } else {
+            0.0
+        },
+    ];
+    let safe_near = if near.is_finite() {
+        near.clamp(0.05, 1.0e4)
+    } else {
+        0.1
+    };
+    let safe_far = if far.is_finite() {
+        far.clamp(safe_near + 1.0, 1.0e6)
+    } else {
+        safe_near + 100.0
+    };
     let cameras = dirs_ups.map(|(dir, up)| Camera3d {
-        position_world: origin_world,
+        position_world: clean_orig,
         target_world: [
-            origin_world[0] + dir[0],
-            origin_world[1] + dir[1],
-            origin_world[2] + dir[2],
+            clean_orig[0] + dir[0],
+            clean_orig[1] + dir[1],
+            clean_orig[2] + dir[2],
         ],
         up,
         fov_y_radians,
-        near: near.max(0.05),
-        far: far.max(near.max(0.05) + 1.0),
+        near: safe_near,
+        far: safe_far,
     });
     (cameras, uv_scale)
 }
@@ -629,12 +656,35 @@ impl ShIrradianceL2 {
         sun_color: [f32; 3],
         sun_scatter_strength: f32,
     ) -> Self {
-        let z_col = Vec3::from_array(zenith);
-        let h_col = Vec3::from_array(horizon);
-        let g_col = Vec3::from_array(ground);
-        let s_dir = Vec3::from_array(sun_dir).normalize_or(Vec3::Y);
-        let s_col = Vec3::from_array(sun_color);
-        let s_str = sun_scatter_strength.max(0.0);
+        let clean3 = |c: [f32; 3]| {
+            Vec3::new(
+                if c[0].is_finite() {
+                    c[0].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[1].is_finite() {
+                    c[1].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[2].is_finite() {
+                    c[2].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+            )
+        };
+        let z_col = clean3(zenith);
+        let h_col = clean3(horizon);
+        let g_col = clean3(ground);
+        let s_dir = normalize_vec3_f64_or_ibl(Vec3::from_array(sun_dir), Vec3::Y);
+        let s_col = clean3(sun_color);
+        let s_str = if sun_scatter_strength.is_finite() {
+            sun_scatter_strength.clamp(0.0, 1.0e4)
+        } else {
+            0.0
+        };
 
         Self::project(|dir| {
             let up_t = dir.y.clamp(0.0, 1.0);
@@ -689,7 +739,7 @@ impl ShIrradianceL2 {
     /// Evaluates pre-convolved diffuse irradiance `E(n) / pi` in linear RGB (matches WGSL identically).
     #[must_use]
     pub fn evaluate(&self, normal: Vec3) -> Vec3 {
-        let n = normal.normalize_or(Vec3::Y);
+        let n = normalize_vec3_f64_or_ibl(normal, Vec3::Y);
         let c = |i: usize| Vec3::new(self.coeffs[i][0], self.coeffs[i][1], self.coeffs[i][2]);
         let res = c(0)
             + c(1) * n.y
@@ -704,13 +754,28 @@ impl ShIrradianceL2 {
     }
 }
 
+#[inline]
+fn normalize_vec3_f64_or_ibl(v: Vec3, fallback: Vec3) -> Vec3 {
+    if !v.is_finite() {
+        return fallback;
+    }
+    let dv = glam::DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+    let len = dv.length();
+    if !len.is_finite() || len <= 1e-12 {
+        return fallback;
+    }
+    let dn = dv / len;
+    #[allow(clippy::cast_possible_truncation)]
+    Vec3::new(dn.x as f32, dn.y as f32, dn.z as f32)
+}
+
 /// Encodes a unit 3D direction (`Y`-up) into `[0, 1]²` octahedral UV coordinates.
 ///
 /// The upper hemisphere (`dir.y >= 0`) maps seamlessly into the central diamond so the sky zenith
 /// has no pole pinch or seam; matches WGSL `oct_encode_env` identically.
 #[must_use]
 pub fn oct_encode_dir(dir: Vec3) -> [f32; 2] {
-    let n = dir.normalize_or(Vec3::Y);
+    let n = normalize_vec3_f64_or_ibl(dir, Vec3::Y);
     let denom = (n.x.abs() + n.y.abs() + n.z.abs()).max(1e-6);
     let mut p = Vec2::new(n.x / denom, n.z / denom);
     if n.y < 0.0 {
@@ -724,6 +789,9 @@ pub fn oct_encode_dir(dir: Vec3) -> [f32; 2] {
 /// Decodes `[0, 1]²` octahedral UV coordinates back to a unit 3D direction (`Y`-up).
 #[must_use]
 pub fn oct_decode_dir(uv: [f32; 2]) -> Vec3 {
+    if !uv[0].is_finite() || !uv[1].is_finite() {
+        return Vec3::Y;
+    }
     let fx = uv[0] * 2.0 - 1.0;
     let fz = uv[1] * 2.0 - 1.0;
     let y = 1.0 - fx.abs() - fz.abs();
@@ -734,7 +802,7 @@ pub fn oct_decode_dir(uv: [f32; 2]) -> Vec3 {
     } else {
         (fx, fz)
     };
-    Vec3::new(x, y, z).normalize_or(Vec3::Y)
+    normalize_vec3_f64_or_ibl(Vec3::new(x, y, z), Vec3::Y)
 }
 
 #[inline]
@@ -766,6 +834,9 @@ pub fn encode_hdr_reinhard_u8(linear_hdr: f32) -> u8 {
 #[inline]
 #[must_use]
 pub fn decode_hdr_reinhard_f32(encoded_01: f32) -> f32 {
+    if !encoded_01.is_finite() {
+        return 0.0;
+    }
     let c = encoded_01.clamp(0.0, 0.98);
     c / (1.0 - c).max(0.02)
 }

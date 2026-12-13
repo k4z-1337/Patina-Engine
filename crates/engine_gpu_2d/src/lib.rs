@@ -25,6 +25,7 @@ pub mod distortion;
 pub mod light_proxy2d;
 pub mod lighting;
 pub mod look2d;
+pub mod material2d;
 pub mod mesh2d;
 pub mod oblique;
 pub mod particles;
@@ -129,7 +130,14 @@ pub use look2d::{
     MAX_FOG_NOISE_DIM_2D, SCREEN_TRANSITION_2D_WGSL, ScreenTransition2d, TransitionDirection2d,
     TransitionKind2d, VignetteSettings2d, fog_density_cpu_2d, fog_noise_value_2d,
     fog_vignette_apply_cpu_2d, grade_apply_buffer_cpu_2d, grade_apply_cpu_2d, grade_lut_lookup_2d,
-    grade_lut_node_2d, meadow_day_rgb_2d, screen_transition_cpu_2d,
+    grade_lut_node_2d, meadow_day_rgb_2d, screen_transition_cpu_2d, vignette_alpha_2d,
+    vignette_width_for_zoom_2d,
+};
+pub use material2d::{
+    Blend as MaterialBlend2d, HookSource as MaterialHookSource2d, MaterialDef,
+    MaterialEffectUniform2d, MaterialImage2d, MaterialInstance2d, MaterialLibrary2d,
+    Parameter as MaterialParameter2d, Stage as MaterialStage2d, TextureDef as MaterialTextureDef2d,
+    TileSurfaceFilter, UniformDef as MaterialUniformDef2d, logical_path as material_logical_path,
 };
 pub use mesh2d::{
     LightningArc2d, MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, RibbonTrail2d,
