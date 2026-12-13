@@ -242,10 +242,9 @@ impl Weather2dSettings {
         }
     }
 
-    /// Deterministic cross-width `u64` FNV-1a digest over quantized packed uniform lanes.
+    /// Deterministic cross-width `u64` FNV-1a digest over all authored settings fields.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
-        let u = self.to_uniform();
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |state: &mut u64, bytes: &[u8]| {
             for &b in bytes {
@@ -254,19 +253,38 @@ impl Weather2dSettings {
             }
         };
         mix(&mut h, &[u8::from(self.enabled)]);
-        for lane in u
-            .time_wind_rain_snow
-            .iter()
-            .chain(u.shaft_params.iter())
-            .chain(u.fog_scales.iter())
-            .chain(u.rain_rgba.iter())
-            .chain(u.snow_rgba.iter())
-            .chain(u.shaft_rgba.iter())
-            .chain(u.mist_rgba.iter())
-        {
+        for lane in [
+            self.time_secs,
+            self.wind_px_per_sec,
+            self.rain_intensity,
+            self.rain_color[0],
+            self.rain_color[1],
+            self.rain_color[2],
+            self.rain_color[3],
+            self.rain_cell_px,
+            self.snow_intensity,
+            self.snow_color[0],
+            self.snow_color[1],
+            self.snow_color[2],
+            self.snow_color[3],
+            self.snow_cell_px,
+            self.shaft_intensity,
+            self.shaft_angle_rad,
+            self.shaft_frequency,
+            self.shaft_color[0],
+            self.shaft_color[1],
+            self.shaft_color[2],
+            self.shaft_color[3],
+            self.mist_intensity,
+            self.mist_height_fraction,
+            self.mist_color[0],
+            self.mist_color[1],
+            self.mist_color[2],
+            self.mist_color[3],
+        ] {
             let bits = if lane.is_nan() {
                 0x7fc0_0000
-            } else if *lane == 0.0 {
+            } else if lane == 0.0 {
                 0
             } else {
                 lane.to_bits()

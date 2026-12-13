@@ -15283,3 +15283,572 @@ fn live_2d_gpu_grade_pass_lamp_share_bypass_unlit_occluder_and_100km() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind_groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_and_100km() {
+    use std::sync::Arc;
+
+    use engine_gpu::{
+        ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        BloomSettings2d, ExtractedDirectionalLight2d, ExtractedLighting2d,
+        ExtractedLitPointLight2d, FogSettings2d, FogState2d, GpuParticleBatch2d,
+        GpuParticleInput2d, Grade2dPass, GradeLut2d, GradeSettings2d, LightGlow2d,
+        LightReference2d, LightSettings2d, LightingSettings2d, LightingTier2d, LitSpriteInput2d,
+        LookFrame2d, LookPasses2d, LookQuality2d, LookSettings2d, ObliqueGeometry2d,
+        ObliqueMeshInput2d, ObliqueVertex2d, ParticleBlend2d, RenderPhase2d, ScalingMode2d,
+        SkyLight2d, ViewportConfig2d, ViewportLayout2d, VignetteSettings2d, WindSettings2d,
+        fog_noise_value_2d,
+    };
+
+    if std::env::var("ENGINE_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let baseline = gpu.resource_stats();
+
+    // 1. Zero-allocation lazy construction.
+    let mut look_passes = LookPasses2d::new();
+    assert_eq!(
+        gpu.resource_stats(),
+        baseline,
+        "LookPasses2d::new must perform zero GPU allocations until enabled phases execute"
+    );
+
+    let vp_cfg = ViewportConfig2d {
+        internal_size_px: [64, 64],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [0, 0, 0, 255],
+        },
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&vp_cfg, [128, 128]);
+    let [sw, sh] = layout.scene_target_size_px();
+    assert_eq!([sw, sh], [66, 66]);
+
+    let scene_target = gpu
+        .create_texture(&TextureDesc {
+            label: "s37_scene_target".to_owned(),
+            width: sw,
+            height: sh,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_SRC
+                | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let output_target = gpu
+        .create_texture(&TextureDesc {
+            label: "s37_output_target".to_owned(),
+            width: 128,
+            height: 128,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let ground_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s37_ground_tex".to_owned(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(ground_tex, &[180, 180, 180, 255].repeat(64 * 64))
+        .unwrap();
+
+    // Build a 3D oblique column mesh (`6 x 6 x 16` in `(X, Y, H)`) to cast a `0xffff` directional shadow.
+    let col_geom = Arc::new(
+        ObliqueGeometry2d::new(
+            vec![
+                // Top cap at H = 16
+                ObliqueVertex2d::new([0.0, 0.0, 16.0], [0.0, 0.0]),
+                ObliqueVertex2d::new([6.0, 0.0, 16.0], [1.0, 0.0]),
+                ObliqueVertex2d::new([6.0, 6.0, 16.0], [1.0, 1.0]),
+                ObliqueVertex2d::new([0.0, 6.0, 16.0], [0.0, 1.0]),
+                // Front face Y = 6, H = 0..16
+                ObliqueVertex2d::new([0.0, 6.0, 0.0], [0.0, 1.0]),
+                ObliqueVertex2d::new([6.0, 6.0, 0.0], [1.0, 1.0]),
+            ],
+            vec![0, 2, 1, 0, 3, 2, 3, 4, 5, 3, 5, 2],
+        )
+        .unwrap(),
+    );
+
+    let lut_helper = Grade2dPass::new(&mut gpu).unwrap();
+    let cool_night_lut =
+        GradeLut2d::from_fn(17, |[r, g, b]| [r / 5, g / 3, b.saturating_add(110)]).unwrap();
+    let (cool_lut_tex, cool_lut_size) = lut_helper
+        .upload_lut_texture(&mut gpu, "s37_cool_lut", &cool_night_lut)
+        .unwrap();
+    lut_helper.destroy(&mut gpu).unwrap();
+
+    let (noise_w, noise_h, noise_rgba) = fog_noise_value_2d(25, 5, 42);
+    let fog_noise_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s37_fog_noise".to_owned(),
+            width: noise_w,
+            height: noise_h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(fog_noise_tex, &noise_rgba).unwrap();
+
+    // 2. Zero-cost disabled baseline (`LookSettings2d::default()`):
+    let empty_rig = ExtractedLighting2d::default();
+    let base_ground = [LitSpriteInput2d::ground_rgba(
+        1,
+        ground_tex,
+        [64, 64],
+        [0.0, 0.0],
+    )];
+    let disabled_stats = look_passes
+        .render_frame(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target,
+                scene_target_size: [sw, sh],
+                clear_scene: Some(ClearColor::BLACK),
+                output_target,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &layout,
+                base_viewport_scale: layout.scale,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.0, 0.0],
+                art_zoom: 1,
+                settings: &LookSettings2d::default(),
+                reduced_motion_period: None,
+                grade_lut_a: None,
+                grade_lut_b: None,
+                fog_state: None,
+                fog_noise_texture: None,
+                globals_vec4: [0.0; 4],
+                lit_rig: &empty_rig,
+                sprites: &base_ground,
+                oblique_meshes: &[],
+                particle_batches: &[],
+                post_lights: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        disabled_stats.executed_phases,
+        vec![RenderPhase2d::World2d, RenderPhase2d::Composite]
+    );
+    assert!(!disabled_stats.allocated_lamp_share);
+    assert!(!disabled_stats.allocated_graded_scene);
+    assert!(!disabled_stats.allocated_post_target);
+    let disabled_out = gpu.readback_rgba8(output_target).unwrap();
+    assert_eq!(
+        &disabled_out[(64 * 128 + 64) * 4..(64 * 128 + 64) * 4 + 4],
+        &[180, 180, 180, 255]
+    );
+
+    // 3. `LookQuality2d::Low` automatic tier degradation (`Lit -> ProxyMask`, post chain skipped):
+    let low_settings = LookSettings2d {
+        quality: LookQuality2d::Low,
+        lights: LightSettings2d {
+            enabled: true,
+            intensity: 1.0,
+        },
+        bloom: BloomSettings2d {
+            enabled: true,
+            intensity: 0.6,
+            ..BloomSettings2d::default()
+        },
+        fog: FogSettings2d {
+            enabled: true,
+            opacity: 0.35,
+            ..FogSettings2d::default()
+        },
+        lighting: LightingSettings2d {
+            enabled: true,
+            mode_cap: LightingTier2d::Lit,
+            ..LightingSettings2d::default()
+        },
+        ..LookSettings2d::default()
+    };
+    let sun_dir = ExtractedDirectionalLight2d {
+        stable_id: 10,
+        direction: [-0.45, -0.35, 0.82],
+        color: [0.95, 0.90, 0.80],
+        intensity: 0.35,
+        shadows: true,
+    };
+    let low_rig = ExtractedLighting2d {
+        directionals: vec![sun_dir],
+        ..ExtractedLighting2d::default()
+    };
+    let low_stats = look_passes
+        .render_frame(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target,
+                scene_target_size: [sw, sh],
+                clear_scene: Some(ClearColor::BLACK),
+                output_target,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &layout,
+                base_viewport_scale: layout.scale,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.0, 0.0],
+                art_zoom: 1,
+                settings: &low_settings,
+                reduced_motion_period: None,
+                grade_lut_a: None,
+                grade_lut_b: None,
+                fog_state: None,
+                fog_noise_texture: None,
+                globals_vec4: [0.0; 4],
+                lit_rig: &low_rig,
+                sprites: &base_ground,
+                oblique_meshes: &[],
+                particle_batches: &[],
+                post_lights: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(low_stats.active.lighting_tier, LightingTier2d::ProxyMask);
+    assert!(!low_stats.active.lit);
+    assert!(!low_stats.active.bloom);
+    assert!(!low_stats.active.fog);
+    assert!(!low_stats.active.lights);
+    assert!(!low_stats.allocated_post_target);
+    assert_eq!(
+        low_stats.executed_phases,
+        vec![
+            RenderPhase2d::ShadowMask,
+            RenderPhase2d::World2d,
+            RenderPhase2d::Composite,
+        ]
+    );
+
+    // 4. `Lit` + `light_grade_bypass` + `LightGlow2d`-only `PostLights` + Alpha-Smoke vs Additive-Spark
+    //    `Particle2dPass` dual-target `lamp_share` MRT attenuation (before enabling fog/bloom so we can
+    //    inspect exact `lamp_share` and graded scene pixels):
+    let build_scene_at = |shift: [f64; 2]| {
+        let [ox, oy] = shift;
+        let sprites = vec![LitSpriteInput2d::ground_rgba(
+            1,
+            ground_tex,
+            [64, 64],
+            [ox, oy],
+        )];
+        let meshes = vec![
+            ObliqueMeshInput2d::new(50, Arc::clone(&col_geom), None)
+                .with_translation_world([ox + 10.0, oy + 14.0]),
+        ];
+        // Lamp A (`glow: None`) at `(24, 40, 5)` and Lamp B (`glow: Some(...)`) at `(48, 40, 5)`.
+        let rig = ExtractedLighting2d {
+            directionals: vec![sun_dir],
+            sky: SkyLight2d {
+                sky: [0.20, 0.22, 0.30],
+                ground_bounce: [0.06, 0.06, 0.08],
+                intensity: 0.22,
+            },
+            reference: Some(LightReference2d::default()),
+            rig_is_reference_override: Some(false),
+            point_lights: vec![
+                ExtractedLitPointLight2d::from_srgb8(
+                    100,
+                    [ox + 24.0, oy + 40.0, 5.0],
+                    [255, 195, 95],
+                    4.0,
+                    20.0,
+                    5,
+                ),
+                ExtractedLitPointLight2d::from_srgb8(
+                    101,
+                    [ox + 48.0, oy + 40.0, 5.0],
+                    [255, 180, 90],
+                    3.0,
+                    16.0,
+                    4,
+                )
+                .with_glow(Some(LightGlow2d {
+                    intensity: 0.55,
+                    radius: 12.0,
+                    bands: 4,
+                })),
+            ],
+            spot_lights: Vec::new(),
+        };
+        let particles = vec![
+            // Opaque neutral-grey unlit smoke over left side of Lamp A's pool (`x = 20, y = 40`):
+            GpuParticleBatch2d {
+                texture: None,
+                blend: ParticleBlend2d::Alpha,
+                pixel_snap: true,
+                particles: vec![GpuParticleInput2d::stationary_quad(
+                    [ox + 20.0, oy + 40.0],
+                    6.0,
+                    [0.62, 0.62, 0.62, 1.0],
+                )],
+            },
+            // Additive warm spark over right side of Lamp A's pool (`x = 28, y = 40`):
+            GpuParticleBatch2d {
+                texture: None,
+                blend: ParticleBlend2d::Additive,
+                pixel_snap: true,
+                particles: vec![GpuParticleInput2d::stationary_quad(
+                    [ox + 28.0, oy + 40.0],
+                    6.0,
+                    [0.35, 0.25, 0.08, 0.9],
+                )],
+            },
+        ];
+        (sprites, meshes, rig, particles)
+    };
+
+    let lit_grade_settings = LookSettings2d {
+        quality: LookQuality2d::High,
+        lights: LightSettings2d {
+            enabled: true,
+            intensity: 1.0,
+        },
+        grade: GradeSettings2d {
+            enabled: true,
+            lut_a: None,
+            lut_b: None,
+            blend: 0.0,
+            strength: 1.0,
+        },
+        lighting: LightingSettings2d {
+            enabled: true,
+            mode_cap: LightingTier2d::Lit,
+            light_grade_bypass: 1.0,
+            ..LightingSettings2d::default()
+        },
+        wind: WindSettings2d {
+            direction: [1.0, 0.0],
+            strength: 8.0,
+        },
+        ..LookSettings2d::default()
+    };
+
+    let (sprites0, meshes0, rig0, particles0) = build_scene_at([0.0, 0.0]);
+    let mrt_stats = look_passes
+        .render_frame(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target,
+                scene_target_size: [sw, sh],
+                clear_scene: Some(ClearColor::BLACK),
+                output_target,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &layout,
+                base_viewport_scale: layout.scale,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.0, 0.0],
+                art_zoom: 1,
+                settings: &lit_grade_settings,
+                reduced_motion_period: None,
+                grade_lut_a: Some((cool_lut_tex, cool_lut_size)),
+                grade_lut_b: None,
+                fog_state: None,
+                fog_noise_texture: None,
+                globals_vec4: [0.0; 4],
+                lit_rig: &rig0,
+                sprites: &sprites0,
+                oblique_meshes: &meshes0,
+                particle_batches: &particles0,
+                post_lights: &[],
+            },
+        )
+        .unwrap();
+
+    assert!(mrt_stats.active.lit);
+    assert!(mrt_stats.active.grade);
+    assert!(mrt_stats.active.light_grade_bypass);
+    assert!(mrt_stats.allocated_lamp_share);
+    assert!(mrt_stats.allocated_graded_scene);
+    assert_eq!(
+        mrt_stats.post_light_instances, 1,
+        "only Lamp B (`glow: Some(...)`) may emit a post-grade halo; Lamp A (`glow: None`) must not double-draw"
+    );
+    assert_eq!(mrt_stats.particle_instances, 2);
+
+    let share_tex = look_passes
+        .lamp_share_texture()
+        .expect("lamp_share MRT must be allocated");
+    let share_r8 = gpu.readback_texture_bytes(share_tex).unwrap();
+    let scene_px = gpu.readback_rgba8(scene_target).unwrap();
+    let share_at = |wx: u32, wy: u32| -> u8 {
+        // `target_origin_texels = [-1, -1]` -> world `(wx, wy)` maps to scene texel `(wx + 1, wy + 1)`.
+        share_r8[((wy + 1) * sw + (wx + 1)) as usize]
+    };
+    let scene_rgb_at = |wx: u32, wy: u32| -> [u8; 3] {
+        let i = (((wy + 1) * sw + (wx + 1)) * 4) as usize;
+        [scene_px[i], scene_px[i + 1], scene_px[i + 2]]
+    };
+
+    let share_uncovered_pool = share_at(24, 35);
+    let share_under_smoke = share_at(20, 40);
+    let share_under_spark = share_at(28, 40);
+    assert!(
+        share_uncovered_pool > 140,
+        "uncovered Lamp A pool must have high lamp_share, got {share_uncovered_pool}"
+    );
+    assert_eq!(
+        share_under_smoke, 0,
+        "alpha-blended opaque unlit smoke particle must attenuate lamp_share -> 0, got {share_under_smoke}"
+    );
+    assert!(
+        share_under_spark > 100,
+        "additive spark particle must preserve underlying lamp_share, got {share_under_spark}"
+    );
+
+    let rgb_uncovered_pool = scene_rgb_at(24, 35);
+    let rgb_under_smoke = scene_rgb_at(20, 40);
+    assert!(
+        rgb_uncovered_pool[0] > rgb_uncovered_pool[2],
+        "uncovered warm lamp pool must bypass cool blue LUT (`R > B`), got {rgb_uncovered_pool:?}"
+    );
+    assert!(
+        rgb_under_smoke[2] > rgb_under_smoke[0].saturating_add(80),
+        "opaque unlit smoke over lamp pool (`lamp_share == 0`) must receive full cool blue LUT (`B >> R`), got {rgb_under_smoke:?}"
+    );
+
+    // 5. Full 7-phase chain (`Occlusion -> World2d -> LightingAndGrade -> Composite -> PostLights ->
+    //    PostBloom -> PostFog`) + `+100 km` `(100_000, -80_000)` 0-LSB bit-exact invariance:
+    let full_settings = LookSettings2d {
+        bloom: BloomSettings2d {
+            enabled: true,
+            threshold: 0.45,
+            intensity: 0.40,
+            levels: 3,
+            ..BloomSettings2d::default()
+        },
+        fog: FogSettings2d {
+            enabled: true,
+            color_rgb: [0.64, 0.74, 0.90],
+            opacity: 0.24,
+            noise_world_px: 8.0,
+            drift_px_per_sec: [12.0, -6.0],
+            ..FogSettings2d::default()
+        },
+        vignette: VignetteSettings2d {
+            enabled: true,
+            color_rgb: [0.04, 0.05, 0.09],
+            edge_opacity: 0.45,
+            width_px: 14.0,
+        },
+        ..lit_grade_settings
+    };
+    let mut fog_state = FogState2d::new();
+    fog_state.advance(&full_settings.fog, [noise_w, noise_h], 0.5, false);
+
+    let stats_origin = look_passes
+        .render_frame(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target,
+                scene_target_size: [sw, sh],
+                clear_scene: Some(ClearColor::BLACK),
+                output_target,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &layout,
+                base_viewport_scale: layout.scale,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.25, 0.5],
+                art_zoom: 1,
+                settings: &full_settings,
+                reduced_motion_period: None,
+                grade_lut_a: Some((cool_lut_tex, cool_lut_size)),
+                grade_lut_b: None,
+                fog_state: Some(&fog_state),
+                fog_noise_texture: Some((fog_noise_tex, [noise_w, noise_h])),
+                globals_vec4: [1.25, 0.016, 75.0, 0.0],
+                lit_rig: &rig0,
+                sprites: &sprites0,
+                oblique_meshes: &meshes0,
+                particle_batches: &particles0,
+                post_lights: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        stats_origin.executed_phases,
+        vec![
+            RenderPhase2d::Occlusion,
+            RenderPhase2d::World2d,
+            RenderPhase2d::LightingAndGrade,
+            RenderPhase2d::Composite,
+            RenderPhase2d::PostLights,
+            RenderPhase2d::PostBloom,
+            RenderPhase2d::PostFog,
+        ]
+    );
+    assert!(stats_origin.allocated_post_target);
+    assert_eq!(stats_origin.bloom_levels, 3);
+    let out_origin = gpu.readback_rgba8(output_target).unwrap();
+
+    // Shift entire world + camera by `(+100_000.0, -80_000.0)` world pixels (`500 * 200` and `-400 * 200`
+    // noise fog periods, and `100_000 % 4 == 0` bloom anchor period)!
+    let (sprites_far, meshes_far, rig_far, particles_far) = build_scene_at([100_000.0, -80_000.0]);
+    let stats_far = look_passes
+        .render_frame(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target,
+                scene_target_size: [sw, sh],
+                clear_scene: Some(ClearColor::BLACK),
+                output_target,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &layout,
+                base_viewport_scale: layout.scale,
+                target_origin_texels: [100_000 - 1, -80_000 - 1],
+                sub_texel_frac: [0.25, 0.5],
+                art_zoom: 1,
+                settings: &full_settings,
+                reduced_motion_period: None,
+                grade_lut_a: Some((cool_lut_tex, cool_lut_size)),
+                grade_lut_b: None,
+                fog_state: Some(&fog_state),
+                fog_noise_texture: Some((fog_noise_tex, [noise_w, noise_h])),
+                globals_vec4: [1.25, 0.016, 75.0, 0.0],
+                lit_rig: &rig_far,
+                sprites: &sprites_far,
+                oblique_meshes: &meshes_far,
+                particle_batches: &particles_far,
+                post_lights: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(stats_far.executed_phases, stats_origin.executed_phases);
+    let out_far = gpu.readback_rgba8(output_target).unwrap();
+    assert_eq!(
+        out_origin, out_far,
+        "Full 7-phase LookPasses2d output must be 0-LSB bit-identical at (+100,000, -80,000) vs (0, 0)"
+    );
+
+    // 6. Clean teardown with zero leaked GPU handles.
+    look_passes.destroy(&mut gpu).unwrap();
+    for tex in [
+        scene_target,
+        output_target,
+        ground_tex,
+        cool_lut_tex,
+        fog_noise_tex,
+    ] {
+        gpu.destroy_texture(tex).unwrap();
+    }
+    assert_eq!(
+        gpu.resource_stats(),
+        baseline,
+        "LookPasses2d::destroy leaked GPU handles: {:?}",
+        gpu.resource_stats()
+    );
+}

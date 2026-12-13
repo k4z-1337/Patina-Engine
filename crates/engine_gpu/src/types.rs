@@ -267,6 +267,16 @@ impl TextureFormat {
         matches!(self, Self::Rgba8UnormSrgb | Self::Bgra8UnormSrgb)
     }
 
+    /// Whether this format is valid with [`TextureUsage::STORAGE`] in core WebGPU without
+    /// optional adapter-specific storage extensions.
+    #[must_use]
+    pub const fn supports_storage(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba8Unorm | Self::Rgba16Float | Self::Rgba32Float
+        )
+    }
+
     pub(crate) fn to_wgpu(self) -> wgpu::TextureFormat {
         match self {
             Self::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
@@ -710,6 +720,17 @@ pub enum VertexFormat {
 }
 
 impl VertexFormat {
+    /// Width of one attribute element in bytes.
+    #[must_use]
+    pub const fn byte_size(self) -> u64 {
+        match self {
+            Self::Float32 | Self::Uint32 | Self::Unorm8x4 => 4,
+            Self::Float32x2 => 8,
+            Self::Float32x3 => 12,
+            Self::Float32x4 | Self::Uint32x4 => 16,
+        }
+    }
+
     pub(crate) fn to_wgpu(self) -> wgpu::VertexFormat {
         match self {
             Self::Float32x2 => wgpu::VertexFormat::Float32x2,

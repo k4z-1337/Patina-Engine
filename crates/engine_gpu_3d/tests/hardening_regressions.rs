@@ -4382,3 +4382,156 @@ fn repro_s36_bug10_aabb3d_skips_nan_vertices_f64_extents_ray3d_inf_and_cube_lut_
         "ColorLut3d::parse_cube must reject header directives appearing after RGB table data begins"
     );
 }
+
+#[test]
+fn repro_s37_bug7_csm_texel_stabilization_at_1e18_and_camera3d_wide_miniature_look_directions() {
+    use engine_gpu_3d::{
+        Camera3d, DirectionalLight3d, oblique_view_proj_xyh, oblique_view_proj_yup_meters,
+    };
+
+    let cam_far = Camera3d {
+        position_world: [1.0e18, 2.0, 6.0],
+        target_world: [1.0e18, 0.6, 0.0],
+        ..Camera3d::default()
+    };
+    let sun_far = DirectionalLight3d {
+        shadow_focus_world: [1.0e18, 0.6, 0.0],
+        stabilize_texels: true,
+        ..DirectionalLight3d::default()
+    };
+    let vp = sun_far.light_view_proj_camera_relative(&cam_far);
+    let focus_clip = vp * cam_far.relative_position([1.0e18, 0.6, 0.0]).extend(1.0);
+    assert!(
+        focus_clip.x.abs() < 0.05 && focus_clip.y.abs() < 0.05,
+        "CSM texel stabilization at 1e18 m must use rem_euclid so shadow_focus stays centered, got {focus_clip:?}"
+    );
+
+    let cam_wide_dir = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        target_world: [1.0e20, 1.0e18, 0.0],
+        ..Camera3d::default()
+    };
+    let (_, _, fwd) = cam_wide_dir.basis_vectors();
+    assert!(
+        fwd.x > 0.999 && (fwd.y - 0.01).abs() < 1e-3,
+        "Camera3d must normalize look direction in f64 before clamping axes, got fwd={fwd:?}"
+    );
+
+    let cam_mini_dir = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        target_world: [1.0e-5, 0.0, 0.0],
+        ..Camera3d::default()
+    };
+    let view_mini = cam_mini_dir.view_matrix_camera_relative();
+    let mapped_x = view_mini * glam::Vec4::new(1.0, 0.0, 0.0, 0.0);
+    assert!(
+        (mapped_x.z - (-1.0)).abs() < 1e-4,
+        "Camera3d::view_matrix_camera_relative must map miniature +X target [1e-5, 0, 0] to -Z view forward, got {mapped_x:?}"
+    );
+
+    assert!(oblique_view_proj_xyh([2.0e38, 0.0], 2, [160, 90]).is_finite());
+    assert!(oblique_view_proj_yup_meters([0.0, 0.0], 4, [2, 2], 2.5e38).is_finite());
+}
+
+#[test]
+fn repro_s37_bug8_heightfield3d_wide_mesh_bounds_miniature_slope_normal_and_1e20_biome_invariance()
+{
+    use engine_gpu_3d::{Heightfield3d, TerrainChunkConfig3d};
+
+    let hf_wide = Heightfield3d::new(3, 3, 2.0e38, [0.0; 3], vec![0.0; 9]).unwrap();
+    let mesh_wide = hf_wide.build_mesh(TerrainChunkConfig3d::default());
+    assert!(
+        mesh_wide
+            .vertices
+            .iter()
+            .all(|v| v.position.iter().all(|c| c.is_finite())),
+        "Heightfield3d::build_mesh must clamp wide grid positions instead of overflowing to +Inf"
+    );
+
+    let hf_mini =
+        Heightfield3d::new(2, 2, 1.0e-6, [0.0; 3], vec![0.0, 1.0e-6, 0.0, 1.0e-6]).unwrap();
+    let n_mini = hf_mini.normal_at_grid(0, 0);
+    assert!(
+        (n_mini[0] - (-std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-3
+            && (n_mini[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3,
+        "Heightfield3d::normal_at_grid must preserve 45-degree slope at cell_size=1e-6, got {n_mini:?}"
+    );
+
+    let hf_origin = Heightfield3d::generate_procedural_hills(17, 17, 1.0, [0.0; 3], 12.0, 7);
+    let hf_1e20 = Heightfield3d::generate_procedural_hills(17, 17, 1.0, [1.0e20; 3], 12.0, 7);
+    let pbr_origin = hf_origin.generate_biome_pbr_textures(16);
+    let pbr_1e20 = hf_1e20.generate_biome_pbr_textures(16);
+    assert_eq!(
+        pbr_origin, pbr_1e20,
+        "Heightfield3d::generate_biome_pbr_textures must sample local grid heights without origin_world round-trip loss"
+    );
+}
+
+#[test]
+fn repro_s37_bug9_debug_lines3d_aabb_non_finite_budget_starvation_and_ray_hit_gizmo_nan() {
+    use engine_gpu_3d::{Camera3d, DebugLines3d, RayHit3d};
+
+    let mut dbg = DebugLines3d::default();
+    dbg.aabb([f64::NAN, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0; 4], false);
+    dbg.line([0.0, 0.0, -2.0], [1.0, 0.0, -2.0], [0.0, 1.0, 0.0, 1.0]);
+    let verts = DebugLines3d::build_vertices(&dbg.depth_tested, &Camera3d::default(), 4);
+    assert_eq!(
+        verts.len(),
+        2,
+        "non-finite aabb segments must not starve valid lines under max_segments budget"
+    );
+
+    let mut gizmo_dbg = DebugLines3d::default();
+    let hit = RayHit3d {
+        distance: 2.0,
+        point_world: [0.0, 0.0, -2.0],
+        normal_world: [0.0, 1.0, 0.0],
+        triangle_index: 0,
+        barycentric: [0.0, 0.0],
+        back_face: false,
+    };
+    gizmo_dbg.ray_hit_gizmo(&hit, f64::INFINITY, [1.0; 4], [0.0, 1.0, 0.0, 1.0], true);
+    let gizmo_verts = DebugLines3d::build_vertices(&gizmo_dbg.overlay, &Camera3d::default(), 16);
+    assert_eq!(
+        gizmo_verts.len(),
+        8,
+        "DebugLines3d::ray_hit_gizmo must sanitize Inf radius instead of poisoning all 4 lines with 0*Inf=NaN"
+    );
+}
+
+#[test]
+fn repro_s37_bug10_gltf_is_mirrored_winding_scale_extremes_and_decal3d_tiny_normal_quat() {
+    use engine_gpu_3d::{Decal3d, DecalShape3d, is_mirrored_winding};
+
+    let m_big = glam::Mat4::from_scale(glam::Vec3::new(-1.0e14, 1.0e14, 1.0e14)).to_cols_array_2d();
+    let m_tiny =
+        glam::Mat4::from_scale(glam::Vec3::new(-1.0e-15, 1.0e-15, 1.0e-15)).to_cols_array_2d();
+    assert!(
+        is_mirrored_winding(m_big) && is_mirrored_winding(m_tiny),
+        "is_mirrored_winding must detect negative determinant across f32 scale extremes (-1e14 and -1e-15)"
+    );
+
+    let decal_rot = Decal3d {
+        rotation: [0.0, 1.0e-25, 0.0, 0.0],
+        ..Decal3d::default()
+    }
+    .unit_rotation();
+    assert!(
+        (decal_rot.y.abs() - 1.0).abs() < 1e-5,
+        "Decal3d::unit_rotation must normalize valid normal-f32 quaternion [0, 1e-25, 0, 0], got {decal_rot:?}"
+    );
+
+    let wall_decal = Decal3d::on_surface(
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0e-25],
+        0.0,
+        [1.0, 0.5, 1.0],
+        DecalShape3d::SoftCircle,
+        [1.0; 4],
+    );
+    let proj_axis = wall_decal.unit_rotation() * glam::Vec3::Y;
+    assert!(
+        (proj_axis - glam::Vec3::Z).length() < 1e-4,
+        "Decal3d::on_surface must preserve normal-f32 +Z wall normal [0, 0, 1e-25], got proj_axis={proj_axis:?}"
+    );
+}

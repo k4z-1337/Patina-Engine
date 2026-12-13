@@ -1207,6 +1207,11 @@ pub struct PostResolve2dPass {
     shader: ShaderHandle,
     pipe_rgba8: RenderPipelineHandle,
     pipe_srgb: Option<RenderPipelineHandle>,
+    active_bg: Option<(
+        (TextureHandle, TextureHandle, TextureHandle),
+        BindGroupHandle,
+    )>,
+    retired_bgs: Vec<BindGroupHandle>,
 }
 
 impl PostResolve2dPass {
@@ -1345,6 +1350,8 @@ impl PostResolve2dPass {
                 shader,
                 pipe_rgba8,
                 pipe_srgb: None,
+                active_bg: None,
+                retired_bgs: Vec::new(),
             })
         })();
 
@@ -1406,6 +1413,111 @@ impl PostResolve2dPass {
                 detail: format!("unsupported destination format `{other:?}`"),
             }),
         }
+    }
+
+    /// Flushes retired bind groups from prior completed frame submissions.
+    pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
+        for bg in self.retired_bgs.drain(..) {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+    }
+
+    fn ensure_cached_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        post_target_tex: TextureHandle,
+        bloom_tex: TextureHandle,
+        fog_tex: TextureHandle,
+    ) -> Result<BindGroupHandle, GpuError> {
+        let key = (post_target_tex, bloom_tex, fog_tex);
+        if let Some((cached_key, bg)) = self.active_bg
+            && cached_key == key
+        {
+            return Ok(bg);
+        }
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "post_resolve_2d_cached_bg".to_owned(),
+            layout: self.bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: self.view_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: self.resolve_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Texture(post_target_tex),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Texture(bloom_tex),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Texture(fog_tex),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+            ],
+        })?;
+        if let Some((_, old_bg)) = self.active_bg.replace((key, bg)) {
+            self.retired_bgs.push(old_bg);
+        }
+        Ok(bg)
+    }
+
+    /// Encodes fused `PostResolve` from `post_target_tex` onto `output_tex` (`dst_format`)
+    /// inside an existing [`FrameEncoder`] without submitting mid-frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        post_target_tex: TextureHandle,
+        output_tex: TextureHandle,
+        dst_format: TextureFormat,
+        view: &PostViewUniform2d,
+        resolve: &PostResolveUniform2d,
+        bloom_glow_tex: Option<TextureHandle>,
+        fog_noise_tex: Option<TextureHandle>,
+    ) -> Result<(), GpuError> {
+        let pipe = self.ensure_pipeline(gpu, dst_format)?;
+        gpu.write_buffer(self.view_ubo, 0, bytemuck::bytes_of(view))?;
+        gpu.write_buffer(self.resolve_ubo, 0, bytemuck::bytes_of(resolve))?;
+        let bloom_tex = bloom_glow_tex.unwrap_or(self.dummy_black_tex);
+        let fog_tex = fog_noise_tex.unwrap_or(self.dummy_white_tex);
+        let bg = self.ensure_cached_bg(gpu, post_target_tex, bloom_tex, fog_tex)?;
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "post_resolve_2d_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    output_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.set_bind_group(0, bg)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )
     }
 
     /// Executes fused `PostResolve` from `post_target_tex` onto `output_tex` (`dst_format`).
@@ -1499,6 +1611,10 @@ impl PostResolve2dPass {
 
     /// Releases all GPU resources owned by this pass.
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        self.begin_frame(gpu);
+        if let Some((_, bg)) = self.active_bg.take() {
+            let _ = gpu.destroy_bind_group(bg);
+        }
         if let Some(p) = self.pipe_srgb.take() {
             let _ = gpu.destroy_render_pipeline(p);
         }

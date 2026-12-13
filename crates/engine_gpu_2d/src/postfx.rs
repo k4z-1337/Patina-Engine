@@ -257,13 +257,31 @@ impl ColorLut2d {
 
         for (line_idx, raw_line) in text.lines().enumerate() {
             let line_no = u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX);
-            let stripped = raw_line.split('#').next().unwrap_or("").trim();
+            // Strip `#` comments outside double quotes so `TITLE "Cinema #1"` is preserved intact.
+            let mut in_quotes = false;
+            let mut comment_pos = None;
+            for (byte_idx, ch) in raw_line.char_indices() {
+                if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if ch == '#' && !in_quotes {
+                    comment_pos = Some(byte_idx);
+                    break;
+                }
+            }
+            let stripped = comment_pos.map_or(raw_line, |pos| &raw_line[..pos]).trim();
             if stripped.is_empty() {
                 continue;
             }
             if let Some(rest) = stripped.strip_prefix("TITLE")
                 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
+                if !entries.is_empty() {
+                    return Err(ColorLutError2d::MalformedEntry {
+                        line: line_no,
+                        detail: "TITLE directive cannot appear after RGB table data begins"
+                            .to_owned(),
+                    });
+                }
                 let trimmed = rest.trim().trim_matches('"').trim();
                 if !trimmed.is_empty() {
                     title = trimmed.to_owned();
@@ -276,6 +294,11 @@ impl ColorLut2d {
             if let Some(rest) = stripped.strip_prefix("LUT_3D_SIZE")
                 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
+                if !entries.is_empty() {
+                    return Err(ColorLutError2d::InvalidDimension {
+                        detail: "LUT_3D_SIZE must appear before RGB table data".to_owned(),
+                    });
+                }
                 if dim.is_some() {
                     return Err(ColorLutError2d::InvalidDimension {
                         detail: "duplicate LUT_3D_SIZE".to_owned(),
@@ -306,24 +329,39 @@ impl ColorLut2d {
             if let Some(rest) = stripped.strip_prefix("DOMAIN_MIN")
                 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
+                if !entries.is_empty() {
+                    return Err(ColorLutError2d::MalformedEntry {
+                        line: line_no,
+                        detail: "DOMAIN_MIN cannot appear after RGB table data begins".to_owned(),
+                    });
+                }
                 domain_min = parse_rgb_triple_2d(rest, line_no)?;
                 continue;
             }
             if let Some(rest) = stripped.strip_prefix("DOMAIN_MAX")
                 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
+                if !entries.is_empty() {
+                    return Err(ColorLutError2d::MalformedEntry {
+                        line: line_no,
+                        detail: "DOMAIN_MAX cannot appear after RGB table data begins".to_owned(),
+                    });
+                }
                 domain_max = parse_rgb_triple_2d(rest, line_no)?;
                 continue;
             }
+            let Some(limit) = max_expected else {
+                return Err(ColorLutError2d::InvalidDimension {
+                    detail: format!("RGB table data at line {line_no} appeared before LUT_3D_SIZE"),
+                });
+            };
             let rgb = parse_rgb_triple_2d(stripped, line_no)?;
-            if let Some(limit) = max_expected {
-                let cur = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-                if cur >= limit {
-                    return Err(ColorLutError2d::EntryCountMismatch {
-                        expected: limit,
-                        found: cur.saturating_add(1),
-                    });
-                }
+            let cur = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+            if cur >= limit {
+                return Err(ColorLutError2d::EntryCountMismatch {
+                    expected: limit,
+                    found: cur.saturating_add(1),
+                });
             }
             entries.push(rgb);
         }

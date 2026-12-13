@@ -321,24 +321,85 @@ impl Heightfield3d {
         let x1 = (ix + 1).min(self.width - 1);
         let z0 = iz.saturating_sub(1);
         let z1 = (iz + 1).min(self.depth - 1);
-        let cs = f64::from(self.cell_size).max(1e-5);
-        let dx = (f64::from(x1 - x0) * cs).max(1e-5);
-        let dz = (f64::from(z1 - z0) * cs).max(1e-5);
-        let dh_dx =
-            (f64::from(self.height_at_grid(x1, iz)) - f64::from(self.height_at_grid(x0, iz))) / dx;
-        let dh_dz =
-            (f64::from(self.height_at_grid(ix, z1)) - f64::from(self.height_at_grid(ix, z0))) / dz;
-        let len = (dh_dx * dh_dx + 1.0 + dh_dz * dh_dz).sqrt();
-        if len.is_finite() && len > 1e-12 {
+        let cs = if self.cell_size.is_finite() && self.cell_size > 0.0 {
+            f64::from(self.cell_size)
+        } else {
+            return [0.0, 1.0, 0.0];
+        };
+        let dx = f64::from(x1 - x0) * cs;
+        let dz = f64::from(z1 - z0) * cs;
+        let dh_dx = if dx > 0.0 {
+            (f64::from(self.height_at_grid(x1, iz)) - f64::from(self.height_at_grid(x0, iz))) / dx
+        } else {
+            0.0
+        };
+        let dh_dz = if dz > 0.0 {
+            (f64::from(self.height_at_grid(ix, z1)) - f64::from(self.height_at_grid(ix, z0))) / dz
+        } else {
+            0.0
+        };
+        if !dh_dx.is_finite() || !dh_dz.is_finite() {
+            return [0.0, 1.0, 0.0];
+        }
+        let max_comp = dh_dx.abs().max(1.0).max(dh_dz.abs());
+        let (sx, sy, sz) = (-dh_dx / max_comp, 1.0 / max_comp, -dh_dz / max_comp);
+        let len = (sx * sx + sy * sy + sz * sz).sqrt();
+        if len.is_finite() && len > 0.0 {
             #[allow(clippy::cast_possible_truncation)]
-            [
-                (-dh_dx / len) as f32,
-                (1.0 / len) as f32,
-                (-dh_dz / len) as f32,
-            ]
+            [(sx / len) as f32, (sy / len) as f32, (sz / len) as f32]
         } else {
             [0.0, 1.0, 0.0]
         }
+    }
+
+    fn sample_local_height_at_grid_coords(&self, gx: f64, gz: f64) -> Option<f64> {
+        let max_x = f64::from(self.width - 1);
+        let max_z = f64::from(self.depth - 1);
+        if gx < 0.0 || gz < 0.0 || gx > max_x || gz > max_z || !gx.is_finite() || !gz.is_finite() {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ix = (gx.floor() as u32).min(self.width - 2);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let iz = (gz.floor() as u32).min(self.depth - 2);
+        let fx = (gx - f64::from(ix)).clamp(0.0, 1.0);
+        let fz = (gz - f64::from(iz)).clamp(0.0, 1.0);
+
+        let h00 = f64::from(self.height_at_grid(ix, iz));
+        let h10 = f64::from(self.height_at_grid(ix + 1, iz));
+        let h01 = f64::from(self.height_at_grid(ix, iz + 1));
+        let h11 = f64::from(self.height_at_grid(ix + 1, iz + 1));
+
+        // Matches build_mesh triangles: (v00, v01, v11) for fz >= fx, and (v00, v11, v10) for fx > fz.
+        Some(if fz >= fx {
+            h00 + (h01 - h00) * fz + (h11 - h01) * fx
+        } else {
+            h00 + (h10 - h00) * fx + (h11 - h10) * fz
+        })
+    }
+
+    fn sample_normal_at_grid_coords(&self, gx: f64, gz: f64) -> Option<[f32; 3]> {
+        let max_x = f64::from(self.width - 1);
+        let max_z = f64::from(self.depth - 1);
+        if gx < 0.0 || gz < 0.0 || gx > max_x || gz > max_z || !gx.is_finite() || !gz.is_finite() {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ix = (gx.floor() as u32).min(self.width - 2);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let iz = (gz.floor() as u32).min(self.depth - 2);
+        #[allow(clippy::cast_possible_truncation)]
+        let fx = (gx - f64::from(ix)).clamp(0.0, 1.0) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let fz = (gz - f64::from(iz)).clamp(0.0, 1.0) as f32;
+
+        let n00 = Vec3::from_array(self.normal_at_grid(ix, iz));
+        let n10 = Vec3::from_array(self.normal_at_grid(ix + 1, iz));
+        let n01 = Vec3::from_array(self.normal_at_grid(ix, iz + 1));
+        let n11 = Vec3::from_array(self.normal_at_grid(ix + 1, iz + 1));
+        let nx0 = n00.lerp(n10, fx);
+        let nx1 = n01.lerp(n11, fx);
+        Some(nx0.lerp(nx1, fz).normalize_or(Vec3::Y).to_array())
     }
 
     /// Exact triangle-consistent world-space `f64` terrain elevation query at `(world_x, world_z)`.
@@ -451,6 +512,13 @@ impl Heightfield3d {
             let fx = f64::from(ix) as f32;
             #[allow(clippy::cast_possible_truncation)]
             let fz = f64::from(iz) as f32;
+            let cs_f64 = f64::from(self.cell_size);
+            #[allow(clippy::cast_possible_truncation)]
+            let px =
+                (f64::from(ix) * cs_f64).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let pz =
+                (f64::from(iz) * cs_f64).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
             #[allow(clippy::cast_possible_truncation)]
             let y = (f64::from(self.height_at_grid(ix, iz)) - f64::from(y_drop))
                 .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
@@ -459,7 +527,7 @@ impl Heightfield3d {
             let raw_t = if n.x.abs() > 0.9 { Vec3::Z } else { Vec3::X };
             let t = (raw_t - n * n.dot(raw_t)).normalize_or(Vec3::Z);
             Vertex3d {
-                position: [fx * self.cell_size, y, fz * self.cell_size],
+                position: [px, y, pz],
                 normal: n_arr,
                 uv: [fx * inv_max_x * uv_rep, fz * inv_max_z * uv_rep],
                 tangent: [t.x, t.y, t.z, 1.0],
@@ -570,7 +638,8 @@ impl Heightfield3d {
             max_h = max_h.max(hf);
         }
         let h_span = (max_h - min_h).max(1e-4);
-        let [ext_x, ext_z] = self.world_extents();
+        let max_gx = f64::from(self.width - 1);
+        let max_gz = f64::from(self.depth - 1);
 
         let mut albedo = Vec::with_capacity(total_px * 4);
         let mut orm = Vec::with_capacity(total_px * 4);
@@ -598,17 +667,18 @@ impl Heightfield3d {
         let inv_dim = 1.0 / f64::from(dim.saturating_sub(1).max(1));
         for py in 0..dim {
             let vz = f64::from(py) * inv_dim;
-            let wz = self.origin_world[2] + vz * ext_z;
+            let gz = vz * max_gz;
             for px in 0..dim {
                 let ux = f64::from(px) * inv_dim;
-                let wx = self.origin_world[0] + ux * ext_x;
+                let gx = ux * max_gx;
                 let h_local = self
-                    .sample_height_world(wx, wz)
-                    .unwrap_or(self.origin_world[1])
-                    - self.origin_world[1];
+                    .sample_local_height_at_grid_coords(gx, gz)
+                    .unwrap_or(0.0);
                 #[allow(clippy::cast_possible_truncation)]
                 let h_norm = (((h_local - min_h) / h_span).clamp(0.0, 1.0)) as f32;
-                let slope = self.slope_at_world(wx, wz).unwrap_or(0.0);
+                let slope = self
+                    .sample_normal_at_grid_coords(gx, gz)
+                    .map_or(0.0, |n| (1.0 - n[1].clamp(0.0, 1.0)).clamp(0.0, 1.0));
 
                 // Micro detail variation for believable normal-map bump & roughness texture.
                 let detail = value_noise_2d(

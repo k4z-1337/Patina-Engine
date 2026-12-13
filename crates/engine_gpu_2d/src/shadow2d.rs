@@ -533,57 +533,72 @@ fn build_caster_shadow_common_2d(
         return CasterShadow2d::default();
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let zt = settings.art_zoom() as f32;
-    let snap = |v: f32| (v * zt + 0.5).floor() / zt;
-    let snap_len = |v: f32| ((v * zt).round() / zt).max(1.0 / zt);
+    let zt = f64::from(settings.art_zoom());
+    let snap = |v: f64| (v * zt + 0.5).floor() / zt;
+    let snap_len = |v: f64| ((v * zt).round() / zt).max(1.0 / zt);
+    let to_f32_opt = |v: f64| -> Option<f32> {
+        if v.is_finite() && v.abs() <= f64::from(f32::MAX) {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(v as f32)
+        } else {
+            None
+        }
+    };
 
-    let sx = size_px[0] / rect_w;
-    let sy = size_px[1] / rect_h;
+    let rect_w_f64 = f64::from(rect_w);
+    let rect_h_f64 = f64::from(rect_h);
+    let sx = f64::from(size_px[0]) / rect_w_f64;
+    let sy = f64::from(size_px[1]) / rect_h_f64;
     // Shadows deliberately ignore `sway_shear_x`: use unswayed `pos_px`.
-    let inst_origin = [snap(pos_px[0]), snap(pos_px[1])];
-    #[allow(clippy::cast_precision_loss)]
-    let (bx0, bx1) = (bx0_u as f32, bx1_u as f32);
+    let inst_origin = [snap(f64::from(pos_px[0])), snap(f64::from(pos_px[1]))];
+    let (bx0_f64, bx1_f64) = (f64::from(bx0_u), f64::from(bx1_u));
     let (c0, c1) = if flip_x {
-        (rect_w - bx1, rect_w - bx0)
+        (rect_w_f64 - bx1_f64, rect_w_f64 - bx0_f64)
     } else {
-        (bx0, bx1)
+        (bx0_f64, bx1_f64)
     };
     let left = snap(inst_origin[0] + c0 * sx);
     let width = snap_len((c1 - c0) * sx);
-    let pivot_x = inst_origin[0] + effective_pivot_uv[0] * size_px[0];
-    let foot_rows = effective_pivot_uv[1] * rect_h;
+    let pivot_x = inst_origin[0] + f64::from(effective_pivot_uv[0]) * f64::from(size_px[0]);
+    let foot_rows = f64::from(effective_pivot_uv[1]) * rect_h_f64;
     let foot = snap(inst_origin[1] + foot_rows * sy);
     let cutoff = caster.alpha_cutoff.clamp(0.0, 1.0);
 
     let mut out = CasterShadow2d::default();
-    #[allow(clippy::cast_precision_loss)]
-    let top = by0_u as f32;
-    let bottom = foot_rows.min(rect_h);
+    let top = f64::from(by0_u);
+    let bottom = foot_rows.min(rect_h_f64);
     let rows = bottom - top;
-    if caster.length > 0.0 && rows >= 1.0 {
-        let drop = snap((foot_rows - bottom) * sy * caster.length);
-        let h = (rows * sy * caster.length * zt + 1e-3).floor().max(2.0) / zt;
-        let shear_dx = settings.shear_x * h;
-        let ox = snap(left + settings.shear_x * drop);
-        let oy = snap(foot + settings.anchor_offset_y + drop);
+    let caster_len = f64::from(caster.length);
+    let shear_x_f64 = f64::from(settings.shear_x);
+    if caster_len > 0.0 && rows >= 1.0 {
+        let drop = snap((foot_rows - bottom) * sy * caster_len);
+        let h = (rows * sy * caster_len * zt + 1e-3).floor().max(2.0) / zt;
+        let shear_dx = shear_x_f64 * h;
+        let ox = snap(left + shear_x_f64 * drop);
+        let oy = snap(foot + f64::from(settings.anchor_offset_y) + drop);
         if drop.is_finite()
-            && h.is_finite()
-            && width.is_finite()
-            && shear_dx.is_finite()
-            && ox.is_finite()
-            && oy.is_finite()
+            && let (Some(width_f32), Some(h_f32), Some(shear_f32), Some(ox_f32), Some(oy_f32)) = (
+                to_f32_opt(width),
+                to_f32_opt(h),
+                to_f32_opt(shear_dx),
+                to_f32_opt(ox),
+                to_f32_opt(oy),
+            )
         {
+            #[allow(clippy::cast_precision_loss)]
+            let (bx0, bx1) = (bx0_u as f32, bx1_u as f32);
+            #[allow(clippy::cast_possible_truncation)]
+            let (bottom_f32, top_f32) = (bottom as f32, top as f32);
             let (mut u0, mut u1) = ((rect_x + bx0) / tw, (rect_x + bx1) / tw);
             if flip_x {
                 std::mem::swap(&mut u0, &mut u1);
             }
             out.silhouette = Some(ShadowQuad2d {
-                origin_px: [ox, oy],
-                width_px: width,
-                shear_dx_px: shear_dx,
-                height_px: h,
-                uv_rect: [u0, (rect_y + bottom) / th, u1, (rect_y + top) / th],
+                origin_px: [ox_f32, oy_f32],
+                width_px: width_f32,
+                shear_dx_px: shear_f32,
+                height_px: h_f32,
+                uv_rect: [u0, (rect_y + bottom_f32) / th, u1, (rect_y + top_f32) / th],
                 alpha_cutoff: cutoff,
                 palette_row,
             });
@@ -594,50 +609,62 @@ fn build_caster_shadow_common_2d(
         let cw_base = caster
             .contact_width_px
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(width);
+            .map_or(width, f64::from);
         let ch_base = caster
             .contact_height_px
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(settings.contact_height);
-        let w = snap_len(cw_base + settings.contact_pad_x);
-        let h = snap_len(ch_base);
-        let x = if caster
-            .contact_width_px
-            .is_some_and(|v| v.is_finite() && v > 0.0)
-        {
-            snap(pivot_x - w * 0.5)
-        } else {
-            snap(left - settings.contact_pad_x * 0.5)
-        };
-        let y = snap(foot + settings.contact_offset_y + (settings.contact_height - h) * 0.5);
-        let tw_f = (w * zt).round();
-        let th_f = (h * zt).round();
-        if tw_f >= 1.0 && th_f >= 1.0 {
-            let max_dim_f = f32::from(u16::try_from(MAX_CONTACT_ELLIPSE_DIM_2D).unwrap_or(4096));
-            // Bounded to `1.0 ..= 4096.0` before cast.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let ell_w = (tw_f.min(max_dim_f)) as u32;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let ell_h = (th_f.min(max_dim_f)) as u32;
-            let spans = pillow_ellipse_rows_2d(ell_w, ell_h);
-            out.contact.reserve(spans.len());
-            for (j, (x0, x1)) in spans.into_iter().enumerate() {
-                let j_u32 = u32::try_from(j).unwrap_or(0);
-                #[allow(clippy::cast_precision_loss)]
-                let ox = x + (x0 as f32) / zt;
-                #[allow(clippy::cast_precision_loss)]
-                let oy = y + (j_u32 as f32) / zt;
-                #[allow(clippy::cast_precision_loss)]
-                let span_w = (x1.saturating_sub(x0).saturating_add(1) as f32) / zt;
-                out.contact.push(ShadowQuad2d {
-                    origin_px: [ox, oy],
-                    width_px: span_w,
-                    shear_dx_px: 0.0,
-                    height_px: 1.0 / zt,
-                    uv_rect: [0.0; 4],
-                    alpha_cutoff: 0.0,
-                    palette_row: 0,
-                });
+            .map_or_else(|| f64::from(settings.contact_height), f64::from);
+        let pad_x = f64::from(settings.contact_pad_x);
+        let w_raw = cw_base + pad_x;
+        if w_raw.is_finite() && w_raw <= f64::from(f32::MAX) && ch_base.is_finite() {
+            let w = snap_len(w_raw);
+            let h = snap_len(ch_base);
+            let x = if caster
+                .contact_width_px
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+            {
+                snap(pivot_x - w * 0.5)
+            } else {
+                snap(left - pad_x * 0.5)
+            };
+            let y = snap(
+                foot + f64::from(settings.contact_offset_y)
+                    + (f64::from(settings.contact_height) - h) * 0.5,
+            );
+            let tw_f = (w * zt).round();
+            let th_f = (h * zt).round();
+            if tw_f >= 1.0 && th_f >= 1.0 && x.is_finite() && y.is_finite() {
+                let max_dim_f = f64::from(MAX_CONTACT_ELLIPSE_DIM_2D);
+                // Bounded to `1.0 ..= 4096.0` before cast.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let ell_w = (tw_f.min(max_dim_f)) as u32;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let ell_h = (th_f.min(max_dim_f)) as u32;
+                let spans = pillow_ellipse_rows_2d(ell_w, ell_h);
+                out.contact.reserve(spans.len());
+                #[allow(clippy::cast_possible_truncation)]
+                let row_h_f32 = (1.0 / zt) as f32;
+                for (j, (x0, x1)) in spans.into_iter().enumerate() {
+                    let j_u32 = u32::try_from(j).unwrap_or(0);
+                    let ox_f64 = x + f64::from(x0) / zt;
+                    let oy_f64 = y + f64::from(j_u32) / zt;
+                    let span_w_f64 = f64::from(x1.saturating_sub(x0).saturating_add(1)) / zt;
+                    if let (Some(ox), Some(oy), Some(span_w)) = (
+                        to_f32_opt(ox_f64),
+                        to_f32_opt(oy_f64),
+                        to_f32_opt(span_w_f64),
+                    ) {
+                        out.contact.push(ShadowQuad2d {
+                            origin_px: [ox, oy],
+                            width_px: span_w,
+                            shear_dx_px: 0.0,
+                            height_px: row_h_f32,
+                            uv_rect: [0.0; 4],
+                            alpha_cutoff: 0.0,
+                            palette_row: 0,
+                        });
+                    }
+                }
             }
         }
     }

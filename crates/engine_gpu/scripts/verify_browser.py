@@ -436,7 +436,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
             if not (debris and debris.get("fx_golden_exact") and debris.get("fx_digest") == "99b60c2f2ed12a00"):
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm cosmetic FX golden digest, got {debris}")
         if scene == "village_2d":
-            if not (golden32 and "ptr_bits=32:sim_digest=0x24c2dbe7358586fd" in golden32):
+            if not (golden32 and "ptr_bits=32:sim_digest=0xc7b6429bbebe4c49" in golden32):
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm 2D sim digest, got {golden32!r}")
         if scene == "look_shadow_2d":
             if golden32 != "ptr_bits=32:meadow_lut32=1483411827710:wcag_flash_ok=1:fog_vignette_ok=1:material_ok=1":

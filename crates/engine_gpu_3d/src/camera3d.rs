@@ -125,25 +125,28 @@ pub fn oblique_view_proj_xyh(camera_xy_px: [f32; 2], zoom: u32, logical_size: [u
     let z = zoom.max(1);
     let logical_w = logical_size[0].max(1);
     let logical_h = logical_size[1].max(1);
-    #[allow(clippy::cast_precision_loss)]
-    let (zf_f32, half_x, half_y) = (z as f32, (logical_w / 2) as f32, (logical_h / 2) as f32);
+    let zf = f64::from(z);
+    let half_x = f64::from(logical_w / 2);
+    let half_y = f64::from(logical_h / 2);
     let cx = if camera_xy_px[0].is_finite() {
-        camera_xy_px[0]
+        f64::from(camera_xy_px[0])
     } else {
         0.0
     };
     let cy = if camera_xy_px[1].is_finite() {
-        camera_xy_px[1]
+        f64::from(camera_xy_px[1])
     } else {
         0.0
     };
-    let texel_x = cx * zf_f32 - half_x;
-    let texel_y = cy * zf_f32 - half_y;
-    let floor_clamped_i32 = |v: f32| -> i32 {
+    let texel_x = cx * zf - half_x;
+    let texel_y = cy * zf - half_y;
+    let floor_clamped_i32 = |v: f64| -> i32 {
         if !v.is_finite() {
             return -1;
         }
-        let clamped = f64::from(v.floor()).clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX));
+        let clamped = v
+            .floor()
+            .clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX));
         // Bound proven by `clamp(i32::MIN + 1, i32::MAX)` above.
         #[allow(clippy::cast_possible_truncation)]
         {
@@ -159,7 +162,6 @@ pub fn oblique_view_proj_xyh(camera_xy_px: [f32; 2], zoom: u32, logical_size: [u
     let size_y = f64::from(target_h);
     let orig_x = f64::from(orig_ix);
     let orig_y = f64::from(orig_iy);
-    let zf = f64::from(z);
 
     let top = orig_y / zf;
     let bottom = (orig_y + size_y) / zf;
@@ -196,17 +198,33 @@ pub fn oblique_view_proj_yup_meters(
     pixels_per_meter: f32,
 ) -> Mat4 {
     let s = if pixels_per_meter.is_finite() && pixels_per_meter > 0.0 {
-        pixels_per_meter
+        f64::from(pixels_per_meter)
     } else {
         32.0
     };
-    let yup_to_xyh_px = Mat4::from_cols(
-        Vec4::new(s, 0.0, 0.0, 0.0),
-        Vec4::new(0.0, 0.0, s, 0.0),
-        Vec4::new(0.0, s, 0.0, 0.0),
-        Vec4::W,
+    let base = glam::DMat4::from_cols_array_2d(
+        &oblique_view_proj_xyh(camera_xy_px, zoom, logical_size)
+            .to_cols_array_2d()
+            .map(|col| col.map(f64::from)),
     );
-    oblique_view_proj_xyh(camera_xy_px, zoom, logical_size) * yup_to_xyh_px
+    let yup_to_xyh_px = glam::DMat4::from_cols(
+        glam::DVec4::new(s, 0.0, 0.0, 0.0),
+        glam::DVec4::new(0.0, 0.0, s, 0.0),
+        glam::DVec4::new(0.0, s, 0.0, 0.0),
+        glam::DVec4::W,
+    );
+    let prod = base * yup_to_xyh_px;
+    let clamp_f32 = |v: f64| -> f32 {
+        if v.is_finite() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+            }
+        } else {
+            0.0
+        }
+    };
+    Mat4::from_cols_array_2d(&prod.to_cols_array_2d().map(|col| col.map(clamp_f32)))
 }
 
 /// Narrows a camera-relative `f64` delta (within view frustum precision) to `f32` for GPU matrices.
@@ -289,15 +307,28 @@ impl Camera3d {
         (near, far)
     }
 
+    fn look_direction_f64(&self) -> Vec3 {
+        let dx = self.target_world[0] - self.position_world[0];
+        let dy = self.target_world[1] - self.position_world[1];
+        let dz = self.target_world[2] - self.position_world[2];
+        if dx.is_finite() && dy.is_finite() && dz.is_finite() {
+            let max_abs = dx.abs().max(dy.abs()).max(dz.abs());
+            if max_abs > 0.0 {
+                let (sx, sy, sz) = (dx / max_abs, dy / max_abs, dz / max_abs);
+                let len = (sx * sx + sy * sy + sz * sz).sqrt();
+                if len.is_finite() && len > 0.0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    return Vec3::new((sx / len) as f32, (sy / len) as f32, (sz / len) as f32);
+                }
+            }
+        }
+        Vec3::NEG_Z
+    }
+
     /// Camera-relative right-handed view matrix (camera placed at origin `Vec3::ZERO`).
     #[must_use]
     pub fn view_matrix_camera_relative(&self) -> Mat4 {
-        let rel_target = self.relative_position(self.target_world);
-        let target = if rel_target.length_squared() < 1e-8 {
-            Vec3::NEG_Z
-        } else {
-            rel_target
-        };
+        let target = self.look_direction_f64();
         let up = normalize_vec3_f64_or(self.up, Vec3::Y);
         look_to_rh(Vec3::ZERO, target, up)
     }
@@ -353,9 +384,22 @@ impl Camera3d {
     /// for camera-relative [`ProjectionMode3d::Oblique2p5d`] evaluation.
     pub(crate) fn oblique_ground_frame(&self) -> (Vec3, Vec3, Vec3) {
         let rel_target = self.relative_position(self.target_world);
-        let horiz = Vec3::new(rel_target.x, 0.0, rel_target.z);
-        let f_north = if horiz.length_squared() > 1e-8 {
-            horiz.normalize()
+        let dx = self.target_world[0] - self.position_world[0];
+        let dz = self.target_world[2] - self.position_world[2];
+        let f_north = if dx.is_finite() && dz.is_finite() {
+            let max_abs = dx.abs().max(dz.abs());
+            if max_abs > 0.0 {
+                let (sx, sz) = (dx / max_abs, dz / max_abs);
+                let len = sx.hypot(sz);
+                if len.is_finite() && len > 0.0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    Vec3::new((sx / len) as f32, 0.0, (sz / len) as f32)
+                } else {
+                    Vec3::NEG_Z
+                }
+            } else {
+                Vec3::NEG_Z
+            }
         } else {
             Vec3::NEG_Z
         };
@@ -428,9 +472,7 @@ impl Camera3d {
     /// Returns orthonormal camera basis `(right, up, forward)` in world/camera-relative axes.
     #[must_use]
     pub fn basis_vectors(&self) -> (Vec3, Vec3, Vec3) {
-        let forward = self
-            .relative_position(self.target_world)
-            .normalize_or(Vec3::NEG_Z);
+        let forward = self.look_direction_f64();
         let up_hint = normalize_vec3_f64_or(self.up, Vec3::Y);
         let right = forward.cross(up_hint).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
@@ -683,8 +725,8 @@ impl DirectionalLight3d {
             let ly = self.shadow_focus_world[0] * f64::from(true_up.x)
                 + self.shadow_focus_world[1] * f64::from(true_up.y)
                 + self.shadow_focus_world[2] * f64::from(true_up.z);
-            let dx = (lx / texel_world).floor() * texel_world - lx;
-            let dy = (ly / texel_world).floor() * texel_world - ly;
+            let dx = -lx.rem_euclid(texel_world);
+            let dy = -ly.rem_euclid(texel_world);
             focus_rel += right * f64_to_f32_camera_rel(dx) + true_up * f64_to_f32_camera_rel(dy);
         }
 

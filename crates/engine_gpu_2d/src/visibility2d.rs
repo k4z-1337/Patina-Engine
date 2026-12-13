@@ -558,9 +558,16 @@ impl FogOfWarGrid2d {
     /// World size `[width_px, height_px]` covered by this grid.
     #[must_use]
     pub fn world_size_px(&self) -> [f32; 2] {
-        let wf = f32::from(u16::try_from(self.width).unwrap_or(1));
-        let hf = f32::from(u16::try_from(self.height).unwrap_or(1));
-        [wf * self.cell_size_px, hf * self.cell_size_px]
+        let cs = if self.cell_size_px.is_finite() && self.cell_size_px > 0.0 {
+            f64::from(self.cell_size_px)
+        } else {
+            0.0
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        [
+            (f64::from(self.width) * cs).clamp(0.0, f64::from(f32::MAX)) as f32,
+            (f64::from(self.height) * cs).clamp(0.0, f64::from(f32::MAX)) as f32,
+        ]
     }
 
     /// Resets every cell back to `0` (unexplored).
@@ -575,31 +582,38 @@ impl FogOfWarGrid2d {
             || !polygon.origin_world[0].is_finite()
             || !polygon.origin_world[1].is_finite()
             || polygon.perimeter_world.len() < 2
+            || !self.cell_size_px.is_finite()
+            || self.cell_size_px <= 0.0
+            || !self.origin_world[0].is_finite()
+            || !self.origin_world[1].is_finite()
         {
             return;
         }
-        let min_x_world = polygon.origin_world[0] - polygon.radius_px;
-        let max_x_world = polygon.origin_world[0] + polygon.radius_px;
-        let min_y_world = polygon.origin_world[1] - polygon.radius_px;
-        let max_y_world = polygon.origin_world[1] + polygon.radius_px;
+        let rad = f64::from(polygon.radius_px);
+        let ox_poly = f64::from(polygon.origin_world[0]);
+        let oy_poly = f64::from(polygon.origin_world[1]);
+        let gx0 = self.world_x_to_cell_clamped_f64(ox_poly - rad);
+        let gx1 = self.world_x_to_cell_clamped_f64(ox_poly + rad);
+        let gy0 = self.world_y_to_cell_clamped_f64(oy_poly - rad);
+        let gy1 = self.world_y_to_cell_clamped_f64(oy_poly + rad);
 
-        let gx0 = self.world_x_to_cell_clamped(min_x_world);
-        let gx1 = self.world_x_to_cell_clamped(max_x_world);
-        let gy0 = self.world_y_to_cell_clamped(min_y_world);
-        let gy1 = self.world_y_to_cell_clamped(max_y_world);
-
+        let cs = f64::from(self.cell_size_px);
+        let ox = f64::from(self.origin_world[0]);
+        let oy = f64::from(self.origin_world[1]);
         let w_usize = usize::try_from(self.width).unwrap_or(1);
         for cy in gy0..=gy1 {
-            let wy = self.origin_world[1]
-                + (f32::from(u16::try_from(cy).unwrap_or(0)) + 0.5) * self.cell_size_px;
+            let wy_f64 = oy + (f64::from(cy) + 0.5) * cs;
+            #[allow(clippy::cast_possible_truncation)]
+            let wy = wy_f64.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
             let row_off = usize::try_from(cy).unwrap_or(0).saturating_mul(w_usize);
             for cx in gx0..=gx1 {
                 let idx = row_off.saturating_add(usize::try_from(cx).unwrap_or(0));
                 if self.cells.get(idx).copied().unwrap_or(255) == 255 {
                     continue;
                 }
-                let wx = self.origin_world[0]
-                    + (f32::from(u16::try_from(cx).unwrap_or(0)) + 0.5) * self.cell_size_px;
+                let wx_f64 = ox + (f64::from(cx) + 0.5) * cs;
+                #[allow(clippy::cast_possible_truncation)]
+                let wx = wx_f64.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
                 if polygon.contains_point_world([wx, wy])
                     && let Some(cell) = self.cells.get_mut(idx)
                 {
@@ -611,29 +625,40 @@ impl FogOfWarGrid2d {
 
     /// Marks every cell within `radius_px` of `center_world` as explored (`255`).
     pub fn reveal_circle(&mut self, center_world: [f32; 2], radius_px: f32) {
-        if !radius_px.is_finite() || !center_world[0].is_finite() || !center_world[1].is_finite() {
+        if !radius_px.is_finite()
+            || !center_world[0].is_finite()
+            || !center_world[1].is_finite()
+            || !self.cell_size_px.is_finite()
+            || self.cell_size_px <= 0.0
+            || !self.origin_world[0].is_finite()
+            || !self.origin_world[1].is_finite()
+        {
             return;
         }
-        let r = radius_px.max(0.0);
+        let r = f64::from(radius_px.max(0.0));
         if r <= 0.0 {
             return;
         }
-        let r_sq = r * r;
-        let gx0 = self.world_x_to_cell_clamped(center_world[0] - r);
-        let gx1 = self.world_x_to_cell_clamped(center_world[0] + r);
-        let gy0 = self.world_y_to_cell_clamped(center_world[1] - r);
-        let gy1 = self.world_y_to_cell_clamped(center_world[1] + r);
+        let cwx = f64::from(center_world[0]);
+        let cwy = f64::from(center_world[1]);
+        let gx0 = self.world_x_to_cell_clamped_f64(cwx - r);
+        let gx1 = self.world_x_to_cell_clamped_f64(cwx + r);
+        let gy0 = self.world_y_to_cell_clamped_f64(cwy - r);
+        let gy1 = self.world_y_to_cell_clamped_f64(cwy + r);
+        let cs = f64::from(self.cell_size_px);
+        let ox = f64::from(self.origin_world[0]);
+        let oy = f64::from(self.origin_world[1]);
         let w_usize = usize::try_from(self.width).unwrap_or(1);
         for cy in gy0..=gy1 {
-            let wy = self.origin_world[1]
-                + (f32::from(u16::try_from(cy).unwrap_or(0)) + 0.5) * self.cell_size_px;
-            let dy = wy - center_world[1];
+            let wy = oy + (f64::from(cy) + 0.5) * cs;
+            let dy = wy - cwy;
             let row_off = usize::try_from(cy).unwrap_or(0).saturating_mul(w_usize);
             for cx in gx0..=gx1 {
-                let wx = self.origin_world[0]
-                    + (f32::from(u16::try_from(cx).unwrap_or(0)) + 0.5) * self.cell_size_px;
-                let dx = wx - center_world[0];
-                if dx * dx + dy * dy <= r_sq
+                let wx = ox + (f64::from(cx) + 0.5) * cs;
+                let dx = wx - cwx;
+                let dist = dx.hypot(dy);
+                if dist.is_finite()
+                    && dist <= r
                     && let Some(cell) = self
                         .cells
                         .get_mut(row_off.saturating_add(usize::try_from(cx).unwrap_or(0)))
@@ -651,21 +676,26 @@ impl FogOfWarGrid2d {
             || !world_pt[1].is_finite()
             || !self.cell_size_px.is_finite()
             || self.cell_size_px <= 0.0
+            || !self.origin_world[0].is_finite()
+            || !self.origin_world[1].is_finite()
         {
             return false;
         }
-        let fx = (world_pt[0] - self.origin_world[0]) / self.cell_size_px;
-        let fy = (world_pt[1] - self.origin_world[1]) / self.cell_size_px;
+        let cs = f64::from(self.cell_size_px);
+        let fx = (f64::from(world_pt[0]) - f64::from(self.origin_world[0])) / cs;
+        let fy = (f64::from(world_pt[1]) - f64::from(self.origin_world[1])) / cs;
         if !fx.is_finite() || !fy.is_finite() || fx < 0.0 || fy < 0.0 {
             return false;
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cx = fx.floor() as u32;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cy = fy.floor() as u32;
-        if cx >= self.width || cy >= self.height {
+        let fx_floor = fx.floor();
+        let fy_floor = fy.floor();
+        if fx_floor >= f64::from(self.width) || fy_floor >= f64::from(self.height) {
             return false;
         }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cx = fx_floor as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cy = fy_floor as u32;
         let idx = usize::try_from(cy)
             .unwrap_or(0)
             .saturating_mul(usize::try_from(self.width).unwrap_or(1))
@@ -708,17 +738,25 @@ impl FogOfWarGrid2d {
         h
     }
 
-    fn world_x_to_cell_clamped(&self, wx: f32) -> u32 {
-        let fx = ((wx - self.origin_world[0]) / self.cell_size_px).floor();
-        let max_c = f32::from(u16::try_from(self.width.saturating_sub(1)).unwrap_or(0));
+    fn world_x_to_cell_clamped_f64(&self, wx: f64) -> u32 {
+        let cs = f64::from(self.cell_size_px);
+        let fx = ((wx - f64::from(self.origin_world[0])) / cs).floor();
+        let max_c = f64::from(self.width.saturating_sub(1));
+        if !fx.is_finite() {
+            return 0;
+        }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let clamped = fx.clamp(0.0, max_c) as u32;
         clamped
     }
 
-    fn world_y_to_cell_clamped(&self, wy: f32) -> u32 {
-        let fy = ((wy - self.origin_world[1]) / self.cell_size_px).floor();
-        let max_c = f32::from(u16::try_from(self.height.saturating_sub(1)).unwrap_or(0));
+    fn world_y_to_cell_clamped_f64(&self, wy: f64) -> u32 {
+        let cs = f64::from(self.cell_size_px);
+        let fy = ((wy - f64::from(self.origin_world[1])) / cs).floor();
+        let max_c = f64::from(self.height.saturating_sub(1));
+        if !fy.is_finite() {
+            return 0;
+        }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let clamped = fy.clamp(0.0, max_c) as u32;
         clamped

@@ -245,7 +245,8 @@ impl RenderFeatureRegistry {
                     }
                 }
             }
-            for pass in manifest.declared_passes {
+            for mut pass in manifest.declared_passes {
+                pass.optional |= manifest.optional;
                 plan.add_pass(pass);
             }
             feature_statuses.insert(manifest.name, FeatureStatus::Active);

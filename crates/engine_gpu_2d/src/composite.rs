@@ -7,7 +7,7 @@
 use bytemuck::{Pod, Zeroable};
 use engine_camera::{ViewCrop, ViewInfo, zoomed_scale};
 use engine_gpu::{
-    BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
+    BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferDesc, BufferHandle,
     BufferUsage, ClearColor, ColorAttachment, ColorTargetState, CullMode, GpuDevice, GpuError,
     PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, ShaderDesc,
@@ -863,6 +863,8 @@ pub struct CompositeUpscaler2d {
     bgl: BindGroupLayoutHandle,
     shader: ShaderHandle,
     pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
+    active_bg: Option<(TextureHandle, BindGroupHandle)>,
+    retired_bgs: Vec<BindGroupHandle>,
 }
 
 impl CompositeUpscaler2d {
@@ -912,7 +914,91 @@ impl CompositeUpscaler2d {
             bgl,
             shader,
             pipelines: Vec::new(),
+            active_bg: None,
+            retired_bgs: Vec::new(),
         })
+    }
+
+    /// Flushes retired bind groups from prior completed frame submissions.
+    pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
+        for bg in self.retired_bgs.drain(..) {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+    }
+
+    fn ensure_scene_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene_margin_tex: TextureHandle,
+    ) -> Result<BindGroupHandle, GpuError> {
+        if let Some((cached_tex, bg)) = self.active_bg
+            && cached_tex == scene_margin_tex
+        {
+            return Ok(bg);
+        }
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "composite_upscale_2d_cached_bg".to_owned(),
+            layout: self.bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: self.ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(scene_margin_tex),
+                },
+            ],
+        })?;
+        if let Some((_, old_bg)) = self.active_bg.replace((scene_margin_tex, bg)) {
+            self.retired_bgs.push(old_bg);
+        }
+        Ok(bg)
+    }
+
+    /// Encodes `scene_margin_tex -> dst_tex` (`dst_format`) onto an existing [`engine_gpu::FrameEncoder`]
+    /// without submitting mid-frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_to_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut engine_gpu::FrameEncoder,
+        scene_margin_tex: TextureHandle,
+        dst_tex: TextureHandle,
+        dst_format: TextureFormat,
+        layout: &ViewportLayout2d,
+        sub_texel_frac: [f32; 2],
+    ) -> Result<(), GpuError> {
+        let srgb_output = dst_format.is_srgb();
+        let pipe = self.ensure_pipeline(gpu, dst_format)?;
+        let uniform = CompositeUniform2d::from_layout(layout, sub_texel_frac, srgb_output);
+        gpu.write_buffer(self.ubo, 0, bytemuck::bytes_of(&uniform))?;
+        let bg = self.ensure_scene_bg(gpu, scene_margin_tex)?;
+        let clear = composite_clear_color_2d(layout.bar_rgba8, srgb_output);
+        let (dst_w, dst_h) = gpu.texture_dimensions(dst_tex)?;
+        let scissor = clip_composite_scissor_2d(layout.scissor_rect_px, dst_w, dst_h);
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "composite_upscale_2d_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(dst_tex, clear)],
+                depth_attachment: None,
+            },
+            |pass| {
+                if let Some([sx, sy, sw, sh]) = scissor {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    pass.set_pipeline(pipe)?;
+                    pass.set_bind_group(0, bg)?;
+                    pass.draw(0..3, 0..1);
+                }
+                Ok(())
+            },
+        )
     }
 
     fn ensure_pipeline(
@@ -1073,6 +1159,10 @@ impl CompositeUpscaler2d {
 
     /// Destroys all GPU handles owned by this [`CompositeUpscaler2d`].
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        self.begin_frame(gpu);
+        if let Some((_, bg)) = self.active_bg.take() {
+            gpu.destroy_bind_group(bg)?;
+        }
         for (_, pipe) in self.pipelines.drain(..) {
             gpu.destroy_render_pipeline(pipe)?;
         }

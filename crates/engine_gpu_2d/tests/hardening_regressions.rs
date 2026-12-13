@@ -4002,3 +4002,183 @@ fn repro_s36_bug6_vector_shape2d_cpu_gpu_parity_on_inf_and_spritesheet2d_uv_boun
         "SpriteSheet2d::frame_uv must never emit out-of-atlas UVs > 1.0 when grid cols/rows exceed tex_size_px: {uv3:?}"
     );
 }
+
+#[test]
+fn repro_s37_bug3_skinned_mesh2d_miniature_rest_bone_inverse_and_nan_inf_sanitization() {
+    use engine_gpu_2d::{Bone2d, BoneTransform2d, Layer2d, MeshCage2d, Rig2d, SkinnedMesh2d};
+
+    let rig = Rig2d {
+        bones: vec![Bone2d {
+            name: "mini".to_owned(),
+            parent: None,
+            length_px: 1.0,
+            rest_local: BoneTransform2d {
+                pos_px: [10.0, 0.0],
+                rotation_rad: 0.0,
+                scale: [1.0e-5, 1.0e-5],
+            },
+        }],
+        attachments: Vec::new(),
+    };
+    let mut sm = SkinnedMesh2d::from_grid(
+        "part",
+        1,
+        1,
+        [10.0, 0.0],
+        [2.0, 2.0],
+        [-2.0e38, 0.0, 2.0e38, 1.0],
+        None,
+        Layer2d::ACTORS,
+    );
+    assert!(
+        sm.vertices
+            .iter()
+            .all(|v| v.uv.iter().all(|u| u.is_finite())),
+        "SkinnedMesh2d::from_grid must not emit NaN/Inf UVs on wide finite uv_rect"
+    );
+    sm.bake_inverse_bind_poses(&rig);
+    sm.sort_y_offset = 2.0e38;
+    let deformed = sm.deform(&rig, &rig.rest_pose(), [0.0, 0.0], false, None, 2.0e38);
+    assert!(
+        (deformed.vertices[0].pos_px[0] - 10.0).abs() < 1e-3,
+        "miniature 1e-5 rest-bone inverse bind pose must preserve bind vertex at x=10.0, got {:?}",
+        deformed.vertices[0].pos_px
+    );
+    assert!(
+        deformed.sort_y.is_finite(),
+        "SkinnedMesh2d::deform must clamp sort_y in f64 instead of overflowing to +Inf"
+    );
+
+    let mut cage = MeshCage2d::new(1, 1, [0.0, 0.0], [10.0, 10.0]);
+    cage.set_offset(0, 0, [-2.0e38, 0.0]);
+    cage.set_offset(1, 0, [2.0e38, 0.0]);
+    let disp = cage.sample_displacement([0.0, 0.0]);
+    assert!(
+        disp.iter().all(|v| v.is_finite()),
+        "MeshCage2d::sample_displacement must not emit 0 * Inf = NaN at cage boundary: {disp:?}"
+    );
+}
+
+#[test]
+fn repro_s37_bug4_build_caster_shadow_2d_preserves_1e8_row_offsets_and_guards_wide_contact_overflow()
+ {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        OpaqueBounds2d, ShadowCaster2d, ShadowSettings2d, Sprite2d, SpriteShadowCaster2d,
+        build_caster_shadow_2d,
+    };
+
+    let sp_near = Sprite2d::new(TextureSlotHandle::invalid(), [0.0, 20.0], [16.0, 16.0]);
+    let sp_far = Sprite2d::new(TextureSlotHandle::invalid(), [1.0e8, 20.0], [16.0, 16.0]);
+    let bounds = Some(OpaqueBounds2d {
+        min_px: [3, 0],
+        max_px: [13, 16],
+    });
+    let no_pad_settings = ShadowSettings2d {
+        contact_pad_x: 0.0,
+        ..ShadowSettings2d::enabled_default()
+    };
+    let sh_near = build_caster_shadow_2d(
+        &SpriteShadowCaster2d::new(sp_near, [16, 16], ShadowCaster2d::default())
+            .with_opaque_bounds(bounds),
+        &no_pad_settings,
+    );
+    let sh_far = build_caster_shadow_2d(
+        &SpriteShadowCaster2d::new(sp_far, [16, 16], ShadowCaster2d::default())
+            .with_opaque_bounds(bounds),
+        &no_pad_settings,
+    );
+    assert!(
+        !sh_far.contact.is_empty()
+            && sh_far.contact[0].origin_px[0]
+                != sh_far.contact[sh_far.contact.len() / 2].origin_px[0]
+            && ((f64::from(sh_far.contact[0].origin_px[0]) - 1.0e8)
+                - f64::from(sh_near.contact[0].origin_px[0]))
+            .abs()
+                <= 8.0,
+        "build_caster_shadow_2d at 1e8 must compute Pillow contact row offsets in f64 before f32 output: {:?}",
+        sh_far.contact
+    );
+
+    let wide_caster = SpriteShadowCaster2d::new(
+        sp_near,
+        [16, 16],
+        ShadowCaster2d::contact_only().with_contact_size(Some(2.0e38), Some(4.0)),
+    );
+    let wide_settings = ShadowSettings2d {
+        contact_pad_x: 2.0e38,
+        ..ShadowSettings2d::enabled_default()
+    };
+    let sh_wide = build_caster_shadow_2d(&wide_caster, &wide_settings);
+    assert!(
+        sh_wide
+            .contact
+            .iter()
+            .all(|q| q.origin_px.iter().all(|v| v.is_finite())
+                && q.width_px.is_finite()
+                && q.height_px.is_finite()),
+        "build_caster_shadow_2d must never emit -Inf/NaN contact quad origins: {:?}",
+        sh_wide.contact
+    );
+}
+
+#[test]
+fn repro_s37_bug5_fog_of_war_grid2d_f64_circle_reveal_and_wide_coordinate_queries() {
+    use engine_gpu_2d::FogOfWarGrid2d;
+
+    let mut distant_grid = FogOfWarGrid2d::new(4, 4, [1.0e20, 1.0e20], 10.0);
+    distant_grid.reveal_circle([0.0, 0.0], 2.0e19);
+    assert_eq!(
+        distant_grid.to_rgba8()[0],
+        0,
+        "FogOfWarGrid2d::reveal_circle must not falsely reveal out-of-range distant cells via f32 +Inf <= +Inf"
+    );
+
+    let mut wide_grid = FogOfWarGrid2d::new(4, 2, [-2.0e38, 0.0], 2.0e38);
+    wide_grid.reveal_circle([1.0e38, 1.0e38], 1.5e38);
+    assert!(
+        wide_grid.is_explored_world([1.0e38, 1.0e38]),
+        "FogOfWarGrid2d::is_explored_world must evaluate cell coordinates in f64 without overflowing f32"
+    );
+    assert!(
+        wide_grid.world_size_px().iter().all(|v| v.is_finite()),
+        "FogOfWarGrid2d::world_size_px must clamp finite products instead of overflowing to +Inf"
+    );
+}
+
+#[test]
+fn repro_s37_bug6_distortion_and_weather_authored_state_digests_and_color_lut2d_cube_parser() {
+    use engine_gpu_2d::{ColorLut2d, Distortion2d, Weather2dSettings};
+
+    let d0 = Distortion2d::vortex_swirl([10.0, 10.0], 20.0, 5.0, 0.0);
+    let d3600 = Distortion2d::vortex_swirl([10.0, 10.0], 20.0, 5.0, 3600.0);
+    assert_ne!(
+        d0.state_digest_u64(),
+        d3600.state_digest_u64(),
+        "Distortion2d::state_digest_u64 must hash authored time_secs directly without 3600s modulo collision"
+    );
+
+    let w0 = Weather2dSettings::rain_storm(0.0);
+    let w3600 = Weather2dSettings::rain_storm(3600.0);
+    assert_ne!(
+        w0.state_digest_u64(),
+        w3600.state_digest_u64(),
+        "Weather2dSettings::state_digest_u64 must hash authored time_secs directly without 3600s modulo collision"
+    );
+
+    let lut = ColorLut2d::from_rgb_fn("Cinema #1", |rgb| rgb);
+    let reparsed = ColorLut2d::parse_cube(lut.encode_cube().as_bytes()).unwrap();
+    assert_eq!(reparsed.title(), "Cinema #1");
+    assert_eq!(reparsed.state_digest_u64(), lut.state_digest_u64());
+
+    let bad_cube_order = b"0.0 0.0 0.0\n1.0 0.0 0.0\nLUT_3D_SIZE 2\n0.0 1.0 0.0\n1.0 1.0 0.0\n0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n";
+    assert!(
+        ColorLut2d::parse_cube(bad_cube_order).is_err(),
+        "ColorLut2d::parse_cube must reject RGB data rows appearing before LUT_3D_SIZE"
+    );
+    let header_after_data = b"LUT_3D_SIZE 2\n0.0 0.0 0.0\nDOMAIN_MAX 2.0 2.0 2.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n";
+    assert!(
+        ColorLut2d::parse_cube(header_after_data).is_err(),
+        "ColorLut2d::parse_cube must reject header directives after RGB table data begins"
+    );
+}

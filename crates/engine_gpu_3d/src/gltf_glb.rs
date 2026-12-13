@@ -239,7 +239,23 @@ pub struct GlbSceneInstance3d {
 #[must_use]
 #[inline]
 pub fn is_mirrored_winding(world_matrix: [[f32; 4]; 4]) -> bool {
-    let det = glam::Mat3::from_mat4(Mat4::from_cols_array_2d(&world_matrix)).determinant();
+    let mut max_abs = 0.0_f64;
+    for col in world_matrix.iter().take(3) {
+        for &v in col.iter().take(3) {
+            if !v.is_finite() {
+                return false;
+            }
+            max_abs = max_abs.max(f64::from(v).abs());
+        }
+    }
+    if max_abs <= 0.0 {
+        return false;
+    }
+    let s = |c: usize, r: usize| f64::from(world_matrix[c][r]) / max_abs;
+    let c0 = glam::DVec3::new(s(0, 0), s(0, 1), s(0, 2));
+    let c1 = glam::DVec3::new(s(1, 0), s(1, 1), s(1, 2));
+    let c2 = glam::DVec3::new(s(2, 0), s(2, 1), s(2, 2));
+    let det = glam::DMat3::from_cols(c0, c1, c2).determinant();
     det.is_finite() && det < 0.0
 }
 
@@ -742,19 +758,30 @@ fn safe_norm_quat_glb(q: [f32; 4]) -> Quat {
     if !q.iter().all(|v| v.is_finite()) {
         return Quat::IDENTITY;
     }
-    let max_abs = q[0].abs().max(q[1].abs()).max(q[2].abs()).max(q[3].abs());
-    if max_abs <= 1e-30 {
+    let max_abs = f64::from(q[0])
+        .abs()
+        .max(f64::from(q[1]).abs())
+        .max(f64::from(q[2]).abs())
+        .max(f64::from(q[3]).abs());
+    if max_abs <= 0.0 {
         return Quat::IDENTITY;
     }
-    let scaled = Quat::from_xyzw(
-        q[0] / max_abs,
-        q[1] / max_abs,
-        q[2] / max_abs,
-        q[3] / max_abs,
+    let (sx, sy, sz, sw) = (
+        f64::from(q[0]) / max_abs,
+        f64::from(q[1]) / max_abs,
+        f64::from(q[2]) / max_abs,
+        f64::from(q[3]) / max_abs,
     );
-    let len_sq = scaled.length_squared();
-    if len_sq.is_finite() && len_sq > 1e-12 {
-        scaled / len_sq.sqrt()
+    let len = (sx * sx + sy * sy + sz * sz + sw * sw).sqrt();
+    if len.is_finite() && len > 0.0 {
+        #[allow(clippy::cast_possible_truncation)]
+        let out = Quat::from_xyzw(
+            (sx / len) as f32,
+            (sy / len) as f32,
+            (sz / len) as f32,
+            (sw / len) as f32,
+        );
+        if out.is_finite() { out } else { Quat::IDENTITY }
     } else {
         Quat::IDENTITY
     }

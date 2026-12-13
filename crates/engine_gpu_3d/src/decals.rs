@@ -316,10 +316,16 @@ impl Decal3d {
             let nx = f64::from(surface_normal[0]);
             let ny = f64::from(surface_normal[1]);
             let nz = f64::from(surface_normal[2]);
-            let len = (nx * nx + ny * ny + nz * nz).sqrt();
-            if len > 1e-18 {
-                #[allow(clippy::cast_possible_truncation)]
-                Vec3::new((nx / len) as f32, (ny / len) as f32, (nz / len) as f32)
+            let max_abs = nx.abs().max(ny.abs()).max(nz.abs());
+            if max_abs > 0.0 {
+                let (sx, sy, sz) = (nx / max_abs, ny / max_abs, nz / max_abs);
+                let len = (sx * sx + sy * sy + sz * sz).sqrt();
+                if len.is_finite() && len > 0.0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    Vec3::new((sx / len) as f32, (sy / len) as f32, (sz / len) as f32)
+                } else {
+                    Vec3::Y
+                }
             } else {
                 Vec3::Y
             }
@@ -384,21 +390,26 @@ impl Decal3d {
         if !self.rotation.iter().all(|v| v.is_finite()) {
             return Quat::IDENTITY;
         }
-        let max_abs = self
-            .rotation
-            .iter()
-            .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
-        if max_abs <= 1e-20 {
+        let (qx, qy, qz, qw) = (
+            f64::from(self.rotation[0]),
+            f64::from(self.rotation[1]),
+            f64::from(self.rotation[2]),
+            f64::from(self.rotation[3]),
+        );
+        let max_abs = qx.abs().max(qy.abs()).max(qz.abs()).max(qw.abs());
+        if max_abs <= 0.0 {
             return Quat::IDENTITY;
         }
-        let scaled = Quat::from_array([
-            self.rotation[0] / max_abs,
-            self.rotation[1] / max_abs,
-            self.rotation[2] / max_abs,
-            self.rotation[3] / max_abs,
-        ]);
-        if scaled.length_squared() > 1e-12 {
-            let n = scaled.normalize();
+        let (sx, sy, sz, sw) = (qx / max_abs, qy / max_abs, qz / max_abs, qw / max_abs);
+        let len = (sx * sx + sy * sy + sz * sz + sw * sw).sqrt();
+        if len.is_finite() && len > 0.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            let n = Quat::from_xyzw(
+                (sx / len) as f32,
+                (sy / len) as f32,
+                (sz / len) as f32,
+                (sw / len) as f32,
+            );
             if n.is_finite() { n } else { Quat::IDENTITY }
         } else {
             Quat::IDENTITY

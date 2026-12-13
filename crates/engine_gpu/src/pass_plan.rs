@@ -374,7 +374,7 @@ impl PassPlan {
                             reason,
                         },
                     );
-                } else if !must_run[idx] && pass.optional {
+                } else if !must_run[idx] {
                     statuses.insert(
                         pass.name.clone(),
                         ResolvedPassStatus::SkippedUnsupported { reason },
@@ -398,6 +398,35 @@ impl PassPlan {
                     queue.push_back(fb_idx);
                 }
             }
+        }
+
+        // Reconcile `SubstitutedByFallback`: if a pass's terminal fallback did not execute
+        // (e.g. an optional fallback chain skipped on a lower tier), report `SkippedUnsupported`
+        // rather than claiming substitution by a pass that never ran.
+        let mut stale_substitutions = Vec::new();
+        for (idx, pass) in self.passes.iter().enumerate() {
+            if let Some(ResolvedPassStatus::SubstitutedByFallback { reason, .. }) =
+                statuses.get(pass.name.as_str())
+            {
+                let mut cur_idx = idx;
+                while let Some(fb_name) = &self.passes[cur_idx].fallback_pass {
+                    let next_idx = pass_index[fb_name.as_str()];
+                    if matches!(
+                        statuses.get(self.passes[cur_idx].name.as_str()),
+                        Some(ResolvedPassStatus::SubstitutedByFallback { .. })
+                    ) {
+                        cur_idx = next_idx;
+                    } else {
+                        break;
+                    }
+                }
+                if !will_run[cur_idx] {
+                    stale_substitutions.push((pass.name.clone(), reason.clone()));
+                }
+            }
+        }
+        for (name, reason) in stale_substitutions {
+            statuses.insert(name, ResolvedPassStatus::SkippedUnsupported { reason });
         }
 
         // Verify deterministic read-after-write ordering across active passes, substituting any

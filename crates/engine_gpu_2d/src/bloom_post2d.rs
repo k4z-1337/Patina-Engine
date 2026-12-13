@@ -110,14 +110,27 @@ const _: () = {
 
 /// World-aligned grid anchor in scene target texels (`rem_euclid` against `density << (levels - 1)`).
 ///
-/// Computed in `i64` so extreme negative origins (`i32::MIN`) never overflow.
+/// Computed in `i64` so extreme negative or `+100 km` origins never overflow.
 #[must_use]
 pub fn bloom_anchor_2d(target_origin_texels: [i32; 2], density: u32, levels: u32) -> [i32; 2] {
+    bloom_anchor_i64_2d(
+        [
+            i64::from(target_origin_texels[0]),
+            i64::from(target_origin_texels[1]),
+        ],
+        density,
+        levels,
+    )
+}
+
+/// `i64`-origin overload of [`bloom_anchor_2d`] preserving exact periodic phase beyond `i32::MAX` texels.
+#[must_use]
+pub fn bloom_anchor_i64_2d(target_origin_texels: [i64; 2], density: u32, levels: u32) -> [i32; 2] {
     let d = u64::from(density.clamp(1, MAX_BLOOM_DENSITY_2D));
     let n = levels.clamp(1, MAX_BLOOM_LEVELS_2D);
     let p = i64::try_from(d << (n - 1)).unwrap_or(1).max(1);
-    let ax = i32::try_from(i64::from(target_origin_texels[0]).rem_euclid(p)).unwrap_or(0);
-    let ay = i32::try_from(i64::from(target_origin_texels[1]).rem_euclid(p)).unwrap_or(0);
+    let ax = i32::try_from(target_origin_texels[0].rem_euclid(p)).unwrap_or(0);
+    let ay = i32::try_from(target_origin_texels[1].rem_euclid(p)).unwrap_or(0);
     [ax, ay]
 }
 
@@ -592,6 +605,20 @@ struct BloomChainGpu2d {
     bright_bg: BindGroupHandle,
     resolve_bg: BindGroupHandle,
     levels: Vec<BloomLevelGpu2d>,
+}
+
+/// Prepared level-0 glow output returned by [`WorldBloom2dPass::encode_glow`] for fused
+/// native-resolution [`crate::PostResolve2dPass`] consumption (`origin/main:LookPasses` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BloomGlowPrepared2d {
+    /// Level-0 bloom pyramid texture containing the reconstructed multi-level Kawase glow.
+    pub l0_texture: TextureHandle,
+    /// Backing dimensions `[width, height]` of [`Self::l0_texture`] in texels.
+    pub l0_size: [u32; 2],
+    /// World-anchored sub-block offset `[ax, ay]` in scene texels (`0 <= anchor < density * 2^(levels - 1)`).
+    pub anchor: [i32; 2],
+    /// Number of active pyramid levels encoded into [`Self::l0_texture`].
+    pub levels: u32,
 }
 
 /// Lazy GPU executor for world-anchored multi-level Dual-Filter Kawase 2D bloom (`ADR-0006` §2, D10).
@@ -1230,6 +1257,152 @@ impl WorldBloom2dPass {
         )?;
 
         Ok(u32::try_from(2 * level_count).unwrap_or(0))
+    }
+
+    /// Builds the world-anchored Dual-Filter Kawase bloom pyramid from `scene_tex` (`Rgba8Unorm`)
+    /// into internal `L0` without resolving over `scene_tex`, returning
+    /// `Some(`[`BloomGlowPrepared2d`]`)` for fused native-resolution
+    /// [`crate::PostResolve2dPass`] consumption (`origin/main:LookPasses` parity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_glow(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        scene_tex: TextureHandle,
+        scene_size: [u32; 2],
+        target_origin_texels: [i64; 2],
+        density: u32,
+        quality: LookQuality2d,
+        settings: &BloomSettings2d,
+    ) -> Result<Option<BloomGlowPrepared2d>, GpuError> {
+        if scene_size[0] == 0 || scene_size[1] == 0 || !settings.is_active_for_quality(quality) {
+            return Ok(None);
+        }
+        let cfg = settings.sanitized();
+        let d = density.clamp(1, MAX_BLOOM_DENSITY_2D);
+        let n = cfg.levels;
+        self.ensure_chain(gpu, scene_size, d, n)?;
+
+        let anchor = bloom_anchor_i64_2d(target_origin_texels, d, n);
+        let chain = self.chain.as_ref().expect("bloom chain ensured");
+        #[allow(clippy::cast_precision_loss)]
+        let scene_sz_f = [scene_size[0] as f32, scene_size[1] as f32];
+        let d_i32 = i32::try_from(d).unwrap_or(1);
+
+        gpu.write_buffer(
+            self.bright_ubo,
+            0,
+            bytemuck::bytes_of(&BloomUniform2d {
+                anchor,
+                density: d_i32,
+                threshold: cfg.threshold,
+                down_offset: cfg.down_offset,
+                up_offset: cfg.up_offset,
+                _pad: scene_sz_f,
+            }),
+        )?;
+
+        for lvl in &chain.levels {
+            #[allow(clippy::cast_precision_loss)]
+            let src_sz_f = [lvl.size[0] as f32, lvl.size[1] as f32];
+            let u = BloomUniform2d {
+                anchor,
+                density: d_i32,
+                threshold: cfg.threshold,
+                down_offset: cfg.down_offset,
+                up_offset: cfg.up_offset,
+                _pad: src_sz_f,
+            };
+            gpu.write_buffer(lvl.down_ubo, 0, bytemuck::bytes_of(&u))?;
+            gpu.write_buffer(lvl.up_ubo, 0, bytemuck::bytes_of(&u))?;
+        }
+
+        enc.copy_texture_to_texture_mip(
+            gpu,
+            scene_tex,
+            0,
+            chain.snapshot_tex,
+            0,
+            scene_size[0],
+            scene_size[1],
+        )?;
+
+        let bright_pipe = self.bright_pipe;
+        let down_pipe = self.down_pipe;
+        let up_pipe = self.up_pipe;
+        let bright_bg = chain.bright_bg;
+        let l0_tex = chain.levels[0].texture;
+        let l0_sz = chain.levels[0].size;
+
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "world_bloom_2d_bright_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(l0_tex, ClearColor::BLACK)],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(bright_pipe)?;
+                rp.set_bind_group(0, bright_bg)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )?;
+
+        let level_count = chain.levels.len();
+        for i in 0..level_count - 1 {
+            let dst_tex = chain.levels[i + 1].texture;
+            let src_bg = chain.levels[i].down_bg;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "world_bloom_2d_down_pass".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        dst_tex,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |rp| {
+                    rp.set_pipeline(down_pipe)?;
+                    rp.set_bind_group(0, src_bg)?;
+                    rp.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+        }
+
+        for i in (0..level_count - 1).rev() {
+            let dst_tex = chain.levels[i].texture;
+            let src_bg = chain.levels[i + 1].up_bg;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "world_bloom_2d_up_pass".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        dst_tex,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |rp| {
+                    rp.set_pipeline(up_pipe)?;
+                    rp.set_bind_group(0, src_bg)?;
+                    rp.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+        }
+
+        Ok(Some(BloomGlowPrepared2d {
+            l0_texture: l0_tex,
+            l0_size: l0_sz,
+            anchor,
+            levels: n,
+        }))
     }
 
     /// Releases all GPU resources owned by this bloom pass.

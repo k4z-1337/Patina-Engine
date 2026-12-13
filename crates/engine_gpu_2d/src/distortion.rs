@@ -283,14 +283,51 @@ impl Distortion2d {
         }
     }
 
-    /// Deterministic cross-width `u64` FNV-1a state digest.
+    /// Deterministic cross-width `u64` FNV-1a state digest over all authored fields.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let gpu = self.to_gpu();
-        for &b in bytemuck::bytes_of(&gpu) {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
+        let mix_bytes = |state: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *state ^= u64::from(b);
+                *state = state.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let mix_f32 = |state: &mut u64, v: f32| {
+            let bits = if v == 0.0 {
+                0_u32
+            } else if v.is_nan() {
+                0x7fc0_0000_u32
+            } else {
+                v.to_bits()
+            };
+            mix_bytes(state, &bits.to_le_bytes());
+        };
+        let shape_tag: u8 = match self.shape {
+            DistortionShape2d::ShockwaveRing => 0,
+            DistortionShape2d::HeatHaze => 1,
+            DistortionShape2d::VortexSwirl => 2,
+            DistortionShape2d::RippleWave => 3,
+        };
+        mix_bytes(&mut h, &[shape_tag]);
+        for v in [
+            self.center_px[0],
+            self.center_px[1],
+            self.half_size_px[0],
+            self.half_size_px[1],
+            self.strength_px,
+            self.chromatic_aberration_px,
+            self.ring_radius,
+            self.ring_thickness,
+            self.frequency,
+            self.speed,
+            self.time_secs,
+            self.rim_tint[0],
+            self.rim_tint[1],
+            self.rim_tint[2],
+            self.rim_strength,
+        ] {
+            mix_f32(&mut h, v);
         }
         h
     }

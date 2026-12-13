@@ -1368,12 +1368,23 @@ impl GpuDevice {
                 limit: max_dim,
             });
         }
-        if desc.usage.contains(TextureUsage::STORAGE) && !capabilities.has_storage_buffers {
-            return Err(GpuError::UnsupportedCapability {
-                capability: "storage_textures",
-                active_tier: capabilities.tier,
-                fix_hint: "use render attachments or sampled textures on Tier0WebGl2Compat",
-            });
+        if desc.usage.contains(TextureUsage::STORAGE) {
+            if !capabilities.has_storage_buffers {
+                return Err(GpuError::UnsupportedCapability {
+                    capability: "storage_textures",
+                    active_tier: capabilities.tier,
+                    fix_hint: "use render attachments or sampled textures on Tier0WebGl2Compat",
+                });
+            }
+            if !desc.format.supports_storage() {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "TextureDesc.format",
+                    detail: format!(
+                        "texture `{}` format {:?} does not support TextureUsage::STORAGE (use Rgba8Unorm, Rgba16Float, or Rgba32Float)",
+                        desc.label, desc.format
+                    ),
+                });
+            }
         }
         let samples = desc.sample_count.max(1);
         let mip_levels = desc.mip_levels.max(1);
@@ -1828,6 +1839,26 @@ impl GpuDevice {
                 detail: "WGSL shader source cannot be empty".to_owned(),
             });
         }
+        let module = wgpu::naga::front::wgsl::parse_str(&desc.wgsl).map_err(|e| {
+            GpuError::ShaderValidation {
+                name: desc.label.clone(),
+                detail: format!("WGSL parse error:\n{}", e.emit_to_string(&desc.wgsl)),
+            }
+        })?;
+        let mut naga_caps = wgpu::naga::valid::Capabilities::empty();
+        if self.capabilities.has_texture_binding_arrays {
+            naga_caps |= wgpu::naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                | wgpu::naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+        }
+        if self.capabilities.has_subgroups {
+            naga_caps |= wgpu::naga::valid::Capabilities::SUBGROUP;
+        }
+        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), naga_caps)
+            .validate(&module)
+            .map_err(|e| GpuError::ShaderValidation {
+                name: desc.label.clone(),
+                detail: format!("naga validation error: {e}"),
+            })?;
         let raw = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2099,6 +2130,20 @@ impl GpuDevice {
                     ),
                 });
             }
+            if entry.kind == BindingKind::StorageBufferReadWrite
+                && entry
+                    .visibility
+                    .to_wgpu()
+                    .contains(wgpu::ShaderStages::VERTEX)
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "BindGroupLayoutEntry.visibility",
+                    detail: format!(
+                        "bind group layout `{}` @binding({}): StorageBufferReadWrite cannot be visible to ShaderStages::VERTEX in WebGPU",
+                        desc.label, entry.binding
+                    ),
+                });
+            }
             if matches!(
                 entry.kind,
                 BindingKind::StorageBufferReadOnly | BindingKind::StorageBufferReadWrite
@@ -2111,6 +2156,20 @@ impl GpuDevice {
                 });
             }
             let count = if let Some(array_len) = entry.array_count {
+                if !matches!(
+                    entry.kind,
+                    BindingKind::Texture2d
+                        | BindingKind::Texture2dUnfilterable
+                        | BindingKind::DepthTexture2d
+                ) {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "BindGroupLayoutEntry.array_count",
+                        detail: format!(
+                            "bind group layout `{}` @binding({}): array_count is only supported on 2D texture bindings, got {:?}",
+                            desc.label, entry.binding, entry.kind
+                        ),
+                    });
+                }
                 if !capabilities.has_texture_binding_arrays {
                     return Err(GpuError::UnsupportedCapability {
                         capability: "texture_binding_arrays",
@@ -2778,6 +2837,84 @@ impl GpuDevice {
                     active_tier: capabilities.tier,
                     fix_hint: "fall back to sample_count = 1 when max_msaa_samples < 4",
                 });
+            }
+        }
+        if desc.color_targets.len() > 8 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPipelineDesc.color_targets",
+                detail: format!(
+                    "render pipeline `{}` declares {} color targets, exceeding WebGPU maximum 8",
+                    desc.label,
+                    desc.color_targets.len()
+                ),
+            });
+        }
+        if desc.vertex_buffers.len() > 8 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPipelineDesc.vertex_buffers",
+                detail: format!(
+                    "render pipeline `{}` declares {} vertex buffers, exceeding WebGPU maximum 8",
+                    desc.label,
+                    desc.vertex_buffers.len()
+                ),
+            });
+        }
+        let mut seen_vertex_locations: u32 = 0;
+        for (slot, vb) in desc.vertex_buffers.iter().enumerate() {
+            if vb.array_stride > 2048 || vb.array_stride % 4 != 0 {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "VertexBufferLayout.array_stride",
+                    detail: format!(
+                        "render pipeline `{}` vertex buffer {slot}: array_stride {} must be a 4-byte multiple <= 2048",
+                        desc.label, vb.array_stride
+                    ),
+                });
+            }
+            for attr in &vb.attributes {
+                if attr.shader_location >= 16 {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "VertexAttribute.shader_location",
+                        detail: format!(
+                            "render pipeline `{}` vertex buffer {slot}: shader_location {} must be < 16",
+                            desc.label, attr.shader_location
+                        ),
+                    });
+                }
+                let loc_bit = 1u32 << attr.shader_location;
+                if (seen_vertex_locations & loc_bit) != 0 {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "VertexAttribute.shader_location",
+                        detail: format!(
+                            "render pipeline `{}` declares duplicate @location({}) across vertex attributes",
+                            desc.label, attr.shader_location
+                        ),
+                    });
+                }
+                seen_vertex_locations |= loc_bit;
+                let attr_end = attr
+                    .offset
+                    .checked_add(attr.format.byte_size())
+                    .ok_or_else(|| GpuError::InvalidDescriptor {
+                        field: "VertexAttribute.offset",
+                        detail: format!(
+                            "render pipeline `{}` vertex buffer {slot} @location({}): offset {} overflowed u64",
+                            desc.label, attr.shader_location, attr.offset
+                        ),
+                    })?;
+                let max_end = if vb.array_stride > 0 {
+                    vb.array_stride
+                } else {
+                    2048
+                };
+                if attr_end > max_end {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "VertexAttribute.offset",
+                        detail: format!(
+                            "render pipeline `{}` vertex buffer {slot} @location({}): attribute byte range {}..{attr_end} exceeds stride {max_end}",
+                            desc.label, attr.shader_location, attr.offset
+                        ),
+                    });
+                }
             }
         }
         for (i, ct) in desc.color_targets.iter().enumerate() {

@@ -35,14 +35,14 @@ use serde::{Deserialize, Serialize};
 use crate::light_proxy2d::{
     LightProxy2d, LightingSettings2d, part_aabb_2d, srgb_decode_2d, srgb_tables_2d, unit_tint_2d,
 };
-use crate::lighting_25d::{LightGroup2d, LitMode2d, LitSurface2d, SpriteEmissive2d};
+use crate::lighting_25d::{LightGlow2d, LightGroup2d, LitMode2d, LitSurface2d, SpriteEmissive2d};
 use crate::oblique::{
     ExpandedObliqueMeshBatch2d, ExpandedObliqueMeshInfo2d, GpuObliqueVertex2d, ObliqueMeshInput2d,
     expand_oblique_mesh_inputs_2d,
 };
 use crate::proxy_occlusion2d::{
-    CasterGroupKey2d, ExtractedDirectionalLight2d, OcclusionMap2dPass, ProxyInstance2d,
-    ProxySpriteSource2d,
+    CasterGroupKey2d, ExtractedDirectionalLight2d, OcclusionMap2dPass, ProxyCasterInput2d,
+    ProxyInstance2d, ProxySpriteSource2d,
 };
 use crate::renderer::{MaskInteraction, SpriteMaskInteraction};
 use crate::sort_key::RenderLayer2d;
@@ -147,11 +147,14 @@ pub struct ExtractedLitPointLight2d {
     pub radius: f32,
     /// Radial quantization bands (`>= 1`).
     pub bands: u32,
+    /// Optional post-grade atmospheric halo emitted into [`crate::PostLights2dPass`] in
+    /// [`crate::LightingTier2d::Lit`] (`None` shades surfaces only without double-drawing a post disc).
+    pub glow: Option<LightGlow2d>,
 }
 
 impl ExtractedLitPointLight2d {
     /// Constructs a [`ExtractedLitPointLight2d`] decoding authored sRGB `rgb8` bytes via the exact
-    /// `ADR-0007` [`srgb_decode_2d`] table.
+    /// `ADR-0007` [`srgb_decode_2d`] table (`glow` defaults to `None`).
     #[must_use]
     pub fn from_srgb8(
         stable_id: u64,
@@ -168,7 +171,15 @@ impl ExtractedLitPointLight2d {
             intensity,
             radius,
             bands: bands.max(1),
+            glow: None,
         }
+    }
+
+    /// Attaches an optional post-grade [`LightGlow2d`] halo for [`crate::LookPasses2d`].
+    #[must_use]
+    pub const fn with_glow(mut self, glow: Option<LightGlow2d>) -> Self {
+        self.glow = glow;
+        self
     }
 }
 
@@ -193,6 +204,9 @@ pub struct ExtractedSpotLight2d {
     pub outer_deg: f32,
     /// Radial quantization bands (`>= 1`, `4` default).
     pub bands: u32,
+    /// Optional post-grade atmospheric halo emitted into [`crate::PostLights2dPass`] in
+    /// [`crate::LightingTier2d::Lit`].
+    pub glow: Option<LightGlow2d>,
 }
 
 impl ExtractedSpotLight2d {
@@ -219,7 +233,15 @@ impl ExtractedSpotLight2d {
             inner_deg: cone_deg[0],
             outer_deg: cone_deg[1],
             bands: bands.max(1),
+            glow: None,
         }
+    }
+
+    /// Attaches an optional post-grade [`LightGlow2d`] halo for [`crate::LookPasses2d`].
+    #[must_use]
+    pub const fn with_glow(mut self, glow: Option<LightGlow2d>) -> Self {
+        self.glow = glow;
+        self
     }
 }
 
@@ -608,6 +630,30 @@ impl LitSpriteInput2d {
             receiver_mask_texture: None,
             emissive: None,
             stencil_mask: SpriteMaskInteraction::NONE,
+        }
+    }
+
+    /// Projects this sprite input into a [`ProxyCasterInput2d`] for [`crate::ProxyMask2dPass`] and
+    /// [`OcclusionMap2dPass`].
+    #[must_use]
+    pub fn to_proxy_caster(&self, contact: bool) -> ProxyCasterInput2d {
+        ProxyCasterInput2d {
+            stable_id: self.stable_id,
+            group_key: self.group_key,
+            source: self.source,
+            source_rect: self.source_rect,
+            translation_world: self.translation_world,
+            scale_xy: self.scale_xy,
+            rotation_x_y: self.rotation_x_y,
+            pivot_px: self.pivot_px,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+            tint_alpha: self.tint[3],
+            proxy: self.proxy.clone(),
+            implicit_caster: None,
+            surface: self.surface,
+            layer: self.layer,
+            contact,
         }
     }
 }
@@ -3070,10 +3116,13 @@ impl Lit2dPass {
                 None => None,
             };
             let active_proxy = validated_proxy.filter(|_| !sp.flip_y && sp.rotation_x_y == 0.0);
-            let resolved_mode =
+            let resolved_mode = if frame.lighting_enabled || oblique_active {
                 sp.surface
                     .mode
-                    .resolve(sp.layer, active_proxy.is_some(), frame.settings);
+                    .resolve(sp.layer, active_proxy.is_some(), frame.settings)
+            } else {
+                LitMode2d::Unlit
+            };
             let mode_u32: u32 = match resolved_mode {
                 LitMode2d::Unlit => 0,
                 LitMode2d::Ground => 1,

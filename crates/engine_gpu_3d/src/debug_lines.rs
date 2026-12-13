@@ -170,6 +170,9 @@ impl DebugLines3d {
         color: [f32; 4],
         overlay: bool,
     ) {
+        if !min_world.iter().all(|v| v.is_finite()) || !max_world.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let [x0, y0, z0] = min_world;
         let [x1, y1, z1] = max_world;
         let corners = [
@@ -364,16 +367,25 @@ impl DebugLines3d {
         color: [f32; 4],
         overlay: bool,
     ) {
+        if !camera.position_world.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let (right, up, fwd) = camera.basis_vectors();
         let (near, far) = camera.safe_clip_planes();
         let (tan_x, tan_y) = camera.frustum_tangents(aspect);
+        let right_d = glam::DVec3::new(f64::from(right.x), f64::from(right.y), f64::from(right.z));
+        let up_d = glam::DVec3::new(f64::from(up.x), f64::from(up.y), f64::from(up.z));
+        let fwd_d = glam::DVec3::new(f64::from(fwd.x), f64::from(fwd.y), f64::from(fwd.z));
+        let tan_xd = f64::from(tan_x);
+        let tan_yd = f64::from(tan_y);
 
-        let corner = |d: f32, sx: f32, sy: f32| -> [f64; 3] {
-            let rel = fwd * d + right * (sx * d * tan_x) + up * (sy * d * tan_y);
+        let corner = |d: f32, sx: f64, sy: f64| -> [f64; 3] {
+            let dd = f64::from(d);
+            let rel = fwd_d * dd + right_d * (sx * dd * tan_xd) + up_d * (sy * dd * tan_yd);
             [
-                camera.position_world[0] + f64::from(rel.x),
-                camera.position_world[1] + f64::from(rel.y),
-                camera.position_world[2] + f64::from(rel.z),
+                camera.position_world[0] + rel.x,
+                camera.position_world[1] + rel.y,
+                camera.position_world[2] + rel.z,
             ]
         };
         let n_bl = corner(near, -1.0, -1.0);
@@ -499,17 +511,35 @@ impl DebugLines3d {
         normal_color: [f32; 4],
         overlay: bool,
     ) {
-        let r = radius.abs().max(0.02);
+        if !hit.point_world.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let r = if radius.is_finite() {
+            radius.abs().clamp(0.02, 1.0e8)
+        } else {
+            0.1
+        };
         let [px, py, pz] = hit.point_world;
         self.push_segment([px - r, py, pz], [px + r, py, pz], cross_color, overlay);
         self.push_segment([px, py - r, pz], [px, py + r, pz], cross_color, overlay);
         self.push_segment([px, py, pz - r], [px, py, pz + r], cross_color, overlay);
         let n_len = r * 2.2;
-        let tip = [
-            px + f64::from(hit.normal_world[0]) * n_len,
-            py + f64::from(hit.normal_world[1]) * n_len,
-            pz + f64::from(hit.normal_world[2]) * n_len,
-        ];
+        let nx = if hit.normal_world[0].is_finite() {
+            f64::from(hit.normal_world[0])
+        } else {
+            0.0
+        };
+        let ny = if hit.normal_world[1].is_finite() {
+            f64::from(hit.normal_world[1])
+        } else {
+            1.0
+        };
+        let nz = if hit.normal_world[2].is_finite() {
+            f64::from(hit.normal_world[2])
+        } else {
+            0.0
+        };
+        let tip = [px + nx * n_len, py + ny * n_len, pz + nz * n_len];
         self.push_segment([px, py, pz], tip, normal_color, overlay);
     }
 
@@ -521,8 +551,10 @@ impl DebugLines3d {
         camera: &Camera3d,
         max_segments: usize,
     ) -> Vec<DebugLineVertex3d> {
-        let count = lines.len().min(max_segments);
-        let mut verts = Vec::with_capacity(count.saturating_mul(2));
+        if max_segments == 0 {
+            return Vec::new();
+        }
+        let mut verts = Vec::with_capacity(lines.len().min(max_segments).saturating_mul(2));
         let clean_pos = |v: glam::Vec3| -> [f32; 3] {
             [
                 if v.x.is_finite() { v.x } else { 0.0 },
@@ -554,7 +586,8 @@ impl DebugLines3d {
                 },
             ]
         };
-        for seg in &lines[..count] {
+        let mut emitted = 0usize;
+        for seg in lines {
             if !seg.start_world.iter().all(|v| v.is_finite())
                 || !seg.end_world.iter().all(|v| v.is_finite())
             {
@@ -573,6 +606,10 @@ impl DebugLines3d {
                 _pad0: 0.0,
                 color,
             });
+            emitted += 1;
+            if emitted >= max_segments {
+                break;
+            }
         }
         verts
     }

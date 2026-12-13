@@ -68,38 +68,93 @@ fn affine_from_bone(bone: BoneWorld2d) -> [f32; 6] {
 }
 
 #[inline]
+fn clamp_f64_to_f32_finite(v: f64) -> f32 {
+    if v.is_finite() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+        }
+    } else {
+        0.0
+    }
+}
+
+#[inline]
 fn affine_inverse(m: [f32; 6]) -> [f32; 6] {
-    let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() < 1e-8 {
+    if !m.iter().all(|v| v.is_finite()) {
         return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     }
-    let inv = 1.0 / det;
-    let a = m[3] * inv;
-    let b = -m[1] * inv;
-    let c = -m[2] * inv;
-    let d = m[0] * inv;
-    let tx = -(a * m[4] + b * m[5]);
-    let ty = -(c * m[4] + d * m[5]);
-    [a, b, c, d, tx, ty]
+    let (m0, m1, m2, m3, m4, m5) = (
+        f64::from(m[0]),
+        f64::from(m[1]),
+        f64::from(m[2]),
+        f64::from(m[3]),
+        f64::from(m[4]),
+        f64::from(m[5]),
+    );
+    let max_lin = m0.abs().max(m1.abs()).max(m2.abs()).max(m3.abs());
+    if max_lin <= 0.0 {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let (s0, s1, s2, s3) = (m0 / max_lin, m1 / max_lin, m2 / max_lin, m3 / max_lin);
+    let det_scaled = s0 * s3 - s1 * s2;
+    if !det_scaled.is_finite() || det_scaled.abs() < 1e-12 {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let inv_scaled = 1.0 / (det_scaled * max_lin);
+    let a = s3 * inv_scaled;
+    let b = -s1 * inv_scaled;
+    let c = -s2 * inv_scaled;
+    let d = s0 * inv_scaled;
+    let tx = -(a * m4 + b * m5);
+    let ty = -(c * m4 + d * m5);
+    let out = [a, b, c, d, tx, ty];
+    if out
+        .iter()
+        .all(|&v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        [a as f32, b as f32, c as f32, d as f32, tx as f32, ty as f32]
+    } else {
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    }
 }
 
 #[inline]
 fn affine_mul(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
+    let (l0, l1, l2, l3, l4, l5) = (
+        f64::from(lhs[0]),
+        f64::from(lhs[1]),
+        f64::from(lhs[2]),
+        f64::from(lhs[3]),
+        f64::from(lhs[4]),
+        f64::from(lhs[5]),
+    );
+    let (r0, r1, r2, r3, r4, r5) = (
+        f64::from(rhs[0]),
+        f64::from(rhs[1]),
+        f64::from(rhs[2]),
+        f64::from(rhs[3]),
+        f64::from(rhs[4]),
+        f64::from(rhs[5]),
+    );
     [
-        lhs[0] * rhs[0] + lhs[1] * rhs[2],
-        lhs[0] * rhs[1] + lhs[1] * rhs[3],
-        lhs[2] * rhs[0] + lhs[3] * rhs[2],
-        lhs[2] * rhs[1] + lhs[3] * rhs[3],
-        lhs[0] * rhs[4] + lhs[1] * rhs[5] + lhs[4],
-        lhs[2] * rhs[4] + lhs[3] * rhs[5] + lhs[5],
+        clamp_f64_to_f32_finite(l0 * r0 + l1 * r2),
+        clamp_f64_to_f32_finite(l0 * r1 + l1 * r3),
+        clamp_f64_to_f32_finite(l2 * r0 + l3 * r2),
+        clamp_f64_to_f32_finite(l2 * r1 + l3 * r3),
+        clamp_f64_to_f32_finite(l0 * r4 + l1 * r5 + l4),
+        clamp_f64_to_f32_finite(l2 * r4 + l3 * r5 + l5),
     ]
 }
 
 #[inline]
 fn affine_transform_point(m: [f32; 6], p: [f32; 2]) -> [f32; 2] {
+    let px = f64::from(p[0]);
+    let py = f64::from(p[1]);
     [
-        m[0] * p[0] + m[1] * p[1] + m[4],
-        m[2] * p[0] + m[3] * p[1] + m[5],
+        clamp_f64_to_f32_finite(f64::from(m[0]) * px + f64::from(m[1]) * py + f64::from(m[4])),
+        clamp_f64_to_f32_finite(f64::from(m[2]) * px + f64::from(m[3]) * py + f64::from(m[5])),
     ]
 }
 
@@ -193,8 +248,41 @@ impl SkinnedMesh2d {
         let vx = cx + 1;
         let vy = ry + 1;
 
-        let cx_f = f32::from(u16::try_from(cx).unwrap_or(1));
-        let ry_f = f32::from(u16::try_from(ry).unwrap_or(1));
+        let cx_f = f64::from(cx);
+        let ry_f = f64::from(ry);
+        let fin_f64 = |v: f32, fallback: f64| -> f64 {
+            if v.is_finite() {
+                f64::from(v)
+            } else {
+                fallback
+            }
+        };
+        let rmin = [fin_f64(rect_min_px[0], 0.0), fin_f64(rect_min_px[1], 0.0)];
+        let rsize = [fin_f64(size_px[0], 0.0), fin_f64(size_px[1], 0.0)];
+        let clean_uv_rect = [
+            if uv_rect[0].is_finite() {
+                uv_rect[0]
+            } else {
+                0.0
+            },
+            if uv_rect[1].is_finite() {
+                uv_rect[1]
+            } else {
+                0.0
+            },
+            if uv_rect[2].is_finite() {
+                uv_rect[2]
+            } else {
+                1.0
+            },
+            if uv_rect[3].is_finite() {
+                uv_rect[3]
+            } else {
+                1.0
+            },
+        ];
+        let uv0 = [f64::from(clean_uv_rect[0]), f64::from(clean_uv_rect[1])];
+        let uv1 = [f64::from(clean_uv_rect[2]), f64::from(clean_uv_rect[3])];
 
         let v_count = usize::try_from(vx.saturating_mul(vy)).unwrap_or(0);
         let i_count = usize::try_from(cx.saturating_mul(ry).saturating_mul(6)).unwrap_or(0);
@@ -202,13 +290,13 @@ impl SkinnedMesh2d {
         let mut indices = Vec::with_capacity(i_count);
 
         for iy in 0..vy {
-            let fy = f32::from(u16::try_from(iy).unwrap_or(0)) / ry_f;
-            let py = rect_min_px[1] + size_px[1] * fy;
-            let v = uv_rect[1] + (uv_rect[3] - uv_rect[1]) * fy;
+            let fy = f64::from(iy) / ry_f;
+            let py = clamp_f64_to_f32_finite(rmin[1] + rsize[1] * fy);
+            let v = clamp_f64_to_f32_finite(uv0[1] + (uv1[1] - uv0[1]) * fy);
             for ix in 0..vx {
-                let fx = f32::from(u16::try_from(ix).unwrap_or(0)) / cx_f;
-                let px = rect_min_px[0] + size_px[0] * fx;
-                let u = uv_rect[0] + (uv_rect[2] - uv_rect[0]) * fx;
+                let fx = f64::from(ix) / cx_f;
+                let px = clamp_f64_to_f32_finite(rmin[0] + rsize[0] * fx);
+                let u = clamp_f64_to_f32_finite(uv0[0] + (uv1[0] - uv0[0]) * fx);
                 vertices.push(SkinnedVertex2d {
                     bind_pos_px: [px, py],
                     uv: [u, v],
@@ -447,25 +535,43 @@ impl SkinnedMesh2d {
                 fallback_pos
             };
 
+            let raw_uv = [
+                if sv.uv[0].is_finite() { sv.uv[0] } else { 0.0 },
+                if sv.uv[1].is_finite() { sv.uv[1] } else { 0.0 },
+            ];
             let uv = if remap_uv {
-                let fx = ((sv.uv[0] - self.uv_rect[0]) / src_du).clamp(0.0, 1.0);
-                let fy = ((sv.uv[1] - self.uv_rect[1]) / src_dv).clamp(0.0, 1.0);
+                let fx = ((f64::from(raw_uv[0]) - f64::from(self.uv_rect[0])) / f64::from(src_du))
+                    .clamp(0.0, 1.0);
+                let fy = ((f64::from(raw_uv[1]) - f64::from(self.uv_rect[1])) / f64::from(src_dv))
+                    .clamp(0.0, 1.0);
                 [
-                    dst_uv[0] + (dst_uv[2] - dst_uv[0]) * fx,
-                    dst_uv[1] + (dst_uv[3] - dst_uv[1]) * fy,
+                    clamp_f64_to_f32_finite(
+                        f64::from(dst_uv[0]) + (f64::from(dst_uv[2]) - f64::from(dst_uv[0])) * fx,
+                    ),
+                    clamp_f64_to_f32_finite(
+                        f64::from(dst_uv[1]) + (f64::from(dst_uv[3]) - f64::from(dst_uv[1])) * fy,
+                    ),
                 ]
             } else {
-                sv.uv
+                raw_uv
             };
 
+            let mul_chan = |a: f32, b: f32| -> f32 {
+                let ca = if a.is_finite() { f64::from(a) } else { 1.0 };
+                let cb = if b.is_finite() { f64::from(b) } else { 1.0 };
+                clamp_f64_to_f32_finite(ca * cb)
+            };
             out_verts.push(Vertex2d {
-                pos_px,
+                pos_px: [
+                    clamp_f64_to_f32_finite(f64::from(pos_px[0])),
+                    clamp_f64_to_f32_finite(f64::from(pos_px[1])),
+                ],
                 uv,
                 color: [
-                    sv.color[0] * ov_tint[0],
-                    sv.color[1] * ov_tint[1],
-                    sv.color[2] * ov_tint[2],
-                    sv.color[3] * ov_tint[3],
+                    mul_chan(sv.color[0], ov_tint[0]),
+                    mul_chan(sv.color[1], ov_tint[1]),
+                    mul_chan(sv.color[2], ov_tint[2]),
+                    mul_chan(sv.color[3], ov_tint[3]),
                 ],
             });
         }
@@ -478,13 +584,24 @@ impl SkinnedMesh2d {
             }
         }
 
+        let clean_sort_y = clamp_f64_to_f32_finite(
+            (if sort_y.is_finite() {
+                f64::from(sort_y)
+            } else {
+                0.0
+            }) + (if self.sort_y_offset.is_finite() {
+                f64::from(self.sort_y_offset)
+            } else {
+                0.0
+            }),
+        );
         Mesh2d {
             vertices: out_verts,
             indices: out_indices,
             texture,
             blend: self.blend,
             layer: self.layer,
-            sort_y: sort_y + self.sort_y_offset,
+            sort_y: clean_sort_y,
             clip_rect_px: None,
             stable_id: self.stable_id,
         }
@@ -732,17 +849,28 @@ impl MeshCage2d {
         let d01 = self.offset(ix0, iy1);
         let d11 = self.offset(ix1, iy1);
 
-        let top = [
-            d00[0] + (d10[0] - d00[0]) * tx,
-            d00[1] + (d10[1] - d00[1]) * tx,
-        ];
-        let bot = [
-            d01[0] + (d11[0] - d01[0]) * tx,
-            d01[1] + (d11[1] - d01[1]) * tx,
-        ];
+        let lerp64 = |a: f32, b: f32, t: f32| -> f64 {
+            let af = if a.is_finite() { f64::from(a) } else { 0.0 };
+            let bf = if b.is_finite() { f64::from(b) } else { 0.0 };
+            let tf = if t.is_finite() {
+                f64::from(t).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            af + (bf - af) * tf
+        };
+        let top_x = lerp64(d00[0], d10[0], tx);
+        let top_y = lerp64(d00[1], d10[1], tx);
+        let bot_x = lerp64(d01[0], d11[0], tx);
+        let bot_y = lerp64(d01[1], d11[1], tx);
+        let ty_f = if ty.is_finite() {
+            f64::from(ty).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         [
-            top[0] + (bot[0] - top[0]) * ty,
-            top[1] + (bot[1] - top[1]) * ty,
+            clamp_f64_to_f32_finite(top_x + (bot_x - top_x) * ty_f),
+            clamp_f64_to_f32_finite(top_y + (bot_y - top_y) * ty_f),
         ]
     }
 
@@ -750,8 +878,18 @@ impl MeshCage2d {
     pub fn warp_mesh(&self, mesh: &mut Mesh2d) {
         for v in &mut mesh.vertices {
             let d = self.sample_displacement(v.pos_px);
-            v.pos_px[0] += d[0];
-            v.pos_px[1] += d[1];
+            let vx = if v.pos_px[0].is_finite() {
+                f64::from(v.pos_px[0])
+            } else {
+                0.0
+            };
+            let vy = if v.pos_px[1].is_finite() {
+                f64::from(v.pos_px[1])
+            } else {
+                0.0
+            };
+            v.pos_px[0] = clamp_f64_to_f32_finite(vx + f64::from(d[0]));
+            v.pos_px[1] = clamp_f64_to_f32_finite(vy + f64::from(d[1]));
         }
     }
 

@@ -2552,3 +2552,245 @@ fn repro_s36_bug2_ticks_to_nanos_u64_precision_and_bgl_pipeline_descriptor_valid
         assert_eq!(gpu.resource_stats(), before);
     }
 }
+
+#[test]
+fn repro_s37_bug1_pass_plan_and_feature_registry_handle_optional_fallback_chains_and_subpasses() {
+    use engine_gpu::{
+        DeclaredPass, DeclaredTarget, FeatureManifest, GpuTier, PassKind, PassPlan, RenderFeature,
+        RenderFeatureRegistry, ResolvedPassStatus, TextureFormat,
+    };
+
+    let tier0_caps = synthetic_caps(GpuTier::Tier0WebGl2Compat);
+
+    // 1. Optional primary pass with a fallback pass whose `optional` field kept `DeclaredPass::default()` (`false`):
+    let mut plan = PassPlan::new();
+    plan.add_target(DeclaredTarget {
+        name: "ao".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    })
+    .add_pass(DeclaredPass {
+        name: "ao_t2".to_owned(),
+        kind: PassKind::Compute,
+        required_tier: GpuTier::Tier2WebGpuEnhanced,
+        requires_compute: true,
+        outputs: vec!["ao".to_owned()],
+        optional: true,
+        fallback_pass: Some("ao_t1_default".to_owned()),
+        ..DeclaredPass::default()
+    })
+    .add_pass(DeclaredPass {
+        name: "ao_t1_default".to_owned(),
+        kind: PassKind::Render,
+        required_tier: GpuTier::Tier1WebGpuCore,
+        outputs: vec!["ao".to_owned()],
+        ..DeclaredPass::default()
+    });
+    let resolved = plan
+        .resolve(&tier0_caps)
+        .expect("optional fallback chain must skip cleanly on Tier0 instead of failing with UnsupportedRequiredPass");
+    assert!(resolved.active_passes.is_empty());
+    assert!(
+        matches!(
+            resolved.statuses.get("ao_t2"),
+            Some(ResolvedPassStatus::SkippedUnsupported { .. })
+        ),
+        "ao_t2 must not claim SubstitutedByFallback when terminal fallback ao_t1_default never ran: {:?}",
+        resolved.statuses
+    );
+
+    // 2. Optional `RenderFeature` declaring a default `requires_hdr: true` internal pass on an SDR device:
+    struct OptionalHdrSubpassFeature;
+    impl RenderFeature for OptionalHdrSubpassFeature {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "opt_hdr_fx".to_owned(),
+                optional: true,
+                declared_targets: vec![DeclaredTarget {
+                    name: "fx_hdr".to_owned(),
+                    format: TextureFormat::Rgba16Float,
+                    external: false,
+                }],
+                declared_passes: vec![DeclaredPass {
+                    name: "fx_hdr_pass".to_owned(),
+                    kind: PassKind::Render,
+                    requires_hdr: true,
+                    outputs: vec!["fx_hdr".to_owned()],
+                    ..DeclaredPass::default()
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+
+    let mut reg = RenderFeatureRegistry::new();
+    reg.register(Box::new(OptionalHdrSubpassFeature)).unwrap();
+    let compiled = reg.compile_plan(&tier0_caps).expect(
+        "optional feature sub-passes must inherit optional=true instead of failing compile_plan",
+    );
+    assert!(compiled.pass_plan.active_passes.is_empty());
+}
+
+#[test]
+fn repro_s37_bug2_gpu_device_rejects_vertex_rw_storage_nontexture_arrays_nonstorage_formats_and_bad_vertex_layouts()
+ {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use engine_gpu::{
+            BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
+            GpuDevice, NegotiationPolicy, RenderPipelineDesc, ShaderDesc, ShaderStages,
+            TextureDesc, TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout,
+            VertexFormat, VertexStepMode,
+        };
+
+        let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+            return;
+        };
+        let before = gpu.resource_stats();
+
+        // 1. StorageBufferReadWrite visible to VERTEX stage is forbidden by WebGPU spec.
+        let rw_vs_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "s37_rw_vs_bgl".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                kind: BindingKind::StorageBufferReadWrite,
+                array_count: None,
+            }],
+        });
+        assert!(
+            rw_vs_bgl.is_err(),
+            "StorageBufferReadWrite visible to ShaderStages::VERTEX must return Err"
+        );
+
+        // 2. array_count: Some(N) on non-texture bindings must return Err instead of panicking in wgpu.
+        let ubo_arr_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "s37_ubo_array_bgl".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: Some(4),
+            }],
+        });
+        assert!(
+            ubo_arr_bgl.is_err(),
+            "array_count on UniformBuffer must return Err instead of panicking in wgpu"
+        );
+
+        // 3. TextureUsage::STORAGE on R8Unorm / sRGB / depth formats must return Err instead of panicking.
+        for fmt in [
+            TextureFormat::R8Unorm,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Depth32Float,
+        ] {
+            let bad_storage_tex = gpu.create_texture(&TextureDesc {
+                label: "s37_bad_storage_tex".to_owned(),
+                width: 8,
+                height: 8,
+                format: fmt,
+                usage: TextureUsage::STORAGE,
+                ..TextureDesc::default()
+            });
+            assert!(
+                bad_storage_tex.is_err(),
+                "TextureUsage::STORAGE on {fmt:?} must return Err"
+            );
+        }
+
+        // 4. Malformed VertexBufferLayout (duplicate location, location >= 16, attr overflowing stride) & > 8 color targets.
+        let shader = gpu
+            .create_shader(&ShaderDesc {
+                label: "s37_pipe_test_shader".to_owned(),
+                wgsl: r#"
+                    @vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+                        return vec4<f32>(f32(v), 0.0, 0.0, 1.0);
+                    }
+                    @fragment fn fs_main() -> @location(0) vec4<f32> {
+                        return vec4<f32>(1.0);
+                    }
+                "#
+                .to_owned(),
+            })
+            .unwrap();
+
+        let bad_stride_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s37_bad_stride_pipe".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            vertex_buffers: vec![VertexBufferLayout {
+                array_stride: 8,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![VertexAttribute {
+                    format: VertexFormat::Float32x4,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            }],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        });
+        assert!(
+            bad_stride_pipe.is_err(),
+            "VertexAttribute overflowing array_stride must return Err instead of panicking in wgpu"
+        );
+
+        let dup_loc_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s37_dup_loc_pipe".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            vertex_buffers: vec![VertexBufferLayout {
+                array_stride: 32,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![
+                    VertexAttribute {
+                        format: VertexFormat::Float32x4,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    VertexAttribute {
+                        format: VertexFormat::Float32x4,
+                        offset: 16,
+                        shader_location: 0,
+                    },
+                ],
+            }],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        });
+        assert!(
+            dup_loc_pipe.is_err(),
+            "duplicate VertexAttribute shader_location must return Err"
+        );
+
+        let nine_mrt_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s37_nine_mrt_pipe".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            color_targets: vec![
+                ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                };
+                9
+            ],
+            ..RenderPipelineDesc::default()
+        });
+        assert!(
+            nine_mrt_pipe.is_err(),
+            "RenderPipelineDesc with > 8 color_targets must return Err"
+        );
+
+        gpu.destroy_shader(shader).unwrap();
+        assert_eq!(gpu.resource_stats(), before);
+    }
+}

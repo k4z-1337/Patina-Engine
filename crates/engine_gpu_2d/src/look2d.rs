@@ -2399,6 +2399,22 @@ impl Grade2dPass {
         Ok(())
     }
 
+    /// Returns `true` when an internal `Rgba8Unorm` grade copy scratch texture is currently resident.
+    #[must_use]
+    pub const fn has_scratch_target(&self) -> bool {
+        self.scratch_tex.is_some()
+    }
+
+    /// Releases the internal `Rgba8Unorm` grade copy scratch texture when grading is turned off.
+    pub fn release_scratch_target(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if let Some((old_tex, _, _)) = self.scratch_tex.take() {
+            self.invalidate_cached_bg_referencing(old_tex);
+            self.flush_retired_bgs(gpu);
+            gpu.destroy_texture(old_tex)?;
+        }
+        Ok(())
+    }
+
     /// Flushes any retired bind groups from prior completed frame submissions.
     pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
         self.flush_retired_bgs(gpu);
