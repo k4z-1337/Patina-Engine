@@ -428,3 +428,5 @@ mod validate_apply;
 mod save_unknown_keys;
 #[path = "cases/scene_recover.rs"]
 mod scene_recover;
+#[path = "cases/scene_save_recovery.rs"]
+mod scene_save_recovery;

@@ -172,6 +172,9 @@ pub struct Session {
     root: PathBuf,
     relative: PathBuf,
     path: PathBuf,
+    /// The map's path as opened, `root` joined with `relative`, not resolved: where Studio keeps
+    /// the open map's recovery copy, beside a link to the map when the map is one.
+    opened: PathBuf,
     baseline: String,
     writer: Option<File>,
     audit: VecDeque<Value>,
@@ -248,6 +251,7 @@ impl Session {
             registry,
             prefabs,
             actor: "stdio".into(),
+            opened: root.join(relative),
             root,
             relative: relative.to_owned(),
             path,
@@ -997,6 +1001,9 @@ impl Session {
         }
         engine_scene::document::write_replacement(&self.path, |f| f.write_all(text.as_bytes()))
             .map_err(disk_error)?;
+        // Studio's save clears the map's recovery copy once the map is written; so does this,
+        // beside the map as opened, as Studio's does (a link's own copy, never its target's).
+        engine_scene::document::clear_map_recovery(&self.opened);
         self.baseline = text;
         self.history.mark_saved();
         self.record("scene_save", "Save scene");

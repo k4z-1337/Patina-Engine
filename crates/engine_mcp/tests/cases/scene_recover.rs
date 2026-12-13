@@ -40,7 +40,8 @@ fn held(c: &mut super::Client) -> (Value, Value, Value) {
 /// A good copy recovered over MCP is exactly Studio's recovery of it, as one undoable entry: a
 /// read session may preview but not recover, a preview changes nothing, the revision advances
 /// (so one from before is refused), the audit log records it, undo brings the map back and redo
-/// recovers again. The copy and the map file stay byte for byte until the map is saved.
+/// recovers again. The copy and the map file stay byte for byte until the map is saved, and
+/// the save then clears the copy.
 #[test]
 fn mcp_recovers_a_map_copy_as_studio_does_as_one_undoable_entry() {
     let project = meadowbrook_copy();
@@ -131,7 +132,11 @@ fn mcp_recovers_a_map_copy_as_studio_does_as_one_undoable_entry() {
         studio_doc,
         "Studio's recovery, exactly"
     );
-    assert_eq!(fs::read(&copy).unwrap(), copy_bytes, "the copy stays");
+    // Saving clears the copy, as Studio's save does (hub #2734).
+    assert!(
+        fs::symlink_metadata(&copy).is_err(),
+        "the save clears the copy"
+    );
 }
 
 /// Each copy recovery refuses is refused over MCP in recovery's words, previewed or not, and
