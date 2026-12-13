@@ -1,14 +1,26 @@
 # Patina Engine
 
-Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the web, with Patina Studio as its desktop editor. 2D is the current focus — with strong pixel-art support — and early 3D rendering is already in tree, with full 3D support coming after 2D and Studio are complete. The same scene, script and game code can run on desktop or in a browser using WebGPU, with a WebGL2 fallback.
+Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the web, with Patina Studio as its desktop editor. 2D is the current focus, with strong pixel-art support. Early 3D rendering is already in tree, and full 3D support comes after 2D and Studio are complete. The same scene, script and game code runs on desktop or in a browser, using WebGPU with a WebGL2 fallback.
 
-![The Meadowbrook scene open in Patina Studio, with a tile brush selected and its script alongside the map](docs/screenshots/patina-studio-files-map.png)
+Patina is built for people and AI agents to work on the same project. You work in Studio, and an agent works through Patina's local MCP server. Map painting, Inspector edits and sprite placement go through the same validated, undoable scene commands in both. Material edits and export share their checks and code too, and an agent can dry-run scene, sprite, material and export changes before applying them. Each Studio or agent session keeps its own undo history for now; a shared live session is still to come.
 
-In Studio you can paint tilemaps, import sprites, edit prefabs, attach dialogue and play the result. The 2D runtime includes fixed-tick collision, area streaming, positional audio, weather, particles and sprite lighting. The examples include a playable overworld, an animated gatehouse and a menu that switches language during play.
+![The Meadowbrook sample open in Patina Studio, with the Files panel, a tile brush on the map and the guide script open in a tab](docs/screenshots/patina-studio-files-map.png)
 
 ## Download Patina Studio
 
-Preview 1 includes Studio, the engine SDK, project tools and a starter scene for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download preview 1](https://github.com/mclol0/Patina-Engine/releases/tag/v0.1.0-preview.1)
+Preview 1 (10 December 2026) is the only release so far. It includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download Preview 1](https://github.com/mclol0/Patina-Engine/releases/tag/v0.1.0-preview.1)
+
+Much of what follows landed on `main` after Preview 1, so the download does not include it. That covers game export, scripts in exported games, destruction, the sprite animator, native Aseprite and layered PSD import, 2D rigging, spline terrain, QUIC and WebTransport networking, new empty projects and crash recovery for unsaved drafts. Preview 1's MCP server covers tile and property edits, materials, bot playtests and scene undo and save; the other agent tools below are also on `main` only. Run from source to use them.
+
+## What you can make
+
+- **Studio.** Paint tilemaps, place prefabs, import sprites and set up their animation states, author 2D materials and sound loops, and attach behaviours to characters. Projects open in a Files panel with tabs, a Problems list and crash recovery for unsaved maps and drafts. Play runs the scene inside Studio, where a debug pin saves a moment to inspect and replay.
+- **Scripting.** Behaviours are written in Patina's `.pscript` language. You can edit them as Cards or as Text, and they run in Studio's Play and in exported games.
+- **Export.** Export a scene from Studio (File > Export game…) or over MCP. Web exports work from any OS. Windows, macOS and Linux exports each need Studio running on that same OS. Export packages authored scenes — sprites, tilemaps, scripts, point lights, particles, audio, rigs, spline terrain and 2D destructibles — into a prebuilt player. A scene feature the player cannot run yet, such as a spot light or a dynamic body, is refused with the reason. From a source checkout, build the player first ([Sprite import & export](docs/sprite-import.md) has the commands). Games written in Rust build with Cargo.
+- **2D runtime.** Fixed-tick collision, area streaming, positional audio, weather, particles and sprite lighting, plus optional navigation, save slots and in-game accessibility (`nav`, `save` and `accessibility` features).
+- **Destruction (built into Studio and MCP; the `destruction-2d` feature for Rust games, off by default).** Make 2D structures destructible, then check and preview them in Studio or over MCP. They break when a script hits them in Play and in exported games, and an agent can hit them in a debug session. 3D destruction is groundwork only, with no Studio or MCP surface yet.
+- **3D rendering (optional `mesh3d` feature).** Binary glTF (`.glb`) models, PBR and cel-banded materials, directional cascaded shadows, point and spot lights, a sky dome and height fog. Studio has no 3D view, and MCP has no 3D tools yet.
+- **Agents.** Over MCP, an agent can create a project and edit scenes as transactions with dry-run, undo and save. It can import and place sprites, author materials and sound loops, validate a scene, playtest it with a bot, drive a fixed-tick debug session, inspect crashes and export the game.
 
 ## Run from source
 
@@ -18,11 +30,11 @@ Install Rust 1.95 or later. On Ubuntu or Debian, install the desktop build libra
 sudo apt-get install pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
 ```
 
-Run the overworld or open its editor.
+Run the overworld example, or open Studio on its Meadowbrook sample.
 
 ```sh
-cargo run -p engine --example overworld
-cargo run -p engine_editor --bin patina-studio
+cargo run --locked -p engine --example overworld
+cargo run --locked -p engine_editor --bin patina-studio
 ```
 
 To play the example in a browser, start the local web server and open the address it prints.
@@ -32,14 +44,34 @@ rustup target add wasm32-unknown-unknown
 cargo xtask web-serve --example overworld --release
 ```
 
+To let an agent start a project in a new, empty directory, build the MCP server and have your MCP client launch it over stdio with an absolute project path. Leave out `--write` for a session that can only read and preview, and add `--execute` for bot playtests and debug sessions.
+
+```sh
+cargo build --locked -p engine_mcp
+target/debug/patina-mcp --stdio --project /absolute/path/to/my-patina-game --write
+```
+
+A few more examples show particular features:
+
+```sh
+cargo run --locked -p engine --example navigation_town --features nav            # weighted pathfinding
+cargo run --locked -p engine --example aseprite_desk --features aseprite-native    # native Aseprite files
+cargo run --locked -p engine --example puppet_workshop                           # 2D skeletal rigging
+cargo run --locked -p engine --example rolling_ridge                             # spline terrain
+cargo run --locked -p engine --example breaking_wall --features destruction-2d     # destruction
+cargo run --locked -p engine --example coop_relay --features net                 # co-op replication over a simulated network
+cargo run --locked -p engine --example first_light_3d --features mesh3d          # 3D rendering
+```
+
 ## Project guides
 
 - Build, use and verify the combined Studio and SDK download. [Distribution guide](tools/distribution/README.md)
 - Choose runtime crates and features, or inspect the frame lifecycle. [Architecture](ARCHITECTURE.md)
 - Import PNG, native Aseprite, and layered PSD sprites with hitboxes, particles, audio and unified export. [Sprite import & export](docs/sprite-import.md)
 - Rig 2D skeletal characters (FK, 2-bone IK, skinning, sprite swaps) and sculpt 2D spline terrain. [2D rigging](docs/rig2d.md) · [Spline terrain](docs/spline-terrain.md)
-- Build co-op, rollback, lockstep, or dedicated-server multiplayer over native QUIC TLS 1.3 and a WebSocket fallback. Browser players join a dedicated server over WebTransport, or over the WebSocket fallback when UDP is dropped; verified on loopback in Chromium and Firefox. [Networking](docs/networking.md)
-- Automate tile and property edits with the local MCP server. [Command interface](docs/adr/0012-local-scene-command-transport.md)
+- Build co-op, rollback, lockstep, or dedicated-server multiplayer with Patina's built-in QUIC TLS 1.3, WebTransport, and WebSocket fallback — or plug in your own transport, simulation mode, codec, and authentication through the same public hooks, no fork required. [Networking](docs/networking.md)
+- Make structures that break, crumble and settle. [Destruction](docs/destruction.md)
+- Connect an agent to the local MCP server: tools, permissions, transactions and undo. [Command interface](docs/adr/0012-local-scene-command-transport.md)
 - Capture a local Rust panic and replay the last completed fixed tick. [Crash replay](docs/crash-replay.md)
 - Author translated menus, map labels and dialogue. [Localization](docs/LOCALIZATION.md)
 - See supported platforms, test coverage and measured web download sizes. [Status](STATUS.md)
