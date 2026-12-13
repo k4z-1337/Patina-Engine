@@ -172,16 +172,37 @@ impl VectorShape2d {
     /// Creates an anti-aliased line segment with rounded end-caps from `a_px` to `b_px`.
     #[must_use]
     pub fn capsule(a_px: [f32; 2], b_px: [f32; 2], thickness_px: f32, fill_rgba: [f32; 4]) -> Self {
-        let dx = b_px[0] - a_px[0];
-        let dy = b_px[1] - a_px[1];
+        let clean = |v: f32| -> f64 { if v.is_finite() { f64::from(v) } else { 0.0 } };
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
+        let ax = clean(a_px[0]);
+        let ay = clean(a_px[1]);
+        let bx = clean(b_px[0]);
+        let by = clean(b_px[1]);
+        let dx = bx - ax;
+        let dy = by - ay;
         let len = dx.hypot(dy);
-        let radius = (thickness_px.max(0.0)) * 0.5;
-        let center = [(a_px[0] + b_px[0]) * 0.5, (a_px[1] + b_px[1]) * 0.5];
-        let rot = if len > 1e-6 { dy.atan2(dx) } else { 0.0 };
+        let radius_d = if thickness_px.is_finite() {
+            f64::from(thickness_px.max(0.0)) * 0.5
+        } else {
+            0.0
+        };
+        let radius = clamp_f32(radius_d);
+        let center = [clamp_f32((ax + bx) * 0.5), clamp_f32((ay + by) * 0.5)];
+        #[allow(clippy::cast_possible_truncation)]
+        let rot = if len.is_finite() && len > 1e-6 {
+            dy.atan2(dx) as f32
+        } else {
+            0.0
+        };
         Self {
             kind: SdfShapeKind2d::Capsule,
             center_px: center,
-            half_extents_px: [len * 0.5, radius],
+            half_extents_px: [clamp_f32(len * 0.5).max(0.0), radius.max(0.0)],
             rotation_rad: rot,
             param_px: 0.0,
             stroke_width_px: 0.0,
@@ -193,7 +214,7 @@ impl VectorShape2d {
             shadow_blur_px: 0.0,
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
-            sort_y: a_px[1].max(b_px[1]) + radius,
+            sort_y: clamp_f32(ay.max(by) + radius_d),
             clip_rect_px: None,
             stable_id: 0,
         }
@@ -266,21 +287,52 @@ impl VectorShape2d {
     }
 
     /// Evaluates the exact analytic signed distance in world pixels (`<= 0` inside the shape),
-    /// matching [`SDF_SHAPE_2D_WGSL`] identically.
+    /// matching [`SDF_SHAPE_2D_WGSL`] and [`pack_gpu_sdf_shape`] sanitization identically.
     #[must_use]
     pub fn signed_distance_px(&self, world_px: [f32; 2]) -> f32 {
-        let dx = world_px[0] - self.center_px[0];
-        let dy = world_px[1] - self.center_px[1];
-        let (s, c) = self.rotation_rad.sin_cos();
+        if !world_px[0].is_finite() || !world_px[1].is_finite() {
+            return f32::INFINITY;
+        }
+        let cx = if self.center_px[0].is_finite() {
+            f64::from(self.center_px[0].clamp(-1.0e12, 1.0e12))
+        } else {
+            0.0
+        };
+        let cy = if self.center_px[1].is_finite() {
+            f64::from(self.center_px[1].clamp(-1.0e12, 1.0e12))
+        } else {
+            0.0
+        };
+        let dx = f64::from(world_px[0]) - cx;
+        let dy = f64::from(world_px[1]) - cy;
+        let clean_rot = if self.rotation_rad.is_finite() {
+            f64::from(self.rotation_rad)
+        } else {
+            0.0
+        };
+        let (s, c) = clean_rot.sin_cos();
         // Inverse of forward rotation R(x, y) = (x*c - y*s, x*s + y*c).
         let lx = dx * c + dy * s;
         let ly = -dx * s + dy * c;
-        let hx = self.half_extents_px[0].max(0.0);
-        let hy = self.half_extents_px[1].max(0.0);
+        let hx = if self.half_extents_px[0].is_finite() {
+            f64::from(self.half_extents_px[0].clamp(0.0, 1.0e9))
+        } else {
+            0.0
+        };
+        let hy = if self.half_extents_px[1].is_finite() {
+            f64::from(self.half_extents_px[1].clamp(0.0, 1.0e9))
+        } else {
+            0.0
+        };
+        let param = if self.param_px.is_finite() {
+            f64::from(self.param_px)
+        } else {
+            0.0
+        };
 
-        match self.kind {
+        let dist_d = match self.kind {
             SdfShapeKind2d::RoundedRect => {
-                let r = self.param_px.clamp(0.0, hx.min(hy));
+                let r = param.clamp(0.0, hx.min(hy));
                 let qx = lx.abs() - (hx - r).max(0.0);
                 let qy = ly.abs() - (hy - r).max(0.0);
                 let outside = qx.max(0.0).hypot(qy.max(0.0));
@@ -289,7 +341,7 @@ impl VectorShape2d {
             }
             SdfShapeKind2d::Circle => lx.hypot(ly) - hx,
             SdfShapeKind2d::Ring => {
-                let inner = self.param_px.clamp(0.0, hx);
+                let inner = param.clamp(0.0, hx);
                 let mid = 0.5 * (hx + inner);
                 let half_t = 0.5 * (hx - inner).max(0.0);
                 (lx.hypot(ly) - mid).abs() - half_t
@@ -298,13 +350,22 @@ impl VectorShape2d {
                 let px = lx - lx.clamp(-hx, hx);
                 px.hypot(ly) - hy
             }
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            dist_d.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
         }
     }
 
     /// Returns `true` when `world_px` lies inside the shape's filled or stroked footprint.
     #[must_use]
     pub fn contains_point(&self, world_px: [f32; 2]) -> bool {
-        let margin = self.stroke_width_px.max(0.0) * 0.5;
+        let stroke_w = if self.stroke_width_px.is_finite() {
+            self.stroke_width_px.clamp(0.0, 1.0e6)
+        } else {
+            0.0
+        };
+        let margin = stroke_w * 0.5;
         self.signed_distance_px(world_px) <= margin
     }
 }

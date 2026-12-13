@@ -10,11 +10,15 @@ use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferDesc, BufferHandle,
-    BufferUsage, ColorTargetState, CullMode, GpuDevice, GpuError, PrimitiveTopology,
-    RenderPipelineDesc, RenderPipelineHandle, ShaderDesc, ShaderHandle, ShaderStages, TextureDesc,
-    TextureFormat, TextureHandle, TextureSlotHandle, TextureUsage,
+    BufferUsage, ClearColor, ColorAttachment, ColorTargetState, CullMode, FrameEncoder, GpuDevice,
+    GpuError, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle,
+    ShaderDesc, ShaderHandle, ShaderStages, TextureDesc, TextureFormat, TextureHandle,
+    TextureSlotHandle, TextureUsage,
 };
 use serde::{Deserialize, Serialize};
+
+/// Minimum accepted 3D grade LUT cube edge (`2³`).
+pub const GRADE_LUT_MIN_SIZE_2D: u32 = 2;
 
 /// Default 3D grade LUT cube edge (`32³`, stored as a `1024 × 32` RGBA8 strip).
 pub const GRADE_LUT_DEFAULT_SIZE_2D: u32 = 32;
@@ -228,7 +232,7 @@ pub fn grade_lut_lookup_2d(lut: &GradeLut2d, rgb: [u8; 3]) -> Option<[u8; 3]> {
     grade_apply_cpu_2d(lut, None, 0.0, 1.0, rgb)
 }
 
-/// CPU mirror of [`GRADE_2D_WGSL`] (`engine_render::grade::grade_apply` parity).
+/// CPU mirror of [`GRADE_2D_WGSL`] (`engine_render::grade::grade_apply` parity) without `lamp_share` bypass.
 ///
 /// `lut_b` is ignored unless `blend > 0.0` and `lut_b.cube_size() == lut_a.cube_size()`.
 #[must_use]
@@ -239,17 +243,43 @@ pub fn grade_apply_cpu_2d(
     strength: f32,
     rgb: [u8; 3],
 ) -> Option<[u8; 3]> {
+    grade_apply_with_bypass_cpu_2d(lut_a, lut_b, blend, strength, 0.0, 0, rgb)
+}
+
+/// CPU mirror of [`GRADE_2D_WGSL`] including per-texel `R8Unorm` `lamp_share` (`light_grade_bypass`)
+/// attenuation (`strength *= 1.0 - bypass * (lamp_share_u8 / 255.0)`).
+///
+/// `lut_b` is ignored unless `blend > 0.0` and `lut_b.cube_size() == lut_a.cube_size()`.
+#[must_use]
+pub fn grade_apply_with_bypass_cpu_2d(
+    lut_a: &GradeLut2d,
+    lut_b: Option<&GradeLut2d>,
+    blend: f32,
+    strength: f32,
+    bypass: f32,
+    lamp_share_u8: u8,
+    rgb: [u8; 3],
+) -> Option<[u8; 3]> {
     let n_u32 = lut_a.cube_size()?;
     let blend_c = if blend.is_finite() {
         blend.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let strength_c = if strength.is_finite() {
+    let mut strength_c = if strength.is_finite() {
         strength.clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let bypass_c = if bypass.is_finite() {
+        bypass.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if bypass_c > 0.0 {
+        let share = (f32::from(lamp_share_u8) / 255.0).clamp(0.0, 1.0);
+        strength_c *= 1.0 - bypass_c * share;
+    }
     let lut_b_valid = lut_b.filter(|b| blend_c > 0.0 && b.cube_size() == Some(n_u32));
     let n = i32::try_from(n_u32).ok()?;
     let v = rgb.map(i32::from);
@@ -284,13 +314,35 @@ pub fn grade_apply_buffer_cpu_2d(
     blend: f32,
     strength: f32,
 ) {
+    grade_apply_buffer_with_bypass_cpu_2d(rgba8, None, lut_a, lut_b, blend, strength, 0.0);
+}
+
+/// Applies [`grade_apply_with_bypass_cpu_2d`] in place across an RGBA8 pixel buffer using an
+/// optional per-pixel `R8Unorm` `lamp_share` slice (`ADR-0007` / `engine_render::grade` parity,
+/// preserving alpha).
+pub fn grade_apply_buffer_with_bypass_cpu_2d(
+    rgba8: &mut [u8],
+    lamp_share_r8: Option<&[u8]>,
+    lut_a: &GradeLut2d,
+    lut_b: Option<&GradeLut2d>,
+    blend: f32,
+    strength: f32,
+    bypass: f32,
+) {
     if lut_a.cube_size().is_none() {
         return;
     }
-    for px in rgba8.as_chunks_mut::<4>().0 {
-        if let Some([r, g, b]) =
-            grade_apply_cpu_2d(lut_a, lut_b, blend, strength, [px[0], px[1], px[2]])
-        {
+    for (idx, px) in rgba8.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let share = lamp_share_r8.and_then(|s| s.get(idx).copied()).unwrap_or(0);
+        if let Some([r, g, b]) = grade_apply_with_bypass_cpu_2d(
+            lut_a,
+            lut_b,
+            blend,
+            strength,
+            bypass,
+            share,
+            [px[0], px[1], px[2]],
+        ) {
             px[0] = r;
             px[1] = g;
             px[2] = b;
@@ -1143,16 +1195,21 @@ pub fn fog_vignette_apply_cpu_2d(
 }
 
 /// WebGL2 (`GLSL ES 3.00`) and WebGPU portable arbitrary-`N` (`2 <= N <= 45`) dual-LUT trilinear
-/// color-grading shader (`engine_render` `grade.wgsl` parity).
+/// color-grading shader with per-texel `R8Unorm` `lamp_share` (`light_grade_bypass`) attenuation
+/// (`engine_render` `grade.wgsl` parity).
 pub const GRADE_2D_WGSL: &str = r#"
 struct GradeUniform {
-    blend_strength_size_pad: vec4<f32>,
+    blend: f32,
+    strength: f32,
+    lut_size: u32,
+    bypass: f32,
 };
 
 @group(0) @binding(0) var<uniform> grade: GradeUniform;
 @group(0) @binding(1) var src_scene: texture_2d<f32>;
 @group(0) @binding(2) var lut_a: texture_2d<f32>;
 @group(0) @binding(3) var lut_b: texture_2d<f32>;
+@group(0) @binding(4) var lamp_share_map: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -1226,16 +1283,23 @@ fn fs_grade(in: VsOut) -> @location(0) vec4<f32> {
     let texel = clamp(vec2<i32>(floor(in.uv * vec2<f32>(size))), vec2<i32>(0), size - vec2<i32>(1));
     let src = textureLoad(src_scene, texel, 0);
     let v = vec3<i32>(floor(src.rgb * 255.0 + vec3<f32>(0.5)));
-    let n = max(i32(round(grade.blend_strength_size_pad.z)), 2);
+    let n = clamp(i32(grade.lut_size), 2, 45);
     let r = lut_axis(v.x, n);
     let g = lut_axis(v.y, n);
     let b = lut_axis(v.z, n);
     var graded = sample_a(r, g, b, n);
-    let blend = clamp(grade.blend_strength_size_pad.x, 0.0, 1.0);
+    let blend = clamp(grade.blend, 0.0, 1.0);
     if (blend > 0.0) {
         graded = lerp3(graded, sample_b(r, g, b, n), blend);
     }
-    let strength = clamp(grade.blend_strength_size_pad.y, 0.0, 1.0);
+    var strength = clamp(grade.strength, 0.0, 1.0);
+    let bypass = clamp(grade.bypass, 0.0, 1.0);
+    if (bypass > 0.0) {
+        let share_dim = vec2<i32>(max(textureDimensions(lamp_share_map), vec2<u32>(1u)));
+        let share_texel = clamp(texel, vec2<i32>(0), share_dim - vec2<i32>(1));
+        let share = clamp(textureLoad(lamp_share_map, share_texel, 0).r, 0.0, 1.0);
+        strength = strength * (1.0 - bypass * share);
+    }
     let mixed = lerp3(vec3<f32>(v) / 255.0, graded, strength);
     let bytes = floor(clamp(mixed, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + vec3<f32>(0.5));
     return vec4<f32>(bytes / 255.0, src.a);
@@ -1308,11 +1372,23 @@ fn fs_transition(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// GPU uniform layout for [`GRADE_2D_WGSL`] (`16` bytes, `engine_render::grade::GradeUniform` parity).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub(crate) struct GradeUniformGpu {
-    pub(crate) blend_strength_size_pad: [f32; 4],
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct GradeUniform2d {
+    /// Crossfade factor between `lut_a` and `lut_b` (`0.0..=1.0`).
+    pub blend: f32,
+    /// Overall grade strength (`0.0..=1.0`).
+    pub strength: f32,
+    /// LUT cube edge `N` (`2..=45`, default `32` -> `1024 × 32` RGBA8 strip).
+    pub lut_size: u32,
+    /// Effective `light_grade_bypass` (`0.0..=1.0`) attenuating grade strength by `lamp_share`.
+    pub bypass: f32,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<GradeUniform2d>() == 16);
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -1432,6 +1508,7 @@ pub(crate) struct GradeLutSlot2d {
 
 pub(crate) struct Look2dGpuResources {
     pub(crate) snapshot_tex: TextureHandle,
+    pub(crate) lamp_share_dummy_tex: TextureHandle,
     pub(crate) grade_ubo: BufferHandle,
     pub(crate) grade_bgl: BindGroupLayoutHandle,
     pub(crate) grade_shader: ShaderHandle,
@@ -1461,6 +1538,26 @@ impl Look2dGpuResources {
             ..TextureDesc::default()
         })?;
 
+        let lamp_share_dummy_tex = match gpu.create_texture(&TextureDesc {
+            label: "renderer2d_grade_zero_lamp_share".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = gpu.destroy_texture(snapshot_tex);
+                return Err(e);
+            }
+        };
+        if let Err(e) = gpu.write_texture_2d(lamp_share_dummy_tex, &[0]) {
+            let _ = gpu.destroy_texture(lamp_share_dummy_tex);
+            let _ = gpu.destroy_texture(snapshot_tex);
+            return Err(e);
+        }
+
         let grade_ubo = match gpu.create_buffer(&BufferDesc {
             label: "renderer2d_grade_ubo".to_owned(),
             size_bytes: 16,
@@ -1468,6 +1565,7 @@ impl Look2dGpuResources {
         }) {
             Ok(b) => b,
             Err(e) => {
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1500,11 +1598,18 @@ impl Look2dGpuResources {
                     kind: BindingKind::Texture2dUnfilterable,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2dUnfilterable,
+                    array_count: None,
+                },
             ],
         }) {
             Ok(l) => l,
             Err(e) => {
                 let _ = gpu.destroy_buffer(grade_ubo);
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1518,6 +1623,7 @@ impl Look2dGpuResources {
             Err(e) => {
                 let _ = gpu.destroy_bind_group_layout(grade_bgl);
                 let _ = gpu.destroy_buffer(grade_ubo);
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1544,6 +1650,7 @@ impl Look2dGpuResources {
                 let _ = gpu.destroy_shader(grade_shader);
                 let _ = gpu.destroy_bind_group_layout(grade_bgl);
                 let _ = gpu.destroy_buffer(grade_ubo);
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1560,6 +1667,7 @@ impl Look2dGpuResources {
                 let _ = gpu.destroy_shader(grade_shader);
                 let _ = gpu.destroy_bind_group_layout(grade_bgl);
                 let _ = gpu.destroy_buffer(grade_ubo);
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1589,6 +1697,7 @@ impl Look2dGpuResources {
                 let _ = gpu.destroy_shader(grade_shader);
                 let _ = gpu.destroy_bind_group_layout(grade_bgl);
                 let _ = gpu.destroy_buffer(grade_ubo);
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1603,6 +1712,7 @@ impl Look2dGpuResources {
                 let _ = gpu.destroy_shader(grade_shader);
                 let _ = gpu.destroy_bind_group_layout(grade_bgl);
                 let _ = gpu.destroy_buffer(grade_ubo);
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1621,6 +1731,7 @@ impl Look2dGpuResources {
                 let _ = gpu.destroy_shader(grade_shader);
                 let _ = gpu.destroy_bind_group_layout(grade_bgl);
                 let _ = gpu.destroy_buffer(grade_ubo);
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1652,6 +1763,7 @@ impl Look2dGpuResources {
                 let _ = gpu.destroy_shader(grade_shader);
                 let _ = gpu.destroy_bind_group_layout(grade_bgl);
                 let _ = gpu.destroy_buffer(grade_ubo);
+                let _ = gpu.destroy_texture(lamp_share_dummy_tex);
                 let _ = gpu.destroy_texture(snapshot_tex);
                 return Err(e);
             }
@@ -1667,6 +1779,7 @@ impl Look2dGpuResources {
             let _ = gpu.destroy_shader(grade_shader);
             let _ = gpu.destroy_bind_group_layout(grade_bgl);
             let _ = gpu.destroy_buffer(grade_ubo);
+            let _ = gpu.destroy_texture(lamp_share_dummy_tex);
             let _ = gpu.destroy_texture(snapshot_tex);
         };
 
@@ -1778,6 +1891,7 @@ impl Look2dGpuResources {
 
         Ok(Self {
             snapshot_tex,
+            lamp_share_dummy_tex,
             grade_ubo,
             grade_bgl,
             grade_shader,
@@ -1856,6 +1970,10 @@ impl Look2dGpuResources {
                 BindGroupEntry {
                     binding: 3,
                     resource: BindingResource::Texture(lut_b_tex),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Texture(self.lamp_share_dummy_tex),
                 },
             ],
         })?;
@@ -1978,7 +2096,577 @@ impl Look2dGpuResources {
         gpu.destroy_shader(self.grade_shader)?;
         gpu.destroy_bind_group_layout(self.grade_bgl)?;
         gpu.destroy_buffer(self.grade_ubo)?;
+        gpu.destroy_texture(self.lamp_share_dummy_tex)?;
         gpu.destroy_texture(self.snapshot_tex)?;
+        Ok(())
+    }
+}
+
+/// Per-frame GPU grading submission for [`Grade2dPass`] (`engine_render::grade::GradePass` parity).
+#[derive(Debug, Clone, Copy)]
+pub struct GradeFrame2d {
+    /// In-place `Rgba8Unorm` scene target (`COPY_SRC | RENDER_ATTACHMENT`).
+    pub scene_target: TextureHandle,
+    /// Scene target dimensions `[width, height]` in internal scene texels (`(W*D+2) × (H*D+2)`).
+    pub scene_size_texels: [u32; 2],
+    /// Primary `N² × N` `Rgba8Unorm` LUT texture uploaded via [`Grade2dPass::upload_lut_texture`].
+    pub lut_a_texture: TextureHandle,
+    /// Cube edge `N` (`2..=45`) of `lut_a_texture`.
+    pub lut_a_size: u32,
+    /// Optional secondary `(texture, cube_size)` LUT for time-of-day / biome crossfading.
+    pub lut_b: Option<(TextureHandle, u32)>,
+    /// Requested crossfade weight (`0.0..=1.0`; forced to `0.0` unless `lut_b` matches `lut_a_size`).
+    pub blend: f32,
+    /// Requested grade strength (`0.0..=1.0`; `<= 0.0` short-circuits with zero GPU passes).
+    pub strength: f32,
+    /// Requested `light_grade_bypass` (`0.0..=1.0`; forced to `0.0` when `lamp_share_texture` is `None`).
+    pub bypass: f32,
+    /// Optional `R8Unorm` `lamp_share` target written by [`crate::Lit2dPass`] at `@location(1)`.
+    pub lamp_share_texture: Option<TextureHandle>,
+}
+
+/// Execution telemetry returned by [`Grade2dPass::encode`] / [`Grade2dPass::apply`].
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct GradePassStats2d {
+    /// Whether the copy + fullscreen LUT grade render pass executed (`false` when `strength <= 0.0`).
+    pub executed: bool,
+    /// Validated LUT cube edge `N` (`2..=45`).
+    pub lut_size: u32,
+    /// Effective crossfade blend factor (`0.0..=1.0`).
+    pub effective_blend: f32,
+    /// Effective grade strength (`0.0..=1.0`).
+    pub effective_strength: f32,
+    /// Effective `light_grade_bypass` (`0.0..=1.0`).
+    pub effective_bypass: f32,
+}
+
+type GradeBgCacheKey2d = (TextureHandle, TextureHandle, TextureHandle, TextureHandle);
+
+/// Standalone composable GPU arbitrary-`N` (`2 <= N <= 45`) dual-3D-LUT sRGB trilinear grader
+/// with per-texel `R8Unorm` `lamp_share` (`light_grade_bypass`) attenuation
+/// (`ADR-0006` / `ADR-0007` / `engine_render::grade::GradePass` parity).
+///
+/// - Zero samplers (`BindingKind::Texture2dUnfilterable` + integer `textureLoad` -> 100% WebGL2
+///   GLSL ES 3.00 `texelFetch`, WebGPU, Vulkan, and OpenGL portable).
+/// - Zero GPU cost when disabled (`strength <= 0.0` skips copy & draw; `lamp_share` `R8Unorm`
+///   target is allocated lazily via [`Self::ensure_lamp_share_target`] and freed via
+///   [`Self::release_lamp_share_target`]).
+pub struct Grade2dPass {
+    ubo: BufferHandle,
+    bgl: BindGroupLayoutHandle,
+    shader: ShaderHandle,
+    pipeline: RenderPipelineHandle,
+    zero_lamp_share_tex: TextureHandle,
+    scratch_tex: Option<(TextureHandle, u32, u32)>,
+    lamp_share_tex: Option<(TextureHandle, u32, u32)>,
+    active_bg: Option<(GradeBgCacheKey2d, BindGroupHandle)>,
+    retired_bgs: Vec<BindGroupHandle>,
+}
+
+impl Grade2dPass {
+    /// Compiles [`GRADE_2D_WGSL`] (`ShaderTier::WebGl2Compat` validated) and allocates fixed
+    /// `16`-byte uniform + `1×1` zero `R8Unorm` fallback resources with transactional rollback.
+    pub fn new(gpu: &mut GpuDevice) -> Result<Self, GpuError> {
+        #[cfg(feature = "naga-validate")]
+        {
+            use std::mem::offset_of;
+            let validated = engine_gpu::validate_contract(&engine_gpu::ShaderContract {
+                name: "grade_2d".to_owned(),
+                tier: engine_gpu::ShaderTier::WebGl2Compat,
+                wgsl: GRADE_2D_WGSL.to_owned(),
+                entry_points: vec![
+                    engine_gpu::EntryPointSpec::new(engine_gpu::ShaderStage::Vertex, "vs_grade"),
+                    engine_gpu::EntryPointSpec::new(engine_gpu::ShaderStage::Fragment, "fs_grade"),
+                ],
+                ..engine_gpu::ShaderContract::default()
+            })?;
+            validated.assert_struct_layout::<GradeUniform2d>(
+                "GradeUniform",
+                &[
+                    ("blend", offset_of!(GradeUniform2d, blend)),
+                    ("strength", offset_of!(GradeUniform2d, strength)),
+                    ("lut_size", offset_of!(GradeUniform2d, lut_size)),
+                    ("bypass", offset_of!(GradeUniform2d, bypass)),
+                ],
+            )?;
+        }
+
+        let mut buffers = Vec::new();
+        let mut textures = Vec::new();
+        let mut bgls = Vec::new();
+        let mut shaders = Vec::new();
+        let mut pipelines = Vec::new();
+
+        let built = (|| -> Result<Self, GpuError> {
+            let ubo = gpu.create_buffer(&BufferDesc {
+                label: "grade_2d_ubo".to_owned(),
+                size_bytes: 16,
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            })?;
+            buffers.push(ubo);
+
+            let zero_lamp_share_tex = gpu.create_texture(&TextureDesc {
+                label: "grade_2d_zero_lamp_share".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::R8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })?;
+            textures.push(zero_lamp_share_tex);
+            gpu.write_texture_2d(zero_lamp_share_tex, &[0])?;
+
+            let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "grade_2d_bgl".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2dUnfilterable,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2dUnfilterable,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2dUnfilterable,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2dUnfilterable,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            bgls.push(bgl);
+
+            let shader = gpu.create_shader(&ShaderDesc {
+                label: "grade_2d_wgsl".to_owned(),
+                wgsl: GRADE_2D_WGSL.to_owned(),
+            })?;
+            shaders.push(shader);
+
+            let pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "grade_2d_pipe".to_owned(),
+                shader,
+                vertex_entry: "vs_grade".to_owned(),
+                fragment_entry: Some("fs_grade".to_owned()),
+                bind_group_layouts: vec![bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            pipelines.push(pipeline);
+
+            Ok(Self {
+                ubo,
+                bgl,
+                shader,
+                pipeline,
+                zero_lamp_share_tex,
+                scratch_tex: None,
+                lamp_share_tex: None,
+                active_bg: None,
+                retired_bgs: Vec::new(),
+            })
+        })();
+
+        if built.is_err() {
+            for p in pipelines.into_iter().rev() {
+                let _ = gpu.destroy_render_pipeline(p);
+            }
+            for s in shaders.into_iter().rev() {
+                let _ = gpu.destroy_shader(s);
+            }
+            for l in bgls.into_iter().rev() {
+                let _ = gpu.destroy_bind_group_layout(l);
+            }
+            for t in textures.into_iter().rev() {
+                let _ = gpu.destroy_texture(t);
+            }
+            for b in buffers.into_iter().rev() {
+                let _ = gpu.destroy_buffer(b);
+            }
+        }
+        built
+    }
+
+    /// Uploads a validated [`GradeLut2d`] (`2 <= N <= 45`) into an `Rgba8Unorm` GPU strip texture,
+    /// returning `(texture_handle, cube_size)`.
+    pub fn upload_lut_texture(
+        &self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        lut: &GradeLut2d,
+    ) -> Result<(TextureHandle, u32), GpuError> {
+        let Some(cube_size) = lut.cube_size() else {
+            return Err(GpuError::InvalidDescriptor {
+                field: "GradeLut2d",
+                detail: format!(
+                    "invalid grade LUT dimensions {}x{} ({} bytes); expected N^2 x N RGBA8 with 2 <= N <= {}",
+                    lut.width,
+                    lut.height,
+                    lut.rgba8.len(),
+                    GRADE_LUT_MAX_SIZE_2D
+                ),
+            });
+        };
+        let tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width: lut.width,
+            height: lut.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        if let Err(e) = gpu.write_texture_2d(tex, &lut.rgba8) {
+            let _ = gpu.destroy_texture(tex);
+            return Err(e);
+        }
+        Ok((tex, cube_size))
+    }
+
+    /// Lazily allocates or resizes the `R8Unorm` `lamp_share` attachment (`RENDER_ATTACHMENT | SAMPLED | COPY_SRC | COPY_DST`)
+    /// consumed at `@binding(4)` and written by [`crate::Lit2dPass`] at `@location(1)`.
+    pub fn ensure_lamp_share_target(
+        &mut self,
+        gpu: &mut GpuDevice,
+        width: u32,
+        height: u32,
+    ) -> Result<TextureHandle, GpuError> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "Grade2dPass::lamp_share_size",
+                detail: format!("lamp_share dimensions must be non-zero, got {width}x{height}"),
+            });
+        }
+        if let Some((tex, w, h)) = self.lamp_share_tex
+            && w == width
+            && h == height
+        {
+            return Ok(tex);
+        }
+        let new_tex = gpu.create_texture(&TextureDesc {
+            label: "grade_2d_lamp_share".to_owned(),
+            width,
+            height,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_SRC
+                | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        if let Some((old_tex, _, _)) = self.lamp_share_tex.replace((new_tex, width, height)) {
+            self.invalidate_cached_bg_referencing(old_tex);
+            let _ = gpu.destroy_texture(old_tex);
+        }
+        Ok(new_tex)
+    }
+
+    /// Returns the currently allocated `R8Unorm` `lamp_share` target handle, if any.
+    #[must_use]
+    pub fn lamp_share_target(&self) -> Option<TextureHandle> {
+        self.lamp_share_tex.map(|(t, _, _)| t)
+    }
+
+    /// Releases the managed `R8Unorm` `lamp_share` target (e.g. when leaving [`crate::LightingTier2d::Lit`]).
+    pub fn release_lamp_share_target(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if let Some((old_tex, _, _)) = self.lamp_share_tex.take() {
+            self.invalidate_cached_bg_referencing(old_tex);
+            self.flush_retired_bgs(gpu);
+            gpu.destroy_texture(old_tex)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes any retired bind groups from prior completed frame submissions.
+    pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
+        self.flush_retired_bgs(gpu);
+    }
+
+    fn flush_retired_bgs(&mut self, gpu: &mut GpuDevice) {
+        for bg in self.retired_bgs.drain(..) {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+    }
+
+    fn invalidate_cached_bg_referencing(&mut self, tex: TextureHandle) {
+        if let Some(((t1, t2, t3, t4), bg)) = self.active_bg
+            && (t1 == tex || t2 == tex || t3 == tex || t4 == tex)
+        {
+            self.active_bg = None;
+            self.retired_bgs.push(bg);
+        }
+    }
+
+    fn ensure_scratch_target(
+        &mut self,
+        gpu: &mut GpuDevice,
+        width: u32,
+        height: u32,
+    ) -> Result<TextureHandle, GpuError> {
+        if let Some((tex, w, h)) = self.scratch_tex
+            && w == width
+            && h == height
+        {
+            return Ok(tex);
+        }
+        let new_tex = gpu.create_texture(&TextureDesc {
+            label: "grade_2d_scratch".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        if let Some((old_tex, _, _)) = self.scratch_tex.replace((new_tex, width, height)) {
+            self.invalidate_cached_bg_referencing(old_tex);
+            let _ = gpu.destroy_texture(old_tex);
+        }
+        Ok(new_tex)
+    }
+
+    fn ensure_bind_group(
+        &mut self,
+        gpu: &mut GpuDevice,
+        key: GradeBgCacheKey2d,
+    ) -> Result<BindGroupHandle, GpuError> {
+        if let Some((cached_key, bg)) = self.active_bg
+            && cached_key == key
+        {
+            return Ok(bg);
+        }
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "grade_2d_bg".to_owned(),
+            layout: self.bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: self.ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(key.0),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Texture(key.1),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Texture(key.2),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Texture(key.3),
+                },
+            ],
+        })?;
+        if let Some((_, old_bg)) = self.active_bg.replace((key, bg)) {
+            self.retired_bgs.push(old_bg);
+        }
+        Ok(bg)
+    }
+
+    /// Encodes `copy_texture_to_texture(scene -> scratch)` + fullscreen [`GRADE_2D_WGSL`] onto `encoder`.
+    ///
+    /// Short-circuits with zero GPU passes (`executed == false`) when `frame.strength <= 0.0` or non-finite.
+    pub fn encode(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        frame: &GradeFrame2d,
+    ) -> Result<GradePassStats2d, GpuError> {
+        let [w, h] = frame.scene_size_texels;
+        if w == 0 || h == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "GradeFrame2d::scene_size_texels",
+                detail: format!("scene_size_texels must be non-zero, got {w}x{h}"),
+            });
+        }
+        let scene_fmt = gpu.texture_format(frame.scene_target)?;
+        if scene_fmt != TextureFormat::Rgba8Unorm {
+            return Err(GpuError::InvalidDescriptor {
+                field: "GradeFrame2d::scene_target",
+                detail: format!(
+                    "Grade2dPass requires TextureFormat::Rgba8Unorm scene_target, got {scene_fmt:?}"
+                ),
+            });
+        }
+        if !(GRADE_LUT_MIN_SIZE_2D..=GRADE_LUT_MAX_SIZE_2D).contains(&frame.lut_a_size) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "GradeFrame2d::lut_a_size",
+                detail: format!(
+                    "lut_a_size must be in {GRADE_LUT_MIN_SIZE_2D}..={GRADE_LUT_MAX_SIZE_2D}, got {}",
+                    frame.lut_a_size
+                ),
+            });
+        }
+        let lut_a_fmt = gpu.texture_format(frame.lut_a_texture)?;
+        if lut_a_fmt != TextureFormat::Rgba8Unorm {
+            return Err(GpuError::InvalidDescriptor {
+                field: "GradeFrame2d::lut_a_texture",
+                detail: format!(
+                    "Grade2dPass requires TextureFormat::Rgba8Unorm lut_a_texture, got {lut_a_fmt:?}"
+                ),
+            });
+        }
+        if let Some((lut_b_tex, _)) = frame.lut_b {
+            let lut_b_fmt = gpu.texture_format(lut_b_tex)?;
+            if lut_b_fmt != TextureFormat::Rgba8Unorm {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "GradeFrame2d::lut_b",
+                    detail: format!(
+                        "Grade2dPass requires TextureFormat::Rgba8Unorm lut_b texture, got {lut_b_fmt:?}"
+                    ),
+                });
+            }
+        }
+        if let Some(share_tex) = frame.lamp_share_texture {
+            let share_fmt = gpu.texture_format(share_tex)?;
+            if share_fmt != TextureFormat::R8Unorm {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "GradeFrame2d::lamp_share_texture",
+                    detail: format!(
+                        "Grade2dPass requires TextureFormat::R8Unorm lamp_share_texture, got {share_fmt:?}"
+                    ),
+                });
+            }
+        }
+
+        let strength_c = if frame.strength.is_finite() {
+            frame.strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if strength_c <= 0.0 {
+            return Ok(GradePassStats2d {
+                executed: false,
+                lut_size: frame.lut_a_size,
+                effective_blend: 0.0,
+                effective_strength: 0.0,
+                effective_bypass: 0.0,
+            });
+        }
+
+        let raw_blend = if frame.blend.is_finite() {
+            frame.blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (lut_b_tex, blend_c) = match frame.lut_b {
+            Some((tb, nb)) if raw_blend > 0.0 && nb == frame.lut_a_size => (tb, raw_blend),
+            _ => (frame.lut_a_texture, 0.0),
+        };
+
+        let raw_bypass = if frame.bypass.is_finite() {
+            frame.bypass.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (share_tex, bypass_c) = match frame.lamp_share_texture {
+            Some(st) if raw_bypass > 0.0 => (st, raw_bypass),
+            _ => (self.zero_lamp_share_tex, 0.0),
+        };
+
+        let scratch = self.ensure_scratch_target(gpu, w, h)?;
+        let uniform = GradeUniform2d {
+            blend: blend_c,
+            strength: strength_c,
+            lut_size: frame.lut_a_size,
+            bypass: bypass_c,
+        };
+        gpu.write_buffer(self.ubo, 0, bytemuck::bytes_of(&uniform))?;
+        let bg =
+            self.ensure_bind_group(gpu, (scratch, frame.lut_a_texture, lut_b_tex, share_tex))?;
+        let pipe = self.pipeline;
+
+        encoder.copy_texture_to_texture_mip(gpu, frame.scene_target, 0, scratch, 0, w, h)?;
+        encoder.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "grade_2d_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    frame.scene_target,
+                    ClearColor::TRANSPARENT,
+                )],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.set_bind_group(0, bg)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )?;
+
+        Ok(GradePassStats2d {
+            executed: true,
+            lut_size: frame.lut_a_size,
+            effective_blend: blend_c,
+            effective_strength: strength_c,
+            effective_bypass: bypass_c,
+        })
+    }
+
+    /// Convenience single-submission wrapper around [`Self::encode`] + [`GpuDevice::try_submit`].
+    pub fn apply(
+        &mut self,
+        gpu: &mut GpuDevice,
+        frame: &GradeFrame2d,
+    ) -> Result<GradePassStats2d, GpuError> {
+        self.begin_frame(gpu);
+        let mut enc = gpu.create_encoder("grade_2d_apply");
+        let stats = self.encode(gpu, &mut enc, frame)?;
+        if stats.executed {
+            gpu.try_submit(enc)?;
+        }
+        self.flush_retired_bgs(gpu);
+        Ok(stats)
+    }
+
+    /// Releases all GPU resources owned by this pass cleanly (zero leaked handles).
+    pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        self.flush_retired_bgs(gpu);
+        if let Some((_, bg)) = self.active_bg.take() {
+            gpu.destroy_bind_group(bg)?;
+        }
+        if let Some((tex, _, _)) = self.scratch_tex.take() {
+            gpu.destroy_texture(tex)?;
+        }
+        if let Some((tex, _, _)) = self.lamp_share_tex.take() {
+            gpu.destroy_texture(tex)?;
+        }
+        gpu.destroy_render_pipeline(self.pipeline)?;
+        gpu.destroy_shader(self.shader)?;
+        gpu.destroy_bind_group_layout(self.bgl)?;
+        gpu.destroy_texture(self.zero_lamp_share_tex)?;
+        gpu.destroy_buffer(self.ubo)?;
         Ok(())
     }
 }

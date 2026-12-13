@@ -89,16 +89,16 @@ impl JointTransform3d {
         let tb = clean_vec3(other.translation, 0.0);
         let sa = clean_vec3(self.scale, 1.0);
         let sb = clean_vec3(other.scale, 1.0);
-        let t = ta.lerp(tb, w);
-        let s = sa.lerp(sb, w);
+        let t = lerp_vec3_f64(ta, tb, w, 0.0);
+        let s = lerp_vec3_f64(sa, sb, w, 1.0);
         let qa = norm_quat(Quat::from_array(self.rotation));
         let qb = norm_quat(Quat::from_array(other.rotation));
         let qb_aligned = if qa.dot(qb) < 0.0 { -qb } else { qb };
         let r = norm_quat(qa.slerp(qb_aligned, w));
         Self {
-            translation: clean_vec3(t.to_array(), 0.0).to_array(),
+            translation: t,
             rotation: r.to_array(),
-            scale: clean_vec3(s.to_array(), 1.0).to_array(),
+            scale: s,
         }
     }
 
@@ -119,8 +119,25 @@ impl JointTransform3d {
                 scale: base_s.to_array(),
             };
         }
-        let dt = clean_vec3(additive.translation, 0.0) - clean_vec3(reference.translation, 0.0);
-        let ds = clean_vec3(additive.scale, 1.0) - clean_vec3(reference.scale, 1.0);
+        let add_t = clean_vec3(additive.translation, 0.0).to_array();
+        let ref_t = clean_vec3(reference.translation, 0.0).to_array();
+        let add_s = clean_vec3(additive.scale, 1.0).to_array();
+        let ref_s = clean_vec3(reference.scale, 1.0).to_array();
+        let wd = f64::from(w);
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
+        let base_t_arr = base_t.to_array();
+        let base_s_arr = base_s.to_array();
+        let out_t = [0, 1, 2].map(|i| {
+            clamp_f32(f64::from(base_t_arr[i]) + (f64::from(add_t[i]) - f64::from(ref_t[i])) * wd)
+        });
+        let out_s = [0, 1, 2].map(|i| {
+            clamp_f32(f64::from(base_s_arr[i]) + (f64::from(add_s[i]) - f64::from(ref_s[i])) * wd)
+        });
         let q_ref = norm_quat(Quat::from_array(reference.rotation));
         let q_add = norm_quat(Quat::from_array(additive.rotation));
         let mut q_delta = norm_quat(q_ref.conjugate() * q_add);
@@ -130,9 +147,9 @@ impl JointTransform3d {
         let q_scaled = norm_quat(Quat::IDENTITY.slerp(q_delta, w));
         let q_out = norm_quat(norm_quat(Quat::from_array(self.rotation)) * q_scaled);
         Self {
-            translation: clean_vec3((base_t + dt * w).to_array(), 0.0).to_array(),
+            translation: clean_vec3(out_t, 0.0).to_array(),
             rotation: q_out.to_array(),
-            scale: clean_vec3((base_s + ds * w).to_array(), 1.0).to_array(),
+            scale: clean_vec3(out_s, 1.0).to_array(),
         }
     }
 }
@@ -210,7 +227,12 @@ impl Skeleton3d {
                     .and_then(|p| usize::try_from(p).ok())
                     .and_then(|p| resolved.get(p).copied().flatten())
                     .unwrap_or(Mat4::IDENTITY);
-                resolved[idx] = Some(parent_mat * locals[idx]);
+                let prod = parent_mat * locals[idx];
+                resolved[idx] = Some(if prod.is_finite() {
+                    prod
+                } else {
+                    Mat4::IDENTITY
+                });
             }
         }
         resolved
@@ -234,8 +256,19 @@ impl Skeleton3d {
             if dst >= max_slots {
                 break;
             }
-            let ibm = Mat4::from_cols_array_2d(&self.joints[j].inverse_bind_matrix);
-            out.joints[dst] = (*world * ibm).to_cols_array_2d();
+            let raw_ibm = Mat4::from_cols_array_2d(&self.joints[j].inverse_bind_matrix);
+            let ibm = if raw_ibm.is_finite() {
+                raw_ibm
+            } else {
+                Mat4::IDENTITY
+            };
+            let prod = *world * ibm;
+            let safe_mat = if prod.is_finite() {
+                prod
+            } else {
+                Mat4::IDENTITY
+            };
+            out.joints[dst] = safe_mat.to_cols_array_2d();
         }
     }
 }
@@ -270,33 +303,52 @@ pub struct AnimationClip3d {
     pub channels: Vec<JointChannel3d>,
 }
 
-fn find_keyframe_segment(times: &[f32], t: f32) -> (usize, usize, f32) {
-    if times.is_empty() || !t.is_finite() {
-        return (0, 0, 0.0);
-    }
-    let mut prev_idx: Option<usize> = None;
-    for (idx, &ts) in times.iter().enumerate() {
-        if !ts.is_finite() {
-            continue;
+fn lerp_vec3_f64(a: Vec3, b: Vec3, weight: f32, default: f32) -> [f32; 3] {
+    let wd = if weight.is_finite() {
+        f64::from(weight.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let aa = a.to_array();
+    let bb = b.to_array();
+    let out = [0, 1, 2].map(|i| {
+        let v = (1.0 - wd) * f64::from(aa[i]) + wd * f64::from(bb[i]);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
         }
-        let Some(p_idx) = prev_idx else {
-            if t <= ts {
-                return (idx, idx, 0.0);
-            }
-            prev_idx = Some(idx);
-            continue;
-        };
-        let t0 = times[p_idx];
-        if t <= ts {
-            let dt = (f64::from(ts) - f64::from(t0)).max(1e-6);
+    });
+    clean_vec3(out, default).to_array()
+}
+
+fn find_keyframe_segment(times: &[f32], t: f32) -> Option<(usize, usize, f32)> {
+    if times.is_empty() || !t.is_finite() {
+        return None;
+    }
+    let mut valid: Vec<(f32, usize)> = times
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &ts)| ts.is_finite().then_some((ts, idx)))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if t <= valid[0].0 {
+        return Some((valid[0].1, valid[0].1, 0.0));
+    }
+    for pair in valid.windows(2) {
+        let (t0, i0) = pair[0];
+        let (t1, i1) = pair[1];
+        if t <= t1 {
+            let dt = (f64::from(t1) - f64::from(t0)).max(1e-6);
             #[allow(clippy::cast_possible_truncation)]
             let alpha = ((f64::from(t) - f64::from(t0)) / dt).clamp(0.0, 1.0) as f32;
-            return (p_idx, idx, if alpha.is_finite() { alpha } else { 0.0 });
+            return Some((i0, i1, if alpha.is_finite() { alpha } else { 0.0 }));
         }
-        prev_idx = Some(idx);
     }
-    let last_valid = prev_idx.unwrap_or(0);
-    (last_valid, last_valid, 0.0)
+    let &(_, last_idx) = valid.last().unwrap_or(&valid[0]);
+    Some((last_idx, last_idx, 0.0))
 }
 
 impl AnimationClip3d {
@@ -333,25 +385,29 @@ impl AnimationClip3d {
             };
             if !ch.translation_times.is_empty()
                 && ch.translation_times.len() == ch.translations.len()
+                && let Some((i0, i1, alpha)) = find_keyframe_segment(&ch.translation_times, t)
             {
-                let (i0, i1, alpha) = find_keyframe_segment(&ch.translation_times, t);
                 let a = clean_vec3(ch.translations[i0], 0.0);
                 let b = clean_vec3(ch.translations[i1], 0.0);
-                joint_trs.translation = clean_vec3(a.lerp(b, alpha).to_array(), 0.0).to_array();
+                joint_trs.translation = lerp_vec3_f64(a, b, alpha, 0.0);
             }
-            if !ch.rotation_times.is_empty() && ch.rotation_times.len() == ch.rotations.len() {
-                let (i0, i1, alpha) = find_keyframe_segment(&ch.rotation_times, t);
+            if !ch.rotation_times.is_empty()
+                && ch.rotation_times.len() == ch.rotations.len()
+                && let Some((i0, i1, alpha)) = find_keyframe_segment(&ch.rotation_times, t)
+            {
                 let a = norm_quat(Quat::from_array(ch.rotations[i0]));
                 let b = norm_quat(Quat::from_array(ch.rotations[i1]));
                 // Shortest-path SLERP avoids 360-degree flip when dot < 0.
                 let b_aligned = if a.dot(b) < 0.0 { -b } else { b };
                 joint_trs.rotation = norm_quat(a.slerp(b_aligned, alpha)).to_array();
             }
-            if !ch.scale_times.is_empty() && ch.scale_times.len() == ch.scales.len() {
-                let (i0, i1, alpha) = find_keyframe_segment(&ch.scale_times, t);
+            if !ch.scale_times.is_empty()
+                && ch.scale_times.len() == ch.scales.len()
+                && let Some((i0, i1, alpha)) = find_keyframe_segment(&ch.scale_times, t)
+            {
                 let a = clean_vec3(ch.scales[i0], 1.0);
                 let b = clean_vec3(ch.scales[i1], 1.0);
-                joint_trs.scale = clean_vec3(a.lerp(b, alpha).to_array(), 1.0).to_array();
+                joint_trs.scale = lerp_vec3_f64(a, b, alpha, 1.0);
             }
         }
         pose

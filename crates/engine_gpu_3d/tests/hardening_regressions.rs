@@ -4141,3 +4141,244 @@ fn repro_s35_bug10_model_matrix_sanitizes_yaw_scale_mirrored_det_uses_f64_and_in
         inst.tint_flag
     );
 }
+
+#[test]
+fn repro_s36_bug7_volumetric_height_density_and_raymarch_cam_y_avoid_f64_overflow_to_zero() {
+    use engine_gpu_3d::{Camera3d, VolumetricLight3dSettings};
+
+    // 1. Extreme finite `f64` altitude span (`1e308 - (-1e308)`) must decay to `0.0` density (not `1.0`!)
+    //    and clamp `cam_y_rel_base` high (not `0.0` sea level!).
+    let vol = VolumetricLight3dSettings {
+        height_base_world: -1.0e308,
+        height_falloff: 0.1,
+        ..VolumetricLight3dSettings::golden_shafts()
+    };
+    assert_eq!(
+        vol.evaluate_height_density(1.0e308),
+        0.0,
+        "evaluate_height_density at +1e308 above -1e308 base must decay to 0.0 instead of mapping +Inf -> 0 -> 1.0"
+    );
+    let hi_cam = Camera3d {
+        position_world: [0.0, 1.0e308, 5.0],
+        ..Camera3d::default()
+    };
+    let u = vol.to_raymarch_uniform(&hi_cam, 320, 180, 160, 90, [1.0, 1.0, 1.0], 1.0, false);
+    assert!(
+        u.far_maxdist_camy_falloff[2] > 1.0e10,
+        "to_raymarch_uniform cam_y_rel_base must clamp positive overflow high rather than snapping to 0.0: {}",
+        u.far_maxdist_camy_falloff[2]
+    );
+
+    // 2. `NaN` `height_falloff` must match `to_raymarch_uniform`'s default fallback (`golden_shafts().height_falloff`).
+    let vol_nan_falloff = VolumetricLight3dSettings {
+        height_base_world: 0.0,
+        height_falloff: f32::NAN,
+        ..VolumetricLight3dSettings::golden_shafts()
+    };
+    let expected = (-20.0_f32 * VolumetricLight3dSettings::golden_shafts().height_falloff).exp();
+    assert!(
+        (vol_nan_falloff.evaluate_height_density(20.0) - expected).abs() < 1e-5,
+        "evaluate_height_density with NaN height_falloff must match GPU default falloff ({expected}), got {}",
+        vol_nan_falloff.evaluate_height_density(20.0)
+    );
+}
+
+#[test]
+fn repro_s36_bug8_frustum_planes3d_normalizes_and_evaluates_sphere_distance_in_f64() {
+    use engine_gpu_3d::FrustumPlanes3d;
+    use glam::{Mat4, Vec4};
+
+    // 1. Tight zoom / large scale `vp` with row magnitude `>= 2e19` must normalize planes in `f64`
+    //    instead of overflowing `n_len` to `+Inf` and substituting bogus `y >= 0` planes!
+    let vp = Mat4::from_cols(
+        Vec4::new(2.0e19, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 1.0, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, -0.01, 0.0),
+        Vec4::new(0.0, 0.0, 1.0, 2.0e19),
+    );
+    let frustum = FrustumPlanes3d::from_view_proj(vp);
+    assert!(
+        frustum.sphere_visible([0.0, -0.5, 10.0], 0.25),
+        "FrustumPlanes3d::from_view_proj must not replace large-scale planes with bogus y >= 0 fallback"
+    );
+
+    // 2. A sphere deep inside an angled half-space (`signed_dist > f32::MAX`) is strictly visible (`>= -r`)!
+    let angled = FrustumPlanes3d {
+        planes: [[0.0, 0.707_106_77, -0.707_106_77, 0.0]; 6],
+    };
+    assert!(
+        angled.sphere_visible([0.0, 2.5e38, -2.5e38], 10.0),
+        "FrustumPlanes3d::sphere_visible must not falsely cull spheres deep inside a frustum plane"
+    );
+}
+
+#[test]
+fn repro_s36_bug9_skinning3d_wide_blend_unsorted_nan_keyframes_and_finite_skin_palette() {
+    use engine_gpu_3d::{
+        AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, Skeleton3d, SkinPalette3d,
+    };
+
+    // 1. Wide `f32` translations must not overflow `(b - a)` to `+Inf` and wipe `weight = 0.0` / `0.5` to `0.0`!
+    let a = JointTransform3d {
+        translation: [-2.0e38, 0.0, 0.0],
+        ..JointTransform3d::default()
+    };
+    let b = JointTransform3d {
+        translation: [2.0e38, 0.0, 0.0],
+        ..JointTransform3d::default()
+    };
+    assert_eq!(
+        a.blend(b, 0.0).translation[0],
+        -2.0e38,
+        "JointTransform3d::blend at weight=0.0 must preserve self.translation without (+Inf)*0=NaN wipe"
+    );
+    let a_mid = JointTransform3d {
+        translation: [-1.0e38, 0.0, 0.0],
+        ..JointTransform3d::default()
+    };
+    let b_mid = JointTransform3d {
+        translation: [3.0e38, 0.0, 0.0],
+        ..JointTransform3d::default()
+    };
+    assert!(
+        (a_mid.blend(b_mid, 0.5).translation[0] - 1.0e38).abs() < 1.0e32,
+        "JointTransform3d::blend at weight=0.5 must compute f64 midpoint 1.0e38"
+    );
+
+    // 2. Unsorted keyframe timestamps must sort monotonically, and all-NaN timestamps must preserve `rest_local`!
+    let skel = Skeleton3d {
+        joints: vec![
+            Joint3d {
+                name: "j0".to_owned(),
+                parent: None,
+                rest_local: JointTransform3d {
+                    translation: [7.0, 0.0, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: [[f32::NAN; 4]; 4],
+            },
+            Joint3d {
+                name: "j1".to_owned(),
+                parent: None,
+                rest_local: JointTransform3d {
+                    translation: [42.0, 0.0, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            },
+        ],
+    };
+    let clip = AnimationClip3d {
+        name: "unsorted_and_nan".to_owned(),
+        duration_secs: 1.0,
+        channels: vec![
+            JointChannel3d {
+                joint_index: 0,
+                translation_times: vec![1.0, 0.0],
+                translations: vec![[10.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                ..JointChannel3d::default()
+            },
+            JointChannel3d {
+                joint_index: 1,
+                translation_times: vec![f32::NAN],
+                translations: vec![[99.0, 0.0, 0.0]],
+                ..JointChannel3d::default()
+            },
+        ],
+    };
+    let pose = clip.sample_pose(&skel, 0.5, false);
+    assert!(
+        (pose[0].translation[0] - 5.0).abs() < 1e-4,
+        "unsorted keyframe timestamps [1.0, 0.0] at t=0.5 must interpolate to 5.0, got {}",
+        pose[0].translation[0]
+    );
+    assert_eq!(
+        pose[1].translation[0], 42.0,
+        "all-NaN timestamp channel must preserve rest_local (42.0) instead of snapping to keyframe[0]"
+    );
+
+    // 3. `compute_skin_palette` must sanitize NaN `inverse_bind_matrix` so GPU `SkinPalette3d` stays finite!
+    let mut pal = SkinPalette3d::default();
+    skel.compute_skin_palette(&pose, &mut pal, 0);
+    assert!(
+        pal.joints[0].iter().flatten().all(|v| v.is_finite()),
+        "Skeleton3d::compute_skin_palette must never leak NaN matrices into SkinPalette3d: {:?}",
+        pal.joints[0]
+    );
+}
+
+#[test]
+fn repro_s36_bug10_aabb3d_skips_nan_vertices_f64_extents_ray3d_inf_and_cube_lut_header_order() {
+    use engine_gpu_3d::{
+        Aabb3d, ColorLut3d, MeshCollider3d, Ray3d, Vertex3d, generate_box, ray_intersect_mesh_quat,
+    };
+
+    // 1. An unreferenced `NaN` vertex in `MeshData3d` must not poison `Aabb3d` / `MeshCollider3d` broad-phase!
+    let mut box_mesh = generate_box([1.0, 1.0, 1.0]);
+    box_mesh.vertices.insert(
+        0,
+        Vertex3d {
+            position: [f32::NAN, 0.0, 0.0],
+            ..Vertex3d::default()
+        },
+    );
+    for idx in &mut box_mesh.indices {
+        *idx += 1;
+    }
+    let collider = MeshCollider3d::from_mesh(&box_mesh);
+    assert!(
+        collider.local_aabb().min.iter().all(|v| v.is_finite())
+            && collider.local_aabb().max.iter().all(|v| v.is_finite()),
+        "MeshCollider3d::from_mesh must skip non-finite vertices when building local_aabb: {:?}",
+        collider.local_aabb()
+    );
+    let ray = Ray3d::new([0.0, 0.0, 5.0], [0.0, 0.0, -1.0]);
+    let hit = ray_intersect_mesh_quat(
+        &ray,
+        &collider,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        false,
+        20.0,
+    );
+    assert!(
+        hit.is_some(),
+        "raycast against valid box triangles must succeed despite unreferenced NaN vertex 0"
+    );
+
+    // 2. `Aabb3d::center()` and `half_extents()` must compute in `f64`, and `Ray3d::point_at` must stay finite!
+    let aabb_big = Aabb3d {
+        min: [2.0e38, 0.0, 0.0],
+        max: [2.0e38, 0.0, 0.0],
+    };
+    assert!(
+        aabb_big.center()[0].is_finite(),
+        "Aabb3d::center must not overflow 0.5*(min+max) to +Inf"
+    );
+    let aabb_span = Aabb3d {
+        min: [-2.0e38, 0.0, 0.0],
+        max: [2.0e38, 0.0, 0.0],
+    };
+    assert!(
+        aabb_span.half_extents()[0].is_finite(),
+        "Aabb3d::half_extents must not overflow 0.5*(max-min) to +Inf"
+    );
+    let pt_inf = Ray3d::new([f64::NAN, 0.0, 0.0], [0.0, 0.0, -1.0]).point_at(f64::INFINITY);
+    assert!(
+        pt_inf.iter().all(|v| !v.is_nan()),
+        "Ray3d::new / point_at must never emit NaN coordinates: {pt_inf:?}"
+    );
+
+    // 3. `ColorLut3d::parse_cube` must reject RGB data rows before `LUT_3D_SIZE` and headers after RGB data!
+    let data_before_size = b"0.0 0.0 0.0\n1.0 0.0 0.0\nLUT_3D_SIZE 2\n0.0 1.0 0.0\n1.0 1.0 0.0\n0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n";
+    assert!(
+        ColorLut3d::parse_cube(data_before_size).is_err(),
+        "ColorLut3d::parse_cube must reject RGB data rows appearing before LUT_3D_SIZE"
+    );
+    let header_after_data = b"LUT_3D_SIZE 2\n0.0 0.0 0.0\nDOMAIN_MAX 2.0 2.0 2.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n";
+    assert!(
+        ColorLut3d::parse_cube(header_after_data).is_err(),
+        "ColorLut3d::parse_cube must reject header directives appearing after RGB table data begins"
+    );
+}

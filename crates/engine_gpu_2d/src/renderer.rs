@@ -28,8 +28,8 @@ use crate::lighting::{
 };
 use crate::look2d::{
     FlashLimiter2d, FogSettings2d, FogVignetteUniform2d, GradeLut2d, GradeLutHandle2d,
-    GradeLutSlot2d, GradeSettings2d, GradeUniformGpu, Look2dGpuResources, ScreenTransition2d,
-    TransitionKind2d, TransitionUniformGpu, VignetteSettings2d,
+    GradeLutSlot2d, GradeSettings2d, Look2dGpuResources, ScreenTransition2d, TransitionKind2d,
+    TransitionUniformGpu, VignetteSettings2d,
 };
 use crate::mesh2d::{MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, Vertex2d};
 use crate::oblique::{
@@ -9867,10 +9867,11 @@ impl Renderer2d {
             if let Some(look) = self.look.as_mut() {
                 if let Some((pair_key, tex_a, tex_b, blend_c, strength_c, cube_n)) = resolved_grade
                 {
-                    #[allow(clippy::cast_precision_loss)]
-                    let cube_n_f = cube_n as f32;
-                    let gu = GradeUniformGpu {
-                        blend_strength_size_pad: [blend_c, strength_c, cube_n_f, 0.0],
+                    let gu = crate::look2d::GradeUniform2d {
+                        blend: blend_c,
+                        strength: strength_c,
+                        lut_size: cube_n,
+                        bypass: 0.0,
                     };
                     gpu.write_buffer(look.grade_ubo, 0, bytemuck::bytes_of(&gu))?;
                     let gbg = look.grade_bind_group_for_pair(gpu, pair_key, tex_a, tex_b)?;

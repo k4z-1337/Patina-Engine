@@ -135,14 +135,49 @@ impl Water2dRegion {
         }
     }
 
-    /// Deterministic pointer-width-independent 64-bit FNV-1a digest of this water region.
+    /// Deterministic pointer-width-independent 64-bit FNV-1a digest of all authored fields of this water region.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let gpu = self.to_gpu();
-        for &b in bytemuck::bytes_of(&gpu) {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
+        let mut mix_f32 = |v: f32| {
+            let bits = if v.is_nan() {
+                0x7fc0_0000
+            } else if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            };
+            for b in bits.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for v in [
+            self.pos_px[0],
+            self.pos_px[1],
+            self.size_px[0],
+            self.size_px[1],
+            self.tint_rgba[0],
+            self.tint_rgba[1],
+            self.tint_rgba[2],
+            self.tint_rgba[3],
+            self.deep_tint_rgb[0],
+            self.deep_tint_rgb[1],
+            self.deep_tint_rgb[2],
+            self.foam_color_rgb[0],
+            self.foam_color_rgb[1],
+            self.foam_color_rgb[2],
+            self.reflection_strength,
+            self.reflection_scale_y,
+            self.wave_amplitude_px,
+            self.wave_frequency,
+            self.wave_speed,
+            self.time_sec,
+            self.foam_thickness_px,
+            self.shimmer_strength,
+            self.refraction_px,
+        ] {
+            mix_f32(v);
         }
         h
     }

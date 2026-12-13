@@ -258,6 +258,7 @@ impl ColorLut3d {
         let mut domain_max = [1.0_f32; 3];
         let mut entries: Vec<[f32; 3]> = Vec::new();
         let mut max_expected: Option<u32> = None;
+        let mut data_started = false;
 
         for (line_idx, raw_line) in text.lines().enumerate() {
             let line_no = u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX);
@@ -268,6 +269,13 @@ impl ColorLut3d {
             if let Some(rest_raw) = raw_trimmed.strip_prefix("TITLE")
                 && (rest_raw.is_empty() || rest_raw.starts_with(char::is_whitespace))
             {
+                if data_started {
+                    return Err(ColorLutError3d::MalformedEntry {
+                        line: line_no,
+                        detail: "TITLE directive cannot appear after LUT table data rows"
+                            .to_owned(),
+                    });
+                }
                 let rest = rest_raw.trim_start();
                 let extracted = if let Some(after_open) = rest.strip_prefix('"') {
                     after_open
@@ -291,6 +299,13 @@ impl ColorLut3d {
             if let Some(rest) = stripped.strip_prefix("LUT_3D_SIZE")
                 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
+                if data_started {
+                    return Err(ColorLutError3d::MalformedEntry {
+                        line: line_no,
+                        detail: "LUT_3D_SIZE directive cannot appear after LUT table data rows"
+                            .to_owned(),
+                    });
+                }
                 if dim.is_some() {
                     return Err(ColorLutError3d::InvalidDimension {
                         detail: "duplicate LUT_3D_SIZE directive".to_owned(),
@@ -323,25 +338,43 @@ impl ColorLut3d {
             if let Some(rest) = stripped.strip_prefix("DOMAIN_MIN")
                 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
+                if data_started {
+                    return Err(ColorLutError3d::MalformedEntry {
+                        line: line_no,
+                        detail: "DOMAIN_MIN directive cannot appear after LUT table data rows"
+                            .to_owned(),
+                    });
+                }
                 domain_min = parse_rgb_triple(rest, line_no)?;
                 continue;
             }
             if let Some(rest) = stripped.strip_prefix("DOMAIN_MAX")
                 && (rest.is_empty() || rest.starts_with(char::is_whitespace))
             {
+                if data_started {
+                    return Err(ColorLutError3d::MalformedEntry {
+                        line: line_no,
+                        detail: "DOMAIN_MAX directive cannot appear after LUT table data rows"
+                            .to_owned(),
+                    });
+                }
                 domain_max = parse_rgb_triple(rest, line_no)?;
                 continue;
             }
 
             let rgb = parse_rgb_triple(stripped, line_no)?;
-            if let Some(limit) = max_expected {
-                let current_len = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-                if current_len >= limit {
-                    return Err(ColorLutError3d::EntryCountMismatch {
-                        expected: limit,
-                        found: current_len.saturating_add(1),
-                    });
-                }
+            let Some(limit) = max_expected else {
+                return Err(ColorLutError3d::InvalidDimension {
+                    detail: format!("line {line_no}: LUT_3D_SIZE must precede RGB table data rows"),
+                });
+            };
+            data_started = true;
+            let current_len = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+            if current_len >= limit {
+                return Err(ColorLutError3d::EntryCountMismatch {
+                    expected: limit,
+                    found: current_len.saturating_add(1),
+                });
             }
             entries.push(rgb);
         }

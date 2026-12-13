@@ -52,10 +52,18 @@ impl FrustumPlanes3d {
     /// matrix using WebGPU `[0, 1]` clip-space depth.
     #[must_use]
     pub fn from_view_proj(vp: Mat4) -> Self {
-        let r0 = vp.row(0);
-        let r1 = vp.row(1);
-        let r2 = vp.row(2);
-        let r3 = vp.row(3);
+        let to_dvec4 = |v: Vec4| -> glam::DVec4 {
+            glam::DVec4::new(
+                f64::from(v.x),
+                f64::from(v.y),
+                f64::from(v.z),
+                f64::from(v.w),
+            )
+        };
+        let r0 = to_dvec4(vp.row(0));
+        let r1 = to_dvec4(vp.row(1));
+        let r2 = to_dvec4(vp.row(2));
+        let r3 = to_dvec4(vp.row(3));
 
         let raw = [
             r3 + r0, // Left:   x + w >= 0
@@ -65,15 +73,26 @@ impl FrustumPlanes3d {
             r2,      // Near:   z >= 0 (WebGPU [0, 1] depth)
             r3 - r2, // Far:    w - z >= 0
         ];
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
         let mut planes = [[0.0f32; 4]; 6];
         for (dst, p) in planes.iter_mut().zip(raw.iter()) {
-            let n_len = Vec3::new(p.x, p.y, p.z).length();
-            let norm = if p.is_finite() && n_len.is_finite() && n_len > 1e-6 {
-                *p / n_len
+            let n_len = glam::DVec3::new(p.x, p.y, p.z).length();
+            *dst = if p.is_finite() && n_len.is_finite() && n_len > 1e-12 {
+                let norm = *p / n_len;
+                [
+                    clamp_f32(norm.x),
+                    clamp_f32(norm.y),
+                    clamp_f32(norm.z),
+                    clamp_f32(norm.w),
+                ]
             } else {
-                Vec4::new(0.0, 1.0, 0.0, 0.0)
+                [0.0, 1.0, 0.0, 0.0]
             };
-            *dst = norm.to_array();
         }
         Self { planes }
     }
@@ -84,9 +103,15 @@ impl FrustumPlanes3d {
         if !radius.is_finite() || !center.iter().all(|v| v.is_finite()) {
             return false;
         }
-        let r = radius.max(0.0);
+        let r = f64::from(radius.max(0.0));
+        let cx = f64::from(center[0]);
+        let cy = f64::from(center[1]);
+        let cz = f64::from(center[2]);
         for p in &self.planes {
-            let signed_dist = p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3];
+            let signed_dist = f64::from(p[0]) * cx
+                + f64::from(p[1]) * cy
+                + f64::from(p[2]) * cz
+                + f64::from(p[3]);
             if !signed_dist.is_finite() || signed_dist < -r {
                 return false;
             }

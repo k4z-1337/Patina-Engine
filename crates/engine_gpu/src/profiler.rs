@@ -39,26 +39,48 @@ pub struct FrameTimings {
 }
 
 /// Converts raw `(begin_tick, end_tick)` GPU timestamp ticks and `period_ns` into nanoseconds
-/// using checked saturating math (handles wraparound/inverted ticks safely without panicking).
+/// using exact 128-bit IEEE-754 mantissa arithmetic (preserves full 64-bit precision above `2^53`
+/// without `f64` significand loss, handling wraparound/inverted ticks safely without panicking).
 #[must_use]
 pub fn ticks_to_nanos(begin_tick: u64, end_tick: u64, period_ns: f32) -> u64 {
-    if !period_ns.is_finite() || period_ns <= 0.0 || end_tick < begin_tick {
+    if !period_ns.is_finite() || period_ns <= 0.0 || end_tick <= begin_tick {
         return 0;
     }
-    let delta = end_tick.saturating_sub(begin_tick);
-    #[allow(clippy::cast_precision_loss)]
-    let ns_f64 = (delta as f64) * f64::from(period_ns);
-    if !ns_f64.is_finite() || ns_f64 <= 0.0 {
+    let delta = end_tick - begin_tick;
+    let bits = period_ns.to_bits();
+    let raw_exp = i32::try_from((bits >> 23) & 0xff).unwrap_or(0);
+    let raw_mant = bits & 0x007f_ffff;
+    let (mant, exp2): (u128, i32) = if raw_exp == 0 {
+        (u128::from(raw_mant), -149)
+    } else {
+        (u128::from(raw_mant | 0x0080_0000), raw_exp - 150)
+    };
+    let prod = u128::from(delta) * mant;
+    if prod == 0 {
         return 0;
     }
-    // Clamp positive finite nanosecond duration to u64::MAX before integer conversion.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let out = ns_f64.round().min(u64::MAX as f64) as u64;
-    out
+    if exp2 >= 0 {
+        let Ok(shift) = u32::try_from(exp2) else {
+            return u64::MAX;
+        };
+        if shift >= 64 {
+            return u64::MAX;
+        }
+        prod.checked_shl(shift)
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(u64::MAX)
+    } else {
+        let shift = u32::try_from(-exp2).unwrap_or(150);
+        if shift > 128 {
+            return 0;
+        }
+        if shift == 128 {
+            return u64::from(prod >= (1_u128 << 127));
+        }
+        let half = 1_u128 << (shift - 1);
+        let rounded = prod.saturating_add(half) >> shift;
+        u64::try_from(rounded).unwrap_or(u64::MAX)
+    }
 }
 
 #[cfg(test)]

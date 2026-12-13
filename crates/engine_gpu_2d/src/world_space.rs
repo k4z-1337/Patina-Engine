@@ -77,10 +77,18 @@ pub const fn oblique_point_for_order_2d(plane_px: [f32; 2], depth_target: f32) -
 /// `elevation_deg` above the ground: `(sin a · cos e, -cos a · cos e, sin e)`.
 #[must_use]
 pub fn light_direction_2d(azimuth_deg: f32, elevation_deg: f32) -> [f32; 3] {
+    if !azimuth_deg.is_finite() || !elevation_deg.is_finite() {
+        return [0.0, 0.0, 1.0];
+    }
     let (sa, ca) = f64::from(azimuth_deg).to_radians().sin_cos();
     let (se, ce) = f64::from(elevation_deg).to_radians().sin_cos();
+    let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
     #[allow(clippy::cast_possible_truncation)]
-    [(sa * ce) as f32, (-ca * ce) as f32, se as f32]
+    [
+        canon((sa * ce) as f32),
+        canon((-ca * ce) as f32),
+        canon(se as f32),
+    ]
 }
 
 /// Unit vector **toward** a light whose ground shadows fall `deg_below_horizontal` clockwise below
@@ -88,10 +96,18 @@ pub fn light_direction_2d(azimuth_deg: f32, elevation_deg: f32) -> [f32; 3] {
 /// `(-cos θ · cos e, -sin θ · cos e, sin e)` (identical to `light_direction_2d(270.0 + θ, e)`).
 #[must_use]
 pub fn from_shadow_screen_angle_2d(deg_below_horizontal: f32, elevation_deg: f32) -> [f32; 3] {
+    if !deg_below_horizontal.is_finite() || !elevation_deg.is_finite() {
+        return [0.0, 0.0, 1.0];
+    }
     let (st, ct) = f64::from(deg_below_horizontal).to_radians().sin_cos();
     let (se, ce) = f64::from(elevation_deg).to_radians().sin_cos();
+    let canon = |v: f32| if v == 0.0 { 0.0 } else { v };
     #[allow(clippy::cast_possible_truncation)]
-    [(-ct * ce) as f32, (-st * ce) as f32, se as f32]
+    [
+        canon((-ct * ce) as f32),
+        canon((-st * ce) as f32),
+        canon(se as f32),
+    ]
 }
 
 /// Compass azimuth in degrees (`[0.0, 360.0)`) of a direction `toward_light` (inverse of
@@ -177,7 +193,12 @@ pub const fn yup_to_xyh_2d(yup: [f32; 3]) -> [f32; 3] {
 #[inline]
 #[must_use]
 pub fn quat_xyh_to_yup_2d(q: [f32; 4]) -> [f32; 4] {
-    [-q[0], -q[2], -q[1], q[3]]
+    let neg = |v: f32| {
+        let n = -v;
+        if n == 0.0 { 0.0 } else { n }
+    };
+    let pos = |v: f32| if v == 0.0 { 0.0 } else { v };
+    [neg(q[0]), neg(q[2]), neg(q[1]), pos(q[3])]
 }
 
 /// Conjugates a rotation quaternion `[x, y, z, w]` from right-handed 3D Y-up into left-handed
@@ -185,7 +206,7 @@ pub fn quat_xyh_to_yup_2d(q: [f32; 4]) -> [f32; 4] {
 #[inline]
 #[must_use]
 pub fn quat_yup_to_xyh_2d(q: [f32; 4]) -> [f32; 4] {
-    [-q[0], -q[2], -q[1], q[3]]
+    quat_xyh_to_yup_2d(q)
 }
 
 /// Power-of-two scale bridge between 3D Y-up metres (`1.0 == 1.0 m`) and 2D `(X, Y, H)` world

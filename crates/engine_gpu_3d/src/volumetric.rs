@@ -106,8 +106,11 @@ impl VolumetricLight3dSettings {
         if !world_y.is_finite() || !self.height_base_world.is_finite() {
             return 1.0;
         }
+        let def_falloff = Self::golden_shafts().height_falloff;
         let falloff = if self.height_falloff.is_finite() {
             self.height_falloff.clamp(0.0, 1.0e4)
+        } else if self.height_falloff.is_nan() {
+            def_falloff
         } else if self.height_falloff > 0.0 {
             1.0e4
         } else {
@@ -116,11 +119,14 @@ impl VolumetricLight3dSettings {
         if falloff <= 1e-6 {
             return 1.0;
         }
-        let dy = f64_to_f32_camera_rel((world_y - self.height_base_world).max(0.0));
+        let dy = world_y - self.height_base_world;
         if dy <= 0.0 {
             return 1.0;
         }
-        (-dy * falloff).exp()
+        let e = (-dy * f64::from(falloff)).exp();
+        #[allow(clippy::cast_possible_truncation)]
+        let out = e.clamp(0.0, 1.0) as f32;
+        if out.is_finite() { out } else { 0.0 }
     }
 
     /// Packs the camera-relative GPU uniform (`144` bytes) for [`VOLUMETRIC_RAYMARCH_3D_WGSL`].
@@ -148,11 +154,19 @@ impl VolumetricLight3dSettings {
         let (cam_right, cam_up, cam_fwd) = camera.basis_vectors();
         let (near, far) = camera.safe_clip_planes();
         let (tan_x, tan_y) = camera.frustum_tangents(full_w_f / full_h_f);
-        let cam_y_rel_base = if self.height_base_world.is_finite() {
-            f64_to_f32_camera_rel(camera.position_world[1] - self.height_base_world)
-        } else {
-            0.0
-        };
+        let cam_y_rel_base =
+            if camera.position_world[1].is_finite() && self.height_base_world.is_finite() {
+                let delta = camera.position_world[1] - self.height_base_world;
+                if delta.is_finite() {
+                    f64_to_f32_camera_rel(delta)
+                } else if delta > 0.0 {
+                    1.0e18
+                } else {
+                    -1.0e18
+                }
+            } else {
+                0.0
+            };
         let steps = self
             .sample_count
             .clamp(MIN_VOLUMETRIC_STEPS_3D, MAX_VOLUMETRIC_STEPS_3D);

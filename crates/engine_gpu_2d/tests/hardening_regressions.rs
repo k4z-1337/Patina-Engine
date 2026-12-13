@@ -3795,3 +3795,210 @@ fn repro_s35_bug6_nine_slice_preserves_borders_at_1e8_sanitizes_tint_and_png_enf
         "PNG decoder must reject tRNS chunk appearing before PLTE on color_type == 3"
     );
 }
+
+#[test]
+fn repro_s36_bug3_water2d_and_particle_pool2d_state_digests_include_authored_fields() {
+    use engine_gpu_2d::{ParticleEmitterConfig2d, ParticlePool2d, Water2dRegion};
+
+    let w_a = Water2dRegion {
+        time_sec: 2.0,
+        wave_speed: 3.0,
+        ..Water2dRegion::default()
+    };
+    let w_b = Water2dRegion {
+        time_sec: 6.0,
+        wave_speed: 1.0,
+        ..Water2dRegion::default()
+    };
+    assert_ne!(
+        w_a.state_digest_u64(),
+        w_b.state_digest_u64(),
+        "Water2dRegion::state_digest_u64 must distinguish authored (time_sec, wave_speed) pairs with equal product"
+    );
+
+    let w_nan = Water2dRegion {
+        pos_px: [f32::NAN, 50.0],
+        ..Water2dRegion::default()
+    };
+    let w_zero = Water2dRegion {
+        pos_px: [0.0, 50.0],
+        ..Water2dRegion::default()
+    };
+    assert_ne!(
+        w_nan.state_digest_u64(),
+        w_zero.state_digest_u64(),
+        "Water2dRegion::state_digest_u64 must distinguish NaN pos_px from 0.0"
+    );
+
+    let p_down = ParticlePool2d::new(
+        ParticleEmitterConfig2d {
+            gravity_px_per_tick2: [0.0, 0.5],
+            ..ParticleEmitterConfig2d::default()
+        },
+        32,
+        7,
+    );
+    let p_up = ParticlePool2d::new(
+        ParticleEmitterConfig2d {
+            gravity_px_per_tick2: [0.0, -0.5],
+            ..ParticleEmitterConfig2d::default()
+        },
+        32,
+        7,
+    );
+    assert_ne!(
+        p_down.state_digest_u64(),
+        p_up.state_digest_u64(),
+        "ParticlePool2d::state_digest_u64 must include ParticleEmitterConfig2d"
+    );
+}
+
+#[test]
+fn repro_s36_bug4_camera2d_sub_texel_margin_precision_overflow_and_world_space_sanitization() {
+    use engine_gpu_2d::Camera2d;
+    use engine_gpu_2d::world_space::{
+        from_shadow_screen_angle_2d, light_direction_2d, quat_xyh_to_yup_2d, quat_yup_to_xyh_2d,
+    };
+
+    // 1. Huge center * density must not overflow `origin_inv_size` to `+Inf`!
+    let cam_hi = Camera2d {
+        center: [2.0e38, 0.0],
+        viewport_px: [160, 90],
+        snap_to_texels: true,
+    };
+    let (u_hi, frac_hi) = cam_hi.to_uniform_sub_texel_margin_with_density(2);
+    assert!(
+        u_hi.origin_inv_size.iter().all(|v| v.is_finite()) && frac_hi.iter().all(|v| v.is_finite()),
+        "to_uniform_sub_texel_margin_with_density must stay finite on huge camera centers: {u_hi:?} {frac_hi:?}"
+    );
+
+    // 2. Exact `f32` `center = 2_000_000.5` at `scene_density = 13` (`raw_x = 25_998_966.5` where `f32` ULP is `2.0`)
+    //    must preserve `sub_texel_frac == 0.5` via `f64` split instead of rounding `raw_x` to `25_998_966.0` (`frac = 0.0`)!
+    let cam_hi_density = Camera2d {
+        center: [2_000_000.5, 45.0],
+        viewport_px: [160, 90],
+        snap_to_texels: true,
+    };
+    let (_, frac_hi_density) = cam_hi_density.to_uniform_sub_texel_margin_with_density(13);
+    assert!(
+        (frac_hi_density[0] - 0.5).abs() < 1e-5,
+        "to_uniform_sub_texel_margin_with_density must preserve sub_texel_frac=0.5 at raw_x=2.6e7 via f64, got {}",
+        frac_hi_density[0]
+    );
+
+    // 3. `screen_to_world` / `world_to_screen` must sanitize non-finite/overflowing inputs.
+    let w_pt = cam_hi.screen_to_world([f32::NAN, f32::INFINITY], [160, 90]);
+    let s_pt = cam_hi.world_to_screen([-2.0e38, f32::NAN], [160, 90]);
+    assert!(w_pt.iter().all(|v| v.is_finite()) && s_pt.iter().all(|v| v.is_finite()));
+
+    // 4. `world_space` light directions sanitize non-finite angles and quaternion conjugation avoids `-0.0`.
+    let d1 = light_direction_2d(f32::NAN, 45.0);
+    let d2 = from_shadow_screen_angle_2d(f32::INFINITY, f32::NAN);
+    assert!(
+        d1.iter().all(|v| v.is_finite()) && d2.iter().all(|v| v.is_finite()),
+        "light_direction_2d / from_shadow_screen_angle_2d must return finite unit vectors on NaN/Inf angles: {d1:?} {d2:?}"
+    );
+    let q_yup = quat_xyh_to_yup_2d([0.0, 0.0, 0.0, 1.0]);
+    let q_xyh = quat_yup_to_xyh_2d([0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        q_yup[0].to_bits(),
+        0,
+        "quat_xyh_to_yup_2d must not emit -0.0"
+    );
+    assert_eq!(
+        q_xyh[0].to_bits(),
+        0,
+        "quat_yup_to_xyh_2d must not emit -0.0"
+    );
+}
+
+#[test]
+fn repro_s36_bug5_mesh2d_builders_sanitize_wide_angles_nan_vertices_and_sort_y_overflow() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{Layer2d, Mesh2d};
+
+    let gauge = Mesh2d::radial_arc_gauge(
+        [80.0, 45.0],
+        10.0,
+        20.0,
+        -2.0e38,
+        2.0e38,
+        8,
+        [0.2, 0.5, 1.0, 1.0],
+        [f32::INFINITY, 0.5, 1.0, 1.0],
+        Layer2d::UI,
+    );
+    assert!(
+        gauge.sort_y.is_finite()
+            && gauge.vertices.iter().all(|v| {
+                v.pos_px.iter().all(|x| x.is_finite())
+                    && v.uv.iter().all(|x| x.is_finite())
+                    && v.color.iter().all(|x| x.is_finite())
+            }),
+        "Mesh2d::radial_arc_gauge must emit strictly finite vertices on wide angles & Inf colors"
+    );
+
+    let poly = Mesh2d::solid_polygon(
+        &[[f32::NAN, 0.0], [10.0, 0.0], [10.0, 10.0]],
+        [1.0, 0.0, 0.0, 1.0],
+        Layer2d::ACTORS,
+    );
+    assert!(
+        poly.sort_y.is_finite()
+            && poly
+                .vertices
+                .iter()
+                .all(|v| v.pos_px.iter().all(|x| x.is_finite())
+                    && v.color.iter().all(|x| x.is_finite())),
+        "Mesh2d::solid_polygon must sanitize NaN input coordinates instead of poisoning centroid/sort_y"
+    );
+
+    let quad = Mesh2d::textured_quad_deformed(
+        [[0.0, 1.0e38]; 4],
+        [[0.0, 0.0]; 4],
+        [[1.0; 4]; 4],
+        TextureSlotHandle::invalid(),
+        Layer2d::ACTORS,
+    );
+    assert!(
+        quad.sort_y.is_finite() && (quad.sort_y - 1.0e38).abs() < 1.0e32,
+        "Mesh2d::textured_quad_deformed must compute sort_y in f64 without overflowing to +Inf: {}",
+        quad.sort_y
+    );
+}
+
+#[test]
+fn repro_s36_bug6_vector_shape2d_cpu_gpu_parity_on_inf_and_spritesheet2d_uv_bounds() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{SpriteSheet2d, VectorShape2d};
+
+    let shape = VectorShape2d::circle([10.0, 10.0], 8.0, [1.0; 4]).with_rotation(f32::INFINITY);
+    assert!(
+        shape.contains_point([10.0, 10.0]),
+        "VectorShape2d::contains_point must sanitize Inf rotation_rad to 0.0 matching GPU pack_gpu_sdf_shape"
+    );
+    assert!(
+        (shape.signed_distance_px([10.0, 10.0]) - (-8.0)).abs() < 1e-4,
+        "VectorShape2d::signed_distance_px at circle center must be -8.0 even with Inf rotation_rad"
+    );
+    let inf_stroke =
+        VectorShape2d::circle([10.0, 10.0], 8.0, [1.0; 4]).with_stroke(f32::INFINITY, [1.0; 4]);
+    assert!(
+        !inf_stroke.contains_point([99_999.0, 99_999.0]),
+        "VectorShape2d::contains_point must clamp non-finite stroke_width_px matching GPU pack_gpu_sdf_shape"
+    );
+
+    let cap = VectorShape2d::capsule([2.0e38, 0.0], [2.0e38, 0.0], 4.0, [1.0; 4]);
+    assert!(
+        cap.center_px.iter().all(|v| v.is_finite())
+            && cap.half_extents_px.iter().all(|v| v.is_finite()),
+        "VectorShape2d::capsule must compute midpoint/length in f64 without overflowing to +Inf: {cap:?}"
+    );
+
+    let sheet = SpriteSheet2d::from_grid(TextureSlotHandle::invalid(), [2, 2], 4, 4);
+    let uv3 = sheet.frame_uv(3);
+    assert!(
+        uv3.iter().all(|&u| (0.0..=1.0).contains(&u)) && uv3[0] <= uv3[2] && uv3[1] <= uv3[3],
+        "SpriteSheet2d::frame_uv must never emit out-of-atlas UVs > 1.0 when grid cols/rows exceed tex_size_px: {uv3:?}"
+    );
+}

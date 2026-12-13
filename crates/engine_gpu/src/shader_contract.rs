@@ -271,6 +271,7 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
     let mut uses_storage_buffers = false;
     let mut uses_binding_arrays = false;
     let mut uses_storage_textures = false;
+    let mut uses_multisampled_textures = false;
     for (_, gv) in module.global_variables.iter() {
         if matches!(gv.space, naga::AddressSpace::Storage { .. }) {
             uses_storage_buffers = true;
@@ -284,6 +285,14 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
                 ..
             } => {
                 uses_storage_textures = true;
+            }
+            naga::TypeInner::Image {
+                class:
+                    naga::ImageClass::Sampled { multi: true, .. }
+                    | naga::ImageClass::Depth { multi: true },
+                ..
+            } => {
+                uses_multisampled_textures = true;
             }
             _ => {}
         }
@@ -314,6 +323,12 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
                 return Err(GpuError::ShaderValidation {
                     name: contract.name.clone(),
                     detail: "ShaderTier::WebGl2Compat forbids storage textures; use render attachments/sampled textures or tag as WebGpuCore with fallback_shader".to_owned(),
+                });
+            }
+            if uses_multisampled_textures {
+                return Err(GpuError::ShaderValidation {
+                    name: contract.name.clone(),
+                    detail: "ShaderTier::WebGl2Compat forbids multisampled textures (`sampler2DMS` requires GLSL ES 3.10+)".to_owned(),
                 });
             }
             check_webgl2_naga_ir(&contract.name, &module, &info)?;
@@ -374,18 +389,10 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
             },
             ..naga::back::glsl::Options::default()
         };
-        let to_translate: Vec<(String, ShaderStage)> = if contract.entry_points.is_empty() {
-            discovered_entries
-                .iter()
-                .map(|(n, &s)| (n.clone(), s))
-                .collect()
-        } else {
-            contract
-                .entry_points
-                .iter()
-                .map(|e| (e.name.clone(), e.stage))
-                .collect()
-        };
+        let to_translate: Vec<(String, ShaderStage)> = discovered_entries
+            .iter()
+            .map(|(n, &s)| (n.clone(), s))
+            .collect();
         for (ep_name, stage) in to_translate {
             let pipeline_opts = naga::back::glsl::PipelineOptions {
                 shader_stage: stage.to_naga(),
@@ -407,7 +414,11 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
                 detail: format!("GLSL ES 3.00 translation failed for `{ep_name}`: {e:?}"),
             })?;
             check_webgl2_glsl_denylist(&contract.name, &ep_name, &glsl)?;
-            glsl_es300_sources.insert(ep_name, glsl);
+            if contract.entry_points.is_empty()
+                || contract.entry_points.iter().any(|e| e.name == ep_name)
+            {
+                glsl_es300_sources.insert(ep_name, glsl);
+            }
         }
     }
 
@@ -479,10 +490,40 @@ fn check_webgl2_naga_ir(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
 ) -> Result<(), GpuError> {
+    let check_binding = |ctx: &str, binding: Option<&naga::Binding>| -> Result<(), GpuError> {
+        if let Some(naga::Binding::BuiltIn(
+            builtin @ (naga::BuiltIn::SampleIndex | naga::BuiltIn::SampleMask),
+        )) = binding
+        {
+            return Err(GpuError::ShaderValidation {
+                name: shader_name.to_owned(),
+                detail: format!(
+                    "{ctx}: WebGL2 GLSL ES 3.00 forbids per-sample builtin `{builtin:?}` (`GL_OES_sample_variables` is unavailable in WebGL2)"
+                ),
+            });
+        }
+        Ok(())
+    };
+
+    for (_, ty) in module.types.iter() {
+        if let naga::TypeInner::Struct { members, .. } = &ty.inner {
+            let sname = ty.name.as_deref().unwrap_or("<struct>");
+            for m in members {
+                check_binding(sname, m.binding.as_ref())?;
+            }
+        }
+    }
+
     let check_fn = |fn_label: &str,
                     func: &naga::Function,
                     fn_info: &naga::valid::FunctionInfo|
      -> Result<(), GpuError> {
+        for arg in &func.arguments {
+            check_binding(fn_label, arg.binding.as_ref())?;
+        }
+        if let Some(res) = &func.result {
+            check_binding(fn_label, res.binding.as_ref())?;
+        }
         for (expr_handle, expr) in func.expressions.iter() {
             match *expr {
                 naga::Expression::Select {
@@ -509,13 +550,25 @@ fn check_webgl2_naga_ir(
                     }
                 }
                 naga::Expression::Math {
-                    fun: naga::MathFunction::ReverseBits,
+                    fun:
+                        fun @ (naga::MathFunction::ReverseBits
+                        | naga::MathFunction::CountOneBits
+                        | naga::MathFunction::CountTrailingZeros
+                        | naga::MathFunction::CountLeadingZeros
+                        | naga::MathFunction::FirstTrailingBit
+                        | naga::MathFunction::FirstLeadingBit
+                        | naga::MathFunction::ExtractBits
+                        | naga::MathFunction::InsertBits
+                        | naga::MathFunction::Pack4x8snorm
+                        | naga::MathFunction::Pack4x8unorm
+                        | naga::MathFunction::Unpack4x8snorm
+                        | naga::MathFunction::Unpack4x8unorm),
                     ..
                 } => {
                     return Err(GpuError::ShaderValidation {
                         name: shader_name.to_owned(),
                         detail: format!(
-                            "{fn_label}: WebGL2 GLSL ES 3.00 forbids `reverseBits(...)` (`bitfieldReverse` requires GLSL ES 3.10+)"
+                            "{fn_label}: WebGL2 GLSL ES 3.00 forbids `{fun:?}` (requires GLSL ES 3.10+)"
                         ),
                     });
                 }
@@ -569,6 +622,14 @@ fn check_webgl2_glsl_denylist(
             "bitfieldExtract(",
             "bitfieldInsert(",
             "bitfieldReverse(",
+            "sampler2DMS",
+            "GL_OES_sample_variables",
+            "gl_SampleID",
+            "gl_SampleMask",
+            "packUnorm4x8(",
+            "packSnorm4x8(",
+            "unpackUnorm4x8(",
+            "unpackSnorm4x8(",
         ] {
             if line.contains(forbidden) {
                 return Err(GpuError::ShaderValidation {

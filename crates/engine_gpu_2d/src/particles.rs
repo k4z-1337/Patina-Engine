@@ -265,7 +265,7 @@ impl ParticlePool2d {
         u32::try_from(self.particles.len()).unwrap_or(u32::MAX)
     }
 
-    /// Computes a deterministic 64-bit FNV-1a digest over active particle state (cross-width safe).
+    /// Computes a deterministic 64-bit FNV-1a digest over emitter config and active particle state (cross-width safe).
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -284,6 +284,52 @@ impl ParticlePool2d {
                 v.to_bits()
             }
         };
+        for v in [
+            self.config.origin_px[0],
+            self.config.origin_px[1],
+            self.config.spawn_jitter_px[0],
+            self.config.spawn_jitter_px[1],
+            self.config.base_vel_px_per_tick[0],
+            self.config.base_vel_px_per_tick[1],
+            self.config.vel_jitter_px_per_tick[0],
+            self.config.vel_jitter_px_per_tick[1],
+            self.config.gravity_px_per_tick2[0],
+            self.config.gravity_px_per_tick2[1],
+            self.config.drag_per_tick,
+            self.config.size_start_end_px[0],
+            self.config.size_start_end_px[1],
+            self.config.color_start[0],
+            self.config.color_start[1],
+            self.config.color_start[2],
+            self.config.color_start[3],
+            self.config.color_end[0],
+            self.config.color_end[1],
+            self.config.color_end[2],
+            self.config.color_end[3],
+            self.config.spin_rad_per_tick,
+        ] {
+            mix(&mut h, &canon(v).to_le_bytes());
+        }
+        mix(&mut h, &self.config.lifetime_ticks_range[0].to_le_bytes());
+        mix(&mut h, &self.config.lifetime_ticks_range[1].to_le_bytes());
+        let blend_tag: [u8; 7] = match self.config.blend {
+            BlendMode::Opaque => [0, 0, 0, 0, 0, 0, 0],
+            BlendMode::AlphaBlend => [1, 0, 0, 0, 0, 0, 0],
+            BlendMode::Additive => [2, 0, 0, 0, 0, 0, 0],
+            BlendMode::PremultipliedAlpha => [3, 0, 0, 0, 0, 0, 0],
+            BlendMode::Custom(s) => [
+                4,
+                s.color.src_factor as u8,
+                s.color.dst_factor as u8,
+                s.color.operation as u8,
+                s.alpha.src_factor as u8,
+                s.alpha.dst_factor as u8,
+                s.alpha.operation as u8,
+            ],
+            _ => [255, 0, 0, 0, 0, 0, 0],
+        };
+        mix(&mut h, &blend_tag);
+        mix(&mut h, &[self.config.layer.0]);
         mix(&mut h, &self.rng_state.to_le_bytes());
         mix(&mut h, &self.max_particles.to_le_bytes());
         mix(&mut h, &self.next_id.to_le_bytes());

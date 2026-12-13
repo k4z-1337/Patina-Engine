@@ -14784,3 +14784,502 @@ fn live_2d_gpu_oblique_lit_mesh_0xffff_shadow_casting_absolute_shading_sprite_cr
     assert_eq!(leaked.bind_groups, 0, "leaked bind_groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D Grade2dPass lamp_share proof"
+)]
+fn live_2d_gpu_grade_pass_lamp_share_bypass_unlit_occluder_and_100km() {
+    use engine_gpu::{ClearColor, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        EmissiveRect2d, ExtractedDirectionalLight2d, ExtractedLighting2d, ExtractedLitPointLight2d,
+        GRADE_LUT_DEFAULT_SIZE_2D, Grade2dPass, GradeFrame2d, GradeLut2d, IRect2d,
+        LightReference2d, LightingSettings2d, Lit2dPass, LitFrame2d, LitSpriteInput2d,
+        LookQuality2d, OcclusionFrame2d, OcclusionMap2dPass, ProxyMask2dPass, ProxyMaskFrame2d,
+        RenderLayer2d, ShadowSettings2d, SkyLight2d, SpriteEmissive2d,
+        grade_apply_buffer_with_bypass_cpu_2d, light_direction_2d, select_shadow_lights_2d,
+    };
+
+    const W: u32 = 48;
+    const H: u32 = 48;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut proxy_pass = ProxyMask2dPass::new(&mut gpu, W, H).unwrap();
+    let mut occ_pass = OcclusionMap2dPass::new(&mut gpu).unwrap();
+    let mut lit_pass = Lit2dPass::new(&mut gpu).unwrap();
+    let mut grade_pass = Grade2dPass::new(&mut gpu).unwrap();
+
+    // Textures: varied 48x48 sRGB ground, 8x8 warm lantern, and 8x8 opaque unlit occluder.
+    let mut ground_rgba = Vec::with_capacity((W * H * 4) as usize);
+    for y in 0..H {
+        for x in 0..W {
+            let r = 90_u8.saturating_add(((x * 3 + y) % 30) as u8);
+            let g = 112_u8.saturating_add(((x + y * 5) % 34) as u8);
+            let b = 84_u8.saturating_add(((x * 2 + y * 3) % 26) as u8);
+            ground_rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    let mk_tex = |gpu: &mut GpuDevice, label: &str, w: u32, h: u32, data: &[u8]| {
+        let t = gpu
+            .create_texture(&TextureDesc {
+                label: label.to_owned(),
+                width: w,
+                height: h,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        gpu.write_texture_2d(t, data).unwrap();
+        t
+    };
+    let ground_tex = mk_tex(&mut gpu, "s36_ground", W, H, &ground_rgba);
+    let lantern_tex = mk_tex(
+        &mut gpu,
+        "s36_lantern",
+        8,
+        8,
+        &[240_u8, 196, 110, 255].repeat(64),
+    );
+    let unlit_tex = mk_tex(
+        &mut gpu,
+        "s36_unlit_occluder",
+        8,
+        8,
+        &[120_u8, 140, 185, 255].repeat(64),
+    );
+
+    let scene_target = gpu
+        .create_texture(&TextureDesc {
+            label: "s36_scene_target".to_owned(),
+            width: W,
+            height: H,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_SRC
+                | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    // LUTs: identity (32^3), pure black (8^3) for exact 0-LSB bypass proof, meadow_day (32^3), and cool dusk (32^3).
+    let lut_identity = GradeLut2d::identity(GRADE_LUT_DEFAULT_SIZE_2D).unwrap();
+    let lut_black = GradeLut2d::from_fn(8, |_| [0, 0, 0]).unwrap();
+    let lut_meadow = GradeLut2d::meadow_day(GRADE_LUT_DEFAULT_SIZE_2D).unwrap();
+    let lut_dusk = GradeLut2d::from_fn(GRADE_LUT_DEFAULT_SIZE_2D, |[r, g, b]| {
+        [
+            u8::try_from((u32::from(r) * 58) / 100).unwrap_or(0),
+            u8::try_from((u32::from(g) * 68) / 100).unwrap_or(0),
+            u8::try_from(((u32::from(b) * 118) / 100 + 14).min(255)).unwrap_or(255),
+        ]
+    })
+    .unwrap();
+
+    let (tex_identity, n_identity) = grade_pass
+        .upload_lut_texture(&mut gpu, "s36_lut_identity", &lut_identity)
+        .unwrap();
+    let (tex_black, n_black) = grade_pass
+        .upload_lut_texture(&mut gpu, "s36_lut_black", &lut_black)
+        .unwrap();
+    let (tex_meadow, n_meadow) = grade_pass
+        .upload_lut_texture(&mut gpu, "s36_lut_meadow", &lut_meadow)
+        .unwrap();
+    let (tex_dusk, n_dusk) = grade_pass
+        .upload_lut_texture(&mut gpu, "s36_lut_dusk", &lut_dusk)
+        .unwrap();
+
+    let sun_dir = light_direction_2d(225.0, 42.0);
+    let sky = SkyLight2d::new([0.24, 0.28, 0.36], [0.08, 0.07, 0.06]).with_intensity(1.0);
+    let reference = LightReference2d {
+        sun_direction: sun_dir,
+        sun_color: [1.0, 0.96, 0.90],
+        sun_intensity: 1.0,
+        sky,
+    };
+    let lighting_settings = LightingSettings2d {
+        shadow_bias_px: 0.75,
+        light_grade_bypass: 0.75,
+        ..LightingSettings2d::default()
+    };
+    let shadow_settings = ShadowSettings2d::default();
+    let lantern_emissive = SpriteEmissive2d::new(vec![EmissiveRect2d::new([-4, -8], [4, 0])])
+        .with_strength(2.4)
+        .with_tint_srgb([255, 200, 115]);
+
+    let render_lit_and_share = |gpu: &mut GpuDevice,
+                                proxy_pass: &mut ProxyMask2dPass,
+                                occ_pass: &mut OcclusionMap2dPass,
+                                lit_pass: &mut Lit2dPass,
+                                share_tex: engine_gpu::TextureHandle,
+                                shift: [i32; 2]|
+     -> (Vec<u8>, Vec<u8>) {
+        let sx = f64::from(shift[0]);
+        let sy = f64::from(shift[1]);
+        let view_rect = IRect2d::new(
+            shift[0],
+            shift[1],
+            shift[0] + i32::try_from(W).unwrap(),
+            shift[1] + i32::try_from(H).unwrap(),
+        );
+
+        let rig = ExtractedLighting2d {
+            directionals: vec![ExtractedDirectionalLight2d {
+                stable_id: 1,
+                direction: sun_dir,
+                color: reference.sun_color,
+                intensity: reference.sun_intensity,
+                shadows: true,
+            }],
+            sky,
+            reference: Some(reference),
+            rig_is_reference_override: None,
+            point_lights: vec![ExtractedLitPointLight2d::from_srgb8(
+                100,
+                [sx + 14.0, sy + 24.0, 6.0],
+                [255, 210, 140],
+                3.2,
+                16.0,
+                4,
+            )],
+            spot_lights: Vec::new(),
+        };
+        let shadow_lights = select_shadow_lights_2d(&rig.directionals, &lighting_settings);
+
+        let mut lantern_sp = LitSpriteInput2d::actor_rgba(
+            2,
+            lantern_tex,
+            [8, 8],
+            [4.0, 8.0],
+            [sx + 24.0, sy + 16.0],
+            None,
+        );
+        lantern_sp.emissive = Some(lantern_emissive.clone());
+
+        let mut unlit_sp =
+            LitSpriteInput2d::ground_rgba(3, unlit_tex, [8, 8], [sx + 10.0, sy + 28.0]);
+        unlit_sp.layer = RenderLayer2d::VFX; // `LitMode2d::Auto` on `VFX` resolves to `Unlit`!
+
+        let sprites = [
+            LitSpriteInput2d::ground_rgba(1, ground_tex, [W, H], [sx, sy]),
+            lantern_sp,
+            unlit_sp,
+        ];
+
+        let mut enc = gpu.create_encoder("s36_lit_and_share");
+        occ_pass
+            .prepare_and_encode(
+                gpu,
+                &mut enc,
+                &OcclusionFrame2d {
+                    view_rect,
+                    art_zoom: 1,
+                    quality: LookQuality2d::High,
+                    lights: shadow_lights,
+                    extra_receiver_and_caster_height: 0.0,
+                    lighting_settings: &lighting_settings,
+                    shadow_settings: &shadow_settings,
+                    sprites: &[],
+                    oblique_meshes: &[],
+                },
+            )
+            .unwrap();
+        proxy_pass
+            .encode(
+                gpu,
+                &mut enc,
+                &ProxyMaskFrame2d {
+                    target_size: [W, H],
+                    target_origin_texels: [i64::from(shift[0]), i64::from(shift[1])],
+                    art_zoom: 1,
+                    density: 1,
+                    direction: None,
+                    contact_strength: 0.0,
+                    shadow_bias_px: lighting_settings.shadow_bias_px,
+                    shadow_settings: &shadow_settings,
+                    casters: &[],
+                },
+            )
+            .unwrap();
+        lit_pass
+            .prepare_and_encode(
+                gpu,
+                &mut enc,
+                &LitFrame2d {
+                    color_target: scene_target,
+                    clear_color: Some(ClearColor::BLACK),
+                    lamp_share_target: Some(share_tex),
+                    depth_stencil_target: None,
+                    target_size: [W, H],
+                    target_origin_texels: [i64::from(shift[0]), i64::from(shift[1])],
+                    art_zoom: 1,
+                    density: 1,
+                    lamp_intensity_scale: 1.0,
+                    lighting_enabled: true,
+                    settings: &lighting_settings,
+                    rig: &rig,
+                    occlusion_maps: Some(&*occ_pass),
+                    contacts_texture: Some(proxy_pass.mask_texture()),
+                    sprites: &sprites,
+                    oblique_meshes: &[],
+                },
+            )
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+
+        let lit_rgba = gpu.readback_rgba8(scene_target).unwrap();
+        let share_r8 = gpu.readback_texture_bytes(share_tex).unwrap();
+        (lit_rgba, share_r8)
+    };
+
+    let share_tex = grade_pass.ensure_lamp_share_target(&mut gpu, W, H).unwrap();
+    assert_eq!(grade_pass.lamp_share_target(), Some(share_tex));
+
+    // A. Render Lit2dPass + R8Unorm lamp_share at origin:
+    let (ungraded_rgba, share_r8) = render_lit_and_share(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        share_tex,
+        [0, 0],
+    );
+
+    let px_idx = |x: u32, y: u32| -> usize { ((y * W + x) * 4) as usize };
+    let r8_idx = |x: u32, y: u32| -> usize { (y * W + x) as usize };
+    // Verify `lamp_share` R8Unorm contract before grading:
+    assert!(
+        share_r8[r8_idx(14, 22)] > 140,
+        "warm lamp pool center (14,22) must emit high lamp_share (>140), got {}",
+        share_r8[r8_idx(14, 22)]
+    );
+    assert!(
+        share_r8[r8_idx(24, 12)] > 180,
+        "self-emissive lantern (24,12) must emit high lamp_share (>180), got {}",
+        share_r8[r8_idx(24, 12)]
+    );
+    assert_eq!(
+        share_r8[r8_idx(42, 24)],
+        0,
+        "far right sun-only ground (42,24) must have lamp_share == 0"
+    );
+    assert_eq!(
+        share_r8[r8_idx(14, 32)],
+        0,
+        "opaque unlit occluder (14,32) drawn over lamp pool must blend lamp_share back to 0"
+    );
+
+    // B. Zero-cost short-circuit (`strength = 0.0`):
+    let zero_stats = grade_pass
+        .apply(
+            &mut gpu,
+            &GradeFrame2d {
+                scene_target,
+                scene_size_texels: [W, H],
+                lut_a_texture: tex_black,
+                lut_a_size: n_black,
+                lut_b: None,
+                blend: 0.0,
+                strength: 0.0,
+                bypass: 1.0,
+                lamp_share_texture: Some(share_tex),
+            },
+        )
+        .unwrap();
+    assert!(!zero_stats.executed);
+    assert_eq!(gpu.readback_rgba8(scene_target).unwrap(), ungraded_rgba);
+
+    // C. Identity 32^3 LUT (`strength = 1.0, bypass = 1.0`): 0-LSB across all 48x48 texels!
+    let id_stats = grade_pass
+        .apply(
+            &mut gpu,
+            &GradeFrame2d {
+                scene_target,
+                scene_size_texels: [W, H],
+                lut_a_texture: tex_identity,
+                lut_a_size: n_identity,
+                lut_b: None,
+                blend: 0.0,
+                strength: 1.0,
+                bypass: 1.0,
+                lamp_share_texture: Some(share_tex),
+            },
+        )
+        .unwrap();
+    assert!(id_stats.executed);
+    assert_eq!(
+        gpu.readback_rgba8(scene_target).unwrap(),
+        ungraded_rgba,
+        "Identity 32^3 LUT must be 0-LSB exact across all texels"
+    );
+
+    // D. Black LUT (`strength = 1.0, bypass = 1.0`): 0-LSB parity with CPU `grade_apply_buffer_with_bypass_cpu_2d`!
+    //    Sun-only ground & opaque unlit occluder grade to `[0, 0, 0, 255]`, while lamp pool & emissive lantern survive!
+    gpu.write_texture_2d(scene_target, &ungraded_rgba).unwrap();
+    grade_pass
+        .apply(
+            &mut gpu,
+            &GradeFrame2d {
+                scene_target,
+                scene_size_texels: [W, H],
+                lut_a_texture: tex_black,
+                lut_a_size: n_black,
+                lut_b: None,
+                blend: 0.0,
+                strength: 1.0,
+                bypass: 1.0,
+                lamp_share_texture: Some(share_tex),
+            },
+        )
+        .unwrap();
+    let gpu_black_graded = gpu.readback_rgba8(scene_target).unwrap();
+    let mut cpu_black_graded = ungraded_rgba.clone();
+    grade_apply_buffer_with_bypass_cpu_2d(
+        &mut cpu_black_graded,
+        Some(&share_r8),
+        &lut_black,
+        None,
+        0.0,
+        1.0,
+        1.0,
+    );
+    assert_eq!(
+        gpu_black_graded, cpu_black_graded,
+        "Black-LUT full bypass (`strength=1, bypass=1`) must match CPU oracle with 0-LSB drift across all 48x48 texels"
+    );
+    assert_eq!(
+        &gpu_black_graded[px_idx(42, 24)..px_idx(42, 24) + 4],
+        &[0, 0, 0, 255]
+    );
+    assert_eq!(
+        &gpu_black_graded[px_idx(14, 32)..px_idx(14, 32) + 4],
+        &[0, 0, 0, 255],
+        "unlit occluder over lamp pool must receive full grade (`[0, 0, 0, 255]`)"
+    );
+    assert!(
+        gpu_black_graded[px_idx(14, 22)] > 50 && gpu_black_graded[px_idx(24, 12)] > 100,
+        "lamp pool ({}) and emissive lantern ({}) must bypass black LUT darkening via R8Unorm lamp_share",
+        gpu_black_graded[px_idx(14, 22)],
+        gpu_black_graded[px_idx(24, 12)],
+    );
+
+    // E. Full single-submission 4-pass chain (`Occlusion -> Proxy -> Lit+Share -> Dual-LUT Meadow/Dusk Grade`)
+    //    at `(0, 0)` vs `(+100,000, -50,000)` world pixels + CPU-oracle `<= 1-LSB` / `>= 99%` `0-LSB` parity!
+    let run_full_chain = |gpu: &mut GpuDevice,
+                          proxy_pass: &mut ProxyMask2dPass,
+                          occ_pass: &mut OcclusionMap2dPass,
+                          lit_pass: &mut Lit2dPass,
+                          grade_pass: &mut Grade2dPass,
+                          shift: [i32; 2]|
+     -> Vec<u8> {
+        let (_, _) = render_lit_and_share(gpu, proxy_pass, occ_pass, lit_pass, share_tex, shift);
+        grade_pass.begin_frame(gpu);
+        let mut enc = gpu.create_encoder("s36_grade_encode");
+        let gstats = grade_pass
+            .encode(
+                gpu,
+                &mut enc,
+                &GradeFrame2d {
+                    scene_target,
+                    scene_size_texels: [W, H],
+                    lut_a_texture: tex_meadow,
+                    lut_a_size: n_meadow,
+                    lut_b: Some((tex_dusk, n_dusk)),
+                    blend: 0.35,
+                    strength: 0.85,
+                    bypass: 0.75,
+                    lamp_share_texture: Some(share_tex),
+                },
+            )
+            .unwrap();
+        assert!(gstats.executed);
+        assert!((gstats.effective_blend - 0.35).abs() < 1e-6);
+        assert!((gstats.effective_bypass - 0.75).abs() < 1e-6);
+        gpu.try_submit(enc).unwrap();
+        gpu.readback_rgba8(scene_target).unwrap()
+    };
+
+    let graded_0 = run_full_chain(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        &mut grade_pass,
+        [0, 0],
+    );
+    let mut cpu_dual = ungraded_rgba.clone();
+    grade_apply_buffer_with_bypass_cpu_2d(
+        &mut cpu_dual,
+        Some(&share_r8),
+        &lut_meadow,
+        Some(&lut_dusk),
+        0.35,
+        0.85,
+        0.75,
+    );
+    let mut max_diff = 0_u8;
+    let mut exact_texels = 0_u32;
+    for (g_px, c_px) in graded_0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cpu_dual.as_chunks::<4>().0.iter())
+    {
+        let d = (0..4).map(|c| g_px[c].abs_diff(c_px[c])).max().unwrap_or(0);
+        max_diff = max_diff.max(d);
+        if d == 0 {
+            exact_texels += 1;
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "Dual-LUT Grade2dPass with lamp_share bypass must match CPU oracle within <= 1 LSB, got max_diff={max_diff}"
+    );
+    assert!(
+        exact_texels * 100 >= (W * H) * 99,
+        "Dual-LUT Grade2dPass must match CPU oracle at 0-LSB on >= 99% of texels, got {exact_texels}/{}",
+        W * H
+    );
+
+    let graded_far = run_full_chain(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        &mut grade_pass,
+        [100_000, -50_000],
+    );
+    assert_eq!(
+        graded_0, graded_far,
+        "End-to-end Occlusion -> Proxy -> Lit+Share -> Grade2dPass must be 100% bit-identical at (+100,000, -50,000)"
+    );
+
+    // Release managed lamp_share target and destroy all passes cleanly with zero leaks!
+    grade_pass.release_lamp_share_target(&mut gpu).unwrap();
+    assert!(grade_pass.lamp_share_target().is_none());
+
+    grade_pass.destroy(&mut gpu).unwrap();
+    lit_pass.destroy(&mut gpu);
+    occ_pass.destroy(&mut gpu);
+    proxy_pass.destroy(&mut gpu);
+    for tex in [
+        ground_tex,
+        lantern_tex,
+        unlit_tex,
+        scene_target,
+        tex_identity,
+        tex_black,
+        tex_meadow,
+        tex_dusk,
+    ] {
+        gpu.destroy_texture(tex).unwrap();
+    }
+
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked pipelines: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind_groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

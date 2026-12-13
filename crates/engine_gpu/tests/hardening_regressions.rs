@@ -2373,3 +2373,182 @@ fn repro_s35_bug2_feature_registry_rejects_disabled_required_feature_and_pass_pl
         Some(ResolvedPassStatus::SubstitutedByFallback { fallback, .. }) if fallback == "sdr_fallback"
     ));
 }
+
+#[cfg(feature = "naga-validate")]
+#[test]
+fn repro_s36_bug1_webgl2_shader_validator_rejects_multisampled_textures_sample_index_and_bad_secondary_entry_points()
+ {
+    use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract};
+
+    // 1. Multisampled 2D textures (`sampler2DMS`) are GLSL ES 3.10+ and forbidden in WebGL2!
+    let ms_contract = ShaderContract {
+        name: "bad_ms_webgl2".to_owned(),
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: r#"
+            @group(0) @binding(0) var ms_tex: texture_multisampled_2d<f32>;
+            @vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
+            @fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+                return textureLoad(ms_tex, vec2<i32>(p.xy), 0);
+            }
+        "#
+        .to_owned(),
+        ..ShaderContract::default()
+    };
+    assert!(
+        validate_contract(&ms_contract).is_err(),
+        "WebGl2Compat must reject texture_multisampled_2d (`sampler2DMS` is GLSL ES 3.10+)"
+    );
+
+    // 2. `@builtin(sample_index)` requires `GL_OES_sample_variables`, unavailable in WebGL2!
+    let sample_idx_contract = ShaderContract {
+        name: "bad_sample_index_webgl2".to_owned(),
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: r#"
+            @vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
+            @fragment fn fs_main(@builtin(sample_index) si: u32) -> @location(0) vec4<f32> {
+                return vec4<f32>(f32(si), 0.0, 0.0, 1.0);
+            }
+        "#
+        .to_owned(),
+        ..ShaderContract::default()
+    };
+    assert!(
+        validate_contract(&sample_idx_contract).is_err(),
+        "WebGl2Compat must reject @builtin(sample_index) (`GL_OES_sample_variables` is unavailable in WebGL2)"
+    );
+
+    // 3. A secondary entry point in a WebGl2Compat module using GLSL ES 3.10+ ops (`countOneBits`)
+    //    must be rejected rather than silently published in `ValidatedShader.entry_points`!
+    let multi_ep_contract = ShaderContract {
+        name: "bad_secondary_ep_webgl2".to_owned(),
+        tier: ShaderTier::WebGl2Compat,
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+            EntryPointSpec::new(ShaderStage::Fragment, "fs_ok"),
+        ],
+        wgsl: r#"
+            @vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
+            @fragment fn fs_ok() -> @location(0) vec4<f32> {
+                return vec4<f32>(1.0);
+            }
+            @fragment fn fs_bad(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+                return vec4<f32>(f32(countOneBits(u32(p.x))), 0.0, 0.0, 1.0);
+            }
+        "#
+        .to_owned(),
+        ..ShaderContract::default()
+    };
+    assert!(
+        validate_contract(&multi_ep_contract).is_err(),
+        "WebGl2Compat must reject GLSL ES 3.10+ builtins (`countOneBits`) across all module entry points"
+    );
+}
+
+#[test]
+fn repro_s36_bug2_ticks_to_nanos_u64_precision_and_bgl_pipeline_descriptor_validation() {
+    // 1. `ticks_to_nanos` must preserve full 64-bit integer precision above `2^53` without `f64` rounding!
+    assert_eq!(
+        engine_gpu::ticks_to_nanos(0, (1_u64 << 53) + 1, 1.0),
+        (1_u64 << 53) + 1,
+        "ticks_to_nanos must preserve low bits above 2^53 at 1.0 ns/tick"
+    );
+    assert_eq!(
+        engine_gpu::ticks_to_nanos(0, u64::MAX - 100, 1.0),
+        u64::MAX - 100,
+        "ticks_to_nanos must not round u64::MAX - 100 up to u64::MAX via f64"
+    );
+
+    // 2. Live GPU descriptor checks: duplicate BGL `@binding(N)` and attachmentless render pipelines
+    //    must return structured `Err(GpuError)` rather than panicking inside `wgpu`!
+    #[cfg(not(target_family = "wasm"))]
+    if std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        use engine_gpu::{
+            BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
+            GpuDevice, NegotiationPolicy, RenderPipelineDesc, ShaderDesc, ShaderStages,
+            TextureFormat,
+        };
+
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let before = gpu.resource_stats();
+
+        let dup_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "s36_dup_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        });
+        assert!(
+            dup_bgl.is_err(),
+            "duplicate @binding(0) in BindGroupLayoutDesc must return Err instead of panicking in wgpu"
+        );
+
+        let shader = gpu
+            .create_shader(&ShaderDesc {
+                label: "s36_trivial_wgsl".to_owned(),
+                wgsl: r#"
+                    @vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+                        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                    }
+                    @fragment fn fs_main() -> @location(0) vec4<f32> {
+                        return vec4<f32>(1.0);
+                    }
+                "#
+                .to_owned(),
+            })
+            .unwrap();
+
+        let empty_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s36_attachmentless_pipe".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            color_targets: Vec::new(),
+            depth: None,
+            ..RenderPipelineDesc::default()
+        });
+        assert!(
+            empty_pipe.is_err(),
+            "attachmentless RenderPipelineDesc (0 color targets and depth=None) must return Err instead of panicking in wgpu"
+        );
+
+        let no_frag_with_color = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s36_no_frag_color_pipe".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: None,
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            ..RenderPipelineDesc::default()
+        });
+        assert!(
+            no_frag_with_color.is_err(),
+            "RenderPipelineDesc with fragment_entry=None and non-empty color_targets must return Err"
+        );
+
+        gpu.destroy_shader(shader).unwrap();
+        assert_eq!(gpu.resource_stats(), before);
+    }
+}

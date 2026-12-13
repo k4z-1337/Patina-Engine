@@ -53,8 +53,9 @@ impl Ray3d {
     #[must_use]
     pub fn new(origin_world: [f64; 3], direction: [f32; 3]) -> Self {
         let dir = normalize_vec3_f64_or_picking(direction, Vec3::NEG_Z);
+        let clean_origin = origin_world.map(|v| if v.is_finite() { v } else { 0.0 });
         Self {
-            origin_world,
+            origin_world: clean_origin,
             direction: dir.to_array(),
         }
     }
@@ -62,11 +63,17 @@ impl Ray3d {
     /// Evaluates `origin_world + direction * t` in double precision.
     #[must_use]
     pub fn point_at(&self, t: f64) -> [f64; 3] {
-        [
-            self.origin_world[0] + f64::from(self.direction[0]) * t,
-            self.origin_world[1] + f64::from(self.direction[1]) * t,
-            self.origin_world[2] + f64::from(self.direction[2]) * t,
-        ]
+        let o = self
+            .origin_world
+            .map(|v| if v.is_finite() { v } else { 0.0 });
+        if !t.is_finite() {
+            return o;
+        }
+        let d = normalize_vec3_f64_or_picking(self.direction, Vec3::NEG_Z).to_array();
+        [0, 1, 2].map(|i| {
+            let v = o[i] + f64::from(d[i]) * t;
+            if v.is_nan() { o[i] } else { v }
+        })
     }
 
     /// Converts this ray into single-precision coordinates relative to `camera.position_world`.
@@ -89,13 +96,17 @@ pub struct Aabb3d {
 }
 
 impl Aabb3d {
-    /// Builds an [`Aabb3d`] enclosing `points`, or `None` if `points` is empty.
+    /// Builds an [`Aabb3d`] enclosing finite points in `points`, or `None` if no finite point exists.
     #[must_use]
     pub fn from_points(points: &[[f32; 3]]) -> Option<Self> {
-        let first = *points.first()?;
+        let mut iter = points
+            .iter()
+            .copied()
+            .filter(|p| p.iter().all(|v| v.is_finite()));
+        let first = iter.next()?;
         let mut min = Vec3::from_array(first);
         let mut max = min;
-        for &p in &points[1..] {
+        for p in iter {
             let v = Vec3::from_array(p);
             min = min.min(v);
             max = max.max(v);
@@ -106,16 +117,21 @@ impl Aabb3d {
         })
     }
 
-    /// Builds an [`Aabb3d`] enclosing all vertices of `mesh`, or `None` if empty.
+    /// Builds an [`Aabb3d`] enclosing all finite vertices of `mesh`, or `None` if no finite vertex exists.
     #[must_use]
     pub fn from_mesh(mesh: &MeshData3d) -> Option<Self> {
-        let first = mesh.vertices.first()?;
-        let mut min = Vec3::from_array(first.position);
+        let mut iter = mesh
+            .vertices
+            .iter()
+            .map(|v| v.position)
+            .filter(|p| p.iter().all(|v| v.is_finite()));
+        let first = iter.next()?;
+        let mut min = Vec3::from_array(first);
         let mut max = min;
-        for v in &mesh.vertices[1..] {
-            let p = Vec3::from_array(v.position);
-            min = min.min(p);
-            max = max.max(p);
+        for p in iter {
+            let v = Vec3::from_array(p);
+            min = min.min(v);
+            max = max.max(v);
         }
         Some(Self {
             min: min.to_array(),
@@ -126,21 +142,37 @@ impl Aabb3d {
     /// Center point `(min + max) * 0.5`.
     #[must_use]
     pub fn center(&self) -> [f32; 3] {
-        [
-            0.5 * (self.min[0] + self.max[0]),
-            0.5 * (self.min[1] + self.max[1]),
-            0.5 * (self.min[2] + self.max[2]),
-        ]
+        [0, 1, 2].map(|i| {
+            let a = if self.min[i].is_finite() {
+                f64::from(self.min[i])
+            } else {
+                0.0
+            };
+            let b = if self.max[i].is_finite() {
+                f64::from(self.max[i])
+            } else {
+                0.0
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (0.5 * (a + b)).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        })
     }
 
     /// Non-negative half-extents `(max - min) * 0.5`.
     #[must_use]
     pub fn half_extents(&self) -> [f32; 3] {
-        [
-            0.5 * (self.max[0] - self.min[0]).max(0.0),
-            0.5 * (self.max[1] - self.min[1]).max(0.0),
-            0.5 * (self.max[2] - self.min[2]).max(0.0),
-        ]
+        [0, 1, 2].map(|i| {
+            if !self.min[i].is_finite() || !self.max[i].is_finite() {
+                return 0.0;
+            }
+            let span = (f64::from(self.max[i]) - f64::from(self.min[i])).max(0.0);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (0.5 * span).min(f64::from(f32::MAX)) as f32
+            }
+        })
     }
 }
 

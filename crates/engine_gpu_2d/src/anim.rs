@@ -47,23 +47,32 @@ impl SpriteSheet2d {
     ) -> Self {
         let c = cols.clamp(1, MAX_SPRITE_GRID_DIM_2D);
         let r = rows.clamp(1, MAX_SPRITE_GRID_DIM_2D);
-        let fw = (tex_size_px[0] / c).max(1);
-        let fh = (tex_size_px[1] / r).max(1);
+        let tw = tex_size_px[0].max(1);
+        let th = tex_size_px[1].max(1);
         let total = usize::try_from(u64::from(c).saturating_mul(u64::from(r))).unwrap_or(0);
         let mut frames = Vec::with_capacity(total);
         for row in 0..r {
+            let y0 = u32::try_from((u64::from(row) * u64::from(th)) / u64::from(r)).unwrap_or(0);
+            let y1 = u32::try_from((u64::from(row + 1) * u64::from(th)) / u64::from(r))
+                .unwrap_or(th)
+                .min(th);
             for col in 0..c {
+                let x0 =
+                    u32::try_from((u64::from(col) * u64::from(tw)) / u64::from(c)).unwrap_or(0);
+                let x1 = u32::try_from((u64::from(col + 1) * u64::from(tw)) / u64::from(c))
+                    .unwrap_or(tw)
+                    .min(tw);
                 frames.push(FrameRect2d {
-                    x: col.saturating_mul(fw),
-                    y: row.saturating_mul(fh),
-                    w: fw,
-                    h: fh,
+                    x: x0.min(tw),
+                    y: y0.min(th),
+                    w: x1.saturating_sub(x0),
+                    h: y1.saturating_sub(y0),
                 });
             }
         }
         Self {
             texture,
-            tex_size_px: [tex_size_px[0].max(1), tex_size_px[1].max(1)],
+            tex_size_px: [tw, th],
             frames,
         }
     }
@@ -95,13 +104,13 @@ impl SpriteSheet2d {
         let w = f64::from(self.tex_size_px[0].max(1));
         let h = f64::from(self.tex_size_px[1].max(1));
         #[allow(clippy::cast_possible_truncation)]
-        let u0 = (f64::from(rect.x) / w) as f32;
+        let u0 = (f64::from(rect.x) / w).clamp(0.0, 1.0) as f32;
         #[allow(clippy::cast_possible_truncation)]
-        let v0 = (f64::from(rect.y) / h) as f32;
+        let v0 = (f64::from(rect.y) / h).clamp(0.0, 1.0) as f32;
         #[allow(clippy::cast_possible_truncation)]
-        let u1 = (f64::from(rect.x.saturating_add(rect.w)) / w) as f32;
+        let u1 = (f64::from(rect.x.saturating_add(rect.w)) / w).clamp(f64::from(u0), 1.0) as f32;
         #[allow(clippy::cast_possible_truncation)]
-        let v1 = (f64::from(rect.y.saturating_add(rect.h)) / h) as f32;
+        let v1 = (f64::from(rect.y.saturating_add(rect.h)) / h).clamp(f64::from(v0), 1.0) as f32;
         [u0, v0, u1, v1]
     }
 

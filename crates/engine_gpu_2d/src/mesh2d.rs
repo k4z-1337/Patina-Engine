@@ -85,11 +85,25 @@ impl Mesh2d {
                 ..Self::default()
             };
         }
+        let clean_coord = |v: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(-1.0e30, 1.0e30)
+            } else {
+                0.0
+            }
+        };
+        let clean_col = color.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 16.0)
+            } else {
+                0.0
+            }
+        });
         let mut cx = 0.0_f64;
         let mut cy = 0.0_f64;
         for &[x, y] in points_px {
-            cx += f64::from(x);
-            cy += f64::from(y);
+            cx += f64::from(clean_coord(x));
+            cy += f64::from(clean_coord(y));
         }
         let n_u32 = u32::try_from(points_px.len()).unwrap_or(1);
         let inv_n = 1.0 / f64::from(n_u32);
@@ -100,13 +114,13 @@ impl Mesh2d {
         vertices.push(Vertex2d {
             pos_px: center,
             uv: [0.5, 0.5],
-            color,
+            color: clean_col,
         });
         for &[x, y] in points_px {
             vertices.push(Vertex2d {
-                pos_px: [x, y],
+                pos_px: [clean_coord(x), clean_coord(y)],
                 uv: [0.5, 0.5],
-                color,
+                color: clean_col,
             });
         }
         let mut indices = Vec::with_capacity(points_px.len() * 3);
@@ -138,15 +152,28 @@ impl Mesh2d {
         texture: TextureSlotHandle,
         layer: Layer2d,
     ) -> Self {
-        let vertices = (0..4)
+        let clean_f = |v: f32| -> f32 { if v.is_finite() { v } else { 0.0 } };
+        let clean_c = |v: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(0.0, 16.0)
+            } else {
+                0.0
+            }
+        };
+        let vertices: Vec<Vertex2d> = (0..4)
             .map(|i| Vertex2d {
-                pos_px: corners_px[i],
-                uv: uvs[i],
-                color: colors[i],
+                pos_px: corners_px[i].map(clean_f),
+                uv: uvs[i].map(clean_f),
+                color: colors[i].map(clean_c),
             })
             .collect();
-        let sort_y =
-            (corners_px[0][1] + corners_px[1][1] + corners_px[2][1] + corners_px[3][1]) * 0.25;
+        let mean_y = (f64::from(vertices[0].pos_px[1])
+            + f64::from(vertices[1].pos_px[1])
+            + f64::from(vertices[2].pos_px[1])
+            + f64::from(vertices[3].pos_px[1]))
+            * 0.25;
+        #[allow(clippy::cast_possible_truncation)]
+        let sort_y = mean_y.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
         Self {
             vertices,
             indices: vec![0, 1, 2, 0, 2, 3],
@@ -174,24 +201,60 @@ impl Mesh2d {
         layer: Layer2d,
     ) -> Self {
         let segs = segments.clamp(3, 128);
-        let r_in = inner_radius_px.max(0.0);
-        let r_out = outer_radius_px.max(r_in + 0.5);
+        let cx = if center_px[0].is_finite() {
+            f64::from(center_px[0].clamp(-1.0e30, 1.0e30))
+        } else {
+            0.0
+        };
+        let cy = if center_px[1].is_finite() {
+            f64::from(center_px[1].clamp(-1.0e30, 1.0e30))
+        } else {
+            0.0
+        };
+        let r_in = if inner_radius_px.is_finite() {
+            f64::from(inner_radius_px.clamp(0.0, 1.0e30))
+        } else {
+            0.0
+        };
+        let r_out = if outer_radius_px.is_finite() {
+            f64::from(outer_radius_px).clamp(r_in + 0.5, 1.0e30 + 0.5)
+        } else {
+            r_in + 0.5
+        };
+        let s_rad = if start_rad.is_finite() {
+            f64::from(start_rad)
+        } else {
+            0.0
+        };
+        let e_rad = if end_rad.is_finite() {
+            f64::from(end_rad)
+        } else {
+            s_rad
+        };
         let mut vertices = Vec::with_capacity(usize::try_from((segs + 1) * 2).unwrap_or(0));
         let mut indices = Vec::with_capacity(usize::try_from(segs * 6).unwrap_or(0));
-        let segs_f = f32::from(u16::try_from(segs).unwrap_or(3));
+        let segs_f64 = f64::from(segs);
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
 
         for i in 0..=segs {
-            let t = f32::from(u16::try_from(i).unwrap_or(0)) / segs_f;
-            let ang = start_rad + (end_rad - start_rad) * t;
+            let td = f64::from(i) / segs_f64;
+            #[allow(clippy::cast_possible_truncation)]
+            let t = td as f32;
+            let ang = ((1.0 - td) * s_rad + td * e_rad).rem_euclid(std::f64::consts::TAU);
             let (sa, ca) = ang.sin_cos();
             let col = lerp_rgba(start_color, end_color, t);
             vertices.push(Vertex2d {
-                pos_px: [center_px[0] + ca * r_in, center_px[1] + sa * r_in],
+                pos_px: [clamp_f32(cx + ca * r_in), clamp_f32(cy + sa * r_in)],
                 uv: [t, 1.0],
                 color: col,
             });
             vertices.push(Vertex2d {
-                pos_px: [center_px[0] + ca * r_out, center_px[1] + sa * r_out],
+                pos_px: [clamp_f32(cx + ca * r_out), clamp_f32(cy + sa * r_out)],
                 uv: [t, 0.0],
                 color: col,
             });
@@ -206,7 +269,7 @@ impl Mesh2d {
             texture: None,
             blend: BlendMode::AlphaBlend,
             layer,
-            sort_y: center_px[1],
+            sort_y: clamp_f32(cy),
             clip_rect_px: None,
             stable_id: 0,
         }
@@ -681,12 +744,24 @@ fn norm2_f64(vx: f64, vy: f64) -> [f32; 2] {
 
 #[inline]
 fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-        a[3] + (b[3] - a[3]) * t,
-    ]
+    let td = if t.is_finite() {
+        f64::from(t.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let clean = |c: f32| -> f64 {
+        if c.is_finite() {
+            f64::from(c.clamp(0.0, 16.0))
+        } else {
+            0.0
+        }
+    };
+    [0, 1, 2, 3].map(|k| {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            ((1.0 - td) * clean(a[k]) + td * clean(b[k])) as f32
+        }
+    })
 }
 
 /// Textured & vertex-colored 2D triangle-mesh / ribbon-trail shader (`ShaderTier::WebGl2Compat`,

@@ -2079,7 +2079,26 @@ impl GpuDevice {
         desc: &BindGroupLayoutDesc,
     ) -> Result<wgpu::BindGroupLayout, GpuError> {
         let mut entries = Vec::with_capacity(desc.entries.len());
+        let mut seen_bindings = std::collections::BTreeSet::new();
         for entry in &desc.entries {
+            if !seen_bindings.insert(entry.binding) {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "BindGroupLayoutEntry.binding",
+                    detail: format!(
+                        "bind group layout `{}` declares duplicate @binding({})",
+                        desc.label, entry.binding
+                    ),
+                });
+            }
+            if entry.visibility.to_wgpu().is_empty() {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "BindGroupLayoutEntry.visibility",
+                    detail: format!(
+                        "bind group layout `{}` @binding({}) has empty ShaderStages visibility",
+                        desc.label, entry.binding
+                    ),
+                });
+            }
             if matches!(
                 entry.kind,
                 BindingKind::StorageBufferReadOnly | BindingKind::StorageBufferReadWrite
@@ -2714,6 +2733,26 @@ impl GpuDevice {
         bgl_refs: &[&wgpu::BindGroupLayout],
     ) -> Result<wgpu::RenderPipeline, GpuError> {
         let samples = desc.sample_count.max(1);
+        if desc.fragment_entry.is_none() && !desc.color_targets.is_empty() {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPipelineDesc.fragment_entry",
+                detail: format!(
+                    "render pipeline `{}` specifies {} color target(s) without a fragment_entry",
+                    desc.label,
+                    desc.color_targets.len()
+                ),
+            });
+        }
+        if (desc.fragment_entry.is_none() || desc.color_targets.is_empty()) && desc.depth.is_none()
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPipelineDesc.color_targets",
+                detail: format!(
+                    "render pipeline `{}` must declare at least one color target or a depth/stencil attachment",
+                    desc.label
+                ),
+            });
+        }
         if samples != 1 {
             if samples != 4 {
                 return Err(GpuError::InvalidDescriptor {

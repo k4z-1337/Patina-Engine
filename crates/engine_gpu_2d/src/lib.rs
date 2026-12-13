@@ -165,12 +165,13 @@ pub use lit_pass2d::{
 pub use look2d::{
     FLASH_MIN_ONSET_INTERVAL_NS_2D, FOG_VIGNETTE_2D_WGSL, FlashLimiter2d, FogCpuInput2d,
     FogSettings2d, FogState2d, FogVignetteUniform2d, GRADE_2D_WGSL, GRADE_LUT_DEFAULT_SIZE_2D,
-    GRADE_LUT_MAX_SIZE_2D, GradeLut2d, GradeLutHandle2d, GradeSettings2d, LookQuality2d,
+    GRADE_LUT_MAX_SIZE_2D, GRADE_LUT_MIN_SIZE_2D, Grade2dPass, GradeFrame2d, GradeLut2d,
+    GradeLutHandle2d, GradePassStats2d, GradeSettings2d, GradeUniform2d, LookQuality2d,
     MAX_FOG_NOISE_DIM_2D, SCREEN_TRANSITION_2D_WGSL, ScreenTransition2d, TransitionDirection2d,
     TransitionKind2d, VignetteSettings2d, fog_density_cpu_2d, fog_noise_value_2d,
-    fog_vignette_apply_cpu_2d, grade_apply_buffer_cpu_2d, grade_apply_cpu_2d, grade_lut_lookup_2d,
-    grade_lut_node_2d, meadow_day_rgb_2d, screen_transition_cpu_2d, vignette_alpha_2d,
-    vignette_width_for_zoom_2d,
+    fog_vignette_apply_cpu_2d, grade_apply_buffer_cpu_2d, grade_apply_buffer_with_bypass_cpu_2d,
+    grade_apply_cpu_2d, grade_apply_with_bypass_cpu_2d, grade_lut_lookup_2d, grade_lut_node_2d,
+    meadow_day_rgb_2d, screen_transition_cpu_2d, vignette_alpha_2d, vignette_width_for_zoom_2d,
 };
 pub use material2d::{
     Blend as MaterialBlend2d, HookSource as MaterialHookSource2d, MaterialDef,

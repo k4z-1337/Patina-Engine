@@ -382,32 +382,32 @@ impl Camera2d {
         let d = scene_density.max(1);
         let w = self.viewport_px[0].max(1);
         let h = self.viewport_px[1].max(1);
-        let sw = w.saturating_mul(d);
-        let sh = h.saturating_mul(d);
+        let sw = u64::from(w).saturating_mul(u64::from(d));
+        let sh = u64::from(h).saturating_mul(u64::from(d));
+        let d_f64 = f64::from(d);
+        let logical_w = f64::from(w);
+        let logical_h = f64::from(h);
         #[allow(clippy::cast_precision_loss)]
-        let (d_f, logical_w, logical_h, target_w, target_h) = (
-            d as f32,
-            w as f32,
-            h as f32,
-            sw.saturating_add(2) as f32,
-            sh.saturating_add(2) as f32,
-        );
+        let target_w = sw.saturating_add(2) as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let target_h = sh.saturating_add(2) as f64;
         let cx = if self.center[0].is_finite() {
-            self.center[0]
+            f64::from(self.center[0].clamp(-1.0e30, 1.0e30))
         } else {
             0.0
         };
         let cy = if self.center[1].is_finite() {
-            self.center[1]
+            f64::from(self.center[1].clamp(-1.0e30, 1.0e30))
         } else {
             0.0
         };
-        let raw_x = (cx - logical_w * 0.5) * d_f;
-        let raw_y = (cy - logical_h * 0.5) * d_f;
+        let raw_x = (cx - logical_w * 0.5) * d_f64;
+        let raw_y = (cy - logical_h * 0.5) * d_f64;
 
-        let split_axis = |raw: f32| -> (f32, f32) {
+        let split_axis = |raw: f64| -> (f64, f32) {
             let mut origin = raw.floor();
-            let mut frac = raw - origin;
+            #[allow(clippy::cast_possible_truncation)]
+            let mut frac = (raw - origin).clamp(0.0, 1.0) as f32;
             if frac >= 1.0 {
                 origin += 1.0;
                 frac = 0.0;
@@ -423,13 +423,20 @@ impl Camera2d {
             ([raw_x, raw_y], [0.0, 0.0])
         };
 
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
+
         (
             Camera2dUniform {
                 origin_inv_size: [
-                    (origin[0] - 1.0) / d_f,
-                    (origin[1] - 1.0) / d_f,
-                    d_f / target_w,
-                    d_f / target_h,
+                    clamp_f32((origin[0] - 1.0) / d_f64),
+                    clamp_f32((origin[1] - 1.0) / d_f64),
+                    clamp_f32(d_f64 / target_w),
+                    clamp_f32(d_f64 / target_h),
                 ],
             },
             sub_texel_frac,
@@ -487,13 +494,27 @@ impl Camera2d {
     #[must_use]
     pub fn screen_to_world(&self, screen_px: [f32; 2], screen_size_px: [u32; 2]) -> [f32; 2] {
         let r = self.resolve();
-        #[allow(clippy::cast_precision_loss)]
-        let sw = screen_size_px[0].max(1) as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let sh = screen_size_px[1].max(1) as f32;
-        let u = screen_px[0] / sw;
-        let v = screen_px[1] / sh;
-        [r.origin[0] + u * r.size[0], r.origin[1] + v * r.size[1]]
+        let sw = f64::from(screen_size_px[0].max(1));
+        let sh = f64::from(screen_size_px[1].max(1));
+        let sx = if screen_px[0].is_finite() {
+            f64::from(screen_px[0])
+        } else {
+            0.0
+        };
+        let sy = if screen_px[1].is_finite() {
+            f64::from(screen_px[1])
+        } else {
+            0.0
+        };
+        let u = sx / sw;
+        let v = sy / sh;
+        let wx = f64::from(r.origin[0]) + u * f64::from(r.size[0]);
+        let wy = f64::from(r.origin[1]) + v * f64::from(r.size[1]);
+        #[allow(clippy::cast_possible_truncation)]
+        [
+            wx.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+            wy.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+        ]
     }
 
     /// Projects a world-pixel coordinate into screen/canvas pixel coordinates `(x, y)` for a
@@ -501,13 +522,25 @@ impl Camera2d {
     #[must_use]
     pub fn world_to_screen(&self, world_px: [f32; 2], screen_size_px: [u32; 2]) -> [f32; 2] {
         let r = self.resolve();
-        #[allow(clippy::cast_precision_loss)]
-        let sw = screen_size_px[0].max(1) as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let sh = screen_size_px[1].max(1) as f32;
-        let u = (world_px[0] - r.origin[0]) / r.size[0];
-        let v = (world_px[1] - r.origin[1]) / r.size[1];
-        [u * sw, v * sh]
+        let sw = f64::from(screen_size_px[0].max(1));
+        let sh = f64::from(screen_size_px[1].max(1));
+        let wx = if world_px[0].is_finite() {
+            f64::from(world_px[0])
+        } else {
+            f64::from(r.origin[0])
+        };
+        let wy = if world_px[1].is_finite() {
+            f64::from(world_px[1])
+        } else {
+            f64::from(r.origin[1])
+        };
+        let u = (wx - f64::from(r.origin[0])) / f64::from(r.size[0].max(1.0));
+        let v = (wy - f64::from(r.origin[1])) / f64::from(r.size[1].max(1.0));
+        #[allow(clippy::cast_possible_truncation)]
+        [
+            (u * sw).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+            (v * sh).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+        ]
     }
 
     /// Converts an integer logical framebuffer pixel coordinate `(x, y)` (sampling at pixel center
