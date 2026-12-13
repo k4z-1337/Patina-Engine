@@ -620,10 +620,7 @@ impl SceneDocument {
     #[cfg(not(target_family = "wasm"))]
     pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
         self.write_snapshot_to(path)?;
-        let autosave = autosave_path_for(path);
-        if autosave.exists() {
-            let _ = std::fs::remove_file(autosave);
-        }
+        clear_map_recovery(path);
         Ok(())
     }
 
@@ -842,6 +839,19 @@ pub fn load_map_recovery(scene: &Path) -> Result<Option<SceneDocument>, SceneSdk
         .map_err(SceneSdkError::Io)?
         .map(|text| SceneDocument::from_json(&text))
         .transpose()
+}
+
+/// Clears the recovery copy of the map just saved at `scene`, as every host's save does once the
+/// map is written: `<scene>.autosave.json` is removed when something exists there, a link
+/// itself and never what it points to. A sibling that cannot be removed as a file (a folder)
+/// is left, as is a dangling link, which is not seen as existing. `scene` is the map's path as
+/// opened, not resolved: the copy sits beside that path, a link to the map included.
+#[cfg(not(target_family = "wasm"))]
+pub fn clear_map_recovery(scene: &Path) {
+    let autosave = autosave_path_for(scene);
+    if autosave.exists() {
+        let _ = std::fs::remove_file(autosave);
+    }
 }
 
 /// Map `scene`'s recovery copy read back for recovering it ([`load_map_recovery`]), refused as
