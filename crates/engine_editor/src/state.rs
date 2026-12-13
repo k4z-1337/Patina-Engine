@@ -1365,9 +1365,9 @@ impl StudioState {
     /// Loads script `rel` from the project as opening the project and installing a map do
     /// ([`ScriptWorkspaceState::load_missing_drafts_from`]) when Studio holds no copy and the
     /// file reads as text (one it could not load when the project opened, since fixed outside
-    /// Studio), so opening it from Files, or adding a starter template at its path, uses the
-    /// file's own text, clean, rather than a made-up draft that Play would run and Save would
-    /// write over it, and Problems judge that copy. A copy Studio
+    /// Studio), so opening it from Files, switching to its Script tab, or adding a starter
+    /// template at its path, uses the file's own text, clean, rather than a made-up draft that
+    /// Play would run and Save would write over it, and Problems judge that copy. A copy Studio
     /// holds is kept; a script with no file loads nothing.
     #[cfg(not(target_family = "wasm"))]
     fn load_unheld_script(&mut self, rel: &str) {
@@ -5469,13 +5469,18 @@ end
             OpenTabKind::Script { rel_path } => {
                 // A tab whose script Studio no longer holds (a never-saved draft dropped by a
                 // whole-project discard) and whose file it cannot load is refused, as opening
-                // it is: the tab stays open and Studio stays where it was.
+                // it is: the tab stays open and Studio stays where it was. One whose file it can
+                // read (fixed outside Studio since) is loaded as opening it from Files loads it,
+                // so the tab shows the file's own text.
                 #[cfg(not(target_family = "wasm"))]
-                if self.refuse_unloadable_script(&rel_path).is_err() {
-                    if self.files.active_tab == tab_index {
-                        self.show_instead_of_refused_tab(tab_index);
+                {
+                    if self.refuse_unloadable_script(&rel_path).is_err() {
+                        if self.files.active_tab == tab_index {
+                            self.show_instead_of_refused_tab(tab_index);
+                        }
+                        return;
                     }
-                    return;
+                    self.load_unheld_script(&rel_path);
                 }
                 if self.files.split_script_beside_map {
                     self.scripts.open_script(&rel_path, self.selected_entity);

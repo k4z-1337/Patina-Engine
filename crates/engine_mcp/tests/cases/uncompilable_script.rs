@@ -7,7 +7,8 @@
 //! MCP's `project_files` does. Opening such a file, from the Files panel or the Inspector,
 //! adding a starter template over it, or switching to a Script tab for it that Studio holds no
 //! copy of, refuses in validation's words and makes up no draft. Once fixed outside Studio, it
-//! opens from Files, and a starter template at its path attaches it, with the file's own text.
+//! opens from Files, shows on its Script tab, and a starter template at its path attaches it,
+//! with the file's own text.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -992,6 +993,81 @@ fn a_refused_script_tab_falls_back_to_a_map_that_opens() {
     );
     assert_eq!(s.scripts.surface, engine_editor::WorkspaceSurface::Map);
     assert!(!s.scripts.documents.contains_key(GUIDE), "no draft");
+}
+
+/// Switching to a Script tab whose never-saved draft a discard dropped, while its file could not
+/// be loaded (not UTF-8 text, unreadable, over the cap and not text), after the file is fixed
+/// outside Studio, shows the file's own text, clean, loaded as a Files open loads it. It used to
+/// make up a dirty template there, which Play ran and Save All wrote over the fixed file.
+/// Nothing is written by switching, saving keeps the file's text, and Studio's problems equal
+/// MCP's. A copy Studio holds over a file since changed outside Studio is shown as held. MCP has
+/// no tab verb.
+#[test]
+fn a_script_tab_over_a_script_fixed_outside_studio_shows_its_file() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        let (_p, root) = with_prefabs();
+        let fixed = std::fs::read_to_string(root.join(GUIDE))
+            .unwrap()
+            .replace("Greets", "Welcomes");
+        let Some((mut s, tab)) = tab_without_a_copy(&root, Some(&bytes), unreadable) else {
+            eprintln!("skipped {case}: this user can read a file with no permissions");
+            continue;
+        };
+        if unreadable {
+            restore_permissions(&root.join(GUIDE));
+        }
+        std::fs::write(root.join(GUIDE), &fixed).unwrap();
+        s.open_project_file(OTHER);
+        let before = files(&root);
+
+        s.last_error_banner = None;
+        s.activate_open_tab(tab);
+        assert_eq!(s.last_error_banner, None, "{case}");
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (fixed.as_str(), false),
+            "{case}: the file's own text, clean"
+        );
+        assert_eq!(s.files.active_tab, tab, "{case}");
+        assert_eq!(s.scripts.active_script.as_deref(), Some(GUIDE), "{case}");
+        assert_eq!(files(&root), before, "{case}: nothing written");
+
+        let mut c = open(&root, true);
+        assert_eq!(studio_problems(&s), mcp_problems(&mut c), "{case}");
+        drop(c);
+        s.start_play().unwrap();
+        s.stop_play();
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            fixed,
+            "{case}: saving keeps the file's text"
+        );
+    }
+
+    let (_q, root) = with_prefabs();
+    let mut s = studio(&root);
+    s.open_project_file(GUIDE);
+    let tab = script_tab(&s, GUIDE).unwrap();
+    let held = s.scripts.documents[GUIDE].source.clone();
+    std::fs::write(root.join(OTHER), &held).unwrap();
+    s.open_project_file(OTHER);
+    std::fs::write(
+        root.join(GUIDE),
+        "# Changed outside Studio\nobject Guide\nend\n",
+    )
+    .unwrap();
+    s.activate_open_tab(tab);
+    assert_eq!(s.scripts.documents[GUIDE].source, held, "the held copy");
+    assert_eq!(s.files.active_tab, tab);
 }
 
 /// Switching to a Script tab keeps its results for other scripts: with no file it makes a new
