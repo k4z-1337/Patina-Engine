@@ -150,7 +150,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "unsaved_drafts",
-            description: "List this session's unsaved editor drafts (materials and sprite sources edited and not persisted) with their path, revision and current definition text or import settings: the same draft read Patina Studio's unsaved-changes prompt uses for its own drafts. Drafts belong to the process holding them; another running Studio's are not visible here.",
+            description: "List this session's unsaved drafts (materials and sprite sources not persisted): path, revision and current definition text or import settings, as Studio's unsaved-changes prompt reads its own. Other processes' drafts are not visible.",
             access: Access::Read,
             input: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
