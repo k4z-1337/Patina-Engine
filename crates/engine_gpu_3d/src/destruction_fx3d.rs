@@ -67,6 +67,298 @@ impl DamageKind3d {
             Self::Custom(n) => 0x8000 | (n & 0x7fff),
         }
     }
+
+    /// Decodes a `PDJ1` wire damage code (`1..=5`, or `0x8000 | n` -> `Custom(n & 0x7fff)`).
+    #[must_use]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        Some(match code {
+            1 => Self::Melee,
+            2 => Self::Bullet,
+            3 => Self::Explosive,
+            4 => Self::Impact,
+            5 => Self::Debris,
+            n if (n & 0x8000) != 0 => Self::Custom(n & 0x7fff),
+            _ => return None,
+        })
+    }
+}
+
+/// 4-byte magic prefix of `engine_destruction::encode_journal` (`b"PDJ1"`).
+pub const FX_JOURNAL_MAGIC_3D: &[u8; 4] = b"PDJ1";
+/// Binary format version of `engine_destruction::encode_journal` (`1`).
+pub const FX_JOURNAL_FORMAT_VERSION_3D: u8 = 1;
+/// Hard policy cap on events per `PDJ1` binary journal (`engine_destruction::MAX_EVENTS = 4096`).
+pub const MAX_FX_JOURNAL_EVENTS_3D: u32 = 4096;
+/// Hard policy cap on detached island piece IDs (`engine_destruction::MAX_PIECES = 65_536`).
+pub const MAX_FX_JOURNAL_ISLAND_PIECES_3D: u32 = 65_536;
+
+/// Structured actionable error returned by [`encode_fx_journal_pdj1`] and [`decode_fx_journal_pdj1`],
+/// matching `engine_destruction::Issue` error codes and `AGENTS.md` Rule #9.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FxJournalWireError3d {
+    /// Stable error code (`"destruction.encode_too_large"`, `"destruction.decode_header"`, etc.).
+    pub code: &'static str,
+    /// Structured field path where validation failed.
+    pub path: String,
+    /// Expected format/bound.
+    pub expected: String,
+    /// Actual encountered data.
+    pub got: String,
+    /// Actionable fix hint for agents.
+    pub hint: &'static str,
+}
+
+impl std::fmt::Display for FxJournalWireError3d {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[{}] {}: expected {}, got {} ({})",
+            self.code, self.path, self.expected, self.got, self.hint
+        )
+    }
+}
+
+impl std::error::Error for FxJournalWireError3d {}
+
+/// Encodes [`FxJournalEvent3d`] items into the exact cross-width little-endian `PDJ1` v1 binary
+/// wire format produced by `engine_destruction::encode_journal`.
+pub fn encode_fx_journal_pdj1(
+    events: &[FxJournalEvent3d],
+) -> Result<Vec<u8>, FxJournalWireError3d> {
+    let count_u32 = u32::try_from(events.len())
+        .ok()
+        .filter(|&n| n <= MAX_FX_JOURNAL_EVENTS_3D)
+        .ok_or_else(|| FxJournalWireError3d {
+            code: "destruction.encode_too_large",
+            path: "events".to_owned(),
+            expected: format!("at most {MAX_FX_JOURNAL_EVENTS_3D}"),
+            got: events.len().to_string(),
+            hint: "Split the data across messages.",
+        })?;
+    let mut out = Vec::with_capacity(9 + events.len().saturating_mul(21));
+    out.extend_from_slice(FX_JOURNAL_MAGIC_3D);
+    out.push(FX_JOURNAL_FORMAT_VERSION_3D);
+    out.extend_from_slice(&count_u32.to_le_bytes());
+    for ev in events {
+        match ev {
+            FxJournalEvent3d::Damage {
+                tick,
+                structure,
+                piece,
+                kind,
+                amount,
+                position,
+                direction,
+                source,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&tick.to_le_bytes());
+                out.extend_from_slice(&structure.to_le_bytes());
+                out.extend_from_slice(&piece.to_le_bytes());
+                out.extend_from_slice(&kind.code().to_le_bytes());
+                out.extend_from_slice(&amount.to_bits().to_le_bytes());
+                for v in position.iter().chain(direction.iter()) {
+                    out.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+                out.extend_from_slice(&source.to_le_bytes());
+            }
+            FxJournalEvent3d::BondBroken {
+                tick,
+                structure,
+                bond,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&tick.to_le_bytes());
+                out.extend_from_slice(&structure.to_le_bytes());
+                out.extend_from_slice(&bond.to_le_bytes());
+            }
+            FxJournalEvent3d::Detached {
+                tick,
+                structure,
+                island,
+            } => {
+                let island_u32 = u32::try_from(island.len())
+                    .ok()
+                    .filter(|&n| n <= MAX_FX_JOURNAL_ISLAND_PIECES_3D)
+                    .ok_or_else(|| FxJournalWireError3d {
+                        code: "destruction.encode_too_large",
+                        path: "island".to_owned(),
+                        expected: format!("at most {MAX_FX_JOURNAL_ISLAND_PIECES_3D}"),
+                        got: island.len().to_string(),
+                        hint: "Split the data across messages.",
+                    })?;
+                out.push(3);
+                out.extend_from_slice(&tick.to_le_bytes());
+                out.extend_from_slice(&structure.to_le_bytes());
+                out.extend_from_slice(&island_u32.to_le_bytes());
+                for &p in island {
+                    out.extend_from_slice(&p.to_le_bytes());
+                }
+            }
+            FxJournalEvent3d::Reset { tick, structure } => {
+                out.push(4);
+                out.extend_from_slice(&tick.to_le_bytes());
+                out.extend_from_slice(&structure.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a `PDJ1` v1 binary journal produced by `engine_destruction::encode_journal` or
+/// [`encode_fx_journal_pdj1`], enforcing remaining-byte pre-checks before allocation and refusing
+/// truncated, oversized, unknown, or trailing bytes cleanly.
+pub fn decode_fx_journal_pdj1(bytes: &[u8]) -> Result<Vec<FxJournalEvent3d>, FxJournalWireError3d> {
+    struct Pdj1Reader<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+    impl<'a> Pdj1Reader<'a> {
+        fn take(&mut self, n: usize) -> Result<&'a [u8], FxJournalWireError3d> {
+            let Some(end) = self.at.checked_add(n).filter(|&e| e <= self.bytes.len()) else {
+                return Err(FxJournalWireError3d {
+                    code: "destruction.decode_truncated",
+                    path: format!("journal@{}", self.at),
+                    expected: format!("{n} more bytes"),
+                    got: format!("{} left", self.bytes.len() - self.at),
+                    hint: "The data was cut short; request it again.",
+                });
+            };
+            let s = &self.bytes[self.at..end];
+            self.at = end;
+            Ok(s)
+        }
+        fn u8(&mut self) -> Result<u8, FxJournalWireError3d> {
+            Ok(self.take(1)?[0])
+        }
+        fn u16(&mut self) -> Result<u16, FxJournalWireError3d> {
+            let s = self.take(2)?;
+            Ok(u16::from_le_bytes([s[0], s[1]]))
+        }
+        fn u32(&mut self) -> Result<u32, FxJournalWireError3d> {
+            let s = self.take(4)?;
+            Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        }
+        fn u64(&mut self) -> Result<u64, FxJournalWireError3d> {
+            let s = self.take(8)?;
+            Ok(u64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
+        }
+        fn f32(&mut self) -> Result<f32, FxJournalWireError3d> {
+            Ok(f32::from_bits(self.u32()?))
+        }
+        fn v3(&mut self) -> Result<[f32; 3], FxJournalWireError3d> {
+            Ok([self.f32()?, self.f32()?, self.f32()?])
+        }
+        fn count(
+            &mut self,
+            cap: u32,
+            min_item_bytes: u64,
+            field: &'static str,
+        ) -> Result<usize, FxJournalWireError3d> {
+            let n = self.u32()?;
+            let left = u64::try_from(self.bytes.len() - self.at).unwrap_or(u64::MAX);
+            let need = u64::from(n).checked_mul(min_item_bytes);
+            if n > cap || need.is_none_or(|req| req > left) {
+                return Err(FxJournalWireError3d {
+                    code: "destruction.decode_count",
+                    path: format!("journal.{field}"),
+                    expected: format!("at most {cap}, and no more than the bytes left"),
+                    got: n.to_string(),
+                    hint: "The data is corrupt or from an incompatible build.",
+                });
+            }
+            usize::try_from(n).map_err(|_| FxJournalWireError3d {
+                code: "destruction.decode_count",
+                path: format!("journal.{field}"),
+                expected: "a count this target can hold".to_owned(),
+                got: n.to_string(),
+                hint: "The data is too large for this target.",
+            })
+        }
+    }
+
+    let mut r = Pdj1Reader { bytes, at: 0 };
+    let magic = r.take(4)?;
+    let version = r.u8()?;
+    if magic != FX_JOURNAL_MAGIC_3D || version != FX_JOURNAL_FORMAT_VERSION_3D {
+        return Err(FxJournalWireError3d {
+            code: "destruction.decode_header",
+            path: "journal".to_owned(),
+            expected: "PDJ1 version 1 to 1".to_owned(),
+            got: format!("{} version {version}", String::from_utf8_lossy(magic)),
+            hint: "Load it with the build that wrote it, or migrate it.",
+        });
+    }
+    let n = r.count(MAX_FX_JOURNAL_EVENTS_3D, 17, "events")?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let tag = r.u8()?;
+        let tick = r.u64()?;
+        let structure = r.u64()?;
+        let ev = match tag {
+            1 => {
+                let piece = r.u32()?;
+                let code = r.u16()?;
+                let kind = DamageKind3d::from_code(code).ok_or_else(|| FxJournalWireError3d {
+                    code: "destruction.decode_damage_kind",
+                    path: "journal.events.kind".to_owned(),
+                    expected: "1-5, or a custom kind with the high bit set".to_owned(),
+                    got: code.to_string(),
+                    hint: "The data is from an incompatible build.",
+                })?;
+                FxJournalEvent3d::Damage {
+                    tick,
+                    structure,
+                    piece,
+                    kind,
+                    amount: r.f32()?,
+                    position: r.v3()?,
+                    direction: r.v3()?,
+                    source: r.u64()?,
+                }
+            }
+            2 => FxJournalEvent3d::BondBroken {
+                tick,
+                structure,
+                bond: r.u32()?,
+            },
+            3 => {
+                let len = r.count(MAX_FX_JOURNAL_ISLAND_PIECES_3D, 4, "island")?;
+                let mut island = Vec::with_capacity(len);
+                for _ in 0..len {
+                    island.push(r.u32()?);
+                }
+                FxJournalEvent3d::Detached {
+                    tick,
+                    structure,
+                    island,
+                }
+            }
+            4 => FxJournalEvent3d::Reset { tick, structure },
+            other => {
+                return Err(FxJournalWireError3d {
+                    code: "destruction.decode_event",
+                    path: "journal.events".to_owned(),
+                    expected: "an event tag 1-4".to_owned(),
+                    got: other.to_string(),
+                    hint: "The data is from an incompatible build.",
+                });
+            }
+        };
+        out.push(ev);
+    }
+    if r.at != bytes.len() {
+        return Err(FxJournalWireError3d {
+            code: "destruction.decode_trailing",
+            path: format!("journal@{}", r.at),
+            expected: "the end of the data".to_owned(),
+            got: format!("{} more bytes", bytes.len() - r.at),
+            hint: "The data is corrupt or from an incompatible build.",
+        });
+    }
+    Ok(out)
 }
 
 /// One destruction journal event (`engine_destruction::journal::JournalEvent`).
@@ -1438,6 +1730,70 @@ mod tests {
             EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D,
             "cosmetic FX golden digest mismatch on {}-bit target",
             usize::BITS
+        );
+    }
+
+    #[test]
+    fn pdj1_binary_wire_roundtrips_and_rejects_malformed_or_trailing_bytes() {
+        let events = vec![
+            FxJournalEvent3d::Damage {
+                tick: 12,
+                structure: 0x0102_0304_0506_0708,
+                piece: 9,
+                kind: DamageKind3d::Explosive,
+                amount: 450.0,
+                position: [1.0, 2.0, -0.5],
+                direction: [0.0, 1.0, 0.0],
+                source: 77,
+            },
+            FxJournalEvent3d::BondBroken {
+                tick: 13,
+                structure: 0x0102_0304_0506_0708,
+                bond: 4,
+            },
+            FxJournalEvent3d::Detached {
+                tick: 14,
+                structure: 0x0102_0304_0506_0708,
+                island: vec![3, 5, 8],
+            },
+            FxJournalEvent3d::Damage {
+                tick: 15,
+                structure: 0x0102_0304_0506_0708,
+                piece: 2,
+                kind: DamageKind3d::Custom(19),
+                amount: 25.0,
+                position: [0.0, 0.5, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                source: 1,
+            },
+            FxJournalEvent3d::Reset {
+                tick: 20,
+                structure: 0x0102_0304_0506_0708,
+            },
+        ];
+        let encoded = encode_fx_journal_pdj1(&events).unwrap();
+        assert_eq!(&encoded[0..4], b"PDJ1");
+        assert_eq!(encoded[4], 1);
+        let decoded = decode_fx_journal_pdj1(&encoded).unwrap();
+        assert_eq!(decoded, events);
+
+        let mut trailing = encoded.clone();
+        trailing.push(0xff);
+        assert_eq!(
+            decode_fx_journal_pdj1(&trailing).unwrap_err().code,
+            "destruction.decode_trailing"
+        );
+        assert_eq!(
+            decode_fx_journal_pdj1(&encoded[..encoded.len() - 2])
+                .unwrap_err()
+                .code,
+            "destruction.decode_truncated"
+        );
+        let mut huge_count = Vec::from(&b"PDJ1\x01"[..]);
+        huge_count.extend_from_slice(&4095u32.to_le_bytes());
+        assert_eq!(
+            decode_fx_journal_pdj1(&huge_count).unwrap_err().code,
+            "destruction.decode_count"
         );
     }
 }

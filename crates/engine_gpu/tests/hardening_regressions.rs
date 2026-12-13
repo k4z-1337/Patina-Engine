@@ -1081,3 +1081,25 @@ fn fs_main() -> @location(0) vec4<f32> {
         }
     }
 }
+
+#[test]
+fn validate_expected_backend_enforces_exact_ci_backend_and_rejects_aliases_fail_closed() {
+    use engine_gpu::{BackendKind, validate_expected_backend};
+
+    assert!(validate_expected_backend(BackendKind::Vulkan, "lvp", None).is_ok());
+    assert!(validate_expected_backend(BackendKind::Vulkan, "lvp", Some("   ")).is_ok());
+    assert!(validate_expected_backend(BackendKind::Vulkan, "lvp", Some("vulkan")).is_ok());
+    assert!(validate_expected_backend(BackendKind::Gl, "llvmpipe", Some("GL")).is_ok());
+
+    let mismatch = validate_expected_backend(BackendKind::Gl, "llvmpipe", Some("vulkan"))
+        .unwrap_err()
+        .to_string();
+    assert!(mismatch.contains("PATINA_EXPECT_GPU_BACKEND required Vulkan adapter, got Gl"));
+
+    for bad_alias in ["vk", "gles", "opengl", "vulkan,gl", "bogus"] {
+        assert!(
+            validate_expected_backend(BackendKind::Vulkan, "lvp", Some(bad_alias)).is_err(),
+            "alias/invalid value `{bad_alias}` must fail closed"
+        );
+    }
+}

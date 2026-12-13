@@ -139,8 +139,7 @@ impl PieceState3d {
             Self::Intact => [168, 168, 160, 255],
             Self::Waiting => [230, 180, 60, 255],
             Self::Falling => [250, 120, 40, 255],
-            Self::Rubble => [130, 96, 64, 255],
-            Self::Gone => [0, 0, 0, 0],
+            Self::Rubble | Self::Gone => [130, 96, 64, 255],
         }
     }
 }
@@ -189,24 +188,27 @@ pub fn stress_tint_linear_rgb(stress: f32) -> [f32; 3] {
     ]
 }
 
-/// Computes the untextured debug-box sRGB colour for `state` modulated by `stress` on
-/// [`PieceState3d::Intact`] pieces.
+/// Computes the untextured debug-box sRGB colour for `state`, lerping stressed
+/// [`PieceState3d::Intact`] pieces (`stress > 0.5`) from `[168, 168, 160]` toward `[230, 60, 40]`
+/// in exact parity with `engine_destruction_2d::DrawBody::colour` on `origin/main`.
 #[must_use]
 pub fn debug_piece_colour_rgba8(state: PieceState3d, stress: f32) -> [u8; 4] {
     let base = state.debug_colour_rgba8();
-    if state != PieceState3d::Intact {
+    if state != PieceState3d::Intact || !stress.is_finite() || stress <= 0.5 {
         return base;
     }
-    let tint = stress_tint_rgba8(stress);
-    let mul = |a: u8, b: u8| -> u8 {
-        u8::try_from((u16::from(a) * u16::from(b) + 127) / 255).unwrap_or(255)
-    };
-    [
-        mul(base[0], tint[0]),
-        mul(base[1], tint[1]),
-        mul(base[2], tint[2]),
-        base[3],
-    ]
+    let t = ((stress - 0.5) * 2.0).clamp(0.0, 1.0);
+    let red = [230.0_f32, 60.0, 40.0];
+    let mut out = base;
+    for i in 0..3 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            out[i] = (f32::from(base[i]) + (red[i] - f32::from(base[i])) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
 }
 
 /// Solver-independent 3D cooked/simulated piece snapshot mirroring `engine_destruction_3d::Chunk3`
@@ -305,9 +307,76 @@ impl Chunk3Input3d {
     }
 }
 
-/// Named 3D destruction budget presets mirroring `engine_destruction::Preset` without linking
-/// `engine_destruction`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Most authoritative moving bodies `MultiplayerSafe` keeps active in 2D and 3D
+/// (`engine_destruction::MULTIPLAYER_SAFE_BODIES`).
+pub const MULTIPLAYER_SAFE_BODIES_3D: u32 = 64;
+
+/// Provisional structural analysis budget per fixed tick on desktop and WebGPU
+/// (`engine_destruction::DEFAULT_ANALYSIS_UNITS_PER_TICK`).
+pub const DEFAULT_ANALYSIS_UNITS_PER_TICK_3D: u32 = 4096;
+
+/// Provisional structural analysis budget per fixed tick on WebGL2 and weak devices
+/// (`engine_destruction::WEAK_DEVICE_ANALYSIS_UNITS_PER_TICK`).
+pub const WEAK_DEVICE_ANALYSIS_UNITS_PER_TICK_3D: u32 = 2048;
+
+/// Policy cap on explosive section throw speed (`engine_destruction::MAX_BLAST_SPEED_MPS`).
+pub const MAX_BLAST_SPEED_MPS_3D: f32 = 30.0;
+
+/// Explosive section push parameters (`engine_destruction::BlastPush`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BlastPush3d {
+    /// Share of the charge's energy transferred to a section at distance `0`.
+    pub fraction: f32,
+    /// Distance in metres at which the blast push falls to zero.
+    pub radius_m: f32,
+    /// Upward share added to the outward vector before normalization.
+    pub lift: f32,
+    /// Policy speed ceiling in metres per second.
+    pub max_speed_mps: f32,
+}
+
+/// Default blast push shared by all presets with gameplay bodies (`engine_destruction::DEFAULT_BLAST_PUSH`).
+pub const DEFAULT_BLAST_PUSH_3D: BlastPush3d = BlastPush3d {
+    fraction: 0.01,
+    radius_m: 3.0,
+    lift: 0.3,
+    max_speed_mps: MAX_BLAST_SPEED_MPS_3D,
+};
+
+impl BlastPush3d {
+    /// Launch speed in `m/s` imparted to a loose section of `mass_kg` at `distance_m` from an
+    /// explosive charge of `amount_j` Joules (`0.0` out of range, massless, or non-finite).
+    #[must_use]
+    pub fn speed_mps(&self, amount_j: f64, distance_m: f64, mass_kg: f64) -> f64 {
+        let radius = f64::from(self.radius_m);
+        let falloff = 1.0 - distance_m / radius;
+        if !(falloff > 0.0 && mass_kg > 0.0 && amount_j > 0.0 && radius > 0.0) {
+            return 0.0;
+        }
+        let energy = f64::from(self.fraction) * amount_j * falloff;
+        let speed = (2.0 * energy / mass_kg).sqrt();
+        if speed.is_finite() {
+            speed.min(f64::from(self.max_speed_mps))
+        } else {
+            0.0
+        }
+    }
+}
+
+/// 3D active-body and structural-analysis budgets for a [`DestructionPreset3d`]
+/// (`engine_destruction::Budgets`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestructionPresetBudgets3d {
+    /// Maximum active authoritative bodies (`None` for `Custom`).
+    pub active_bodies: Option<u32>,
+    /// Structural analysis work units per fixed tick (`0` for non-structural presets).
+    pub analysis_units_per_tick: u32,
+}
+
+/// Named 3D destruction budget presets mirroring `engine_destruction::Preset` wire-for-wire
+/// (`snake_case`) without linking `engine_destruction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DestructionPreset3d {
     /// Local visual chips/shards only (`0` active structural/rubble bodies).
     Cosmetic,
@@ -324,7 +393,36 @@ pub enum DestructionPreset3d {
 }
 
 impl DestructionPreset3d {
-    /// Active 3D physics/render body cap matching `engine_destruction::Preset::budgets_3d(weak_device)`.
+    /// Every preset in `engine_destruction::Preset::ALL` order.
+    pub const ALL: [Self; 6] = [
+        Self::Cosmetic,
+        Self::Cover,
+        Self::Structural,
+        Self::FullCollapse,
+        Self::MultiplayerSafe,
+        Self::Custom,
+    ];
+
+    /// Stable `snake_case` scene/MCP wire identifier (`engine_destruction::Preset::as_str`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosmetic => "cosmetic",
+            Self::Cover => "cover",
+            Self::Structural => "structural",
+            Self::FullCollapse => "full_collapse",
+            Self::MultiplayerSafe => "multiplayer_safe",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Whether the preset runs the support-and-stress graph (`!matches!(Cosmetic | Cover)`).
+    #[must_use]
+    pub const fn structural(self) -> bool {
+        !matches!(self, Self::Cosmetic | Self::Cover)
+    }
+
+    /// Active 3D physics/render body cap matching `engine_destruction::Preset::budgets_3d(weak_device).active_bodies`.
     #[must_use]
     pub const fn active_bodies_3d(self, weak_device: bool) -> Option<u32> {
         match self {
@@ -332,8 +430,39 @@ impl DestructionPreset3d {
             Self::Cover => Some(if weak_device { 64 } else { 128 }),
             Self::Structural => Some(if weak_device { 256 } else { 512 }),
             Self::FullCollapse => Some(if weak_device { 512 } else { 1_024 }),
-            Self::MultiplayerSafe => Some(if weak_device { 32 } else { 64 }),
+            Self::MultiplayerSafe => Some(if weak_device {
+                MULTIPLAYER_SAFE_BODIES_3D / 2
+            } else {
+                MULTIPLAYER_SAFE_BODIES_3D
+            }),
             Self::Custom => None,
+        }
+    }
+
+    /// Full 3D preset budgets matching `engine_destruction::Preset::budgets_3d(weak_device)`.
+    #[must_use]
+    pub const fn budgets_3d(self, weak_device: bool) -> DestructionPresetBudgets3d {
+        let units = if weak_device {
+            WEAK_DEVICE_ANALYSIS_UNITS_PER_TICK_3D
+        } else {
+            DEFAULT_ANALYSIS_UNITS_PER_TICK_3D
+        };
+        DestructionPresetBudgets3d {
+            active_bodies: self.active_bodies_3d(weak_device),
+            analysis_units_per_tick: if self.structural() { units } else { 0 },
+        }
+    }
+
+    /// Explosive blast push (`None` for `Cosmetic`, `Some(DEFAULT_BLAST_PUSH_3D)` otherwise).
+    #[must_use]
+    pub const fn blast_push(self) -> Option<BlastPush3d> {
+        match self {
+            Self::Cosmetic => None,
+            Self::Cover
+            | Self::Structural
+            | Self::FullCollapse
+            | Self::MultiplayerSafe
+            | Self::Custom => Some(DEFAULT_BLAST_PUSH_3D),
         }
     }
 }
@@ -1889,9 +2018,31 @@ mod tests {
             [168, 168, 160, 255]
         );
         assert_eq!(
+            debug_piece_colour_rgba8(PieceState3d::Intact, 1.0),
+            [230, 60, 40, 255]
+        );
+        assert_eq!(
             debug_piece_colour_rgba8(PieceState3d::Rubble, 1.0),
             [130, 96, 64, 255]
         );
+        assert_eq!(PieceState3d::Gone.debug_colour_rgba8(), [130, 96, 64, 255]);
+        for p in DestructionPreset3d::ALL {
+            let val = serde_json::to_value(p).unwrap();
+            assert_eq!(val, p.as_str());
+            let rt: DestructionPreset3d = serde_json::from_value(val).unwrap();
+            assert_eq!(rt, p);
+        }
+        assert_eq!(DestructionPreset3d::Cosmetic.blast_push(), None);
+        assert_eq!(
+            DestructionPreset3d::Structural.blast_push(),
+            Some(DEFAULT_BLAST_PUSH_3D)
+        );
+        assert_eq!(
+            DEFAULT_BLAST_PUSH_3D.speed_mps(1.0e30, 0.0, 45.0),
+            f64::from(MAX_BLAST_SPEED_MPS_3D)
+        );
+        assert_eq!(DEFAULT_BLAST_PUSH_3D.speed_mps(60_000.0, 3.0, 45.0), 0.0);
+        assert_eq!(DEFAULT_BLAST_PUSH_3D.speed_mps(f64::NAN, 0.0, 45.0), 0.0);
 
         // Gone pieces are omitted; Intact pieces receive drawn-only 0.15 m sag & red tint only when apply_cues=true.
         let key = PieceKey::new(0x0001_0000_0000_0042, 7);

@@ -3,12 +3,13 @@
 
 use engine_gpu::GpuTier;
 use engine_gpu_3d::{
-    Camera3d, Chunk3Input3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
-    DebrisMaterialEntry3d, DestructionPreset3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d,
-    Material3d, MeshCollider3d, MeshHandle3d, PieceKey, PieceState3d, Renderer3d, Renderer3dConfig,
-    SAG_DRAW_M_3D, Scene3d, generate_brushed_stone_textures, generate_fractured_chunk_lod0,
-    generate_fractured_chunk_lod1, generate_ground_plane, generate_reference_collapse_chunks,
-    generate_riveted_metal_textures, pick_scene_with_debris_3d,
+    Camera3d, Chunk3Input3d, DamageKind3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d,
+    DebrisClass3d, DebrisMaterialEntry3d, DestructionPreset3d, DirectionalLight3d, DrawItem3d,
+    FrustumPlanes3d, FxJournalEvent3d, Material3d, MeshCollider3d, MeshHandle3d, PieceKey,
+    PieceState3d, Renderer3d, Renderer3dConfig, SAG_DRAW_M_3D, Scene3d, debug_piece_colour_rgba8,
+    decode_fx_journal_pdj1, encode_fx_journal_pdj1, generate_brushed_stone_textures,
+    generate_fractured_chunk_lod0, generate_fractured_chunk_lod1, generate_ground_plane,
+    generate_reference_collapse_chunks, generate_riveted_metal_textures, pick_scene_with_debris_3d,
 };
 use serde::Serialize;
 
@@ -236,7 +237,46 @@ fn verify_piece_key_contract(
                 (c.position_world[1] - (2.0 - SAG_DRAW_M_3D)).abs() < 1e-9 && c.tint[1] < 0.2
             })
         && DestructionPreset3d::FullCollapse.active_bodies_3d(false) == Some(1_024)
-        && DestructionPreset3d::MultiplayerSafe.active_bodies_3d(true) == Some(32);
+        && DestructionPreset3d::MultiplayerSafe.active_bodies_3d(true) == Some(32)
+        && DestructionPreset3d::MultiplayerSafe.as_str() == "multiplayer_safe"
+        && debug_piece_colour_rgba8(PieceState3d::Intact, 1.0) == [230, 60, 40, 255]
+        && {
+            let pdj1_sample = vec![
+                FxJournalEvent3d::Damage {
+                    tick: 7,
+                    structure: 0x0102_0304_0506_0708,
+                    piece: 3,
+                    kind: DamageKind3d::Explosive,
+                    amount: 120.0,
+                    position: [1.5, 2.0, -0.5],
+                    direction: [0.0, 0.0, -1.0],
+                    source: 99,
+                },
+                FxJournalEvent3d::BondBroken {
+                    tick: 8,
+                    structure: 0x0102_0304_0506_0708,
+                    bond: 11,
+                },
+                FxJournalEvent3d::Detached {
+                    tick: 9,
+                    structure: 0x0102_0304_0506_0708,
+                    island: vec![4, 5],
+                },
+                FxJournalEvent3d::Reset {
+                    tick: 10,
+                    structure: 0x0102_0304_0506_0708,
+                },
+            ];
+            encode_fx_journal_pdj1(&pdj1_sample).is_ok_and(|bytes| {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in &bytes {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                }
+                bytes.len() == 135
+                    && h == 0xa010_aa04_0067_0fa9
+                    && decode_fx_journal_pdj1(&bytes).as_ref() == Ok(&pdj1_sample)
+            })
+        };
 
     let pick_col_lod0 =
         MeshCollider3d::from_mesh(&generate_fractured_chunk_lod0([0.55, 0.48, 0.52]));

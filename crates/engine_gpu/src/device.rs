@@ -285,6 +285,10 @@ impl GpuDevice {
         policy: &NegotiationPolicy,
     ) -> Result<Self, GpuError> {
         let probe = AdapterProbe::from_adapter(&adapter);
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok(expect_raw) = std::env::var("PATINA_EXPECT_GPU_BACKEND") {
+            validate_expected_backend(probe.backend, &probe.adapter_name, Some(&expect_raw))?;
+        }
         let plan = plan_device_request(&probe, policy);
 
         let ((device, queue), forced_compat, fallback_reason) = match request_device_attempt(
@@ -431,6 +435,10 @@ impl GpuDevice {
     pub async fn recreate_device(&mut self) -> Result<RecoveryReport, GpuError> {
         let adapter = request_adapter(&self.instance, None, &self.policy).await?;
         let probe = AdapterProbe::from_adapter(&adapter);
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok(expect_raw) = std::env::var("PATINA_EXPECT_GPU_BACKEND") {
+            validate_expected_backend(probe.backend, &probe.adapter_name, Some(&expect_raw))?;
+        }
         let plan = plan_device_request(&probe, &self.policy);
 
         let ((device, queue), forced_compat, fallback_reason) = match request_device_attempt(
@@ -4088,6 +4096,53 @@ impl ComputePassEncoder<'_> {
         self.pass
             .dispatch_workgroups_indirect(&entry.raw, indirect_offset);
         Ok(())
+    }
+}
+
+/// Validates a negotiated [`crate::BackendKind`] against an optional `PATINA_EXPECT_GPU_BACKEND`
+/// value fail-closed (used by CI's `gpu-tests` matrix to guarantee the exact requested backend).
+///
+/// - `None` or whitespace-only passes without restriction.
+/// - Exact `"vulkan"`, `"gl"`, `"metal"`, `"dx12"`, or `"webgpu"` requires that exact backend.
+/// - Shorthand aliases (`"vk"`, `"gles"`, `"opengl"`) and multi-backend lists (`"vulkan,gl"`)
+///   fail closed with [`GpuError::NoAdapter`].
+pub fn validate_expected_backend(
+    actual: crate::BackendKind,
+    adapter_name: &str,
+    patina_expect: Option<&str>,
+) -> Result<(), GpuError> {
+    let Some(raw) = patina_expect.filter(|s| !s.trim().is_empty()) else {
+        return Ok(());
+    };
+    let expected = match raw.trim().to_ascii_lowercase().as_str() {
+        "vulkan" => crate::BackendKind::Vulkan,
+        "gl" => crate::BackendKind::Gl,
+        "metal" => crate::BackendKind::Metal,
+        "dx12" => crate::BackendKind::Dx12,
+        "webgpu" => crate::BackendKind::BrowserWebGpu,
+        "vk" | "gles" | "opengl" => {
+            return Err(GpuError::NoAdapter {
+                detail: format!(
+                    "GPU test fail-closed: unsupported backend alias PATINA_EXPECT_GPU_BACKEND={raw:?}; aliases (\"vk\", \"gles\", \"opengl\") are rejected — specify exact \"vulkan\" or \"gl\""
+                ),
+            });
+        }
+        _ => {
+            return Err(GpuError::NoAdapter {
+                detail: format!(
+                    "GPU test fail-closed: invalid PATINA_EXPECT_GPU_BACKEND={raw:?}; expected exact \"vulkan\" or \"gl\""
+                ),
+            });
+        }
+    };
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(GpuError::NoAdapter {
+            detail: format!(
+                "PATINA_EXPECT_GPU_BACKEND required {expected:?} adapter, got {actual:?} ({adapter_name})"
+            ),
+        })
     }
 }
 

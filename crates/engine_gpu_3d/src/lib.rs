@@ -80,10 +80,12 @@ pub use culling::{
     cull_objects_with_hiz_cpu, world_bounding_sphere_from_model,
 };
 pub use debris3d::{
-    Chunk3Input3d, DEBRIS_PICK_BATCH_BASE_3D, DebrisBatchPool3d, DebrisBudget3d,
-    DebrisChunkInput3d, DebrisClass3d, DebrisDrawBucket3d, DebrisMaterialEntry3d,
-    DebrisPrepareReport3d, DestructionPreset3d, MAX_DEBRIS_BUCKETS_3D, MAX_DEBRIS_CHUNKS_3D,
-    MAX_DEBRIS_MATERIAL_SLOTS_3D, PieceKey, PieceState3d, SAG_DRAW_M_3D, debug_piece_colour_rgba8,
+    BlastPush3d, Chunk3Input3d, DEBRIS_PICK_BATCH_BASE_3D, DEFAULT_ANALYSIS_UNITS_PER_TICK_3D,
+    DEFAULT_BLAST_PUSH_3D, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
+    DebrisDrawBucket3d, DebrisMaterialEntry3d, DebrisPrepareReport3d, DestructionPreset3d,
+    DestructionPresetBudgets3d, MAX_BLAST_SPEED_MPS_3D, MAX_DEBRIS_BUCKETS_3D,
+    MAX_DEBRIS_CHUNKS_3D, MAX_DEBRIS_MATERIAL_SLOTS_3D, MULTIPLAYER_SAFE_BODIES_3D, PieceKey,
+    PieceState3d, SAG_DRAW_M_3D, WEAK_DEVICE_ANALYSIS_UNITS_PER_TICK_3D, debug_piece_colour_rgba8,
     generate_fractured_chunk_lod0, generate_fractured_chunk_lod1,
     generate_reference_collapse_chunks, srgb_u8_to_linear_f32, stress_tint_linear_rgb,
     stress_tint_rgba8,
@@ -98,8 +100,10 @@ pub use decals::{
 };
 pub use destruction_fx3d::{
     COSMETIC_FX_TICK_SECONDS, CosmeticFxBudget3d, CosmeticFxPool3d, DamageKind3d,
-    EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D, FxEventContext3d, FxIngestReport3d, FxJournalEvent3d,
-    MaterialPreset3d, cosmetic_fx_golden_digest,
+    EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D, FX_JOURNAL_FORMAT_VERSION_3D, FX_JOURNAL_MAGIC_3D,
+    FxEventContext3d, FxIngestReport3d, FxJournalEvent3d, FxJournalWireError3d,
+    MAX_FX_JOURNAL_EVENTS_3D, MAX_FX_JOURNAL_ISLAND_PIECES_3D, MaterialPreset3d,
+    cosmetic_fx_golden_digest, decode_fx_journal_pdj1, encode_fx_journal_pdj1,
 };
 pub use dof_fxaa::{
     DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,

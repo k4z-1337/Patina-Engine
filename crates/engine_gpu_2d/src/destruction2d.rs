@@ -327,6 +327,165 @@ impl PieceState2d {
     }
 }
 
+/// Most authoritative moving bodies `MultiplayerSafe` keeps active in 2D and 3D
+/// (`engine_destruction::MULTIPLAYER_SAFE_BODIES`).
+pub const MULTIPLAYER_SAFE_BODIES_2D: u32 = 64;
+
+/// Provisional structural analysis budget per fixed tick on desktop and WebGPU
+/// (`engine_destruction::DEFAULT_ANALYSIS_UNITS_PER_TICK`).
+pub const DEFAULT_ANALYSIS_UNITS_PER_TICK_2D: u32 = 4096;
+
+/// Provisional structural analysis budget per fixed tick on WebGL2 and weak devices
+/// (`engine_destruction::WEAK_DEVICE_ANALYSIS_UNITS_PER_TICK`).
+pub const WEAK_DEVICE_ANALYSIS_UNITS_PER_TICK_2D: u32 = 2048;
+
+/// Policy cap on explosive section throw speed (`engine_destruction::MAX_BLAST_SPEED_MPS`).
+pub const MAX_BLAST_SPEED_MPS_2D: f32 = 30.0;
+
+/// Explosive section push parameters (`engine_destruction::BlastPush`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BlastPush2d {
+    /// Share of the charge's energy transferred to a section at distance `0`.
+    pub fraction: f32,
+    /// Distance in metres at which the blast push falls to zero.
+    pub radius_m: f32,
+    /// Upward share added to the outward vector before normalization.
+    pub lift: f32,
+    /// Policy speed ceiling in metres per second.
+    pub max_speed_mps: f32,
+}
+
+/// Default blast push shared by all presets with gameplay bodies (`engine_destruction::DEFAULT_BLAST_PUSH`).
+pub const DEFAULT_BLAST_PUSH_2D: BlastPush2d = BlastPush2d {
+    fraction: 0.01,
+    radius_m: 3.0,
+    lift: 0.3,
+    max_speed_mps: MAX_BLAST_SPEED_MPS_2D,
+};
+
+impl BlastPush2d {
+    /// Launch speed in `m/s` imparted to a loose section of `mass_kg` at `distance_m` from an
+    /// explosive charge of `amount_j` Joules (`0.0` out of range, massless, or non-finite).
+    #[must_use]
+    pub fn speed_mps(&self, amount_j: f64, distance_m: f64, mass_kg: f64) -> f64 {
+        let radius = f64::from(self.radius_m);
+        let falloff = 1.0 - distance_m / radius;
+        if !(falloff > 0.0 && mass_kg > 0.0 && amount_j > 0.0 && radius > 0.0) {
+            return 0.0;
+        }
+        let energy = f64::from(self.fraction) * amount_j * falloff;
+        let speed = (2.0 * energy / mass_kg).sqrt();
+        if speed.is_finite() {
+            speed.min(f64::from(self.max_speed_mps))
+        } else {
+            0.0
+        }
+    }
+}
+
+/// 2D side-view active-body and analysis budgets for a [`DestructionPreset2d`]
+/// (`engine_destruction::Budgets`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestructionPresetBudgets2d {
+    /// Maximum active authoritative bodies (`None` for `Cover` and `Custom` in 2D).
+    pub active_bodies: Option<u32>,
+    /// Structural analysis work units per fixed tick (`0` for non-structural presets).
+    pub analysis_units_per_tick: u32,
+}
+
+/// Named 2D destruction presets mirroring `engine_destruction::Preset` wire-for-wire (`snake_case`)
+/// without linking `engine_destruction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestructionPreset2d {
+    /// Local cracks, chips, and debris particles only (`0` gameplay bodies).
+    Cosmetic,
+    /// Breakable props/panels (`None` open 2D body cap; non-structural).
+    Cover,
+    /// Load-bearing 2D side-view collapse (`256` active bodies desktop/WebGPU, `128` weak/WebGL2).
+    Structural,
+    /// High-budget chain-reaction collapse (`512` active bodies desktop/WebGPU, `256` weak/WebGL2).
+    FullCollapse,
+    /// Server-authoritative bandwidth-bounded destruction (`64` active bodies desktop, `32` weak/WebGL2).
+    MultiplayerSafe,
+    /// Creator-specified custom numbers (`None` preset override).
+    Custom,
+}
+
+impl DestructionPreset2d {
+    /// Every preset in `engine_destruction::Preset::ALL` order.
+    pub const ALL: [Self; 6] = [
+        Self::Cosmetic,
+        Self::Cover,
+        Self::Structural,
+        Self::FullCollapse,
+        Self::MultiplayerSafe,
+        Self::Custom,
+    ];
+
+    /// Stable `snake_case` scene/MCP wire identifier (`engine_destruction::Preset::as_str`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosmetic => "cosmetic",
+            Self::Cover => "cover",
+            Self::Structural => "structural",
+            Self::FullCollapse => "full_collapse",
+            Self::MultiplayerSafe => "multiplayer_safe",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Whether the preset runs the support-and-stress graph (`!matches!(Cosmetic | Cover)`).
+    #[must_use]
+    pub const fn structural(self) -> bool {
+        !matches!(self, Self::Cosmetic | Self::Cover)
+    }
+
+    /// Active 2D authoritative body cap matching `engine_destruction::Preset::budgets_2d(weak_device).active_bodies`.
+    #[must_use]
+    pub const fn active_bodies_2d(self, weak_device: bool) -> Option<u32> {
+        let desktop = match self {
+            Self::Cosmetic => Some(0),
+            Self::Structural => Some(256),
+            Self::FullCollapse => Some(512),
+            Self::MultiplayerSafe => Some(MULTIPLAYER_SAFE_BODIES_2D),
+            Self::Cover | Self::Custom => None,
+        };
+        match desktop {
+            Some(n) => Some(if weak_device { n / 2 } else { n }),
+            None => None,
+        }
+    }
+
+    /// Full 2D preset budgets matching `engine_destruction::Preset::budgets_2d(weak_device)`.
+    #[must_use]
+    pub const fn budgets_2d(self, weak_device: bool) -> DestructionPresetBudgets2d {
+        let units = if weak_device {
+            WEAK_DEVICE_ANALYSIS_UNITS_PER_TICK_2D
+        } else {
+            DEFAULT_ANALYSIS_UNITS_PER_TICK_2D
+        };
+        DestructionPresetBudgets2d {
+            active_bodies: self.active_bodies_2d(weak_device),
+            analysis_units_per_tick: if self.structural() { units } else { 0 },
+        }
+    }
+
+    /// Explosive blast push (`None` for `Cosmetic`, `Some(DEFAULT_BLAST_PUSH_2D)` otherwise).
+    #[must_use]
+    pub const fn blast_push(self) -> Option<BlastPush2d> {
+        match self {
+            Self::Cosmetic => None,
+            Self::Cover
+            | Self::Structural
+            | Self::FullCollapse
+            | Self::MultiplayerSafe
+            | Self::Custom => Some(DEFAULT_BLAST_PUSH_2D),
+        }
+    }
+}
+
 /// One piece box inside a [`DrawBody2d`], with half-extents and local offset in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DrawBox2d {
@@ -977,15 +1136,25 @@ struct CachedArtTexture2d {
     size: [u32; 2],
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BoundAtlasSubframe2d {
+    slot: TextureSlotHandle,
+    atlas_size: [u32; 2],
+    frame_rect_px: [u32; 4],
+}
+
 /// Digest-keyed GPU texture cache for 2D destructible art in [`Renderer2d`].
 ///
 /// Allocates **zero** GPU resources until an [`Art`] frame or fallback debug box is uploaded,
 /// shares a single [`TextureSlotHandle`] across all structures with identical `Art::digest`,
-/// and drops all GPU textures cleanly via [`Self::drop_all`] when Play ends.
+/// supports zero-copy sub-frame binding into an existing caller-owned sprite sheet/atlas via
+/// [`Self::bind_atlas_subframe`] (matching `engine::destruction2d::DestructionSprites`),
+/// and drops owned GPU textures cleanly via [`Self::drop_all`] when Play ends.
 #[derive(Debug, Default)]
 pub struct DestructionArtCache2d {
     by_digest: BTreeMap<u64, CachedArtTexture2d>,
     structure_digest: BTreeMap<u64, u64>,
+    structure_subframes: BTreeMap<u64, BoundAtlasSubframe2d>,
     fallback_white_slot: Option<TextureSlotHandle>,
 }
 
@@ -996,6 +1165,7 @@ impl DestructionArtCache2d {
         Self {
             by_digest: BTreeMap::new(),
             structure_digest: BTreeMap::new(),
+            structure_subframes: BTreeMap::new(),
             fallback_white_slot: None,
         }
     }
@@ -1034,16 +1204,91 @@ impl DestructionArtCache2d {
             self.by_digest.insert(art.digest, created);
             created
         };
+        self.structure_subframes.remove(&structure);
         self.structure_digest.insert(structure, art.digest);
         Ok(entry.slot)
     }
 
-    /// Resolves `(TextureSlotHandle, [width, height])` for `structure` if bound.
+    /// Binds `structure` directly to a sub-rectangle `frame_rect_px` (`[x, y, width, height]`)
+    /// inside an already-uploaded caller-owned atlas or sprite-sheet `slot` of dimensions
+    /// `atlas_size_px` (`[atlas_w, atlas_h]`), matching `engine::destruction2d::DestructionSprites`.
+    ///
+    /// - Uploads **zero** new GPU textures and enables multiple destructibles sharing one atlas
+    ///   slot to coalesce into a single instanced draw call even on WebGL2 (`CompatBatched`).
+    /// - Because `slot` is caller-owned, [`Self::drop_all`] clears the binding without
+    ///   unregistering `slot`.
+    pub fn bind_atlas_subframe(
+        &mut self,
+        structure: u64,
+        slot: TextureSlotHandle,
+        atlas_size_px: [u32; 2],
+        frame_rect_px: [u32; 4],
+    ) -> Result<(), GpuError> {
+        if slot == TextureSlotHandle::invalid() {
+            return Err(GpuError::InvalidDescriptor {
+                field: "bind_atlas_subframe.slot",
+                detail: "atlas TextureSlotHandle is invalid".to_owned(),
+            });
+        }
+        if !(1..=MAX_ART_SIDE).contains(&atlas_size_px[0])
+            || !(1..=MAX_ART_SIDE).contains(&atlas_size_px[1])
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "bind_atlas_subframe.atlas_size_px",
+                detail: format!(
+                    "atlas dimensions {}x{} must be within 1..={MAX_ART_SIDE}",
+                    atlas_size_px[0], atlas_size_px[1]
+                ),
+            });
+        }
+        let [fx, fy, fw, fh] = frame_rect_px;
+        let end_x = fx.checked_add(fw);
+        let end_y = fy.checked_add(fh);
+        if fw == 0
+            || fh == 0
+            || end_x.is_none_or(|ex| ex > atlas_size_px[0])
+            || end_y.is_none_or(|ey| ey > atlas_size_px[1])
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "bind_atlas_subframe.frame_rect_px",
+                detail: format!(
+                    "subframe [{fx}, {fy}, {fw}, {fh}] exceeds {}x{} atlas bounds",
+                    atlas_size_px[0], atlas_size_px[1]
+                ),
+            });
+        }
+        self.structure_digest.remove(&structure);
+        self.structure_subframes.insert(
+            structure,
+            BoundAtlasSubframe2d {
+                slot,
+                atlas_size: atlas_size_px,
+                frame_rect_px,
+            },
+        );
+        Ok(())
+    }
+
+    /// Resolves `(TextureSlotHandle, [frame_width, frame_height])` for `structure` if bound.
     #[must_use]
     pub fn resolve_structure(&self, structure: u64) -> Option<(TextureSlotHandle, [u32; 2])> {
+        let (slot, _, [_, _, fw, fh]) = self.resolve_structure_crop(structure)?;
+        Some((slot, [fw, fh]))
+    }
+
+    /// Resolves `(TextureSlotHandle, [atlas_width, atlas_height], [frame_x, frame_y, frame_w, frame_h])`
+    /// for `structure` whether bound via [`Self::upload_or_bind_art`] or [`Self::bind_atlas_subframe`].
+    #[must_use]
+    pub fn resolve_structure_crop(
+        &self,
+        structure: u64,
+    ) -> Option<(TextureSlotHandle, [u32; 2], [u32; 4])> {
+        if let Some(sub) = self.structure_subframes.get(&structure) {
+            return Some((sub.slot, sub.atlas_size, sub.frame_rect_px));
+        }
         let digest = *self.structure_digest.get(&structure)?;
         let entry = self.by_digest.get(&digest)?;
-        Some((entry.slot, entry.size))
+        Some((entry.slot, entry.size, [0, 0, entry.size[0], entry.size[1]]))
     }
 
     /// Lazily allocates and caches a `1×1` opaque white texture slot for untextured debug-box
@@ -1067,8 +1312,9 @@ impl DestructionArtCache2d {
         Ok(slot)
     }
 
-    /// Unregisters and destroys all cached destructible art textures (and any fallback white slot)
-    /// from `renderer` and `gpu`, returning the number of destroyed GPU textures.
+    /// Unregisters and destroys all cache-owned destructible art textures (and any fallback white
+    /// slot) from `renderer` and `gpu`, clearing any caller-owned [`Self::bind_atlas_subframe`]
+    /// bindings without destroying the caller's shared atlas textures.
     pub fn drop_all(
         &mut self,
         renderer: &mut Renderer2d,
@@ -1076,6 +1322,7 @@ impl DestructionArtCache2d {
     ) -> Result<u32, GpuError> {
         let mut dropped = 0u32;
         self.structure_digest.clear();
+        self.structure_subframes.clear();
         for (_, entry) in std::mem::take(&mut self.by_digest) {
             renderer.unregister_rgba8_texture(gpu, entry.slot)?;
             dropped = dropped.saturating_add(1);
@@ -1229,13 +1476,31 @@ impl DestructionBatch2d {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
-            let Some((slot, [art_w, art_h])) = cache.resolve_structure(q.structure) else {
+            let Some((slot, [atlas_w, atlas_h], [frame_x, frame_y, frame_w, frame_h])) =
+                cache.resolve_structure_crop(q.structure)
+            else {
                 skipped = skipped.saturating_add(1);
                 continue;
             };
-            if q.src[0].saturating_add(q.src[2]) > art_w
-                || q.src[1].saturating_add(q.src[3]) > art_h
+            if q.src[0].checked_add(q.src[2]).is_none_or(|ex| ex > frame_w)
+                || q.src[1].checked_add(q.src[3]).is_none_or(|ey| ey > frame_h)
             {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            let (Some(src_x), Some(src_y)) =
+                (frame_x.checked_add(q.src[0]), frame_y.checked_add(q.src[1]))
+            else {
+                skipped = skipped.saturating_add(1);
+                continue;
+            };
+            let (Some(end_x), Some(end_y)) =
+                (src_x.checked_add(q.src[2]), src_y.checked_add(q.src[3]))
+            else {
+                skipped = skipped.saturating_add(1);
+                continue;
+            };
+            if end_x > atlas_w || end_y > atlas_h {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
@@ -1262,15 +1527,14 @@ impl DestructionBatch2d {
                 }
             }
 
-            // Art dimensions are validated in 1..=MAX_ART_SIDE (4096), exact in f32.
-            #[allow(clippy::cast_precision_loss)]
-            let (inv_w, inv_h) = (1.0 / (art_w as f32), 1.0 / (art_h as f32));
-            #[allow(clippy::cast_precision_loss)]
+            let inv_w = 1.0 / f64::from(atlas_w.max(1));
+            let inv_h = 1.0 / f64::from(atlas_h.max(1));
+            #[allow(clippy::cast_possible_truncation)]
             let uv_rect = [
-                (q.src[0] as f32) * inv_w,
-                (q.src[1] as f32) * inv_h,
-                ((q.src[0] + q.src[2]) as f32) * inv_w,
-                ((q.src[1] + q.src[3]) as f32) * inv_h,
+                (f64::from(src_x) * inv_w) as f32,
+                (f64::from(src_y) * inv_h) as f32,
+                (f64::from(end_x) * inv_w) as f32,
+                (f64::from(end_y) * inv_h) as f32,
             ];
             let tint = [
                 f32::from(q.tint[0]) / 255.0,

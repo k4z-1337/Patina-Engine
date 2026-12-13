@@ -214,7 +214,26 @@ pub struct UploadedPsdLayer2d {
     pub blend_mode: PsdBlendMode,
 }
 
+impl PsdLayer2d {
+    /// Whether this layer's dimensions exceed the universal WebGL2 `2048` texture-side guarantee.
+    #[must_use]
+    pub const fn exceeds_webgl2_texture_side(&self) -> bool {
+        crate::atlas::exceeds_webgl2_texture_side(self.width, self.height)
+    }
+}
+
 impl PsdDocument2d {
+    /// Whether the PSD canvas or any visible non-empty layer exceeds the universal WebGL2 `2048`
+    /// texture-side guarantee.
+    #[must_use]
+    pub fn exceeds_webgl2_texture_side(&self) -> bool {
+        crate::atlas::exceeds_webgl2_texture_side(self.width, self.height)
+            || self
+                .layers
+                .iter()
+                .any(|l| l.visible && l.exceeds_webgl2_texture_side())
+    }
+
     /// Uploads all visible non-empty layers into `renderer` and returns ready-to-draw layer handles.
     pub fn upload_visible_layers(
         &self,

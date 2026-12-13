@@ -6516,3 +6516,205 @@ fn live_2d_cosmetic_destruction_fx_zero_cost_100km_invariance_and_reset() {
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D destruction atlas subframe & preset proof"
+)]
+fn live_2d_destruction_atlas_subframe_binding_presets_and_pdj1_wire_parity() {
+    use engine_gpu_2d::{
+        ArtQuad, AtlasSpriteInput, DEFAULT_BLAST_PUSH_2D, DestructionArtCache2d,
+        DestructionBatch2d, DestructionPreset2d, MAX_BLAST_SPEED_MPS_2D,
+        pack_sprite_atlas_webgl2_first,
+    };
+
+    // 1. Verify 2D preset wire names, active-body caps, and blast push parity with origin/main.
+    for p in DestructionPreset2d::ALL {
+        let val = serde_json::to_value(p).unwrap();
+        assert_eq!(val, p.as_str());
+        let rt: DestructionPreset2d = serde_json::from_value(val).unwrap();
+        assert_eq!(rt, p);
+    }
+    assert_eq!(
+        DestructionPreset2d::Cosmetic
+            .budgets_2d(false)
+            .active_bodies,
+        Some(0)
+    );
+    assert_eq!(
+        DestructionPreset2d::Cover.budgets_2d(false).active_bodies,
+        None
+    );
+    assert_eq!(
+        DestructionPreset2d::Structural
+            .budgets_2d(false)
+            .active_bodies,
+        Some(256)
+    );
+    assert_eq!(
+        DestructionPreset2d::Structural
+            .budgets_2d(true)
+            .active_bodies,
+        Some(128)
+    );
+    assert_eq!(
+        DestructionPreset2d::FullCollapse
+            .budgets_2d(false)
+            .active_bodies,
+        Some(512)
+    );
+    assert_eq!(
+        DestructionPreset2d::MultiplayerSafe
+            .budgets_2d(true)
+            .active_bodies,
+        Some(32)
+    );
+    assert_eq!(
+        DEFAULT_BLAST_PUSH_2D.speed_mps(1.0e30, 0.0, 45.0),
+        f64::from(MAX_BLAST_SPEED_MPS_2D)
+    );
+
+    // 2. Pack two destructible sprite frames into ONE WebGL2-safe shared atlas (`<= 2048`) and bind
+    //    both structures directly via `DestructionArtCache2d::bind_atlas_subframe` (zero extra uploads!).
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 96,
+            height: 64,
+            force_table_mode: Some(ResourceTableMode::CompatBatched),
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let crimson_rgba = [228u8, 36, 44, 255].repeat(16 * 16);
+    let emerald_rgba = [32u8, 214, 88, 255].repeat(16 * 16);
+    let packed = pack_sprite_atlas_webgl2_first(
+        &[
+            AtlasSpriteInput {
+                name: "crimson_crate",
+                width: 16,
+                height: 16,
+                rgba8: &crimson_rgba,
+            },
+            AtlasSpriteInput {
+                name: "emerald_barrel",
+                width: 16,
+                height: 16,
+                rgba8: &emerald_rgba,
+            },
+        ],
+        2,
+        true,
+        true,
+    )
+    .unwrap();
+    assert!(!packed.exceeds_webgl2_texture_side());
+    let sheet = packed
+        .upload_as_sprite_sheet(&mut renderer, &mut gpu, "shared_destruct_atlas")
+        .unwrap();
+    let r0 = packed.rect_by_name("crimson_crate").unwrap();
+    let r1 = packed.rect_by_name("emerald_barrel").unwrap();
+
+    let mut art_cache = DestructionArtCache2d::new();
+    // Out-of-bounds subframe must fail cleanly with InvalidDescriptor.
+    assert!(
+        art_cache
+            .bind_atlas_subframe(
+                999,
+                sheet.texture,
+                [packed.width, packed.height],
+                [packed.width, 0, 8, 8],
+            )
+            .is_err()
+    );
+    art_cache
+        .bind_atlas_subframe(
+            1001,
+            sheet.texture,
+            [packed.width, packed.height],
+            [r0.x, r0.y, r0.w, r0.h],
+        )
+        .unwrap();
+    art_cache
+        .bind_atlas_subframe(
+            2002,
+            sheet.texture,
+            [packed.width, packed.height],
+            [r1.x, r1.y, r1.w, r1.h],
+        )
+        .unwrap();
+    assert_eq!(art_cache.uploaded_texture_count(), 0);
+
+    let quads = [
+        ArtQuad {
+            structure: 1001,
+            piece: 0,
+            centre: [24.0, 32.0],
+            half: [8.0, 8.0],
+            rotation: 0.0,
+            src: [0, 0, 16, 16],
+            tint: [255, 255, 255, 255],
+        },
+        ArtQuad {
+            structure: 2002,
+            piece: 0,
+            centre: [72.0, 32.0],
+            half: [8.0, 8.0],
+            rotation: 0.0,
+            src: [0, 0, 16, 16],
+            tint: [255, 255, 255, 255],
+        },
+    ];
+    let mut batch = DestructionBatch2d::new(4);
+    batch.set_enabled(true);
+    let rep = batch.prepare_art_quads(&art_cache, &quads);
+    assert_eq!(rep.emitted_sprites, 2);
+    assert_eq!(
+        rep.distinct_textures, 1,
+        "two structures bound to subframes of one shared atlas must use 1 distinct texture slot"
+    );
+
+    let cam = Camera2d {
+        center: [48.0, 32.0],
+        viewport_px: [96, 64],
+        ..Camera2d::default()
+    };
+    let (out_tex, stats) = renderer
+        .render(&mut gpu, &cam, batch.sprites(), None)
+        .unwrap();
+    assert_eq!(
+        stats.sprite_draw_calls, 1,
+        "even on CompatBatched, shared-atlas subframes coalesce into 1 draw call"
+    );
+    let rgba = gpu.readback_rgba8(out_tex).unwrap();
+    let px_at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 96 + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    let left_px = px_at(24, 32);
+    let right_px = px_at(72, 32);
+    assert!(
+        left_px[0] > 200 && left_px[1] < 70 && left_px[2] < 70,
+        "expected crimson pixel at structure 1001, got {left_px:?}"
+    );
+    assert!(
+        right_px[1] > 190 && right_px[0] < 60 && right_px[2] < 115,
+        "expected emerald pixel at structure 2002, got {right_px:?}"
+    );
+
+    // Caller-owned atlas slot MUST NOT be destroyed by `art_cache.drop_all`!
+    let dropped = art_cache.drop_all(&mut renderer, &mut gpu).unwrap();
+    assert_eq!(dropped, 0);
+    renderer
+        .unregister_rgba8_texture(&mut gpu, sheet.texture)
+        .unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}

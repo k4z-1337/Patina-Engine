@@ -45,7 +45,7 @@ pub use device::RawWgpuRefs;
 pub use device::ReloadReport;
 pub use device::{
     ComputePassEncoder, FrameEncoder, GpuDevice, RecoveryReport, RenderPassEncoder, ResourceStats,
-    SurfaceContext, SurfaceFrame, TimestampSubmission,
+    SurfaceContext, SurfaceFrame, TimestampSubmission, validate_expected_backend,
 };
 pub use error::GpuError;
 pub use feature::{

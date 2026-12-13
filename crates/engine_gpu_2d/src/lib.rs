@@ -52,22 +52,27 @@ pub use aseprite::{
 };
 pub use atlas::{
     AtlasError, AtlasPackConfig2d, AtlasSpriteInput, MAX_ATLAS_DIM, MAX_ATLAS_ENTRIES,
-    PackedAtlas2d, pack_sprite_atlas, slice_rgba8_grid,
+    MAX_SIDE_WEBGL2, PackedAtlas2d, exceeds_webgl2_texture_side, pack_sprite_atlas,
+    pack_sprite_atlas_webgl2_first, slice_rgba8_grid,
 };
 pub use camera::{Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d};
 pub use destruction_fx2d::{
     COSMETIC_FX_2D_TICK_SECONDS, CosmeticFxBudget2d, CosmeticFxPool2d, DamageKind2d,
-    EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D, FxEventContext2d, FxIngestReport2d, FxJournalEvent2d,
-    MAX_FX_CUES_2D, MAX_FX_SHARDS_2D, MaterialPreset2d, cosmetic_fx_golden_digest_2d,
+    EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D, FX_JOURNAL_FORMAT_VERSION_2D, FX_JOURNAL_MAGIC_2D,
+    FxEventContext2d, FxIngestReport2d, FxJournalEvent2d, FxJournalWireError2d, MAX_FX_CUES_2D,
+    MAX_FX_JOURNAL_EVENTS_2D, MAX_FX_JOURNAL_ISLAND_PIECES_2D, MAX_FX_SHARDS_2D, MaterialPreset2d,
+    cosmetic_fx_golden_digest_2d, decode_fx_journal_pdj1, encode_fx_journal_pdj1,
 };
 pub use destruction2d::{
-    Art, ArtError2d, ArtFallbackReason2d, ArtQuad, ArtQuadPickHit2d, CollapsePhase2d,
-    DestructionArtCache2d, DestructionBatch2d, DestructionPrepareReport2d, DrawBody2d,
-    DrawBodyPickHit2d, DrawBox2d, MAX_ART_SIDE, PieceKey, PieceSelection2dSettings, PieceState2d,
-    SAG_DRAW_M, art_quads_for_bodies, crop, emit_art_quad_selection_gizmos_2d,
-    emit_draw_body_selection_gizmos_2d, generate_brick_wall_210_fixture,
-    generate_dollhouse_27_fixture, pick_art_quads_2d, pick_draw_bodies_2d, pick_top_art_quad_2d,
-    pick_top_draw_body_2d, rasterize, stress_tint,
+    Art, ArtError2d, ArtFallbackReason2d, ArtQuad, ArtQuadPickHit2d, BlastPush2d, CollapsePhase2d,
+    DEFAULT_ANALYSIS_UNITS_PER_TICK_2D, DEFAULT_BLAST_PUSH_2D, DestructionArtCache2d,
+    DestructionBatch2d, DestructionPrepareReport2d, DestructionPreset2d,
+    DestructionPresetBudgets2d, DrawBody2d, DrawBodyPickHit2d, DrawBox2d, MAX_ART_SIDE,
+    MAX_BLAST_SPEED_MPS_2D, MULTIPLAYER_SAFE_BODIES_2D, PieceKey, PieceSelection2dSettings,
+    PieceState2d, SAG_DRAW_M, WEAK_DEVICE_ANALYSIS_UNITS_PER_TICK_2D, art_quads_for_bodies, crop,
+    emit_art_quad_selection_gizmos_2d, emit_draw_body_selection_gizmos_2d,
+    generate_brick_wall_210_fixture, generate_dollhouse_27_fixture, pick_art_quads_2d,
+    pick_draw_bodies_2d, pick_top_art_quad_2d, pick_top_draw_body_2d, rasterize, stress_tint,
 };
 pub use distortion::{
     DISTORTION_2D_WGSL, Distortion2d, DistortionShape2d, GpuDistortion2d, MAX_DISTORTIONS_2D,

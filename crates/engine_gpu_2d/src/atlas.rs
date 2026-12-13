@@ -14,10 +14,19 @@ use serde::{Deserialize, Serialize};
 use crate::anim::{FrameRect2d, SpriteSheet2d};
 use crate::renderer::Renderer2d;
 
-/// Maximum atlas width/height supported by [`pack_sprite_atlas`] (`4096` px).
+/// Maximum atlas width/height supported by [`pack_sprite_atlas`] (`4096` px: desktop & WebGPU budget).
 pub const MAX_ATLAS_DIM: u32 = 4096;
+/// Texture side guaranteed on every WebGL2 fallback device (`2048` px, matching `engine_sprite_import::MAX_SIDE_WEBGL2`).
+pub const MAX_SIDE_WEBGL2: u32 = 2048;
 /// Maximum number of sprites packed into a single atlas (`4096`).
 pub const MAX_ATLAS_ENTRIES: u32 = 4096;
+
+/// Returns `true` when a `width × height` texture exceeds the `2048` side guaranteed on every
+/// WebGL2 fallback device (`engine_sprite_import::exceeds_webgl2_texture_side`).
+#[must_use]
+pub const fn exceeds_webgl2_texture_side(width: u32, height: u32) -> bool {
+    width > MAX_SIDE_WEBGL2 || height > MAX_SIDE_WEBGL2
+}
 
 /// Structured error returned by [`pack_sprite_atlas`] and [`slice_rgba8_grid`].
 #[non_exhaustive]
@@ -157,6 +166,12 @@ pub struct PackedAtlas2d {
 }
 
 impl PackedAtlas2d {
+    /// Whether this packed atlas exceeds the universal WebGL2 `2048` texture-side guarantee.
+    #[must_use]
+    pub const fn exceeds_webgl2_texture_side(&self) -> bool {
+        exceeds_webgl2_texture_side(self.width, self.height)
+    }
+
     /// Looks up a packed rectangle by sprite name.
     #[must_use]
     pub fn rect_by_name(&self, name: &str) -> Option<FrameRect2d> {
@@ -233,7 +248,11 @@ pub fn pack_sprite_atlas(
     let pad = config.padding_px.min(16);
 
     for inp in inputs {
-        if inp.width == 0 || inp.height == 0 || inp.width > max_w || inp.height > max_h {
+        if inp.width == 0
+            || inp.height == 0
+            || inp.width > MAX_ATLAS_DIM
+            || inp.height > MAX_ATLAS_DIM
+        {
             return Err(AtlasError::InvalidDimensions {
                 name: inp.name.to_owned(),
                 width: inp.width,
@@ -496,6 +515,38 @@ pub fn slice_rgba8_grid(
     Ok(out)
 }
 
+/// Packs `inputs` preferring the universal WebGL2 `2048 × 2048` cap ([`MAX_SIDE_WEBGL2`]) first,
+/// widening to the desktop/WebGPU `4096 × 4096` cap ([`MAX_ATLAS_DIM`]) only when required
+/// (matching `engine_sprite_import` tiering; callers can inspect [`PackedAtlas2d::exceeds_webgl2_texture_side`]).
+pub fn pack_sprite_atlas_webgl2_first(
+    inputs: &[AtlasSpriteInput<'_>],
+    padding_px: u32,
+    extrude_edges: bool,
+    power_of_two: bool,
+) -> Result<PackedAtlas2d, AtlasError> {
+    let webgl2_cfg = AtlasPackConfig2d {
+        max_width: MAX_SIDE_WEBGL2,
+        max_height: MAX_SIDE_WEBGL2,
+        padding_px,
+        extrude_edges,
+        power_of_two,
+    };
+    match pack_sprite_atlas(inputs, &webgl2_cfg) {
+        Ok(atlas) => Ok(atlas),
+        Err(AtlasError::DoesNotFit { .. }) => pack_sprite_atlas(
+            inputs,
+            &AtlasPackConfig2d {
+                max_width: MAX_ATLAS_DIM,
+                max_height: MAX_ATLAS_DIM,
+                padding_px,
+                extrude_edges,
+                power_of_two,
+            },
+        ),
+        Err(other) => Err(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +633,29 @@ mod tests {
         assert_eq!((frames[0].0, frames[0].1), (4, 4));
         assert_eq!(&frames[0].2[0..4], &[240, 30, 20, 255]);
         assert_eq!(&frames[1].2[0..4], &[20, 220, 240, 255]);
+    }
+
+    #[test]
+    fn webgl2_first_atlas_tiering_stays_within_2048_unless_4096_is_required() {
+        let small_px = vec![200u8; 32 * 32 * 4];
+        let small = [AtlasSpriteInput {
+            name: "s0",
+            width: 32,
+            height: 32,
+            rgba8: &small_px,
+        }];
+        let packed_small = pack_sprite_atlas_webgl2_first(&small, 1, true, true).unwrap();
+        assert!(!packed_small.exceeds_webgl2_texture_side());
+
+        let wide_px = vec![180u8; 2200 * 4 * 4];
+        let wide = [AtlasSpriteInput {
+            name: "wide_banner",
+            width: 2200,
+            height: 4,
+            rgba8: &wide_px,
+        }];
+        let packed_wide = pack_sprite_atlas_webgl2_first(&wide, 1, false, true).unwrap();
+        assert_eq!(packed_wide.width, 4096);
+        assert!(packed_wide.exceeds_webgl2_texture_side());
     }
 }

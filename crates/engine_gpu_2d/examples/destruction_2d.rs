@@ -6,10 +6,11 @@ use std::io::Write;
 
 use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, TextureHandle};
 use engine_gpu_2d::{
-    Camera2d, CollapsePhase2d, CosmeticFxPool2d, DestructionArtCache2d, DestructionBatch2d,
-    EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D, FrameStats2d, Layer2d, Renderer2d, Renderer2dConfig,
-    Sprite2d, cosmetic_fx_golden_digest_2d, generate_brick_wall_210_fixture,
-    generate_dollhouse_27_fixture, rasterize,
+    Camera2d, CollapsePhase2d, CosmeticFxPool2d, DamageKind2d, DestructionArtCache2d,
+    DestructionBatch2d, DestructionPreset2d, EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D, FrameStats2d,
+    FxJournalEvent2d, Layer2d, Renderer2d, Renderer2dConfig, Sprite2d,
+    cosmetic_fx_golden_digest_2d, decode_fx_journal_pdj1, encode_fx_journal_pdj1,
+    generate_brick_wall_210_fixture, generate_dollhouse_27_fixture, rasterize,
 };
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -130,7 +131,42 @@ fn run_proof(
         && gpu.resource_stats() == base_res;
     let fx_disabled_zero_bytes = CosmeticFxPool2d::default().reserved_bytes() == 0;
     let fx_digest_u64 = cosmetic_fx_golden_digest_2d();
-    let fx_golden_exact = fx_digest_u64 == EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D;
+    let pdj1_sample = vec![
+        FxJournalEvent2d::Damage {
+            tick: 7,
+            structure: 0x0102_0304_0506_0708,
+            piece: 3,
+            kind: DamageKind2d::Explosive,
+            amount: 120.0,
+            position: [1.5, 2.0, -0.5],
+            direction: [0.0, 0.0, -1.0],
+            source: 99,
+        },
+        FxJournalEvent2d::BondBroken {
+            tick: 8,
+            structure: 0x0102_0304_0506_0708,
+            bond: 11,
+        },
+        FxJournalEvent2d::Detached {
+            tick: 9,
+            structure: 0x0102_0304_0506_0708,
+            island: vec![4, 5],
+        },
+        FxJournalEvent2d::Reset {
+            tick: 10,
+            structure: 0x0102_0304_0506_0708,
+        },
+    ];
+    let pdj1_ok = encode_fx_journal_pdj1(&pdj1_sample).is_ok_and(|bytes| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        bytes.len() == 135
+            && h == 0xa010_aa04_0067_0fa9
+            && decode_fx_journal_pdj1(&bytes).as_ref() == Ok(&pdj1_sample)
+    }) && DestructionPreset2d::MultiplayerSafe.as_str() == "multiplayer_safe";
+    let fx_golden_exact = fx_digest_u64 == EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D && pdj1_ok;
     let fx_digest = format!("{fx_digest_u64:016x}");
 
     // 2. Verify standing 210-brick wall ArtQuads reconstruct source Art pixel-for-pixel on 32/64-bit
