@@ -1131,6 +1131,17 @@ impl Default for StudioState {
     }
 }
 
+/// What the Inspector's behavior card shows of an entity's script ([`StudioState::behavior_card`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BehaviorCard {
+    /// The behavior's asset as the scene names it: shown, and opened by Edit script.
+    pub asset: String,
+    /// Errors in Studio's copy of that script (the badge); 0 when Studio holds none.
+    pub errors: usize,
+    /// The `param`s its compiled copy exposes: stable id, authored name and default.
+    pub params: Vec<(String, String, ScriptValue)>,
+}
+
 /// Where Files' "Make an editable copy in Scripts" puts the project's editable copy of the
 /// installed dialogue kit ([`StudioState::make_editable_library_copy`]).
 pub const EDITABLE_LIBRARY_COPY: &str = "behaviors/dialogue_kit_local.pscript";
@@ -5364,6 +5375,38 @@ end
         self.material_drafts.discard_unsaved();
         self.sprite_drafts.discard_unsaved();
         self.animator_drafts.discard_unsaved();
+    }
+
+    /// What the Inspector's behavior card shows for `behavior` (an entity's resolved
+    /// `patina.behavior`): its asset as written, and the error count and exposed `param`s of
+    /// Studio's copy of that script, held under the `/` path the Inspector opens it by
+    /// ([`Self::open_script_for_entity`]), so an asset separated by backslashes is judged as the
+    /// script it opens. Looks up only; loads and writes nothing.
+    pub fn behavior_card(&self, behavior: &Value) -> BehaviorCard {
+        let asset = behavior
+            .get("asset")
+            .and_then(Value::as_str)
+            .unwrap_or("behaviors/guide.pscript")
+            .to_owned();
+        let doc = self.scripts.documents.get(&asset.replace('\\', "/"));
+        let errors = doc.map_or(0, |d| d.error_count());
+        let params = doc
+            .and_then(|d| d.compile.artifact.as_ref())
+            .map(|art| {
+                art.params
+                    .values()
+                    .map(|pf| {
+                        let (id, name) = (pf.stable_id.clone(), pf.authored_name.clone());
+                        (id, name, pf.default_value.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        BehaviorCard {
+            asset,
+            errors,
+            params,
+        }
     }
 
     /// Checks whether a specific project-relative path has unsaved edits.

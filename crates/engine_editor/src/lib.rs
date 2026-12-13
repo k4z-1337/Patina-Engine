@@ -69,7 +69,7 @@ pub use script_workspace::{
     SetEntityBehaviorCommand, WorkspaceSurface,
 };
 pub use state::{
-    BottomTab, CommandAction, EDITABLE_LIBRARY_COPY, EditorPlugin, GridProjection,
+    BehaviorCard, BottomTab, CommandAction, EDITABLE_LIBRARY_COPY, EditorPlugin, GridProjection,
     PendingDestructiveAction, RecentProjectEntry, SimpleTab, StudioModal, StudioState, StudioTheme,
     StudioTool, UiMode, ViewportCamera,
 };

@@ -11,7 +11,8 @@
 //! with the file's own text. Files' "Make an editable copy in Scripts" does the same for its
 //! copy's path, and opens a copy Studio holds as held. A refused "Open beside Map" leaves the
 //! layout as it was. The Inspector opens a backslash-separated path as the script its `/` path
-//! names, and a script fixed outside Studio with the file's own text.
+//! names, and a script fixed outside Studio with the file's own text; its behavior card judges
+//! a backslash-separated asset as that script.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1724,6 +1725,113 @@ fn the_inspector_opens_a_backslash_path_as_its_script() {
         assert_eq!(run(BACKSLASH), slash, "{case}: as the `/` path ends");
         assert!(!slash.5, "{case}");
         assert!(slash.4 <= 1, "{case}: at most one Script tab");
+    }
+}
+
+/// The Inspector's behavior card judges the script the Inspector opens: an asset separated by
+/// backslashes shows the error badge and exposed `param`s of Studio's copy under its `/` path,
+/// as the `/` spelling does. It used to look the asset up as written and show "Ready" and no
+/// parameters. Each neighbour ends as the `/` spelling does: a valid script with parameters and
+/// one without, a script with errors (with and without parameters), a held copy with unsaved
+/// edits, a script with no file, one Studio could not load, and empty and outside paths. The
+/// card shows the asset as written; the lookup loads, selects and writes nothing, and Problems
+/// stay equal to MCP's. MCP has no behavior-card verb.
+#[test]
+fn the_behavior_card_judges_a_backslash_asset_as_the_script_it_opens() {
+    use engine_script::ScriptValue;
+    const PARAMS: &str = "object Guide\n  param greeting: Text = \"Welcome!\"\n  param visits: Int = 0\n\n  on interact(player)\n    say greeting to player\n  end\nend\n";
+    const PARAMS_ERR: &str = "object Guide\n  param greeting: Text = \"Welcome!\"\n\n  on interact(player)\n    say nobody to player\n  end\nend\n";
+    let entity = SceneEntityId(2);
+    let card = |case: &str, asset: &str| {
+        let (_q, root) = with_prefabs();
+        let scene = std::fs::read_to_string(root.join(MAIN)).unwrap();
+        let named = serde_json::to_string(asset).unwrap();
+        std::fs::write(
+            root.join(MAIN),
+            scene.replace(&format!("\"{GUIDE}\""), &named),
+        )
+        .unwrap();
+        match case {
+            "parameters" | "unsaved edits" => std::fs::write(root.join(GUIDE), PARAMS).unwrap(),
+            "errors" => std::fs::write(root.join(GUIDE), BROKEN).unwrap(),
+            "errors and parameters" => std::fs::write(root.join(GUIDE), PARAMS_ERR).unwrap(),
+            "no file" => std::fs::remove_file(root.join(GUIDE)).unwrap(),
+            "cannot load" => std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap(),
+            _ => {}
+        }
+        let mut s = studio(&root);
+        if case == "unsaved edits" {
+            hold(
+                &mut s,
+                &PARAMS.replace("visits: Int = 0", "visits: Int = 3"),
+            );
+        }
+        let behavior = s.doc.entities[&entity].components["patina.behavior"].clone();
+        assert_eq!(
+            behavior["asset"],
+            json!(asset),
+            "{case}: the scene's spelling"
+        );
+        let (selected, problems, before) = (s.selected_entity, studio_problems(&s), files(&root));
+        let docs: Vec<String> = s.scripts.documents.keys().cloned().collect();
+        let card = s.behavior_card(&behavior);
+        assert_eq!(card.asset, asset, "{case}: shown as written");
+        assert_eq!(files(&root), before, "{case} ({asset}): nothing written");
+        assert_eq!(
+            s.scripts.documents.keys().cloned().collect::<Vec<_>>(),
+            docs
+        );
+        assert_eq!(
+            (s.selected_entity, studio_problems(&s)),
+            (selected, problems.clone())
+        );
+        let mut c = open(&root, true);
+        assert_eq!(problems, mcp_problems(&mut c), "{case} ({asset})");
+        let held = s.scripts.documents.get(GUIDE).map(|d| d.error_count());
+        (card.errors, card.params, held)
+    };
+    let text = |v: &str| ScriptValue::Text(v.to_owned());
+    for (case, asset) in [
+        ("parameters", "behaviors\\guide.pscript"),
+        ("errors", "behaviors\\guide.pscript"),
+        ("errors and parameters", "behaviors\\guide.pscript"),
+        ("unsaved edits", "behaviors\\guide.pscript"),
+        ("no parameters", "behaviors\\guide.pscript"),
+        ("no file", "behaviors\\guide.pscript"),
+        ("cannot load", "behaviors\\guide.pscript"),
+        ("empty", ""),
+        ("outside", "..\\guide.pscript"),
+    ] {
+        let slash = card(case, &asset.replace('\\', "/"));
+        let backslash = card(case, asset);
+        assert_eq!(backslash, slash, "{case}: as the `/` spelling");
+        let (errors, params, held) = slash;
+        let names: Vec<&str> = params.iter().map(|p| p.1.as_str()).collect();
+        match case {
+            "parameters" => {
+                assert_eq!((errors, held), (0, Some(0)));
+                let defaults: Vec<&ScriptValue> = params.iter().map(|p| &p.2).collect();
+                assert_eq!(names, ["greeting", "visits"]);
+                assert_eq!(defaults, [&text("Welcome!"), &ScriptValue::Int(0)]);
+            }
+            "unsaved edits" => {
+                assert_eq!(names, ["greeting", "visits"]);
+                assert_eq!(params[1].2, ScriptValue::Int(3), "the held copy's default");
+            }
+            "errors" | "errors and parameters" => {
+                assert!(errors > 0, "{case}: the badge counts errors");
+                assert_eq!(Some(errors), held, "{case}: Studio's copy");
+            }
+            "no parameters" => assert_eq!((errors, names.len(), held), (0, 0, Some(0))),
+            "no file" | "cannot load" | "empty" | "outside" => {
+                assert_eq!(
+                    (errors, names.len()),
+                    (0, 0),
+                    "{case}: Ready, no parameters"
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 }
 

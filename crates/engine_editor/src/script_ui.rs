@@ -110,15 +110,7 @@ pub fn draw_inspector_behavior_section(
                 );
 
                 if let Some(beh_val) = resolved.get("patina.behavior") {
-                    let asset_path = beh_val
-                        .get("asset")
-                        .and_then(Value::as_str)
-                        .unwrap_or("behaviors/guide.pscript");
-                    let err_cnt = studio
-                        .scripts
-                        .documents
-                        .get(asset_path)
-                        .map_or(0, |d| d.error_count());
+                    let err_cnt = studio.behavior_card(beh_val).errors;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (badge_col, badge_txt) = if err_cnt > 0 {
                             (p.error, format!("{err_cnt} error"))
@@ -136,11 +128,8 @@ pub fn draw_inspector_behavior_section(
             });
 
             if let Some(beh_val) = resolved.get("patina.behavior") {
-                let asset_path = beh_val
-                    .get("asset")
-                    .and_then(Value::as_str)
-                    .unwrap_or("behaviors/guide.pscript")
-                    .to_owned();
+                let card = studio.behavior_card(beh_val);
+                let asset_path = card.asset;
 
                 ui.add_space(4.0);
                 ui.label(
@@ -159,24 +148,11 @@ pub fn draw_inspector_behavior_section(
                 );
 
                 // Exposed script `param` overrides if any are declared on the compiled script!
-                let exposed_params: Vec<(String, String, String)> = studio
-                    .scripts
-                    .documents
-                    .get(&asset_path)
-                    .and_then(|d| d.compile.artifact.as_ref())
-                    .map(|art| {
-                        art.params
-                            .values()
-                            .map(|pf| {
-                                (
-                                    pf.stable_id.clone(),
-                                    pf.authored_name.clone(),
-                                    script_val_display(&pf.default_value),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let exposed_params: Vec<(String, String, String)> = card
+                    .params
+                    .into_iter()
+                    .map(|(sid, name, default)| (sid, name, script_val_display(&default)))
+                    .collect();
 
                 if !exposed_params.is_empty() {
                     ui.add_space(4.0);
