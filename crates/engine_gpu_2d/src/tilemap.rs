@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::camera::Camera2d;
 use crate::lighting::ShadowSegment2d;
-use crate::renderer::Sprite2d;
+use crate::renderer::{IndexTextureHandle2d, IndexedSprite2d, PaletteTextureHandle2d, Sprite2d};
 use crate::sort_key::Layer2d;
 
 /// Hardened policy cap on tilemap chunk width or height (`1024` cells per axis).
@@ -231,6 +231,82 @@ impl AnimatedTileRule2d {
             phase -= d;
         }
         self.frames[0].0
+    }
+}
+
+/// Whole fixed simulation ticks per animation/palette step for `fps` at `fixed_hz`
+/// (`engine_tilemap::anim::whole_ticks_per_frame` parity, hardened against non-finite / `<= 0` inputs).
+#[must_use]
+pub fn whole_ticks_per_frame_2d(fps: f32, fixed_hz: f32) -> u32 {
+    let hz = if fixed_hz.is_finite() && fixed_hz > 0.0 {
+        f64::from(fixed_hz)
+    } else {
+        60.0
+    };
+    if !(fps.is_finite() && fps > 0.0) {
+        return 1;
+    }
+    let raw = (hz / f64::from(fps) + 1e-4).round();
+    if !raw.is_finite() || raw <= 1.0 {
+        1
+    } else if raw >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            raw as u32
+        }
+    }
+}
+
+/// Deterministic `u64` fixed-tick palette-strip row cycler for indexed tile layers and sprites
+/// (`engine_tilemap::TilePaletteCycle` parity).
+///
+/// Cycles rows `first_row .. first_row + row_count` of a [`crate::PaletteStrip2d`] on whole fixed
+/// ticks. Because `palette_row` is an instanced per-quad attribute on [`IndexedSprite2d`], cycling
+/// requires **zero texture re-uploads** and coalesces into a single instanced draw call.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TilePaletteCycle2d {
+    /// First row shown (and the row held when `animate_palettes == false` / `reduced_motion`).
+    pub first_row: u32,
+    /// Number of consecutive palette rows in the cycle.
+    pub row_count: u32,
+    /// Palette rows advanced per second (`<= 0.0` or non-finite freezes at `first_row`).
+    pub fps: f32,
+}
+
+impl TilePaletteCycle2d {
+    /// Creates a deterministic fixed-tick palette row cycle.
+    #[must_use]
+    pub const fn new(first_row: u32, row_count: u32, fps: f32) -> Self {
+        Self {
+            first_row,
+            row_count,
+            fps,
+        }
+    }
+
+    /// Active palette row at deterministic `u64` simulation `tick` (`first_row` when `fps <= 0`,
+    /// non-finite `fps`, or `row_count < 2`).
+    #[must_use]
+    pub fn row_at(&self, tick: u64, fixed_hz: f32) -> u32 {
+        if !(self.fps.is_finite() && self.fps > 0.0) || self.row_count < 2 {
+            return self.first_row;
+        }
+        let per_row = u64::from(whole_ticks_per_frame_2d(self.fps, fixed_hz));
+        let offset = u32::try_from((tick / per_row) % u64::from(self.row_count)).unwrap_or(0);
+        self.first_row.saturating_add(offset)
+    }
+
+    /// Resolves the active palette row honoring global motion freeze (`animate_palettes == false`
+    /// holds [`Self::first_row`], matching `ActiveLook::palette_cycle` / `reduced_motion`).
+    #[must_use]
+    pub fn resolve_row(&self, tick: u64, fixed_hz: f32, animate_palettes: bool) -> u32 {
+        if animate_palettes {
+            self.row_at(tick, fixed_hz)
+        } else {
+            self.first_row
+        }
     }
 }
 
@@ -763,6 +839,138 @@ impl TilemapChunk2d {
                 sp.flip_x = (raw & TILE_FLIP_X) != 0;
                 sp.flip_y = (raw & TILE_FLIP_Y) != 0;
                 sp.normal_texture = self.normal_texture;
+                sp.layer = self.layer;
+                sp.blend = self.blend;
+                sp.sort_y = py + th;
+                sp.stable_id = (u64::from(row) << 32) | u64::from(col);
+                out.push(sp);
+                emitted = emitted.saturating_add(1);
+            }
+        }
+        emitted
+    }
+
+    /// Emits frustum-culled orthogonal GPU-indexed [`IndexedSprite2d`] tiles with optional
+    /// deterministic `u64` [`TilePaletteCycle2d`] palette-row stepping (`zero` texture uploads,
+    /// single instanced draw batch across multiple cycled chunks sharing `(index_texture, palette)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_visible_indexed_sprites_cycled(
+        &self,
+        camera: &Camera2d,
+        index_texture: IndexTextureHandle2d,
+        palette: PaletteTextureHandle2d,
+        cycle: Option<TilePaletteCycle2d>,
+        default_palette_row: u16,
+        anim_rules: &[AnimatedTileRule2d],
+        tick: u64,
+        fixed_hz: f32,
+        animate_palettes: bool,
+        out: &mut Vec<IndexedSprite2d>,
+    ) -> u32 {
+        self.emit_visible_indexed_sprites_projected(
+            TileProjection2d::Orthogonal,
+            camera,
+            index_texture,
+            palette,
+            cycle,
+            default_palette_row,
+            anim_rules,
+            tick,
+            fixed_hz,
+            animate_palettes,
+            out,
+        )
+    }
+
+    /// Emits frustum-culled GPU-indexed [`IndexedSprite2d`] tiles under `projection` with optional
+    /// deterministic `u64` [`TilePaletteCycle2d`] and [`AnimatedTileRule2d`] evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_visible_indexed_sprites_projected(
+        &self,
+        projection: TileProjection2d,
+        camera: &Camera2d,
+        index_texture: IndexTextureHandle2d,
+        palette: PaletteTextureHandle2d,
+        cycle: Option<TilePaletteCycle2d>,
+        default_palette_row: u16,
+        anim_rules: &[AnimatedTileRule2d],
+        tick: u64,
+        fixed_hz: f32,
+        animate_palettes: bool,
+        out: &mut Vec<IndexedSprite2d>,
+    ) -> u32 {
+        if self.cols == 0 || self.rows == 0 {
+            return 0;
+        }
+        let resolved = camera.resolve();
+        let view_min_x = resolved.origin[0];
+        let view_min_y = resolved.origin[1];
+        #[allow(clippy::cast_precision_loss)]
+        let view_max_x = view_min_x + (camera.viewport_px[0].max(1) as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let view_max_y = view_min_y + (camera.viewport_px[1].max(1) as f32);
+
+        let (c0, c1, r0, r1) = if matches!(projection, TileProjection2d::Orthogonal) {
+            let Some(bounds) = self.visible_cell_bounds(camera) else {
+                return 0;
+            };
+            bounds
+        } else {
+            (0, self.cols, 0, self.rows)
+        };
+
+        let resolved_row = cycle.map_or(default_palette_row, |c| {
+            let r = c.resolve_row(tick, fixed_hz, animate_palettes);
+            u16::try_from(r.min(u32::from(u16::MAX))).unwrap_or(u16::MAX)
+        });
+
+        let tw = self.tile_size_px[0];
+        let th = self.tile_size_px[1];
+        let ts_cols = self.tileset_cols.max(1);
+        let ts_rows = self.tileset_rows.max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_atlas_w = 1.0 / (ts_cols as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_atlas_h = 1.0 / (ts_rows as f32);
+        let mut emitted = 0u32;
+
+        for row in r0..r1 {
+            for col in c0..c1 {
+                let raw = self.get_tile(col, row);
+                let base_id = raw & TILE_ID_MASK;
+                if base_id == 0 {
+                    continue;
+                }
+                let [px, py] = self.cell_to_world_px(col, row, projection);
+                if px + tw <= view_min_x
+                    || px >= view_max_x
+                    || py + th <= view_min_y
+                    || py >= view_max_y
+                {
+                    continue;
+                }
+                let resolved_id = anim_rules
+                    .iter()
+                    .find(|r| r.base_tile_id == base_id)
+                    .map_or(base_id, |r| r.resolve_tile_id(tick));
+                if resolved_id == 0 {
+                    continue;
+                }
+                let zero_idx = u32::from(resolved_id - 1);
+                let atlas_col = zero_idx % ts_cols;
+                let atlas_row = (zero_idx / ts_cols) % ts_rows;
+                #[allow(clippy::cast_precision_loss)]
+                let u0 = (atlas_col as f32) * inv_atlas_w;
+                #[allow(clippy::cast_precision_loss)]
+                let v0 = (atlas_row as f32) * inv_atlas_h;
+                let u1 = u0 + inv_atlas_w;
+                let v1 = v0 + inv_atlas_h;
+
+                let mut sp =
+                    IndexedSprite2d::new(index_texture, palette, resolved_row, [px, py], [tw, th]);
+                sp.uv_rect = [u0, v0, u1, v1];
+                sp.flip_x = (raw & TILE_FLIP_X) != 0;
+                sp.flip_y = (raw & TILE_FLIP_Y) != 0;
                 sp.layer = self.layer;
                 sp.blend = self.blend;
                 sp.sort_y = py + th;

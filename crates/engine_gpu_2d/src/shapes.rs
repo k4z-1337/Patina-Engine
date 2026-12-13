@@ -543,9 +543,9 @@ pub struct ShapePickHit2d {
     pub sort_key: SortKey2d,
 }
 
-/// Tests whether `world_px` lies inside the oriented bounding box of `sprite` (honoring
-/// `sprite.pivot_uv` with `flip_x`/`flip_y` mirroring, matching `Renderer2d`) and returns the
-/// sampled texture UV on hit.
+/// Tests whether `world_px` lies inside the oriented/sheared bounding quad of `sprite` (honoring
+/// `sprite.pivot_uv` with `flip_x`/`flip_y` mirroring and `sprite.sway_shear_x`, matching
+/// `Renderer2d`) and returns the sampled texture UV on hit.
 #[must_use]
 pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Option<[f32; 2]> {
     if !world_px[0].is_finite()
@@ -555,6 +555,7 @@ pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Opt
         || !sprite.size_px[0].is_finite()
         || !sprite.size_px[1].is_finite()
         || !sprite.rotation_rad.is_finite()
+        || !sprite.sway_shear_x.is_finite()
         || !sprite.pivot_uv[0].is_finite()
         || !sprite.pivot_uv[1].is_finite()
         || !sprite.uv_rect.iter().all(|v| v.is_finite())
@@ -572,9 +573,14 @@ pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Opt
     let dx = world_px[0] - anchor_x;
     let dy = world_px[1] - anchor_y;
     let (s, c) = sprite.rotation_rad.sin_cos();
-    // Exact inverse of shader rotation around the effective pivot anchor.
-    let lx = dx * c + dy * s;
+    // Exact inverse of shader rotation + sway shear around the effective pivot anchor.
+    let rx = dx * c + dy * s;
     let ly = -dx * s + dy * c;
+    let lx = if sprite.sway_shear_x == 0.0 {
+        rx
+    } else {
+        rx - sprite.sway_shear_x * ly
+    };
     if !lx.is_finite() || !ly.is_finite() {
         return None;
     }

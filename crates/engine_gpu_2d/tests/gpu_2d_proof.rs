@@ -7638,3 +7638,969 @@ fn live_2d_indexed_sprites_skip_non_positive_and_non_finite_transforms_matching_
     renderer.unregister_palette_strip(&mut gpu, pal_h).unwrap();
     renderer.destroy(&mut gpu).unwrap();
 }
+
+#[test]
+fn nine_slice_2d_tiled_hidden_small_corner_crop_and_adversarial_cap() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{MAX_NINE_SLICE_QUADS_2D, NineSlice2d, SliceMode2d, tile_runs_2d};
+
+    // 1. `tile_runs_2d` golden runs + 0/adversarial safety.
+    assert_eq!(tile_runs_2d(10, 4), vec![(0, 4), (4, 4), (8, 2)]);
+    assert!(tile_runs_2d(10, 0).is_empty());
+    assert!(tile_runs_2d(0, 4).is_empty());
+    assert_eq!(
+        tile_runs_2d(u32::MAX, 1).len(),
+        MAX_NINE_SLICE_QUADS_2D as usize
+    );
+
+    // 2. Hollow frame (`SliceMode2d::Tile` edges, `SliceMode2d::Hidden` center): area == outer - inner.
+    let hollow = NineSlice2d::new(TextureSlotHandle::invalid(), [10, 10], [3, 3, 3, 3])
+        .with_slice_modes(SliceMode2d::Tile, SliceMode2d::Hidden);
+    let mut quads = Vec::new();
+    let count = hollow.emit_sprites([0.0, 0.0], [13.0, 13.0], 100, &mut quads);
+    assert!(count > 8, "tiled edges should emit multiple quads: {count}");
+    let hollow_area: f32 = quads.iter().map(|q| q.size_px[0] * q.size_px[1]).sum();
+    assert!(
+        (hollow_area - (13.0 * 13.0 - 7.0 * 7.0)).abs() < 1e-4,
+        "hollow frame area must equal outer - inner (120.0), got {hollow_area}"
+    );
+
+    // 3. Full tiled 13x13 destination from 10x10 source with 3px borders: exact area 169 and 1:1 cropped source sizes.
+    let tiled = NineSlice2d::new(TextureSlotHandle::invalid(), [10, 10], [3, 3, 3, 3])
+        .with_slice_modes(SliceMode2d::Tile, SliceMode2d::Tile);
+    quads.clear();
+    let tiled_count = tiled.emit_sprites([0.0, 0.0], [13.0, 13.0], 200, &mut quads);
+    assert_eq!(tiled_count as usize, quads.len());
+    let tiled_area: f32 = quads.iter().map(|q| q.size_px[0] * q.size_px[1]).sum();
+    assert!((tiled_area - 169.0).abs() < 1e-4, "got {tiled_area}");
+    for q in &quads {
+        let src_w = (q.uv_rect[2] - q.uv_rect[0]) * 10.0;
+        let src_h = (q.uv_rect[3] - q.uv_rect[1]) * 10.0;
+        assert!(
+            (src_w - q.size_px[0]).abs() < 1e-4 && (src_h - q.size_px[1]).abs() < 1e-4,
+            "1:1 tiled quad must keep source texels == dest pixels, got uv={:?} size={:?}",
+            q.uv_rect,
+            q.size_px
+        );
+    }
+
+    // 4. Small 4x4 panel with 3px borders: borders shrink to 2+2 and corners crop 1:1 from outer edges!
+    let small = NineSlice2d::new(TextureSlotHandle::invalid(), [10, 10], [3, 3, 3, 3]);
+    quads.clear();
+    let small_count = small.emit_sprites([0.0, 0.0], [4.0, 4.0], 300, &mut quads);
+    assert_eq!(small_count, 4);
+    assert_eq!(quads[0].uv_rect, [0.0, 0.0, 0.2, 0.2]);
+    assert!((quads[1].uv_rect[0] - 0.8).abs() < 1e-6 && (quads[1].uv_rect[2] - 1.0).abs() < 1e-6);
+
+    // 5. Adversarial huge tiled panel terminates cleanly at MAX_NINE_SLICE_QUADS_2D and non-finite inputs emit 0.
+    quads.clear();
+    let capped = tiled.emit_sprites([0.0, 0.0], [1.0e20, 1.0e20], 400, &mut quads);
+    assert_eq!(capped, MAX_NINE_SLICE_QUADS_2D);
+    assert_eq!(quads.len(), MAX_NINE_SLICE_QUADS_2D as usize);
+    quads.clear();
+    assert_eq!(
+        tiled.emit_sprites([f32::NAN, 0.0], [32.0, 32.0], 500, &mut quads),
+        0
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D sway shear GPU/CPU/picking proof"
+)]
+fn sway_2d_contracts_and_live_gpu_vs_cpu_and_picking_parity() {
+    use engine_gpu_2d::{
+        IndexedImage2d, IndexedSprite2d, Palette2d, PaletteStrip2d, SwayClock2d,
+        apply_sway_shear_2d, pick_sprites_2d, rasterize_indexed_sprites_2d,
+        rasterize_masked_sprites_2d, strip_sway_shear_2d, sway_offset_2d, sway_row_shift_texels_2d,
+    };
+
+    // 1. Exact `origin/main` sway math & golden tables.
+    let clock = SwayClock2d {
+        time_secs: 1.0,
+        frequency: 1.3,
+        spatial_frequency: 0.05,
+        texel_zoom: 1.0,
+    };
+    assert_eq!(
+        sway_offset_2d(-0.0, 42.0, clock).to_bits(),
+        0.0f32.to_bits()
+    );
+    let id_2x2 = [[1.0, 0.0], [0.0, 1.0]];
+    assert_eq!(
+        apply_sway_shear_2d(id_2x2, [4.0, 8.0], false, 1.0),
+        Some([[1.0, 0.0], [-0.125, 1.0]])
+    );
+    assert_eq!(
+        apply_sway_shear_2d(id_2x2, [4.0, 8.0], false, 0.5),
+        Some([[1.0, 0.0], [-0.0625, 1.0]])
+    );
+    assert_eq!(apply_sway_shear_2d(id_2x2, [4.0, 8.0], false, 0.0), None);
+    assert_eq!(apply_sway_shear_2d(id_2x2, [4.0, 8.0], false, -0.0), None);
+    assert_eq!(
+        apply_sway_shear_2d(id_2x2, [4.0, 8.0], false, f32::NAN),
+        None
+    );
+    assert_eq!(apply_sway_shear_2d(id_2x2, [4.0, 8.0], true, 1.0), None);
+    assert_eq!(apply_sway_shear_2d(id_2x2, [4.0, 0.0], false, 1.0), None);
+    assert_eq!(
+        apply_sway_shear_2d([[0.8, 0.6], [-0.6, 0.8]], [4.0, 8.0], false, 1.0),
+        None
+    );
+    for base in [
+        [[1.0, 0.0], [0.0, 1.0]],
+        [[0.5, 0.0], [0.0, 0.5]],
+        [[-2.0, 0.0], [0.0, 1.5]],
+    ] {
+        let sh = apply_sway_shear_2d(base, [4.0, 16.0], false, 2.0).unwrap();
+        assert_eq!(strip_sway_shear_2d(sh), Some(base));
+    }
+    assert_eq!(strip_sway_shear_2d([[0.8, 0.6], [-0.6, 0.8]]), None);
+
+    let rows = |d| {
+        (0..8)
+            .map(|r| sway_row_shift_texels_2d(r, 8, d))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(1), vec![1, 1, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(rows(2), vec![2, 2, 1, 1, 1, 1, 0, 0]);
+    assert_eq!(rows(-1), vec![-1, -1, -1, -1, 0, 0, 0, 0]);
+    assert_eq!(rows(-2), vec![-2, -2, -1, -1, -1, -1, 0, 0]);
+
+    // 2. Live GPU vs CPU rasterizer + CPU picking parity on swayed RGBA8 & GPU-indexed sprites.
+    const W: u32 = 32;
+    const H: u32 = 24;
+    const CLEAR: [u8; 4] = [10, 14, 22, 255];
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: CLEAR,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 4x8 upright foliage blade at foot anchor (16.0, 20.0): unswayed occupies x in [14..18), y in [12..20).
+    let blade_rgba = [40u8, 220, 80, 255].repeat(4 * 8);
+    let blade_slot = renderer
+        .register_rgba8_texture(&mut gpu, "sway_blade", 4, 8, &blade_rgba)
+        .unwrap();
+
+    let mut swayed = Sprite2d::new(blade_slot, [0.0, 0.0], [4.0, 8.0])
+        .with_pivot_uv([0.5, 1.0])
+        .at_pivot_world_px([16.0, 20.0]);
+    swayed.stable_id = 77;
+    // Choose time/freq so sin(...) == 1.0 -> exact dx = +2.0 px at the top row (`shear_x = -2.0 / 8.0 = -0.25`).
+    let sway_clk = SwayClock2d {
+        time_secs: std::f32::consts::FRAC_PI_2,
+        frequency: 1.0,
+        spatial_frequency: 0.0,
+        texel_zoom: 1.0,
+    };
+    assert!(swayed.apply_foliage_sway(2.0, sway_clk));
+    assert!((swayed.sway_shear_x - (-0.25)).abs() < 1e-6);
+
+    let cam = Camera2d {
+        center: [16.0, 12.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let (tex, _) = renderer.render(&mut gpu, &cam, &[swayed], None).unwrap();
+    let gpu_rgba = gpu.readback_rgba8(tex).unwrap();
+    let mut cpu_rgba = vec![0u8; (W * H * 4) as usize];
+    rasterize_masked_sprites_2d(
+        &cam,
+        CLEAR,
+        &[],
+        &[swayed],
+        |h| (h == blade_slot).then_some((4, 8, blade_rgba.as_slice())),
+        &mut cpu_rgba,
+        W,
+        H,
+    );
+    assert_eq!(
+        gpu_rgba, cpu_rgba,
+        "GPU swayed Sprite2d must match CPU rasterize_masked_sprites_2d bit-for-bit"
+    );
+
+    // Verify top row (y = 12) shifted +2 texels right to [16..20), while foot row (y = 19) stayed at [14..18)!
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    assert_eq!(px_at(&gpu_rgba, 14, 12), CLEAR, "old top-left cleared");
+    assert_eq!(
+        px_at(&gpu_rgba, 19, 12),
+        [40, 220, 80, 255],
+        "swayed top-right covered"
+    );
+    assert_eq!(
+        px_at(&gpu_rgba, 14, 19),
+        [40, 220, 80, 255],
+        "foot row stayed pinned"
+    );
+
+    // Verify `pick_sprites_2d` agrees with the sheared silhouette!
+    assert!(
+        pick_sprites_2d([14.5, 12.5], &[swayed]).is_empty(),
+        "unswayed top-left should miss after +2px top sway"
+    );
+    assert_eq!(
+        pick_sprites_2d([19.2, 12.5], &[swayed])[0].stable_id,
+        77,
+        "swayed top-right should hit"
+    );
+    assert_eq!(
+        pick_sprites_2d([14.5, 19.5], &[swayed])[0].stable_id,
+        77,
+        "pinned foot-left should still hit"
+    );
+
+    // IndexedSprite2d sway GPU vs CPU parity:
+    let idx_img = IndexedImage2d {
+        width: 4,
+        height: 8,
+        indices: vec![1u8; 32],
+    };
+    let strip = PaletteStrip2d::from_rows(&[Palette2d {
+        entries: vec![[0, 0, 0, 0], [240, 180, 50, 255]],
+    }])
+    .unwrap();
+    let idx_h = renderer
+        .register_index_texture(&mut gpu, "sway_idx", &idx_img)
+        .unwrap();
+    let pal_h = renderer
+        .register_palette_strip(&mut gpu, "sway_pal", &strip)
+        .unwrap();
+    let mut idx_swayed = IndexedSprite2d::new(idx_h, pal_h, 0, [0.0, 0.0], [4.0, 8.0])
+        .with_pivot_uv([0.5, 1.0])
+        .at_pivot_world_px([16.0, 20.0]);
+    assert!(idx_swayed.apply_foliage_sway(2.0, sway_clk));
+    let (itex, _) = renderer
+        .render_indexed(&mut gpu, &cam, &[], &[idx_swayed], None, None)
+        .unwrap();
+    let igpu_rgba = gpu.readback_rgba8(itex).unwrap();
+    let mut icpu_rgba = vec![0u8; (W * H * 4) as usize];
+    rasterize_indexed_sprites_2d(
+        &cam,
+        CLEAR,
+        &[],
+        &[idx_swayed],
+        |h| (h == idx_h).then_some(&idx_img),
+        |h| (h == pal_h).then_some(&strip),
+        &mut icpu_rgba,
+        W,
+        H,
+    );
+    assert_eq!(
+        igpu_rgba, icpu_rgba,
+        "GPU swayed IndexedSprite2d must match CPU rasterize_indexed_sprites_2d bit-for-bit"
+    );
+
+    renderer.unregister_index_texture(&mut gpu, idx_h).unwrap();
+    renderer.unregister_palette_strip(&mut gpu, pal_h).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D TilePaletteCycle2d proof"
+)]
+fn tile_palette_cycle_2d_golden_ticks_and_live_gpu_single_batch_tilemap() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        IndexedImage2d, Palette2d, PaletteStrip2d, TilePaletteCycle2d, TilemapChunk2d,
+        whole_ticks_per_frame_2d,
+    };
+
+    // 1. Exact `origin/main` golden tick schedule (`TilePaletteCycle::new(1, 4, 7.5)` @ 60 Hz -> 8 ticks/row).
+    assert_eq!(whole_ticks_per_frame_2d(7.5, 60.0), 8);
+    assert_eq!(whole_ticks_per_frame_2d(0.0, 60.0), 1);
+    assert_eq!(whole_ticks_per_frame_2d(f32::NAN, 60.0), 1);
+    let cyc = TilePaletteCycle2d::new(1, 4, 7.5);
+    for (tick, expected_row) in [
+        (0u64, 1u32),
+        (7, 1),
+        (8, 2),
+        (23, 3),
+        (24, 4),
+        (31, 4),
+        (32, 1),
+        (32_009, 2),
+    ] {
+        assert_eq!(cyc.row_at(tick, 60.0), expected_row, "tick={tick}");
+        assert_eq!(cyc.resolve_row(tick, 60.0, true), expected_row);
+    }
+    assert_eq!(
+        cyc.resolve_row(24, 60.0, false),
+        1,
+        "frozen holds first_row"
+    );
+
+    // In-place subrange slot rotation check:
+    let base_pal = Palette2d {
+        entries: vec![
+            [0, 0, 0, 0],
+            [10, 20, 200, 255],
+            [40, 120, 240, 255],
+            [180, 230, 255, 255],
+        ],
+    };
+    let rot1 = base_pal.cycled_subrange(1, 3, 7.5, 8, 60.0);
+    assert_eq!(rot1.entries[1], [180, 230, 255, 255]);
+    assert_eq!(rot1.entries[2], [10, 20, 200, 255]);
+
+    // 2. Live GPU single-batch multi-cycle tilemap rendering with zero texture uploads.
+    const W: u32 = 16;
+    const H: u32 = 8;
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let tile_idx = IndexedImage2d {
+        width: 8,
+        height: 8,
+        indices: vec![1u8; 64],
+    };
+    let strip = PaletteStrip2d::from_rows(&[
+        Palette2d {
+            entries: vec![[0, 0, 0, 0], [80, 80, 80, 255]],
+        },
+        Palette2d {
+            entries: vec![[0, 0, 0, 0], [20, 100, 220, 255]],
+        },
+        Palette2d {
+            entries: vec![[0, 0, 0, 0], [40, 200, 240, 255]],
+        },
+        Palette2d {
+            entries: vec![[0, 0, 0, 0], [220, 250, 255, 255]],
+        },
+        Palette2d {
+            entries: vec![[0, 0, 0, 0], [255, 140, 40, 255]],
+        },
+    ])
+    .unwrap();
+    let idx_h = renderer
+        .register_index_texture(&mut gpu, "water_tiles_idx", &tile_idx)
+        .unwrap();
+    let pal_h = renderer
+        .register_palette_strip(&mut gpu, "water_pal_strip", &strip)
+        .unwrap();
+
+    let mut left_chunk = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [8.0, 8.0],
+        1,
+        1,
+        1,
+        1,
+        TextureSlotHandle::invalid(),
+    );
+    left_chunk.set_tile(0, 0, 1);
+    let mut right_chunk = TilemapChunk2d::new(
+        [8.0, 0.0],
+        [8.0, 8.0],
+        1,
+        1,
+        1,
+        1,
+        TextureSlotHandle::invalid(),
+    );
+    right_chunk.set_tile(0, 0, 1);
+
+    let cam = Camera2d {
+        center: [8.0, 4.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // At tick = 8, left_chunk (cyc 1..5 @ 7.5 fps -> row 2) and right_chunk (frozen -> row 1)
+    // share `(idx_h, pal_h)` and MUST coalesce into 1 instanced draw call!
+    let mut tiles = Vec::new();
+    left_chunk.emit_visible_indexed_sprites_cycled(
+        &cam,
+        idx_h,
+        pal_h,
+        Some(cyc),
+        0,
+        &[],
+        8,
+        60.0,
+        true,
+        &mut tiles,
+    );
+    right_chunk.emit_visible_indexed_sprites_cycled(
+        &cam,
+        idx_h,
+        pal_h,
+        Some(cyc),
+        0,
+        &[],
+        8,
+        60.0,
+        false,
+        &mut tiles,
+    );
+    let (tex, stats) = renderer
+        .render_indexed(&mut gpu, &cam, &[], &tiles, None, None)
+        .unwrap();
+    assert_eq!(stats.indexed_sprite_count, 2);
+    assert_eq!(
+        stats.indexed_sprite_draw_calls, 1,
+        "different TilePaletteCycle2d rows sharing (index_tex, palette) must coalesce into 1 draw call"
+    );
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+    assert_eq!(&rgba[0..4], &[40, 200, 240, 255], "left chunk at row 2");
+    assert_eq!(
+        &rgba[(12 * 4)..(12 * 4 + 4)],
+        &[20, 100, 220, 255],
+        "right chunk frozen at row 1"
+    );
+
+    renderer.unregister_index_texture(&mut gpu, idx_h).unwrap();
+    renderer.unregister_palette_strip(&mut gpu, pal_h).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D R8Unorm Max-blend shadow proof"
+)]
+fn live_2d_r8unorm_max_blend_cast_and_contact_shadows_parity_resize_and_device_recovery() {
+    use engine_gpu_2d::{
+        IndexedImage2d, IndexedShadowCaster2d, IndexedSprite2d, Palette2d, PaletteStrip2d,
+        RenderLayer2d, SHADOW_CONTACT_2D_WGSL, SHADOW_MASK_BINDING_ARRAY_2D_WGSL,
+        SHADOW_MASK_BOUNDED_2D_WGSL, SHADOW_MASK_INDEXED_2D_WGSL, SHADOW_RESOLVE_2D_WGSL,
+        ShadowCaster2d, ShadowSettings2d, ShadowSource2d, SpriteMask2d, SpriteShadowCaster2d,
+        SwayClock2d, build_caster_shadow_2d, build_indexed_caster_shadow_2d,
+        opaque_bounds_indexed_2d, opaque_bounds_rgba8_2d, pillow_ellipse_rows_2d,
+        shadow_mask_cpu_2d, shadow_resolve_cpu_2d,
+    };
+
+    // 1. Validate all 5 shadow WGSL shaders against their exact tier contracts (`WebGl2Compat` & `NativeModern`).
+    let _ = (
+        SHADOW_CONTACT_2D_WGSL,
+        SHADOW_MASK_BOUNDED_2D_WGSL,
+        SHADOW_MASK_BINDING_ARRAY_2D_WGSL,
+        SHADOW_MASK_INDEXED_2D_WGSL,
+        SHADOW_RESOLVE_2D_WGSL,
+    );
+    #[cfg(feature = "naga-validate")]
+    {
+        use engine_gpu::{
+            EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract,
+        };
+        for (name, wgsl, vs, fs) in [
+            (
+                "shadow_contact_2d",
+                SHADOW_CONTACT_2D_WGSL,
+                "vs_contact",
+                "fs_contact",
+            ),
+            (
+                "shadow_mask_bounded_2d",
+                SHADOW_MASK_BOUNDED_2D_WGSL,
+                "vs_shadow",
+                "fs_shadow",
+            ),
+            (
+                "shadow_mask_indexed_2d",
+                SHADOW_MASK_INDEXED_2D_WGSL,
+                "vs_shadow",
+                "fs_shadow",
+            ),
+            (
+                "shadow_resolve_2d",
+                SHADOW_RESOLVE_2D_WGSL,
+                "vs_resolve",
+                "fs_resolve",
+            ),
+        ] {
+            validate_contract(&ShaderContract {
+                name: name.to_owned(),
+                tier: ShaderTier::WebGl2Compat,
+                wgsl: wgsl.to_owned(),
+                entry_points: vec![
+                    EntryPointSpec::new(ShaderStage::Vertex, vs),
+                    EntryPointSpec::new(ShaderStage::Fragment, fs),
+                ],
+                ..ShaderContract::default()
+            })
+            .unwrap();
+        }
+        validate_contract(&ShaderContract {
+            name: "shadow_mask_binding_array_2d".to_owned(),
+            tier: ShaderTier::NativeModern,
+            wgsl: SHADOW_MASK_BINDING_ARRAY_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_shadow"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_shadow"),
+            ],
+            fallback_shader: Some("shadow_mask_bounded_2d".to_owned()),
+            ..ShaderContract::default()
+        })
+        .unwrap();
+    }
+
+    // 2. Exact Pillow 12.3 `pillow_ellipse_rows_2d` golden tables from `origin/main` `shadow.rs`.
+    assert!(pillow_ellipse_rows_2d(0, 8).is_empty());
+    assert_eq!(pillow_ellipse_rows_2d(1, 1), vec![(0, 0)]);
+    assert_eq!(
+        pillow_ellipse_rows_2d(236, 10),
+        vec![
+            (66, 169),
+            (31, 204),
+            (14, 221),
+            (4, 231),
+            (0, 235),
+            (0, 235),
+            (4, 231),
+            (14, 221),
+            (31, 204),
+            (66, 169)
+        ]
+    );
+    assert_eq!(
+        pillow_ellipse_rows_2d(52, 10),
+        vec![
+            (15, 36),
+            (7, 44),
+            (3, 48),
+            (1, 50),
+            (0, 51),
+            (0, 51),
+            (1, 50),
+            (3, 48),
+            (7, 44),
+            (15, 36)
+        ]
+    );
+    assert_eq!(
+        pillow_ellipse_rows_2d(34, 7),
+        vec![
+            (8, 25),
+            (3, 30),
+            (1, 32),
+            (0, 33),
+            (1, 32),
+            (3, 30),
+            (8, 25)
+        ]
+    );
+    assert_eq!(
+        pillow_ellipse_rows_2d(30, 8),
+        vec![
+            (8, 21),
+            (3, 26),
+            (1, 28),
+            (0, 29),
+            (0, 29),
+            (1, 28),
+            (3, 26),
+            (8, 21)
+        ]
+    );
+
+    // 3. Live GPU proof: zero cost when disabled, Max-blend non-accumulation, receiver/actor layer
+    //    split, sway-ignored silhouette stability, CPU reference parity, resize, stencil co-existence,
+    //    and device recovery!
+    const W: u32 = 64;
+    const H: u32 = 48;
+    const GROUND_RGB: [u8; 4] = [200, 180, 140, 255];
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        renderer.shadow_mask_texture().is_none(),
+        "zero shadow textures allocated at startup"
+    );
+
+    let ground_rgba = GROUND_RGB.repeat(4);
+    let ground_slot = renderer
+        .register_rgba8_texture(&mut gpu, "shadow_ground", 2, 2, &ground_rgba)
+        .unwrap();
+
+    // 8x16 RGBA8 pillar texture with 1px transparent side margins (`x in 1..7`, `y in 2..16` opaque bright red).
+    let mut pillar_rgba = vec![0u8; 8 * 16 * 4];
+    for y in 2..16u32 {
+        for x in 1..7u32 {
+            let i = ((y * 8 + x) * 4) as usize;
+            pillar_rgba[i..i + 4].copy_from_slice(&[230, 50, 50, 255]);
+        }
+    }
+    let pillar_bounds = opaque_bounds_rgba8_2d(8, 16, &pillar_rgba, [0, 0, 8, 16], 0.0).unwrap();
+    assert_eq!(pillar_bounds.min_px, [1, 2]);
+    assert_eq!(pillar_bounds.max_px, [7, 16]);
+    let pillar_slot = renderer
+        .register_rgba8_texture(&mut gpu, "shadow_pillar", 8, 16, &pillar_rgba)
+        .unwrap();
+
+    // 8x16 GPU-indexed pillar (`x in 1..7`, `y in 2..16` slot 1 bright cyan).
+    let mut idx_pixels = vec![0u8; 8 * 16];
+    for y in 2..16u32 {
+        for x in 1..7u32 {
+            idx_pixels[(y * 8 + x) as usize] = 1;
+        }
+    }
+    let idx_img = IndexedImage2d {
+        width: 8,
+        height: 16,
+        indices: idx_pixels,
+    };
+    let strip = PaletteStrip2d::from_rows(&[Palette2d {
+        entries: vec![[0, 0, 0, 0], [50, 220, 230, 255]],
+    }])
+    .unwrap();
+    let idx_bounds = opaque_bounds_indexed_2d(&idx_img, &strip, 0, [0, 0, 8, 16], 0.0).unwrap();
+    assert_eq!(idx_bounds, pillar_bounds);
+    let idx_h = renderer
+        .register_index_texture(&mut gpu, "shadow_idx_pillar", &idx_img)
+        .unwrap();
+    let pal_h = renderer
+        .register_palette_strip(&mut gpu, "shadow_idx_pal", &strip)
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [32.0, 24.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let ground_sp = Sprite2d::new(ground_slot, [0.0, 0.0], [64.0, 48.0])
+        .with_render_layer(RenderLayer2d::GROUND);
+
+    // Two overlapping pillars on RenderLayer2d::ACTORS: left RGBA8 (swaying!) + right IndexedSprite2d.
+    let unswayed_left = Sprite2d::new(pillar_slot, [0.0, 0.0], [8.0, 16.0])
+        .with_pivot_uv([0.5, 1.0])
+        .at_pivot_world_px([20.0, 28.0])
+        .with_render_layer(RenderLayer2d::ACTORS);
+    let mut swayed_left = unswayed_left;
+    assert!(swayed_left.apply_foliage_sway(
+        2.0,
+        SwayClock2d {
+            time_secs: std::f32::consts::FRAC_PI_2,
+            frequency: 1.0,
+            spatial_frequency: 0.0,
+            texel_zoom: 1.0,
+        }
+    ));
+    let right_indexed = IndexedSprite2d::new(idx_h, pal_h, 0, [0.0, 0.0], [8.0, 16.0])
+        .with_pivot_uv([0.5, 1.0])
+        .at_pivot_world_px([26.0, 28.0])
+        .with_render_layer(RenderLayer2d::ACTORS);
+
+    let caster_cfg = ShadowCaster2d::new(0.5);
+    let left_caster = SpriteShadowCaster2d::new(swayed_left, [8, 16], caster_cfg)
+        .with_opaque_bounds(Some(pillar_bounds));
+    let unswayed_caster = SpriteShadowCaster2d::new(unswayed_left, [8, 16], caster_cfg)
+        .with_opaque_bounds(Some(pillar_bounds));
+    let right_caster = IndexedShadowCaster2d::new(right_indexed, [8, 16], caster_cfg)
+        .with_opaque_bounds(Some(idx_bounds));
+
+    // Disabled settings MUST keep zero GPU shadow allocations!
+    let disabled_settings = ShadowSettings2d::default();
+    let (_, off_stats) = renderer
+        .render_indexed_with_shadows(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[ground_sp, swayed_left],
+            &[right_indexed],
+            &[left_caster],
+            &[right_caster],
+            Some(&disabled_settings),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!off_stats.shadow_active);
+    assert_eq!(off_stats.shadow_quad_count, 0);
+    assert_eq!(off_stats.shadow_draw_calls, 0);
+    assert!(
+        renderer.shadow_mask_texture().is_none(),
+        "disabled ShadowSettings2d must allocate zero GPU shadow resources"
+    );
+
+    // Sway must NOT move the cast silhouette (`build_caster_shadow_2d` ignores `sway_shear_x`)!
+    let settings = ShadowSettings2d {
+        enabled: true,
+        opacity: 0.4,
+        shear_x: 0.9,
+        ..ShadowSettings2d::default()
+    };
+    assert_eq!(
+        build_caster_shadow_2d(&left_caster, &settings),
+        build_caster_shadow_2d(&unswayed_caster, &settings),
+        "shadows must ignore foliage sway_shear_x"
+    );
+
+    let (tex, stats) = renderer
+        .render_indexed_with_shadows(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[ground_sp, swayed_left],
+            &[right_indexed],
+            &[left_caster],
+            &[right_caster],
+            Some(&settings),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(stats.shadow_active);
+    assert!(stats.shadow_quad_count > 2);
+    assert!(renderer.shadow_mask_texture().is_some());
+    let gpu_rgba = gpu.readback_rgba8(tex).unwrap();
+
+    // Build exact CPU reference: ground -> shadow_resolve_cpu_2d -> actor sprites on top!
+    let mut cpu_quads = Vec::new();
+    let built_l = build_caster_shadow_2d(&left_caster, &settings);
+    if let Some(sil) = built_l.silhouette {
+        cpu_quads.push((
+            sil,
+            ShadowSource2d::Rgba8 {
+                width: 8,
+                height: 16,
+                rgba8: &pillar_rgba,
+            },
+        ));
+    }
+    for cq in built_l.contact {
+        cpu_quads.push((cq, ShadowSource2d::Contact));
+    }
+    let built_r = build_indexed_caster_shadow_2d(&right_caster, &settings);
+    if let Some(sil) = built_r.silhouette {
+        cpu_quads.push((
+            sil,
+            ShadowSource2d::Indexed {
+                image: &idx_img,
+                palette: &strip,
+            },
+        ));
+    }
+    for cq in built_r.contact {
+        cpu_quads.push((cq, ShadowSource2d::Contact));
+    }
+    let cpu_mask = shadow_mask_cpu_2d(&cam, W, H, &settings, &cpu_quads);
+    assert!(
+        cpu_mask.iter().filter(|&&m| m == 255).count() > 40,
+        "expected non-trivial shadow mask coverage"
+    );
+
+    let mut cpu_canvas = GROUND_RGB.repeat((W * H) as usize);
+    shadow_resolve_cpu_2d(&mut cpu_canvas, &cpu_mask, &settings);
+    // Composite the two actor sprites over the shadowed ground (actors are >= receivers_below so NEVER darkened!).
+    let mut actor_rgba = vec![0u8; (W * H * 4) as usize];
+    engine_gpu_2d::rasterize_masked_sprites_2d(
+        &cam,
+        [0, 0, 0, 0],
+        &[],
+        &[swayed_left],
+        |h| (h == pillar_slot).then_some((8, 16, pillar_rgba.as_slice())),
+        &mut actor_rgba,
+        W,
+        H,
+    );
+    let mut idx_actor_rgba = vec![0u8; (W * H * 4) as usize];
+    engine_gpu_2d::rasterize_indexed_sprites_2d(
+        &cam,
+        [0, 0, 0, 0],
+        &[],
+        &[right_indexed],
+        |h| (h == idx_h).then_some(&idx_img),
+        |h| (h == pal_h).then_some(&strip),
+        &mut idx_actor_rgba,
+        W,
+        H,
+    );
+    for i in 0..(W * H) as usize {
+        let p = i * 4;
+        if actor_rgba[p + 3] == 255 {
+            cpu_canvas[p..p + 4].copy_from_slice(&actor_rgba[p..p + 4]);
+        }
+        if idx_actor_rgba[p + 3] == 255 {
+            cpu_canvas[p..p + 4].copy_from_slice(&idx_actor_rgba[p..p + 4]);
+        }
+    }
+
+    let mut matching_px = 0usize;
+    let total_px = (W * H) as usize;
+    for i in 0..total_px {
+        let p = i * 4;
+        let d = gpu_rgba[p]
+            .abs_diff(cpu_canvas[p])
+            .max(gpu_rgba[p + 1].abs_diff(cpu_canvas[p + 1]))
+            .max(gpu_rgba[p + 2].abs_diff(cpu_canvas[p + 2]));
+        if d <= 2 {
+            matching_px += 1;
+        }
+    }
+    assert_eq!(
+        matching_px, total_px,
+        "GPU 2D R8Unorm Max-blend cast+contact shadows must match CPU reference (matched {matching_px}/{total_px})"
+    );
+
+    // Explicitly verify:
+    // (a) Find a ground pixel `(ox, oy)` (outside both actor bodies) covered by BOTH left_caster
+    //     AND right_caster simultaneously, and prove it has EXACT single-shadow RGB `[120, 108, 84, 255]`
+    //     (never double-darkened to `[72, 65, 50]`!),
+    // (b) Actor body pixels on right_indexed stay `[50, 220, 230, 255]` even where left_caster's shadow falls behind them!
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let left_only_count = 1 + build_caster_shadow_2d(&left_caster, &settings)
+        .contact
+        .len();
+    let mask_left_only = shadow_mask_cpu_2d(&cam, W, H, &settings, &cpu_quads[..left_only_count]);
+    let mask_right_only = shadow_mask_cpu_2d(&cam, W, H, &settings, &cpu_quads[left_only_count..]);
+    let overlap_ground_idx = (0..total_px)
+        .find(|&i| {
+            mask_left_only[i] == 255
+                && mask_right_only[i] == 255
+                && actor_rgba[i * 4 + 3] == 0
+                && idx_actor_rgba[i * 4 + 3] == 0
+        })
+        .expect("must have exposed ground pixel covered by both left and right shadows");
+    let overlap_x = (overlap_ground_idx as u32) % W;
+    let overlap_y = (overlap_ground_idx as u32) / W;
+    let single_shadow_rgb = [120, 108, 84, 255]; // 200 * (1 - 0.4) = 120, 180 * 0.6 = 108, 140 * 0.6 = 84
+    assert!(
+        px(&gpu_rgba, overlap_x, overlap_y)[0].abs_diff(single_shadow_rgb[0]) <= 1,
+        "overlapping shadows at ({overlap_x}, {overlap_y}) must Max-blend to single-shadow darkness, got {:?}",
+        px(&gpu_rgba, overlap_x, overlap_y)
+    );
+    assert_eq!(
+        px(&gpu_rgba, 26, 25),
+        [50, 220, 230, 255],
+        "actors >= receivers_below must never be darkened by cast/contact shadows"
+    );
+
+    // Co-existence with hardware stencil masks (`Depth24PlusStencil8` attached to `"sprites_2d"`),
+    // live `resize()`, and `recreate_device_blocking()`!
+    let stencil_mask = SpriteMask2d::new(ground_slot, [0.0, 0.0], [64.0, 48.0], 0);
+    renderer
+        .render_indexed_with_shadows(
+            &mut gpu,
+            &cam,
+            &[stencil_mask],
+            &[],
+            &[ground_sp, swayed_left],
+            &[right_indexed],
+            &[left_caster],
+            &[right_caster],
+            Some(&settings),
+            None,
+            None,
+        )
+        .unwrap();
+
+    renderer.resize(&mut gpu, 96, 64).unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    gpu.recreate_device_blocking().unwrap();
+    let (after_tex, _) = renderer
+        .render_indexed_with_shadows(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[ground_sp, swayed_left],
+            &[right_indexed],
+            &[left_caster],
+            &[right_caster],
+            Some(&settings),
+            None,
+            None,
+        )
+        .unwrap();
+    let after_rgba = gpu.readback_rgba8(after_tex).unwrap();
+    assert_eq!(
+        gpu_rgba, after_rgba,
+        "2D shadow pass must roundtrip resize() and recreate_device_blocking() bit-identically"
+    );
+
+    // Also prove `scene_density = 2, zoom = 2` (`art_zoom = 1`) renders 100% uniform 2x2 art blocks
+    // matching `shadow_mask_cpu_2d` + `shadow_resolve_cpu_2d` on a `128 x 96` scene target!
+    renderer.resize(&mut gpu, W * 2, H * 2).unwrap();
+    let d2_settings = ShadowSettings2d {
+        zoom: 2,
+        scene_density: 2,
+        ..settings
+    };
+    let (d2_tex, _) = renderer
+        .render_indexed_with_shadows(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[ground_sp, swayed_left],
+            &[right_indexed],
+            &[left_caster],
+            &[right_caster],
+            Some(&d2_settings),
+            None,
+            None,
+        )
+        .unwrap();
+    let d2_gpu = gpu.readback_rgba8(d2_tex).unwrap();
+    let d2_mask = shadow_mask_cpu_2d(&cam, W * 2, H * 2, &d2_settings, &cpu_quads);
+    let mut d2_cpu = GROUND_RGB.repeat((W * 2 * H * 2) as usize);
+    shadow_resolve_cpu_2d(&mut d2_cpu, &d2_mask, &d2_settings);
+    // Check an exposed shadowed ground 2x2 block `(2*x, 2*y)..(2*x+2, 2*y+2)` at `(overlap_x, overlap_y)`:
+    for dy in 0..2u32 {
+        for dx in 0..2u32 {
+            let sx = overlap_x * 2 + dx;
+            let sy = overlap_y * 2 + dy;
+            let i = ((sy * (W * 2) + sx) * 4) as usize;
+            assert!(
+                d2_gpu[i].abs_diff(d2_cpu[i]) <= 1
+                    && d2_gpu[i + 1].abs_diff(d2_cpu[i + 1]) <= 1
+                    && d2_gpu[i + 2].abs_diff(d2_cpu[i + 2]) <= 1,
+                "scene_density=2 2x2 block at ({sx}, {sy}) must match CPU oracle: gpu={:?} cpu={:?}",
+                &d2_gpu[i..i + 4],
+                &d2_cpu[i..i + 4]
+            );
+        }
+    }
+
+    renderer.unregister_index_texture(&mut gpu, idx_h).unwrap();
+    renderer.unregister_palette_strip(&mut gpu, pal_h).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

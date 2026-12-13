@@ -350,6 +350,7 @@ impl Rig2d {
                 blend: BlendMode::AlphaBlend,
                 sort_y: sort_y + f32::from(att.z_order) * 0.001,
                 rotation_rad: bone.rotation_rad + att.rotation_offset_rad * handedness,
+                sway_shear_x: 0.0,
                 pivot_uv: [0.5, 0.5],
                 flip_x: att.flip_x ^ (sx < 0.0),
                 flip_y: att.flip_y ^ (sy < 0.0),

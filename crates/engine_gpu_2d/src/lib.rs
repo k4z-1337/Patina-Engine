@@ -30,6 +30,7 @@ pub mod psd;
 pub mod renderer;
 pub mod rig;
 pub mod sdf_font;
+pub mod shadow2d;
 pub mod shapes;
 pub mod skinned_mesh;
 pub mod sort_key;
@@ -111,8 +112,8 @@ pub use renderer::{
     FrameStats2d, INDEXED_SPRITE_2D_WGSL, IndexTextureHandle2d, IndexedSprite2d,
     IndexedSpriteMask2d, MAX_MASK_CHANNEL, MaskInteraction, PaletteTextureHandle2d, Renderer2d,
     Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d, SpriteFx2d, SpriteMask, SpriteMask2d,
-    SpriteMaskInteraction, SwayClock2d, rasterize_indexed_sprites_2d, rasterize_masked_sprites_2d,
-    sway_offset_2d,
+    SpriteMaskInteraction, SwayClock2d, apply_sway_shear_2d, rasterize_indexed_sprites_2d,
+    rasterize_masked_sprites_2d, strip_sway_shear_2d, sway_offset_2d, sway_row_shift_texels_2d,
 };
 pub use rig::{
     Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, FabrikIk2d, FabrikIkResult2d, Rig2d,
@@ -124,6 +125,14 @@ pub use sdf_font::{
     SDF_FONT_ATLAS_ROWS, SDF_FONT_CELL_DIM, SDF_TEXT_2D_WGSL, SdfFont2d, SdfFontHandle2d,
     SdfGlyphQuad2d, SdfTextStyle2d, bake_builtin_sdf_font_atlas, bake_sdf_from_alpha_mask,
     pack_gpu_sdf_glyph,
+};
+pub use shadow2d::{
+    CasterShadow2d, IndexedShadowCaster2d, MAX_CONTACT_ELLIPSE_DIM_2D, MAX_SHADOW_QUADS_2D,
+    OpaqueBounds2d, SHADOW_CONTACT_2D_WGSL, SHADOW_MASK_BINDING_ARRAY_2D_WGSL,
+    SHADOW_MASK_BOUNDED_2D_WGSL, SHADOW_MASK_INDEXED_2D_WGSL, SHADOW_RESOLVE_2D_WGSL,
+    ShadowCaster2d, ShadowQuad2d, ShadowSettings2d, ShadowSource2d, SpriteShadowCaster2d,
+    build_caster_shadow_2d, build_indexed_caster_shadow_2d, opaque_bounds_indexed_2d,
+    opaque_bounds_rgba8_2d, pillow_ellipse_rows_2d, shadow_mask_cpu_2d, shadow_resolve_cpu_2d,
 };
 pub use shapes::{
     GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d, ShapePickHit2d,
@@ -145,8 +154,9 @@ pub use text::{
 pub use tilemap::{
     AnimatedTileRule2d, AutoTileMode2d, AutoTileRuleSet2d, BIT_E, BIT_N, BIT_NE, BIT_NW, BIT_S,
     BIT_SE, BIT_SW, BIT_W, BLOB47_CANONICAL_MASKS, MAX_TILEMAP_CHUNK_DIM_2D, TILE_FLIP_X,
-    TILE_FLIP_Y, TILE_ID_MASK, TileProjection2d, TilemapChunk2d, blob47_index_from_neighbors,
-    canonicalize_blob47_mask, cardinal16_index_from_neighbors, generate_blob47_tileset_rgba8,
+    TILE_FLIP_Y, TILE_ID_MASK, TilePaletteCycle2d, TileProjection2d, TilemapChunk2d,
+    blob47_index_from_neighbors, canonicalize_blob47_mask, cardinal16_index_from_neighbors,
+    generate_blob47_tileset_rgba8, whole_ticks_per_frame_2d,
 };
 pub use ttf_msdf::{
     MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_CMAP_ENTRIES, MAX_TTF_COMPOSITE_COMPONENTS,
@@ -158,9 +168,10 @@ pub use ttf_msdf::{
 pub use ui::{
     ClipStack2d, IndexedImage2d, IndexedPngError2d, MAX_INDEXED_IMAGE_DIM_2D,
     MAX_INDEXED_PNG_BYTES_2D, MAX_INDEXED_PNG_CHUNKS_2D, MAX_INDEXED_PNG_UNCOMPRESSED_BYTES_2D,
-    MAX_PALETTE_COLORS_PER_ROW_2D, MAX_PALETTE_ROWS_2D, MAX_UI_FRAME_DIM_2D, NineSlice2d,
-    Palette2d, PaletteStrip2d, decode_indexed_png_2d, encode_indexed_png_2d,
-    generate_ui_frame_rgba8, intersect_clip_rect_2d,
+    MAX_NINE_SLICE_QUADS_2D, MAX_PALETTE_COLORS_PER_ROW_2D, MAX_PALETTE_ROWS_2D,
+    MAX_UI_FRAME_DIM_2D, NineSlice2d, Palette2d, PaletteStrip2d, SliceMode2d,
+    decode_indexed_png_2d, encode_indexed_png_2d, generate_ui_frame_rgba8, intersect_clip_rect_2d,
+    tile_runs_2d,
 };
 pub use visibility2d::{
     FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, GpuFogOfWar2dUniform,

@@ -10,9 +10,52 @@ use engine_gpu::{BlendMode, TextureSlotHandle};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use serde::{Deserialize, Serialize};
 
 use crate::renderer::Sprite2d;
 use crate::sort_key::Layer2d;
+
+/// Hardened policy cap on total [`Sprite2d`] quads emitted by a single [`NineSlice2d::emit_sprites`]
+/// call (`4096` quads), bounding memory and GPU instance traffic even under adversarial
+/// `size_px / border_px` ratios in [`SliceMode2d::Tile`] mode.
+pub const MAX_NINE_SLICE_QUADS_2D: u32 = 4096;
+
+/// How a [`NineSlice2d`] edge or center region fills its destination span (`engine_ui::SliceMode` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SliceMode2d {
+    /// One quad stretched smoothly across the region with nearest sampling.
+    #[default]
+    Stretch,
+    /// Repeats the source region 1:1 in texels, cropping the trailing fractional run cleanly.
+    Tile,
+    /// Skips emitting quads for the region (e.g. hollow UI frame center).
+    Hidden,
+}
+
+/// Splits `length` pixels into `1:1` runs of `tile` pixels (`(offset, run_len)`), cropping the
+/// trailing run when `length` is not an exact multiple (`engine_ui::tile_runs` parity).
+///
+/// Returns an empty `Vec` when `length == 0` or `tile == 0`, and caps the returned run count at
+/// [`MAX_NINE_SLICE_QUADS_2D`] so adversarial `u32::MAX` inputs never over-allocate.
+#[must_use]
+pub fn tile_runs_2d(length: u32, tile: u32) -> Vec<(u32, u32)> {
+    if length == 0 || tile == 0 {
+        return Vec::new();
+    }
+    let count = length.div_ceil(tile).min(MAX_NINE_SLICE_QUADS_2D);
+    let mut runs = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for i in 0..count {
+        let Some(offset) = i.checked_mul(tile) else {
+            break;
+        };
+        if offset >= length {
+            break;
+        }
+        runs.push((offset, tile.min(length - offset)));
+    }
+    runs
+}
 
 /// Crisp 9-slice 2D panel emitter (`[left, top, right, bottom]` border insets in texels).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,6 +66,10 @@ pub struct NineSlice2d {
     pub tex_size_px: [u32; 2],
     /// Unstretched corner/edge border insets `[left, top, right, bottom]` in pixels.
     pub border_px: [u32; 4],
+    /// Fill mode for the 4 border edges (default [`SliceMode2d::Stretch`]).
+    pub edges_mode: SliceMode2d,
+    /// Fill mode for the interior center region (default [`SliceMode2d::Stretch`]).
+    pub center_mode: SliceMode2d,
     /// Linear RGBA tint multiplier.
     pub tint: [f32; 4],
     /// Render layer (default [`Layer2d::UI`]).
@@ -32,7 +79,8 @@ pub struct NineSlice2d {
 }
 
 impl NineSlice2d {
-    /// Creates a 9-slice panel descriptor on [`Layer2d::UI`] with white tint.
+    /// Creates a 9-slice panel descriptor on [`Layer2d::UI`] with white tint and
+    /// [`SliceMode2d::Stretch`] edges and center.
     #[must_use]
     pub const fn new(
         texture: TextureSlotHandle,
@@ -43,14 +91,45 @@ impl NineSlice2d {
             texture,
             tex_size_px,
             border_px,
+            edges_mode: SliceMode2d::Stretch,
+            center_mode: SliceMode2d::Stretch,
             tint: [1.0, 1.0, 1.0, 1.0],
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
         }
     }
 
-    /// Emits up to 9 exact UV-sliced [`Sprite2d`] quads covering `(pos_px, size_px)` with zero
-    /// corner distortion. Returns the number of emitted quads.
+    /// Configures the fill mode for the 4 border edges ([`SliceMode2d::Stretch`], [`SliceMode2d::Tile`],
+    /// or [`SliceMode2d::Hidden`]).
+    #[must_use]
+    pub const fn with_edges_mode(mut self, edges_mode: SliceMode2d) -> Self {
+        self.edges_mode = edges_mode;
+        self
+    }
+
+    /// Configures the fill mode for the interior center cell ([`SliceMode2d::Stretch`],
+    /// [`SliceMode2d::Tile`], or [`SliceMode2d::Hidden`]).
+    #[must_use]
+    pub const fn with_center_mode(mut self, center_mode: SliceMode2d) -> Self {
+        self.center_mode = center_mode;
+        self
+    }
+
+    /// Configures both border-edge and center [`SliceMode2d`] fill modes (`engine_ui::nine_slice` parity).
+    #[must_use]
+    pub const fn with_slice_modes(
+        mut self,
+        edges_mode: SliceMode2d,
+        center_mode: SliceMode2d,
+    ) -> Self {
+        self.edges_mode = edges_mode;
+        self.center_mode = center_mode;
+        self
+    }
+
+    /// Emits exact UV-sliced [`Sprite2d`] quads covering `(pos_px, size_px)` with zero corner
+    /// distortion, honoring [`Self::edges_mode`] and [`Self::center_mode`] up to
+    /// [`MAX_NINE_SLICE_QUADS_2D`]. Returns the number of emitted quads.
     pub fn emit_sprites(
         &self,
         pos_px: [f32; 2],
@@ -58,6 +137,13 @@ impl NineSlice2d {
         base_id: u64,
         out: &mut Vec<Sprite2d>,
     ) -> u32 {
+        if !pos_px[0].is_finite()
+            || !pos_px[1].is_finite()
+            || !size_px[0].is_finite()
+            || !size_px[1].is_finite()
+        {
+            return 0;
+        }
         let tw = f32::from(u16::try_from(self.tex_size_px[0].max(1)).unwrap_or(16));
         let th = f32::from(u16::try_from(self.tex_size_px[1].max(1)).unwrap_or(16));
         let w = size_px[0].max(0.0);
@@ -66,10 +152,24 @@ impl NineSlice2d {
             return 0;
         }
 
-        let b_l = f32::from(u16::try_from(self.border_px[0]).unwrap_or(0));
-        let b_t = f32::from(u16::try_from(self.border_px[1]).unwrap_or(0));
-        let b_r = f32::from(u16::try_from(self.border_px[2]).unwrap_or(0));
-        let b_b = f32::from(u16::try_from(self.border_px[3]).unwrap_or(0));
+        let raw_bl = f32::from(u16::try_from(self.border_px[0]).unwrap_or(0));
+        let raw_bt = f32::from(u16::try_from(self.border_px[1]).unwrap_or(0));
+        let raw_br = f32::from(u16::try_from(self.border_px[2]).unwrap_or(0));
+        let raw_bb = f32::from(u16::try_from(self.border_px[3]).unwrap_or(0));
+
+        // Fit borders to source texture dimensions so center UV bounds never invert.
+        let (b_l, b_r) = if raw_bl + raw_br > tw && (raw_bl + raw_br) > 0.0 {
+            let l = (tw * raw_bl / (raw_bl + raw_br)).floor();
+            (l, (tw - l).max(0.0))
+        } else {
+            (raw_bl, raw_br)
+        };
+        let (b_t, b_b) = if raw_bt + raw_bb > th && (raw_bt + raw_bb) > 0.0 {
+            let t = (th * raw_bt / (raw_bt + raw_bb)).floor();
+            (t, (th - t).max(0.0))
+        } else {
+            (raw_bt, raw_bb)
+        };
 
         // Clamp drawn border widths gracefully when panel is smaller than left+right / top+bottom.
         let scale_x = if b_l + b_r > w && (b_l + b_r) > 0.0 {
@@ -89,8 +189,21 @@ impl NineSlice2d {
 
         let xs = [pos_px[0], pos_px[0] + dl, pos_px[0] + w - dr, pos_px[0] + w];
         let ys = [pos_px[1], pos_px[1] + dt, pos_px[1] + h - db, pos_px[1] + h];
-        let us = [0.0, (b_l / tw).min(1.0), (1.0 - b_r / tw).max(0.0), 1.0];
-        let vs = [0.0, (b_t / th).min(1.0), (1.0 - b_b / th).max(0.0), 1.0];
+        // When borders shrink to fit a smaller destination (`dl < b_l`), crop corners 1:1 from
+        // the outer texture edges (`engine_ui::nine_slice` parity); when `dl == b_l`, preserve
+        // exact 0-ULP `[0.0, b_l/tw, 1.0 - b_r/tw, 1.0]` UV endpoints.
+        let us = if scale_x < 1.0 {
+            [0.0, (dl / tw).min(1.0), (1.0 - dr / tw).max(0.0), 1.0]
+        } else {
+            [0.0, (b_l / tw).min(1.0), (1.0 - b_r / tw).max(0.0), 1.0]
+        };
+        let vs = if scale_y < 1.0 {
+            [0.0, (dt / th).min(1.0), (1.0 - db / th).max(0.0), 1.0]
+        } else {
+            [0.0, (b_t / th).min(1.0), (1.0 - b_b / th).max(0.0), 1.0]
+        };
+        let mid_tw = (tw - b_l - b_r).max(0.0);
+        let mid_th = (th - b_t - b_b).max(0.0);
 
         let mut emitted = 0u32;
         for row in 0..3 {
@@ -99,19 +212,125 @@ impl NineSlice2d {
                 continue;
             }
             for col in 0..3 {
+                if emitted >= MAX_NINE_SLICE_QUADS_2D {
+                    return emitted;
+                }
                 let qw = xs[col + 1] - xs[col];
                 if qw <= 0.0 {
                     continue;
                 }
-                let mut sp = Sprite2d::new(self.texture, [xs[col], ys[row]], [qw, qh]);
-                sp.uv_rect = [us[col], vs[row], us[col + 1], vs[row + 1]];
-                sp.tint = self.tint;
-                sp.layer = self.layer;
-                sp.blend = self.blend;
-                sp.sort_y = pos_px[1];
-                sp.stable_id = base_id.saturating_add(u64::from(emitted));
-                out.push(sp);
-                emitted = emitted.saturating_add(1);
+                let cell_mode = match (row == 1, col == 1) {
+                    (false, false) => SliceMode2d::Stretch,
+                    (true, true) => self.center_mode,
+                    _ => self.edges_mode,
+                };
+                match cell_mode {
+                    SliceMode2d::Hidden => {}
+                    SliceMode2d::Stretch => {
+                        let u0 = if col == 1 {
+                            (b_l / tw).min(1.0)
+                        } else {
+                            us[col]
+                        };
+                        let u1 = if col == 1 {
+                            (1.0 - b_r / tw).max(0.0)
+                        } else {
+                            us[col + 1]
+                        };
+                        let v0 = if row == 1 {
+                            (b_t / th).min(1.0)
+                        } else {
+                            vs[row]
+                        };
+                        let v1 = if row == 1 {
+                            (1.0 - b_b / th).max(0.0)
+                        } else {
+                            vs[row + 1]
+                        };
+                        if (col == 1 && mid_tw <= 0.0) || (row == 1 && mid_th <= 0.0) {
+                            continue;
+                        }
+                        let mut sp = Sprite2d::new(self.texture, [xs[col], ys[row]], [qw, qh]);
+                        sp.uv_rect = [u0, v0, u1, v1];
+                        sp.tint = self.tint;
+                        sp.layer = self.layer;
+                        sp.blend = self.blend;
+                        sp.sort_y = pos_px[1];
+                        sp.stable_id = base_id.saturating_add(u64::from(emitted));
+                        out.push(sp);
+                        emitted = emitted.saturating_add(1);
+                    }
+                    SliceMode2d::Tile => {
+                        let step_x = if col == 1 { mid_tw } else { qw };
+                        let step_y = if row == 1 { mid_th } else { qh };
+                        if step_x <= 0.0 || step_y <= 0.0 {
+                            continue;
+                        }
+                        let base_u0 = if col == 1 {
+                            (b_l / tw).min(1.0)
+                        } else {
+                            us[col]
+                        };
+                        let base_u1 = if col == 1 {
+                            (1.0 - b_r / tw).max(0.0)
+                        } else {
+                            us[col + 1]
+                        };
+                        let base_v0 = if row == 1 {
+                            (b_t / th).min(1.0)
+                        } else {
+                            vs[row]
+                        };
+                        let base_v1 = if row == 1 {
+                            (1.0 - b_b / th).max(0.0)
+                        } else {
+                            vs[row + 1]
+                        };
+                        let mut iy: u32 = 0;
+                        while emitted < MAX_NINE_SLICE_QUADS_2D {
+                            #[allow(clippy::cast_precision_loss)]
+                            let oy = (iy as f32) * step_y;
+                            if oy >= qh {
+                                break;
+                            }
+                            let sub_h = (qh - oy).min(step_y);
+                            let v1 = if row == 1 {
+                                base_v0 + (base_v1 - base_v0) * (sub_h / step_y)
+                            } else {
+                                base_v1
+                            };
+                            let mut ix: u32 = 0;
+                            while emitted < MAX_NINE_SLICE_QUADS_2D {
+                                #[allow(clippy::cast_precision_loss)]
+                                let ox = (ix as f32) * step_x;
+                                if ox >= qw {
+                                    break;
+                                }
+                                let sub_w = (qw - ox).min(step_x);
+                                let u1 = if col == 1 {
+                                    base_u0 + (base_u1 - base_u0) * (sub_w / step_x)
+                                } else {
+                                    base_u1
+                                };
+                                let mut sp = Sprite2d::new(
+                                    self.texture,
+                                    [xs[col] + ox, ys[row] + oy],
+                                    [sub_w, sub_h],
+                                );
+                                sp.uv_rect = [base_u0, base_v0, u1, v1];
+                                sp.tint = self.tint;
+                                sp.layer = self.layer;
+                                sp.blend = self.blend;
+                                sp.sort_y = pos_px[1];
+                                sp.stable_id = base_id.saturating_add(u64::from(emitted));
+                                out.push(sp);
+                                emitted = emitted.saturating_add(1);
+                                ix = ix.saturating_add(1);
+                            }
+                            iy = iy.saturating_add(1);
+                        }
+                    }
+                }
             }
         }
         emitted
@@ -1174,6 +1393,38 @@ impl Palette2d {
                 .unwrap_or(*px);
             out.extend_from_slice(&mapped);
         }
+        out
+    }
+
+    /// Returns a cloned [`Palette2d`] with `entries[first_slot .. first_slot + slot_count]`
+    /// rotated deterministically on `u64` fixed ticks at `fps` (`fixed_hz` ticks/sec, suitable
+    /// for in-place `PaletteStrip2d::set_row` / `Renderer2d::update_palette_row` water/fire cycling).
+    #[must_use]
+    pub fn cycled_subrange(
+        &self,
+        first_slot: u8,
+        slot_count: u8,
+        fps: f32,
+        tick: u64,
+        fixed_hz: f32,
+    ) -> Self {
+        let mut out = self.clone();
+        if !(fps.is_finite() && fps > 0.0) || slot_count < 2 {
+            return out;
+        }
+        let start = usize::from(first_slot);
+        if start >= out.entries.len() {
+            return out;
+        }
+        let avail = out.entries.len() - start;
+        let len = usize::from(slot_count).min(avail);
+        if len < 2 {
+            return out;
+        }
+        let per_step = u64::from(crate::tilemap::whole_ticks_per_frame_2d(fps, fixed_hz));
+        let len_u64 = u64::try_from(len).unwrap_or(1);
+        let shift = usize::try_from((tick / per_step) % len_u64).unwrap_or(0);
+        out.entries[start..start + len].rotate_right(shift);
         out
     }
 }

@@ -35,6 +35,11 @@ use crate::sdf_font::{
     GpuSdfGlyph2d, MAX_SDF_GLYPHS_2D, SDF_TEXT_2D_WGSL, SDF_TEXT_BLEND, SdfFontHandle2d,
     SdfGlyphQuad2d, pack_gpu_sdf_glyph,
 };
+use crate::shadow2d::{
+    IndexedShadowCaster2d, MAX_SHADOW_QUADS_2D, Shadow2dGpuResources, ShadowGridUniformGpu,
+    ShadowQuadGpu, ShadowResolveUniformGpu, ShadowSettings2d, SpriteShadowCaster2d,
+    build_caster_shadow_2d, build_indexed_caster_shadow_2d,
+};
 use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
 use crate::sort_key::{Layer2d, RenderLayer2d, SortKey2d, SortingGroup2d, YSort2d};
 use crate::ui::{IndexedImage2d, PaletteStrip2d};
@@ -370,6 +375,9 @@ pub struct Sprite2d {
     pub sort_y: f32,
     /// Clockwise rotation around [`Self::effective_pivot_uv`] in radians (`0.0` = axis-aligned).
     pub rotation_rad: f32,
+    /// Horizontal foliage sway shear (`x' = x + sway_shear_x * y` around [`Self::effective_pivot_uv`];
+    /// `0.0` = unsheared, `engine_render::sway` parity).
+    pub sway_shear_x: f32,
     /// Normalized pivot `[u, v]` in unflipped sprite-frame coordinates (`[0.5, 0.5]` = center,
     /// `[0.5, 1.0]` = bottom-center foot). Automatically mirrors across `1.0 - u` / `1.0 - v`
     /// when `flip_x` / `flip_y` is enabled (`engine_render::Sprite` parity).
@@ -409,6 +417,7 @@ impl Sprite2d {
             blend: BlendMode::AlphaBlend,
             sort_y: pos_px[1] + size_px[1],
             rotation_rad: 0.0,
+            sway_shear_x: 0.0,
             pivot_uv: [0.5, 0.5],
             flip_x: false,
             flip_y: false,
@@ -478,8 +487,40 @@ impl Sprite2d {
         ]
     }
 
-    /// Returns `true` when `size_px > 0.0` and `pos_px`, `size_px`, `rotation_rad`, and `pivot_uv`
-    /// are all finite (matching the CPU rasterizer validity contract).
+    /// Sets horizontal foliage sway shear (`x' = x + sway_shear_x * y` around [`Self::effective_pivot_uv`]).
+    #[must_use]
+    pub const fn with_sway_shear_x(mut self, sway_shear_x: f32) -> Self {
+        self.sway_shear_x = sway_shear_x;
+        self
+    }
+
+    /// Applies deterministic whole-texel foliage sway around [`Self::effective_pivot_uv`], keeping
+    /// the pivot row pinned while displacing the top row by `sway_offset_2d(amplitude_px, anchor_x, clock)`
+    /// (`engine_render::sway::sway_sprite` parity). Returns `true` when non-zero sway was applied.
+    pub fn apply_foliage_sway(&mut self, amplitude_px: f32, clock: SwayClock2d) -> bool {
+        if self.rotation_rad != 0.0 || !self.has_valid_draw_transform() {
+            return false;
+        }
+        let [pu, pv] = self.effective_pivot_uv();
+        let anchor_x = self.pos_px[0] + pu * self.size_px[0];
+        let dx = sway_offset_2d(amplitude_px, anchor_x, clock);
+        let pivot_px = [pu * self.size_px[0], pv * self.size_px[1]];
+        let linear = [[1.0, 0.0], [self.sway_shear_x, 1.0]];
+        let Some(sheared) = apply_sway_shear_2d(linear, pivot_px, self.flip_y, dx) else {
+            return false;
+        };
+        let zt = if clock.texel_zoom.is_finite() {
+            clock.texel_zoom.max(1.0)
+        } else {
+            1.0
+        };
+        self.pos_px[0] = (self.pos_px[0] * zt + 0.5).floor() / zt;
+        self.sway_shear_x = sheared[1][0];
+        true
+    }
+
+    /// Returns `true` when `size_px > 0.0` and `pos_px`, `size_px`, `rotation_rad`, `sway_shear_x`,
+    /// and `pivot_uv` are all finite (matching the CPU rasterizer validity contract).
     #[must_use]
     pub fn has_valid_draw_transform(&self) -> bool {
         self.size_px[0].is_finite()
@@ -489,27 +530,33 @@ impl Sprite2d {
             && self.pos_px[0].is_finite()
             && self.pos_px[1].is_finite()
             && self.rotation_rad.is_finite()
+            && self.sway_shear_x.is_finite()
             && self.pivot_uv[0].is_finite()
             && self.pivot_uv[1].is_finite()
     }
 
     /// Effective `pos_size.xy` uploaded to `SpriteInstanceGpu` so the center-pivot WGSL shader
-    /// rotates around `pos_px + effective_pivot_uv() * size_px` with 0-ULP drift on default sprites.
+    /// rotates and shears around `pos_px + effective_pivot_uv() * size_px` with 0-ULP drift on default sprites.
     #[must_use]
     pub fn packed_gpu_pos_px(&self) -> [f32; 2] {
         let [pu, pv] = self.effective_pivot_uv();
         if !self.rotation_rad.is_finite()
-            || self.rotation_rad == 0.0
+            || !self.sway_shear_x.is_finite()
+            || (self.rotation_rad == 0.0 && self.sway_shear_x == 0.0)
             || ((pu - 0.5).abs() <= f32::EPSILON && (pv - 0.5).abs() <= f32::EPSILON)
         {
             return self.pos_px;
         }
-        let (s, c) = self.rotation_rad.sin_cos();
+        let (s, c) = if self.rotation_rad == 0.0 {
+            (0.0, 1.0)
+        } else {
+            self.rotation_rad.sin_cos()
+        };
         let (w, h) = (self.size_px[0], self.size_px[1]);
         let anchor_x = self.pos_px[0] + pu * w;
         let anchor_y = self.pos_px[1] + pv * h;
-        let off_x = (0.5 - pu) * w;
         let off_y = (0.5 - pv) * h;
+        let off_x = (0.5 - pu) * w + self.sway_shear_x * off_y;
         let cx = anchor_x + (off_x * c - off_y * s);
         let cy = anchor_y + (off_x * s + off_y * c);
         [cx - 0.5 * w, cy - 0.5 * h]
@@ -615,7 +662,68 @@ pub fn sway_offset_2d(amplitude_px: f32, world_x: f32, clock: SwayClock2d) -> f3
         return 0.0;
     }
     let raw = (amplitude_px * phase.sin() * zt).round() / zt;
-    if raw.is_finite() { raw } else { 0.0 }
+    if raw == 0.0 || !raw.is_finite() {
+        0.0
+    } else {
+        raw
+    }
+}
+
+/// Shears column-major `2×2` basis `linear = [x_axis, y_axis]` so frame row `0` moves `dx` world
+/// pixels relative to the pivot row (`engine_render::sway::apply_sway_shear` parity).
+///
+/// Returns `None` when `dx == 0.0`, non-finite, `flip_y`, `pivot_px[1] <= 0.0`, or `linear` is
+/// rotated, already sheared, vertically mirrored (`y_axis[1] <= 0.0`), or degenerate.
+#[must_use]
+pub fn apply_sway_shear_2d(
+    linear: [[f32; 2]; 2],
+    pivot_px: [f32; 2],
+    flip_y: bool,
+    dx: f32,
+) -> Option<[[f32; 2]; 2]> {
+    let ([ax_x, ax_y], [ay_x, ay_y]) = (linear[0], linear[1]);
+    let upright = ax_y == 0.0
+        && ay_x == 0.0
+        && ax_x != 0.0
+        && ay_y > 0.0
+        && ax_x.is_finite()
+        && ay_y.is_finite();
+    if dx == 0.0
+        || !dx.is_finite()
+        || flip_y
+        || !pivot_px[0].is_finite()
+        || !pivot_px[1].is_finite()
+        || pivot_px[1] <= 0.0
+        || !upright
+    {
+        return None;
+    }
+    let s = -dx / (pivot_px[1] * ax_x);
+    let new_ay_x = ax_x * s;
+    new_ay_x
+        .is_finite()
+        .then_some([[ax_x, 0.0], [new_ay_x, ay_y]])
+}
+
+/// Strips horizontal sway shear from column-major `2×2` basis `linear = [x_axis, y_axis]`
+/// (`engine_render::sway::strip_sway_shear` parity; returns `None` when rotated or non-finite).
+#[must_use]
+pub fn strip_sway_shear_2d(linear: [[f32; 2]; 2]) -> Option<[[f32; 2]; 2]> {
+    (linear[0][1] == 0.0 && linear[0][0].is_finite() && linear[1][1].is_finite())
+        .then_some([linear[0], [0.0, linear[1][1]]])
+}
+
+/// Whole-texel horizontal shift of rasterized frame row `row` relative to its unswayed column for
+/// top displacement `dx_texels` and `pivot_rows` rows above the foot
+/// (`engine_render::sway::sway_row_shift_texels` parity).
+#[must_use]
+pub fn sway_row_shift_texels_2d(row: u32, pivot_rows: u32, dx_texels: i32) -> i32 {
+    #[allow(clippy::cast_precision_loss)]
+    let shift = (dx_texels as f32) * (1.0 - ((row as f32) + 0.5) / (pivot_rows.max(1) as f32));
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        (shift - 0.5).ceil() as i32
+    }
 }
 
 pub(crate) fn collect_shared_group_anchors_raw_2d(
@@ -926,6 +1034,9 @@ pub struct IndexedSprite2d {
     pub sort_y: f32,
     /// Clockwise rotation in radians around `pos_px + effective_pivot_uv() * size_px`.
     pub rotation_rad: f32,
+    /// Horizontal foliage sway shear (`x' = x + sway_shear_x * y` around [`Self::effective_pivot_uv`];
+    /// `0.0` = unsheared, `engine_render::sway` parity).
+    pub sway_shear_x: f32,
     /// Normalized quad-local rotation/anchor pivot `[u, v]` (default `[0.5, 0.5]`).
     pub pivot_uv: [f32; 2],
     /// Horizontal UV + pivot mirror.
@@ -970,6 +1081,7 @@ impl IndexedSprite2d {
             blend: BlendMode::AlphaBlend,
             sort_y: pos_px[1] + size_px[1],
             rotation_rad: 0.0,
+            sway_shear_x: 0.0,
             pivot_uv: [0.5, 0.5],
             flip_x: false,
             flip_y: false,
@@ -1044,8 +1156,40 @@ impl IndexedSprite2d {
         ]
     }
 
-    /// Returns `true` when `size_px > 0.0` and `pos_px`, `size_px`, `rotation_rad`, and `pivot_uv`
-    /// are all finite (matching the CPU rasterizer validity contract).
+    /// Sets horizontal foliage sway shear (`x' = x + sway_shear_x * y` around [`Self::effective_pivot_uv`]).
+    #[must_use]
+    pub const fn with_sway_shear_x(mut self, sway_shear_x: f32) -> Self {
+        self.sway_shear_x = sway_shear_x;
+        self
+    }
+
+    /// Applies deterministic whole-texel foliage sway around [`Self::effective_pivot_uv`], keeping
+    /// the pivot row pinned while displacing the top row by `sway_offset_2d(amplitude_px, anchor_x, clock)`
+    /// (`engine_render::sway::sway_sprite` parity). Returns `true` when non-zero sway was applied.
+    pub fn apply_foliage_sway(&mut self, amplitude_px: f32, clock: SwayClock2d) -> bool {
+        if self.rotation_rad != 0.0 || !self.has_valid_draw_transform() {
+            return false;
+        }
+        let [pu, pv] = self.effective_pivot_uv();
+        let anchor_x = self.pos_px[0] + pu * self.size_px[0];
+        let dx = sway_offset_2d(amplitude_px, anchor_x, clock);
+        let pivot_px = [pu * self.size_px[0], pv * self.size_px[1]];
+        let linear = [[1.0, 0.0], [self.sway_shear_x, 1.0]];
+        let Some(sheared) = apply_sway_shear_2d(linear, pivot_px, self.flip_y, dx) else {
+            return false;
+        };
+        let zt = if clock.texel_zoom.is_finite() {
+            clock.texel_zoom.max(1.0)
+        } else {
+            1.0
+        };
+        self.pos_px[0] = (self.pos_px[0] * zt + 0.5).floor() / zt;
+        self.sway_shear_x = sheared[1][0];
+        true
+    }
+
+    /// Returns `true` when `size_px > 0.0` and `pos_px`, `size_px`, `rotation_rad`, `sway_shear_x`,
+    /// and `pivot_uv` are all finite (matching the CPU rasterizer validity contract).
     #[must_use]
     pub fn has_valid_draw_transform(&self) -> bool {
         self.size_px[0].is_finite()
@@ -1055,26 +1199,32 @@ impl IndexedSprite2d {
             && self.pos_px[0].is_finite()
             && self.pos_px[1].is_finite()
             && self.rotation_rad.is_finite()
+            && self.sway_shear_x.is_finite()
             && self.pivot_uv[0].is_finite()
             && self.pivot_uv[1].is_finite()
     }
 
-    /// Effective `pos_size.xy` uploaded to `SpriteInstanceGpu` for arbitrary pivot rotation.
+    /// Effective `pos_size.xy` uploaded to `SpriteInstanceGpu` for arbitrary pivot rotation and sway shear.
     #[must_use]
     pub fn packed_gpu_pos_px(&self) -> [f32; 2] {
         let [pu, pv] = self.effective_pivot_uv();
         if !self.rotation_rad.is_finite()
-            || self.rotation_rad == 0.0
+            || !self.sway_shear_x.is_finite()
+            || (self.rotation_rad == 0.0 && self.sway_shear_x == 0.0)
             || ((pu - 0.5).abs() <= f32::EPSILON && (pv - 0.5).abs() <= f32::EPSILON)
         {
             return self.pos_px;
         }
-        let (s, c) = self.rotation_rad.sin_cos();
+        let (s, c) = if self.rotation_rad == 0.0 {
+            (0.0, 1.0)
+        } else {
+            self.rotation_rad.sin_cos()
+        };
         let (w, h) = (self.size_px[0], self.size_px[1]);
         let anchor_x = self.pos_px[0] + pu * w;
         let anchor_y = self.pos_px[1] + pv * h;
-        let off_x = (0.5 - pu) * w;
         let off_y = (0.5 - pv) * h;
+        let off_x = (0.5 - pu) * w + self.sway_shear_x * off_y;
         let cx = anchor_x + (off_x * c - off_y * s);
         let cy = anchor_y + (off_x * s + off_y * c);
         [cx - 0.5 * w, cy - 0.5 * h]
@@ -1151,7 +1301,7 @@ struct SpriteInstanceGpu {
     tex_index: u32,
     rot_cos: f32,
     rot_sin: f32,
-    _pad: u32,
+    shear_x: f32,
     /// `[flash_r, flash_g, flash_b, flash_amount]`
     fx_flash: [f32; 4],
     /// `[outline_r, outline_g, outline_b, outline_a]`
@@ -1248,6 +1398,15 @@ pub struct FrameStats2d {
     pub fog_of_war_active: bool,
     /// Whether the lazy GPU 2D weather / mist / volumetric light shaft pass executed this frame.
     pub weather_active: bool,
+    /// Whether the lazy `R8Unorm` `Max`-blend 2D cast/contact shadow pass executed this frame.
+    #[serde(default)]
+    pub shadow_active: bool,
+    /// Total 2D shadow mask quads (cast silhouettes + contact-ellipse rows) rendered this frame (`0` when unused).
+    #[serde(default)]
+    pub shadow_quad_count: u32,
+    /// Number of instanced draw calls issued in `"shadow_mask_2d"` (`0` when unused).
+    #[serde(default)]
+    pub shadow_draw_calls: u32,
 }
 
 struct CoreSprites2dFeature;
@@ -1293,7 +1452,7 @@ struct InstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) tint: vec4<f32>,
     @location(3) tex_index: u32,
-    @location(4) rot_cos_sin: vec2<f32>,
+    @location(4) rot_cos_sin_shear: vec3<f32>,
     @location(5) fx_flash: vec4<f32>,
     @location(6) fx_outline: vec4<f32>,
     @location(7) fx_dissolve_color_desat: vec4<f32>,
@@ -1347,9 +1506,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     );
     let corner = corners[vid];
     let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
-    let c = inst.rot_cos_sin.x;
-    let s = inst.rot_cos_sin.y;
-    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let c = inst.rot_cos_sin_shear.x;
+    let s = inst.rot_cos_sin_shear.y;
+    let lx = local.x + local.y * inst.rot_cos_sin_shear.z;
+    let rotated = vec2<f32>(lx * c - local.y * s, lx * s + local.y * c);
     let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
     let world_px = center + rotated;
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
@@ -1450,7 +1610,7 @@ struct InstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) tint: vec4<f32>,
     @location(3) palette_row: u32,
-    @location(4) rot_cos_sin: vec2<f32>,
+    @location(4) rot_cos_sin_shear: vec3<f32>,
     @location(5) fx_flash: vec4<f32>,
     @location(6) fx_outline: vec4<f32>,
     @location(7) fx_dissolve_color_desat: vec4<f32>,
@@ -1513,9 +1673,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     );
     let corner = corners[vid];
     let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
-    let c = inst.rot_cos_sin.x;
-    let s = inst.rot_cos_sin.y;
-    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let c = inst.rot_cos_sin_shear.x;
+    let s = inst.rot_cos_sin_shear.y;
+    let lx = local.x + local.y * inst.rot_cos_sin_shear.z;
+    let rotated = vec2<f32>(lx * c - local.y * s, lx * s + local.y * c);
     let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
     let world_px = center + rotated;
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
@@ -1620,7 +1781,7 @@ struct InstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) tint: vec4<f32>,
     @location(3) tex_index: u32,
-    @location(4) rot_cos_sin: vec2<f32>,
+    @location(4) rot_cos_sin_shear: vec3<f32>,
     @location(5) fx_flash: vec4<f32>,
     @location(6) fx_outline: vec4<f32>,
     @location(7) fx_dissolve_color_desat: vec4<f32>,
@@ -1675,9 +1836,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     );
     let corner = corners[vid];
     let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
-    let c = inst.rot_cos_sin.x;
-    let s = inst.rot_cos_sin.y;
-    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let c = inst.rot_cos_sin_shear.x;
+    let s = inst.rot_cos_sin_shear.y;
+    let lx = local.x + local.y * inst.rot_cos_sin_shear.z;
+    let rotated = vec2<f32>(lx * c - local.y * s, lx * s + local.y * c);
     let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
     let world_px = center + rotated;
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
@@ -1779,7 +1941,7 @@ struct InstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) flip_rot: vec4<f32>,
     @location(3) tex_index: u32,
-    @location(4) rot_cos_sin: vec2<f32>,
+    @location(4) rot_cos_sin_shear: vec3<f32>,
 };
 
 struct VsOut {
@@ -1798,9 +1960,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     );
     let corner = corners[vid];
     let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
-    let c = inst.rot_cos_sin.x;
-    let s = inst.rot_cos_sin.y;
-    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let c = inst.rot_cos_sin_shear.x;
+    let s = inst.rot_cos_sin_shear.y;
+    let lx = local.x + local.y * inst.rot_cos_sin_shear.z;
+    let rotated = vec2<f32>(lx * c - local.y * s, lx * s + local.y * c);
     let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
     let world_px = center + rotated;
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
@@ -1850,7 +2013,7 @@ struct InstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) flip_rot: vec4<f32>,
     @location(3) tex_index: u32,
-    @location(4) rot_cos_sin: vec2<f32>,
+    @location(4) rot_cos_sin_shear: vec3<f32>,
 };
 
 struct VsOut {
@@ -1870,9 +2033,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     );
     let corner = corners[vid];
     let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
-    let c = inst.rot_cos_sin.x;
-    let s = inst.rot_cos_sin.y;
-    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let c = inst.rot_cos_sin_shear.x;
+    let s = inst.rot_cos_sin_shear.y;
+    let lx = local.x + local.y * inst.rot_cos_sin_shear.z;
+    let rotated = vec2<f32>(lx * c - local.y * s, lx * s + local.y * c);
     let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
     let world_px = center + rotated;
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
@@ -3889,7 +4053,7 @@ fn sprite_instance_layout() -> VertexBufferLayout {
             VertexAttribute {
                 offset: 52,
                 shader_location: 4,
-                format: VertexFormat::Float32x2,
+                format: VertexFormat::Float32x3,
             },
             VertexAttribute {
                 offset: 64,
@@ -3944,7 +4108,7 @@ fn sprite_normal_instance_layout() -> VertexBufferLayout {
             VertexAttribute {
                 offset: 52,
                 shader_location: 4,
-                format: VertexFormat::Float32x2,
+                format: VertexFormat::Float32x3,
             },
         ],
     }
@@ -4805,6 +4969,7 @@ pub struct Renderer2d {
     fog_of_war: Option<FogOfWar2dResources>,
     weather: Option<Weather2dResources>,
     stencil: Option<StencilMask2dResources>,
+    shadow: Option<Shadow2dGpuResources>,
     index_textures: Vec<IndexTexSlot2d>,
     palette_strips: Vec<PaletteStripSlot2d>,
     indexed_gpu: Option<IndexedSpriteGpuResources>,
@@ -5157,6 +5322,7 @@ impl Renderer2d {
             fog_of_war: None,
             weather: None,
             stencil: None,
+            shadow: None,
             index_textures: Vec::new(),
             palette_strips: Vec::new(),
             indexed_gpu: None,
@@ -5921,6 +6087,9 @@ impl Renderer2d {
         if let Some(stencil) = self.stencil.as_mut() {
             stencil.resize(gpu, new_w, new_h)?;
         }
+        if let Some(shadow) = self.shadow.as_mut() {
+            shadow.resize(gpu, new_w, new_h)?;
+        }
         let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
         let old_normal = std::mem::replace(&mut self.scene_normal, new_normal);
         let old_lit = std::mem::replace(&mut self.lit_color, new_lit);
@@ -5970,6 +6139,13 @@ impl Renderer2d {
     #[must_use]
     pub const fn table_mode(&self) -> ResourceTableMode {
         self.table.mode()
+    }
+
+    /// Lazily allocated `TextureFormat::R8Unorm` 2D cast/contact shadow mask texture (`None` until
+    /// at least one frame renders active 2D shadows).
+    #[must_use]
+    pub fn shadow_mask_texture(&self) -> Option<TextureHandle> {
+        self.shadow.as_ref().map(|s| s.mask_tex)
     }
 
     /// Renders a sorted batch of 2D sprites (plus optional dynamic 2D lighting) into the
@@ -6355,6 +6531,9 @@ impl Renderer2d {
             post_fx,
             None,
             None,
+            &[],
+            &[],
+            None,
         )
     }
 
@@ -6388,6 +6567,83 @@ impl Renderer2d {
             post_fx,
             None,
             None,
+            &[],
+            &[],
+            None,
+        )
+    }
+
+    /// Renders sorted 2D sprites with lazy `R8Unorm` `Max`-blend cast-silhouette and Pillow-exact
+    /// contact-ellipse shadows (`shadow_settings`), resolving shadows between layers
+    /// `< shadow_settings.receivers_below` and layers `>= shadow_settings.receivers_below` (zero GPU
+    /// shadow allocations or passes when disabled or empty).
+    pub fn render_with_shadows(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shadow_casters: &[SpriteShadowCaster2d],
+        shadow_settings: &ShadowSettings2d,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal_ex(
+            gpu,
+            camera.to_uniform(),
+            &[],
+            &[],
+            sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            None,
+            shadow_casters,
+            &[],
+            Some(shadow_settings),
+        )
+    }
+
+    /// Renders sorted RGBA8 & GPU-indexed 2D sprites + hardware stencil masks + lazy `R8Unorm`
+    /// `Max`-blend cast-silhouette and Pillow-exact contact-ellipse shadows across both RGBA8 and
+    /// GPU-indexed casters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_indexed_with_shadows(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        masks: &[SpriteMask2d],
+        indexed_masks: &[IndexedSpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        shadow_casters: &[SpriteShadowCaster2d],
+        indexed_shadow_casters: &[IndexedShadowCaster2d],
+        shadow_settings: Option<&ShadowSettings2d>,
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal_ex(
+            gpu,
+            camera.to_uniform(),
+            masks,
+            indexed_masks,
+            sprites,
+            indexed_sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            lighting_settings,
+            post_fx,
+            None,
+            None,
+            shadow_casters,
+            indexed_shadow_casters,
+            shadow_settings,
         )
     }
 
@@ -6450,6 +6706,9 @@ impl Renderer2d {
             lighting_settings,
             post_fx,
             None,
+            None,
+            &[],
+            &[],
             None,
         )?;
         Ok((tex, sub_texel_frac, stats))
@@ -6542,6 +6801,9 @@ impl Renderer2d {
             post_fx,
             fog_of_war,
             weather,
+            &[],
+            &[],
+            None,
         )
     }
 
@@ -6563,6 +6825,9 @@ impl Renderer2d {
         post_fx: Option<&PostFx2dSettings>,
         fog_of_war: Option<&FogOfWar2dPass<'_>>,
         weather: Option<&Weather2dSettings>,
+        shadow_casters: &[SpriteShadowCaster2d],
+        indexed_shadow_casters: &[IndexedShadowCaster2d],
+        shadow_settings: Option<&ShadowSettings2d>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
         enum DrawItem<'a> {
             Sprite(&'a Sprite2d),
@@ -6657,7 +6922,10 @@ impl Renderer2d {
         self.instance_ring.begin_frame();
         self.sdf_ring.begin_frame();
         self.sdf_text_ring.begin_frame();
-        let has_any_indexed = !indexed_sprites.is_empty() || !indexed_masks.is_empty();
+        let has_any_indexed = !indexed_sprites.is_empty()
+            || !indexed_masks.is_empty()
+            || (shadow_settings.is_some_and(ShadowSettings2d::is_active)
+                && !indexed_shadow_casters.is_empty());
         if has_any_indexed {
             if self.indexed_gpu.is_none() {
                 self.indexed_gpu = Some(IndexedSpriteGpuResources::new(
@@ -6768,7 +7036,7 @@ impl Renderer2d {
                 tex_index: resolved.shader_index,
                 rot_cos,
                 rot_sin,
-                _pad: 0,
+                shear_x: m.sprite.sway_shear_x,
                 fx_flash: [0.0; 4],
                 fx_outline: [0.0; 4],
                 fx_dissolve_color_desat: [0.0; 4],
@@ -6882,7 +7150,7 @@ impl Renderer2d {
                 tex_index: u32::from(im.sprite.palette_row),
                 rot_cos,
                 rot_sin,
-                _pad: 0,
+                shear_x: im.sprite.sway_shear_x,
                 fx_flash: [0.0; 4],
                 fx_outline: [0.0; 4],
                 fx_dissolve_color_desat: [0.0; 4],
@@ -7056,6 +7324,104 @@ impl Renderer2d {
             self.mesh2d = Some(Mesh2dResources::new(gpu, self.camera_bgl)?);
         }
 
+        let mut shadow_contact_quads: Vec<ShadowQuadGpu> = Vec::new();
+        let mut shadow_rgba_raw: Vec<(BindGroupHandle, ShadowQuadGpu)> = Vec::new();
+        let mut shadow_indexed_raw: Vec<(BindGroupHandle, ShadowQuadGpu)> = Vec::new();
+        let shadow_cap = usize::try_from(MAX_SHADOW_QUADS_2D).unwrap_or(16_384);
+        if let Some(sh_cfg) = shadow_settings.filter(|s| s.is_active()) {
+            let total_now = |c: &[ShadowQuadGpu],
+                             r: &[(BindGroupHandle, ShadowQuadGpu)],
+                             ix: &[(BindGroupHandle, ShadowQuadGpu)]|
+             -> usize {
+                c.len().saturating_add(r.len()).saturating_add(ix.len())
+            };
+            for sc in shadow_casters {
+                if total_now(&shadow_contact_quads, &shadow_rgba_raw, &shadow_indexed_raw)
+                    >= shadow_cap
+                {
+                    break;
+                }
+                let built = build_caster_shadow_2d(sc, sh_cfg);
+                if let Some(sil) = built.silhouette
+                    && total_now(&shadow_contact_quads, &shadow_rgba_raw, &shadow_indexed_raw)
+                        < shadow_cap
+                {
+                    let resolved = self.table.resolve_or_error(sc.sprite.texture);
+                    shadow_rgba_raw.push((
+                        resolved.bind_group,
+                        ShadowQuadGpu::from_quad(&sil, resolved.shader_index),
+                    ));
+                }
+                for cq in &built.contact {
+                    if total_now(&shadow_contact_quads, &shadow_rgba_raw, &shadow_indexed_raw)
+                        >= shadow_cap
+                    {
+                        break;
+                    }
+                    shadow_contact_quads.push(ShadowQuadGpu::from_quad(cq, 0));
+                }
+            }
+            for isc in indexed_shadow_casters {
+                if total_now(&shadow_contact_quads, &shadow_rgba_raw, &shadow_indexed_raw)
+                    >= shadow_cap
+                {
+                    break;
+                }
+                let idx_u = usize::try_from(isc.sprite.index_texture.index()).unwrap_or(usize::MAX);
+                let pal_u = usize::try_from(isc.sprite.palette.index()).unwrap_or(usize::MAX);
+                let Some((idx_tex, _)) = self
+                    .index_textures
+                    .get(idx_u)
+                    .filter(|s| s.generation == isc.sprite.index_texture.generation())
+                    .and_then(|s| s.live)
+                else {
+                    continue;
+                };
+                let Some((pal_tex, _)) = self
+                    .palette_strips
+                    .get(pal_u)
+                    .filter(|s| s.generation == isc.sprite.palette.generation())
+                    .and_then(|s| s.live)
+                else {
+                    continue;
+                };
+                let Some(igpu) = self.indexed_gpu.as_mut() else {
+                    continue;
+                };
+                let pair_bg = igpu.bind_group_for_pair(
+                    gpu,
+                    isc.sprite.index_texture.index(),
+                    idx_tex,
+                    isc.sprite.palette.index(),
+                    pal_tex,
+                    self.nearest_sampler,
+                )?;
+                let built = build_indexed_caster_shadow_2d(isc, sh_cfg);
+                if let Some(sil) = built.silhouette
+                    && total_now(&shadow_contact_quads, &shadow_rgba_raw, &shadow_indexed_raw)
+                        < shadow_cap
+                {
+                    shadow_indexed_raw.push((pair_bg, ShadowQuadGpu::from_quad(&sil, 0)));
+                }
+                for cq in &built.contact {
+                    if total_now(&shadow_contact_quads, &shadow_rgba_raw, &shadow_indexed_raw)
+                        >= shadow_cap
+                    {
+                        break;
+                    }
+                    shadow_contact_quads.push(ShadowQuadGpu::from_quad(cq, 0));
+                }
+            }
+        }
+        let shadow_active = !shadow_contact_quads.is_empty()
+            || !shadow_rgba_raw.is_empty()
+            || !shadow_indexed_raw.is_empty();
+        let shadow_split_layer = if shadow_active {
+            shadow_settings.map(|s| s.receivers_below)
+        } else {
+            None
+        };
+
         let mut instances = Vec::with_capacity(sprites.len());
         let mut indexed_instances = Vec::with_capacity(indexed_sprites.len());
         let mut normal_instances: Vec<SpriteInstanceGpu> = Vec::new();
@@ -7065,6 +7431,7 @@ impl Renderer2d {
         let mut glyph_instances = Vec::with_capacity(sdf_glyphs.len());
         let mut mesh_vertices: Vec<Vertex2d> = Vec::new();
         let mut mesh_indices: Vec<u32> = Vec::new();
+        let mut world_receiver_ops: Vec<DrawOp> = Vec::new();
         let mut world_ops: Vec<DrawOp> = Vec::new();
         let mut ui_ops: Vec<DrawOp> = Vec::new();
         let mut sprite_draw_calls: u32 = 0;
@@ -7153,7 +7520,7 @@ impl Renderer2d {
                         tex_index: u32::from(isprite.palette_row),
                         rot_cos,
                         rot_sin,
-                        _pad: 0,
+                        shear_x: isprite.sway_shear_x,
                         fx_flash: [
                             fx.flash_color[0],
                             fx.flash_color[1],
@@ -7178,6 +7545,10 @@ impl Renderer2d {
                         defer_ui_overlay && item_sort_key.outer_layer() >= RenderLayer2d::UI;
                     let target_ops = if is_ui_unlit {
                         &mut ui_ops
+                    } else if shadow_split_layer
+                        .is_some_and(|cut| item_sort_key.outer_layer() < cut)
+                    {
+                        &mut world_receiver_ops
                     } else {
                         &mut world_ops
                     };
@@ -7254,7 +7625,7 @@ impl Renderer2d {
                         tex_index: resolved.shader_index,
                         rot_cos,
                         rot_sin,
-                        _pad: 0,
+                        shear_x: sprite.sway_shear_x,
                         fx_flash: [
                             fx.flash_color[0],
                             fx.flash_color[1],
@@ -7301,7 +7672,7 @@ impl Renderer2d {
                             tex_index: norm_res.shader_index,
                             rot_cos,
                             rot_sin,
-                            _pad: 0,
+                            shear_x: sprite.sway_shear_x,
                             fx_flash: [0.0; 4],
                             fx_outline: [0.0; 4],
                             fx_dissolve_color_desat: [0.0; 4],
@@ -7325,6 +7696,10 @@ impl Renderer2d {
                     }
                     let target_ops = if is_ui_unlit {
                         &mut ui_ops
+                    } else if shadow_split_layer
+                        .is_some_and(|cut| item_sort_key.outer_layer() < cut)
+                    {
+                        &mut world_receiver_ops
                     } else {
                         &mut world_ops
                     };
@@ -7371,6 +7746,10 @@ impl Renderer2d {
                     };
                     let target_ops = if defer_ui_overlay && shape.layer >= Layer2d::UI {
                         &mut ui_ops
+                    } else if shadow_split_layer
+                        .is_some_and(|cut| item_sort_key.outer_layer() < cut)
+                    {
+                        &mut world_receiver_ops
                     } else {
                         &mut world_ops
                     };
@@ -7410,6 +7789,10 @@ impl Renderer2d {
                     glyph_instances.push(pack_gpu_sdf_glyph(glyph));
                     let target_ops = if defer_ui_overlay && glyph.layer >= Layer2d::UI {
                         &mut ui_ops
+                    } else if shadow_split_layer
+                        .is_some_and(|cut| item_sort_key.outer_layer() < cut)
+                    {
+                        &mut world_receiver_ops
                     } else {
                         &mut world_ops
                     };
@@ -7477,6 +7860,10 @@ impl Renderer2d {
                     };
                     let target_ops = if defer_ui_overlay && mesh.layer >= Layer2d::UI {
                         &mut ui_ops
+                    } else if shadow_split_layer
+                        .is_some_and(|cut| item_sort_key.outer_layer() < cut)
+                    {
+                        &mut world_receiver_ops
                     } else {
                         &mut world_ops
                     };
@@ -7814,6 +8201,135 @@ impl Renderer2d {
             .as_ref()
             .map_or([None; 8], |ig| ig.mask_write_pipes);
 
+        struct ShadowPassPlan2d {
+            mask_tex: TextureHandle,
+            pass_bg: BindGroupHandle,
+            slice: engine_gpu::RingSlice,
+            contact_pipe: RenderPipelineHandle,
+            contact_end: u32,
+            rgba_pipe: RenderPipelineHandle,
+            rgba_batches: Vec<(BindGroupHandle, u32, u32)>,
+            indexed_pipe: Option<RenderPipelineHandle>,
+            indexed_batches: Vec<(BindGroupHandle, u32, u32)>,
+            resolve_pipe: RenderPipelineHandle,
+            resolve_bg: BindGroupHandle,
+        }
+
+        let mut shadow_quad_count = 0u32;
+        let mut shadow_draw_calls = 0u32;
+        let mut shadow_pass_plan: Option<ShadowPassPlan2d> = None;
+        if shadow_active && let Some(sh_cfg) = shadow_settings {
+            if self.shadow.is_none() {
+                self.shadow = Some(Shadow2dGpuResources::new(
+                    gpu,
+                    self.config.width,
+                    self.config.height,
+                    self.table.mode(),
+                    self.table.bind_group_layout(),
+                    self.camera_ubo,
+                    self.config.max_sprites_per_frame,
+                )?);
+            }
+            let indexed_bgl_opt = self.indexed_gpu.as_ref().map(|ig| ig.bgl);
+            if let Some(sh) = self.shadow.as_mut() {
+                sh.ring.begin_frame();
+                let indexed_pipe_opt = if !shadow_indexed_raw.is_empty()
+                    && let Some(ibgl) = indexed_bgl_opt
+                {
+                    Some(sh.ensure_indexed_pipe(gpu, ibgl)?)
+                } else {
+                    None
+                };
+                let resolve_pipe = if active_channel_bits != 0 {
+                    sh.ensure_resolve_stencil_passthrough(gpu)?
+                } else {
+                    sh.resolve_pipe
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let scene_zoom = sh_cfg.zoom.max(1) as f32;
+                #[allow(clippy::cast_precision_loss)]
+                let art_zoom = sh_cfg.art_zoom() as f32;
+                #[allow(clippy::cast_precision_loss)]
+                let density_f = sh_cfg.scene_density.max(1) as f32;
+                let pad_world = if sh_cfg.scene_density > 1 {
+                    1.0 / art_zoom
+                } else {
+                    0.0
+                };
+                let grid_u = ShadowGridUniformGpu {
+                    scene_zoom_art_zoom_density_pad: [scene_zoom, art_zoom, density_f, pad_world],
+                };
+                let resolve_u = ShadowResolveUniformGpu {
+                    color_opacity: [
+                        sh_cfg.color_rgb[0].clamp(0.0, 1.0),
+                        sh_cfg.color_rgb[1].clamp(0.0, 1.0),
+                        sh_cfg.color_rgb[2].clamp(0.0, 1.0),
+                        sh_cfg.opacity.clamp(0.0, 1.0),
+                    ],
+                };
+                gpu.write_buffer(sh.grid_ubo, 0, bytemuck::bytes_of(&grid_u))?;
+                gpu.write_buffer(sh.resolve_ubo, 0, bytemuck::bytes_of(&resolve_u))?;
+
+                let mut all_shadow_quads: Vec<ShadowQuadGpu> = Vec::with_capacity(
+                    shadow_contact_quads
+                        .len()
+                        .saturating_add(shadow_rgba_raw.len())
+                        .saturating_add(shadow_indexed_raw.len()),
+                );
+                let contact_end = u32::try_from(shadow_contact_quads.len()).unwrap_or(0);
+                all_shadow_quads.extend_from_slice(&shadow_contact_quads);
+                if contact_end > 0 {
+                    shadow_draw_calls = shadow_draw_calls.saturating_add(1);
+                }
+
+                let mut rgba_batches: Vec<(BindGroupHandle, u32, u32)> = Vec::new();
+                for &(bg, q) in &shadow_rgba_raw {
+                    let cur = u32::try_from(all_shadow_quads.len()).unwrap_or(0);
+                    all_shadow_quads.push(q);
+                    if let Some(last) = rgba_batches.last_mut()
+                        && last.0 == bg
+                    {
+                        last.2 = cur.saturating_add(1);
+                    } else {
+                        rgba_batches.push((bg, cur, cur.saturating_add(1)));
+                        shadow_draw_calls = shadow_draw_calls.saturating_add(1);
+                    }
+                }
+
+                let mut indexed_batches: Vec<(BindGroupHandle, u32, u32)> = Vec::new();
+                if indexed_pipe_opt.is_some() {
+                    for &(bg, q) in &shadow_indexed_raw {
+                        let cur = u32::try_from(all_shadow_quads.len()).unwrap_or(0);
+                        all_shadow_quads.push(q);
+                        if let Some(last) = indexed_batches.last_mut()
+                            && last.0 == bg
+                        {
+                            last.2 = cur.saturating_add(1);
+                        } else {
+                            indexed_batches.push((bg, cur, cur.saturating_add(1)));
+                            shadow_draw_calls = shadow_draw_calls.saturating_add(1);
+                        }
+                    }
+                }
+
+                shadow_quad_count = u32::try_from(all_shadow_quads.len()).unwrap_or(0);
+                let sh_slice = sh.ring.write_slice(gpu, &all_shadow_quads)?;
+                shadow_pass_plan = Some(ShadowPassPlan2d {
+                    mask_tex: sh.mask_tex,
+                    pass_bg: sh.pass_bg,
+                    slice: sh_slice,
+                    contact_pipe: sh.contact_pipe,
+                    contact_end,
+                    rgba_pipe: sh.rgba_pipe,
+                    rgba_batches,
+                    indexed_pipe: indexed_pipe_opt,
+                    indexed_batches,
+                    resolve_pipe,
+                    resolve_bg: sh.resolve_bg,
+                });
+            }
+        }
+
         let mut enc: FrameEncoder = gpu.create_encoder("renderer2d_frame");
         if used_compute_lighting
             && let Some(LightingResources::ComputeStorage {
@@ -7878,6 +8394,7 @@ impl Renderer2d {
             }
         }
         let scissor_changes = mask_scissor_changes
+            .saturating_add(count_scissor_changes(&world_receiver_ops))
             .saturating_add(count_scissor_changes(&world_ops))
             .saturating_add(count_scissor_changes(&ui_ops));
 
@@ -8071,8 +8588,62 @@ impl Renderer2d {
                     }
                 }
             }
+            if current_scissor != full_scissor {
+                pass.set_scissor_rect(
+                    full_scissor[0],
+                    full_scissor[1],
+                    full_scissor[2],
+                    full_scissor[3],
+                );
+            }
             Ok(())
         };
+
+        if let Some(ref sh_plan) = shadow_pass_plan {
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "shadow_mask_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        sh_plan.mask_tex,
+                        ClearColor::TRANSPARENT,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_bind_group(0, sh_plan.pass_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        sh_plan.slice.buffer,
+                        sh_plan.slice.offset,
+                        Some(sh_plan.slice.size_bytes),
+                    )?;
+                    pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
+                    if sh_plan.contact_end > 0 {
+                        pass.set_pipeline(sh_plan.contact_pipe)?;
+                        pass.draw_indexed(0..6, 0, 0..sh_plan.contact_end);
+                    }
+                    if !sh_plan.rgba_batches.is_empty() {
+                        pass.set_pipeline(sh_plan.rgba_pipe)?;
+                        for &(bg, start, end) in &sh_plan.rgba_batches {
+                            pass.set_bind_group(1, bg)?;
+                            pass.draw_indexed(0..6, 0, start..end);
+                        }
+                    }
+                    if let Some(ipipe) = sh_plan.indexed_pipe
+                        && !sh_plan.indexed_batches.is_empty()
+                    {
+                        pass.set_pipeline(ipipe)?;
+                        for &(bg, start, end) in &sh_plan.indexed_batches {
+                            pass.set_bind_group(1, bg)?;
+                            pass.draw_indexed(0..6, 0, start..end);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
 
         let [cr, cg, cb, ca] = self.config.clear_rgba8;
         let sprites_depth_attachment =
@@ -8175,6 +8746,12 @@ impl Renderer2d {
                     }
                 }
                 let world_pipes = stencil_pass_pipes.as_ref().unwrap_or(&plain_pass_pipes);
+                if let Some(ref sh_plan) = shadow_pass_plan {
+                    emit_ops(pass, &world_receiver_ops, world_pipes)?;
+                    pass.set_pipeline(sh_plan.resolve_pipe)?;
+                    pass.set_bind_group(0, sh_plan.resolve_bg)?;
+                    pass.draw(0..3, 0..1);
+                }
                 emit_ops(pass, &world_ops, world_pipes)
             },
         )?;
@@ -8624,6 +9201,9 @@ impl Renderer2d {
                 postfx_active,
                 fog_of_war_active,
                 weather_active,
+                shadow_active,
+                shadow_quad_count,
+                shadow_draw_calls,
             },
         ))
     }
@@ -8727,6 +9307,9 @@ impl Renderer2d {
         }
         if let Some(stencil) = self.stencil.take() {
             stencil.destroy(gpu)?;
+        }
+        if let Some(shadow) = self.shadow.take() {
+            shadow.destroy(gpu)?;
         }
         if let Some(igpu) = self.indexed_gpu.take() {
             igpu.destroy(gpu)?;
@@ -8857,16 +9440,7 @@ pub fn rasterize_masked_sprites_2d<'a>(
     let hf = height as f32;
 
     let sample_sprite_texel = |sp: &Sprite2d, world_x: f32, world_y: f32| -> Option<[u8; 4]> {
-        if !sp.size_px[0].is_finite()
-            || !sp.size_px[1].is_finite()
-            || sp.size_px[0] <= 0.0
-            || sp.size_px[1] <= 0.0
-            || !sp.pos_px[0].is_finite()
-            || !sp.pos_px[1].is_finite()
-            || !sp.rotation_rad.is_finite()
-            || !sp.pivot_uv[0].is_finite()
-            || !sp.pivot_uv[1].is_finite()
-        {
+        if !sp.has_valid_draw_transform() {
             return None;
         }
         let (tex_w, tex_h, tex_bytes) = texture_lookup(sp.texture)?;
@@ -8888,8 +9462,13 @@ pub fn rasterize_masked_sprites_2d<'a>(
         let dx = world_x - anchor_x;
         let dy = world_y - anchor_y;
         let (s, c) = sp.rotation_rad.sin_cos();
-        let local_x = dx * c + dy * s;
+        let rx = dx * c + dy * s;
         let local_y = -dx * s + dy * c;
+        let local_x = if sp.sway_shear_x == 0.0 {
+            rx
+        } else {
+            rx - sp.sway_shear_x * local_y
+        };
         let corner_x = local_x / sp.size_px[0] + pu;
         let corner_y = local_y / sp.size_px[1] + pv;
         if !(0.0..1.0).contains(&corner_x) || !(0.0..1.0).contains(&corner_y) {
@@ -9137,16 +9716,7 @@ pub fn rasterize_indexed_sprites_2d<'a>(
 
     let sample_indexed_texel =
         |sp: &IndexedSprite2d, world_x: f32, world_y: f32| -> Option<[u8; 4]> {
-            if !sp.size_px[0].is_finite()
-                || !sp.size_px[1].is_finite()
-                || sp.size_px[0] <= 0.0
-                || sp.size_px[1] <= 0.0
-                || !sp.pos_px[0].is_finite()
-                || !sp.pos_px[1].is_finite()
-                || !sp.rotation_rad.is_finite()
-                || !sp.pivot_uv[0].is_finite()
-                || !sp.pivot_uv[1].is_finite()
-            {
+            if !sp.has_valid_draw_transform() {
                 return None;
             }
             let img = index_lookup(sp.index_texture)?;
@@ -9165,8 +9735,13 @@ pub fn rasterize_indexed_sprites_2d<'a>(
             let dx = world_x - anchor_x;
             let dy = world_y - anchor_y;
             let (s, c) = sp.rotation_rad.sin_cos();
-            let local_x = dx * c + dy * s;
+            let rx = dx * c + dy * s;
             let local_y = -dx * s + dy * c;
+            let local_x = if sp.sway_shear_x == 0.0 {
+                rx
+            } else {
+                rx - sp.sway_shear_x * local_y
+            };
             let corner_x = local_x / sp.size_px[0] + pu;
             let corner_y = local_y / sp.size_px[1] + pv;
             if !(0.0..1.0).contains(&corner_x) || !(0.0..1.0).contains(&corner_y) {
