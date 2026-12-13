@@ -1362,6 +1362,28 @@ impl StudioState {
         Err(reason)
     }
 
+    /// Loads script `rel` from the project as opening the project and installing a map do
+    /// ([`ScriptWorkspaceState::load_missing_drafts_from`]) when Studio holds no copy and the
+    /// file reads as text (one it could not load when the project opened, since fixed outside
+    /// Studio), so opening it shows the file's own text, clean, rather than a made-up draft that
+    /// Play would run and Save would write over it, and Problems judge that copy. A copy Studio
+    /// holds is kept; a script with no file loads nothing.
+    #[cfg(not(target_family = "wasm"))]
+    fn load_unheld_script(&mut self, rel: &str) {
+        let root = self
+            .files
+            .project_root
+            .clone()
+            .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
+        let held = self.scripts.documents.contains_key(rel);
+        self.scripts
+            .load_missing_drafts_from(&root, &[rel.to_owned()]);
+        if !held && self.scripts.documents.contains_key(rel) {
+            // Problems judged the file Studio could not load; judge the copy it now holds.
+            self.refresh_validation();
+        }
+    }
+
     /// The project validation reads files from, and Play reads a script Studio does not hold.
     #[cfg(not(target_family = "wasm"))]
     fn validation_root(&self) -> Option<std::path::PathBuf> {
@@ -5391,8 +5413,11 @@ end
                 }
                 ProjectItemKind::Script => {
                     #[cfg(not(target_family = "wasm"))]
-                    if self.refuse_unloadable_script(&norm).is_err() {
-                        return;
+                    {
+                        if self.refuse_unloadable_script(&norm).is_err() {
+                            return;
+                        }
+                        self.load_unheld_script(&norm);
                     }
                     self.files.open_or_focus_tab(OpenTabKind::Script {
                         rel_path: norm.clone(),

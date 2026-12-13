@@ -6,7 +6,8 @@
 //! and export's words, never as missing, and its Files panel lists such a file as present, as
 //! MCP's `project_files` does. Opening such a file, from the Files panel or the Inspector,
 //! adding a starter template over it, or switching to a Script tab for it that Studio holds no
-//! copy of, refuses in validation's words and makes up no draft.
+//! copy of, refuses in validation's words and makes up no draft. Once fixed outside Studio, it
+//! opens from Files with the file's own text.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -632,6 +633,131 @@ fn the_inspector_keeps_its_results_for_other_scripts() {
     s.open_script_for_entity(SceneEntityId(2), GUIDE);
     assert_eq!(s.last_error_banner, None, "held copy opens");
     assert_eq!(s.scripts.documents[GUIDE].source, held);
+}
+
+/// A script Studio could not load when the project opened (not UTF-8 text, unreadable, over the
+/// cap and not text), since fixed outside Studio, opens from Files with the file's own text,
+/// clean, loaded as opening the project loads scripts. It used to open a made-up template draft,
+/// which Play ran and Save wrote over the fixed file. Nothing is written on opening, saving
+/// keeps the file's text, and Studio's problems equal MCP's. MCP has no script-open verb; it
+/// lists the file as present and reports no problem for it.
+#[test]
+fn a_script_fixed_outside_studio_opens_its_file_from_files() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        let (_p, root) = with_prefabs();
+        let fixed = std::fs::read_to_string(root.join(GUIDE))
+            .unwrap()
+            .replace("Greets", "Welcomes");
+        std::fs::write(root.join(GUIDE), &bytes).unwrap();
+        if unreadable && !make_unreadable(&root.join(GUIDE)) {
+            eprintln!("skipped {case}: this user can read a file with no permissions");
+            continue;
+        }
+        let mut s = studio(&root);
+        assert!(
+            !s.scripts.documents.contains_key(GUIDE),
+            "{case}: not loaded"
+        );
+        if unreadable {
+            restore_permissions(&root.join(GUIDE));
+        }
+        std::fs::write(root.join(GUIDE), &fixed).unwrap();
+        let before = files(&root);
+
+        s.last_error_banner = None;
+        s.open_project_file(GUIDE);
+        assert_eq!(s.last_error_banner, None, "{case}");
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (fixed.as_str(), false),
+            "{case}: the file's own text, clean"
+        );
+        assert!(script_tab_open(&s, GUIDE), "{case}");
+        assert_eq!(studio_listed(&s, GUIDE), Some(false), "{case}");
+        assert_eq!(files(&root), before, "{case}: nothing written");
+
+        let mut c = open(&root, true);
+        assert_eq!(studio_problems(&s), mcp_problems(&mut c), "{case}");
+        assert_eq!(mcp_listed(&mut c, GUIDE), Some(false), "{case}");
+        drop(c);
+        s.start_play().unwrap();
+        s.stop_play();
+        s.execute_command_action(engine_editor::CommandAction::SaveScene);
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            fixed,
+            "{case}: saving keeps the file's text"
+        );
+    }
+}
+
+/// A Files open keeps its results for other scripts: a valid or uncompilable script Studio holds
+/// opens that copy, clean; a script with no file opens its Missing entry and makes no draft; one
+/// Studio could not load is refused (item 112); and a copy Studio holds over a file since
+/// changed outside Studio, or deleted, opens the held copy, not the file.
+#[test]
+fn a_files_open_keeps_its_results_for_other_scripts() {
+    for text in [None, Some(BROKEN)] {
+        let (_p, root) = with_prefabs();
+        if let Some(text) = text {
+            std::fs::write(root.join(GUIDE), text).unwrap();
+        }
+        let file = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+        let mut s = studio(&root);
+        s.open_project_file(GUIDE);
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (file.as_str(), false)
+        );
+        assert!(script_tab_open(&s, GUIDE));
+    }
+
+    let (_p, root) = with_prefabs();
+    std::fs::remove_file(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.open_project_file(GUIDE);
+    assert!(!s.scripts.documents.contains_key(GUIDE), "no draft");
+    assert!(
+        !script_tab_open(&s, GUIDE),
+        "its Missing entry opens instead"
+    );
+
+    let (_p, root) = with_prefabs();
+    std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+    let mut s = studio(&root);
+    s.open_project_file(GUIDE);
+    assert!(s.last_error_banner.is_some(), "refused");
+    assert!(!s.scripts.documents.contains_key(GUIDE), "no draft");
+
+    for gone in [false, true] {
+        let (_q, root) = with_prefabs();
+        let mut s = studio(&root);
+        let held = s.scripts.documents[GUIDE].source.clone();
+        if gone {
+            std::fs::remove_file(root.join(GUIDE)).unwrap();
+        } else {
+            std::fs::write(
+                root.join(GUIDE),
+                "# Changed outside Studio\nobject Guide\nend\n",
+            )
+            .unwrap();
+        }
+        s.last_error_banner = None;
+        s.open_project_file(GUIDE);
+        assert_eq!(s.last_error_banner, None, "held copy opens");
+        assert_eq!(s.scripts.documents[GUIDE].source, held, "the held copy");
+        assert!(script_tab_open(&s, GUIDE));
+    }
 }
 
 /// The index of Studio's Script tab for `path`, if one is open.
