@@ -81,25 +81,54 @@ pub struct MeshData3d {
 
 impl MeshData3d {
     /// Computes a tight conservative local-space bounding sphere `(center, radius)` enclosing all vertices.
+    ///
+    /// Evaluates min/max bounds and radius in `f64` (`DVec3`) so large finite coordinates
+    /// (`> 1e19`) never overflow `f32` squared distance to `+Inf`.
     #[must_use]
     pub fn bounding_sphere(&self) -> ([f32; 3], f32) {
         if self.vertices.is_empty() {
             return ([0.0, 0.0, 0.0], 0.0);
         }
-        let mut min_p = Vec3::splat(f32::INFINITY);
-        let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+        let mut min_p = glam::DVec3::splat(f64::INFINITY);
+        let mut max_p = glam::DVec3::splat(f64::NEG_INFINITY);
+        let mut any_finite = false;
         for v in &self.vertices {
-            let p = Vec3::from_array(v.position);
-            min_p = min_p.min(p);
-            max_p = max_p.max(p);
+            if v.position.iter().all(|c| c.is_finite()) {
+                let p = glam::DVec3::new(
+                    f64::from(v.position[0]),
+                    f64::from(v.position[1]),
+                    f64::from(v.position[2]),
+                );
+                min_p = min_p.min(p);
+                max_p = max_p.max(p);
+                any_finite = true;
+            }
         }
-        let center = (min_p + max_p) * 0.5;
-        let mut radius_sq = 0.0_f32;
+        if !any_finite {
+            return ([0.0, 0.0, 0.0], 0.0);
+        }
+        let center = min_p * 0.5 + max_p * 0.5;
+        let mut radius_sq = 0.0_f64;
         for v in &self.vertices {
-            let d = Vec3::from_array(v.position) - center;
-            radius_sq = radius_sq.max(d.length_squared());
+            if v.position.iter().all(|c| c.is_finite()) {
+                let p = glam::DVec3::new(
+                    f64::from(v.position[0]),
+                    f64::from(v.position[1]),
+                    f64::from(v.position[2]),
+                );
+                radius_sq = radius_sq.max((p - center).length_squared());
+            }
         }
-        (center.to_array(), radius_sq.sqrt())
+        let radius = radius_sq.sqrt().clamp(0.0, f64::from(f32::MAX));
+        #[allow(clippy::cast_possible_truncation)]
+        (
+            [
+                center.x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+                center.y.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+                center.z.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
+            ],
+            radius as f32,
+        )
     }
 }
 
@@ -108,7 +137,11 @@ impl MeshData3d {
 pub fn generate_uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshData3d {
     let segments = segments.clamp(6, 128);
     let rings = rings.clamp(4, 96);
-    let r = radius.max(0.01);
+    let r = if radius.is_finite() {
+        radius.clamp(0.01, 1.0e12)
+    } else {
+        0.5
+    };
 
     let stride = segments + 1;
     let mut vertices =
@@ -185,9 +218,16 @@ fn quad_tangent(corners: &[[f32; 3]; 4], normal: [f32; 3]) -> [f32; 4] {
 /// Generates a hard-edged 24-vertex box centered at the origin with outward CCW faces and exact tangents.
 #[must_use]
 pub fn generate_box(half_extents: [f32; 3]) -> MeshData3d {
-    let hx = half_extents[0].max(0.01);
-    let hy = half_extents[1].max(0.01);
-    let hz = half_extents[2].max(0.01);
+    let clean_ext = |v: f32| -> f32 {
+        if v.is_finite() {
+            v.clamp(0.01, 1.0e12)
+        } else {
+            0.5
+        }
+    };
+    let hx = clean_ext(half_extents[0]);
+    let hy = clean_ext(half_extents[1]);
+    let hz = clean_ext(half_extents[2]);
 
     let faces: [([[f32; 3]; 4], [f32; 3]); 6] = [
         // +Z front

@@ -226,6 +226,10 @@ impl Mesh2d {
     }
 
     /// Deterministic cross-width `u64` FNV-1a state digest.
+    ///
+    /// Canonicalizes `-0.0 -> +0.0` and quiet `NaN -> 0x7fc0_0000` in explicit little-endian bytes
+    /// and includes all `Mesh2d` fields (`vertices`, `indices`, `texture`, `blend`, `layer`,
+    /// `sort_y`, `clip_rect_px`, and `stable_id`).
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -235,14 +239,65 @@ impl Mesh2d {
                 *state = state.wrapping_mul(0x0100_0000_01b3);
             }
         };
+        let canon_f32 = |v: f32| -> [u8; 4] {
+            let bits = if v == 0.0 {
+                0u32
+            } else if v.is_nan() {
+                0x7fc0_0000u32
+            } else {
+                v.to_bits()
+            };
+            bits.to_le_bytes()
+        };
         let v_len = u64::try_from(self.vertices.len()).unwrap_or(0);
         let i_len = u64::try_from(self.indices.len()).unwrap_or(0);
         mix(&mut h, &v_len.to_le_bytes());
         mix(&mut h, &i_len.to_le_bytes());
-        mix(&mut h, bytemuck::cast_slice(&self.vertices));
+        for v in &self.vertices {
+            for f in [
+                v.pos_px[0],
+                v.pos_px[1],
+                v.uv[0],
+                v.uv[1],
+                v.color[0],
+                v.color[1],
+                v.color[2],
+                v.color[3],
+            ] {
+                mix(&mut h, &canon_f32(f));
+            }
+        }
         for &idx in &self.indices {
             mix(&mut h, &idx.to_le_bytes());
         }
+        match self.texture {
+            Some(tex) => {
+                mix(&mut h, &[1u8]);
+                mix(&mut h, &tex.index().to_le_bytes());
+                mix(&mut h, &tex.generation().to_le_bytes());
+            }
+            None => mix(&mut h, &[0u8]),
+        }
+        let blend_tag: u8 = match self.blend {
+            BlendMode::Opaque => 0,
+            BlendMode::AlphaBlend => 1,
+            BlendMode::PremultipliedAlpha => 2,
+            BlendMode::Additive => 3,
+            _ => 255,
+        };
+        mix(&mut h, &[blend_tag]);
+        mix(&mut h, &self.layer.0.to_le_bytes());
+        mix(&mut h, &canon_f32(self.sort_y));
+        match self.clip_rect_px {
+            Some(r) => {
+                mix(&mut h, &[1u8]);
+                for c in r {
+                    mix(&mut h, &c.to_le_bytes());
+                }
+            }
+            None => mix(&mut h, &[0u8]),
+        }
+        mix(&mut h, &self.stable_id.to_le_bytes());
         h
     }
 }

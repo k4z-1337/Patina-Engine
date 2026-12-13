@@ -64,6 +64,13 @@ impl LookQuality2d {
     pub fn allows_fog_and_vignette(self) -> bool {
         self >= Self::Medium
     }
+
+    /// Returns `true` when this quality tier enables `High` Look passes (world-anchored Dual-Filter
+    /// Kawase bloom; `ADR-0006` §2, D10 parity).
+    #[must_use]
+    pub fn allows_bloom(self) -> bool {
+        self >= Self::High
+    }
 }
 
 /// Generational handle referencing a [`GradeLut2d`] strip uploaded to [`crate::Renderer2d`].

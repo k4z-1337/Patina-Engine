@@ -34,48 +34,75 @@ pub struct Spline2d {
 }
 
 #[inline]
-fn dist_2d(a: [f32; 2], b: [f32; 2]) -> f32 {
+fn clean_pt_f64(p: [f32; 2]) -> [f64; 2] {
+    [
+        if p[0].is_finite() {
+            f64::from(p[0])
+        } else {
+            0.0
+        },
+        if p[1].is_finite() {
+            f64::from(p[1])
+        } else {
+            0.0
+        },
+    ]
+}
+
+#[inline]
+fn f64_to_finite_f32(v: f64) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let out = v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+    out
+}
+
+#[inline]
+fn dist_2d_f64(a: [f64; 2], b: [f64; 2]) -> f64 {
     (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
 #[inline]
-fn lerp_2d(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+fn lerp_2d_f64(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
 /// Evaluates one centripetal (`alpha = 0.5`) Catmull-Rom segment between `p1` and `p2` at `u in [0, 1]`.
-fn eval_centripetal_catmull_rom(
-    p0: [f32; 2],
-    p1: [f32; 2],
-    p2: [f32; 2],
-    p3: [f32; 2],
-    u: f32,
-) -> [f32; 2] {
-    let dt0 = dist_2d(p0, p1).sqrt().max(1e-4);
-    let dt1 = dist_2d(p1, p2).sqrt().max(1e-4);
-    let dt2 = dist_2d(p2, p3).sqrt().max(1e-4);
+fn eval_centripetal_catmull_rom_f64(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    p2: [f64; 2],
+    p3: [f64; 2],
+    u: f64,
+) -> [f64; 2] {
+    let dt0 = dist_2d_f64(p0, p1).sqrt().max(1e-6);
+    let dt1 = dist_2d_f64(p1, p2).sqrt().max(1e-6);
+    let dt2 = dist_2d_f64(p2, p3).sqrt().max(1e-6);
 
-    let t0 = 0.0f32;
+    let t0 = 0.0_f64;
     let t1 = t0 + dt0;
     let t2 = t1 + dt1;
     let t3 = t2 + dt2;
     let t = t1 + (t2 - t1) * u.clamp(0.0, 1.0);
 
-    let a1 = lerp_2d(p0, p1, (t - t0) / (t1 - t0));
-    let a2 = lerp_2d(p1, p2, (t - t1) / (t2 - t1));
-    let a3 = lerp_2d(p2, p3, (t - t2) / (t3 - t2));
+    let a1 = lerp_2d_f64(p0, p1, (t - t0) / (t1 - t0));
+    let a2 = lerp_2d_f64(p1, p2, (t - t1) / (t2 - t1));
+    let a3 = lerp_2d_f64(p2, p3, (t - t2) / (t3 - t2));
 
-    let b1 = lerp_2d(a1, a2, (t - t0) / (t2 - t0));
-    let b2 = lerp_2d(a2, a3, (t - t1) / (t3 - t1));
+    let b1 = lerp_2d_f64(a1, a2, (t - t0) / (t2 - t0));
+    let b2 = lerp_2d_f64(a2, a3, (t - t1) / (t3 - t1));
 
-    lerp_2d(b1, b2, (t - t1) / (t2 - t1))
+    lerp_2d_f64(b1, b2, (t - t1) / (t2 - t1))
 }
 
 #[inline]
-fn normalize_or(v: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
+fn normalize_or_f64(v: [f64; 2], fallback: [f32; 2]) -> [f32; 2] {
     let len = v[0].hypot(v[1]);
-    if len > 1e-6 {
-        [v[0] / len, v[1] / len]
+    if len > 1e-12 && len.is_finite() {
+        #[allow(clippy::cast_possible_truncation)]
+        [(v[0] / len) as f32, (v[1] / len) as f32]
     } else {
         fallback
     }
@@ -110,22 +137,22 @@ impl Spline2d {
         let subs = subdivisions_per_segment.clamp(1, 64);
         let seg_count = if self.closed { n } else { n - 1 };
 
-        let get_pt = |idx: isize| -> [f32; 2] {
+        let get_pt = |idx: isize| -> [f64; 2] {
             if self.closed {
                 let n_i = isize::try_from(n).unwrap_or(1);
                 let wrapped = usize::try_from(idx.rem_euclid(n_i)).unwrap_or(0);
-                self.points[wrapped]
+                clean_pt_f64(self.points[wrapped])
             } else if idx < 0 {
-                // Mirror ghost endpoint for smooth C1 boundary tangent
-                let p0 = self.points[0];
-                let p1 = self.points[1];
+                // Mirror ghost endpoint in `f64` so extreme `f32` control points never overflow!
+                let p0 = clean_pt_f64(self.points[0]);
+                let p1 = clean_pt_f64(self.points[1]);
                 [p0[0] + (p0[0] - p1[0]), p0[1] + (p0[1] - p1[1])]
             } else if usize::try_from(idx).unwrap_or(n) >= n {
-                let last = self.points[n - 1];
-                let prev = self.points[n - 2];
+                let last = clean_pt_f64(self.points[n - 1]);
+                let prev = clean_pt_f64(self.points[n - 2]);
                 [last[0] + (last[0] - prev[0]), last[1] + (last[1] - prev[1])]
             } else {
-                self.points[usize::try_from(idx).unwrap_or(0)]
+                clean_pt_f64(self.points[usize::try_from(idx).unwrap_or(0)])
             }
         };
 
@@ -134,7 +161,7 @@ impl Spline2d {
                 .saturating_mul(usize::try_from(subs).unwrap_or(1))
                 .saturating_add(1),
         );
-        let subs_f = f32::from(u16::try_from(subs).unwrap_or(1));
+        let subs_f = f64::from(subs);
         for seg in 0..seg_count {
             let s_i = isize::try_from(seg).unwrap_or(0);
             let p0 = get_pt(s_i - 1);
@@ -142,22 +169,25 @@ impl Spline2d {
             let p2 = get_pt(s_i + 1);
             let p3 = get_pt(s_i + 2);
             for step in 0..subs {
-                let u = f32::from(u16::try_from(step).unwrap_or(0)) / subs_f;
-                raw_pts.push(eval_centripetal_catmull_rom(p0, p1, p2, p3, u));
+                let u = f64::from(step) / subs_f;
+                raw_pts.push(eval_centripetal_catmull_rom_f64(p0, p1, p2, p3, u));
             }
         }
         if self.closed {
-            raw_pts.push(self.points[0]);
+            raw_pts.push(clean_pt_f64(self.points[0]));
         } else {
-            raw_pts.push(self.points[n - 1]);
+            raw_pts.push(clean_pt_f64(self.points[n - 1]));
         }
 
         let mut out = Vec::with_capacity(raw_pts.len());
-        let mut arc_len = 0.0f32;
+        let mut arc_len = 0.0_f64;
         for i in 0..raw_pts.len() {
             let p = raw_pts[i];
             if i > 0 {
-                arc_len += dist_2d(raw_pts[i - 1], p);
+                let d = dist_2d_f64(raw_pts[i - 1], p);
+                if d.is_finite() {
+                    arc_len += d;
+                }
             }
             let prev = if i > 0 {
                 raw_pts[i - 1]
@@ -173,14 +203,14 @@ impl Spline2d {
             } else {
                 p
             };
-            let tangent = normalize_or([next[0] - prev[0], next[1] - prev[1]], [1.0, 0.0]);
+            let tangent = normalize_or_f64([next[0] - prev[0], next[1] - prev[1]], [1.0, 0.0]);
             // Y-down left-to-right (+X) -> upward normal is [0, -1] = [tangent.y, -tangent.x].
             let normal = [tangent[1], -tangent[0]];
             out.push(SplineSample2d {
-                pos_px: p,
+                pos_px: [f64_to_finite_f32(p[0]), f64_to_finite_f32(p[1])],
                 tangent,
                 normal,
-                arc_length_px: arc_len,
+                arc_length_px: f64_to_finite_f32(arc_len),
             });
         }
         out
@@ -189,25 +219,36 @@ impl Spline2d {
     /// Interpolates exact position, tangent, and outward normal at arc length `dist_px`.
     #[must_use]
     pub fn sample_at_distance(samples: &[SplineSample2d], dist_px: f32) -> Option<SplineSample2d> {
-        let first = samples.first().copied()?;
-        let last = samples.last().copied()?;
+        let clean_sample = |mut s: SplineSample2d| -> SplineSample2d {
+            s.pos_px = s.pos_px.map(|v| if v.is_finite() { v } else { 0.0 });
+            s.tangent = normalize_or_f64(clean_pt_f64(s.tangent), [1.0, 0.0]);
+            s.normal = [s.tangent[1], -s.tangent[0]];
+            if !s.arc_length_px.is_finite() || s.arc_length_px < 0.0 {
+                s.arc_length_px = 0.0;
+            }
+            s
+        };
+        let first = clean_sample(samples.first().copied()?);
+        let last = clean_sample(samples.last().copied()?);
         if samples.len() == 1 || !dist_px.is_finite() || dist_px <= first.arc_length_px {
             return Some(first);
         }
         if dist_px >= last.arc_length_px {
             return Some(last);
         }
+        let dist_f64 = f64::from(dist_px);
         for pair in samples.windows(2) {
-            let a = pair[0];
-            let b = pair[1];
+            let a = clean_sample(pair[0]);
+            let b = clean_sample(pair[1]);
             if dist_px <= b.arc_length_px {
-                let span = (b.arc_length_px - a.arc_length_px).max(1e-6);
-                let t = ((dist_px - a.arc_length_px) / span).clamp(0.0, 1.0);
-                let pos_px = lerp_2d(a.pos_px, b.pos_px, t);
-                let tangent = normalize_or(lerp_2d(a.tangent, b.tangent, t), a.tangent);
+                let span = (f64::from(b.arc_length_px) - f64::from(a.arc_length_px)).max(1e-6);
+                let t = ((dist_f64 - f64::from(a.arc_length_px)) / span).clamp(0.0, 1.0);
+                let p = lerp_2d_f64(clean_pt_f64(a.pos_px), clean_pt_f64(b.pos_px), t);
+                let tan_lerp = lerp_2d_f64(clean_pt_f64(a.tangent), clean_pt_f64(b.tangent), t);
+                let tangent = normalize_or_f64(tan_lerp, a.tangent);
                 let normal = [tangent[1], -tangent[0]];
                 return Some(SplineSample2d {
-                    pos_px,
+                    pos_px: [f64_to_finite_f32(p[0]), f64_to_finite_f32(p[1])],
                     tangent,
                     normal,
                     arc_length_px: dist_px,
@@ -224,21 +265,33 @@ impl Spline2d {
         if samples.len() < 2 || !x_px.is_finite() {
             return None;
         }
+        let x_f64 = f64::from(x_px);
         for pair in samples.windows(2) {
             let a = pair[0];
             let b = pair[1];
-            let min_x = a.pos_px[0].min(b.pos_px[0]);
-            let max_x = a.pos_px[0].max(b.pos_px[0]);
-            if x_px >= min_x && x_px <= max_x {
-                let dx = b.pos_px[0] - a.pos_px[0];
+            if !a.pos_px[0].is_finite()
+                || !a.pos_px[1].is_finite()
+                || !b.pos_px[0].is_finite()
+                || !b.pos_px[1].is_finite()
+            {
+                continue;
+            }
+            let min_x = f64::from(a.pos_px[0].min(b.pos_px[0]));
+            let max_x = f64::from(a.pos_px[0].max(b.pos_px[0]));
+            if x_f64 >= min_x && x_f64 <= max_x {
+                let dx = f64::from(b.pos_px[0]) - f64::from(a.pos_px[0]);
                 let t = if dx.abs() > 1e-6 {
-                    ((x_px - a.pos_px[0]) / dx).clamp(0.0, 1.0)
+                    ((x_f64 - f64::from(a.pos_px[0])) / dx).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let y = a.pos_px[1] + (b.pos_px[1] - a.pos_px[1]) * t;
-                let n = normalize_or(lerp_2d(a.normal, b.normal, t), [0.0, -1.0]);
-                return Some((y, n));
+                let y =
+                    f64::from(a.pos_px[1]) + (f64::from(b.pos_px[1]) - f64::from(a.pos_px[1])) * t;
+                let n = normalize_or_f64(
+                    lerp_2d_f64(clean_pt_f64(a.normal), clean_pt_f64(b.normal), t),
+                    [0.0, -1.0],
+                );
+                return Some((f64_to_finite_f32(y), n));
             }
         }
         None
@@ -262,7 +315,12 @@ impl Spline2d {
             let next = (i + stride).min(edge_count);
             let a = samples[i].pos_px;
             let b = samples[next].pos_px;
-            if dist_2d(a, b) > 1e-3 {
+            if a[0].is_finite()
+                && a[1].is_finite()
+                && b[0].is_finite()
+                && b[1].is_finite()
+                && dist_2d_f64(clean_pt_f64(a), clean_pt_f64(b)) > 1e-3
+            {
                 out.push(ShadowSegment2d::new(a, b));
             }
             i = next;
@@ -330,34 +388,64 @@ pub fn emit_spline_ribbon_sprites(
     if samples.len() < 2 {
         return 0;
     }
-    let thickness = style.thickness_px.max(0.5);
-    let overlap = style.join_overlap_px.max(0.0);
+    let thickness = if style.thickness_px.is_finite() {
+        f64::from(style.thickness_px).clamp(0.5, 1.0e9)
+    } else {
+        4.0
+    };
+    let overlap = if style.join_overlap_px.is_finite() {
+        f64::from(style.join_overlap_px).clamp(0.0, 1.0e6)
+    } else {
+        0.0
+    };
+    let clean_tint = style.tint.map(|c| if c.is_finite() { c } else { 1.0 });
+    let clean_sort_y = if style.sort_y.is_finite() {
+        style.sort_y
+    } else {
+        0.0
+    };
     let mut emitted = 0u32;
 
     for (idx, pair) in samples.windows(2).enumerate() {
-        let a = pair[0].pos_px;
-        let b = pair[1].pos_px;
+        let raw_a = pair[0].pos_px;
+        let raw_b = pair[1].pos_px;
+        if !raw_a[0].is_finite()
+            || !raw_a[1].is_finite()
+            || !raw_b[0].is_finite()
+            || !raw_b[1].is_finite()
+        {
+            continue;
+        }
+        let a = [f64::from(raw_a[0]), f64::from(raw_a[1])];
+        let b = [f64::from(raw_b[0]), f64::from(raw_b[1])];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
         let seg_len = dx.hypot(dy);
-        if seg_len < 1e-3 {
+        if !seg_len.is_finite() || seg_len < 1e-3 {
             continue;
         }
         let eff_len = seg_len + overlap;
-        let mid_x = (a[0] + b[0]) * 0.5;
-        let mid_y = (a[1] + b[1]) * 0.5;
-        let angle = dy.atan2(dx);
+        let mid_x = a[0] * 0.5 + b[0] * 0.5;
+        let mid_y = a[1] * 0.5 + b[1] * 0.5;
+        #[allow(clippy::cast_possible_truncation)]
+        let angle = dy.atan2(dx) as f32;
+        if !angle.is_finite() {
+            continue;
+        }
         let idx_u64 = u64::try_from(idx).unwrap_or(0);
         out.push(Sprite2d {
             texture: style.texture,
             normal_texture: None,
-            pos_px: [mid_x - eff_len * 0.5, mid_y - thickness * 0.5],
-            size_px: [eff_len, thickness],
+            pos_px: [
+                f64_to_finite_f32(mid_x - eff_len * 0.5),
+                f64_to_finite_f32(mid_y - thickness * 0.5),
+            ],
+            size_px: [f64_to_finite_f32(eff_len), f64_to_finite_f32(thickness)],
             uv_rect: [0.0, 0.0, 1.0, 1.0],
-            tint: style.tint,
+            tint: clean_tint,
             layer: style.layer,
             blend: style.blend,
-            sort_y: style.sort_y,
+            sort_y: clean_sort_y,
             rotation_rad: angle,
             sway_shear_x: 0.0,
             pivot_uv: [0.5, 0.5],

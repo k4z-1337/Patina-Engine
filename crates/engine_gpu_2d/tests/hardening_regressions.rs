@@ -1902,3 +1902,284 @@ fn repro_s28_bug4_particles2d_complete_digest_rig2d_nan_keyframes_and_tilemap2d_
         "TilemapChunk2d::extract_wall_occluders with NaN tile_size_px must not emit NaN ShadowSegment2d"
     );
 }
+
+#[test]
+fn repro_s29_bug2_mesh2d_state_digest_canonicalizes_signed_zero_nan_and_hashes_all_fields() {
+    use engine_gpu::{BlendMode, TextureSlotHandle};
+    use engine_gpu_2d::{Layer2d, Mesh2d, Vertex2d};
+
+    let mesh_pos0 = Mesh2d::solid_polygon(
+        &[[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+        [1.0; 4],
+        Layer2d::ACTORS,
+    );
+    let mut mesh_neg0 = mesh_pos0.clone();
+    mesh_neg0.vertices[1] = Vertex2d {
+        pos_px: [-0.0, -0.0],
+        uv: [0.5, 0.5],
+        color: [1.0, 1.0, 1.0, 1.0],
+    };
+    assert_eq!(mesh_pos0, mesh_neg0);
+    assert_eq!(
+        mesh_pos0.state_digest_u64(),
+        mesh_neg0.state_digest_u64(),
+        "Mesh2d::state_digest_u64 must canonicalize -0.0 to +0.0 across vertices"
+    );
+
+    let mut mesh_diff_layer = mesh_pos0.clone();
+    mesh_diff_layer.layer = Layer2d::UI;
+    assert_ne!(
+        mesh_pos0.state_digest_u64(),
+        mesh_diff_layer.state_digest_u64(),
+        "Mesh2d::state_digest_u64 must include layer"
+    );
+
+    let mut mesh_diff_blend = mesh_pos0.clone();
+    mesh_diff_blend.blend = BlendMode::Additive;
+    assert_ne!(
+        mesh_pos0.state_digest_u64(),
+        mesh_diff_blend.state_digest_u64(),
+        "Mesh2d::state_digest_u64 must include blend"
+    );
+
+    let mut mesh_diff_clip = mesh_pos0.clone();
+    mesh_diff_clip.clip_rect_px = Some([2, 4, 16, 16]);
+    assert_ne!(
+        mesh_pos0.state_digest_u64(),
+        mesh_diff_clip.state_digest_u64(),
+        "Mesh2d::state_digest_u64 must include clip_rect_px"
+    );
+
+    let mut mesh_diff_tex = mesh_pos0.clone();
+    mesh_diff_tex.texture = Some(TextureSlotHandle::invalid());
+    assert_ne!(
+        mesh_pos0.state_digest_u64(),
+        mesh_diff_tex.state_digest_u64(),
+        "Mesh2d::state_digest_u64 must distinguish Some(texture) from None"
+    );
+}
+
+#[test]
+fn repro_s29_bug3_skinned_mesh2d_auto_bind_f64_overflow_and_mesh_cage2d_nan_and_bounds_digest() {
+    use engine_gpu_2d::{Bone2d, BoneTransform2d, Layer2d, MeshCage2d, Rig2d, SkinnedMesh2d};
+
+    // 1. `SkinnedMesh2d::auto_bind_to_rig` with huge `falloff_px = 1e25` or `1e20` bone/vertex coords:
+    //    must compute distances & Gaussian weights in `f64` instead of overflowing `sigma * sigma -> Inf`
+    //    or sorting `Inf / Inf = NaN` above valid finite bone weights!
+    let rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "near_bone".to_owned(),
+                parent: None,
+                length_px: 10.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [0.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "far_bone".to_owned(),
+                parent: None,
+                length_px: 10.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [1.0e20, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+        ],
+        attachments: Vec::new(),
+    };
+    let mut sm = SkinnedMesh2d::from_grid(
+        "cape",
+        2,
+        2,
+        [0.0, 0.0],
+        [10.0, 10.0],
+        [0.0, 0.0, 1.0, 1.0],
+        None,
+        Layer2d::ACTORS,
+    );
+    sm.auto_bind_to_rig(&rig, &[], 1.0e25);
+    // Even with extreme `falloff_px = 1e25` AND `far_bone` at `1e20` (where previously both `d2` and
+    // `sigma_sq` overflowed `f32` to `+Inf`, causing `Inf / Inf = NaN` to sort above bone 0!),
+    // every vertex near `(0, 0)` must bind finitely with bone 0 (`near_bone`) strictly ahead of bone 1!
+    for v in &sm.vertices {
+        assert!(
+            v.bone_weights.iter().all(|w| w.is_finite() && *w >= 0.0),
+            "auto_bind_to_rig weights must be finite and non-negative: {:?}",
+            v.bone_weights
+        );
+        assert_eq!(
+            v.bone_indices[0], 0,
+            "vertices at origin must bind primarily to near_bone (0), not far_bone (1) at 1e20: {v:?}"
+        );
+        assert!(
+            v.bone_weights[0] > v.bone_weights[1],
+            "near_bone weight must exceed far_bone weight, got {:?}",
+            v.bone_weights
+        );
+    }
+
+    // 2. `MeshCage2d::sample_displacement([NaN, 0.0])` must return `[0.0, 0.0]` instead of `[NaN, NaN]`,
+    //    and `MeshCage2d::state_digest_u64()` must include `bounds_min_px` and `bounds_size_px` (with `-0.0` canonicalized).
+    let cage_a = MeshCage2d::new(2, 2, [0.0, 0.0], [32.0, 32.0]);
+    let disp_nan = cage_a.sample_displacement([f32::NAN, 4.0]);
+    assert_eq!(
+        disp_nan,
+        [0.0, 0.0],
+        "MeshCage2d::sample_displacement must return [0.0, 0.0] on non-finite query coords"
+    );
+    let cage_b = MeshCage2d::new(2, 2, [64.0, 64.0], [128.0, 128.0]);
+    assert_ne!(
+        cage_a.state_digest_u64(),
+        cage_b.state_digest_u64(),
+        "MeshCage2d::state_digest_u64 must distinguish cages with different bounds_min_px / bounds_size_px"
+    );
+    let cage_neg0 = MeshCage2d::new(2, 2, [-0.0, -0.0], [32.0, 32.0]);
+    assert_eq!(cage_a.state_digest_u64(), cage_neg0.state_digest_u64());
+}
+
+#[test]
+fn repro_s29_bug4_ttf_msdf_bake_nan_config_rich_text_inf_font_size_and_sdf_shape_inf_rotation() {
+    use engine_gpu_2d::sdf_font::{SdfFontHandle2d, SdfTextStyle2d};
+    use engine_gpu_2d::shapes::{VectorShape2d, pack_gpu_sdf_shape};
+    use engine_gpu_2d::ttf_msdf::{
+        MsdfBakeConfig2d, TtfGlyphInput2d, bake_ttf_msdf_atlas, encode_minimal_ttf_with_kerning,
+        parse_ttf,
+    };
+
+    // 1. `bake_ttf_msdf_atlas` with `px_range: NaN` and `padding_px: NaN` must sanitize config
+    //    instead of blanking the entire atlas or producing NaN glyph plane metrics!
+    let glyphs = vec![TtfGlyphInput2d {
+        ch: 'I',
+        advance_width: 600,
+        left_side_bearing: 100,
+        contours: vec![vec![
+            (100, 0, true),
+            (500, 0, true),
+            (500, 700, true),
+            (100, 700, true),
+        ]],
+    }];
+    let ttf_bytes = encode_minimal_ttf_with_kerning(1000, 800, -200, &glyphs, &[]);
+    let ttf = parse_ttf(&ttf_bytes).unwrap();
+    let baked = bake_ttf_msdf_atlas(
+        &ttf,
+        &['I'],
+        &MsdfBakeConfig2d {
+            px_range: f32::NAN,
+            padding_px: f32::NAN,
+            ..MsdfBakeConfig2d::default()
+        },
+    )
+    .unwrap();
+    let g_meta = baked.glyphs.get(&'I').expect("baked glyph 'I'");
+    assert!(
+        g_meta.plane_left_em.is_finite()
+            && g_meta.plane_top_em.is_finite()
+            && g_meta.plane_width_em.is_finite()
+            && g_meta.plane_height_em.is_finite(),
+        "baked glyph metrics must remain finite under NaN MsdfBakeConfig2d: {g_meta:?}"
+    );
+    let non_zero_rgb = baked
+        .atlas_rgba8
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0);
+    assert!(
+        non_zero_rgb,
+        "bake_ttf_msdf_atlas must sanitize NaN px_range instead of blanking every MSDF RGB texel to 0"
+    );
+
+    // 2. `MsdfFont2d::emit_text_wrapped` with `font_size_px = Inf` must not produce `0.0 * Inf = NaN` quad positions!
+    let dummy_font_handle: SdfFontHandle2d = serde_json::from_str("0").unwrap();
+    let mut quads = Vec::new();
+    baked.emit_text_wrapped(
+        dummy_font_handle,
+        "II",
+        [10.0, 20.0],
+        200.0,
+        &SdfTextStyle2d {
+            font_size_px: f32::INFINITY,
+            ..SdfTextStyle2d::default()
+        },
+        None,
+        1,
+        &mut quads,
+    );
+    assert!(
+        quads
+            .iter()
+            .all(|q| q.pos_px.iter().all(|v| v.is_finite())
+                && q.size_px.iter().all(|v| v.is_finite())),
+        "MsdfFont2d::emit_text_wrapped must never emit NaN/Inf glyph quads: {quads:?}"
+    );
+
+    // 3. `pack_gpu_sdf_shape` with `rotation_rad = Inf` or `NaN` must sanitize to finite cos/sin!
+    let mut shape = VectorShape2d::circle([10.0, 10.0], 8.0, [1.0; 4]);
+    shape.rotation_rad = f32::INFINITY;
+    let packed = pack_gpu_sdf_shape(&shape);
+    assert!(
+        packed.rot_kind_param.iter().all(|v| v.is_finite())
+            && packed.center_half.iter().all(|v| v.is_finite()),
+        "pack_gpu_sdf_shape must sanitize non-finite rotation_rad: {packed:?}"
+    );
+}
+
+#[test]
+fn repro_s29_bug5_spline2d_extreme_ghost_endpoints_f64_and_nan_distance_queries() {
+    use engine_gpu::{BlendMode, TextureSlotHandle};
+    use engine_gpu_2d::{Layer2d, Spline2d, SplineRibbonStyle2d, emit_spline_ribbon_sprites};
+
+    // Finite extreme `f32` control points whose ghost endpoint `p0 + (p0 - p1)` previously overflowed `f32`
+    // to `-Inf` and caused `Inf / Inf = NaN` in `eval_centripetal_catmull_rom`!
+    let extreme = Spline2d::open(vec![[-2.0e38, 0.0], [2.0e38, 0.0]]);
+    let samples = extreme.sample_polyline(4);
+    assert!(
+        !samples.is_empty()
+            && samples.iter().all(|s| {
+                s.pos_px.iter().all(|v| v.is_finite())
+                    && s.tangent.iter().all(|v| v.is_finite())
+                    && s.normal.iter().all(|v| v.is_finite())
+                    && s.arc_length_px.is_finite()
+            }),
+        "Spline2d::sample_polyline must evaluate ghost endpoints & Catmull-Rom in f64 without NaN/Inf: {samples:?}"
+    );
+    let mid = Spline2d::sample_at_distance(&samples, 10.0).expect("non-empty polyline sample");
+    assert!(
+        mid.pos_px.iter().all(|v| v.is_finite()) && mid.arc_length_px.is_finite(),
+        "Spline2d::sample_at_distance must never return NaN sample: {mid:?}"
+    );
+
+    // Non-finite control points must also never produce NaN samples or NaN ribbon sprites.
+    let nan_spline = Spline2d::open(vec![[0.0, 0.0], [f32::NAN, 10.0], [20.0, 0.0]]);
+    let nan_samples = nan_spline.sample_polyline(4);
+    assert!(
+        nan_samples
+            .iter()
+            .all(|s| s.pos_px.iter().all(|v| v.is_finite()) && s.arc_length_px.is_finite())
+    );
+    let mut ribbon_sprites = Vec::new();
+    emit_spline_ribbon_sprites(
+        &samples,
+        &SplineRibbonStyle2d {
+            texture: TextureSlotHandle::invalid(),
+            thickness_px: 4.0,
+            join_overlap_px: 1.5,
+            tint: [1.0; 4],
+            layer: Layer2d::ACTORS,
+            blend: BlendMode::PremultipliedAlpha,
+            sort_y: 0.0,
+        },
+        1,
+        &mut ribbon_sprites,
+    );
+    assert!(
+        ribbon_sprites
+            .iter()
+            .all(|sp| sp.pos_px.iter().all(|v| v.is_finite())
+                && sp.size_px.iter().all(|v| v.is_finite())),
+        "emit_spline_ribbon_sprites must never emit Inf/NaN Sprite2d quads"
+    );
+}

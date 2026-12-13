@@ -1589,3 +1589,55 @@ fn validate_expected_backend_enforces_exact_ci_backend_and_rejects_aliases_fail_
         );
     }
 }
+
+#[test]
+fn repro_s29_bug1_generate_rgba8_mip_chain_preserves_npot_odd_trailing_texels_and_alpha_weighted_cutouts()
+ {
+    use engine_gpu::{MipFilterMode, generate_rgba8_mip_chain};
+
+    // 1. NPOT odd width `3x1`: downsampling to `1x1` must proportionally box-average all 3 texels
+    //    `([0, 0, 0, 255], [0, 0, 0, 255], [255, 255, 255, 255]) -> [85, 85, 85, 255]`,
+    //    never silently dropping the trailing column `x = 2`!
+    let odd_3x1 = [
+        0u8, 0, 0, 255, //
+        0, 0, 0, 255, //
+        255, 255, 255, 255, //
+    ];
+    let odd_mips = generate_rgba8_mip_chain(3, 1, &odd_3x1, MipFilterMode::LinearData);
+    assert_eq!(odd_mips.len(), 2);
+    assert_eq!(odd_mips[1].0, 1);
+    assert_eq!(odd_mips[1].1, 1);
+    assert_eq!(
+        odd_mips[1].2,
+        vec![85, 85, 85, 255],
+        "NPOT 3x1 -> 1x1 mip must average all 3 texels instead of dropping trailing odd column"
+    );
+
+    // 2. Alpha-weighted sRGB cutout fringe immunity (`origin/main` contract):
+    //    1 opaque green leaf texel `[0, 255, 0, 255]` + 3 transparent black `[0, 0, 0, 0]` texels
+    //    must preserve pure green RGB `[0, 255, 0]` with alpha `64` at mip 1 (zero dark fringe bleed!).
+    let cutout_2x2 = [
+        0u8, 255, 0, 255, //
+        0, 0, 0, 0, //
+        0, 0, 0, 0, //
+        0, 0, 0, 0, //
+    ];
+    let cutout_mips = generate_rgba8_mip_chain(2, 2, &cutout_2x2, MipFilterMode::SrgbColor);
+    assert_eq!(cutout_mips.len(), 2);
+    assert_eq!(
+        cutout_mips[1].2,
+        vec![0, 255, 0, 64],
+        "alpha-weighted sRGB mip must preserve pure green RGB [0, 255, 0] with zero black fringe bleed"
+    );
+
+    // 3. Fully-transparent 2x2 sRGB region falls back cleanly to unweighted linear average (`[188, 0, 0, 0]`)
+    //    without `0 / 0 = NaN`.
+    let zero_alpha_2x2 = [
+        255u8, 0, 0, 0, //
+        255, 0, 0, 0, //
+        0, 0, 0, 0, //
+        0, 0, 0, 0, //
+    ];
+    let zero_alpha_mips = generate_rgba8_mip_chain(2, 2, &zero_alpha_2x2, MipFilterMode::SrgbColor);
+    assert_eq!(zero_alpha_mips[1].2, vec![188, 0, 0, 0]);
+}

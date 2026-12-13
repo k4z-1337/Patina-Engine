@@ -2440,3 +2440,257 @@ fn repro_s28_bug8_blast_push_inf_fractured_chunk_inf_and_renderer3d_lazy_foliage
         );
     }
 }
+
+#[test]
+fn repro_s29_bug6_hiz_pyramid3d_sphere_occluded_large_coord_never_falsely_culls_and_sanitizes_nan_base()
+ {
+    use engine_gpu_3d::HiZPyramid3d;
+    use glam::Mat4;
+
+    // 1. Only top-left corner texel (0, 0) has a near occluder (0.05); all other 4,095 texels are open sky (1.0).
+    //    A visible centered sphere at `[0.0, 0.0, -2.0e19]` projects to screen center `(32, 32)` (depth 0.20 < 1.0).
+    //    Previously `cx*cx + cz*cz` overflowed `f32` to `+Inf`, `0.0 * Inf = NaN`, and `NaN as u32 -> 0`
+    //    collapsed screen bounds to `(0, 0)` and FALSELY culled the visible centered sphere!
+    let mut base = vec![1.0f32; 64 * 64];
+    base[0] = 0.05;
+    let pyr = HiZPyramid3d::build_from_base_depths(&base).unwrap();
+    let occluded = pyr.sphere_occluded(
+        [0.0, 0.0, -2.0e19],
+        1.0,
+        Mat4::IDENTITY,
+        [1.0, 1.0, 0.1, 1.0e20],
+        0.002,
+    );
+    assert!(
+        !occluded,
+        "HiZPyramid3d::sphere_occluded must NOT falsely occlusion-cull a centered visible sphere at z = -2e19"
+    );
+
+    // 2. `build_from_base_depths` with `NaN` base values must sanitize them to conservative `1.0` (far plane).
+    let nan_pyr = HiZPyramid3d::build_from_base_depths(&[f32::NAN; 64 * 64]).unwrap();
+    assert!(
+        nan_pyr.sample(0, 0, 0) == 1.0 && nan_pyr.sample(6, 0, 0) == 1.0,
+        "HiZPyramid3d::build_from_base_depths must sanitize non-finite depths to conservative 1.0"
+    );
+}
+
+#[test]
+fn repro_s29_bug7_mesh_bounding_sphere_f64_procedural_geometry_inf_and_point_shadow_large_depth() {
+    use engine_gpu_3d::{
+        MeshData3d, Vertex3d, generate_box, generate_uv_sphere, point_shadow_analytic_face_uv_depth,
+    };
+    use glam::Vec3;
+
+    // 1. `MeshData3d::bounding_sphere` on large finite coordinates (`4e19`) must compute radius in `f64`
+    //    without overflowing `d.length_squared()` to `+Inf` (which permanently frustum-culls the mesh!).
+    let v0 = Vertex3d {
+        position: [0.0, 0.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        uv: [0.0, 0.0],
+        tangent: [1.0, 0.0, 0.0, 1.0],
+        joints_packed: 0,
+        weights: [255, 0, 0, 0],
+    };
+    let mut v1 = v0;
+    v1.position = [4.0e19, 0.0, 0.0];
+    let mut v2 = v0;
+    v2.position = [0.0, 1.0, 0.0];
+    let mesh = MeshData3d {
+        vertices: vec![v0, v1, v2],
+        indices: vec![0, 1, 2],
+    };
+    let (center, radius) = mesh.bounding_sphere();
+    assert!(
+        center.iter().all(|c| c.is_finite()) && radius.is_finite() && radius >= 2.0e19,
+        "MeshData3d::bounding_sphere must stay finite on 4e19 coordinates: center={center:?}, radius={radius}"
+    );
+
+    // 2. `generate_uv_sphere(Inf, ...)` and `generate_box([Inf, 1.0, 1.0])` must never produce NaN/Inf vertices or tangents!
+    let inf_sphere = generate_uv_sphere(f32::INFINITY, 8, 6);
+    let inf_box = generate_box([f32::INFINITY, 1.0, f32::NAN]);
+    assert!(
+        inf_sphere
+            .vertices
+            .iter()
+            .chain(inf_box.vertices.iter())
+            .all(|v| {
+                v.position.iter().all(|x| x.is_finite())
+                    && v.normal.iter().all(|x| x.is_finite())
+                    && v.tangent.iter().all(|x| x.is_finite())
+            }),
+        "procedural 3D geometry generators must sanitize non-finite dimensions"
+    );
+
+    // 3. `point_shadow_analytic_face_uv_depth` with `d = [1e35, 0, 0]` or `near >= far` must never return `NaN`!
+    let (face, uv, depth_far) =
+        point_shadow_analytic_face_uv_depth(Vec3::new(1.0e35, 0.0, 0.0), 0.08, 10_000.0);
+    assert_eq!(face, 0);
+    assert!(
+        uv.iter().all(|x| x.is_finite()) && depth_far.is_finite(),
+        "point_shadow_analytic_face_uv_depth must evaluate depth in f64 without Inf/Inf=NaN: uv={uv:?}, depth={depth_far}"
+    );
+    let (_, _, depth_deg) = point_shadow_analytic_face_uv_depth(Vec3::X, 1.0, 1.0);
+    assert!(depth_deg.is_finite());
+}
+
+#[test]
+fn repro_s29_bug8_renderer3d_lazy_water3d_and_resize_rollback_without_leaks() {
+    #[cfg(not(target_family = "wasm"))]
+    if std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        use engine_gpu::{GpuDevice, NegotiationPolicy};
+        use engine_gpu_3d::{Renderer3d, Renderer3dConfig, Scene3d, WaterPlane3d};
+
+        // 1. Under a 50 KB single-buffer ceiling, `Renderer3d::new` succeeds (`max_buffer = 49,152` B),
+        //    while lazy `ensure_water3d_resources` fails mid-init on `water_vtx_buf` (`134,456 > 50,000` B)
+        //    AFTER allocating 2 textures, 1 BGL, 1 BG, 1 shader, 4 pipelines, and 2 samplers (`11` handles).
+        //    It MUST roll back all 11 handles cleanly!
+        let policy = NegotiationPolicy {
+            max_requested_buffer_bytes: 50_000,
+            ..NegotiationPolicy::default()
+        };
+        let mut gpu = GpuDevice::new_headless_blocking(&policy).unwrap();
+        let mut renderer = Renderer3d::new(
+            &mut gpu,
+            Renderer3dConfig {
+                width: 32,
+                height: 32,
+                enable_shadows: false,
+                enable_bloom: true,
+                enable_ssao: false,
+                enable_ssr: false,
+                enable_hiz_occlusion: false,
+                force_cpu_clusters: true,
+                ..Renderer3dConfig::default()
+            },
+        )
+        .unwrap();
+
+        let baseline = gpu.resource_stats();
+        let water_scene = Scene3d {
+            water_planes: vec![WaterPlane3d::default()],
+            ..Scene3d::default()
+        };
+        assert!(renderer.render_frame(&mut gpu, &water_scene, None).is_err());
+        assert_eq!(
+            gpu.resource_stats(),
+            baseline,
+            "ensure_water3d_resources must roll back all prepass textures/samplers/pipelines on mid-init buffer error"
+        );
+
+        // 2. If `old_ldr_color` was already retired externally before `resize`, `Renderer3d::resize`
+        //    must still retire `old_scene_depth` / `old_hdr_color` / `old_hdr_msaa` cleanly so
+        //    `renderer.destroy(&mut gpu)` leaves zero leaked GPU resources!
+        gpu.destroy_texture(renderer.ldr_output_texture()).unwrap();
+        let _ = renderer.resize(&mut gpu, 48, 48);
+        let _ = renderer.destroy(&mut gpu);
+        let after_destroy = gpu.resource_stats();
+        assert_eq!(
+            after_destroy.textures
+                + after_destroy.buffers
+                + after_destroy.bind_groups
+                + after_destroy.render_pipelines,
+            0,
+            "Renderer3d::resize + destroy must leak zero GPU handles: {after_destroy:?}"
+        );
+    }
+}
+
+#[test]
+fn repro_s29_bug9_foliage3d_height_fog_uses_falloff_param_z_and_max_opacity_w() {
+    #[cfg(not(target_family = "wasm"))]
+    if std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        use engine_gpu::{GpuDevice, NegotiationPolicy};
+        use engine_gpu_3d::{
+            Camera3d, Fog3dSettings, FoliageField3d, FoliageInstance3d, Renderer3d,
+            Renderer3dConfig, Scene3d, TonemapMode,
+        };
+
+        // Camera at y = 10.0 looking straight ahead at high-altitude grass at y = 10.0, z = 4.0.
+        // `height_base_world = 0.0` (10 m BELOW both camera and grass!) with steep `height_falloff = 2.0`:
+        // at 10 m above `height_base_world`, `exp(-2.0 * 10.0) = exp(-20) ~ 2e-9`, so high-altitude
+        // grass MUST remain essentially unfogged (`max_diff <= 2` vs `fog.enabled = false`)!
+        // Previously `FOLIAGE_3D_WGSL` read `frame.fog_params.y` (`0.0 - 10.0 = -10.0 <= 1e-5`) as
+        // `fog_h_falloff`, disabling height falloff (`h_mult = 1.0`) and blanketing high-altitude
+        // grass in thick bright white fog!
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let mut renderer = Renderer3d::new(
+            &mut gpu,
+            Renderer3dConfig {
+                width: 64,
+                height: 64,
+                msaa_samples: 1,
+                enable_shadows: false,
+                enable_bloom: false,
+                enable_ssao: false,
+                enable_ssr: false,
+                ..Renderer3dConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut field = FoliageField3d::meadow([0.0, 0.0, 0.0]);
+        field.wind_strength = 0.0;
+        field.max_draw_distance = 100.0;
+        for ix in -3..=3 {
+            field.instances.push(FoliageInstance3d {
+                position_world: [f64::from(ix) * 0.25, 9.5, -2.5],
+                yaw_radians: 0.0,
+                height_scale: 2.0,
+                tint: [1.0, 1.0, 1.0],
+                stiffness: 1.0,
+                ..FoliageInstance3d::default()
+            });
+        }
+        let cam = Camera3d {
+            position_world: [0.0, 10.0, 0.0],
+            target_world: [0.0, 10.0, -4.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 0.8,
+            near: 0.1,
+            far: 100.0,
+        };
+        let base_scene = Scene3d {
+            camera: cam,
+            tonemap_mode: TonemapMode::None,
+            sky_zenith: [0.02, 0.02, 0.04],
+            sky_horizon: [0.02, 0.02, 0.04],
+            foliage_fields: vec![field],
+            ..Scene3d::default()
+        };
+        renderer.render_frame(&mut gpu, &base_scene, None).unwrap();
+        let unfogged = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+        let mut fog_scene = base_scene;
+        fog_scene.fog = Fog3dSettings {
+            enabled: true,
+            color: [1.0, 1.0, 1.0],
+            sun_inscatter_color: [0.0, 0.0, 0.0],
+            density: 0.8,
+            start_distance: 0.0,
+            height_base_world: 0.0,
+            height_falloff: 2.0,
+            max_opacity: 0.95,
+            sun_inscatter_strength: 0.0,
+        };
+        renderer.render_frame(&mut gpu, &fog_scene, None).unwrap();
+        let fogged = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+        let max_diff = unfogged
+            .iter()
+            .zip(fogged.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "high-altitude foliage 10m above height_base_world with height_falloff=2.0 must stay unfogged (max_diff <= 2), got max_diff={max_diff}"
+        );
+        renderer.destroy(&mut gpu).unwrap();
+    }
+}

@@ -1838,11 +1838,56 @@ fn unit_to_u8(v: f32) -> u8 {
     out
 }
 
+struct SrgbMipLuts {
+    srgb_to_lin: [f32; 256],
+    lin_to_srgb: Vec<u8>,
+}
+
+fn srgb_mip_luts() -> &'static SrgbMipLuts {
+    static LUTS: std::sync::OnceLock<SrgbMipLuts> = std::sync::OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut srgb_to_lin = [0.0f32; 256];
+        for (b, slot) in srgb_to_lin.iter_mut().enumerate() {
+            let b_u8 = u8::try_from(b).unwrap_or(255);
+            *slot = srgb_u8_to_lin(b_u8);
+        }
+        let mut lin_to_srgb = vec![0u8; 16_385];
+        for (i, slot) in lin_to_srgb.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let lin = (i as f32) / 16_384.0;
+            *slot = lin_to_srgb_u8(lin);
+        }
+        SrgbMipLuts {
+            srgb_to_lin,
+            lin_to_srgb,
+        }
+    })
+}
+
+#[inline]
+fn encode_linear_to_srgb_u8_lut(luts: &SrgbMipLuts, lin: f32) -> u8 {
+    let clamped = if lin.is_finite() {
+        lin.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Clamped to `[0.0, 16_384.5]`, so truncation to `usize` (`0..=16_384`) is lossless in range.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = (clamped * 16_384.0 + 0.5) as usize;
+    luts.lin_to_srgb[idx.min(16_384)]
+}
+
 /// Explicit policy cap on 2D texture dimensions accepted by [`generate_rgba8_mip_chain`] (`16,384` px).
 pub const MAX_MIP_CHAIN_DIM_2D: u32 = 16_384;
 
 /// Generates a complete deterministic RGBA8 mipmap chain starting with `(width, height, mip0)`
 /// down to `1 x 1` using `filter`.
+///
+/// - [`MipFilterMode::SrgbColor`] uses alpha-weighted linear-light sRGB averaging (matching
+///   `origin/main` cutout fringe immunity: transparent `[0, 0, 0, 0]` neighbors never darken
+///   opaque cutout texels, while all-zero-alpha footprints fall back to unweighted linear mean).
+/// - Non-power-of-two / odd dimensions use proportional `u64` box footprints so trailing odd
+///   rows and columns are never dropped.
 ///
 /// Returns `Vec<(mip_w, mip_h, rgba8_bytes)>` indexed by mip level `0..mip_level_count_2d(w, h)`.
 /// Returns an empty `Vec` if dimensions are `0`, exceed [`MAX_MIP_CHAIN_DIM_2D`], or `mip0.len()`
@@ -1873,6 +1918,8 @@ pub fn generate_rgba8_mip_chain(
     let mut chain = Vec::with_capacity(usize::try_from(levels).unwrap_or(1));
     chain.push((width, height, mip0.to_vec()));
 
+    let srgb_luts = matches!(filter, MipFilterMode::SrgbColor).then(srgb_mip_luts);
+
     let mut cur_w = width;
     let mut cur_h = height;
     for _ in 1..levels {
@@ -1882,90 +1929,242 @@ pub fn generate_rgba8_mip_chain(
         let next_bytes = usize::try_from(u64::from(next_w) * u64::from(next_h) * 4).unwrap_or(0);
         let mut next = vec![0u8; next_bytes];
 
-        let sample = |x: u32, y: u32| -> [u8; 4] {
-            let cx = x.min(cur_w - 1);
-            let cy = y.min(cur_h - 1);
-            let i = usize::try_from((u64::from(cy) * u64::from(cur_w) + u64::from(cx)) * 4)
-                .unwrap_or(0);
-            [prev[i], prev[i + 1], prev[i + 2], prev[i + 3]]
-        };
-
-        for y in 0..next_h {
-            let sy0 = y * 2;
-            let sy1 = (sy0 + 1).min(cur_h - 1);
-            for x in 0..next_w {
-                let sx0 = x * 2;
-                let sx1 = (sx0 + 1).min(cur_w - 1);
-                let p00 = sample(sx0, sy0);
-                let p10 = sample(sx1, sy0);
-                let p01 = sample(sx0, sy1);
-                let p11 = sample(sx1, sy1);
-                let out_px = match filter {
-                    MipFilterMode::SrgbColor => {
-                        let r = (srgb_u8_to_lin(p00[0])
-                            + srgb_u8_to_lin(p10[0])
-                            + srgb_u8_to_lin(p01[0])
-                            + srgb_u8_to_lin(p11[0]))
-                            * 0.25;
-                        let g = (srgb_u8_to_lin(p00[1])
-                            + srgb_u8_to_lin(p10[1])
-                            + srgb_u8_to_lin(p01[1])
-                            + srgb_u8_to_lin(p11[1]))
-                            * 0.25;
-                        let b = (srgb_u8_to_lin(p00[2])
-                            + srgb_u8_to_lin(p10[2])
-                            + srgb_u8_to_lin(p01[2])
-                            + srgb_u8_to_lin(p11[2]))
-                            * 0.25;
-                        let a = (f32::from(p00[3])
-                            + f32::from(p10[3])
-                            + f32::from(p01[3])
-                            + f32::from(p11[3]))
-                            * (0.25 / 255.0);
-                        [
-                            lin_to_srgb_u8(r),
-                            lin_to_srgb_u8(g),
-                            lin_to_srgb_u8(b),
-                            unit_to_u8(a),
-                        ]
-                    }
-                    MipFilterMode::LinearData => {
-                        let avg = |c: usize| -> u8 {
-                            let sum = u16::from(p00[c])
-                                + u16::from(p10[c])
-                                + u16::from(p01[c])
-                                + u16::from(p11[c])
-                                + 2;
-                            u8::try_from(sum / 4).unwrap_or(255)
-                        };
-                        [avg(0), avg(1), avg(2), avg(3)]
-                    }
-                    MipFilterMode::TangentNormal => {
-                        let mut nx = 0.0_f32;
-                        let mut ny = 0.0_f32;
-                        let mut nz = 0.0_f32;
-                        for p in [p00, p10, p01, p11] {
-                            nx += (f32::from(p[0]) / 255.0) * 2.0 - 1.0;
-                            ny += (f32::from(p[1]) / 255.0) * 2.0 - 1.0;
-                            nz += (f32::from(p[2]) / 255.0) * 2.0 - 1.0;
+        if cur_w == next_w * 2 && cur_h == next_h * 2 {
+            let src_row_bytes = usize::try_from(u64::from(cur_w) * 4).unwrap_or(0);
+            let dst_row_bytes = usize::try_from(u64::from(next_w) * 4).unwrap_or(0);
+            let dst_h_usize = usize::try_from(next_h).unwrap_or(0);
+            let dst_w_usize = usize::try_from(next_w).unwrap_or(0);
+            for dy in 0..dst_h_usize {
+                let r0 = &prev[(dy * 2) * src_row_bytes..(dy * 2 + 1) * src_row_bytes];
+                let r1 = &prev[(dy * 2 + 1) * src_row_bytes..(dy * 2 + 2) * src_row_bytes];
+                let out_row = &mut next[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+                for dx in 0..dst_w_usize {
+                    let s_off = dx * 8;
+                    let d_off = dx * 4;
+                    let p00 = [r0[s_off], r0[s_off + 1], r0[s_off + 2], r0[s_off + 3]];
+                    let p10 = [r0[s_off + 4], r0[s_off + 5], r0[s_off + 6], r0[s_off + 7]];
+                    let p01 = [r1[s_off], r1[s_off + 1], r1[s_off + 2], r1[s_off + 3]];
+                    let p11 = [r1[s_off + 4], r1[s_off + 5], r1[s_off + 6], r1[s_off + 7]];
+                    let out_px = match filter {
+                        MipFilterMode::SrgbColor => {
+                            let luts = srgb_luts.expect("sRGB LUTs initialized");
+                            let s2l = &luts.srgb_to_lin;
+                            let a00 = u32::from(p00[3]);
+                            let a10 = u32::from(p10[3]);
+                            let a01 = u32::from(p01[3]);
+                            let a11 = u32::from(p11[3]);
+                            let sum_a = a00 + a10 + a01 + a11;
+                            let (lr, lg, lb) = if sum_a == 1020 || sum_a == 0 {
+                                (
+                                    0.25 * (s2l[usize::from(p00[0])]
+                                        + s2l[usize::from(p10[0])]
+                                        + s2l[usize::from(p01[0])]
+                                        + s2l[usize::from(p11[0])]),
+                                    0.25 * (s2l[usize::from(p00[1])]
+                                        + s2l[usize::from(p10[1])]
+                                        + s2l[usize::from(p01[1])]
+                                        + s2l[usize::from(p11[1])]),
+                                    0.25 * (s2l[usize::from(p00[2])]
+                                        + s2l[usize::from(p10[2])]
+                                        + s2l[usize::from(p01[2])]
+                                        + s2l[usize::from(p11[2])]),
+                                )
+                            } else {
+                                #[allow(clippy::cast_precision_loss)]
+                                let (w00, w10, w01, w11, inv_a) = (
+                                    a00 as f32,
+                                    a10 as f32,
+                                    a01 as f32,
+                                    a11 as f32,
+                                    1.0 / (sum_a as f32),
+                                );
+                                (
+                                    (s2l[usize::from(p00[0])] * w00
+                                        + s2l[usize::from(p10[0])] * w10
+                                        + s2l[usize::from(p01[0])] * w01
+                                        + s2l[usize::from(p11[0])] * w11)
+                                        * inv_a,
+                                    (s2l[usize::from(p00[1])] * w00
+                                        + s2l[usize::from(p10[1])] * w10
+                                        + s2l[usize::from(p01[1])] * w01
+                                        + s2l[usize::from(p11[1])] * w11)
+                                        * inv_a,
+                                    (s2l[usize::from(p00[2])] * w00
+                                        + s2l[usize::from(p10[2])] * w10
+                                        + s2l[usize::from(p01[2])] * w01
+                                        + s2l[usize::from(p11[2])] * w11)
+                                        * inv_a,
+                                )
+                            };
+                            [
+                                encode_linear_to_srgb_u8_lut(luts, lr),
+                                encode_linear_to_srgb_u8_lut(luts, lg),
+                                encode_linear_to_srgb_u8_lut(luts, lb),
+                                u8::try_from((sum_a + 2) / 4).unwrap_or(255),
+                            ]
                         }
-                        let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                        let (ux, uy, uz) = if len > 1e-5 {
-                            (nx / len, ny / len, nz / len)
-                        } else {
-                            (0.0, 0.0, 1.0)
-                        };
-                        [
-                            unit_to_u8(ux * 0.5 + 0.5),
-                            unit_to_u8(uy * 0.5 + 0.5),
-                            unit_to_u8(uz * 0.5 + 0.5),
-                            255,
-                        ]
-                    }
-                };
-                let dst = usize::try_from((u64::from(y) * u64::from(next_w) + u64::from(x)) * 4)
-                    .unwrap_or(0);
-                next[dst..dst + 4].copy_from_slice(&out_px);
+                        MipFilterMode::LinearData => {
+                            let avg = |c: usize| -> u8 {
+                                let sum = u16::from(p00[c])
+                                    + u16::from(p10[c])
+                                    + u16::from(p01[c])
+                                    + u16::from(p11[c])
+                                    + 2;
+                                u8::try_from(sum / 4).unwrap_or(255)
+                            };
+                            [avg(0), avg(1), avg(2), avg(3)]
+                        }
+                        MipFilterMode::TangentNormal => {
+                            let mut nx = 0.0_f32;
+                            let mut ny = 0.0_f32;
+                            let mut nz = 0.0_f32;
+                            for p in [p00, p10, p01, p11] {
+                                nx += (f32::from(p[0]) / 255.0) * 2.0 - 1.0;
+                                ny += (f32::from(p[1]) / 255.0) * 2.0 - 1.0;
+                                nz += (f32::from(p[2]) / 255.0) * 2.0 - 1.0;
+                            }
+                            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                            let (ux, uy, uz) = if len > 1e-5 {
+                                (nx / len, ny / len, nz / len)
+                            } else {
+                                (0.0, 0.0, 1.0)
+                            };
+                            [
+                                unit_to_u8(ux * 0.5 + 0.5),
+                                unit_to_u8(uy * 0.5 + 0.5),
+                                unit_to_u8(uz * 0.5 + 0.5),
+                                255,
+                            ]
+                        }
+                    };
+                    out_row[d_off..d_off + 4].copy_from_slice(&out_px);
+                }
+            }
+        } else {
+            let sw = u64::from(cur_w);
+            let sh = u64::from(cur_h);
+            let dw = u64::from(next_w);
+            let dh = u64::from(next_h);
+            for y in 0..next_h {
+                let y_start = u32::try_from((u64::from(y) * sh) / dh).unwrap_or(0);
+                let y_end = u32::try_from(((u64::from(y) + 1) * sh) / dh)
+                    .unwrap_or(cur_h)
+                    .max(y_start + 1)
+                    .min(cur_h);
+                for x in 0..next_w {
+                    let x_start = u32::try_from((u64::from(x) * sw) / dw).unwrap_or(0);
+                    let x_end = u32::try_from(((u64::from(x) + 1) * sw) / dw)
+                        .unwrap_or(cur_w)
+                        .max(x_start + 1)
+                        .min(cur_w);
+                    let count = u64::from(x_end - x_start) * u64::from(y_end - y_start);
+                    let out_px = match filter {
+                        MipFilterMode::SrgbColor => {
+                            let luts = srgb_luts.expect("sRGB LUTs initialized");
+                            let s2l = &luts.srgb_to_lin;
+                            let mut sum_wr = 0.0_f64;
+                            let mut sum_wg = 0.0_f64;
+                            let mut sum_wb = 0.0_f64;
+                            let mut sum_ur = 0.0_f64;
+                            let mut sum_ug = 0.0_f64;
+                            let mut sum_ub = 0.0_f64;
+                            let mut sum_a = 0_u64;
+                            for sy in y_start..y_end {
+                                for sx in x_start..x_end {
+                                    let i =
+                                        usize::try_from((u64::from(sy) * sw + u64::from(sx)) * 4)
+                                            .unwrap_or(0);
+                                    let lr = f64::from(s2l[usize::from(prev[i])]);
+                                    let lg = f64::from(s2l[usize::from(prev[i + 1])]);
+                                    let lb = f64::from(s2l[usize::from(prev[i + 2])]);
+                                    let a = u64::from(prev[i + 3]);
+                                    #[allow(clippy::cast_precision_loss)]
+                                    let af = a as f64;
+                                    sum_wr += lr * af;
+                                    sum_wg += lg * af;
+                                    sum_wb += lb * af;
+                                    sum_ur += lr;
+                                    sum_ug += lg;
+                                    sum_ub += lb;
+                                    sum_a += a;
+                                }
+                            }
+                            let (mr, mg, mb) = if sum_a > 0 {
+                                #[allow(clippy::cast_precision_loss)]
+                                let inv_a = 1.0 / (sum_a as f64);
+                                (sum_wr * inv_a, sum_wg * inv_a, sum_wb * inv_a)
+                            } else {
+                                #[allow(clippy::cast_precision_loss)]
+                                let inv_c = 1.0 / (count.max(1) as f64);
+                                (sum_ur * inv_c, sum_ug * inv_c, sum_ub * inv_c)
+                            };
+                            #[allow(clippy::cast_possible_truncation)]
+                            let (mrf, mgf, mbf) = (mr as f32, mg as f32, mb as f32);
+                            let out_a =
+                                u8::try_from((sum_a + count / 2) / count.max(1)).unwrap_or(255);
+                            [
+                                encode_linear_to_srgb_u8_lut(luts, mrf),
+                                encode_linear_to_srgb_u8_lut(luts, mgf),
+                                encode_linear_to_srgb_u8_lut(luts, mbf),
+                                out_a,
+                            ]
+                        }
+                        MipFilterMode::LinearData => {
+                            let mut sums = [0_u64; 4];
+                            for sy in y_start..y_end {
+                                for sx in x_start..x_end {
+                                    let i =
+                                        usize::try_from((u64::from(sy) * sw + u64::from(sx)) * 4)
+                                            .unwrap_or(0);
+                                    for c in 0..4 {
+                                        sums[c] += u64::from(prev[i + c]);
+                                    }
+                                }
+                            }
+                            let half = count / 2;
+                            let denom = count.max(1);
+                            [
+                                u8::try_from((sums[0] + half) / denom).unwrap_or(255),
+                                u8::try_from((sums[1] + half) / denom).unwrap_or(255),
+                                u8::try_from((sums[2] + half) / denom).unwrap_or(255),
+                                u8::try_from((sums[3] + half) / denom).unwrap_or(255),
+                            ]
+                        }
+                        MipFilterMode::TangentNormal => {
+                            let mut nx = 0.0_f64;
+                            let mut ny = 0.0_f64;
+                            let mut nz = 0.0_f64;
+                            for sy in y_start..y_end {
+                                for sx in x_start..x_end {
+                                    let i =
+                                        usize::try_from((u64::from(sy) * sw + u64::from(sx)) * 4)
+                                            .unwrap_or(0);
+                                    nx += (f64::from(prev[i]) / 255.0) * 2.0 - 1.0;
+                                    ny += (f64::from(prev[i + 1]) / 255.0) * 2.0 - 1.0;
+                                    nz += (f64::from(prev[i + 2]) / 255.0) * 2.0 - 1.0;
+                                }
+                            }
+                            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                            let (ux, uy, uz) = if len > 1e-5 {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let u = ((nx / len) as f32, (ny / len) as f32, (nz / len) as f32);
+                                u
+                            } else {
+                                (0.0, 0.0, 1.0)
+                            };
+                            [
+                                unit_to_u8(ux * 0.5 + 0.5),
+                                unit_to_u8(uy * 0.5 + 0.5),
+                                unit_to_u8(uz * 0.5 + 0.5),
+                                255,
+                            ]
+                        }
+                    };
+                    let dst =
+                        usize::try_from((u64::from(y) * u64::from(next_w) + u64::from(x)) * 4)
+                            .unwrap_or(0);
+                    next[dst..dst + 4].copy_from_slice(&out_px);
+                }
             }
         }
         chain.push((next_w, next_h, next));

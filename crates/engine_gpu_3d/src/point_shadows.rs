@@ -115,30 +115,54 @@ pub fn point_light_cube_face_view_projs(light: &PointLight3d, camera: &Camera3d)
 /// used by `sample_point_shadows_pcf` (for unit verification against [`point_light_cube_face_view_projs`]).
 #[must_use]
 pub fn point_shadow_analytic_face_uv_depth(d: Vec3, near: f32, far: f32) -> (u32, [f32; 2], f32) {
-    let ax = d.x.abs();
-    let ay = d.y.abs();
-    let az = d.z.abs();
+    let fin = |v: f32| -> f64 { if v.is_finite() { f64::from(v) } else { 0.0 } };
+    let dx = fin(d.x);
+    let dy = fin(d.y);
+    let dz = fin(d.z);
+    let ax = dx.abs();
+    let ay = dy.abs();
+    let az = dz.abs();
     let (face, axis, sc, tc) = if ax >= ay && ax >= az {
-        if d.x >= 0.0 {
-            (0u32, ax, d.z, d.y) // +X
+        if dx >= 0.0 {
+            (0u32, ax, dz, dy) // +X
         } else {
-            (1u32, ax, -d.z, d.y) // -X
+            (1u32, ax, -dz, dy) // -X
         }
     } else if ay >= ax && ay >= az {
-        if d.y >= 0.0 {
-            (2u32, ay, d.x, d.z) // +Y
+        if dy >= 0.0 {
+            (2u32, ay, dx, dz) // +Y
         } else {
-            (3u32, ay, d.x, -d.z) // -Y
+            (3u32, ay, dx, -dz) // -Y
         }
-    } else if d.z >= 0.0 {
-        (4u32, az, -d.x, d.y) // +Z
+    } else if dz >= 0.0 {
+        (4u32, az, -dx, dy) // +Z
     } else {
-        (5u32, az, d.x, d.y) // -Z
+        (5u32, az, dx, dy) // -Z
     };
     let safe_axis = axis.max(1e-5);
-    let u = 0.5 + 0.5 * (sc / safe_axis);
-    let v = 0.5 - 0.5 * (tc / safe_axis);
-    let ndc_z = (far * (safe_axis - near)) / (safe_axis * (far - near));
+    #[allow(clippy::cast_possible_truncation)]
+    let u = (0.5 + 0.5 * (sc / safe_axis)).clamp(0.0, 1.0) as f32;
+    #[allow(clippy::cast_possible_truncation)]
+    let v = (0.5 - 0.5 * (tc / safe_axis)).clamp(0.0, 1.0) as f32;
+    let n = if near.is_finite() {
+        f64::from(near).max(1e-4)
+    } else {
+        0.05
+    };
+    let f = if far.is_finite() && f64::from(far) > n + 1e-4 {
+        f64::from(far)
+    } else {
+        n + 1.0
+    };
+    // Rewrite `(f * (axis - n)) / (axis * (f - n))` as `(f / (f - n)) * (1.0 - n / axis)` so
+    // `f * axis` never overflows even for `axis ~ 1e38`!
+    let ndc_z_f64 = (f / (f - n)) * (1.0 - n / safe_axis);
+    #[allow(clippy::cast_possible_truncation)]
+    let ndc_z = if ndc_z_f64.is_finite() {
+        ndc_z_f64 as f32
+    } else {
+        1.0
+    };
     (face, [u, v], ndc_z)
 }
 

@@ -104,22 +104,31 @@ fn affine_transform_point(m: [f32; 6], p: [f32; 2]) -> [f32; 2] {
 }
 
 #[inline]
-fn point_to_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let abx = b[0] - a[0];
-    let aby = b[1] - a[1];
-    let apx = p[0] - a[0];
-    let apy = p[1] - a[1];
+fn point_to_segment_dist_sq_f64(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f64 {
+    let fin = |v: f32| -> f64 { if v.is_finite() { f64::from(v) } else { 0.0 } };
+    let (px, py) = (fin(p[0]), fin(p[1]));
+    let (ax, ay) = (fin(a[0]), fin(a[1]));
+    let (bx, by) = (fin(b[0]), fin(b[1]));
+    let abx = bx - ax;
+    let aby = by - ay;
+    let apx = px - ax;
+    let apy = py - ay;
     let ab_len_sq = abx * abx + aby * aby;
-    let t = if ab_len_sq > 1e-8 {
+    let t = if ab_len_sq > 1e-12 && ab_len_sq.is_finite() {
         ((apx * abx + apy * aby) / ab_len_sq).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let cx = a[0] + abx * t;
-    let cy = a[1] + aby * t;
-    let dx = p[0] - cx;
-    let dy = p[1] - cy;
-    dx * dx + dy * dy
+    let cx = ax + abx * t;
+    let cy = ay + aby * t;
+    let dx = px - cx;
+    let dy = py - cy;
+    let d2 = dx * dx + dy * dy;
+    if d2.is_finite() && d2 >= 0.0 {
+        d2
+    } else {
+        f64::MAX
+    }
 }
 
 /// A bone-weighted 2D mesh that smoothly deforms with a [`Rig2d`] and emits [`Mesh2d`] geometry.
@@ -295,36 +304,43 @@ impl SkinnedMesh2d {
             })
             .collect();
 
-        let sigma = falloff_px.max(1.0);
+        let sigma = if falloff_px.is_finite() {
+            f64::from(falloff_px).clamp(1.0, 1.0e12)
+        } else {
+            24.0
+        };
         let sigma_sq = sigma * sigma;
 
         for v in &mut self.vertices {
-            let mut scored: Vec<(u32, f32)> = segments
+            let mut scored: Vec<(u32, f64)> = segments
                 .iter()
                 .map(|&(bi, a, b)| {
-                    let d2 = point_to_segment_dist_sq(v.bind_pos_px, a, b);
-                    let w = 1.0 / (d2 / sigma_sq + 0.05).powi(2);
-                    (bi, w)
+                    let d2 = point_to_segment_dist_sq_f64(v.bind_pos_px, a, b);
+                    let ratio = (d2 / sigma_sq).min(1.0e12);
+                    let denom = ratio + 0.05;
+                    let w = 1.0 / (denom * denom);
+                    let clean_w = if w.is_finite() && w >= 0.0 { w } else { 0.0 };
+                    (bi, clean_w)
                 })
                 .collect();
             scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             scored.truncate(4);
 
             let mut bi_out = [candidate_bones[0]; 4];
-            let mut bw_out = [0.0_f32; 4];
-            let mut sum = 0.0_f32;
+            let mut bw_f64 = [0.0_f64; 4];
+            let mut sum = 0.0_f64;
             for (slot, &(bi, w)) in scored.iter().enumerate() {
                 bi_out[slot] = bi;
-                bw_out[slot] = w;
+                bw_f64[slot] = w;
                 sum += w;
             }
-            if sum > 1e-8 {
-                for w in &mut bw_out {
-                    *w /= sum;
-                }
+            let bw_out = if sum > 1e-300 && sum.is_finite() {
+                #[allow(clippy::cast_possible_truncation)]
+                let norm = bw_f64.map(|w| ((w / sum) as f32).clamp(0.0, 1.0));
+                norm
             } else {
-                bw_out = [1.0, 0.0, 0.0, 0.0];
-            }
+                [1.0, 0.0, 0.0, 0.0]
+            };
             v.bone_indices = bi_out;
             v.bone_weights = bw_out;
         }
@@ -643,8 +659,25 @@ impl MeshCage2d {
     /// Evaluates the smooth Hermite-interpolated cage displacement at `pos_px`.
     #[must_use]
     pub fn sample_displacement(&self, pos_px: [f32; 2]) -> [f32; 2] {
-        let u = ((pos_px[0] - self.bounds_min_px[0]) / self.bounds_size_px[0]).clamp(0.0, 1.0);
-        let v = ((pos_px[1] - self.bounds_min_px[1]) / self.bounds_size_px[1]).clamp(0.0, 1.0);
+        if !pos_px[0].is_finite()
+            || !pos_px[1].is_finite()
+            || !self.bounds_min_px[0].is_finite()
+            || !self.bounds_min_px[1].is_finite()
+            || !self.bounds_size_px[0].is_finite()
+            || !self.bounds_size_px[1].is_finite()
+            || self.bounds_size_px[0] <= 0.0
+            || self.bounds_size_px[1] <= 0.0
+        {
+            return [0.0, 0.0];
+        }
+        let u = ((f64::from(pos_px[0]) - f64::from(self.bounds_min_px[0]))
+            / f64::from(self.bounds_size_px[0]))
+        .clamp(0.0, 1.0);
+        let v = ((f64::from(pos_px[1]) - f64::from(self.bounds_min_px[1]))
+            / f64::from(self.bounds_size_px[1]))
+        .clamp(0.0, 1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let (u, v) = (u as f32, v as f32);
 
         let cols_f = f32::from(u16::try_from(self.cols).unwrap_or(1));
         let rows_f = f32::from(u16::try_from(self.rows).unwrap_or(1));
@@ -694,20 +727,36 @@ impl MeshCage2d {
         }
     }
 
-    /// Deterministic cross-width FNV-1a 64-bit digest over cage control offsets.
+    /// Deterministic cross-width FNV-1a 64-bit digest over cage dimensions, bounds, and control offsets.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_f32 = |state: &mut u64, f: f32| {
+            let bits = if f == 0.0 {
+                0u32
+            } else if f.is_nan() {
+                0x7fc0_0000u32
+            } else {
+                f.to_bits()
+            };
+            *state ^= u64::from(bits);
+            *state = state.wrapping_mul(0x0100_0000_01b3);
+        };
         for val in [u64::from(self.cols), u64::from(self.rows)] {
             h ^= val;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
+        for f in [
+            self.bounds_min_px[0],
+            self.bounds_min_px[1],
+            self.bounds_size_px[0],
+            self.bounds_size_px[1],
+        ] {
+            mix_f32(&mut h, f);
+        }
         for &[dx, dy] in &self.offsets_px {
-            for f in [dx, dy] {
-                let bits = if f == 0.0 { 0u32 } else { f.to_bits() };
-                h ^= u64::from(bits);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
+            mix_f32(&mut h, dx);
+            mix_f32(&mut h, dy);
         }
         h
     }

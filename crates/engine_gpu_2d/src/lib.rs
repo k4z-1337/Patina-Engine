@@ -17,6 +17,7 @@
 pub mod anim;
 pub mod aseprite;
 pub mod atlas;
+pub mod bloom_post2d;
 pub mod camera;
 pub mod composite;
 pub mod destruction2d;
@@ -61,6 +62,14 @@ pub use atlas::{
     AtlasError, AtlasPackConfig2d, AtlasSpriteInput, MAX_ATLAS_DIM, MAX_ATLAS_ENTRIES,
     MAX_SIDE_WEBGL2, PackedAtlas2d, exceeds_webgl2_texture_side, pack_sprite_atlas,
     pack_sprite_atlas_webgl2_first, slice_rgba8_grid,
+};
+pub use bloom_post2d::{
+    BloomSettings2d, BloomUniform2d, GroundFocus2d, MAX_BLOOM_DENSITY_2D, MAX_BLOOM_LEVELS_2D,
+    MAX_POST_CONTACTS_2D, PostContact2d, PostEffects2d, PostScreenEffects2dPass,
+    SCREEN_EFFECTS_2D_WGSL, ScreenEffectUniform2d, WORLD_BLOOM_BRIGHT_2D_WGSL,
+    WORLD_BLOOM_KAWASE_2D_WGSL, WORLD_BLOOM_RESOLVE_2D_WGSL, WorldBloom2dPass, bloom_anchor_2d,
+    bloom_blur_cpu_2d, bloom_bright_cpu_2d, bloom_level_sizes_2d, bloom_resolve_cpu_2d,
+    bloom_sample_cpu_2d, post_contact_shadows_cpu_2d, post_ground_focus_dof_cpu_2d,
 };
 pub use camera::{
     BoundsConfig, BoundsExtents, BoundsTransition, Camera2d, Camera2dRig, Camera2dUniform,

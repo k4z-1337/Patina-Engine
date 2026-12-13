@@ -42,6 +42,7 @@ pub mod debug_lines;
 pub mod decals;
 pub mod destruction_fx3d;
 pub mod dof_fxaa;
+pub mod fog3d;
 pub mod foliage3d;
 pub mod geometry;
 pub mod gltf_glb;
@@ -110,6 +111,11 @@ pub use destruction_fx3d::{
 pub use dof_fxaa::{
     DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,
     FxaaUniform3d,
+};
+pub use fog3d::{
+    HeightFogEvalParams3d, HeightFogSample3d, HeightFogSettings3d,
+    compute_base_fog_inscatter_linear, evaluate_exponential_height_fog_cpu,
+    expm1_neg_abs_over_abs_3d, linear_channel_to_srgb_3d, srgb_channel_to_linear_3d,
 };
 pub use foliage3d::{
     FOLIAGE_3D_WGSL, FoliageField3d, FoliageInstance3d, FoliageInstanceGpu3d,

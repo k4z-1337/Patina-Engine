@@ -11648,3 +11648,311 @@ fn material_fragment(_pixel: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D world-anchored Kawase bloom proof"
+)]
+fn live_2d_world_anchored_kawase_bloom_gpu_cpu_parity_scroll_zero_alloc_and_quality_gate() {
+    use engine_gpu_2d::{
+        BloomSettings2d, LookQuality2d, bloom_anchor_2d, bloom_blur_cpu_2d, bloom_bright_cpu_2d,
+        bloom_level_sizes_2d, bloom_resolve_cpu_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            clear_rgba8: [12, 16, 24, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    assert!(!renderer.has_world_bloom_gpu_resources());
+    assert_eq!(renderer.world_bloom_allocations(), 0);
+
+    let orb_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "bloom_orb",
+            4,
+            4,
+            &[255_u8, 232, 140, 255].repeat(16),
+        )
+        .unwrap();
+    let cam = Camera2d {
+        center: [32.0, 32.0],
+        viewport_px: [64, 64],
+        snap_to_texels: true,
+    };
+    let mut orb = Sprite2d::new(orb_tex, [28.0, 28.0], [8.0, 8.0]);
+    orb.stable_id = 1;
+
+    let (base_tex, _) = renderer.render(&mut gpu, &cam, &[orb], None).unwrap();
+    let base_rgba = gpu.readback_rgba8(base_tex).unwrap();
+
+    // 1. Disabled bloom and Medium quality gate must execute 0 passes and allocate 0 GPU resources!
+    let disabled_cfg = BloomSettings2d::default();
+    let active_cfg = BloomSettings2d {
+        enabled: true,
+        threshold: 0.75,
+        intensity: 0.65,
+        levels: 3,
+        down_offset: 2.0,
+        up_offset: 0.5625,
+    };
+    assert_eq!(
+        renderer
+            .apply_world_bloom_2d(
+                &mut gpu,
+                base_tex,
+                [64, 64],
+                [0, 0],
+                1,
+                LookQuality2d::High,
+                &disabled_cfg,
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        renderer
+            .apply_world_bloom_2d(
+                &mut gpu,
+                base_tex,
+                [64, 64],
+                [0, 0],
+                1,
+                LookQuality2d::Medium,
+                &active_cfg,
+            )
+            .unwrap(),
+        0
+    );
+    assert!(!renderer.has_world_bloom_gpu_resources());
+    assert_eq!(renderer.world_bloom_allocations(), 0);
+
+    // 2. Active High-quality Kawase bloom across scrolled `target_origin_texels`:
+    //    must match quantized CPU reference within <= 2 LSB AND allocate the level chain only ONCE!
+    let sizes = bloom_level_sizes_2d([64, 64], 1, active_cfg.levels);
+    for origin in [[0, 0], [3, 2], [-5, 7]] {
+        let (frame_tex, _) = renderer.render(&mut gpu, &cam, &[orb], None).unwrap();
+        let passes = renderer
+            .apply_world_bloom_2d(
+                &mut gpu,
+                frame_tex,
+                [64, 64],
+                origin,
+                1,
+                LookQuality2d::High,
+                &active_cfg,
+            )
+            .unwrap();
+        assert_eq!(passes, 6, "3-level Kawase bloom must run 2*levels=6 passes");
+        assert!(renderer.has_world_bloom_gpu_resources());
+        assert_eq!(
+            renderer.world_bloom_allocations(),
+            1,
+            "camera scrolling must trigger ZERO bloom level-chain reallocations"
+        );
+
+        let gpu_rgba = gpu.readback_rgba8(frame_tex).unwrap();
+        let anchor = bloom_anchor_2d(origin, 1, active_cfg.levels);
+        let l0 = bloom_bright_cpu_2d(sizes[0], 1, anchor, active_cfg.threshold, |[tx, ty]| {
+            if (0..64).contains(&tx) && (0..64).contains(&ty) {
+                let idx = usize::try_from((ty * 64 + tx) * 4).unwrap();
+                Some([
+                    f32::from(base_rgba[idx]) / 255.0,
+                    f32::from(base_rgba[idx + 1]) / 255.0,
+                    f32::from(base_rgba[idx + 2]) / 255.0,
+                ])
+            } else {
+                None
+            }
+        });
+        let blurred = bloom_blur_cpu_2d(
+            &l0,
+            &sizes,
+            active_cfg.down_offset,
+            active_cfg.up_offset,
+            true,
+        );
+        let cpu_rgba = bloom_resolve_cpu_2d(
+            &base_rgba,
+            [64, 64],
+            &blurred,
+            sizes[0],
+            anchor,
+            1,
+            active_cfg.intensity,
+        );
+
+        let max_diff = gpu_rgba
+            .iter()
+            .zip(cpu_rgba.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "WorldBloom2dPass GPU vs CPU parity failed at origin={origin:?}: max_diff={max_diff}"
+        );
+        // Halo outside the 8x8 orb (`x=24, y=32`) must gain visible bloom glow over `clear_rgba8`!
+        let halo_idx = (32 * 64 + 24) * 4;
+        assert!(
+            gpu_rgba[halo_idx] > base_rgba[halo_idx] + 12,
+            "Kawase bloom halo outside bright orb must brighten background: got {} vs {}",
+            gpu_rgba[halo_idx],
+            base_rgba[halo_idx]
+        );
+    }
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D post contact shadows and ground-focus DoF proof"
+)]
+fn live_2d_post_contact_shadows_and_ground_focus_dof_gpu_cpu_parity() {
+    use engine_gpu_2d::{
+        GroundFocus2d, PostContact2d, PostEffects2d, post_contact_shadows_cpu_2d,
+        post_ground_focus_dof_cpu_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            clear_rgba8: [180, 196, 212, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    assert!(!renderer.has_post_effects_gpu_resources());
+
+    // Build a high-contrast checkerboard texture so out-of-band DoF blur is sharply measurable
+    // while the in-focus band stays 0-LSB razor-sharp!
+    let mut checker = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64_u32 {
+        for x in 0..64_u32 {
+            let bright = ((x / 2) + (y / 2)) % 2 == 0;
+            if bright {
+                checker.extend_from_slice(&[232, 224, 196, 255]);
+            } else {
+                checker.extend_from_slice(&[52, 68, 92, 255]);
+            }
+        }
+    }
+    let checker_tex = renderer
+        .register_rgba8_texture(&mut gpu, "post_fx_checker", 64, 64, &checker)
+        .unwrap();
+    let cam = Camera2d {
+        center: [32.0, 32.0],
+        viewport_px: [64, 64],
+        snap_to_texels: true,
+    };
+    let mut bg = Sprite2d::new(checker_tex, [0.0, 0.0], [64.0, 64.0]);
+    bg.stable_id = 1;
+
+    let (tex0, _) = renderer.render(&mut gpu, &cam, &[bg], None).unwrap();
+    // Inactive default `PostEffects2d` must allocate 0 GPU resources and run 0 passes!
+    assert_eq!(
+        renderer
+            .apply_post_effects_2d(
+                &mut gpu,
+                tex0,
+                [64, 64],
+                [0, 0, 64, 64],
+                &PostEffects2d::default()
+            )
+            .unwrap(),
+        0
+    );
+    assert!(!renderer.has_post_effects_gpu_resources());
+
+    let base_rgba = gpu.readback_rgba8(tex0).unwrap();
+    let aperture = [4_u32, 4, 56, 56];
+    let effects = PostEffects2d {
+        contacts: vec![
+            PostContact2d {
+                center: [0.35, 0.50],
+                radius: [0.18, 0.10],
+            },
+            PostContact2d {
+                center: [0.70, 0.50],
+                radius: [0.14, 0.08],
+            },
+        ],
+        contact_color: [0.04, 0.06, 0.12, 0.55],
+        focus: Some(GroundFocus2d {
+            center_y: 0.50,
+            half_width: 0.15,
+            max_radius_px: 6.0,
+        }),
+    };
+
+    let passes = renderer
+        .apply_post_effects_2d(&mut gpu, tex0, [64, 64], aperture, &effects)
+        .unwrap();
+    assert_eq!(passes, 2);
+    assert!(renderer.has_post_effects_gpu_resources());
+    let gpu_rgba = gpu.readback_rgba8(tex0).unwrap();
+
+    let mut cpu_rgba = base_rgba.clone();
+    post_contact_shadows_cpu_2d(
+        &mut cpu_rgba,
+        [64, 64],
+        aperture,
+        &effects.contacts,
+        effects.contact_color,
+    );
+    post_ground_focus_dof_cpu_2d(&mut cpu_rgba, [64, 64], aperture, effects.focus.unwrap());
+
+    let max_diff = gpu_rgba
+        .iter()
+        .zip(cpu_rgba.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "PostScreenEffects2dPass GPU vs CPU parity failed: max_diff={max_diff}"
+    );
+
+    // Pixels outside aperture `(x=1, y=1)` AND in-focus unshadowed pixels `(x=8, y=32)` must stay 0-LSB untouched!
+    let out_i = (64 + 1) * 4;
+    assert_eq!(&gpu_rgba[out_i..out_i + 4], &base_rgba[out_i..out_i + 4]);
+    let focus_i = (32 * 64 + 8) * 4;
+    assert_eq!(
+        &gpu_rgba[focus_i..focus_i + 4],
+        &base_rgba[focus_i..focus_i + 4],
+        "in-focus band outside contact ellipses must remain 0-LSB untouched"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}

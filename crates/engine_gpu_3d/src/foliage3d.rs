@@ -958,19 +958,30 @@ fn fs_foliage(in: FolVsOut, @builtin(front_facing) is_front: bool) -> @location(
 
     var lit_rgb = direct + sss + ambient;
 
-    // Camera-relative distance + height exponential fog matching Forward+.
+    // Camera-relative analytical exponential height-fog line integral matching Forward+ (`ADR-0010` M6).
     let fog_density = frame.fog_color_density.w;
-    if (fog_density > 1e-5) {
+    if (fog_density > 0.0) {
         let dist = length(in.rel_world);
-        let fog_start = frame.fog_params.x;
-        let fog_h_falloff = frame.fog_params.y;
-        let d_eff = max(dist - fog_start, 0.0);
-        let rel_h = max(in.rel_world.y + fol.trample_hdr_shadow_fog.w, 0.0);
-        let h_mult = select(1.0, exp(-rel_h * fog_h_falloff), fog_h_falloff > 1e-5);
-        let fog_f = clamp(1.0 - exp(-d_eff * fog_density * h_mult), 0.0, 1.0);
-        let fog_sun = pow(max(dot(-view_dir, sun_dir), 0.0), 8.0) * frame.fog_sun_scatter.w;
-        let fog_col = frame.fog_color_density.xyz + frame.fog_sun_scatter.xyz * fog_sun;
-        lit_rgb = mix(lit_rgb, fog_col, fog_f);
+        let fog_start = max(frame.fog_params.x, 0.0);
+        let eff_dist = max(dist - fog_start, 0.0);
+        if (eff_dist > 0.0) {
+            let ray_dir = select(vec3<f32>(0.0, 0.0, -1.0), in.rel_world / dist, dist > 1e-6);
+            let k_h = max(frame.fog_params.z, 0.0);
+            let y0 = fog_start * ray_dir.y - frame.fog_params.y;
+            let y1 = in.rel_world.y - frame.fog_params.y;
+            let a0 = k_h * y0;
+            let a1 = k_h * y1;
+            let a_min = clamp(min(a0, a1), -40.0, 80.0);
+            let abs_u = abs(a1 - a0);
+            let taylor = 1.0 - abs_u * (0.5 - abs_u * (0.16666667 - abs_u * 0.041666668));
+            let closed = (1.0 - exp(-min(abs_u, 80.0))) / max(abs_u, 1e-5);
+            let expm1_term = select(closed, taylor, abs_u <= 0.05);
+            let tau = clamp(fog_density * eff_dist * exp(-a_min) * expm1_term, 0.0, 80.0);
+            let fog_f = clamp(1.0 - exp(-tau), 0.0, clamp(frame.fog_params.w, 0.0, 1.0));
+            let fog_sun = pow(max(dot(ray_dir, sun_dir), 0.0), 8.0) * max(frame.fog_sun_scatter.w, 0.0);
+            let fog_col = frame.fog_color_density.xyz + frame.fog_sun_scatter.xyz * fog_sun;
+            lit_rgb = mix(lit_rgb, fog_col, fog_f);
+        }
     }
 
     return vec4<f32>(lit_rgb * fol.trample_hdr_shadow_fog.y, 1.0);

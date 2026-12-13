@@ -1989,9 +1989,24 @@ pub fn bake_ttf_msdf_atlas(
 
     let upem_f = f32::from(font.units_per_em);
     let cell_f = f32::from(u16::try_from(cell).unwrap_or(32));
-    let pad = config.padding_px.clamp(2.0, cell_f * 0.25);
+    let raw_pad = if config.padding_px.is_finite() {
+        config.padding_px
+    } else {
+        3.0
+    };
+    let pad = raw_pad.clamp(2.0, cell_f * 0.25);
     let inner_px = (cell_f - 2.0 * pad).max(4.0);
-    let sin_thresh = config.corner_angle_rad.clamp(0.05, 1.5).sin();
+    let raw_corner = if config.corner_angle_rad.is_finite() {
+        config.corner_angle_rad
+    } else {
+        0.5
+    };
+    let sin_thresh = raw_corner.clamp(0.05, 1.5).sin();
+    let clean_px_range = if config.px_range.is_finite() {
+        config.px_range.clamp(1.5, 10.0)
+    } else {
+        4.0
+    };
     let atlas_wf = f32::from(u16::try_from(atlas_w).unwrap_or(1));
     let atlas_hf = f32::from(u16::try_from(atlas_h).unwrap_or(1));
 
@@ -2021,7 +2036,7 @@ pub fn bake_ttf_msdf_atlas(
         let bw = (bx1 - bx0).max(1.0);
         let bh = (by1 - by0).max(1.0);
         let scale = inner_px / bw.max(bh); // texels per font unit
-        let spread_fu = config.px_range.clamp(1.5, 10.0) / scale;
+        let spread_fu = clean_px_range / scale;
 
         // Center glyph bbox inside cell [0..cell]x[0..cell] in font units
         let cx_fu = (bx0 + bx1) * 0.5;
@@ -2326,7 +2341,14 @@ impl MsdfFont2d {
             size_px: f32,
         }
 
-        let base_size = base_style.font_size_px.max(4.0);
+        if !origin_px[0].is_finite() || !origin_px[1].is_finite() {
+            return (0, [0.0, 0.0]);
+        }
+        let base_size = if base_style.font_size_px.is_finite() {
+            base_style.font_size_px.clamp(4.0, 4096.0)
+        } else {
+            20.0
+        };
         let wrap_w = if max_width_px.is_finite() && max_width_px > 0.0 {
             max_width_px
         } else {

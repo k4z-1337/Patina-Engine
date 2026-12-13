@@ -287,7 +287,11 @@ impl HiZPyramid3d {
         let total = usize::try_from(HIZ_TOTAL_TEXELS).unwrap_or(5461);
         let mut data = vec![1.0f32; total];
         for (dst, &src) in data[..base_texels].iter_mut().zip(level0.iter()) {
-            *dst = src.clamp(0.0, 1.0);
+            *dst = if src.is_finite() {
+                src.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
         }
 
         for level in 1..usize::try_from(HIZ_LEVEL_COUNT).unwrap_or(7) {
@@ -336,56 +340,89 @@ impl HiZPyramid3d {
         proj_params: [f32; 4],
         hiz_bias: f32,
     ) -> bool {
-        let r = radius.max(0.0);
+        if !center_rel.iter().all(|c| c.is_finite())
+            || !radius.is_finite()
+            || !proj_params.iter().all(|p| p.is_finite())
+        {
+            return false;
+        }
+        let r = f64::from(radius.max(0.0));
         let view_c = view.transform_point3(Vec3::from_array(center_rel));
-        let cz = -view_c.z;
-        let near = proj_params[2].max(0.01);
-        let far = proj_params[3].max(near + 0.5);
+        if !view_c.is_finite() {
+            return false;
+        }
+        let cz = f64::from(-view_c.z);
+        let near = f64::from(proj_params[2].max(0.01));
+        let far = f64::from(proj_params[3]).max(near + 0.5);
         let z_near = cz - r;
         if z_near <= near * 1.15 {
             return false;
         }
 
-        let p00 = proj_params[0];
-        let p11 = proj_params[1];
+        let p00 = f64::from(proj_params[0]);
+        let p11 = f64::from(proj_params[1]);
 
-        let cx = view_c.x;
+        let cx = f64::from(view_c.x);
         let len_xz_sq = cx * cx + cz * cz;
         let t_x = (len_xz_sq - r * r).max(1e-12).sqrt();
         let d_left = cz * t_x + r * cx;
         let d_right = cz * t_x - r * cx;
-        let ndc_min_x = if d_left > 1e-6 {
-            (((cx * t_x - r * cz) / d_left) * p00).clamp(-1.0, 1.0)
+        let ndc_min_x = if d_left > 1e-6 && d_left.is_finite() {
+            let v = ((cx * t_x - r * cz) / d_left) * p00;
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                -1.0
+            }
         } else {
             -1.0
         };
-        let ndc_max_x = if d_right > 1e-6 {
-            (((cx * t_x + r * cz) / d_right) * p00).clamp(-1.0, 1.0)
+        let ndc_max_x = if d_right > 1e-6 && d_right.is_finite() {
+            let v = ((cx * t_x + r * cz) / d_right) * p00;
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                1.0
+            }
         } else {
             1.0
         };
 
-        let cy = view_c.y;
+        let cy = f64::from(view_c.y);
         let len_yz_sq = cy * cy + cz * cz;
         let t_y = (len_yz_sq - r * r).max(1e-12).sqrt();
         let d_bot = cz * t_y + r * cy;
         let d_top = cz * t_y - r * cy;
-        let ndc_min_y = if d_bot > 1e-6 {
-            (((cy * t_y - r * cz) / d_bot) * p11).clamp(-1.0, 1.0)
+        let ndc_min_y = if d_bot > 1e-6 && d_bot.is_finite() {
+            let v = ((cy * t_y - r * cz) / d_bot) * p11;
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                -1.0
+            }
         } else {
             -1.0
         };
-        let ndc_max_y = if d_top > 1e-6 {
-            (((cy * t_y + r * cz) / d_top) * p11).clamp(-1.0, 1.0)
+        let ndc_max_y = if d_top > 1e-6 && d_top.is_finite() {
+            let v = ((cy * t_y + r * cz) / d_top) * p11;
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                1.0
+            }
         } else {
             1.0
         };
 
-        let half_texel = 0.5 / 64.0_f32;
-        let u_min = (ndc_min_x * 0.5 + 0.5 - half_texel).clamp(0.0, 1.0);
-        let u_max = (ndc_max_x * 0.5 + 0.5 + half_texel).clamp(0.0, 1.0);
-        let v_min = (0.5 - ndc_max_y * 0.5 - half_texel).clamp(0.0, 1.0);
-        let v_max = (0.5 - ndc_min_y * 0.5 + half_texel).clamp(0.0, 1.0);
+        let half_texel = 0.5 / 64.0_f64;
+        #[allow(clippy::cast_possible_truncation)]
+        let u_min = (ndc_min_x * 0.5 + 0.5 - half_texel).clamp(0.0, 1.0) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let u_max = (ndc_max_x * 0.5 + 0.5 + half_texel).clamp(0.0, 1.0) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let v_min = (0.5 - ndc_max_y * 0.5 - half_texel).clamp(0.0, 1.0) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let v_max = (0.5 - ndc_min_y * 0.5 + half_texel).clamp(0.0, 1.0) as f32;
 
         let mut chosen_mip = HIZ_LEVEL_COUNT - 1;
         let mut x0 = 0u32;
@@ -408,9 +445,14 @@ impl HiZPyramid3d {
         let d10 = self.sample(chosen_mip, x1, y0);
         let d01 = self.sample(chosen_mip, x0, y1);
         let d11 = self.sample(chosen_mip, x1, y1);
-        let max_hiz = d00.max(d10).max(d01.max(d11));
+        let max_hiz = f64::from(d00.max(d10).max(d01.max(d11)));
         let sphere_near_norm = z_near / far;
-        sphere_near_norm > max_hiz + hiz_bias.max(0.0)
+        let bias = if hiz_bias.is_finite() {
+            f64::from(hiz_bias.max(0.0))
+        } else {
+            0.0
+        };
+        sphere_near_norm.is_finite() && sphere_near_norm > max_hiz + bias
     }
 }
 

@@ -337,21 +337,32 @@ const _: () = {
 /// so strokes, anti-aliasing fringes, capsule end-caps, and drop shadows never clip.
 #[must_use]
 pub fn pack_gpu_sdf_shape(shape: &VectorShape2d) -> GpuSdfShape2d {
-    let (rot_sin, rot_cos) = shape.rotation_rad.sin_cos();
-    let hx = shape.half_extents_px[0].max(0.0);
-    let hy = shape.half_extents_px[1].max(0.0);
-    let stroke_w = shape.stroke_width_px.max(0.0);
-    let aa_w = shape.aa_width_px.max(0.0);
-    let shadow_blur = if shape.shadow_rgba[3] > 0.0001 {
-        shape.shadow_blur_px.max(0.0)
+    let fin = |v: f32, def: f32| -> f32 { if v.is_finite() { v } else { def } };
+    let fin_clamp = |v: f32, lo: f32, hi: f32, def: f32| -> f32 {
+        if v.is_finite() { v.clamp(lo, hi) } else { def }
+    };
+    let clean_rot = if shape.rotation_rad.is_finite() {
+        shape.rotation_rad
     } else {
         0.0
     };
-    let shadow_reach = if shape.shadow_rgba[3] > 0.0001 {
-        shape.shadow_offset_px[0]
-            .abs()
-            .hypot(shape.shadow_offset_px[1].abs())
-            + shadow_blur * 1.5
+    let (rot_sin, rot_cos) = clean_rot.sin_cos();
+    let cx = fin_clamp(shape.center_px[0], -1.0e12, 1.0e12, 0.0);
+    let cy = fin_clamp(shape.center_px[1], -1.0e12, 1.0e12, 0.0);
+    let hx = fin_clamp(shape.half_extents_px[0], 0.0, 1.0e9, 0.0);
+    let hy = fin_clamp(shape.half_extents_px[1], 0.0, 1.0e9, 0.0);
+    let stroke_w = fin_clamp(shape.stroke_width_px, 0.0, 1.0e6, 0.0);
+    let aa_w = fin_clamp(shape.aa_width_px, 0.0, 1.0e6, 1.25);
+    let clean_shadow_rgba = shape.shadow_rgba.map(|c| fin_clamp(c, 0.0, 16.0, 0.0));
+    let shadow_ox = fin_clamp(shape.shadow_offset_px[0], -1.0e6, 1.0e6, 0.0);
+    let shadow_oy = fin_clamp(shape.shadow_offset_px[1], -1.0e6, 1.0e6, 0.0);
+    let shadow_blur = if clean_shadow_rgba[3] > 0.0001 {
+        fin_clamp(shape.shadow_blur_px, 0.0, 1.0e6, 0.0)
+    } else {
+        0.0
+    };
+    let shadow_reach = if clean_shadow_rgba[3] > 0.0001 {
+        shadow_ox.abs().hypot(shadow_oy.abs()) + shadow_blur * 1.5
     } else {
         0.0
     };
@@ -364,18 +375,18 @@ pub fn pack_gpu_sdf_shape(shape: &VectorShape2d) -> GpuSdfShape2d {
     let quad_pad = cap_extra + stroke_w * 0.5 + aa_w.max(1.5) + shadow_reach + 2.0;
 
     GpuSdfShape2d {
-        center_half: [shape.center_px[0], shape.center_px[1], hx, hy],
-        rot_kind_param: [rot_cos, rot_sin, shape.kind.as_f32(), shape.param_px],
-        stroke_aa_shadow: [stroke_w, aa_w, shadow_blur, quad_pad],
-        shadow_offset_pad: [
-            shape.shadow_offset_px[0],
-            shape.shadow_offset_px[1],
-            0.0,
-            0.0,
+        center_half: [cx, cy, hx, hy],
+        rot_kind_param: [
+            rot_cos,
+            rot_sin,
+            shape.kind.as_f32(),
+            fin(shape.param_px, 0.0),
         ],
-        fill_rgba: shape.fill_rgba,
-        stroke_rgba: shape.stroke_rgba,
-        shadow_rgba: shape.shadow_rgba,
+        stroke_aa_shadow: [stroke_w, aa_w, shadow_blur, quad_pad],
+        shadow_offset_pad: [shadow_ox, shadow_oy, 0.0, 0.0],
+        fill_rgba: shape.fill_rgba.map(|c| fin_clamp(c, 0.0, 16.0, 0.0)),
+        stroke_rgba: shape.stroke_rgba.map(|c| fin_clamp(c, 0.0, 16.0, 0.0)),
+        shadow_rgba: clean_shadow_rgba,
     }
 }
 

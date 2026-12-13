@@ -10579,3 +10579,199 @@ fn live_3d_tonemap_mode_none_clamped_linear_to_srgb_bypass_parity() {
     assert_eq!(leaked.render_pipelines, 0);
     assert_eq!(leaked.bind_groups, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D analytical height fog and NPOT cutout mip proof"
+)]
+fn live_3d_analytical_height_fog_cpu_parity_100km_and_npot_alpha_weighted_cutout_mips() {
+    use engine_gpu_3d::{PbrTextureSet, linear_channel_to_srgb_3d};
+
+    if !gpu_tests_enabled() {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let (w, h) = (64_u32, 64_u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_bloom: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Slanted downward ray from camera `y = 14 m, z = 18 m` onto an unlit dark wall at `y = -2 m, z = -12 m`
+    //    through analytical exponential height fog (`TonemapMode::None`, `exposure = 1.0`).
+    let wall = renderer
+        .upload_mesh(&mut gpu, "fog_test_wall", &generate_box([18.0, 18.0, 0.2]))
+        .unwrap();
+    let surf_lin = [0.08_f32, 0.12, 0.06];
+    let sun_dir_to_light = [0.0_f32, 0.35, -0.936_749_7];
+    let build_fog_scene = |shift: [f64; 3]| Scene3d {
+        camera: Camera3d {
+            position_world: [shift[0], shift[1] + 14.0, shift[2] + 18.0],
+            target_world: [shift[0], shift[1] - 2.0, shift[2] - 12.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 35.0_f32.to_radians(),
+            near: 0.5,
+            far: 120.0,
+        },
+        sun: DirectionalLight3d {
+            direction_to_light: sun_dir_to_light,
+            color: [1.0, 0.92, 0.78],
+            intensity: 1.0,
+            ..DirectionalLight3d::default()
+        },
+        fog: Fog3dSettings {
+            enabled: true,
+            color: [0.32, 0.48, 0.72],
+            sun_inscatter_color: [0.90, 0.72, 0.45],
+            density: 0.055,
+            start_distance: 2.5,
+            height_base_world: shift[1] + 1.0,
+            height_falloff: 0.22,
+            max_opacity: 0.92,
+            sun_inscatter_strength: 0.40,
+        },
+        tonemap_mode: TonemapMode::None,
+        exposure: 1.0,
+        items: vec![DrawItem3d {
+            mesh: wall,
+            position_world: [shift[0], shift[1] - 2.0, shift[2] - 12.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: Material3d::unlit(surf_lin),
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+
+    let scene0 = build_fog_scene([0.0, 0.0, 0.0]);
+    renderer.render_frame(&mut gpu, &scene0, None).unwrap();
+    let rgba0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // +100 km world-shift invariance (including `height_base_world = shift.y + 1.0`!):
+    let scene_100km = build_fog_scene([100_000.0, 25_000.0, -100_000.0]);
+    renderer.render_frame(&mut gpu, &scene_100km, None).unwrap();
+    let rgba_100km = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba0, rgba_100km,
+        "3D analytical height fog must be bit-identical under (+100 km, +25 km, -100 km) world shift"
+    );
+
+    // Compare center pixel `(32, 32)` against CPU `Fog3dSettings::evaluate_world_cpu`!
+    // The front face of `generate_box([18.0, 18.0, 0.2])` (`half_extents` -> z_front = -12.0 + 0.2 = -11.8)
+    // is hit along the camera's optical axis at `(0.0, -2.0, -12.0)` (within ~0.1 m of front face).
+    let ray = scene0.camera.screen_pixel_to_ray(32.5, 32.5, w, h);
+    // Front plane of `generate_box([18, 18, 0.2])` centered at `z = -12.0` is `z = -11.8`.
+    let t_hit = (-11.8 - ray.origin_world[2]) / f64::from(ray.direction[2]);
+    let hit_world = [
+        ray.origin_world[0] + f64::from(ray.direction[0]) * t_hit,
+        ray.origin_world[1] + f64::from(ray.direction[1]) * t_hit,
+        ray.origin_world[2] + f64::from(ray.direction[2]) * t_hit,
+    ];
+    let (inscatter_lin, fog_f) =
+        scene0
+            .fog
+            .evaluate_world_cpu(scene0.camera.position_world, hit_world, sun_dir_to_light);
+    assert!(
+        fog_f > 0.30 && fog_f < 0.90,
+        "slanted valley ray must accumulate nontrivial analytical height fog, got fog_f={fog_f}"
+    );
+    let expected_srgb: [u8; 3] = std::array::from_fn(|k| {
+        let lin = surf_lin[k] * (1.0 - fog_f) + inscatter_lin[k] * fog_f;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let b = (linear_channel_to_srgb_3d(lin) * 255.0).round() as u8;
+        b
+    });
+    let ci = usize::try_from((32 * w + 32) * 4).unwrap();
+    let got_rgb = [rgba0[ci], rgba0[ci + 1], rgba0[ci + 2]];
+    for k in 0..3 {
+        assert!(
+            got_rgb[k].abs_diff(expected_srgb[k]) <= 2,
+            "3D analytical height fog GPU vs CPU parity mismatch on channel {k}: got={got_rgb:?} expected={expected_srgb:?} (fog_f={fog_f})"
+        );
+    }
+
+    // 2. NPOT `6x6` alpha-cutout `PbrTextureSet`: opaque vivid green `[0, 255, 0, 255]` leaf texels
+    //    alternating with transparent black `[0, 0, 0, 0]` neighbors rendered at minified distance.
+    //    Without NPOT alpha-weighted mip generation, minification either lacked mips on NPOT textures
+    //    or bled `[0, 0, 0, 0]` black into green RGB!
+    let mut albedo_6x6 = Vec::with_capacity(6 * 6 * 4);
+    for y in 0..6_u32 {
+        for x in 0..6_u32 {
+            if (x + y) % 2 == 0 {
+                albedo_6x6.extend_from_slice(&[0, 255, 0, 255]);
+            } else {
+                albedo_6x6.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    let npot_set = PbrTextureSet {
+        width: 6,
+        height: 6,
+        albedo_rgba8: albedo_6x6,
+        normal_rgba8: [128_u8, 128, 255, 255].repeat(36),
+        orm_rgba8: [255_u8, 200, 0, 255].repeat(36),
+    };
+    let npot_tex = renderer
+        .upload_pbr_texture_set(&mut gpu, "npot_6x6_leaf_cutout", &npot_set)
+        .expect("NPOT 6x6 PBR texture set must upload full mip chain cleanly");
+
+    // `uv_scale = 12.0` tiles `72x72` texels across the ~13x13-pixel projected card (~5.5 texels/px ->
+    // mip level 2 = 1x1 of the 6x6 NPOT chain), proving real GPU trilinear minification samples our
+    // alpha-weighted `[0, 255, 0, 128]` NPOT mip instead of mip-0 bilinear `[0, 155, 0]` fringe bleed!
+    let mut leaf_mat = Material3d::unlit([1.0, 1.0, 1.0]).with_textures(npot_tex, 12.0, 0.0, false);
+    leaf_mat.alpha_mode = AlphaMode3d::Mask { cutoff: 0.25 };
+    let leaf_quad = renderer
+        .upload_mesh(&mut gpu, "npot_leaf_card", &generate_box([0.5, 0.5, 0.05]))
+        .unwrap();
+    let leaf_scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 0.0, 9.0],
+            target_world: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 30.0_f32.to_radians(),
+            near: 0.1,
+            far: 40.0,
+        },
+        sky_horizon: [0.0, 0.0, 0.0],
+        sky_zenith: [0.0, 0.0, 0.0],
+        tonemap_mode: TonemapMode::None,
+        exposure: 1.0,
+        items: vec![DrawItem3d {
+            mesh: leaf_quad,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: leaf_mat,
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    renderer.render_frame(&mut gpu, &leaf_scene, None).unwrap();
+    let leaf_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let leaf_center = [leaf_rgba[ci], leaf_rgba[ci + 1], leaf_rgba[ci + 2]];
+    assert!(
+        leaf_center[1] >= 245 && leaf_center[0] <= 5 && leaf_center[2] <= 5,
+        "minified NPOT 6x6 alpha-cutout texture must preserve pure vivid green without black fringe bleed, got {leaf_center:?}"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}

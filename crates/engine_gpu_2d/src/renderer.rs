@@ -5235,6 +5235,8 @@ pub struct Renderer2d {
     present_shader: engine_gpu::ShaderHandle,
     present_pipes: Vec<(TextureFormat, RenderPipelineHandle)>,
     composite_upscaler: Option<CompositeUpscaler2d>,
+    world_bloom: Option<crate::bloom_post2d::WorldBloom2dPass>,
+    post_effects: Option<crate::bloom_post2d::PostScreenEffects2dPass>,
 }
 
 impl Renderer2d {
@@ -5610,6 +5612,8 @@ impl Renderer2d {
             present_shader,
             present_pipes: Vec::new(),
             composite_upscaler: None,
+            world_bloom: None,
+            post_effects: None,
         })
     }
 
@@ -7216,6 +7220,96 @@ impl Renderer2d {
             now_ns,
             flash_enabled,
         )
+    }
+
+    /// Returns `true` when lazy world-anchored Dual-Filter Kawase 2D bloom GPU resources have been allocated.
+    #[must_use]
+    pub fn has_world_bloom_gpu_resources(&self) -> bool {
+        self.world_bloom.is_some()
+    }
+
+    /// Number of world-anchored Kawase bloom level-chain allocations created on this renderer (`0` when unused).
+    #[must_use]
+    pub fn world_bloom_allocations(&self) -> u64 {
+        self.world_bloom
+            .as_ref()
+            .map_or(0, crate::bloom_post2d::WorldBloom2dPass::allocations)
+    }
+
+    /// Returns `true` when lazy 2D post screen-effects (`PostContactShadows` / `GroundFocus2d`) GPU resources have been allocated.
+    #[must_use]
+    pub fn has_post_effects_gpu_resources(&self) -> bool {
+        self.post_effects.is_some()
+    }
+
+    /// Applies world-anchored multi-level Dual-Filter Kawase 2D bloom (`ADR-0006` §2, D10) in place
+    /// onto `target_tex` (`Rgba8Unorm`), lazily initializing GPU resources only when active and
+    /// returning the number of passes executed (`0` when disabled or gated off by `quality`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_world_bloom_2d(
+        &mut self,
+        gpu: &mut GpuDevice,
+        target_tex: TextureHandle,
+        scene_size: [u32; 2],
+        target_origin_texels: [i32; 2],
+        density: u32,
+        quality: crate::look2d::LookQuality2d,
+        settings: &crate::bloom_post2d::BloomSettings2d,
+    ) -> Result<u32, GpuError> {
+        if scene_size[0] == 0 || scene_size[1] == 0 || !settings.is_active_for_quality(quality) {
+            return Ok(0);
+        }
+        if self.world_bloom.is_none() {
+            self.world_bloom = Some(crate::bloom_post2d::WorldBloom2dPass::new(gpu)?);
+        }
+        let pass = self.world_bloom.as_mut().expect("world_bloom initialized");
+        let mut enc = gpu.create_encoder("renderer2d_world_bloom");
+        let draws = pass.apply(
+            gpu,
+            &mut enc,
+            target_tex,
+            scene_size,
+            target_origin_texels,
+            density,
+            quality,
+            settings,
+        )?;
+        gpu.try_submit(enc)?;
+        Ok(draws)
+    }
+
+    /// Applies 2D `PostContactShadows` and/or `PostDepthOfField` (`GroundFocus2d`) in phase order
+    /// onto `target_tex` (`Rgba8Unorm`) inside `aperture_rect_px`, lazily initializing GPU resources
+    /// only when active (`0` allocations/passes when inactive).
+    pub fn apply_post_effects_2d(
+        &mut self,
+        gpu: &mut GpuDevice,
+        target_tex: TextureHandle,
+        target_size: [u32; 2],
+        aperture_rect_px: [u32; 4],
+        effects: &crate::bloom_post2d::PostEffects2d,
+    ) -> Result<u32, GpuError> {
+        if target_size[0] == 0 || target_size[1] == 0 || !effects.is_active() {
+            return Ok(0);
+        }
+        if self.post_effects.is_none() {
+            self.post_effects = Some(crate::bloom_post2d::PostScreenEffects2dPass::new(gpu)?);
+        }
+        let pass = self
+            .post_effects
+            .as_mut()
+            .expect("post_effects initialized");
+        let mut enc = gpu.create_encoder("renderer2d_post_effects");
+        let draws = pass.apply(
+            gpu,
+            &mut enc,
+            target_tex,
+            target_size,
+            aperture_rect_px,
+            effects,
+        )?;
+        gpu.try_submit(enc)?;
+        Ok(draws)
     }
 
     /// Renders a 2.5D scene combining `(X, Y, H)` [`ObliqueMesh2d`] geometry with ground, crossing
@@ -10833,6 +10927,12 @@ impl Renderer2d {
         if let Some(oblique) = self.oblique.take() {
             oblique.destroy(gpu)?;
         }
+        if let Some(wb) = self.world_bloom.take() {
+            wb.destroy(gpu)?;
+        }
+        if let Some(pe) = self.post_effects.take() {
+            pe.destroy(gpu)?;
+        }
         for slot in self.grade_luts.drain(..) {
             if let Some((tex, _)) = slot.live {
                 gpu.destroy_texture(tex)?;
@@ -11972,6 +12072,128 @@ mod shader_tests {
                     (
                         "bar_color",
                         offset_of!(crate::composite::CompositeUniform2d, bar_color),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let bloom_bright = validate_contract(&ShaderContract {
+            name: "world_bloom_bright_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: crate::bloom_post2d::WORLD_BLOOM_BRIGHT_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_bloom_bright"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_bloom_bright"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        bloom_bright
+            .assert_struct_layout::<crate::bloom_post2d::BloomUniform2d>(
+                "BloomUniform2d",
+                &[
+                    (
+                        "anchor",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, anchor),
+                    ),
+                    (
+                        "density",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, density),
+                    ),
+                    (
+                        "threshold",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, threshold),
+                    ),
+                    (
+                        "down_offset",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, down_offset),
+                    ),
+                    (
+                        "up_offset",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, up_offset),
+                    ),
+                    (
+                        "scene_size",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, _pad),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let bloom_kawase = validate_contract(&ShaderContract {
+            name: "world_bloom_kawase_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: crate::bloom_post2d::WORLD_BLOOM_KAWASE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_bloom_kawase"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_bloom_down"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_bloom_up"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        bloom_kawase
+            .assert_struct_layout::<crate::bloom_post2d::BloomUniform2d>(
+                "BloomUniform2d",
+                &[
+                    (
+                        "anchor",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, anchor),
+                    ),
+                    (
+                        "down_offset",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, down_offset),
+                    ),
+                    (
+                        "up_offset",
+                        offset_of!(crate::bloom_post2d::BloomUniform2d, up_offset),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let _bloom_resolve = validate_contract(&ShaderContract {
+            name: "world_bloom_resolve_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: crate::bloom_post2d::WORLD_BLOOM_RESOLVE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_bloom_resolve"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_bloom_resolve"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+
+        let screen_fx = validate_contract(&ShaderContract {
+            name: "screen_effects_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: crate::bloom_post2d::SCREEN_EFFECTS_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_screen_effect"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_screen_effect"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        screen_fx
+            .assert_struct_layout::<crate::bloom_post2d::ScreenEffectUniform2d>(
+                "ScreenEffectUniform2d",
+                &[
+                    (
+                        "color",
+                        offset_of!(crate::bloom_post2d::ScreenEffectUniform2d, color),
+                    ),
+                    (
+                        "values",
+                        offset_of!(crate::bloom_post2d::ScreenEffectUniform2d, values),
+                    ),
+                    (
+                        "rect",
+                        offset_of!(crate::bloom_post2d::ScreenEffectUniform2d, rect),
+                    ),
+                    (
+                        "ellipses",
+                        offset_of!(crate::bloom_post2d::ScreenEffectUniform2d, ellipses),
                     ),
                 ],
             )
