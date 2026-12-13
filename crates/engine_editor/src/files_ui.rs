@@ -574,8 +574,7 @@ pub fn draw_files_panel_contents(
         studio.scripts.surface = WorkspaceSurface::Map;
     }
     if let Some(beside_path) = pending_open_beside {
-        studio.files.split_script_beside_map = true;
-        studio.open_project_file(&beside_path);
+        studio.open_project_file_beside_map(&beside_path);
     } else if let Some(path) = pending_open_path {
         studio.open_project_file(&path);
     }

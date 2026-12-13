@@ -1349,9 +1349,9 @@ impl StudioState {
     /// give validation's reason ([`engine_sprite::project_checks::project_script`]), and no draft
     /// is made up in its place, so Play never runs one and Save never writes one over the file.
     /// A copy Studio holds, and a script with no file (which opening creates), are not refused.
-    /// The Files panel and its "Make an editable copy in Scripts", the Inspector's Edit script
-    /// and its starter templates, and switching to a Script tab all go through this. Returns the
-    /// reason when refused.
+    /// The Files panel (open, "Open beside Map" and "Make an editable copy in Scripts"), the
+    /// Inspector's Edit script and its starter templates, and switching to a Script tab all go
+    /// through this. Returns the reason when refused.
     #[cfg(not(target_family = "wasm"))]
     fn refuse_unloadable_script(&mut self, rel: &str) -> Result<(), String> {
         if self.scripts.documents.contains_key(rel) {
@@ -5420,6 +5420,26 @@ end
             |path| self.is_project_path_dirty(path),
             |path| self.diagnostics_for_project_path(path),
         )
+    }
+
+    /// Files' "Open beside Map": opens `rel_path` with the Map and Script side by side. A script
+    /// Studio could not load is refused first, as opening it is, so a refusal leaves the layout
+    /// as it was (no split turned on with no script in it); otherwise the split is turned on and
+    /// the file opened as [`Self::open_project_file`] opens it.
+    pub fn open_project_file_beside_map(&mut self, rel_path: &str) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let norm = rel_path.replace('\\', "/");
+            let script =
+                self.files.entries.get(&norm).is_some_and(|entry| {
+                    entry.kind == ProjectItemKind::Script && !entry.is_missing
+                });
+            if script && self.refuse_unloadable_script(&norm).is_err() {
+                return;
+            }
+        }
+        self.files.split_script_beside_map = true;
+        self.open_project_file(rel_path);
     }
 
     /// Opens or focuses `rel_path` in the persistent Document Tab Bar without discarding any draft or undo!

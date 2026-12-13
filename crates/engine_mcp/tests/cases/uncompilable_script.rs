@@ -9,7 +9,8 @@
 //! copy of, refuses in validation's words and makes up no draft. Once fixed outside Studio, it
 //! opens from Files, shows on its Script tab, and a starter template at its path attaches it,
 //! with the file's own text. Files' "Make an editable copy in Scripts" does the same for its
-//! copy's path, and opens a copy Studio holds as held.
+//! copy's path, and opens a copy Studio holds as held. A refused "Open beside Map" leaves the
+//! layout as it was.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1273,6 +1274,192 @@ fn the_editable_copy_refuses_a_script_studio_could_not_load() {
     assert_eq!(s.files.entries.get(COPY).map(|e| e.is_missing), Some(false));
     s.execute_command_action(engine_editor::CommandAction::SaveAll);
     assert_eq!(std::fs::read_to_string(root.join(COPY)).unwrap(), template);
+}
+
+/// Files' "Open beside Map" for a script Studio could not load (not UTF-8 text, over the cap and
+/// not text, unreadable) is refused in validation's words, as opening it is, and leaves the
+/// layout as it was: from the map, from another script's tab, or with a split already on, the
+/// split, tabs, active tab, active script, surface, selection and every held script (text and
+/// dirty state) are unchanged, and no draft is made. It used to turn the split on with no script in it (or the previous script beside the
+/// map). Nothing is written, including after Save All; Play still refuses with that reason and
+/// Studio's problems equal MCP's. MCP has no split or open verb; it reports the same problem.
+#[test]
+fn a_refused_open_beside_map_leaves_the_layout_as_it_was() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        for start in ["the map", "another script's tab", "a split already on"] {
+            let (_p, root) = with_prefabs();
+            let good = std::fs::read(root.join(GUIDE)).unwrap();
+            std::fs::write(root.join(OTHER), &good).unwrap();
+            std::fs::write(root.join(GUIDE), &bytes).unwrap();
+            if unreadable && !make_unreadable(&root.join(GUIDE)) {
+                eprintln!("skipped {case}: this user can read a file with no permissions");
+                break;
+            }
+            let mut s = studio(&root);
+            match start {
+                "another script's tab" => s.open_project_file(OTHER),
+                "a split already on" => s.open_project_file_beside_map(OTHER),
+                _ => {}
+            }
+            assert_eq!(
+                s.files.split_script_beside_map,
+                start == "a split already on",
+                "{case} from {start}"
+            );
+            let reason = engine_sprite::project_checks::project_script(Some(&root), GUIDE)
+                .expect_err("validation refuses the file");
+            let mut c = open(&root, true);
+            let mcp = mcp_problems(&mut c);
+            drop(c);
+            let layout = |s: &StudioState| {
+                (
+                    s.files.split_script_beside_map,
+                    s.files.open_tabs.clone(),
+                    s.files.active_tab,
+                    s.scripts.active_script.clone(),
+                    s.scripts.surface,
+                    s.selected_entity,
+                    s.scripts
+                        .documents
+                        .iter()
+                        .map(|(path, doc)| (path.clone(), doc.source.clone(), doc.is_dirty()))
+                        .collect::<std::collections::BTreeSet<_>>(),
+                )
+            };
+            let before = layout(&s);
+            let metadata = files_metadata(&root);
+            let bytes_before = (!unreadable).then(|| files(&root));
+
+            s.last_error_banner = None;
+            s.open_project_file_beside_map(GUIDE);
+            assert_eq!(
+                s.last_error_banner.as_deref(),
+                Some(reason.as_str()),
+                "{case} from {start}"
+            );
+            assert_eq!(
+                layout(&s),
+                before,
+                "{case} from {start}: the layout as it was"
+            );
+            assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+            let play = s.start_play().unwrap_err().to_string();
+            assert!(play.ends_with(&reason), "{case} from {start}: {play}");
+            assert_eq!(studio_problems(&s), mcp, "{case} from {start}");
+            s.execute_command_action(engine_editor::CommandAction::SaveAll);
+            assert_eq!(files_metadata(&root), metadata, "{case}: nothing written");
+            if let Some(bytes_before) = bytes_before {
+                assert_eq!(files(&root), bytes_before, "{case}: nothing written");
+            }
+            if unreadable {
+                restore_permissions(&root.join(GUIDE));
+            }
+        }
+    }
+}
+
+/// "Open beside Map" keeps its results for other scripts: a held script (clean, with unsaved
+/// edits, or uncompilable) and one fixed outside Studio since the project opened open in a
+/// Script tab beside the map with the split on (the file's own text for the fixed one); a
+/// script with no file opens its Missing preview with the split on, as before; and a plain
+/// open leaves the split off.
+#[test]
+fn open_beside_map_keeps_its_results_for_other_scripts() {
+    let beside = |s: &StudioState, case: &str| {
+        assert!(s.files.split_script_beside_map, "{case}: the split is on");
+        assert_eq!(s.scripts.active_script.as_deref(), Some(GUIDE), "{case}");
+        assert_eq!(
+            s.scripts.surface,
+            engine_editor::WorkspaceSurface::Map,
+            "{case}"
+        );
+        assert_eq!(
+            s.files.active_tab,
+            script_tab(s, GUIDE).unwrap(),
+            "{case}: its Script tab"
+        );
+        assert_eq!(s.last_error_banner, None, "{case}");
+    };
+    for (case, file, edit) in [
+        ("a held script", None, false),
+        ("a held script with unsaved edits", None, true),
+        ("an uncompilable script", Some(BROKEN), false),
+    ] {
+        let (_p, root) = with_prefabs();
+        if let Some(text) = file {
+            std::fs::write(root.join(GUIDE), text).unwrap();
+        }
+        let mut s = studio(&root);
+        if edit {
+            let registry = s.scripts.behavior_registry.clone();
+            let doc = s.scripts.documents.get_mut(GUIDE).unwrap();
+            let edited = format!("{}# my edit\n", doc.source);
+            doc.set_source(edited, &registry);
+        }
+        let held = s.scripts.documents[GUIDE].source.clone();
+        s.last_error_banner = None;
+        s.open_project_file_beside_map(GUIDE);
+        beside(&s, case);
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (held.as_str(), edit),
+            "{case}"
+        );
+    }
+
+    let (_q, root) = with_prefabs();
+    let fixed = std::fs::read_to_string(root.join(GUIDE))
+        .unwrap()
+        .replace("Greets", "Welcomes");
+    std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+    let mut s = studio(&root);
+    std::fs::write(root.join(GUIDE), &fixed).unwrap();
+    s.last_error_banner = None;
+    s.open_project_file_beside_map(GUIDE);
+    beside(&s, "fixed outside Studio");
+    let doc = &s.scripts.documents[GUIDE];
+    assert_eq!(
+        (doc.source.as_str(), doc.is_dirty()),
+        (fixed.as_str(), false)
+    );
+
+    let (_r, root) = with_prefabs();
+    std::fs::remove_file(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    assert_eq!(s.files.entries.get(GUIDE).map(|e| e.is_missing), Some(true));
+    s.open_project_file_beside_map(GUIDE);
+    assert!(
+        s.files.split_script_beside_map,
+        "missing: the split is on, as before"
+    );
+    assert!(
+        matches!(
+            &s.files.open_tabs[s.files.active_tab],
+            engine_editor::OpenTabKind::AssetPreview { rel_path, is_missing: true, .. }
+                if rel_path == GUIDE
+        ),
+        "missing: its Missing preview"
+    );
+    assert!(
+        !s.scripts.documents.contains_key(GUIDE),
+        "missing: no draft"
+    );
+
+    let (_t, root) = with_prefabs();
+    let mut s = studio(&root);
+    s.open_project_file(GUIDE);
+    assert!(
+        !s.files.split_script_beside_map,
+        "a plain open leaves the split off"
+    );
 }
 
 /// Switching to a Script tab keeps its results for other scripts: with no file it makes a new
