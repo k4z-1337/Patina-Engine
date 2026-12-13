@@ -210,9 +210,8 @@ impl WaterPlane3d {
         } else {
             0.0
         };
-        #[allow(clippy::cast_possible_truncation)]
-        let clean_time = if self.time_sec.is_finite() {
-            f64::from(self.time_sec).rem_euclid(86_400.0) as f32
+        let clean_time_f64 = if self.time_sec.is_finite() {
+            f64::from(self.time_sec).rem_euclid(86_400.0)
         } else {
             0.0
         };
@@ -229,6 +228,35 @@ impl WaterPlane3d {
         let mut by = 0.0f32;
         let mut bz = 1.0f32;
 
+        // Enforce the Gerstner Jacobian non-folding bound `sum_i (q_i * k_i * A_i) <= 0.92 < 1.0`
+        // so steep waves never invert surface tangents into upside-down normals.
+        let total_qwa: f64 = self
+            .waves
+            .iter()
+            .map(|w| {
+                let amp = if w.amplitude_m.is_finite() {
+                    w.amplitude_m.clamp(0.0, 64.0)
+                } else {
+                    0.0
+                };
+                if amp <= 1e-6 {
+                    return 0.0;
+                }
+                let q = if w.steepness.is_finite() {
+                    w.steepness.clamp(0.0, 0.45)
+                } else {
+                    0.0
+                };
+                f64::from(q) * f64::from(w.wave_number()) * f64::from(amp)
+            })
+            .sum();
+        #[allow(clippy::cast_possible_truncation)]
+        let q_scale = if total_qwa > 0.92 {
+            (0.92 / total_qwa) as f32
+        } else {
+            1.0
+        };
+
         for w in &self.waves {
             let amp = if w.amplitude_m.is_finite() {
                 w.amplitude_m.clamp(0.0, 64.0)
@@ -242,21 +270,20 @@ impl WaterPlane3d {
             let k = w.wave_number();
             let omega = w.angular_speed();
             let q = if w.steepness.is_finite() {
-                w.steepness.clamp(0.0, 0.45)
+                w.steepness.clamp(0.0, 0.45) * q_scale
             } else {
                 0.0
             };
-            #[allow(clippy::cast_possible_truncation)]
             let ph_off = if w.phase_offset.is_finite() {
-                f64::from(w.phase_offset).rem_euclid(std::f64::consts::TAU) as f32
+                f64::from(w.phase_offset).rem_euclid(std::f64::consts::TAU)
             } else {
                 0.0
             };
             let phase = (f64::from(k)
                 * (f64::from(dir[0]) * f64::from(lx) + f64::from(dir[1]) * f64::from(lz))
-                - f64::from(omega) * f64::from(clean_time)
-                + f64::from(ph_off))
-            .rem_euclid(std::f64::consts::TAU);
+                - f64::from(omega) * clean_time_f64
+                + ph_off)
+                .rem_euclid(std::f64::consts::TAU);
             #[allow(clippy::cast_possible_truncation)]
             let (s, c) = (phase as f32).sin_cos();
 
@@ -324,28 +351,52 @@ impl WaterPlane3d {
         let wf = (width.max(1)) as f32;
         #[allow(clippy::cast_precision_loss)]
         let hf = (height.max(1)) as f32;
-        #[allow(clippy::cast_possible_truncation)]
-        let clean_time = if self.time_sec.is_finite() {
-            f64::from(self.time_sec).rem_euclid(86_400.0) as f32
+        let clean_time_f64 = if self.time_sec.is_finite() {
+            f64::from(self.time_sec).rem_euclid(86_400.0)
         } else {
             0.0
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let foam_time = clean_time_f64.rem_euclid(std::f64::consts::TAU * 256.0) as f32;
+        let total_qwa: f64 = self
+            .waves
+            .iter()
+            .map(|w| {
+                let amp = clean(w.amplitude_m, 0.0, 64.0, 0.0);
+                if amp <= 1e-6 {
+                    return 0.0;
+                }
+                let q = clean(w.steepness, 0.0, 0.45, 0.0);
+                f64::from(q) * f64::from(w.wave_number()) * f64::from(amp)
+            })
+            .sum();
+        #[allow(clippy::cast_possible_truncation)]
+        let q_scale = if total_qwa > 0.92 {
+            (0.92 / total_qwa) as f32
+        } else {
+            1.0
         };
         let mut wave_geom = [[0.0f32; 4]; 4];
         let mut wave_kin = [[0.0f32; 4]; 4];
         for (i, w) in self.waves.iter().enumerate() {
             let d = w.normalized_dir();
             let amp = clean(w.amplitude_m, 0.0, 64.0, 0.0);
-            #[allow(clippy::cast_possible_truncation)]
-            let ph_off = if w.phase_offset.is_finite() {
-                f64::from(w.phase_offset).rem_euclid(std::f64::consts::TAU) as f32
+            let omega = w.angular_speed();
+            let ph_off_f64 = if w.phase_offset.is_finite() {
+                f64::from(w.phase_offset).rem_euclid(std::f64::consts::TAU)
             } else {
                 0.0
             };
+            #[allow(clippy::cast_possible_truncation)]
+            let prewrapped_phase = (ph_off_f64 - f64::from(omega) * clean_time_f64)
+                .rem_euclid(std::f64::consts::TAU) as f32;
             wave_geom[i] = [d[0], d[1], amp, w.wave_number()];
+            // Pre-fold `-omega * t` in `f64` into `wave_kin[i][2]` and zero `wave_kin[i][1]` so
+            // `WATER_3D_WGSL` never multiplies large `omega * t` in `f32`!
             wave_kin[i] = [
-                clean(w.steepness, 0.0, 0.45, 0.0),
-                w.angular_speed(),
-                ph_off,
+                clean(w.steepness, 0.0, 0.45, 0.0) * q_scale,
+                0.0,
+                prewrapped_phase,
                 0.0,
             ];
         }
@@ -358,7 +409,7 @@ impl WaterPlane3d {
             ],
             size_time_scale: [
                 clean(self.half_extents_xz[1], 0.25, 100_000.0, 12.0),
-                clean_time,
+                foam_time,
                 clean(hdr_encode_scale, 1e-4, 64.0, 1.0),
                 if self.stylized_cel { 1.0 } else { 0.0 },
             ],

@@ -352,6 +352,26 @@ fn find_keyframe_segment(times: &[f32], t: f32) -> Option<(usize, usize, f32)> {
 }
 
 impl AnimationClip3d {
+    fn effective_duration_secs(&self) -> f32 {
+        if self.duration_secs.is_finite() && self.duration_secs > 1e-6 {
+            return self.duration_secs;
+        }
+        let mut max_t = 0.0_f32;
+        for ch in &self.channels {
+            for &ts in ch
+                .translation_times
+                .iter()
+                .chain(ch.rotation_times.iter())
+                .chain(ch.scale_times.iter())
+            {
+                if ts.is_finite() && ts > max_t {
+                    max_t = ts;
+                }
+            }
+        }
+        max_t
+    }
+
     /// Evaluates the pose for `skeleton` at `time_secs` (sanitizing non-finite or negative times).
     #[must_use]
     pub fn sample_pose(
@@ -366,11 +386,12 @@ impl AnimationClip3d {
         } else {
             0.0
         };
-        let t = if self.duration_secs.is_finite() && self.duration_secs > 1e-6 {
+        let eff_dur = self.effective_duration_secs();
+        let t = if eff_dur.is_finite() && eff_dur > 1e-6 {
             if looping {
-                clean_t.rem_euclid(self.duration_secs)
+                clean_t.rem_euclid(eff_dur)
             } else {
-                clean_t.min(self.duration_secs)
+                clean_t.min(eff_dur)
             }
         } else {
             0.0
@@ -807,11 +828,25 @@ impl AnimationBlender3d {
         Some(crate::camera3d::f64_to_f32_camera_rel(f64::from(ppm) / 1_000_000.0).clamp(0.0, 1.0))
     }
 
-    fn tick_to_secs(&self, tick: u64) -> f32 {
-        let hz = f64::from(self.tick_rate_hz.max(1));
+    fn sample_tick_phase(&self, clip: &AnimationClip3d, tick: u64, looping: bool) -> f32 {
+        let hz = u64::from(self.tick_rate_hz.max(1));
+        let whole_s = tick / hz;
+        let rem_ticks = tick % hz;
         #[allow(clippy::cast_precision_loss)]
-        let secs = (tick as f64) / hz;
-        crate::camera3d::f64_to_f32_camera_rel(secs)
+        let sub_s = (rem_ticks as f64) / (hz as f64);
+        let eff_dur = f64::from(clip.effective_duration_secs());
+        if looping && eff_dur.is_finite() && eff_dur > 1e-6 {
+            let mut rem_s = 0.0_f64;
+            for shift in [48_u32, 32, 16, 0] {
+                let chunk = f64::from(u16::try_from((whole_s >> shift) & 0xFFFF).unwrap_or(0));
+                rem_s = (rem_s * 65_536.0 + chunk).rem_euclid(eff_dur);
+            }
+            crate::camera3d::f64_to_f32_camera_rel((rem_s + sub_s).rem_euclid(eff_dur))
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let raw = (whole_s as f64) + sub_s;
+            crate::camera3d::f64_to_f32_camera_rel(raw)
+        }
     }
 
     /// Evaluates the blended local joint pose for `skeleton` from `clips`.
@@ -827,7 +862,13 @@ impl AnimationBlender3d {
                 .and_then(|i| clips.get(i))
                 .map_or_else(
                     || skeleton.rest_pose(),
-                    |clip| clip.sample_pose(skeleton, self.tick_to_secs(tick), looping),
+                    |clip| {
+                        clip.sample_pose(
+                            skeleton,
+                            self.sample_tick_phase(clip, tick, looping),
+                            false,
+                        )
+                    },
                 )
         };
 

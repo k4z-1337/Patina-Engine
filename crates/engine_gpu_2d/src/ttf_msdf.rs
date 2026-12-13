@@ -2183,8 +2183,17 @@ impl MsdfFont2d {
         font_size_px: f32,
         extra_line_spacing_px: f32,
     ) -> [f32; 2] {
-        let size = font_size_px.max(4.0);
-        let line_h = self.line_height_em * size + extra_line_spacing_px;
+        let size = if font_size_px.is_finite() {
+            font_size_px.clamp(4.0, 4096.0)
+        } else {
+            20.0
+        };
+        let extra_spacing = if extra_line_spacing_px.is_finite() {
+            extra_line_spacing_px
+        } else {
+            0.0
+        };
+        let line_h = (self.line_height_em * size + extra_spacing).max(0.0);
         let mut max_w = 0.0_f32;
         let mut line_count = 0u32;
         for line in text.split('\n') {
@@ -2219,8 +2228,20 @@ impl MsdfFont2d {
         stable_id_base: u64,
         out: &mut Vec<SdfGlyphQuad2d>,
     ) -> u32 {
-        let size = style.font_size_px.max(4.0);
-        let line_h = self.line_height_em * size + style.extra_line_spacing_px;
+        if !origin_px[0].is_finite() || !origin_px[1].is_finite() {
+            return 0;
+        }
+        let size = if style.font_size_px.is_finite() {
+            style.font_size_px.clamp(4.0, 4096.0)
+        } else {
+            20.0
+        };
+        let extra_spacing = if style.extra_line_spacing_px.is_finite() {
+            style.extra_line_spacing_px
+        } else {
+            0.0
+        };
+        let line_h = (self.line_height_em * size + extra_spacing).max(0.0);
         let baseline_y0 = origin_px[1] + self.ascender_em * size;
         let mut emitted = 0u32;
 
@@ -2411,28 +2432,32 @@ impl MsdfFont2d {
             k + adv
         };
 
-        // Greedy word wrap into visual lines.
+        // Greedy word wrap into visual lines, preserving leading indentation and multi-space runs
+        // whenever a subsequent word fits on the line.
         let mut lines: Vec<Vec<StyledChar>> = vec![Vec::new()];
         let mut cur_line_w = 0.0_f32;
-        let mut pending_space: Option<StyledChar> = None;
+        let mut pending_spaces: Vec<StyledChar> = Vec::new();
 
         for tok in tokens {
             match tok {
                 Token::Newline => {
-                    pending_space = None;
+                    pending_spaces.clear();
                     lines.push(Vec::new());
                     cur_line_w = 0.0;
                 }
                 Token::Space(sp) => {
-                    if !lines.last().is_none_or(Vec::is_empty) {
-                        pending_space = Some(sp);
-                    }
+                    pending_spaces.push(sp);
                 }
                 Token::Word(word) => {
                     let prev_line_ch = lines.last().and_then(|l| l.last()).map(|c| c.ch);
-                    let space_w = pending_space.map_or(0.0, |sp| char_adv(prev_line_ch, sp));
+                    let mut space_w = 0.0_f32;
+                    let mut sp_prev = prev_line_ch;
+                    for &sp in &pending_spaces {
+                        space_w += char_adv(sp_prev, sp);
+                        sp_prev = Some(sp.ch);
+                    }
                     let mut word_w = 0.0_f32;
-                    let mut w_prev = pending_space.map(|sp| sp.ch).or(prev_line_ch);
+                    let mut w_prev = sp_prev;
                     for &sc in &word {
                         word_w += char_adv(w_prev, sc);
                         w_prev = Some(sc.ch);
@@ -2442,12 +2467,18 @@ impl MsdfFont2d {
                     if line_non_empty && cur_line_w + space_w + word_w > wrap_w {
                         lines.push(Vec::new());
                         cur_line_w = 0.0;
-                        pending_space = None;
-                    } else if let Some(sp) = pending_space.take() {
-                        let p = lines.last().and_then(|l| l.last()).map(|c| c.ch);
-                        cur_line_w += char_adv(p, sp);
-                        if let Some(line) = lines.last_mut() {
-                            line.push(sp);
+                        pending_spaces.clear();
+                    } else if !pending_spaces.is_empty() {
+                        if !line_non_empty && space_w + word_w > wrap_w {
+                            pending_spaces.clear();
+                        } else {
+                            for sp in pending_spaces.drain(..) {
+                                let p = lines.last().and_then(|l| l.last()).map(|c| c.ch);
+                                cur_line_w += char_adv(p, sp);
+                                if let Some(line) = lines.last_mut() {
+                                    line.push(sp);
+                                }
+                            }
                         }
                     }
 
@@ -2476,9 +2507,14 @@ impl MsdfFont2d {
         let mut max_measured_w = 0.0_f32;
         let mut cursor_y = origin_px[1];
 
+        let extra_spacing = if base_style.extra_line_spacing_px.is_finite() {
+            base_style.extra_line_spacing_px
+        } else {
+            0.0
+        };
         for line in &lines {
             let max_size_in_line = line.iter().map(|c| c.size_px).fold(base_size, f32::max);
-            let line_h = self.line_height_em * max_size_in_line + base_style.extra_line_spacing_px;
+            let line_h = (self.line_height_em * max_size_in_line + extra_spacing).max(0.0);
             let baseline_y = cursor_y + self.ascender_em * max_size_in_line;
 
             let mut line_w = 0.0_f32;

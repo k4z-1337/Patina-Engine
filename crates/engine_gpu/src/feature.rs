@@ -199,6 +199,7 @@ impl RenderFeatureRegistry {
         let mut plan = PassPlan::new();
         let mut seen_targets: BTreeMap<String, DeclaredTarget> = BTreeMap::new();
         let mut feature_statuses = BTreeMap::new();
+        let mut optional_feature_passes: Vec<(String, String, Vec<String>)> = Vec::new();
 
         for entry in &self.features {
             let manifest = entry.feature.manifest();
@@ -245,14 +246,53 @@ impl RenderFeatureRegistry {
                     }
                 }
             }
+            let pass_names: Vec<String> = manifest
+                .declared_passes
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            let fallback_desc = manifest.fallback_description.clone();
             for mut pass in manifest.declared_passes {
                 pass.optional |= manifest.optional;
                 plan.add_pass(pass);
             }
-            feature_statuses.insert(manifest.name, FeatureStatus::Active);
+            feature_statuses.insert(manifest.name.clone(), FeatureStatus::Active);
+            if manifest.optional && !pass_names.is_empty() {
+                optional_feature_passes.push((manifest.name, fallback_desc, pass_names));
+            }
         }
 
         let resolved = plan.resolve(caps)?;
+        for (feat_name, fallback_description, pass_names) in optional_feature_passes {
+            let any_active = pass_names.iter().any(|pn| {
+                matches!(
+                    resolved.statuses.get(pn),
+                    Some(
+                        crate::pass_plan::ResolvedPassStatus::Active
+                            | crate::pass_plan::ResolvedPassStatus::SubstitutedByFallback { .. }
+                    )
+                )
+            });
+            if !any_active {
+                let first_skip_reason =
+                    pass_names
+                        .iter()
+                        .find_map(|pn| match resolved.statuses.get(pn) {
+                            Some(crate::pass_plan::ResolvedPassStatus::SkippedUnsupported {
+                                reason,
+                            }) => Some(reason.clone()),
+                            _ => None,
+                        });
+                let reconciled = match first_skip_reason {
+                    Some(reason) => FeatureStatus::SkippedUnsupported {
+                        reason,
+                        fallback_description,
+                    },
+                    None => FeatureStatus::Disabled,
+                };
+                feature_statuses.insert(feat_name, reconciled);
+            }
+        }
         Ok(CompiledFeaturePlan {
             pass_plan: resolved,
             feature_statuses,

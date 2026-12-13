@@ -356,6 +356,31 @@ impl NineSlice2d {
         }
         emitted
     }
+
+    /// Emits exact UV-sliced [`crate::UiQuad2d`] quads into `out` for [`crate::UiLayer2dPass`]
+    /// (`RenderPhase2d::Ui`), reusing [`Self::emit_sprites`] slice/tile math so 9-slice HUD frames
+    /// bypass world color grading, screen transitions, sub-texel camera shifts, and `zoom_steps`.
+    pub fn emit_ui_quads(
+        &self,
+        pos_px: [f32; 2],
+        size_px: [f32; 2],
+        texture: Option<engine_gpu::TextureHandle>,
+        clip_rect_px: Option<[u32; 4]>,
+        out: &mut crate::ui_pass::ExtractedUi2d,
+    ) -> u32 {
+        let mut tmp_sprites = Vec::with_capacity(9);
+        let count = self.emit_sprites(pos_px, size_px, 0, &mut tmp_sprites);
+        for sp in tmp_sprites {
+            out.push(crate::ui_pass::UiQuad2d {
+                rect_px: [sp.pos_px[0], sp.pos_px[1], sp.size_px[0], sp.size_px[1]],
+                uv_rect: sp.uv_rect,
+                tint_rgba: sp.tint,
+                texture,
+                clip_rect_px,
+            });
+        }
+        count
+    }
 }
 
 /// Hardened policy cap on `generate_ui_frame_rgba8` dimension (`1024` px).
@@ -1501,18 +1526,23 @@ impl Palette2d {
 /// Returns `[x, y, 0, 0]` when the rectangles do not overlap.
 #[must_use]
 pub fn intersect_clip_rect_2d(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    let ax1 = a[0].saturating_add(a[2]);
-    let ay1 = a[1].saturating_add(a[3]);
-    let bx1 = b[0].saturating_add(b[2]);
-    let by1 = b[1].saturating_add(b[3]);
+    let ax1 = u64::from(a[0]) + u64::from(a[2]);
+    let ay1 = u64::from(a[1]) + u64::from(a[3]);
+    let bx1 = u64::from(b[0]) + u64::from(b[2]);
+    let by1 = u64::from(b[1]) + u64::from(b[3]);
     let x0 = a[0].max(b[0]);
     let y0 = a[1].max(b[1]);
     let x1 = ax1.min(bx1);
     let y1 = ay1.min(by1);
-    if x1 <= x0 || y1 <= y0 {
+    if x1 <= u64::from(x0) || y1 <= u64::from(y0) {
         [x0, y0, 0, 0]
     } else {
-        [x0, y0, x1 - x0, y1 - y0]
+        [
+            x0,
+            y0,
+            u32::try_from(x1 - u64::from(x0)).unwrap_or(u32::MAX),
+            u32::try_from(y1 - u64::from(y0)).unwrap_or(u32::MAX),
+        ]
     }
 }
 

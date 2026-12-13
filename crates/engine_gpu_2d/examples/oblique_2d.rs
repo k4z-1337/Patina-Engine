@@ -14,20 +14,20 @@ use engine_gpu::{
 use engine_gpu_2d::{
     BoundsConfig, BoundsExtents, BoundsTransition, Camera2d, CameraCommand, CameraMotionPrefs,
     CameraRigConfig, CameraTarget, DirectionalRigLight2d, ExtractedDirectionalLight2d,
-    ExtractedLighting2d, ExtractedLitPointLight2d, FollowConfig, FollowMode, GpuParticleBatch2d,
-    GpuParticleInput2d, Grade2dPass, GradeLut2d, GradeSettings2d, KickEvent, KickPreset,
-    LightProxy2d, LightReference2d, LightingSettings2d, LightingTier2d, LitSpriteInput2d,
-    LookFrame2d, LookFrameStats2d, LookPasses2d, LookQuality2d, LookSettings2d,
+    ExtractedLighting2d, ExtractedLitPointLight2d, ExtractedUi2d, FollowConfig, FollowMode,
+    GpuParticleBatch2d, GpuParticleInput2d, Grade2dPass, GradeLut2d, GradeSettings2d, KickEvent,
+    KickPreset, LightProxy2d, LightReference2d, LightingSettings2d, LightingTier2d,
+    LitSpriteInput2d, LookFrame2d, LookFrameStats2d, LookPasses2d, LookQuality2d, LookSettings2d,
     MIN_KICK_HOLD_TICKS, MIN_RUMBLE_STEP_TICKS, MovingQuantize, ObliqueGeometry2d,
     ObliqueMeshInput2d, PaintedLightingRig2d, PartShape2d, ParticleBlend2d, PixelsPerMeter2d,
-    ProxyPart2d, QuantizeConfig, RecordedRig, ReferenceRig2d, Renderer2d, Renderer2dConfig,
-    RigInput, RumbleEvent, RumblePreset, ScalingMode2d, ShadeIn2d, ShadowCaster2d,
-    ShadowCasterInput2d, ShadowFrame2d, ShadowSettings2d, ShadowSource2d, SkyLight2d, SkyRig2d,
-    StampedCommand, UP_NORMAL_2D, ViewportConfig2d, ViewportLayout2d, ZoomMode, ZoomRequest,
-    ZoomStop, camera_trace_digest_u64, camera_view_info_for_mode_2d, from_plane_2d,
-    from_shadow_screen_angle_2d, ground_ratio_2d, normalise_intensity_2d, normalise_terms_2d,
-    reference_from_ratio_2d, shade_painted_art_2d, shadow_mask_standalone_cpu_2d,
-    shadow_offset_per_height_2d,
+    ProxyPart2d, QuantizeConfig, RecordedRig, ReferenceRig2d, RenderPhase2d, Renderer2d,
+    Renderer2dConfig, RigInput, RumbleEvent, RumblePreset, ScalingMode2d, ShadeIn2d,
+    ShadowCaster2d, ShadowCasterInput2d, ShadowFrame2d, ShadowSettings2d, ShadowSource2d,
+    SkyLight2d, SkyRig2d, StampedCommand, UP_NORMAL_2D, UiQuad2d, UiTarget2d, ViewportConfig2d,
+    ViewportLayout2d, ZoomMode, ZoomRequest, ZoomStop, camera_trace_digest_u64,
+    camera_view_info_for_mode_2d, from_plane_2d, from_shadow_screen_angle_2d, ground_ratio_2d,
+    normalise_intensity_2d, normalise_terms_2d, reference_from_ratio_2d, shade_painted_art_2d,
+    shadow_mask_standalone_cpu_2d, shadow_offset_per_height_2d,
 };
 use serde::Serialize;
 
@@ -54,6 +54,7 @@ struct ObliqueLookProofStats {
     lamp_share_active: bool,
     occlusion_maps_built: u32,
     particle_instances: u32,
+    ui_quads_drawn: u32,
     all_three_tiers_verified: bool,
     shadow_cpu_parity_ok: bool,
 }
@@ -575,6 +576,7 @@ fn render_all_three_tiers_and_final_lit(
                     oblique_meshes: &scene.meshes,
                     particle_batches: &[],
                     post_lights: &[],
+                    ui: None,
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -599,6 +601,20 @@ fn render_all_three_tiers_and_final_lit(
         },
         ..LookSettings2d::default()
     };
+    // Render crisp post-grade `RenderPhase2d::Ui` HUD badge (`[8..26, 6..16]` logical at `2x` UI scale
+    // -> `[16..52, 12..32]` physical) through `UiLayer2dPass`, bypassing world grade & lighting (`ADR-0004`).
+    let ui_target = UiTarget2d::from_scale([OUT_W, OUT_H], 2, u32::MAX);
+    let mut extracted_ui = ExtractedUi2d::new();
+    extracted_ui.push(UiQuad2d::solid(
+        [8.0, 6.0, 18.0, 10.0],
+        [
+            f32::from(HUD_RGBA[0]) / 255.0,
+            f32::from(HUD_RGBA[1]) / 255.0,
+            f32::from(HUD_RGBA[2]) / 255.0,
+            f32::from(HUD_RGBA[3]) / 255.0,
+        ],
+    ));
+
     let lit_stats = scene
         .look_passes
         .render_frame(
@@ -627,24 +643,15 @@ fn render_all_three_tiers_and_final_lit(
                 oblique_meshes: &scene.meshes,
                 particle_batches: &scene.particles,
                 post_lights: &[],
+                ui: Some((&ui_target, &extracted_ui)),
             },
         )
         .map_err(|e| e.to_string())?;
-
-    // Stamp crisp post-grade `Layer2d::UI` HUD badge (`[8..26, 6..16]` logical -> `[16..52, 12..32]` physical)
-    // bypassing world grade & lighting (`ADR-0004` UI phase contract).
-    let hud_w = 18_u32 * 2;
-    let hud_h = 10_u32 * 2;
-    let hud_bytes = HUD_RGBA.repeat((hud_w * hud_h) as usize);
-    gpu.write_texture_region(
-        scene.output_target,
-        0,
-        [16, 12],
-        [hud_w, hud_h],
-        hud_w * 4,
-        &hud_bytes,
-    )
-    .map_err(|e| e.to_string())?;
+    if !lit_stats.executed_phases.contains(&RenderPhase2d::Ui) || lit_stats.ui_quads_drawn != 1 {
+        return Err(format!(
+            "RenderPhase2d::Ui failed to execute: {lit_stats:?}"
+        ));
+    }
 
     let _ = Camera2d {
         center: [80.0, 45.0],
@@ -658,6 +665,7 @@ fn render_all_three_tiers_and_final_lit(
         lamp_share_active: lit_stats.lighting.lamp_share_active,
         occlusion_maps_built: lit_stats.lighting.occlusion_maps_built,
         particle_instances: lit_stats.particle_instances,
+        ui_quads_drawn: lit_stats.ui_quads_drawn,
         all_three_tiers_verified: true,
         shadow_cpu_parity_ok: true,
     };

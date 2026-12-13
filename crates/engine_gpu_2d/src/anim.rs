@@ -193,16 +193,17 @@ impl SpriteClip2d {
         if self.frames.len() == 1 {
             return self.frames[0].frame_index;
         }
-        let total: u64 = self
+        let total: u128 = self
             .frames
             .iter()
-            .map(|f| f.duration_ticks.max(1))
-            .fold(0u64, u64::saturating_add)
+            .map(|f| u128::from(f.duration_ticks.max(1)))
+            .fold(0u128, u128::saturating_add)
             .max(1);
+        let elapsed = u128::from(elapsed_ticks);
 
         let local_tick = match self.loop_mode {
-            LoopMode2d::Loop => elapsed_ticks % total,
-            LoopMode2d::Once => elapsed_ticks.min(total - 1),
+            LoopMode2d::Loop => elapsed % total,
+            LoopMode2d::Once => elapsed.min(total - 1),
             LoopMode2d::PingPong => {
                 // Full ping-pong cycle over `[0..n-1, n-2..1]` in exact ticks.
                 let mut expanded: Vec<ClipFrame2d> = Vec::with_capacity(self.frames.len() * 2);
@@ -210,14 +211,14 @@ impl SpriteClip2d {
                 for &f in self.frames[1..self.frames.len() - 1].iter().rev() {
                     expanded.push(f);
                 }
-                let pp_total: u64 = expanded
+                let pp_total: u128 = expanded
                     .iter()
-                    .map(|f| f.duration_ticks.max(1))
-                    .fold(0u64, u64::saturating_add)
+                    .map(|f| u128::from(f.duration_ticks.max(1)))
+                    .fold(0u128, u128::saturating_add)
                     .max(1);
-                let mut rem = elapsed_ticks % pp_total;
+                let mut rem = elapsed % pp_total;
                 for f in &expanded {
-                    let d = f.duration_ticks.max(1);
+                    let d = u128::from(f.duration_ticks.max(1));
                     if rem < d {
                         return f.frame_index;
                     }
@@ -229,7 +230,7 @@ impl SpriteClip2d {
 
         let mut rem = local_tick;
         for f in &self.frames {
-            let d = f.duration_ticks.max(1);
+            let d = u128::from(f.duration_ticks.max(1));
             if rem < d {
                 return f.frame_index;
             }

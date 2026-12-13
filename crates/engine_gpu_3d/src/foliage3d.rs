@@ -290,18 +290,20 @@ impl FoliageField3d {
             }
             let ux = next_f64(&mut rng);
             let uz = next_f64(&mut rng);
-            let wx = origin[0] + ux * ext_x;
-            let wz = origin[2] + uz * ext_z;
-            let Some(wy) = terrain.sample_height_world(wx, wz) else {
+            let lx = ux * ext_x;
+            let lz = uz * ext_z;
+            let Some(wy) = terrain.sample_height_local(lx, lz) else {
                 continue;
             };
             if wy < clean_min_h || wy > clean_max_h {
                 continue;
             };
-            let slope = terrain.slope_at_world(wx, wz).unwrap_or(1.0);
+            let slope = terrain.slope_at_local(lx, lz).unwrap_or(1.0);
             if slope > clean_max_slope {
                 continue;
             }
+            let wx = origin[0] + lx;
+            let wz = origin[2] + lz;
             let yaw = next_f32(&mut rng) * std::f32::consts::TAU;
             let scale = s_min + (s_max - s_min) * next_f32(&mut rng);
             let height_scale = h_min + (h_max - h_min) * next_f32(&mut rng);
@@ -372,7 +374,9 @@ impl FoliageField3d {
             0.0
         };
         let cam_y_minus_fog = f64_to_f32_camera_rel(cam_y - fog_base);
-        let max_d = if self.max_draw_distance.is_finite() && self.max_draw_distance > 0.0 {
+        let max_d = if self.max_draw_distance == 0.0 {
+            100_000.0
+        } else if self.max_draw_distance.is_finite() && self.max_draw_distance > 0.0 {
             self.max_draw_distance.min(100_000.0)
         } else {
             10_000.0
@@ -558,19 +562,27 @@ impl FoliageField3d {
             && tp.iter().all(|v| v.is_finite())
             && trample_r > 0.01
         {
+            let py = if inst.position_world[1].is_finite() {
+                inst.position_world[1]
+            } else {
+                0.0
+            };
             let rx = f64_to_f32_camera_rel(px - tp[0]);
+            let ry = f64_to_f32_camera_rel(py - tp[1]);
             let rz = f64_to_f32_camera_rel(pz - tp[2]);
-            let d = (rx * rx + rz * rz).sqrt();
+            let d = (rx * rx + ry * ry + rz * rz).sqrt();
+            let d_xz = (rx * rx + rz * rz).sqrt();
             if d < trample_r {
                 let fall = 1.0 - d / trample_r;
                 let push = fall * fall * clean(self.trample_strength, 0.0, 3.0, 1.15) * t;
-                let (nx, nz) = if d > 1e-4 {
-                    (rx / d, rz / d)
+                let (nx, nz) = if d_xz > 1e-4 {
+                    (rx / d_xz, rz / d_xz)
                 } else {
                     (1.0, 0.0)
                 };
-                ox += nx * push * 0.85;
-                oz += nz * push * 0.85;
+                let clean_s = clean(inst.scale, 0.1, 32.0, 1.0);
+                ox += nx * push * 0.85 * clean_s;
+                oz += nz * push * 0.85 * clean_s;
                 oy -= push * 0.65;
             }
         }
@@ -840,15 +852,17 @@ fn vs_foliage(
     p_local.z = p_local.z + wind_dir.y * wind_disp;
     p_local.y = p_local.y - abs(wind_disp) * 0.24;
 
-    // Interactive spherical player/object trample bending.
+    // Interactive spherical player/object trample bending (3D spherical distance + XZ radial push).
     let tr_rad = fol.trample_rel_radius.w;
     if (tr_rad > 0.01) {
-        let delta_xz = base_rel.xz - fol.trample_rel_radius.xz;
-        let dist = length(delta_xz);
+        let delta_3d = base_rel - fol.trample_rel_radius.xyz;
+        let dist = length(delta_3d);
+        let delta_xz = delta_3d.xz;
+        let dist_xz = length(delta_xz);
         if (dist < tr_rad) {
             let fall = 1.0 - dist / tr_rad;
             let push = fall * fall * fol.trample_hdr_shadow_fog.x * t;
-            let push_dir = select(vec2<f32>(1.0, 0.0), delta_xz / max(dist, 1e-4), dist > 1e-4);
+            let push_dir = select(vec2<f32>(1.0, 0.0), delta_xz / max(dist_xz, 1e-4), dist_xz > 1e-4);
             p_local.x = p_local.x + push_dir.x * push * 0.85 * u_scale;
             p_local.z = p_local.z + push_dir.y * push * 0.85 * u_scale;
             p_local.y = p_local.y * max(1.0 - push * 0.72, 0.14);

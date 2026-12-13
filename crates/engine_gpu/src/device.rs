@@ -758,8 +758,11 @@ impl GpuDevice {
             ));
         }
 
-        // 6. Stage bind groups (falling back to retained layout_desc if BGL handle was destroyed).
+        // 6. Stage bind groups (falling back to retained layout_desc if BGL handle was destroyed,
+        //    and pruning retired/superseded bind groups whose underlying buffer/texture/sampler
+        //    was already destroyed before device loss).
         let mut staged_bgs = Vec::with_capacity(live_bgs.len());
+        let mut orphaned_bgs = Vec::new();
         for (idx, generation, desc, layout_desc) in &live_bgs {
             let live_bgl = staged_bgls
                 .iter()
@@ -772,7 +775,7 @@ impl GpuDevice {
                     Self::build_bind_group_layout_on(&device, &capabilities, layout_desc)?;
                 (&ephemeral_bgl, layout_desc)
             };
-            let raw = Self::build_bind_group_on(
+            let bg_res = Self::build_bind_group_on(
                 &device,
                 &capabilities,
                 raw_bgl,
@@ -811,16 +814,27 @@ impl GpuDevice {
                             generation: h.generation(),
                         })
                 },
-            )?;
-            staged_bgs.push((
-                *idx,
-                *generation,
-                BindGroupEntryGpu {
-                    raw,
-                    desc: desc.clone(),
-                    layout_desc: eff_layout_desc.clone(),
-                },
-            ));
+            );
+            match bg_res {
+                Ok(raw) => {
+                    staged_bgs.push((
+                        *idx,
+                        *generation,
+                        BindGroupEntryGpu {
+                            raw,
+                            desc: desc.clone(),
+                            layout_desc: eff_layout_desc.clone(),
+                        },
+                    ));
+                }
+                Err(GpuError::InvalidHandle {
+                    kind: "buffer" | "texture" | "sampler",
+                    ..
+                }) => {
+                    orphaned_bgs.push((*idx, *generation));
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         // 7. Stage render pipelines (falling back to retained shader_desc/layout_descs if destroyed).
@@ -981,6 +995,9 @@ impl GpuDevice {
         }
         for (idx, generation, entry) in staged_bgs {
             let _ = self.bind_groups.replace(idx, generation, entry)?;
+        }
+        for (idx, generation) in orphaned_bgs {
+            let _ = self.bind_groups.remove(idx, generation);
         }
         for (idx, generation, entry) in staged_rpipes {
             let _ = self.render_pipelines.replace(idx, generation, entry)?;

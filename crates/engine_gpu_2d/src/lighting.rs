@@ -44,10 +44,19 @@ impl ShadowSegment2d {
     /// Creates the four perimeter shadow segments for an axis-aligned rectangle `(x, y, w, h)`.
     #[must_use]
     pub fn from_rect(pos_px: [f32; 2], size_px: [f32; 2]) -> [Self; 4] {
-        let x0 = pos_px[0];
-        let y0 = pos_px[1];
-        let x1 = x0 + size_px[0];
-        let y1 = y0 + size_px[1];
+        let f0 = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
+        let x0_d = f0(pos_px[0]);
+        let y0_d = f0(pos_px[1]);
+        let x0 = clamp_f32(x0_d);
+        let y0 = clamp_f32(y0_d);
+        let x1 = clamp_f32(x0_d + f0(size_px[0]));
+        let y1 = clamp_f32(y0_d + f0(size_px[1]));
         [
             Self::new([x0, y0], [x1, y0]),
             Self::new([x1, y0], [x1, y1]),
@@ -396,32 +405,32 @@ pub fn pack_raw_lights_with_normal_height(
     viewport_px: [u32; 2],
     normal_light_height_px: f32,
 ) -> GpuLighting2dBlock {
-    let count = settings.lights.len().min(MAX_LIGHTS_2D);
     let mut lights = [GpuLight2d::default(); MAX_LIGHTS_2D];
-    for (dst, src) in lights.iter_mut().zip(settings.lights.iter().take(count)) {
-        let clean_r = if src.radius_px.is_finite() {
-            src.radius_px.max(1.0)
-        } else {
-            1.0
-        };
-        let clean_int = if src.intensity.is_finite() {
-            src.intensity.max(0.0)
-        } else {
-            0.0
-        };
+    let mut count = 0usize;
+    for src in &settings.lights {
+        if count >= MAX_LIGHTS_2D {
+            break;
+        }
+        if !src.pos_px[0].is_finite()
+            || !src.pos_px[1].is_finite()
+            || !src.radius_px.is_finite()
+            || src.radius_px <= 0.0
+            || !src.intensity.is_finite()
+            || src.intensity <= 0.0
+        {
+            continue;
+        }
+        let dst = &mut lights[count];
+        count += 1;
+        let clean_r = src.radius_px.max(1.0);
+        let clean_int = src.intensity.max(0.0);
         let clean_src_r = if src.source_radius_px.is_finite() {
             src.source_radius_px.max(0.0)
         } else {
             0.0
         };
-        let clean_coord = |v: f32| if v.is_finite() { v } else { 0.0 };
         let clean_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
-        dst.pos_inv_r2_intensity = [
-            clean_coord(src.pos_px[0]),
-            clean_coord(src.pos_px[1]),
-            clean_r,
-            clean_int,
-        ];
+        dst.pos_inv_r2_intensity = [src.pos_px[0], src.pos_px[1], clean_r, clean_int];
         dst.color_source_radius = [
             clean_nonneg(src.color_rgb[0]),
             clean_nonneg(src.color_rgb[1]),
@@ -595,13 +604,16 @@ pub fn generate_hemisphere_normal_map_2d(diameter: u32) -> Vec<u8> {
 pub fn generate_beveled_tile_normal_map_2d(width: u32, height: u32, bevel_px: u32) -> Vec<u8> {
     let w = width.clamp(2, MAX_NORMAL_MAP_DIM_2D);
     let h = height.clamp(2, MAX_NORMAL_MAP_DIM_2D);
-    let b = bevel_px.max(1).min(w / 2).min(h / 2);
-    #[allow(clippy::cast_precision_loss)]
-    let bf = b as f32;
     let total = usize::try_from(w)
         .unwrap_or(2)
         .saturating_mul(usize::try_from(h).unwrap_or(2))
         .saturating_mul(4);
+    if bevel_px == 0 {
+        return [128_u8, 128, 255, 255].repeat(total / 4);
+    }
+    let b = bevel_px.min(w / 2).min(h / 2).max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let bf = b as f32;
     let mut out = Vec::with_capacity(total);
     for y in 0..h {
         let dy_top = y;

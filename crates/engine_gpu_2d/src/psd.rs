@@ -336,6 +336,9 @@ impl PsdDocument2d {
             mix(&layer.height.to_le_bytes());
             mix(&[layer.opacity, u8::from(layer.visible)]);
             mix(&layer.blend_mode.to_key());
+            mix(&u64::try_from(layer.rgba8.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes());
             mix(&layer.rgba8);
         }
         h
@@ -352,14 +355,34 @@ pub fn emit_psd_layer_sprites(
     stable_id_base: u64,
     out: &mut Vec<Sprite2d>,
 ) {
+    let ox = if origin_px[0].is_finite() {
+        f64::from(origin_px[0])
+    } else {
+        0.0
+    };
+    let oy = if origin_px[1].is_finite() {
+        f64::from(origin_px[1])
+    } else {
+        0.0
+    };
+    let clean_sort_y = if base_sort_y.is_finite() {
+        base_sort_y
+    } else {
+        0.0
+    };
+    let outer_layer = crate::sort_key::RenderLayer2d::from(layer_slot);
+    let clamp_f32 = |v: f64| -> f32 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+        }
+    };
     for (idx, l) in layers.iter().enumerate() {
         let alpha = f32::from(l.opacity) / 255.0;
         let idx_u64 = u64::try_from(idx).unwrap_or(0);
-        let idx_f = f32::from(u16::try_from(idx).unwrap_or(u16::MAX));
-        #[allow(clippy::cast_precision_loss)]
-        let pos_x = origin_px[0] + (l.left as f32);
-        #[allow(clippy::cast_precision_loss)]
-        let pos_y = origin_px[1] + (l.top as f32);
+        let order_i16 = i16::try_from(idx).unwrap_or(i16::MAX);
+        let pos_x = clamp_f32(ox + f64::from(l.left));
+        let pos_y = clamp_f32(oy + f64::from(l.top));
         #[allow(clippy::cast_precision_loss)]
         let size_w = l.width as f32;
         #[allow(clippy::cast_precision_loss)]
@@ -373,7 +396,7 @@ pub fn emit_psd_layer_sprites(
             tint: [1.0, 1.0, 1.0, alpha],
             layer: layer_slot,
             blend: l.blend_mode.to_gpu_blend_mode(),
-            sort_y: base_sort_y + idx_f * 0.01,
+            sort_y: clean_sort_y,
             rotation_rad: 0.0,
             sway_shear_x: 0.0,
             pivot_uv: [0.5, 0.5],
@@ -382,9 +405,9 @@ pub fn emit_psd_layer_sprites(
             fx: crate::renderer::SpriteFx2d::default(),
             mask_interaction: crate::renderer::SpriteMaskInteraction::NONE,
             clip_rect_px: None,
-            render_layer: None,
+            render_layer: Some(outer_layer),
             ysort: None,
-            sorting_group: None,
+            sorting_group: Some(crate::sort_key::SortingGroup2d::new(outer_layer, order_i16)),
             stable_id: stable_id_base.saturating_add(idx_u64),
         });
     }
@@ -1035,16 +1058,41 @@ pub fn encode_psd(doc: &PsdDocument2d, compression: PsdCompression) -> Vec<u8> {
         layer_info.push(if layer.visible { 0x00 } else { 0x02 });
         layer_info.push(0); // filler
 
-        // Extra data: empty mask (4B) + empty blending ranges (4B) + 4B-padded Pascal name
+        // Extra data: empty mask (4B) + empty blending ranges (4B) + 4B-padded UTF-8-safe Pascal name
+        // + `8BIM` / `luni` UTF-16BE Unicode layer name block for lossless non-ASCII / >255B round-trip.
         let mut extra = Vec::new();
         extra.extend_from_slice(&0u32.to_be_bytes());
         extra.extend_from_slice(&0u32.to_be_bytes());
         let name_bytes = layer.name.as_bytes();
-        let clipped_len = name_bytes.len().min(255);
+        let mut clipped_len = name_bytes.len().min(255);
+        while clipped_len > 0 && !layer.name.is_char_boundary(clipped_len) {
+            clipped_len -= 1;
+        }
         extra.push(u8::try_from(clipped_len).unwrap_or(255));
         extra.extend_from_slice(&name_bytes[..clipped_len]);
-        while !(1 + clipped_len + (extra.len() - 8 - 1 - clipped_len)).is_multiple_of(4) {
+        while !(extra.len() - 8).is_multiple_of(4) {
             extra.push(0);
+        }
+        if !layer.name.is_empty() && (clipped_len < name_bytes.len() || !layer.name.is_ascii()) {
+            let utf16: Vec<u16> = layer.name.encode_utf16().collect();
+            if let Ok(char_count_u32) = u32::try_from(utf16.len()) {
+                let mut luni_body = Vec::with_capacity(4 + utf16.len() * 2 + 2);
+                luni_body.extend_from_slice(&char_count_u32.to_be_bytes());
+                for code in utf16 {
+                    luni_body.extend_from_slice(&code.to_be_bytes());
+                }
+                if !luni_body.len().is_multiple_of(4) {
+                    while !luni_body.len().is_multiple_of(4) {
+                        luni_body.push(0);
+                    }
+                }
+                if let Ok(luni_len_u32) = u32::try_from(luni_body.len()) {
+                    extra.extend_from_slice(BLEND_SIG);
+                    extra.extend_from_slice(b"luni");
+                    extra.extend_from_slice(&luni_len_u32.to_be_bytes());
+                    extra.extend_from_slice(&luni_body);
+                }
+            }
         }
         layer_info.extend_from_slice(&u32::try_from(extra.len()).unwrap_or(0).to_be_bytes());
         layer_info.extend_from_slice(&extra);

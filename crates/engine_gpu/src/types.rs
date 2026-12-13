@@ -1119,7 +1119,10 @@ impl StencilState {
     /// Whether this state reads or writes the stencil buffer at all.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.read_mask != 0 || self.write_mask != 0
+        self.read_mask != 0
+            || self.write_mask != 0
+            || self.front != StencilFaceState::IGNORE
+            || self.back != StencilFaceState::IGNORE
     }
 
     /// Stencil-only mask writer: always passes and writes the reference into `write_bits`.

@@ -349,7 +349,12 @@ impl HiZPyramid3d {
         let cx = x.min(dim - 1);
         let cy = y.min(dim - 1);
         let idx = usize::try_from(HIZ_LEVEL_OFFSETS[m] + cy * dim + cx).unwrap_or(0);
-        self.data.get(idx).copied().unwrap_or(1.0)
+        let raw = self.data.get(idx).copied().unwrap_or(1.0);
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
     }
 
     /// Tests whether a camera-relative bounding sphere `(center_rel, radius)` is conservatively
@@ -386,6 +391,9 @@ impl HiZPyramid3d {
 
         let p00 = f64::from(proj_params[0]);
         let p11 = f64::from(proj_params[1]);
+        if p00 <= 0.0 || p11 <= 0.0 {
+            return false;
+        }
 
         let cx = f64::from(view_c.x);
         let len_xz_sq = cx * cx + cz * cz;
@@ -491,18 +499,40 @@ pub fn world_bounding_sphere_from_model(
     is_skinned: bool,
 ) -> [f32; 4] {
     let f0 = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let clean_local_center = Vec3::new(
-        f0(local_center[0]),
-        f0(local_center[1]),
-        f0(local_center[2]),
+    let f0_d = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+    let clamp_f32 = |v: f64| -> f32 {
+        if v.is_finite() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        } else {
+            0.0
+        }
+    };
+    let clean_local_center = glam::DVec3::new(
+        f0_d(local_center[0]),
+        f0_d(local_center[1]),
+        f0_d(local_center[2]),
     );
     let clean_radius = if local_radius.is_finite() {
         local_radius.clamp(0.01, 1.0e30)
     } else {
         0.01
     };
-    let raw_wc = model.transform_point3(clean_local_center);
-    let world_center = [f0(raw_wc.x), f0(raw_wc.y), f0(raw_wc.z)];
+    let to_dvec4 = |v: glam::Vec4| glam::DVec4::new(f0_d(v.x), f0_d(v.y), f0_d(v.z), f0_d(v.w));
+    let model_d = glam::DMat4::from_cols(
+        to_dvec4(model.x_axis),
+        to_dvec4(model.y_axis),
+        to_dvec4(model.z_axis),
+        to_dvec4(model.w_axis),
+    );
+    let raw_wc = model_d.transform_point3(clean_local_center);
+    let world_center = [
+        clamp_f32(raw_wc.x),
+        clamp_f32(raw_wc.y),
+        clamp_f32(raw_wc.z),
+    ];
 
     let to_dvec3 =
         |v: Vec3| glam::DVec3::new(f64::from(f0(v.x)), f64::from(f0(v.y)), f64::from(f0(v.z)));

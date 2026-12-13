@@ -50,6 +50,7 @@ pub mod text;
 pub mod tilemap;
 pub mod ttf_msdf;
 pub mod ui;
+pub mod ui_pass;
 pub mod visibility2d;
 pub mod water;
 pub mod weather2d;
@@ -298,6 +299,12 @@ pub use ui::{
     MAX_UI_FRAME_DIM_2D, NineSlice2d, Palette2d, PaletteStrip2d, SliceMode2d,
     decode_indexed_png_2d, encode_indexed_png_2d, generate_ui_frame_rgba8, intersect_clip_rect_2d,
     tile_runs_2d,
+};
+pub use ui_pass::{
+    ExtractedUi2d, MAX_UI_QUADS_PER_FRAME_2D, UI_CANVAS_QUAD_2D_WGSL, UI_COMPOSITE_2D_WGSL,
+    UiCanvasUniform2d, UiCompositeUniform2d, UiLayer2dPass, UiLayerStats2d, UiQuad2d,
+    UiQuadInstance2d, UiTarget2d, ui_canvas_rasterize_cpu_2d, ui_composite_cpu_2d,
+    ui_source_pixel_2d,
 };
 pub use visibility2d::{
     FOG_OF_WAR_2D_WGSL, FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, GpuFogOfWar2dUniform,

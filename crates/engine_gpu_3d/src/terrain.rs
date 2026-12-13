@@ -473,6 +473,24 @@ impl Heightfield3d {
         Some((1.0 - n[1].clamp(0.0, 1.0)).clamp(0.0, 1.0))
     }
 
+    pub(crate) fn sample_height_local(&self, local_x: f64, local_z: f64) -> Option<f64> {
+        let cs = f64::from(self.cell_size);
+        if !cs.is_finite() || cs <= 0.0 {
+            return None;
+        }
+        let h_local = self.sample_local_height_at_grid_coords(local_x / cs, local_z / cs)?;
+        Some(self.origin_world[1] + h_local)
+    }
+
+    pub(crate) fn slope_at_local(&self, local_x: f64, local_z: f64) -> Option<f32> {
+        let cs = f64::from(self.cell_size);
+        if !cs.is_finite() || cs <= 0.0 {
+            return None;
+        }
+        let n = self.sample_normal_at_grid_coords(local_x / cs, local_z / cs)?;
+        Some((1.0 - n[1].clamp(0.0, 1.0)).clamp(0.0, 1.0))
+    }
+
     /// Builds a GPU-ready [`MeshData3d`] in local coordinates relative to [`Self::origin_world`],
     /// with outward CCW winding, central-difference normals, orthonormal tangents, and optional
     /// crack-hiding LOD skirts.

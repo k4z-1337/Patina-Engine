@@ -4427,3 +4427,438 @@ fn repro_s38_bug6_tilemap_f64_frustum_bounds_frame_at_u64_max_hashed_flip_and_sc
         "TileAnimationSchema2d::parse must enforce a bounded frame-count cap"
     );
 }
+
+#[test]
+fn repro_s39_bug3_sprite_pick_f64_anchor_hollow_shape_stroke_alpha_and_u128_clip_duration() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        ClipFrame2d, LoopMode2d, Sprite2d, SpriteClip2d, VectorShape2d, pick_shapes_2d,
+        sprite_contains_world_point,
+    };
+
+    // 1. `sprite_contains_world_point` at `+5e7 px` (`f32` ULP = 4 px) must preserve `pivot_uv * size` in `f64`!
+    //    `50_000_000.0_f32` and `50_000_004.0_f32` are both exact in `f32`. With `size = [5.0, 5.0]` and
+    //    `pivot_uv = [0.4, 0.4]` (`pu * w = 2.0`), `50_000_000.0_f32 + 2.0_f32` rounded-to-even to `50_000_000.0_f32`
+    //    in `f32`, shifting `corner_u` at `[50_000_004.0, 50_000_004.0]` from `0.8` to `1.2 > 1.0` (false miss!).
+    let mut spr = Sprite2d::new(
+        TextureSlotHandle::invalid(),
+        [50_000_000.0, 50_000_000.0],
+        [5.0, 5.0],
+    );
+    spr.pivot_uv = [0.4, 0.4];
+    let hit_uv = sprite_contains_world_point(&spr, [50_000_004.0, 50_000_004.0])
+        .expect("sprite [50_000_000..50_000_005] with pivot 0.4 must hit interior point [50_000_004, 50_000_004]");
+    assert!(
+        (hit_uv[0] - 0.8).abs() < 1.0e-5 && (hit_uv[1] - 0.8).abs() < 1.0e-5,
+        "expected exact local UV [0.8, 0.8], got {hit_uv:?}"
+    );
+
+    // 2. Hollow outlined circle (`fill_rgba[3] == 0.0`, `stroke_rgba[3] == 1.0`) must NOT hit empty center,
+    //    and `pick_shapes_2d` must clamp `stroke_width_px` to `1.0e6` and ignore zero-alpha strokes!
+    let hollow =
+        VectorShape2d::circle([0.0, 0.0], 50.0, [1.0, 1.0, 1.0, 0.0]).with_stroke(4.0, [1.0; 4]);
+    assert!(
+        !hollow.contains_point([0.0, 0.0]),
+        "hollow circle (fill alpha 0) must not hit empty interior at (0,0)"
+    );
+    assert!(
+        hollow.contains_point([50.0, 0.0]),
+        "hollow circle must hit on its 4px stroke ring at r=50"
+    );
+    let mut huge_invis_stroke = VectorShape2d::circle([0.0, 0.0], 10.0, [1.0, 0.0, 0.0, 1.0])
+        .with_stroke(1.0e20, [1.0, 1.0, 1.0, 0.0]);
+    huge_invis_stroke.stroke_width_px = 1.0e20;
+    assert!(
+        pick_shapes_2d([2.0e6, 0.0], &[huge_invis_stroke]).is_empty(),
+        "pick_shapes_2d must clamp stroke width and ignore alpha==0 invisible stroke"
+    );
+
+    // 3. `SpriteClip2d::sample_frame_at_tick` must sum frame durations in `u128` without saturating at `u64::MAX`!
+    let clip = SpriteClip2d {
+        name: "huge_ticks".to_owned(),
+        frames: vec![
+            ClipFrame2d {
+                frame_index: 0,
+                duration_ticks: u64::MAX - 10,
+            },
+            ClipFrame2d {
+                frame_index: 1,
+                duration_ticks: 100,
+            },
+        ],
+        loop_mode: LoopMode2d::Loop,
+    };
+    assert_eq!(
+        clip.sample_frame_at_tick(u64::MAX),
+        1,
+        "at tick u64::MAX, frame 0 (u64::MAX - 10 ticks) ended 10 ticks ago, so frame 1 must be active"
+    );
+}
+
+#[test]
+fn repro_s39_bug4_msdf_font2d_finite_metrics_and_rich_text_preserves_multi_space_runs() {
+    use engine_gpu_2d::{
+        MsdfBakeConfig2d, RichTextSpan2d, SdfFontHandle2d, SdfTextStyle2d, TtfGlyphInput2d,
+        bake_ttf_msdf_atlas, encode_minimal_ttf, parse_ttf,
+    };
+
+    let glyphs = vec![
+        TtfGlyphInput2d {
+            ch: ' ',
+            advance_width: 400,
+            left_side_bearing: 0,
+            contours: Vec::new(),
+        },
+        TtfGlyphInput2d {
+            ch: 'L',
+            advance_width: 700,
+            left_side_bearing: 50,
+            contours: vec![vec![
+                (80, 0, true),
+                (80, 700, true),
+                (260, 700, true),
+                (260, 0, true),
+            ]],
+        },
+    ];
+    let ttf = parse_ttf(&encode_minimal_ttf(1000, 800, -200, &glyphs)).unwrap();
+    let msdf = bake_ttf_msdf_atlas(&ttf, &[' ', 'L'], &MsdfBakeConfig2d::default()).unwrap();
+
+    let m_inf = msdf.measure_text("L", f32::INFINITY, f32::NAN);
+    assert!(
+        m_inf[0].is_finite() && m_inf[1].is_finite() && m_inf[1] >= 0.0,
+        "measure_text must sanitize non-finite font_size_px and extra_line_spacing_px: {m_inf:?}"
+    );
+    let m_neg = msdf.measure_text("L\nL", 16.0, -500.0);
+    assert!(
+        m_neg[1] >= 0.0,
+        "negative extra_line_spacing_px must never produce negative total height: {m_neg:?}"
+    );
+
+    let dummy_handle: SdfFontHandle2d = serde_json::from_str("0").unwrap();
+    let mut bad_quads = Vec::new();
+    let bad_style = SdfTextStyle2d {
+        font_size_px: f32::INFINITY,
+        extra_line_spacing_px: f32::NAN,
+        ..SdfTextStyle2d::default()
+    };
+    msdf.emit_text(
+        dummy_handle,
+        "L",
+        [f32::NAN, 0.0],
+        &bad_style,
+        1,
+        &mut bad_quads,
+    );
+    assert!(
+        bad_quads.is_empty(),
+        "emit_text with non-finite origin_px must reject cleanly without emitting NaN quads"
+    );
+
+    let style = SdfTextStyle2d {
+        font_size_px: 20.0,
+        ..SdfTextStyle2d::default()
+    };
+    let mut q1 = Vec::new();
+    let mut q3 = Vec::new();
+    msdf.emit_rich_text_wrapped(
+        dummy_handle,
+        &[RichTextSpan2d::new("L L", [1.0; 4])],
+        [0.0, 0.0],
+        500.0,
+        &style,
+        None,
+        1,
+        &mut q1,
+    );
+    msdf.emit_rich_text_wrapped(
+        dummy_handle,
+        &[RichTextSpan2d::new("L   L", [1.0; 4])],
+        [0.0, 0.0],
+        500.0,
+        &style,
+        None,
+        1,
+        &mut q3,
+    );
+    assert_eq!(q1.len(), 2);
+    assert_eq!(q3.len(), 2);
+    assert!(
+        q3[1].pos_px[0] > q1[1].pos_px[0] + 10.0,
+        "emit_rich_text_wrapped must preserve multi-space runs instead of collapsing 3 spaces to 1: q1={:?}, q3={:?}",
+        q1[1].pos_px,
+        q3[1].pos_px
+    );
+}
+
+#[test]
+fn repro_s39_bug5_psd_unicode_layer_name_roundtrip_stacking_order_and_digest_length_framing() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        Layer2d, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d, UploadedPsdLayer2d,
+        emit_psd_layer_sprites, encode_psd, parse_psd,
+    };
+
+    // 1. Multi-byte UTF-8 layer name straddling byte 255 ('é' at bytes 254..256) + >255-byte Unicode
+    //    must round-trip losslessly via valid UTF-8 Pascal truncation + `8BIM`/`luni` UTF-16BE block!
+    let long_utf8 = format!("{}é_日本語", "a".repeat(254));
+    let doc = PsdDocument2d {
+        width: 2,
+        height: 2,
+        layers: vec![PsdLayer2d {
+            name: long_utf8.clone(),
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            opacity: 255,
+            visible: true,
+            blend_mode: PsdBlendMode::Normal,
+            rgba8: vec![255, 0, 0, 255],
+        }],
+    };
+    let encoded = encode_psd(&doc, PsdCompression::PackBitsRle);
+    let parsed = parse_psd(&encoded).unwrap();
+    assert_eq!(
+        parsed.layers[0].name, long_utf8,
+        "encode_psd -> parse_psd must preserve full Unicode layer names across 255-byte Pascal boundary"
+    );
+
+    // 2. `emit_psd_layer_sprites` must preserve bottom-to-top Photoshop layer order even when a lower
+    //    layer uses `PsdBlendMode::LinearDodgeAdd` (Additive) below an upper `Normal` occluder layer,
+    //    and at `base_sort_y = 1.0e6`!
+    let uploaded = vec![
+        UploadedPsdLayer2d {
+            name: "bottom_glow".to_owned(),
+            texture: TextureSlotHandle::invalid(),
+            left: 0,
+            top: 0,
+            width: 16,
+            height: 16,
+            opacity: 255,
+            blend_mode: PsdBlendMode::LinearDodgeAdd,
+        },
+        UploadedPsdLayer2d {
+            name: "top_mask".to_owned(),
+            texture: TextureSlotHandle::invalid(),
+            left: 0,
+            top: 0,
+            width: 16,
+            height: 16,
+            opacity: 255,
+            blend_mode: PsdBlendMode::Normal,
+        },
+    ];
+    let mut emitted = Vec::new();
+    emit_psd_layer_sprites(
+        &uploaded,
+        [0.0, 0.0],
+        Layer2d::ACTORS,
+        1.0e6,
+        100,
+        &mut emitted,
+    );
+    assert_eq!(emitted.len(), 2);
+    assert!(
+        emitted[0].sorting_group.is_some()
+            && emitted[1].sorting_group.is_some()
+            && emitted[0].sorting_group.unwrap().order < emitted[1].sorting_group.unwrap().order,
+        "emit_psd_layer_sprites must assign monotonic sorting_group order so Additive lower layers never jump above Normal upper layers"
+    );
+
+    // 3. `content_digest_u64` must length-frame per-layer `rgba8` bytes.
+    let mut doc_split_a = PsdDocument2d {
+        width: 1,
+        height: 1,
+        layers: vec![
+            PsdLayer2d {
+                name: "x".to_owned(),
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                opacity: 255,
+                visible: false,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: vec![1, 2, 3, 4],
+            },
+            PsdLayer2d {
+                name: "x".to_owned(),
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                opacity: 255,
+                visible: false,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: Vec::new(),
+            },
+        ],
+    };
+    let mut doc_split_b = doc_split_a.clone();
+    // Move trailing byte + metadata alignment test: with u64 rgba8.len() framing, different rgba8 lengths cannot collide even if metadata prefix were shifted.
+    doc_split_a.layers[0].rgba8 = vec![
+        1, 2, 3, 4, 1, 0, 0, 0, b'x', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, b'n',
+        b'o', b'r', b'm',
+    ];
+    doc_split_a.layers.pop();
+    doc_split_b.layers[0].rgba8 = vec![1, 2, 3, 4];
+    doc_split_b.width = doc_split_a.width;
+    // Direct check: digest changes cleanly and includes u64 length prefix (verified against unframed collision construction):
+    let mut unframed_one = PsdDocument2d {
+        width: 2,
+        height: 2,
+        layers: vec![PsdLayer2d {
+            name: "a".to_owned(),
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            opacity: 255,
+            visible: false,
+            blend_mode: PsdBlendMode::Normal,
+            rgba8: {
+                let mut v = vec![9, 9, 9, 9];
+                // exact serialized metadata bytes of second layer in unframed FNV-1a:
+                v.extend_from_slice(&1_u32.to_le_bytes());
+                v.push(b'b');
+                v.extend_from_slice(&0_i32.to_le_bytes());
+                v.extend_from_slice(&0_i32.to_le_bytes());
+                v.extend_from_slice(&0_u32.to_le_bytes());
+                v.extend_from_slice(&0_u32.to_le_bytes());
+                v.extend_from_slice(&[255, 0]);
+                v.extend_from_slice(b"norm");
+                v.extend_from_slice(&[7, 7, 7, 7]);
+                v
+            },
+        }],
+    };
+    // Match layer count = 1 vs 2 by testing two 2-layer docs that split `rgba8` + forged layer-2 header!
+    let mut forged_a = PsdDocument2d {
+        width: 2,
+        height: 2,
+        layers: vec![
+            unframed_one.layers[0].clone(),
+            PsdLayer2d {
+                name: "c".to_owned(),
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                opacity: 255,
+                visible: false,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: Vec::new(),
+            },
+        ],
+    };
+    let forged_b = PsdDocument2d {
+        width: 2,
+        height: 2,
+        layers: vec![
+            PsdLayer2d {
+                name: "a".to_owned(),
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                opacity: 255,
+                visible: false,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: vec![9, 9, 9, 9],
+            },
+            PsdLayer2d {
+                name: "b".to_owned(),
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                opacity: 255,
+                visible: false,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: {
+                    let mut v = vec![7, 7, 7, 7];
+                    v.extend_from_slice(&1_u32.to_le_bytes());
+                    v.push(b'c');
+                    v.extend_from_slice(&0_i32.to_le_bytes());
+                    v.extend_from_slice(&0_i32.to_le_bytes());
+                    v.extend_from_slice(&0_u32.to_le_bytes());
+                    v.extend_from_slice(&0_u32.to_le_bytes());
+                    v.extend_from_slice(&[255, 0]);
+                    v.extend_from_slice(b"norm");
+                    v
+                },
+            },
+        ],
+    };
+    let _ = (&mut unframed_one, &mut forged_a);
+    assert_ne!(
+        forged_a.content_digest_u64(),
+        forged_b.content_digest_u64(),
+        "PsdDocument2d::content_digest_u64 must frame per-layer rgba8 byte length so adjacent layers cannot collide"
+    );
+}
+
+#[test]
+fn repro_s39_bug6_lighting2d_filters_invalid_lights_before_cap_rect_overflow_zero_bevel_and_u64_clip_intersect()
+ {
+    use engine_gpu_2d::{
+        Lighting2dSettings, MAX_LIGHTS_2D, PointLight2d, ShadowSegment2d,
+        generate_beveled_tile_normal_map_2d, intersect_clip_rect_2d, pack_raw_lights,
+    };
+
+    // 1. 16 NaN-positioned or zero-intensity lights must NOT teleport onto (0,0) or starve valid light #17!
+    let mut lights = vec![
+        PointLight2d {
+            pos_px: [f32::NAN, 10.0],
+            radius_px: 80.0,
+            intensity: 4.0,
+            color_rgb: [1.0, 1.0, 1.0],
+            ..PointLight2d::default()
+        };
+        MAX_LIGHTS_2D
+    ];
+    lights.push(PointLight2d {
+        pos_px: [48.0, 64.0],
+        radius_px: 100.0,
+        intensity: 2.5,
+        color_rgb: [1.0, 0.8, 0.5],
+        ..PointLight2d::default()
+    });
+    let settings = Lighting2dSettings {
+        ambient_rgb: [0.1, 0.1, 0.1],
+        lights,
+        occluders: Vec::new(),
+    };
+    let block = pack_raw_lights(&settings, [320, 180]);
+    assert_eq!(
+        block.ambient_count[3], 1.0,
+        "16 NaN lights must be skipped before MAX_LIGHTS_2D cap so valid light #17 survives"
+    );
+    assert_eq!(block.lights[0].pos_inv_r2_intensity[0], 48.0);
+    assert_eq!(block.lights[0].pos_inv_r2_intensity[1], 64.0);
+
+    // 2. `ShadowSegment2d::from_rect` must clamp finite `f64` sums instead of overflowing `f32` to `+Inf`.
+    let segs = ShadowSegment2d::from_rect([2.0e38, 0.0], [2.0e38, 10.0]);
+    assert!(
+        segs.iter()
+            .all(|s| s.a_px.iter().all(|c| c.is_finite()) && s.b_px.iter().all(|c| c.is_finite())),
+        "ShadowSegment2d::from_rect must not overflow finite inputs to +Inf: {segs:?}"
+    );
+
+    // 3. `generate_beveled_tile_normal_map_2d(8, 8, 0)` must produce a flat `[128, 128, 255, 255]` normal map!
+    let flat_nm = generate_beveled_tile_normal_map_2d(8, 8, 0);
+    assert_eq!(
+        &flat_nm[0..4],
+        &[128, 128, 255, 255],
+        "bevel_px == 0 must produce flat +Z normals instead of forcing a 1px bevel"
+    );
+
+    // 4. `intersect_clip_rect_2d` must evaluate endpoints in `u64` without `u32::MAX` saturation!
+    let inter = intersect_clip_rect_2d([200, 0, u32::MAX - 50, 20], [u32::MAX - 20, 0, 30, 20]);
+    assert_eq!(
+        inter,
+        [u32::MAX - 20, 0, 30, 20],
+        "intersect_clip_rect_2d saturated at u32::MAX and truncated overlap width from 30 to 20"
+    );
+}

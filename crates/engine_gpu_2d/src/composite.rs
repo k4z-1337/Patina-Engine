@@ -58,6 +58,10 @@ pub struct ViewportConfig2d {
     pub max_view_size_px: Option<[u32; 2]>,
     /// Internal `SceneTarget` sample density per logical world pixel (`1` default; `2` for 2× HD).
     pub scene_density: u32,
+    /// Optional explicit integer UI canvas scale `S_ui >= 1` (`None` inherits the unzoomed
+    /// [`ViewportLayout2d`] integer scale independently of [`Self::zoom_steps`]; `ADR-0009` §10).
+    #[serde(default)]
+    pub ui_scale: Option<u32>,
 }
 
 impl Default for ViewportConfig2d {
@@ -70,6 +74,7 @@ impl Default for ViewportConfig2d {
             min_view_size_px: None,
             max_view_size_px: None,
             scene_density: 1,
+            ui_scale: None,
         }
     }
 }

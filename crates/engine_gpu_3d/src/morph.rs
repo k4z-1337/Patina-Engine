@@ -402,10 +402,10 @@ impl MorphClip3d {
         }
         let k0 = sorted_kfs[idx.min(sorted_kfs.len() - 1)];
         let k1 = sorted_kfs[(idx + 1).min(sorted_kfs.len() - 1)];
-        let t0 = k0.time_s;
-        let t1 = k1.time_s;
+        let t0 = f64::from(k0.time_s);
+        let t1 = f64::from(k1.time_s);
         let span = (t1 - t0).max(1e-6);
-        let raw_alpha = (t - t0) / span;
+        let raw_alpha = (f64::from(t) - t0) / span;
         let alpha = if raw_alpha.is_finite() {
             raw_alpha.clamp(0.0, 1.0)
         } else {
@@ -413,10 +413,17 @@ impl MorphClip3d {
         };
         (0..count)
             .map(|i| {
-                let a = clean_w(k0.weights.get(i).copied().unwrap_or(0.0));
-                let b = clean_w(k1.weights.get(i).copied().unwrap_or(0.0));
-                let v = a + (b - a) * alpha;
-                clean_w(v)
+                let a = f64::from(clean_w(k0.weights.get(i).copied().unwrap_or(0.0)));
+                let b = f64::from(clean_w(k1.weights.get(i).copied().unwrap_or(0.0)));
+                let v = (1.0 - alpha) * a + alpha * b;
+                if v.is_finite() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        clean_w(v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)
+                    }
+                } else {
+                    0.0
+                }
             })
             .collect()
     }
@@ -438,9 +445,12 @@ impl MorphClip3d {
                 .fold(0.0_f64, |acc, kf| acc.max(f64::from(kf.time_s.max(0.0))))
         };
         let time_f64 = if looping && eff_dur > 1e-6 {
-            #[allow(clippy::cast_precision_loss)]
-            let w_mod = (whole_ticks as f64).rem_euclid(eff_dur);
-            (w_mod + sub_s).rem_euclid(eff_dur)
+            let mut rem_s = 0.0_f64;
+            for shift in [48_u32, 32, 16, 0] {
+                let chunk = f64::from(u16::try_from((whole_ticks >> shift) & 0xFFFF).unwrap_or(0));
+                rem_s = (rem_s * 65_536.0 + chunk).rem_euclid(eff_dur);
+            }
+            (rem_s + sub_s).rem_euclid(eff_dur)
         } else {
             #[allow(clippy::cast_precision_loss)]
             let raw = (whole_ticks as f64) + sub_s;
@@ -448,7 +458,7 @@ impl MorphClip3d {
         };
         #[allow(clippy::cast_possible_truncation)]
         let time_s = time_f64.clamp(0.0, f64::from(f32::MAX)) as f32;
-        self.sample_weights(time_s, looping)
+        self.sample_weights(time_s, false)
     }
 }
 

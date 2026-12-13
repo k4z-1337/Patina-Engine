@@ -2984,3 +2984,254 @@ fn repro_s38_bug2_write_buffer_zero_byte_noop_and_render_pass_viewport_and_slice
     gpu.destroy_buffer(vb).unwrap();
     assert_eq!(gpu.resource_stats(), before);
 }
+
+#[test]
+fn repro_s39_bug1_texture_table_retires_superseded_bind_groups_and_survives_destroyed_texture_flush()
+ {
+    use engine_gpu::{
+        ClearColor, ColorAttachment, ColorTargetState, GpuDevice, NegotiationPolicy,
+        RenderPassDesc, RenderPipelineDesc, ShaderDesc, TextureDesc, TextureFormat, TextureTable,
+        TextureTableDesc, TextureUsage,
+    };
+
+    for policy in [
+        NegotiationPolicy {
+            force_tier0_compat: true,
+            ..NegotiationPolicy::default()
+        },
+        NegotiationPolicy::default(),
+    ] {
+        let Ok(mut gpu) = GpuDevice::new_headless_blocking(&policy) else {
+            return;
+        };
+        let baseline = gpu.resource_stats();
+        let mut table = TextureTable::new(
+            &mut gpu,
+            &TextureTableDesc {
+                label: "s39_bug1_table".to_owned(),
+                max_slots: 5,
+                retirement_frames: 2,
+                ..TextureTableDesc::default()
+            },
+        )
+        .unwrap();
+        let tex_a = gpu
+            .create_texture(&TextureDesc {
+                label: "s39_tex_a".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let tex_b = gpu
+            .create_texture(&TextureDesc {
+                label: "s39_tex_b".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let rt = gpu
+            .create_texture(&TextureDesc {
+                label: "s39_rt".to_owned(),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+
+        let wgsl = if table.mode() == engine_gpu::ResourceTableMode::NativeBindingArray {
+            r#"
+enable wgpu_binding_array;
+@group(0) @binding(0) var t_arr: binding_array<texture_2d<f32>, 5>;
+@group(0) @binding(1) var s_def: sampler;
+@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(v & 1u) * 4 - 1);
+    let y = f32(i32(v & 2u) * 2 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return textureSample(t_arr[1], s_def, vec2<f32>(0.5, 0.5));
+}
+"#
+        } else {
+            r#"
+@group(0) @binding(0) var t_tex: texture_2d<f32>;
+@group(0) @binding(1) var s_def: sampler;
+@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(v & 1u) * 4 - 1);
+    let y = f32(i32(v & 2u) * 2 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return textureSample(t_tex, s_def, vec2<f32>(0.5, 0.5));
+}
+"#
+        };
+        let sh = gpu
+            .create_shader(&ShaderDesc {
+                label: "s39_bug1_sh".to_owned(),
+                wgsl: wgsl.to_owned(),
+            })
+            .unwrap();
+        let pipe = gpu
+            .create_render_pipeline(&RenderPipelineDesc {
+                label: "s39_bug1_pipe".to_owned(),
+                shader: sh,
+                vertex_entry: "vs".to_owned(),
+                fragment_entry: Some("fs".to_owned()),
+                bind_group_layouts: vec![table.bind_group_layout()],
+                color_targets: vec![ColorTargetState::default()],
+                ..RenderPipelineDesc::default()
+            })
+            .unwrap();
+
+        let slot_a = table.insert(&mut gpu, tex_a).unwrap();
+        let resolved_in_flight = table.resolve(slot_a).unwrap();
+        // Replacing `slot_a` mid-frame while `retirement_frames == 2` MUST keep `resolved_in_flight.bind_group`
+        // alive until 2 `begin_frame` advances!
+        table.replace(&mut gpu, slot_a, tex_b).unwrap();
+
+        let mut enc = gpu.create_encoder("s39_bug1_enc");
+        enc.render_pass(
+            &gpu,
+            None,
+            &RenderPassDesc {
+                label: "s39_bug1_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(rt, ClearColor::BLACK)],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.set_bind_group(0, resolved_in_flight.bind_group)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )
+        .expect("superseded bind group must remain valid across retirement_frames");
+        gpu.try_submit(enc).unwrap();
+
+        // If caller destroys `tex_b` before `table.remove`, inserting a new texture into another slot
+        // must NOT poison `NativeBindingArray::flush`!
+        let tex_c = gpu
+            .create_texture(&TextureDesc {
+                label: "s39_tex_c".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        gpu.destroy_texture(tex_b).unwrap();
+        let slot_c = table
+            .insert(&mut gpu, tex_c)
+            .expect("dead texture in sibling slot must fall back to error_texture instead of poisoning flush");
+        gpu.recreate_device_blocking()
+            .expect("recreate_device_blocking must prune retired bind groups whose underlying texture was already destroyed");
+        table.remove(&mut gpu, slot_a).unwrap();
+        table.remove(&mut gpu, slot_c).unwrap();
+        table.begin_frame(&mut gpu).unwrap();
+        table.begin_frame(&mut gpu).unwrap();
+
+        table.destroy(&mut gpu).unwrap();
+        gpu.destroy_render_pipeline(pipe).unwrap();
+        gpu.destroy_shader(sh).unwrap();
+        gpu.destroy_texture(rt).unwrap();
+        gpu.destroy_texture(tex_c).unwrap();
+        gpu.destroy_texture(tex_a).unwrap();
+        assert_eq!(gpu.resource_stats(), baseline);
+    }
+}
+
+#[test]
+fn repro_s39_bug2_stencil_is_enabled_detects_non_ignore_faces_and_pass_plan_feature_status_reconciles()
+ {
+    use engine_gpu::{
+        CompareOp, DeclaredPass, DeclaredTarget, FeatureManifest, FeatureStatus, GpuTier, PassKind,
+        PassPlan, RenderFeature, RenderFeatureRegistry, StencilFaceState, StencilState,
+        TextureFormat,
+    };
+
+    // 1. `StencilState::is_enabled` must return `true` when `front` or `back` != `IGNORE`,
+    //    even if `read_mask == 0 && write_mask == 0` (matching WebGPU `needsStencil`).
+    let non_ignore_zero_mask = StencilState {
+        front: StencilFaceState {
+            compare: CompareOp::Never,
+            ..StencilFaceState::IGNORE
+        },
+        back: StencilFaceState::IGNORE,
+        read_mask: 0,
+        write_mask: 0,
+    };
+    assert!(
+        non_ignore_zero_mask.is_enabled(),
+        "StencilState with non-IGNORE face op must report is_enabled() == true even with zero masks"
+    );
+    assert!(!StencilState::default().is_enabled());
+
+    // 2. `PassPlan::resolve` must reject empty or whitespace-only pass and target names.
+    let tier0_caps = synthetic_caps(GpuTier::Tier0WebGl2Compat);
+    let mut bad_plan = PassPlan::default();
+    bad_plan.add_pass(DeclaredPass::default());
+    assert!(
+        bad_plan.resolve(&tier0_caps).is_err(),
+        "PassPlan::resolve must reject empty pass name"
+    );
+    let mut bad_target_plan = PassPlan::default();
+    bad_target_plan.add_target(DeclaredTarget {
+        name: "   ".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: true,
+    });
+    assert!(
+        bad_target_plan.resolve(&tier0_caps).is_err(),
+        "PassPlan::resolve must reject whitespace-only target name"
+    );
+
+    // 3. Optional feature whose declared compute pass is skipped on Tier0 must NOT report `FeatureStatus::Active`!
+    struct OptionalComputeOnlyFeature;
+    impl RenderFeature for OptionalComputeOnlyFeature {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "opt_compute_cull".to_owned(),
+                optional: true,
+                // Note: forgot to set `requires_compute: true` on manifest, but its sole pass is `PassKind::Compute`!
+                declared_targets: vec![DeclaredTarget {
+                    name: "vis_buf".to_owned(),
+                    format: TextureFormat::Rgba8Unorm,
+                    external: false,
+                }],
+                declared_passes: vec![DeclaredPass {
+                    name: "cull_cs".to_owned(),
+                    kind: PassKind::Compute,
+                    optional: true,
+                    outputs: vec!["vis_buf".to_owned()],
+                    ..DeclaredPass::default()
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+    let mut reg = RenderFeatureRegistry::default();
+    reg.register(Box::new(OptionalComputeOnlyFeature)).unwrap();
+    let compiled = reg.compile_plan(&tier0_caps).unwrap();
+    assert!(
+        compiled.pass_plan.active_passes.is_empty(),
+        "no passes are active on Tier0"
+    );
+    assert!(
+        matches!(
+            compiled.feature_statuses.get("opt_compute_cull"),
+            Some(FeatureStatus::SkippedUnsupported { .. })
+        ),
+        "optional feature with 0 active passes because all passes were skipped must report SkippedUnsupported, got {:?}",
+        compiled.feature_statuses.get("opt_compute_cull")
+    );
+}

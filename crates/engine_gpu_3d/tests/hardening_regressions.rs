@@ -4692,3 +4692,237 @@ fn repro_s38_bug10_billboard_cylindrical_miniature_alpha_sort_and_ribbon_trail_2
         "far (3e38) alpha billboard must sort before near (1e38) without f32 dot overflow to 0.0"
     );
 }
+
+#[test]
+fn repro_s39_bug7_foliage3d_spherical_trample_y_scale_unlimited_distance_and_1e17_scatter_invariance()
+ {
+    use engine_gpu_3d::{
+        Camera3d, FoliageField3d, FoliageInstance3d, FoliageScatterConfig3d, Heightfield3d,
+    };
+
+    // 1. Spherical `trample_world` 50 m overhead MUST NOT flatten grass at y = 0, and CPU horizontal
+    //    trample push must scale by `inst.scale` to match `FOLIAGE_3D_WGSL`!
+    let mut field = FoliageField3d::meadow([0.0, 0.0, 0.0]);
+    field.wind_strength = 0.0;
+    field.trample_radius = 1.8;
+    field.trample_world = Some([0.0, 50.0, 0.0]);
+    let inst = FoliageInstance3d {
+        position_world: [0.5, 0.0, 0.0],
+        yaw_radians: 0.0,
+        scale: 2.0,
+        height_scale: 1.0,
+        tint: [1.0; 3],
+        stiffness: 1.0,
+    };
+    let overhead = field.evaluate_wind_offset_cpu(&inst, 1.0);
+    assert!(
+        overhead[1].abs() < 1.0e-5,
+        "trample sphere 50 m overhead flattened ground grass: {overhead:?}"
+    );
+
+    field.trample_world = Some([0.0, 0.0, 0.0]);
+    let mut inst_s1 = inst;
+    inst_s1.scale = 1.0;
+    let push_s1 = field.evaluate_wind_offset_cpu(&inst_s1, 1.0);
+    let push_s2 = field.evaluate_wind_offset_cpu(&inst, 1.0);
+    assert!(
+        (push_s2[0] - push_s1[0] * 2.0).abs() < 1.0e-5,
+        "CPU trample horizontal push must scale by inst.scale like FOLIAGE_3D_WGSL: s1={push_s1:?}, s2={push_s2:?}"
+    );
+
+    // 2. Documented `max_draw_distance == 0.0` ("0.0 = unlimited") must pack unlimited `>= 100_000.0` ceiling, not `10_000.0`!
+    field.max_draw_distance = 0.0;
+    let u = field.to_uniform(&Camera3d::default(), 1.0, false, 0.0);
+    assert!(
+        u.dist_fade_pad[0] >= 100_000.0,
+        "max_draw_distance = 0.0 (unlimited) capped at {} < 100_000.0",
+        u.dist_fade_pad[0]
+    );
+
+    // 3. `scatter_on_heightfield` relative tuft offsets `(wx - origin.x)` must be invariant even at `1e17 m`!
+    let heights = vec![0.0, 0.2, 0.1, 0.3, 0.15, 0.25, 0.05, 0.35, 0.2];
+    let hf0 = Heightfield3d::new(3, 3, 4.0, [0.0, 0.0, 0.0], heights.clone()).unwrap();
+    let hf_far = Heightfield3d::new(3, 3, 4.0, [1.0e17, 0.0, 1.0e17], heights).unwrap();
+    let cfg = FoliageScatterConfig3d {
+        count: 16,
+        seed: 777,
+        ..FoliageScatterConfig3d::default()
+    };
+    let f0 = FoliageField3d::scatter_on_heightfield(&hf0, &cfg);
+    let f_far = FoliageField3d::scatter_on_heightfield(&hf_far, &cfg);
+    assert_eq!(f0.instances.len(), f_far.instances.len());
+    assert!(!f0.instances.is_empty());
+    assert_eq!(
+        f0.instances[0].yaw_radians.to_bits(),
+        f_far.instances[0].yaw_radians.to_bits(),
+        "scatter_on_heightfield diverged at 1e17 origin_world due to origin+ux*ext precision loss"
+    );
+}
+
+#[test]
+fn repro_s39_bug8_water3d_gerstner_jacobian_prevents_upside_down_self_folding_and_prewraps_gpu_phase()
+ {
+    use engine_gpu_3d::{Camera3d, WaterPlane3d, WaterWave3d};
+
+    // 1. Steep short wave (`q * k * A = 0.45 * 12.566 * 4.0 = 22.6 > 1.0`) must clamp effective `q`
+    //    so Gerstner surface tangents never fold into a loop with upside-down `normal.y < 0`!
+    let mut water = WaterPlane3d::default();
+    water.waves[0] = WaterWave3d {
+        direction_xz: [1.0, 0.0],
+        amplitude_m: 4.0,
+        wavelength_m: 0.5,
+        steepness: 0.45,
+        speed_scale: 1.0,
+        phase_offset: std::f32::consts::FRAC_PI_2,
+    };
+    for i in 1..4 {
+        water.waves[i].amplitude_m = 0.0;
+    }
+    let (_disp, n) = water.evaluate_gerstner_local(0.0, 0.0);
+    assert!(
+        n.y > 0.05,
+        "Gerstner wave normal must never self-fold upside-down: got {n:?}"
+    );
+
+    // 2. GPU uniform must pre-fold `omega * time_sec` in `f64` so fast ripples (`omega ~ 1000 rad/s`)
+    //    at `t = 86_399.5` vs `86_399.503` do not suffer `f32` `omega * t` (`~8.6e7`, ULP = 8 rad > TAU) aliasing!
+    water.waves[0] = WaterWave3d {
+        direction_xz: [1.0, 0.0],
+        amplitude_m: 0.25,
+        wavelength_m: 0.25,
+        steepness: 0.2,
+        speed_scale: 64.0,
+        phase_offset: 0.0,
+    };
+    water.time_sec = 86_399.5;
+    let u_a = water.to_uniform(&Camera3d::default(), 64, 64, 100.0, 1.0);
+    let cpu_y_a = water.evaluate_gerstner_local(0.0, 0.0).0.y;
+    water.time_sec = 86_399.5 + (1.0 / 128.0); // +1/128 s (next exact f32 at 86,399.5)
+    let u_b = water.to_uniform(&Camera3d::default(), 64, 64, 100.0, 1.0);
+    let cpu_y_b = water.evaluate_gerstner_local(0.0, 0.0).0.y;
+    let gpu_phase_a = u_a.wave_kin[0][2] - u_a.wave_kin[0][1] * u_a.size_time_scale[1];
+    let gpu_phase_b = u_b.wave_kin[0][2] - u_b.wave_kin[0][1] * u_b.size_time_scale[1];
+    assert!(
+        (gpu_phase_b - gpu_phase_a).abs() > 0.5
+            && (u_a.wave_geom[0][2] * gpu_phase_a.sin() - cpu_y_a).abs() < 1.0e-4
+            && (u_b.wave_geom[0][2] * gpu_phase_b.sin() - cpu_y_b).abs() < 1.0e-4,
+        "GPU Gerstner wave phase diverged from CPU f64 oracle at ~24h uptime: phase_a={gpu_phase_a}, phase_b={gpu_phase_b}"
+    );
+}
+
+#[test]
+fn repro_s39_bug9_culling_f64_world_bounding_sphere_no_origin_teleport_and_hiz_nan_conservative() {
+    use engine_gpu_3d::{
+        Camera3d, FrustumPlanes3d, HiZPyramid3d, world_bounding_sphere_from_model,
+    };
+
+    // 1. Off-origin mesh (`2e38`) translated by `+2e38` (true world X = `+4e38`) must NOT overflow `f32`
+    //    to `+Inf` and teleport via `f0(+Inf) -> 0.0` right into the camera's sightline!
+    let cam = Camera3d::default();
+    let frustum = FrustumPlanes3d::from_view_proj(cam.view_proj_camera_relative(16.0 / 9.0));
+    let model = glam::Mat4::from_translation(glam::Vec3::new(2.0e38, 0.0, 0.0));
+    let sphere = world_bounding_sphere_from_model([2.0e38, 0.0, -10.0], 1.0, model, false);
+    assert!(
+        !frustum.sphere_visible([sphere[0], sphere[1], sphere[2]], sphere[3]),
+        "far +4e38 sphere overflowed to origin {:?} and falsely passed frustum test",
+        sphere
+    );
+
+    // 2. `HiZPyramid3d` with a mutated/deserialized `NaN` texel alongside `0.1` occluder texels MUST
+    //    treat `NaN` conservatively as `1.0` (unoccluded), never culling a visible sphere at `z = 25 m`!
+    let mut pyr = HiZPyramid3d::build_from_base_depths(&vec![0.1; 4096]).unwrap();
+    pyr.data.fill(f32::NAN);
+    pyr.data[0] = 0.1;
+    let view = cam.view_matrix_camera_relative();
+    let proj = cam.proj_matrix(1.0);
+    let proj_params = [proj.x_axis.x, proj.y_axis.y, cam.near, cam.far];
+    assert!(
+        !pyr.sphere_occluded([0.0, 0.0, -25.0], 1.0, view, proj_params, 0.0),
+        "NaN texels in HiZPyramid3d must evaluate conservatively to 1.0 (unoccluded), not be ignored by f32::max"
+    );
+    assert!(
+        !HiZPyramid3d::build_from_base_depths(&vec![0.1; 4096])
+            .unwrap()
+            .sphere_occluded([0.0, 0.0, -25.0], 1.0, view, [-1.0, -1.0, 0.1, 100.0], 0.0),
+        "non-positive focal scales in proj_params must conservatively return unoccluded (false)"
+    );
+}
+
+#[test]
+fn repro_s39_bug10_skinning_and_morph_horner_u64_tick_modulo_and_f64_morph_weight_lerp() {
+    use engine_gpu_3d::{
+        AnimationBlender3d, MorphClip3d, MorphWeightKeyframe3d, generate_articulated_pillar,
+    };
+
+    // 1. `AnimationBlender3d` at `tick = 1_200_000_030` (`20,000,000.5 s` at 60 Hz, 20M loops + 0.5s)
+    //    must match `tick = 30` (`0.5 s`) instead of freezing in rest pose due to `f32` `tick_to_secs` ULP = 2.0s!
+    let (_mesh, skel, mut clip) = generate_articulated_pillar(3.0, 0.35, 8, 6);
+    let mut b_near = AnimationBlender3d::new(0, true, 60);
+    b_near.advance_ticks(30);
+    let mut b_far = AnimationBlender3d::new(0, true, 60);
+    b_far.advance_ticks(1_200_000_030);
+    let p_near = b_near.evaluate_pose(&skel, std::slice::from_ref(&clip));
+    let p_far = b_far.evaluate_pose(&skel, std::slice::from_ref(&clip));
+    assert!(
+        (p_near[1].rotation[2] - p_far[1].rotation[2]).abs() < 1.0e-5,
+        "AnimationBlender3d froze at tick 1.2e9: near={:?} vs far={:?}",
+        p_near[1].rotation,
+        p_far[1].rotation
+    );
+
+    // 2. `AnimationClip3d` with `duration_secs = f32::INFINITY` must fall back to max finite channel timestamp!
+    clip.duration_secs = f32::INFINITY;
+    let p_fallback = clip.sample_pose(&skel, 0.5, false);
+    assert!(
+        (p_fallback[1].rotation[2] - p_near[1].rotation[2]).abs() < 1.0e-5,
+        "AnimationClip3d with non-finite duration_secs froze at t=0: {:?}",
+        p_fallback[1].rotation
+    );
+
+    // 3. `MorphClip3d::sample_at_tick` above `2^53` whole seconds (`1_800_000_000_000_000_090` ticks at 60 Hz
+    //    = `30_000_000_000_000_001.5 s` = exact `20_000_000_000_000_001 * 1.5 s` -> phase `0.0 s`)
+    //    must evaluate `0.0` via base-65536 Horner modulo, and `sample_weights` must lerp wide `f32` in `f64`!
+    let mclip = MorphClip3d {
+        name: "horner_morph".to_owned(),
+        duration_s: 1.5,
+        target_count: 1,
+        keyframes: vec![
+            MorphWeightKeyframe3d {
+                time_s: 0.0,
+                weights: vec![0.0],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 1.5,
+                weights: vec![1.5],
+            },
+        ],
+    };
+    let w_huge = mclip.sample_at_tick(1_800_000_000_000_000_090, 60, true);
+    assert!(
+        w_huge[0].abs() < 1.0e-4,
+        "MorphClip3d::sample_at_tick lost u64 phase above 2^53 whole seconds: got {:?}",
+        w_huge
+    );
+
+    let wide_clip = MorphClip3d {
+        name: "wide_weights".to_owned(),
+        duration_s: 1.0,
+        target_count: 1,
+        keyframes: vec![
+            MorphWeightKeyframe3d {
+                time_s: 0.0,
+                weights: vec![-2.0e38],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 1.0,
+                weights: vec![2.0e38],
+            },
+        ],
+    };
+    let w_quarter = wide_clip.sample_weights(0.25, false);
+    assert!(
+        (w_quarter[0] - (-1.0e38)).abs() < 1.0e32,
+        "MorphClip3d::sample_weights overflowed (b - a) in f32 to 0.0 instead of -1e38: {:?}",
+        w_quarter
+    );
+}

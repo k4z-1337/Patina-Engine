@@ -34,6 +34,7 @@ use crate::shadow2d::{
     InPassShadowResolve2d, Shadow2dPass, ShadowCaster2d, ShadowCasterInput2d, ShadowFrame2d,
     ShadowSettings2d,
 };
+use crate::ui_pass::{ExtractedUi2d, UiLayer2dPass, UiTarget2d};
 use crate::world_space::to_plane_2d;
 
 /// Fixed 10-phase 2D/2.5D frame execution contract (`origin/main:engine_render::phases::RenderPhase` parity).
@@ -308,6 +309,12 @@ pub struct LookFrameStats2d {
     pub allocated_graded_scene: bool,
     /// `true` when an `Rgba8Unorm` native-resolution `post_target` texture is currently allocated.
     pub allocated_post_target: bool,
+    /// UI quads drawn in `RenderPhase2d::Ui` (`0` when `ui` is `None` or empty).
+    #[serde(default)]
+    pub ui_quads_drawn: u32,
+    /// `true` when the lazy `(ui_w + 2) × (ui_h + 2)` `Rgba8Unorm` UI canvas texture is allocated.
+    #[serde(default)]
+    pub allocated_ui_canvas: bool,
 }
 
 /// Frame inputs supplied to [`LookPasses2d::encode_frame`] and [`LookPasses2d::render_frame`].
@@ -364,6 +371,9 @@ pub struct LookFrame2d<'a> {
     /// Optional post-composite 2D lights used in `LightingTier2d::{Off, ProxyMask}` (ignored in `Lit`,
     /// where only `LightGlow2d` halos from `lit_rig` are drawn post-grade).
     pub post_lights: &'a [PostLightWorld2d],
+    /// Optional retained UI canvas target & extracted quads composited in `RenderPhase2d::Ui`
+    /// (`None` or empty incurs zero GPU passes and zero canvas allocation).
+    pub ui: Option<(&'a UiTarget2d, &'a ExtractedUi2d)>,
 }
 
 /// Lazy, zero-overhead-when-disabled 2.5D Look-stack frame orchestrator
@@ -381,6 +391,7 @@ pub struct LookPasses2d {
     post_lights_pass: Option<PostLights2dPass>,
     world_bloom_pass: Option<WorldBloom2dPass>,
     post_resolve_pass: Option<PostResolve2dPass>,
+    ui_pass: Option<UiLayer2dPass>,
     post_target_tex: Option<(TextureHandle, [u32; 2])>,
     scratch_shadow_casters: Vec<ShadowCasterInput2d>,
     scratch_casters: Vec<ProxyCasterInput2d>,
@@ -451,6 +462,43 @@ impl LookPasses2d {
         Ok(())
     }
 
+    fn encode_optional_ui(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        frame: &LookFrame2d<'_>,
+        executed_phases: &mut Vec<RenderPhase2d>,
+    ) -> Result<u32, GpuError> {
+        let mut ui_quads_drawn = 0_u32;
+        if let Some((ui_target, extracted_ui)) = frame.ui {
+            if !extracted_ui.is_empty() {
+                if self.ui_pass.is_none() {
+                    self.ui_pass = Some(UiLayer2dPass::new(gpu)?);
+                }
+                let up = self.ui_pass.as_mut().expect("ui_pass ensured");
+                let ui_stats = up.encode_to_texture(
+                    gpu,
+                    enc,
+                    ui_target,
+                    extracted_ui,
+                    frame.output_target,
+                    frame.output_format,
+                )?;
+                if ui_stats.executed {
+                    ui_quads_drawn = ui_stats.quads_drawn;
+                    executed_phases.push(RenderPhase2d::Ui);
+                } else {
+                    up.release_canvas(gpu)?;
+                }
+            } else if let Some(up) = &mut self.ui_pass {
+                up.release_canvas(gpu)?;
+            }
+        } else if let Some(up) = &mut self.ui_pass {
+            up.release_canvas(gpu)?;
+        }
+        Ok(ui_quads_drawn)
+    }
+
     /// Encodes the complete 2D/2.5D Look pipeline (`ShadowMask / Occlusion -> World2d ->
     /// LightingAndGrade (Particles + Grade) -> Composite -> PostLights -> PostBloom -> PostFog`)
     /// onto `enc` without mid-frame submissions.
@@ -485,6 +533,9 @@ impl LookPasses2d {
         }
         if let Some(pr) = &mut self.post_resolve_pass {
             pr.begin_frame(gpu);
+        }
+        if let Some(up) = &mut self.ui_pass {
+            up.begin_frame(gpu);
         }
 
         let mut active =
@@ -1012,6 +1063,7 @@ impl LookPasses2d {
                 frame.sub_texel_frac,
             )?;
             executed_phases.push(RenderPhase2d::Composite);
+            let ui_quads_drawn = self.encode_optional_ui(gpu, enc, frame, &mut executed_phases)?;
 
             let allocated_lamp_share = self
                 .grade_pass
@@ -1021,6 +1073,10 @@ impl LookPasses2d {
                 .grade_pass
                 .as_ref()
                 .is_some_and(Grade2dPass::has_scratch_target);
+            let allocated_ui_canvas = self
+                .ui_pass
+                .as_ref()
+                .is_some_and(UiLayer2dPass::canvas_allocated);
 
             return Ok(LookFrameStats2d {
                 active,
@@ -1032,6 +1088,8 @@ impl LookPasses2d {
                 allocated_lamp_share,
                 allocated_graded_scene,
                 allocated_post_target: false,
+                ui_quads_drawn,
+                allocated_ui_canvas,
             });
         }
 
@@ -1250,6 +1308,7 @@ impl LookPasses2d {
             fog_tex_opt,
         )?;
         executed_phases.push(RenderPhase2d::PostFog);
+        let ui_quads_drawn = self.encode_optional_ui(gpu, enc, frame, &mut executed_phases)?;
 
         let allocated_lamp_share = self
             .grade_pass
@@ -1259,6 +1318,10 @@ impl LookPasses2d {
             .grade_pass
             .as_ref()
             .is_some_and(Grade2dPass::has_scratch_target);
+        let allocated_ui_canvas = self
+            .ui_pass
+            .as_ref()
+            .is_some_and(UiLayer2dPass::canvas_allocated);
 
         Ok(LookFrameStats2d {
             active,
@@ -1270,6 +1333,8 @@ impl LookPasses2d {
             allocated_lamp_share,
             allocated_graded_scene,
             allocated_post_target: self.post_target_tex.is_some(),
+            ui_quads_drawn,
+            allocated_ui_canvas,
         })
     }
 
@@ -1289,6 +1354,9 @@ impl LookPasses2d {
     /// returns cleanly to baseline.
     pub fn destroy(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
         self.release_post_target(gpu)?;
+        if let Some(up) = self.ui_pass.take() {
+            up.destroy(gpu)?;
+        }
         if let Some(pr) = self.post_resolve_pass.take() {
             pr.destroy(gpu)?;
         }

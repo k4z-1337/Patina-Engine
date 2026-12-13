@@ -188,6 +188,7 @@ pub struct TextureTable {
     slots: Vec<SlotRecord>,
     free_list: Vec<u32>,
     retired_queue: VecDeque<RetiredSlot>,
+    retired_bind_groups: VecDeque<(BindGroupHandle, u64)>,
     live_user_slots: u32,
 }
 
@@ -337,6 +338,7 @@ impl TextureTable {
             slots,
             free_list,
             retired_queue: VecDeque::new(),
+            retired_bind_groups: VecDeque::new(),
             live_user_slots: 0,
         };
         if let Err(err) = table.flush(gpu) {
@@ -481,17 +483,34 @@ impl TextureTable {
             }
         }
         if let Some(bg) = old_bg {
-            let _ = gpu.destroy_bind_group(bg);
+            self.retire_or_destroy_bind_group(gpu, bg);
         }
         self.live_user_slots = self.live_user_slots.saturating_sub(1);
         self.array_dirty = true;
         self.flush(gpu)
     }
 
+    fn retire_or_destroy_bind_group(&mut self, gpu: &mut GpuDevice, bg: BindGroupHandle) {
+        if self.retirement_frames == 0 {
+            let _ = gpu.destroy_bind_group(bg);
+        } else {
+            self.retired_bind_groups
+                .push_back((bg, self.frame_index.saturating_add(self.retirement_frames)));
+        }
+    }
+
     /// Advances the frame counter, reclaims retired slots whose frame delay has elapsed,
     /// and rebuilds any dirty physical bind groups.
     pub fn begin_frame(&mut self, gpu: &mut GpuDevice) -> Result<u32, GpuError> {
         self.frame_index = self.frame_index.saturating_add(1);
+        while let Some(&(bg, reclaim_at)) = self.retired_bind_groups.front() {
+            if reclaim_at <= self.frame_index {
+                self.retired_bind_groups.pop_front();
+                let _ = gpu.destroy_bind_group(bg);
+            } else {
+                break;
+            }
+        }
         let mut reclaimed = 0u32;
         while let Some(&front) = self.retired_queue.front() {
             if front.reclaim_at_frame <= self.frame_index {
@@ -585,6 +604,7 @@ impl TextureTable {
     }
 
     fn flush(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        let mut superseded_bgs: Vec<BindGroupHandle> = Vec::new();
         match self.mode {
             ResourceTableMode::CompatBatched | ResourceTableMode::WebGpuBounded => {
                 for (idx, slot) in self.slots.iter_mut().enumerate() {
@@ -610,7 +630,7 @@ impl TextureTable {
                         ],
                     })?;
                     if let Some(old_bg) = slot.bind_group.replace(new_bg) {
-                        let _ = gpu.destroy_bind_group(old_bg);
+                        superseded_bgs.push(old_bg);
                     }
                     slot.dirty = false;
                 }
@@ -622,7 +642,15 @@ impl TextureTable {
                 let handles: Vec<TextureHandle> = self
                     .slots
                     .iter()
-                    .map(|s| s.texture.unwrap_or(self.error_texture))
+                    .map(|s| {
+                        if s.dirty {
+                            s.texture.unwrap_or(self.error_texture)
+                        } else {
+                            s.texture
+                                .filter(|&th| gpu.texture_format(th).is_ok())
+                                .unwrap_or(self.error_texture)
+                        }
+                    })
                     .collect();
                 let new_bg = gpu.create_bind_group(&BindGroupDesc {
                     label: format!("{}_array_bg", self.label),
@@ -639,13 +667,16 @@ impl TextureTable {
                     ],
                 })?;
                 if let Some(old_bg) = self.array_bind_group.replace(new_bg) {
-                    let _ = gpu.destroy_bind_group(old_bg);
+                    superseded_bgs.push(old_bg);
                 }
                 for slot in &mut self.slots {
                     slot.dirty = false;
                 }
                 self.array_dirty = false;
             }
+        }
+        for old_bg in superseded_bgs {
+            self.retire_or_destroy_bind_group(gpu, old_bg);
         }
         Ok(())
     }
@@ -661,6 +692,9 @@ impl TextureTable {
                 first_err = Some(err);
             }
         };
+        for (bg, _) in self.retired_bind_groups.drain(..) {
+            record(gpu.destroy_bind_group(bg));
+        }
         if let Some(bg) = self.array_bind_group.take() {
             record(gpu.destroy_bind_group(bg));
         }

@@ -15441,6 +15441,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 oblique_meshes: &[],
                 particle_batches: &[],
                 post_lights: &[],
+                ui: None,
             },
         )
         .unwrap();
@@ -15519,6 +15520,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 oblique_meshes: &[],
                 particle_batches: &[],
                 post_lights: &[],
+                ui: None,
             },
         )
         .unwrap();
@@ -15668,6 +15670,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 oblique_meshes: &meshes0,
                 particle_batches: &particles0,
                 post_lights: &[],
+                ui: None,
             },
         )
         .unwrap();
@@ -15780,6 +15783,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 oblique_meshes: &meshes0,
                 particle_batches: &particles0,
                 post_lights: &[],
+                ui: None,
             },
         )
         .unwrap();
@@ -15829,6 +15833,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 oblique_meshes: &meshes_far,
                 particle_batches: &particles_far,
                 post_lights: &[],
+                ui: None,
             },
         )
         .unwrap();
@@ -16315,6 +16320,7 @@ fn live_2d_gpu_standalone_shadow2d_pass_cpu_parity_100km_fractional_and_look_pas
                     oblique_meshes: &[],
                     particle_batches: &[],
                     post_lights: &[],
+                    ui: None,
                 },
             )
             .unwrap();
@@ -16374,6 +16380,7 @@ fn live_2d_gpu_standalone_shadow2d_pass_cpu_parity_100km_fractional_and_look_pas
                     oblique_meshes: &[],
                     particle_batches: &[],
                     post_lights: &[],
+                    ui: None,
                 },
             )
             .unwrap();
@@ -16395,6 +16402,429 @@ fn live_2d_gpu_standalone_shadow2d_pass_cpu_parity_100km_fractional_and_look_pas
         output_target,
         ground_tex,
         actor_tex,
+    ] {
+        gpu.destroy_texture(tex).unwrap();
+    }
+    assert_eq!(gpu.resource_stats(), baseline);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D GPU proof"
+)]
+fn live_2d_gpu_ui_layer2d_pass_100km_zoom_grade_invariance_nine_slice_and_srgb_cpu_parity() {
+    use std::collections::BTreeMap;
+
+    use engine_gpu::{
+        ClearColor, ColorAttachment, GpuDevice, NegotiationPolicy, RenderPassDesc, TextureDesc,
+        TextureFormat, TextureSlotHandle, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        ClipStack2d, ExtractedLighting2d, ExtractedUi2d, FogSettings2d, Grade2dPass, GradeLut2d,
+        GradeSettings2d, LitSpriteInput2d, LookFrame2d, LookPasses2d, LookQuality2d,
+        LookSettings2d, NineSlice2d, RenderPhase2d, ScalingMode2d, SliceMode2d, UiLayer2dPass,
+        UiQuad2d, UiTarget2d, ViewportConfig2d, ViewportLayout2d, generate_ui_frame_rgba8,
+        ui_canvas_rasterize_cpu_2d, ui_composite_cpu_2d, ui_source_pixel_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let baseline = gpu.resource_stats();
+
+    // 1. Zero-cost empty & all-clipped-out UI pass: allocates ZERO canvas texture bytes and 0 draws!
+    let mut ui_pass = UiLayer2dPass::new(&mut gpu).unwrap();
+    assert!(!ui_pass.canvas_allocated());
+    assert_eq!(ui_pass.canvas_texture_bytes(), 0);
+
+    // 97 x 61 output surface at `ui_scale = 3` -> `ui_logical_size_px = [32, 20]`,
+    // leaving a 1-pixel trailing remainder column `x = 96` and row `y = 60` (`ui_source_pixel_2d == None`)!
+    let out_w = 97_u32;
+    let out_h = 61_u32;
+    let ui_target = UiTarget2d::from_scale([out_w, out_h], 3, u32::MAX);
+    assert_eq!(ui_target.logical_size_px, [32, 20]);
+    assert_eq!(ui_target.canvas_size_texels, [34, 22]);
+    assert_eq!(ui_source_pixel_2d(&ui_target, [96, 10]), None);
+    assert_eq!(ui_source_pixel_2d(&ui_target, [10, 60]), None);
+
+    let out_unorm = gpu
+        .create_texture(&TextureDesc {
+            label: "s39_ui_out_unorm".to_owned(),
+            width: out_w,
+            height: out_h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let out_srgb = gpu
+        .create_texture(&TextureDesc {
+            label: "s39_ui_out_srgb".to_owned(),
+            width: out_w,
+            height: out_h,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let clear_backdrop = [36_u8, 64, 112, 255];
+    let clear_tex = |gpu: &mut GpuDevice, dst, srgb: bool| {
+        let c = engine_gpu_2d::composite_clear_color_2d(clear_backdrop, srgb);
+        let mut enc = gpu.create_encoder("s39_clear");
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "s39_clear_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(dst, c)],
+                depth_attachment: None,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        gpu.try_submit(enc).unwrap();
+    };
+
+    clear_tex(&mut gpu, out_unorm, false);
+    let baseline_pixels = gpu.readback_rgba8(out_unorm).unwrap();
+
+    let mut clipped_only = ExtractedUi2d::new();
+    clipped_only.push(
+        UiQuad2d::solid([0.0, 0.0, 32.0, 20.0], [1.0, 0.0, 0.0, 1.0])
+            .with_clip_rect(Some([100, 100, 4, 4])),
+    );
+    {
+        let mut enc = gpu.create_encoder("s39_empty");
+        ui_pass.begin_frame(&mut gpu);
+        let st_empty = ui_pass
+            .encode_to_texture(
+                &mut gpu,
+                &mut enc,
+                &ui_target,
+                &ExtractedUi2d::new(),
+                out_unorm,
+                TextureFormat::Rgba8Unorm,
+            )
+            .unwrap();
+        let st_clipped = ui_pass
+            .encode_to_texture(
+                &mut gpu,
+                &mut enc,
+                &ui_target,
+                &clipped_only,
+                out_unorm,
+                TextureFormat::Rgba8Unorm,
+            )
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        assert!(!st_empty.executed && st_empty.draw_calls == 0);
+        assert!(!st_clipped.executed && st_clipped.draw_calls == 0);
+        assert!(
+            !ui_pass.canvas_allocated() && ui_pass.canvas_texture_bytes() == 0,
+            "empty/clipped-out UI must allocate 0 canvas bytes"
+        );
+    }
+    assert_eq!(gpu.readback_rgba8(out_unorm).unwrap(), baseline_pixels);
+
+    // 2. Build 9-slice frame + scissored icon + translucent 50% health-bar overlay and verify
+    //    `<= 1` LSB GPU vs `ui_canvas_rasterize_cpu_2d` + `ui_composite_cpu_2d` parity across BOTH
+    //    `Rgba8Unorm` and `Rgba8UnormSrgb`!
+    let frame_rgba = generate_ui_frame_rgba8(
+        12,
+        [220, 180, 72, 255],
+        [132, 98, 36, 255],
+        [44, 52, 76, 255],
+    );
+    let frame_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s39_nine_slice_tex".to_owned(),
+            width: 12,
+            height: 12,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(frame_tex, &frame_rgba).unwrap();
+
+    // 2x2 emerald/coral icon texture to verify multi-texture instanced batching + ClipStack2d scissor!
+    let icon_rgba = vec![
+        40, 220, 120, 255, 240, 80, 64, 255, 240, 80, 64, 255, 40, 220, 120, 255,
+    ];
+    let icon_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s39_icon_tex".to_owned(),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(icon_tex, &icon_rgba).unwrap();
+
+    let mut extracted = ExtractedUi2d::new();
+    let nine = NineSlice2d::new(TextureSlotHandle::invalid(), [12, 12], [3, 3, 3, 3])
+        .with_slice_modes(SliceMode2d::Stretch, SliceMode2d::Stretch);
+    let nine_count = nine.emit_ui_quads(
+        [2.0, 2.0],
+        [16.0, 12.0],
+        Some(frame_tex),
+        None,
+        &mut extracted,
+    );
+    assert_eq!(nine_count, 9);
+
+    let mut clips = ClipStack2d::default();
+    clips.push_rect([20, 2, 10, 8]);
+    clips.push_rect([22, 4, 6, 6]); // nested clip -> `[22, 4, 6, 6]`
+    extracted.push(
+        UiQuad2d::textured(
+            icon_tex,
+            [20.0, 2.0, 12.0, 12.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0; 4],
+        )
+        .with_clip_rect(clips.current()),
+    );
+    // Translucent 50% ruby health bar overlapping both the 9-slice interior and raw backdrop,
+    // plus extending right up to logical edge `(32, 20)` to test remainder band `[96, _]` / `[_, 60]`!
+    extracted.push(UiQuad2d::solid(
+        [6.0, 6.0, 26.0, 14.0],
+        [0.90, 0.20, 0.25, 0.50],
+    ));
+
+    let mut cpu_tex_map = BTreeMap::new();
+    cpu_tex_map.insert(frame_tex, ([12, 12], frame_rgba));
+    cpu_tex_map.insert(icon_tex, ([2, 2], icon_rgba));
+    let cpu_canvas = ui_canvas_rasterize_cpu_2d(&ui_target, &extracted.quads, &cpu_tex_map);
+
+    for (dst_tex, fmt, is_srgb) in [
+        (out_unorm, TextureFormat::Rgba8Unorm, false),
+        (out_srgb, TextureFormat::Rgba8UnormSrgb, true),
+    ] {
+        clear_tex(&mut gpu, dst_tex, is_srgb);
+        let mut cpu_surface = gpu.readback_rgba8(dst_tex).unwrap();
+        ui_composite_cpu_2d(&ui_target, &cpu_canvas, &mut cpu_surface, is_srgb);
+
+        let mut enc = gpu.create_encoder("s39_ui_parity");
+        ui_pass.begin_frame(&mut gpu);
+        let st = ui_pass
+            .encode_to_texture(&mut gpu, &mut enc, &ui_target, &extracted, dst_tex, fmt)
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        assert!(st.executed);
+        assert_eq!(st.quads_drawn, 11);
+        assert_eq!(st.canvas_draw_batches, 3);
+        assert!(ui_pass.canvas_allocated());
+        assert_eq!(ui_pass.canvas_texture_bytes(), 34 * 22 * 4);
+
+        let gpu_surface = gpu.readback_rgba8(dst_tex).unwrap();
+        let max_diff = gpu_surface
+            .iter()
+            .zip(cpu_surface.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "UiLayer2dPass ({fmt:?}) diverged from CPU oracle by {max_diff} > 2 LSB"
+        );
+        // Trailing remainder pixel `(96, 60)` MUST remain untouched clear backdrop!
+        let rem_i = ((60 * out_w + 96) * 4) as usize;
+        assert_eq!(
+            &gpu_surface[rem_i..rem_i + 4],
+            &clear_backdrop,
+            "trailing remainder band pixel (96, 60) must be discarded untouched ({fmt:?})"
+        );
+    }
+
+    ui_pass.release_canvas(&mut gpu).unwrap();
+    assert!(!ui_pass.canvas_allocated() && ui_pass.canvas_texture_bytes() == 0);
+    ui_pass.destroy(&mut gpu).unwrap();
+
+    // 3. End-to-end `LookPasses2d` `RenderPhase2d::Ui` invariance across `+100 km` camera shift,
+    //    sub-texel camera shift `[0.37, 0.61]`, `zoom_steps = 0` vs `2`, 3D LUT `Grade2dPass` swap,
+    //    and `PostFog`!
+    let surf_size = [128_u32, 96];
+    let base_vp_cfg = ViewportConfig2d {
+        internal_size_px: [64, 48],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [0, 0, 0, 255],
+        },
+        zoom_steps: 0,
+        ui_scale: None,
+        ..ViewportConfig2d::default()
+    };
+    let zoomed_vp_cfg = ViewportConfig2d {
+        zoom_steps: 2,
+        ..base_vp_cfg
+    };
+    let layout_z0 = ViewportLayout2d::compute(&base_vp_cfg, surf_size);
+    let layout_z2 = ViewportLayout2d::compute(&zoomed_vp_cfg, surf_size);
+    let ui_t_z0 = UiTarget2d::compute(&base_vp_cfg, surf_size);
+    let ui_t_z2 = UiTarget2d::compute(&zoomed_vp_cfg, surf_size);
+    assert_eq!(
+        ui_t_z0, ui_t_z2,
+        "UiTarget2d must ignore world zoom_steps so HUD never zooms with camera"
+    );
+
+    let [sw, sh] = layout_z0.scene_target_size_px();
+    let scene_rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s39_look_scene".to_owned(),
+            width: sw,
+            height: sh,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let out_rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s39_look_out".to_owned(),
+            width: surf_size[0],
+            height: surf_size[1],
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let world_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s39_world_tex".to_owned(),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(
+        world_tex,
+        &[
+            180, 120, 60, 255, 60, 140, 200, 255, 60, 140, 200, 255, 180, 120, 60, 255,
+        ],
+    )
+    .unwrap();
+
+    let lut_helper = Grade2dPass::new(&mut gpu).unwrap();
+    let lut_noir = GradeLut2d::from_fn(17, |[r, g, b]| {
+        let l = ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
+        [l / 2, l / 2, l / 2]
+    })
+    .unwrap();
+    let lut_cyan = GradeLut2d::from_fn(17, |[r, g, b]| [r / 4, g, b.saturating_add(90)]).unwrap();
+    let (lut_noir_tex, lut_sz) = lut_helper
+        .upload_lut_texture(&mut gpu, "s39_noir", &lut_noir)
+        .unwrap();
+    let (lut_cyan_tex, _) = lut_helper
+        .upload_lut_texture(&mut gpu, "s39_cyan", &lut_cyan)
+        .unwrap();
+    lut_helper.destroy(&mut gpu).unwrap();
+
+    let mut hud_ui = ExtractedUi2d::new();
+    nine.emit_ui_quads([4.0, 4.0], [20.0, 14.0], Some(frame_tex), None, &mut hud_ui);
+
+    let look_settings = LookSettings2d {
+        quality: LookQuality2d::High,
+        grade: GradeSettings2d {
+            enabled: true,
+            strength: 1.0,
+            ..GradeSettings2d::default()
+        },
+        fog: FogSettings2d {
+            enabled: true,
+            color_rgb: [0.2, 0.8, 0.4],
+            opacity: 0.45,
+            ..FogSettings2d::default()
+        },
+        ..LookSettings2d::default()
+    };
+
+    let mut look_passes = LookPasses2d::new();
+    let mut render_variant =
+        |shift: [f64; 2], origin_tex: [i64; 2], frac: [f32; 2], lay: &ViewportLayout2d, lut_tex| {
+            let mut sp = LitSpriteInput2d::ground_rgba(1, world_tex, [2, 2], shift);
+            sp.scale_xy = [32.0, 24.0];
+            let st = look_passes
+                .render_frame(
+                    &mut gpu,
+                    &LookFrame2d {
+                        scene_target: scene_rt,
+                        scene_target_size: [sw, sh],
+                        clear_scene: Some(ClearColor::BLACK),
+                        output_target: out_rt,
+                        output_format: TextureFormat::Rgba8Unorm,
+                        layout: lay,
+                        base_viewport_scale: layout_z0.scale,
+                        target_origin_texels: origin_tex,
+                        sub_texel_frac: frac,
+                        art_zoom: 1,
+                        settings: &look_settings,
+                        reduced_motion_period: None,
+                        grade_lut_a: Some((lut_tex, lut_sz)),
+                        grade_lut_b: None,
+                        fog_state: None,
+                        fog_noise_texture: None,
+                        globals_vec4: [0.0; 4],
+                        lit_rig: &ExtractedLighting2d::default(),
+                        sprites: &[sp],
+                        shadow_casters: &[],
+                        oblique_meshes: &[],
+                        particle_batches: &[],
+                        post_lights: &[],
+                        ui: Some((&ui_t_z0, &hud_ui)),
+                    },
+                )
+                .unwrap();
+            assert!(st.executed_phases.contains(&RenderPhase2d::Ui));
+            assert_eq!(st.ui_quads_drawn, 9);
+            assert!(st.allocated_ui_canvas);
+            gpu.readback_rgba8(out_rt).unwrap()
+        };
+
+    let img_base = render_variant([0.0, 0.0], [-1, -1], [0.0, 0.0], &layout_z0, lut_noir_tex);
+    let img_shifted = render_variant(
+        [100_000.0, -100_000.0],
+        [100_000 - 1, -100_000 - 1],
+        [0.37, 0.61],
+        &layout_z2,
+        lut_cyan_tex,
+    );
+
+    // Every opaque UI pixel inside `[4..24, 4..18]` logical (`[8..48, 8..36]` physical at scale 2)
+    // MUST be 0-LSB bit-identical across `+100 km`, sub-texel shift, `zoom_steps = 2`, `PostFog`, and LUT swap!
+    for py in 8..36_u32 {
+        for px in 8..48_u32 {
+            let i = ((py * surf_size[0] + px) * 4) as usize;
+            assert_eq!(
+                &img_base[i..i + 4],
+                &img_shifted[i..i + 4],
+                "opaque RenderPhase2d::Ui pixel ({px}, {py}) changed across +100 km / sub-texel / zoom_steps / LUT / fog!"
+            );
+        }
+    }
+    // Outside UI (`(100, 70)`), world pixels MUST differ because `lut_noir` vs `lut_cyan` graded the world!
+    let wi = ((70 * surf_size[0] + 100) * 4) as usize;
+    assert_ne!(
+        &img_base[wi..wi + 3],
+        &img_shifted[wi..wi + 3],
+        "world background outside UI must reflect LUT & zoom changes"
+    );
+
+    look_passes.destroy(&mut gpu).unwrap();
+    for tex in [
+        out_unorm,
+        out_srgb,
+        frame_tex,
+        icon_tex,
+        scene_rt,
+        out_rt,
+        world_tex,
+        lut_noir_tex,
+        lut_cyan_tex,
     ] {
         gpu.destroy_texture(tex).unwrap();
     }

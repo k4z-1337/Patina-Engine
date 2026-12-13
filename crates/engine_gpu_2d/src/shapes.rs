@@ -357,16 +357,31 @@ impl VectorShape2d {
         }
     }
 
-    /// Returns `true` when `world_px` lies inside the shape's filled or stroked footprint.
+    /// Returns `true` when `world_px` lies inside the shape's visible filled or stroked footprint
+    /// (honoring `SDF_SHAPE_2D_WGSL` fill & stroke alpha visibility rules).
     #[must_use]
     pub fn contains_point(&self, world_px: [f32; 2]) -> bool {
+        let has_fill = self.fill_rgba[3].is_finite() && self.fill_rgba[3] > 0.0005;
         let stroke_w = if self.stroke_width_px.is_finite() {
             self.stroke_width_px.clamp(0.0, 1.0e6)
         } else {
             0.0
         };
-        let margin = stroke_w * 0.5;
-        self.signed_distance_px(world_px) <= margin
+        let has_stroke =
+            stroke_w > 0.001 && self.stroke_rgba[3].is_finite() && self.stroke_rgba[3] > 0.0001;
+        if !has_fill && !has_stroke {
+            return false;
+        }
+        let dist = self.signed_distance_px(world_px);
+        if !dist.is_finite() {
+            return false;
+        }
+        let half_stroke = if has_stroke { stroke_w * 0.5 } else { 0.0 };
+        if has_fill {
+            dist <= half_stroke
+        } else {
+            dist.abs() <= half_stroke
+        }
     }
 }
 
@@ -640,31 +655,37 @@ pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Opt
         return None;
     }
     let [pu, pv] = sprite.effective_pivot_uv();
-    let anchor_x = sprite.pos_px[0] + pu * w;
-    let anchor_y = sprite.pos_px[1] + pv * h;
-    let dx = world_px[0] - anchor_x;
-    let dy = world_px[1] - anchor_y;
-    let (s, c) = sprite.rotation_rad.sin_cos();
-    // Exact inverse of shader rotation + sway shear around the effective pivot anchor.
+    let w_d = f64::from(w);
+    let h_d = f64::from(h);
+    let pu_d = f64::from(pu);
+    let pv_d = f64::from(pv);
+    let dx = (f64::from(world_px[0]) - f64::from(sprite.pos_px[0])) - pu_d * w_d;
+    let dy = (f64::from(world_px[1]) - f64::from(sprite.pos_px[1])) - pv_d * h_d;
+    let (s, c) = f64::from(sprite.rotation_rad).sin_cos();
+    // Exact `f64` inverse of shader rotation + sway shear around the effective pivot anchor.
     let rx = dx * c + dy * s;
     let ly = -dx * s + dy * c;
     let lx = if sprite.sway_shear_x == 0.0 {
         rx
     } else {
-        rx - sprite.sway_shear_x * ly
+        rx - f64::from(sprite.sway_shear_x) * ly
     };
     if !lx.is_finite() || !ly.is_finite() {
         return None;
     }
-    let corner_u = (lx / w) + pu;
-    let corner_v = (ly / h) + pv;
-    if !corner_u.is_finite()
-        || !corner_v.is_finite()
-        || !(0.0..=1.0).contains(&corner_u)
-        || !(0.0..=1.0).contains(&corner_v)
+    let corner_u_d = (lx / w_d) + pu_d;
+    let corner_v_d = (ly / h_d) + pv_d;
+    if !corner_u_d.is_finite()
+        || !corner_v_d.is_finite()
+        || !(0.0..=1.0).contains(&corner_u_d)
+        || !(0.0..=1.0).contains(&corner_v_d)
     {
         return None;
     }
+    #[allow(clippy::cast_possible_truncation)]
+    let corner_u = corner_u_d as f32;
+    #[allow(clippy::cast_possible_truncation)]
+    let corner_v = corner_v_d as f32;
     let [u0, v0, u1, v1] = sprite.uv_rect;
     let (fu0, fu1) = if sprite.flip_x { (u1, u0) } else { (u0, u1) };
     let (fv0, fv1) = if sprite.flip_y { (v1, v0) } else { (v0, v1) };
@@ -711,15 +732,10 @@ pub fn pick_shapes_2d(world_px: [f32; 2], shapes: &[VectorShape2d]) -> Vec<Shape
     }
     let mut hits = Vec::new();
     for (seq, shape) in shapes.iter().enumerate() {
-        let dist = shape.signed_distance_px(world_px);
-        let half_stroke = if shape.stroke_width_px.is_finite() {
-            shape.stroke_width_px.max(0.0) * 0.5
-        } else {
-            0.0
-        };
-        if !dist.is_finite() || dist > half_stroke {
+        if !shape.contains_point(world_px) {
             continue;
         }
+        let dist = shape.signed_distance_px(world_px);
         let Ok(shape_index) = u32::try_from(seq) else {
             break;
         };

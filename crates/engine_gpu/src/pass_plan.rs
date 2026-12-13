@@ -92,6 +92,12 @@ impl Default for DeclaredPass {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PassValidationError {
+    /// Empty or whitespace-only target or pass declaration name.
+    #[error("declared {kind} name must not be empty or whitespace")]
+    EmptyName {
+        /// Either `"target"` or `"pass"`.
+        kind: &'static str,
+    },
     /// Duplicate target declaration name.
     #[error("duplicate declared target `{name}`")]
     DuplicateTarget {
@@ -237,6 +243,9 @@ impl PassPlan {
     pub fn resolve(&self, caps: &GpuCapabilities) -> Result<ResolvedPassPlan, PassValidationError> {
         let mut target_external: BTreeMap<&str, bool> = BTreeMap::new();
         for target in &self.targets {
+            if target.name.trim().is_empty() {
+                return Err(PassValidationError::EmptyName { kind: "target" });
+            }
             if target_external
                 .insert(target.name.as_str(), target.external)
                 .is_some()
@@ -249,6 +258,9 @@ impl PassPlan {
 
         let mut pass_index: BTreeMap<&str, usize> = BTreeMap::new();
         for (idx, pass) in self.passes.iter().enumerate() {
+            if pass.name.trim().is_empty() {
+                return Err(PassValidationError::EmptyName { kind: "pass" });
+            }
             if pass_index.insert(pass.name.as_str(), idx).is_some() {
                 return Err(PassValidationError::DuplicatePass {
                     name: pass.name.clone(),
