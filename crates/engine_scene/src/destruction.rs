@@ -435,15 +435,18 @@ fn check_full(
     if !data_ok {
         return (report, None);
     }
-    // A structure that cannot stand in a world for want of shapes is still analysed (and can
-    // be previewed), but every stand of it is refused with this, in Play and export alike.
-    // Judged last, as the side views judge it after this check: a structure refused for
-    // anything else is refused for that alone.
+    // A structure the side view cannot stand is still analysed (and can be previewed), but
+    // every stand of it is refused with this, in Play and export alike. Judged after the
+    // checks above, as `SideView2d::build` judges it after `check`: a structure refused for
+    // anything else is refused for that alone. Then in the view's order: gravity not along
+    // -y, then a structural piece with no shape. The gravity rule is 2D-only (a 3D view
+    // stands any gravity); it applies here because a scene destructible is stood by the 2D
+    // side view and nothing else: Studio's Play, MCP's `debug_session` and the exported game.
     let refused = report
         .findings
         .iter()
         .any(|f| f.severity == Severity::Error);
-    if !refused && let Some(i) = def.shapeless() {
+    if !refused && let Some(i) = def.not_side_view().or_else(|| def.shapeless()) {
         report.findings.push(Finding {
             severity: Severity::Error,
             code: i.code,

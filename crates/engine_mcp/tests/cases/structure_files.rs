@@ -1101,3 +1101,176 @@ fn recooking_a_shapeless_structure_clears_both_hosts() {
     assert_eq!(export_error(&mut c), None);
     assert_eq!(play_log(&root), Vec::<String>::new());
 }
+
+/// `structure` (a cooked structure's text) with its gravity set to `g`.
+fn regrav(structure: &str, g: Value) -> String {
+    let mut v: Value = serde_json::from_str(structure).unwrap();
+    v["gravity"] = g;
+    v.to_string()
+}
+
+/// The finding for a structure whose gravity `got` is not along -y, in the side view's words.
+fn not_side_view(got: &str) -> Value {
+    json!({
+        "code": "destruction.not_side_view",
+        "path": format!("{WALL}#gravity"),
+        "expected": "gravity along -y, as recipes cook it",
+        "got": got,
+        "hint": "A side view stands structures cooked with y up.",
+    })
+}
+
+/// A structure the check accepts whose gravity is not along -y does not stand in the 2D side
+/// view, so Play skips it. Both hosts report it alike, the destruction tool reports the same
+/// finding, export refuses with it, and Play logs it: the dollhouse tilted, upside down, cooked
+/// z-down, and z-down as a cover.
+#[test]
+fn a_structure_cooked_with_another_gravity_is_reported_alike() {
+    let cases = [
+        (
+            "tilted",
+            json!([0.0, -9.81, 0.5]),
+            "structural",
+            "[0.0, -9.81, 0.5]",
+        ),
+        (
+            "upside down",
+            json!([0.0, 9.81, 0.0]),
+            "structural",
+            "[0.0, 9.81, 0.0]",
+        ),
+        (
+            "z down",
+            json!([0.0, 0.0, -9.81]),
+            "structural",
+            "[0.0, 0.0, -9.81]",
+        ),
+        (
+            "a cover",
+            json!([0.0, 0.0, -9.81]),
+            "cover",
+            "[0.0, 0.0, -9.81]",
+        ),
+    ];
+    for (what, g, preset, got) in cases {
+        let (_p, root) = fixture(Some(&regrav(HOUSE, g)));
+        edit_json(&root, MAIN, |m| {
+            m["entities"]["4"]["components"][DESTRUCTIBLE]["preset"] = json!(preset);
+        });
+        let mut c = open(&root, true);
+        let finding = tool_finding(&mut c, 4);
+        assert_eq!(finding, not_side_view(got), "{what}");
+        assert_eq!(mcp_problems(&mut c), [problem(4, WALL, &finding)], "{what}");
+        assert_eq!(export_error(&mut c), Some(refusal(4, &finding)), "{what}");
+        let real = super::file_caps::export_for_real(&mut c);
+        assert_eq!(
+            real,
+            Some(refusal(4, &finding)),
+            "{what}: the real export refuses alike"
+        );
+        assert_eq!(
+            studio_problems(&studio(&root)),
+            [problem(4, WALL, &finding)],
+            "{what}"
+        );
+        // Play still starts, and still does not stand it, saying why in the same words.
+        let said = format!(
+            "Destructible 4 does not stand in Play: destruction.not_side_view at {WALL}#gravity (expected gravity along -y, as recipes cook it, got {got}). A side view stands structures cooked with y up."
+        );
+        assert_eq!(play_log(&root), [said], "{what}");
+    }
+}
+
+/// The side view judges gravity before shapes: four pillars cooked z-down, as a cover (so no
+/// load check judges them first), are reported for their gravity, once, as Play says.
+#[test]
+fn gravity_is_judged_before_shapes_as_the_side_view_judges_it() {
+    let (_p, root) = fixture(Some(&regrav(FOUR, json!([0.0, 0.0, -9.81]))));
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["4"]["components"][DESTRUCTIBLE]["preset"] = json!("cover");
+    });
+    let mut c = open(&root, true);
+    let finding = not_side_view("[0.0, 0.0, -9.81]");
+    assert_eq!(tool_finding(&mut c, 4), finding);
+    assert_eq!(mcp_problems(&mut c), [problem(4, WALL, &finding)]);
+    assert_eq!(
+        studio_problems(&studio(&root)),
+        [problem(4, WALL, &finding)]
+    );
+    assert_eq!(export_error(&mut c), Some(refusal(4, &finding)));
+    let log = play_log(&root);
+    assert_eq!(log.len(), 1);
+    assert!(log[0].contains("destruction.not_side_view at "), "{log:?}");
+}
+
+/// Gravity along -y stands at any strength, and -0.0 is 0.0: clean, exported and stood as
+/// before. Zero gravity keeps its own finding from the data checks, once.
+#[test]
+fn gravity_along_minus_y_stands_at_any_strength() {
+    for g in [
+        json!([0.0, -9.81, 0.0]),
+        json!([0.0, -1.62, 0.0]),
+        json!([-0.0, -9.81, -0.0]),
+    ] {
+        let (_p, root) = fixture(Some(&regrav(HOUSE, g.clone())));
+        let mut c = open(&root, true);
+        assert_eq!(mcp_problems(&mut c), Vec::<Value>::new(), "{g}");
+        assert_eq!(export_error(&mut c), None, "{g}");
+        assert_eq!(studio_problems(&studio(&root)), Vec::<Value>::new(), "{g}");
+        assert_eq!(play_log(&root), Vec::<String>::new(), "{g}");
+    }
+    let (_p, root) = fixture(Some(&regrav(HOUSE, json!([0.0, 0.0, 0.0]))));
+    let mut c = open(&root, true);
+    let problems = mcp_problems(&mut c);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0]["finding"]["code"], "destruction.bad_gravity");
+}
+
+/// A prefab's structure cooked z-down is reported on its instance (#12) alike and refused by
+/// export, and an instance override naming a structure that stands is clean.
+#[test]
+fn a_prefab_structure_with_another_gravity_is_reported_on_its_instance() {
+    let (_p, root) = fixture(Some(HOUSE));
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["4"]["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove(DESTRUCTIBLE);
+    });
+    let kit = "structures/kit.structure.json";
+    std::fs::write(root.join(kit), regrav(HOUSE, json!([0.0, 0.0, -9.81]))).unwrap();
+    edit_json(&root, KIT, |k| {
+        k["components"][DESTRUCTIBLE] = cooked(kit);
+    });
+    let mut c = open(&root, true);
+    let finding = tool_finding(&mut c, 12);
+    assert_eq!(finding["code"], "destruction.not_side_view");
+    assert_eq!(finding["path"], format!("{kit}#gravity"));
+    let want = [problem(12, kit, &finding)];
+    assert_eq!(mcp_problems(&mut c), want);
+    assert_eq!(export_error(&mut c), Some(refusal(12, &finding)));
+    assert_eq!(studio_problems(&studio(&root)), want);
+    drop(c);
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["12"]["components"][DESTRUCTIBLE] = cooked(WALL);
+    });
+    let mut c = open(&root, true);
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(studio_problems(&studio(&root)), Vec::<Value>::new());
+}
+
+/// Recooking with y up clears both hosts, export accepts it, and Play stands it.
+#[test]
+fn recooking_with_y_up_clears_both_hosts() {
+    let (_p, root) = fixture(Some(&regrav(HOUSE, json!([0.0, 0.0, -9.81]))));
+    let mut c = open(&root, true);
+    let mut s = studio(&root);
+    assert_eq!(mcp_problems(&mut c).len(), 1);
+    assert_eq!(studio_problems(&s).len(), 1);
+    std::fs::write(root.join(WALL), HOUSE).unwrap();
+    s.refresh_validation();
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    assert_eq!(export_error(&mut c), None);
+    assert_eq!(play_log(&root), Vec::<String>::new());
+}

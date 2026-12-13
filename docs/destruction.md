@@ -228,7 +228,9 @@ The counts were taken on Vulkan llvmpipe (Mesa 26.2.4, LLVM 22.1.2). The game re
   - `destruction.not_cooked`, a warning;
   - `destruction.structure_path`, `destruction.structure_missing`, `destruction.structure_too_large`, `destruction.structure_invalid`, `destruction.no_project` and `destruction.component_invalid`;
   - every `StructureDef` issue code (`destruction.no_anchor`, `destruction.overloaded_at_rest`, and so on);
-  - `destruction.shapeless_piece` (`<file>#pieces[i].shape`), last and only when nothing else is wrong: a structural piece with no shape (`StructureDef::shapeless`), which neither side view, 2D or 3D, can stand. Anchors need none. The structure is still analysed and can be previewed, but Play does not stand it, validation reports it (`scene.structure_unusable`) and export refuses it, all with this finding.
+  - the side view's own refusals, judged last and only when nothing else is wrong, in the order `SideView2d::build` judges them. Each structure gets at most one. The structure is still analysed and can be previewed, but Play does not stand it, validation reports it (`scene.structure_unusable`) and export refuses it, all with this finding:
+    - `destruction.not_side_view` (`<file>#gravity`): gravity not along -y (`StructureDef::not_side_view`, built only with `engine_destruction`'s `side-view-2d` feature). This judgement is 2D-only, since a 3D view stands any gravity. It applies to a scene destructible because the 2D side view is what stands one: Studio's Play, MCP's `debug_session` and the exported game. Gravity along -y at any strength stands, and zero or non-finite gravity is the data checks' `destruction.bad_gravity`;
+    - `destruction.shapeless_piece` (`<file>#pieces[i].shape`): a structural piece with no shape (`StructureDef::shapeless`), which neither side view, 2D or 3D, can stand. Anchors need none.
 - **Preview:** `engine_scene::destruction::preview` applies up to 64 hits to a sandbox copy at ticks 1, 2, and so on, then analyses within the preset's budget. It returns the journal, bonds broken, pieces loose and the analysis afterwards. It never changes the scene. MCP `destruction` with `operation: "preview"` and Studio's **Test hit** call it.
 - **MCP:** one read-tier `destruction` tool, keeping tools/list inside its 32 KiB budget, with `operation`:
   - `validate` returns `{ ok, destructibles, errors, warnings, findings }`;
@@ -263,7 +265,7 @@ The counts were taken on Vulkan llvmpipe (Mesa 26.2.4, LLVM 22.1.2). The game re
 
 ## Side view on the 2D solver (2D A, in progress)
 
-`engine_destruction_2d` is a separate optional crate, so `engine_destruction` keeps no solver dependency. It stands a structure in a `DynamicsWorld` (`SideView2d::build`). Structure metres run `y` up from `origin_px`, while pixels run `y` down, at the world's pixels per metre.
+`engine_destruction_2d` is a separate optional crate, so `engine_destruction` keeps no solver dependency. It stands a structure in a `DynamicsWorld` (`SideView2d::build`). Structure metres run `y` up from `origin_px`, while pixels run `y` down, at the world's pixels per metre. A structure whose gravity is not along -y is refused (`destruction.not_side_view`, from `StructureDef::not_side_view`), and the scene check reports that before Play.
 - **Intact pieces:** each is a fixed body, `destruct-{structure}-p{piece}`.
 - **Loose islands:** each `Detached` island swaps its fixed bodies for one dynamic compound body at its centre of mass, `destruct-{structure}-c{lowest piece}`, with every piece's mass. A section falls as one body, not fifty.
 - **The cap:** at most the preset's 2D active-body cap fall at once. Islands over the cap wait in journal order and keep their fixed bodies, so nothing vanishes under a player. A cap of zero takes loose pieces out of collision.
@@ -418,6 +420,7 @@ Studio's **File → Export game…** and MCP's `scene_export` call the same `pre
     - uncooked (`destruction.not_cooked`, the component's defaults);
     - a recipe that does not cook;
     - overloaded at rest (`destruction.overloaded_at_rest`);
+    - gravity not along -y (`destruction.not_side_view`), which the 2D side view cannot stand;
     - a structural piece with no shape (`destruction.shapeless_piece`), which no side view can stand;
     - recipe and file both set (`destruction.source_conflict`);
     - no `engine.transform`;
