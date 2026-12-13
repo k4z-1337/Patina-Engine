@@ -844,8 +844,12 @@ fn a_destructible_with_nowhere_to_stand_is_reported_alike_whatever_its_structure
         assert_eq!(mcp_problems(&mut c), [unplaced(20)], "{value}");
         assert_eq!(export_error(&mut c), Some(no_place(20)), "{value}");
         assert_eq!(studio_problems(&studio(&root)), [unplaced(20)], "{value}");
-        // Play does not stand it, and says nothing, as before.
-        assert_eq!(played(&root, 20), (false, Vec::new()), "{value}");
+        // Play does not stand it, and lists it once, with validation's code (hub #2746).
+        assert_eq!(
+            played(&root, 20),
+            (false, vec![play_no_place(20)]),
+            "{value}"
+        );
     }
 }
 
@@ -2227,7 +2231,7 @@ fn debugged(root: &Path) -> Value {
 /// whatever its structure, which is not judged, so not `ok` and nothing to preview (settings
 /// that do not read are reported after it, as validation reports them beside it). They said `ok` for a
 /// good recipe or file, and reported only the structure otherwise (hub #2743). Play and
-/// `debug_session` stand none of them and say nothing, as before. Placed, each keeps its
+/// `debug_session` stand none of them and list each once (hub #2746). Placed, each keeps its
 /// established result, and a recipe placed out of the side view's range is still that refusal.
 #[test]
 fn the_destruction_tool_judges_a_destructible_with_nowhere_to_stand_as_validation_and_export_do() {
@@ -2241,7 +2245,7 @@ fn the_destruction_tool_judges_a_destructible_with_nowhere_to_stand_as_validatio
     };
     let clean = json!({"validate": [true, 0, 0, []], "report": true, "preview": [[], true],
         "problems": [], "export refuses": false});
-    let none = json!({"stood": 0, "skipped": []});
+    let none = json!({"stood": 0, "skipped": [NO_TRANSFORM]});
     let skipped = |code: &str| json!({"stood": 0, "skipped": [code]});
     let unreadable = json!({"structure": "", "wat": 1});
     // Settings that do not read: validation reports the registry's problem beside the missing
@@ -2376,8 +2380,11 @@ fn the_destruction_tool_judges_a_destructible_with_nowhere_to_stand_as_validatio
         if placed || what.starts_with("unreadable") {
             continue;
         }
-        let (stood, log) = played(&root, 20);
-        assert!(!stood && log.is_empty(), "{what}: {log:?}");
+        assert_eq!(
+            played(&root, 20),
+            (false, vec![play_no_place(20)]),
+            "{what}"
+        );
     }
 }
 
@@ -2419,4 +2426,181 @@ fn giving_it_a_transform_clears_the_tool_and_undo_restores_it() {
     assert_eq!(tool(&mut c), refused);
     c.call("redo", json!({"expected_revision":"2"}), true);
     assert_eq!(tool(&mut c), (json!(true), Vec::<String>::new()));
+}
+
+/// What Studio's Play logs for destructible `id` with nowhere to stand, word for word.
+fn play_no_place(id: u64) -> String {
+    format!(
+        "Destructible {id} does not stand in Play: {NO_TRANSFORM} at scene/entities/{id}/components/engine.transform (expected an engine.transform, got none). Give it a position."
+    )
+}
+
+/// MCP's `debug_session` (with `--execute`) on the map at `root`, started, as each destructible
+/// it skipped (entity, code, path, message, hint) and how many structures stand.
+fn skipped_in_debug(c: &mut super::Client) -> (Vec<Value>, usize) {
+    c.call("debug_session", json!({"op":"start","hz":60}), true);
+    let d = c.call("debug_session", json!({"op":"inspect"}), true)["destruction"].clone();
+    c.call("debug_session", json!({"op":"stop"}), true);
+    (
+        d["skipped"].as_array().unwrap().clone(),
+        d["structures"].as_array().unwrap().len(),
+    )
+}
+
+fn execute(root: &Path) -> (super::Client, tempfile::TempDir) {
+    let data = tempfile::tempdir().unwrap();
+    let mut cmd = super::command(root, MAIN, true);
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data.path());
+    (super::Client::launch(cmd), data)
+}
+
+/// Studio's Play and MCP's `debug_session` list a destructible with nowhere to stand once, as
+/// `scene.destructible_no_transform`, the code validation refuses it with, with the finding the
+/// tool and the inspector give, and do not stand it or judge its structure: it vanished from both silently
+/// (hub #2746). Beside a placed one, the placed one stands and only the unplaced one is listed.
+/// Placed, each keeps its established result.
+#[test]
+fn play_and_debug_session_list_a_destructible_with_nowhere_to_stand_once() {
+    let r = || Some(recipe([2, 1, 1]));
+    let tool_finding_20 = |root: &Path| {
+        let mut c = open(root, true);
+        let v = c.call(
+            "destruction",
+            json!({"operation":"validate","entity":"20"}),
+            true,
+        );
+        let f = &v["findings"][0];
+        json!({"entity": "20", "code": f["code"], "path": f["path"],
+            "message": format!("expected {}, got {}", str(&f["expected"]), str(&f["got"])),
+            "hint": f["hint"]})
+    };
+    // Unplaced, whatever its structure: listed once, standing nothing.
+    for value in [both("", r()), cooked(WALL), cooked(""), both(WALL, r())] {
+        let (_p, root) = lone(Some(HOUSE), json!({DESTRUCTIBLE: value.clone()}));
+        let want = tool_finding_20(&root);
+        assert_eq!(want["code"], NO_TRANSFORM, "{value}");
+        let (mut c, _d) = execute(&root);
+        assert_eq!(skipped_in_debug(&mut c), (vec![want], 0), "{value}");
+        drop(c);
+        assert_eq!(
+            played(&root, 20),
+            (false, vec![play_no_place(20)]),
+            "{value}"
+        );
+    }
+    // Beside the item 77 wall (#4, placed, from a file that stands): #4 stands, #20 is listed.
+    let (_p, root) = fixture(Some(HOUSE));
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["20"] = json!({"id": 20, "components": {DESTRUCTIBLE: both("", r())}});
+        m["next_entity_id"] = json!(21);
+    });
+    let want = tool_finding_20(&root);
+    let (mut c, _d) = execute(&root);
+    assert_eq!(skipped_in_debug(&mut c), (vec![want], 1));
+    drop(c);
+    assert_eq!(played(&root, 4), (true, vec![play_no_place(20)]));
+    // Settings that do not read keep their refusal: neither starts.
+    let (_p, root) = lone(
+        Some(HOUSE),
+        json!({DESTRUCTIBLE: {"structure": "", "wat": 1}}),
+    );
+    assert_eq!(debugged(&root), json!({"refused": "debug_session_error"}));
+    assert!(studio(&root).start_play().is_err());
+    // Placed neighbours keep theirs: a recipe stands, unlisted; uncooked and out of range are
+    // listed with their own codes, once.
+    for (x, value, stood, code) in [
+        (0.0, both("", r()), 1, None),
+        (0.0, cooked(""), 0, Some("destruction.not_cooked")),
+        (
+            1000000.0,
+            both("", r()),
+            0,
+            Some("destruction.out_of_range_2d"),
+        ),
+    ] {
+        let (_p, root) = lone(
+            Some(HOUSE),
+            json!({DESTRUCTIBLE: value, "engine.transform": {"xy": [x, 0.0]}}),
+        );
+        let want = json!({"stood": stood, "skipped": code.map_or_else(Vec::new, |c| vec![c])});
+        assert_eq!(debugged(&root), want, "{code:?}");
+        let (played_it, log) = played(&root, 20);
+        assert_eq!(
+            (played_it, log.len()),
+            (stood == 1, usize::from(code.is_some()))
+        );
+        assert!(log.iter().all(|l| !l.contains(NO_TRANSFORM)), "{log:?}");
+    }
+}
+
+/// Giving an unplaced destructible a transform stands it in `debug_session` and Studio's Play,
+/// unlisted; Undo takes the place away and it is listed again.
+#[test]
+fn giving_it_a_transform_stands_it_in_play_and_debug_session_and_undo_lists_it_again() {
+    let (_p, root) = lone(
+        Some(HOUSE),
+        json!({DESTRUCTIBLE: both("", Some(recipe([2, 1, 1])))}),
+    );
+    let (mut c, _d) = execute(&root);
+    let codes = |(skipped, stood): (Vec<Value>, usize)| {
+        let codes: Vec<String> = skipped.iter().map(|k| str(&k["code"]).to_owned()).collect();
+        (codes, stood)
+    };
+    assert_eq!(
+        codes(skipped_in_debug(&mut c)),
+        (vec![NO_TRANSFORM.to_owned()], 0)
+    );
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Place it","dry_run":false,"edits":[{
+            "op":"component.set","entity":"20","component":"engine.transform",
+            "field":"xy","value":[0.0, 0.0]}]}),
+        true,
+    );
+    assert_eq!(codes(skipped_in_debug(&mut c)), (Vec::new(), 1));
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    assert_eq!(
+        codes(skipped_in_debug(&mut c)),
+        (vec![NO_TRANSFORM.to_owned()], 0)
+    );
+    drop(c);
+    // Studio: the same edits on its own copy.
+    let mut s = studio(&root);
+    let play = |s: &mut StudioState| {
+        s.start_play().unwrap();
+        let stood = s
+            .pie
+            .as_ref()
+            .and_then(|p| {
+                p.session
+                    .app
+                    .resources
+                    .get::<engine_destruction_2d::runtime::Destruction2d>()
+            })
+            .is_some_and(|d| d.view(engine_destruction::StructureId(20)).is_some());
+        let listed = s
+            .console
+            .iter()
+            .filter(|e| e.text == play_no_place(20))
+            .count();
+        s.stop_play();
+        (stood, listed)
+    };
+    assert_eq!(play(&mut s), (false, 1));
+    s.set_entity_property(
+        SceneEntityId(20),
+        "engine.transform",
+        "xy",
+        json!([0.0, 0.0]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        play(&mut s),
+        (true, 1),
+        "the earlier line stays in the console"
+    );
+    s.undo().unwrap();
+    assert_eq!(play(&mut s), (false, 2));
 }

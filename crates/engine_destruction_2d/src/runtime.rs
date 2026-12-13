@@ -14,7 +14,9 @@ use engine_destruction::{
 };
 use engine_ecs::physics2d::{Aabb2d, Collider2d, CollisionKind, CollisionWorld2d};
 use engine_physics_rapier2d::DynamicsWorld;
-use engine_scene::destruction::{Destructible, Finding, Placement2d, StructureFiles, cooked_from};
+use engine_scene::destruction::{
+    Destructible, Finding, Placement2d, StructureFiles, cooked_from, no_place,
+};
 use glam::Vec2;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -98,7 +100,9 @@ pub struct PendingBlast {
 impl Destruction2d {
     /// Stand every destructible in `world` in `sim`, at its transform. `ids` maps ECS
     /// entities to their stable scene IDs, which become structure IDs. Destructibles that
-    /// cannot be stood are listed in [`Self::skipped`] instead of failing the session.
+    /// cannot be stood are listed in [`Self::skipped`] instead of failing the session, in scene
+    /// ID order, one with no transform as `scene.destructible_no_transform`
+    /// ([`engine_scene::destruction::no_place`]).
     pub fn build(
         world: &World,
         ids: &BTreeMap<u64, Entity>,
@@ -134,7 +138,11 @@ impl Destruction2d {
             let Ok(d) = world.get::<&Destructible>(e) else {
                 continue;
             };
+            // No transform, nowhere to stand: listed with the finding the inspector and the
+            // `destruction` tool give (the code validation refuses it with), and its structure
+            // is not judged, as validation and export do not judge it.
             let Ok(t) = world.get::<&Transform>(e) else {
+                out.skip_findings(id, &[no_place(id)]);
                 continue;
             };
             let origin = [t.position.x, t.position.y];

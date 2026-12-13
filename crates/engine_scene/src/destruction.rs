@@ -429,9 +429,12 @@ fn not_cooked(id: u64) -> Finding {
 }
 
 /// Destructible `id` has no `engine.transform`, so it has nowhere to stand
-/// ([`destructible_has_place`]): Play does not stand it, and validation and export refuse it
-/// with [`DESTRUCTIBLE_NO_TRANSFORM`] before anything else about it, as this does.
-fn no_place(id: u64) -> Finding {
+/// ([`destructible_has_place`]): validation and export refuse it with
+/// [`DESTRUCTIBLE_NO_TRANSFORM`] before anything else about it, as Studio's inspector and the
+/// `destruction` tool do with this finding, and Studio's Play, MCP's `debug_session` and the
+/// game's runtime list it with this finding among the destructibles they skip.
+#[must_use]
+pub fn no_place(id: u64) -> Finding {
     Finding {
         severity: Severity::Error,
         code: DESTRUCTIBLE_NO_TRANSFORM,

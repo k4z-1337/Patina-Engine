@@ -82,6 +82,60 @@ fn run(ticks: u32) -> (Destruction2d, DynamicsWorld, Vec<JournalEvent>) {
     )
 }
 
+/// A destructible with no transform has nowhere to stand: the runtime (Studio's Play, MCP's
+/// `debug_session` and the game) lists it once, with the finding the inspector and the
+/// `destruction` tool give (validation's code, `scene.destructible_no_transform`), adds
+/// no body for it and does not judge its structure, here a good wall and an uncooked one alike.
+/// It skipped them without a word (hub #2746). The placed wall beside them still stands.
+#[test]
+fn a_destructible_with_no_transform_is_listed_once_and_stands_nothing() {
+    let (mut world, mut ids, mut sim) = scene();
+    ids.insert(7, world.spawn((wall(),)));
+    let mut uncooked = wall();
+    uncooked.recipe = None;
+    ids.insert(8, world.spawn((uncooked,)));
+    let d = Destruction2d::build(&world, &ids, &mut sim, None);
+    // 210 bricks plus the ground, as without them.
+    assert_eq!(sim.ids().count(), 211);
+    assert!(d.view(StructureId(5)).is_some());
+    assert!(d.view(StructureId(7)).is_none());
+    let listed: Vec<_> = d
+        .skipped()
+        .iter()
+        .map(|k| {
+            (
+                k.entity,
+                k.code,
+                k.path.as_str(),
+                k.message.as_str(),
+                k.hint.as_str(),
+            )
+        })
+        .collect();
+    let unplaced = |id| {
+        (
+            id,
+            engine_scene::preview::DESTRUCTIBLE_NO_TRANSFORM,
+            if id == 7 {
+                "scene/entities/7/components/engine.transform"
+            } else {
+                "scene/entities/8/components/engine.transform"
+            },
+            "expected an engine.transform, got none",
+            "Give it a position.",
+        )
+    };
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert_eq!((listed[0].0, listed[0].1), (6, "destruction.not_cooked"));
+    assert_eq!(listed[1..], [unplaced(7), unplaced(8)]);
+    // The same finding the inspector and the `destruction` tool give.
+    let f = engine_scene::destruction::no_place(7);
+    assert_eq!(
+        (f.code, f.path.as_str(), f.hint.as_str()),
+        (listed[1].1, listed[1].2, listed[1].4)
+    );
+}
+
 #[test]
 fn scene_destructibles_stand_and_unusable_ones_are_listed_not_fatal() {
     let (world, ids, mut sim) = scene();
