@@ -3918,6 +3918,152 @@ fn a_project_opened_second_keeps_no_close_prompt_for_an_unsaved_tab() {
     );
 }
 
+/// Opening a different project leaves no request to focus the Files filter box pending, exactly
+/// as a fresh session opening it does. Find Project File (Ctrl+Shift+F, or the rail's Search)
+/// asks the filter box for keyboard focus the next time the Files panel draws; when the panel
+/// does not draw in between (Project Files collapsed in the Advanced layout), Studio used to
+/// keep the request through a project open, so the new project's filter box took focus when
+/// next shown, where a fresh session's does not (the panel's own focus is checked in
+/// `engine_editor`'s `files_ui` tests). Now, after either kind of second project, the request
+/// and item 133's filter state equal a fresh open's, as does the rest of the open; MCP's
+/// `project_files` and problems for the sample-assets project are as before. The result does
+/// not depend on reading the previous project (unreadable for that open), and none of its
+/// bytes change.
+/// The neighbours keep their results: the request stays pending within one project until the
+/// panel draws; an open refused for unsaved edits, or one that fails to load a map, keeps it
+/// with the project it was made in; reopening the current project keeps it; opening a scene of
+/// another project ends as a fresh session opening it, with none. Unix only: the unreadable
+/// previous project.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_second_keeps_no_filter_focus_request() {
+    use super::meadowbrook::meadowbrook_copy;
+    use super::rename_prefab_references::HELD;
+    use engine_editor::CommandAction;
+    use std::os::unix::fs::PermissionsExt;
+    let second = |kind: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        if kind == "its own" {
+            std::fs::write(
+                b.join("patina.project.json"),
+                json!({"name": "Own", "include_sample_assets": false}).to_string(),
+            )
+            .unwrap();
+        }
+        (q, b)
+    };
+    let focus = |s: &StudioState| (s.files.request_filter_focus, filter_state(s));
+
+    for second_kind in ["sample assets", "its own"] {
+        let case = format!("Find Project File, then a project of {second_kind}");
+        let (_qa, a) = with_prefabs();
+        let (_qb, b) = second(second_kind);
+        let mut f = StudioState::new_with_sample();
+        let expected = after_open(&mut f, &b).unwrap();
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        s.execute_command_action(CommandAction::FindProjectFile);
+        assert!(s.files.request_filter_focus, "{case}: requested");
+        let a_files = files(&a);
+        struct Readable<'a>(&'a Path);
+        impl Drop for Readable<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let guard = Readable(&a);
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&a).is_err();
+        let end = after_open(&mut s, &b);
+        drop(guard);
+        eprintln!("{case}: the first project unreadable for the open: {unreadable}");
+        assert_eq!(end.unwrap(), expected, "{case}: as a fresh open");
+        assert!(!s.files.request_filter_focus, "{case}: no focus request");
+        assert_eq!(
+            focus(&s),
+            focus(&f),
+            "{case}: the request and filter as a fresh open's"
+        );
+        assert_eq!(
+            files(&a),
+            a_files,
+            "{case}: nothing of the first project changed"
+        );
+        if second_kind == "sample assets" {
+            let mut c = open(&b, false);
+            assert_eq!(
+                mcp_listed(&mut c, GUIDE),
+                Some(false),
+                "{case}: the guide is there"
+            );
+            assert_eq!(
+                mcp_listed(&mut c, HELD),
+                None,
+                "{case}: MCP lists no held kit"
+            );
+            assert_eq!(
+                studio_problems(&s),
+                mcp_problems(&mut c),
+                "{case}: as MCP's"
+            );
+        }
+    }
+
+    // The neighbours keep their results.
+    // Within one project the request stays pending until the panel draws.
+    let (_qa, a) = with_prefabs();
+    let (_qb, b) = second("sample assets");
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    s.execute_command_action(CommandAction::FindProjectFile);
+    s.open_project_file(GUIDE);
+    assert!(s.files.request_filter_focus, "within one project");
+    // An open refused for unsaved edits keeps it, with the project it was made in.
+    s.set_entity_property(
+        SceneEntityId(2),
+        "engine.name",
+        "value",
+        json!("Edited"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        s.open_project_directory(&b).is_err(),
+        "refused for unsaved edits"
+    );
+    assert!(s.files.request_filter_focus, "refused for unsaved edits");
+    assert_eq!(
+        s.files.project_root.as_deref(),
+        Some(a.as_path()),
+        "still the first"
+    );
+    s.undo().unwrap();
+    assert!(!s.has_any_unsaved_changes(), "the edit undone");
+    // An open that fails to load a map keeps it too.
+    let empty = tempfile::tempdir().unwrap();
+    let failed = s
+        .open_project_directory(empty.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !failed.contains("Save or discard"),
+        "a load failure, not the refusal: {failed}"
+    );
+    assert!(s.files.request_filter_focus, "no map to open");
+    // Reopening the current project keeps it.
+    s.open_project_directory(&a).unwrap();
+    assert!(
+        s.files.request_filter_focus,
+        "reopening the current project"
+    );
+    // Opening a scene of another project ends as a fresh session opening it, with none.
+    s.open_scene_from(&b.join(MAIN)).unwrap();
+    let mut f = StudioState::new_with_sample();
+    f.open_scene_from(&b.join(MAIN)).unwrap();
+    assert_eq!(focus(&s), focus(&f), "a scene of another project");
+}
+
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
 /// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
 /// script, selection and every held script (text and dirty state) unchanged, and the split left

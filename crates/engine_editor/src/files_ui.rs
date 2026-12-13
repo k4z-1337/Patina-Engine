@@ -1451,3 +1451,81 @@ pub fn draw_asset_preview_tab_canvas(
                 });
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy of the bundled Meadowbrook starter project.
+    fn meadowbrook() -> tempfile::TempDir {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        let project = tempfile::tempdir().unwrap();
+        copy(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tools/distribution/templates/Meadowbrook"),
+            project.path(),
+        );
+        project
+    }
+
+    /// Draws the Files panel once, as Studio does each frame while it shows, and returns the
+    /// widget holding keyboard focus afterwards.
+    fn draw_files(ctx: &egui::Context, studio: &mut StudioState) -> Option<Id> {
+        let ui_state = StudioUiInteraction::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let c = ui.ctx().clone();
+            draw_files_panel_contents(ui, &c, studio, &ui_state);
+        });
+        out.textures_delta.clear();
+        ctx.memory(|m| m.focused())
+    }
+
+    /// Opening a different project leaves the Files filter box without keyboard focus when the
+    /// panel next shows, as in a fresh session opening it, even after Find Project File asked
+    /// for it in the previous project while the panel was not drawn (Project Files collapsed in
+    /// the Advanced layout). It used to take focus there. Within one project, Find Project File
+    /// still focuses the filter box the next time the panel draws, and the request is used up.
+    #[test]
+    fn the_filter_box_takes_no_focus_in_a_project_opened_after_find_project_file() {
+        let filter = Id::unique("patina_files_filter_input");
+        let (a, b) = (meadowbrook(), meadowbrook());
+        let fresh_ctx = egui::Context::default();
+        let mut fresh = StudioState::new_with_sample();
+        fresh.open_project_directory(b.path()).unwrap();
+        let fresh_focus = draw_files(&fresh_ctx, &mut fresh);
+        assert_ne!(fresh_focus, Some(filter), "a fresh open");
+
+        let ctx = egui::Context::default();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(a.path()).unwrap();
+        studio.execute_command_action(crate::CommandAction::FindProjectFile);
+        // The panel does not draw before the next project opens.
+        studio.open_project_directory(b.path()).unwrap();
+        assert_eq!(
+            draw_files(&ctx, &mut studio),
+            fresh_focus,
+            "as a fresh open"
+        );
+        assert!(!studio.files.request_filter_focus, "nothing left to use up");
+
+        // Within one project the request focuses the filter box when the panel draws.
+        studio.execute_command_action(crate::CommandAction::FindProjectFile);
+        assert_eq!(
+            draw_files(&ctx, &mut studio),
+            Some(filter),
+            "within one project"
+        );
+        assert!(!studio.files.request_filter_focus, "used up");
+    }
+}
