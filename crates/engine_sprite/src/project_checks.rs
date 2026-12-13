@@ -140,14 +140,16 @@ impl ImportChecks {
 
     /// The first error the check Studio's Play, MCP's `debug_session` and export stand
     /// destructible `id` with ([`engine_scene::destruction::cooked`]) finds in it, with settings
-    /// `d`. Kept until the structure file or its folder changes, or the settings do.
+    /// `d`, placed at `place`. Kept until the structure file or its folder changes, or the
+    /// settings or placement do.
     #[cfg(feature = "destruction")]
     pub fn structure(
         &mut self,
         id: u64,
         d: &engine_scene::destruction::Destructible,
+        place: Option<engine_scene::destruction::Placement2d>,
     ) -> Option<ProblemFinding> {
-        let key = format!("{id}\0{}", serde_json::to_string(d).ok()?);
+        let key = format!("{id}\0{}\0{place:?}", serde_json::to_string(d).ok()?);
         let root = self.root.clone();
         cached(&mut self.structures, key, || {
             // An uncooked destructible's result turns on its settings alone.
@@ -159,7 +161,7 @@ impl ImportChecks {
                 }
                 watch.insert(0, file);
             }
-            let finding = engine_scene::destruction::cooked(Some(&root), id, d)
+            let finding = engine_scene::destruction::cooked(Some(&root), id, d, place)
                 .err()
                 .and_then(|f| f.into_iter().next())
                 .map(|f| ProblemFinding {
@@ -550,7 +552,10 @@ fn missing_files(
 /// confined to the project and bounded by its cap, from its metadata first, so an oversized
 /// file is not read, and every error it can give is about the file. An uncooked destructible
 /// has no file to read. The problem carries the first error, as export reports it. Settings
-/// that do not read and a recipe alone are left to the component's own checks.
+/// that do not read are left to the component's own checks, and so is a recipe alone, which
+/// the component cooks, except where the 2D side view stands it: that check also judges the
+/// destructible where its transform places it (`destruction.out_of_range_2d`), whatever its
+/// source, after everything else.
 ///
 /// Export refuses a destructible with nowhere to stand ([`export::destructible_has_place`])
 /// before it judges anything else about it, so that is its one problem instead,
@@ -590,15 +595,21 @@ fn structure_file(
     let Some(d) = resolved
         .get(destruction::COMPONENT)
         .and_then(|v| serde_json::from_value::<Destructible>(v.clone()).ok())
-        .filter(|d| !d.structure.is_empty() || d.recipe.is_none())
     else {
         return;
     };
-    let Some(f) = checks.structure(id.0, &d) else {
+    let recipe_alone = d.structure.is_empty() && d.recipe.is_some();
+    let Some(f) = checks.structure(id.0, &d, destruction::Placement2d::of(resolved)) else {
         return;
     };
-    // An uncooked destructible names no file.
-    let (subject, file) = if d.structure.is_empty() {
+    // A recipe alone is the component's own check, but for where it stands.
+    if recipe_alone && f.code != destruction::OUT_OF_RANGE_2D {
+        return;
+    }
+    // An uncooked destructible names no file, nor does a recipe.
+    let (subject, file) = if recipe_alone {
+        ("recipe cannot be used".to_owned(), None)
+    } else if d.structure.is_empty() {
         ("destructible has no structure".to_owned(), None)
     } else {
         (

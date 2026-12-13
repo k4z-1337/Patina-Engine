@@ -27,6 +27,9 @@ pub const STRUCTURE_SUFFIX: &str = ".structure.json";
 /// Largest cooked structure file read, in bytes. A policy limit: the most pieces and bonds a
 /// structure may hold fit in well under this.
 pub const MAX_STRUCTURE_BYTES: u64 = 64 << 20;
+/// The side view's refusal of a piece placed beyond its range
+/// ([`StructureDef::out_of_range_2d`]).
+pub const OUT_OF_RANGE_2D: &str = "destruction.out_of_range_2d";
 /// Most weak points a report lists, worst first.
 pub const MAX_WEAK_POINTS: u32 = 8;
 
@@ -275,7 +278,12 @@ pub fn inspect(
             }
             continue;
         };
-        out.push(check(root, record.id.0, value));
+        out.push(check(
+            root,
+            record.id.0,
+            value,
+            Placement2d::of(&components),
+        ));
     }
     Ok(out)
 }
@@ -298,15 +306,45 @@ impl<'a> From<Option<&'a Path>> for StructureFiles<'a> {
     }
 }
 
-fn check(root: Option<&Path>, id: u64, value: &Value) -> StructureReport {
-    check_full(StructureFiles::Project(root), id, value).0
+/// Where the 2D side view stands a scene destructible: its origin, pixels, in a world of
+/// `pixels_per_metre`. 2D-only; a destructible's structure is judged against it only where it
+/// is known (the side view's range, [`StructureDef::out_of_range_2d`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement2d {
+    pub origin_px: [f32; 2],
+    pub pixels_per_metre: f32,
 }
 
-/// The report, plus the structure when it loaded and passed its data checks.
+impl Placement2d {
+    /// Where Studio's Play, MCP's `debug_session` and an exported game stand a destructible
+    /// with these resolved `components`: its `engine.transform`'s `xy` as the game reads it
+    /// ([`crate::registry::transform_xy`]), in a world at the default pixels per metre. `None`
+    /// without a transform, when it has nowhere to stand.
+    #[must_use]
+    pub fn of(components: &BTreeMap<String, Value>) -> Option<Self> {
+        components.get("engine.transform").map(|t| Self {
+            origin_px: crate::registry::transform_xy(t),
+            pixels_per_metre: engine_physics_rapier2d::DEFAULT_PIXELS_PER_METRE,
+        })
+    }
+}
+
+fn check(
+    root: Option<&Path>,
+    id: u64,
+    value: &Value,
+    place: Option<Placement2d>,
+) -> StructureReport {
+    check_full(StructureFiles::Project(root), id, value, place).0
+}
+
+/// The report, plus the structure when it loaded and passed its data checks. With `place`,
+/// where the side view stands it is judged too.
 fn check_full(
     files: StructureFiles<'_>,
     id: u64,
     value: &Value,
+    place: Option<Placement2d>,
 ) -> (StructureReport, Option<(Structure, StructureDef)>) {
     let entity = id.to_string();
     let finding = |severity, code, path: String, expected: &str, got: String, hint: &str| Finding {
@@ -439,14 +477,20 @@ fn check_full(
     // every stand of it is refused with this, in Play and export alike. Judged after the
     // checks above, as `SideView2d::build` judges it after `check`: a structure refused for
     // anything else is refused for that alone. Then in the view's order: gravity not along
-    // -y, then a structural piece with no shape. The gravity rule is 2D-only (a 3D view
-    // stands any gravity); it applies here because a scene destructible is stood by the 2D
-    // side view and nothing else: Studio's Play, MCP's `debug_session` and the exported game.
+    // -y, then a structural piece with no shape, then, where its placement is known, a piece
+    // beyond the side view's range, as the view judges it before spawning. The gravity and
+    // range rules are 2D-only (a 3D view stands any gravity, with its own limits); they apply
+    // here because a scene destructible is stood by the 2D side view and nothing else:
+    // Studio's Play, MCP's `debug_session` and the exported game.
     let refused = report
         .findings
         .iter()
         .any(|f| f.severity == Severity::Error);
-    if !refused && let Some(i) = def.not_side_view().or_else(|| def.shapeless()) {
+    let side_view = def
+        .not_side_view()
+        .or_else(|| def.shapeless())
+        .or_else(|| place.and_then(|p| def.out_of_range_2d(p.origin_px, p.pixels_per_metre)));
+    if !refused && let Some(i) = side_view {
         report.findings.push(Finding {
             severity: Severity::Error,
             code: i.code,
@@ -525,15 +569,17 @@ fn centre(def: &StructureDef) -> [f64; 3] {
 }
 
 /// The cooked structure of destructible `id` with settings `d`: cooked from its recipe or
-/// read from its structure file, named by the entity, and checked as the inspector checks it.
-/// Studio's Play and MCP's `debug_session` stand destructibles from this. Refused with the
-/// inspector's error findings when the structure cannot be used.
+/// read from its structure file, named by the entity, and checked as the inspector checks it,
+/// with where the side view stands it (`place`) when that is known. Studio's Play and MCP's
+/// `debug_session` stand destructibles from this. Refused with the inspector's error findings
+/// when the structure cannot be used.
 pub fn cooked(
     root: Option<&Path>,
     id: u64,
     d: &Destructible,
+    place: Option<Placement2d>,
 ) -> Result<StructureDef, Vec<Finding>> {
-    cooked_from(StructureFiles::Project(root), id, d)
+    cooked_from(StructureFiles::Project(root), id, d, place)
 }
 
 /// [`cooked`], reading a cooked structure file from `files`: the project, or the files an
@@ -542,6 +588,7 @@ pub fn cooked_from(
     files: StructureFiles<'_>,
     id: u64,
     d: &Destructible,
+    place: Option<Placement2d>,
 ) -> Result<StructureDef, Vec<Finding>> {
     let value = serde_json::to_value(d).map_err(|e| {
         vec![Finding {
@@ -554,7 +601,7 @@ pub fn cooked_from(
             hint: "Fix the component in the inspector or with component.set.".into(),
         }]
     })?;
-    let (report, loaded) = check_full(files, id, &value);
+    let (report, loaded) = check_full(files, id, &value, place);
     let errors: Vec<Finding> = report
         .findings
         .into_iter()
@@ -618,8 +665,8 @@ pub fn preview(
             hint: "Preview at most 64 hits at a time.".into(),
         });
     }
-    let value = lookup(doc, registry, prefabs, entity)?;
-    let (report, loaded) = check_full(StructureFiles::Project(root), entity.0, &value);
+    let (value, place) = lookup(doc, registry, prefabs, entity)?;
+    let (report, loaded) = check_full(StructureFiles::Project(root), entity.0, &value, place);
     let mut out = Preview {
         entity: report.entity,
         findings: report.findings,
@@ -679,13 +726,13 @@ pub fn preview(
     Ok(out)
 }
 
-/// The resolved `engine.destructible` value of `entity`.
+/// Entity `entity`'s resolved `engine.destructible`, and where the side view stands it.
 fn lookup(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
     entity: SceneEntityId,
-) -> Result<Value, LookupError> {
+) -> Result<(Value, Option<Placement2d>), LookupError> {
     let record = doc.entities.get(&entity).ok_or_else(|| LookupError {
         code: "unknown_entity",
         message: format!("Scene entity {} does not exist", entity.0),
@@ -700,9 +747,11 @@ fn lookup(
             path: format!("scene/entities/{}", entity.0),
             hint: "Fix the entity's prefab so its components resolve.".into(),
         })?;
+    let place = Placement2d::of(&components);
     components
         .get(COMPONENT)
         .cloned()
+        .map(|value| (value, place))
         .ok_or_else(|| LookupError {
             code: "not_destructible",
             message: format!("Scene entity {} has no {COMPONENT}", entity.0),

@@ -14,7 +14,7 @@ use engine_destruction::{
 };
 use engine_ecs::physics2d::{Aabb2d, Collider2d, CollisionKind, CollisionWorld2d};
 use engine_physics_rapier2d::DynamicsWorld;
-use engine_scene::destruction::{Destructible, Finding, StructureFiles, cooked_from};
+use engine_scene::destruction::{Destructible, Finding, Placement2d, StructureFiles, cooked_from};
 use glam::Vec2;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -138,7 +138,12 @@ impl Destruction2d {
                 continue;
             };
             let origin = [t.position.x, t.position.y];
-            let def = match cooked_from(files, id, &d) {
+            // Judged where this world stands it, as the checks before Play judge it.
+            let place = Placement2d {
+                origin_px: origin,
+                pixels_per_metre: sim.settings().pixels_per_metre,
+            };
+            let def = match cooked_from(files, id, &d, Some(place)) {
                 Ok(def) => def,
                 Err(findings) => {
                     out.skip_findings(id, &findings);

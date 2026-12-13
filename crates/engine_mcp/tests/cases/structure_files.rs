@@ -1274,3 +1274,277 @@ fn recooking_with_y_up_clears_both_hosts() {
     assert_eq!(export_error(&mut c), None);
     assert_eq!(play_log(&root), Vec::<String>::new());
 }
+
+/// Entity `id`'s transform set to `xy`, pixels, in the main map.
+fn place(root: &Path, id: &str, xy: Value) {
+    edit_json(root, MAIN, |m| {
+        m["entities"][id]["components"]["engine.transform"]["xy"] = xy;
+    });
+}
+
+/// The finding for a piece the side view would place `got` pixels out, at `at` in `source`.
+fn out_of_range(source: &str, at: &str, got: &str) -> Value {
+    json!({
+        "code": "destruction.out_of_range_2d",
+        "path": format!("{source}#{at}"),
+        "expected": "within 1,000,000 px of the world origin",
+        "got": got,
+        "hint": "Move the structure nearer the origin, or use fewer pixels per metre.",
+    })
+}
+
+/// The structure problems among `problems`: everything else stays as it was (the map's own
+/// bounds warning for an entity far out).
+fn unusable(problems: Vec<Value>) -> Vec<Value> {
+    for p in problems.iter().filter(|p| p["code"] != STRUCTURE_UNUSABLE) {
+        let message = p["message"].as_str().unwrap();
+        assert!(message.contains("outside map bounds"), "{p}");
+        assert_eq!(p["severity"], "warning", "{p}");
+    }
+    problems
+        .into_iter()
+        .filter(|p| p["code"] == STRUCTURE_UNUSABLE)
+        .collect()
+}
+
+/// The one problem validation reports for entity `id`, whose recipe the check found `finding`
+/// in.
+fn recipe_problem(id: u64, finding: &Value) -> Value {
+    let f = finding;
+    json!({
+        "severity": "error",
+        "message": format!(
+            "Entity #{id}'s recipe cannot be used, so it does not stand in Play and export refuses this map: {} at {} (expected {}, got {}). {}",
+            str(&f["code"]), str(&f["path"]), str(&f["expected"]), str(&f["got"]), str(&f["hint"])
+        ),
+        "entity": id.to_string(),
+        "asset_ref": null,
+        "code": STRUCTURE_UNUSABLE,
+        "finding": f,
+    })
+}
+
+/// Every path's word on destructible #4: the destruction tool's finding, both hosts' problem,
+/// preflight's and the real export's refusal, and Play's log line, all from `finding`.
+fn judged_alike(root: &Path, want: &Value, problem: &Value, what: &str) {
+    let mut c = open(root, true);
+    assert_eq!(&tool_finding(&mut c, 4), want, "{what}");
+    assert_eq!(
+        unusable(mcp_problems(&mut c)),
+        std::slice::from_ref(problem),
+        "{what}"
+    );
+    assert_eq!(export_error(&mut c), Some(refusal(4, want)), "{what}");
+    let real = super::file_caps::export_for_real(&mut c);
+    assert_eq!(
+        real,
+        Some(refusal(4, want)),
+        "{what}: the real export refuses alike"
+    );
+    let s = studio(root);
+    assert_eq!(
+        unusable(studio_problems(&s)),
+        std::slice::from_ref(problem),
+        "{what}"
+    );
+    let f = want;
+    let said = format!(
+        "Destructible 4 does not stand in Play: {} at {} (expected {}, got {}). {}",
+        str(&f["code"]),
+        str(&f["path"]),
+        str(&f["expected"]),
+        str(&f["got"]),
+        str(&f["hint"])
+    );
+    assert_eq!(play_log(root), [said], "{what}");
+}
+
+/// A destructible whose transform places a piece beyond the side view's 1,000,000 px does not
+/// stand, so Play skips it. Both hosts report it alike, the destruction tool reports the same
+/// finding, export refuses with it, and Play logs it: the dollhouse far along +x, -x and -y
+/// (pixels run y down, so its top is the first out), and far along +x as a cover. The first
+/// piece out, in piece ID order, is named.
+#[test]
+fn a_destructible_placed_beyond_the_side_views_range_is_reported_alike() {
+    let cases = [
+        (
+            "+x",
+            json!([1000000.0, 0.0]),
+            "structural",
+            "pieces[id=5].centre_of_mass[0]",
+            "1000070.4",
+        ),
+        (
+            "-x",
+            json!([-1000000.0, 0.0]),
+            "structural",
+            "pieces[id=1].centre_of_mass[0]",
+            "-1000070.4",
+        ),
+        (
+            "-y",
+            json!([0.0, -999990.0]),
+            "structural",
+            "pieces[id=2].centre_of_mass[1]",
+            "-1000014",
+        ),
+        (
+            "a cover",
+            json!([1000000.0, 0.0]),
+            "cover",
+            "pieces[id=5].centre_of_mass[0]",
+            "1000070.4",
+        ),
+    ];
+    for (what, xy, preset, at, got) in cases {
+        let (_p, root) = fixture(Some(HOUSE));
+        place(&root, "4", xy);
+        edit_json(&root, MAIN, |m| {
+            m["entities"]["4"]["components"][DESTRUCTIBLE]["preset"] = json!(preset);
+        });
+        let finding = out_of_range(WALL, at, got);
+        judged_alike(&root, &finding, &problem(4, WALL, &finding), what);
+    }
+}
+
+/// A recipe stands where its transform places it as a file does: far out, it is reported alike,
+/// as its recipe's problem. At the limit it stands, clean, and exports; one `f32` step past it
+/// (0.0625 px), it is refused.
+#[test]
+fn a_recipe_is_judged_where_it_is_placed() {
+    let recipe_at = |x: f64| {
+        let (p, root) = fixture(Some(HOUSE));
+        edit_json(&root, MAIN, |m| {
+            let c = &mut m["entities"]["4"]["components"];
+            c[DESTRUCTIBLE] = both("", Some(recipe([2, 1, 1])));
+            c["engine.transform"]["xy"] = json!([x, 0.0]);
+        });
+        (p, root)
+    };
+    let source = "scene/entities/4/components/engine.destructible/recipe";
+    for (x, got) in [(1000000.0, "1000032"), (999968.0625, "1000000.0625")] {
+        let (_p, root) = recipe_at(x);
+        let finding = out_of_range(source, "pieces[id=2].centre_of_mass[0]", got);
+        judged_alike(
+            &root,
+            &finding,
+            &recipe_problem(4, &finding),
+            &format!("x = {x}"),
+        );
+    }
+    // Its rightmost piece exactly at 1,000,000 px stands.
+    let (_p, root) = recipe_at(999968.0);
+    let mut c = open(&root, true);
+    assert_eq!(unusable(mcp_problems(&mut c)), Vec::<Value>::new());
+    assert_eq!(export_error(&mut c), None);
+    assert_eq!(
+        unusable(studio_problems(&studio(&root))),
+        Vec::<Value>::new()
+    );
+    assert_eq!(play_log(&root), Vec::<String>::new());
+}
+
+/// Just inside the range, either way, the dollhouse is clean, exports and stands as before.
+#[test]
+fn a_destructible_within_the_range_stands_as_before() {
+    for xy in [
+        json!([999929.0, 0.0]),
+        json!([-999929.0, 0.0]),
+        json!([0.0, 999990.0]),
+    ] {
+        let (_p, root) = fixture(Some(HOUSE));
+        place(&root, "4", xy.clone());
+        let mut c = open(&root, true);
+        assert_eq!(unusable(mcp_problems(&mut c)), Vec::<Value>::new(), "{xy}");
+        assert_eq!(export_error(&mut c), None, "{xy}");
+        assert_eq!(
+            unusable(studio_problems(&studio(&root))),
+            Vec::<Value>::new(),
+            "{xy}"
+        );
+        assert_eq!(play_log(&root), Vec::<String>::new(), "{xy}");
+    }
+}
+
+/// A prefab instance stands where its own transform override places it: far out, #12 is
+/// reported alike and refused by export; brought back, it is clean.
+#[test]
+fn a_prefab_instance_is_judged_where_its_override_places_it() {
+    let (_p, root) = fixture(Some(HOUSE));
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["4"]["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove(DESTRUCTIBLE);
+    });
+    edit_json(&root, KIT, |k| {
+        k["components"][DESTRUCTIBLE] = cooked(WALL);
+    });
+    place(&root, "12", json!([-1000000.0, 0.0]));
+    let mut c = open(&root, true);
+    let finding = tool_finding(&mut c, 12);
+    assert_eq!(
+        finding,
+        out_of_range(WALL, "pieces[id=1].centre_of_mass[0]", "-1000070.4")
+    );
+    let want = [problem(12, WALL, &finding)];
+    assert_eq!(unusable(mcp_problems(&mut c)), want);
+    assert_eq!(export_error(&mut c), Some(refusal(12, &finding)));
+    assert_eq!(unusable(studio_problems(&studio(&root))), want);
+    drop(c);
+    place(&root, "12", json!([-96.0, 32.0]));
+    let mut c = open(&root, true);
+    assert_eq!(unusable(mcp_problems(&mut c)), Vec::<Value>::new());
+    assert_eq!(
+        unusable(studio_problems(&studio(&root))),
+        Vec::<Value>::new()
+    );
+}
+
+/// Moving the destructible back in range, in Studio and over MCP, clears both hosts: a kept
+/// check is redone when the placement changes. Export then accepts it and Play stands it.
+#[test]
+fn moving_a_destructible_back_in_range_clears_both_hosts() {
+    let (_p, root) = fixture(Some(HOUSE));
+    place(&root, "4", json!([1000000.0, 0.0]));
+    settle(&root);
+    let mut c = open(&root, true);
+    let mut s = studio(&root);
+    for _ in 0..2 {
+        s.refresh_validation();
+        assert_eq!(unusable(studio_problems(&s)).len(), 1);
+        assert_eq!(unusable(mcp_problems(&mut c)).len(), 1);
+    }
+    let near = json!([-96.0, 64.0]);
+    s.set_entity_property(
+        SceneEntityId(4),
+        "engine.transform",
+        "xy",
+        near.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(unusable(studio_problems(&s)), Vec::<Value>::new());
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Move it back","dry_run":false,"edits":[{
+            "op":"component.set","entity":"4","component":"engine.transform",
+            "field":"xy","value":near}]}),
+        true,
+    );
+    assert_eq!(unusable(mcp_problems(&mut c)), Vec::<Value>::new());
+    let preflight = c.rpc(
+        "tools/call",
+        json!({"name":"scene_export","arguments":{"expected_revision":"1","target":"web","dry_run":true}}),
+    );
+    assert_eq!(
+        preflight["result"]["structuredContent"]["message"],
+        Value::Null,
+        "{preflight}"
+    );
+    // And moved out again, both see it again.
+    s.undo().unwrap();
+    assert_eq!(unusable(studio_problems(&s)).len(), 1);
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    assert_eq!(unusable(mcp_problems(&mut c)).len(), 1);
+}

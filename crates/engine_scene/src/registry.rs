@@ -557,6 +557,24 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
     },
 ];
 
+/// Where an `engine.transform` value places its entity, pixels, as a running world places it:
+/// `xy` rounded to the nearest `f32`, a missing coordinate `0`. Checks before Play that turn on
+/// placement read it here, so they judge the position the game uses.
+#[must_use]
+pub fn transform_xy(val: &Value) -> [f32; 2] {
+    val.get("xy")
+        .and_then(Value::as_array)
+        .map(|a| {
+            // Rounds to the nearest f32 (beyond its range, to infinity), as Transform holds it.
+            #[allow(clippy::cast_possible_truncation)]
+            [
+                a.first().and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                a.get(1).and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            ]
+        })
+        .unwrap_or([0.0, 0.0])
+}
+
 fn builtin_transform_descriptor() -> ComponentDescriptor {
     ComponentDescriptor {
         stable_id: "engine.transform",
@@ -581,16 +599,7 @@ fn builtin_transform_descriptor() -> ComponentDescriptor {
             }))
         },
         apply_to_entity: |world, entity, val| {
-            let xy = val
-                .get("xy")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    [
-                        a.first().and_then(Value::as_f64).unwrap_or(0.0) as f32,
-                        a.get(1).and_then(Value::as_f64).unwrap_or(0.0) as f32,
-                    ]
-                })
-                .unwrap_or([0.0, 0.0]);
+            let xy = transform_xy(val);
             let z = val.get("z").and_then(Value::as_f64).unwrap_or(0.0) as f32;
             let deg = val
                 .get("rotation_deg")

@@ -22,7 +22,7 @@ terrain = ["dep:engine_terrain", "nav"]
 nav = ["dep:engine_nav"]
 net = ["dep:engine_net"]
 # The optional engine.destructible component and its shared checks (Studio and MCP).
-destruction = ["dep:engine_destruction", "engine_destruction/side-view-2d", "engine_destruction/structure-3d"]
+destruction = ["dep:engine_destruction", "engine_destruction/side-view-2d", "engine_destruction/structure-3d", "dep:engine_physics_rapier2d"]
 save = ["dep:engine_save"]
 # The composed starter art atlas (PNG decode and encode); Studio and export, not games.
 starter-art = ["dep:png"]

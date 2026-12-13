@@ -305,7 +305,8 @@ fn check_destructible(
     components: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
     use engine_scene::destruction::{
-        Destructible, Finding, MAX_STRUCTURE_BYTES, StructureFiles, cooked, cooked_from,
+        Destructible, Finding, MAX_STRUCTURE_BYTES, Placement2d, StructureFiles, cooked,
+        cooked_from,
     };
     let refuse = |findings: Vec<Finding>| {
         findings.first().map_or_else(
@@ -326,7 +327,9 @@ fn check_destructible(
     let d: Destructible = serde_json::from_value(value.clone()).map_err(|e| {
         format!("Scene entity {id} has an engine.destructible that does not read: {e}")
     })?;
-    cooked(Some(root), id, &d).map_err(refuse)?;
+    // Where the game stands it: its transform, in the game's world.
+    let place = Placement2d::of(components);
+    cooked(Some(root), id, &d, place).map_err(refuse)?;
     if d.structure.is_empty() {
         return Ok(None);
     }
@@ -335,7 +338,7 @@ fn check_destructible(
     let bytes = files::read(root, &d.structure, max)
         .map_err(|e| format!("Scene entity {id} structure {}: {e}", d.structure))?;
     let carried = BTreeMap::from([(d.structure.clone(), bytes)]);
-    cooked_from(StructureFiles::Carried(&carried), id, &d).map_err(refuse)?;
+    cooked_from(StructureFiles::Carried(&carried), id, &d, place).map_err(refuse)?;
     Ok(carried.into_iter().next())
 }
 
