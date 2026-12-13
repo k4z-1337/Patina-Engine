@@ -209,7 +209,28 @@ impl Heightfield3d {
         } else {
             1.0
         };
-        let amp = amplitude.max(0.0);
+        let amp = if amplitude.is_finite() {
+            amplitude.max(0.0)
+        } else {
+            0.0
+        };
+        let clean_origin = [
+            if origin_world[0].is_finite() {
+                origin_world[0]
+            } else {
+                0.0
+            },
+            if origin_world[1].is_finite() {
+                origin_world[1]
+            } else {
+                0.0
+            },
+            if origin_world[2].is_finite() {
+                origin_world[2]
+            } else {
+                0.0
+            },
+        ];
         let total = usize::try_from(w).unwrap_or(2) * usize::try_from(d).unwrap_or(2);
         let mut heights = Vec::with_capacity(total);
         let freq_base = 1.0 / (f32::from(u16::try_from(w.max(d) - 1).unwrap_or(16)) * 0.42);
@@ -235,14 +256,15 @@ impl Heightfield3d {
                     freq *= 2.05;
                     weight *= 0.48;
                 }
-                heights.push((sum / norm.max(1e-5)) * amp);
+                let h_val = (sum / norm.max(1e-5)) * amp;
+                heights.push(if h_val.is_finite() { h_val } else { 0.0 });
             }
         }
         Self {
             width: w,
             depth: d,
             cell_size: cs,
-            origin_world,
+            origin_world: clean_origin,
             heights,
         }
     }

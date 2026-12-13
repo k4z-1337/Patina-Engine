@@ -6634,16 +6634,6 @@ impl Renderer3d {
                 detail: format!("mesh `{label}` must contain non-empty vertices and indices"),
             });
         }
-        let vertex_buf = gpu.create_buffer_init(
-            format!("{label}_vb"),
-            BufferUsage::VERTEX | BufferUsage::COPY_DST,
-            bytemuck::cast_slice(&mesh.vertices),
-        )?;
-        let index_buf = gpu.create_buffer_init(
-            format!("{label}_ib"),
-            BufferUsage::INDEX,
-            bytemuck::cast_slice(&mesh.indices),
-        )?;
         let vertex_count =
             u32::try_from(mesh.vertices.len()).map_err(|_| GpuError::ArithmeticOverflow {
                 context: "upload_mesh::vertex_count",
@@ -6655,6 +6645,22 @@ impl Renderer3d {
         let slot = u32::try_from(self.meshes.len()).map_err(|_| GpuError::ArithmeticOverflow {
             context: "upload_mesh::mesh_slot",
         })?;
+        let vertex_buf = gpu.create_buffer_init(
+            format!("{label}_vb"),
+            BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            bytemuck::cast_slice(&mesh.vertices),
+        )?;
+        let index_buf = match gpu.create_buffer_init(
+            format!("{label}_ib"),
+            BufferUsage::INDEX,
+            bytemuck::cast_slice(&mesh.indices),
+        ) {
+            Ok(ib) => ib,
+            Err(err) => {
+                let _ = gpu.destroy_buffer(vertex_buf);
+                return Err(err);
+            }
+        };
         let (local_bound_center, local_bound_radius) = mesh.bounding_sphere();
         self.meshes.push(UploadedMesh3d {
             vertex_buf,
@@ -6723,9 +6729,35 @@ impl Renderer3d {
         label: &str,
         set: &PbrTextureSet,
     ) -> Result<MaterialTexturesHandle3d, GpuError> {
+        let (_, expected_u64) =
+            engine_gpu::checked_texture_byte_size(label, set.width, set.height, 4)?;
+        let expected_len =
+            usize::try_from(expected_u64).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "upload_pbr_texture_set::byte_size",
+            })?;
+        for (map_name, bytes) in [
+            ("albedo_rgba8", &set.albedo_rgba8),
+            ("normal_rgba8", &set.normal_rgba8),
+            ("orm_rgba8", &set.orm_rgba8),
+        ] {
+            if bytes.len() != expected_len {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "PbrTextureSet",
+                    detail: format!(
+                        "`{label}`.{map_name} expected {expected_len} bytes for {}x{} RGBA8, got {}",
+                        set.width,
+                        set.height,
+                        bytes.len()
+                    ),
+                });
+            }
+        }
+        let slot =
+            u32::try_from(self.material_sets.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "upload_pbr_texture_set::slot",
+            })?;
         let use_mips = set.width.is_power_of_two() && set.height.is_power_of_two();
         let upload_map = |gpu: &mut GpuDevice,
-                          owned: &mut Vec<TextureHandle>,
                           suffix: &str,
                           bytes: &[u8],
                           filter: MipFilterMode|
@@ -6735,6 +6767,15 @@ impl Renderer3d {
             } else {
                 vec![(set.width, set.height, bytes.to_vec())]
             };
+            if chain.is_empty() {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "PbrTextureSet",
+                    detail: format!(
+                        "`{label}_{suffix}` mip chain generation rejected {}x{} dimensions",
+                        set.width, set.height
+                    ),
+                });
+            }
             let mip_levels = u32::try_from(chain.len()).unwrap_or(1).max(1);
             let tex = gpu.create_texture(&TextureDesc {
                 label: format!("{label}_{suffix}"),
@@ -6746,39 +6787,70 @@ impl Renderer3d {
                 ..TextureDesc::default()
             })?;
             for (lvl, (_, _, mip_bytes)) in chain.iter().enumerate() {
-                gpu.write_texture_2d_mip(tex, u32::try_from(lvl).unwrap_or(0), mip_bytes)?;
+                if let Err(err) =
+                    gpu.write_texture_2d_mip(tex, u32::try_from(lvl).unwrap_or(0), mip_bytes)
+                {
+                    let _ = gpu.destroy_texture(tex);
+                    return Err(err);
+                }
             }
-            owned.push(tex);
             Ok(tex)
         };
-        let albedo_tex = upload_map(
+        let albedo_tex = upload_map(gpu, "albedo", &set.albedo_rgba8, MipFilterMode::SrgbColor)?;
+        let normal_tex = match upload_map(
             gpu,
-            &mut self.owned_textures,
-            "albedo",
-            &set.albedo_rgba8,
-            MipFilterMode::SrgbColor,
-        )?;
-        let normal_tex = upload_map(
-            gpu,
-            &mut self.owned_textures,
             "normal",
             &set.normal_rgba8,
             MipFilterMode::TangentNormal,
-        )?;
-        let orm_tex = upload_map(
-            gpu,
-            &mut self.owned_textures,
-            "orm",
-            &set.orm_rgba8,
-            MipFilterMode::LinearData,
-        )?;
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = gpu.destroy_texture(albedo_tex);
+                return Err(err);
+            }
+        };
+        let orm_tex = match upload_map(gpu, "orm", &set.orm_rgba8, MipFilterMode::LinearData) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = gpu.destroy_texture(normal_tex);
+                let _ = gpu.destroy_texture(albedo_tex);
+                return Err(err);
+            }
+        };
 
-        let albedo_slot = self.texture_table.insert(gpu, albedo_tex)?;
-        let normal_slot = self.texture_table.insert(gpu, normal_tex)?;
-        let orm_slot = self.texture_table.insert(gpu, orm_tex)?;
+        let destroy_all_tex = |gpu: &mut GpuDevice| {
+            let _ = gpu.destroy_texture(orm_tex);
+            let _ = gpu.destroy_texture(normal_tex);
+            let _ = gpu.destroy_texture(albedo_tex);
+        };
+
+        let albedo_slot = match self.texture_table.insert(gpu, albedo_tex) {
+            Ok(s) => s,
+            Err(err) => {
+                destroy_all_tex(gpu);
+                return Err(err);
+            }
+        };
+        let normal_slot = match self.texture_table.insert(gpu, normal_tex) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = self.texture_table.remove(gpu, albedo_slot);
+                destroy_all_tex(gpu);
+                return Err(err);
+            }
+        };
+        let orm_slot = match self.texture_table.insert(gpu, orm_tex) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = self.texture_table.remove(gpu, normal_slot);
+                let _ = self.texture_table.remove(gpu, albedo_slot);
+                destroy_all_tex(gpu);
+                return Err(err);
+            }
+        };
 
         let bounded_bg = if let Some(bgl) = self.material_bounded_bgl {
-            Some(gpu.create_bind_group(&BindGroupDesc {
+            match gpu.create_bind_group(&BindGroupDesc {
                 label: format!("{label}_bounded_mat_bg"),
                 layout: bgl,
                 entries: vec![
@@ -6805,15 +6877,23 @@ impl Renderer3d {
                         resource: BindingResource::Sampler(self.texture_table.default_sampler()),
                     },
                 ],
-            })?)
+            }) {
+                Ok(bg) => Some(bg),
+                Err(err) => {
+                    let _ = self.texture_table.remove(gpu, orm_slot);
+                    let _ = self.texture_table.remove(gpu, normal_slot);
+                    let _ = self.texture_table.remove(gpu, albedo_slot);
+                    destroy_all_tex(gpu);
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
 
-        let slot =
-            u32::try_from(self.material_sets.len()).map_err(|_| GpuError::ArithmeticOverflow {
-                context: "upload_pbr_texture_set::slot",
-            })?;
+        self.owned_textures.push(albedo_tex);
+        self.owned_textures.push(normal_tex);
+        self.owned_textures.push(orm_tex);
         self.material_sets.push(MaterialTextureSetEntry {
             albedo_slot,
             normal_slot,

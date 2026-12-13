@@ -4227,8 +4227,17 @@ impl Renderer2d {
             usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
             ..TextureDesc::default()
         })?;
-        gpu.write_texture_2d(tex, rgba8)?;
-        let slot = self.table.insert(gpu, tex)?;
+        if let Err(err) = gpu.write_texture_2d(tex, rgba8) {
+            let _ = gpu.destroy_texture(tex);
+            return Err(err);
+        }
+        let slot = match self.table.insert(gpu, tex) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = gpu.destroy_texture(tex);
+                return Err(err);
+            }
+        };
         self.slot_textures.insert(slot.index(), tex);
         Ok(slot)
     }
@@ -4243,6 +4252,11 @@ impl Renderer2d {
         height: u32,
         rgba8: &[u8],
     ) -> Result<SdfFontHandle2d, GpuError> {
+        let idx = u32::try_from(self.sdf_font_atlases.len()).map_err(|_| {
+            GpuError::ArithmeticOverflow {
+                context: "register_sdf_font_atlas::index",
+            }
+        })?;
         let tex = gpu.create_texture(&TextureDesc {
             label: label.to_owned(),
             width,
@@ -4251,8 +4265,11 @@ impl Renderer2d {
             usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
             ..TextureDesc::default()
         })?;
-        gpu.write_texture_2d(tex, rgba8)?;
-        let bg = gpu.create_bind_group(&BindGroupDesc {
+        if let Err(err) = gpu.write_texture_2d(tex, rgba8) {
+            let _ = gpu.destroy_texture(tex);
+            return Err(err);
+        }
+        let bg = match gpu.create_bind_group(&BindGroupDesc {
             label: format!("{label}_sdf_bg"),
             layout: self.sdf_text_bgl,
             entries: vec![
@@ -4265,12 +4282,13 @@ impl Renderer2d {
                     resource: BindingResource::Sampler(self.postfx.linear_sampler),
                 },
             ],
-        })?;
-        let idx = u32::try_from(self.sdf_font_atlases.len()).map_err(|_| {
-            GpuError::ArithmeticOverflow {
-                context: "register_sdf_font_atlas::index",
+        }) {
+            Ok(bg) => bg,
+            Err(err) => {
+                let _ = gpu.destroy_texture(tex);
+                return Err(err);
             }
-        })?;
+        };
         self.sdf_font_atlases.push((tex, bg));
         Ok(SdfFontHandle2d(idx))
     }
@@ -4295,7 +4313,10 @@ impl Renderer2d {
             usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
             ..TextureDesc::default()
         })?;
-        gpu.write_texture_2d(new_tex, rgba8)?;
+        if let Err(err) = gpu.write_texture_2d(new_tex, rgba8) {
+            let _ = gpu.destroy_texture(new_tex);
+            return Err(err);
+        }
         if let Err(err) = self.table.replace(gpu, slot, new_tex) {
             let _ = gpu.destroy_texture(new_tex);
             return Err(err);
@@ -5334,10 +5355,15 @@ impl Renderer2d {
                         mesh_indices.push(base_v.saturating_add(clamped));
                     }
                     let idx_end = u32::try_from(mesh_indices.len()).unwrap_or(idx_start);
-                    let mesh_bg = if let Some(slot) = mesh.texture
-                        && let Some(&tex) = self.slot_textures.get(&slot.index())
-                    {
-                        mres.bind_group_for_slot(gpu, slot.index(), tex)?
+                    let mesh_bg = if let Some(slot) = mesh.texture {
+                        if self.table.resolve(slot).is_ok()
+                            && let Some(&tex) = self.slot_textures.get(&slot.index())
+                        {
+                            mres.bind_group_for_slot(gpu, slot.index(), tex)?
+                        } else {
+                            let err_tex = self.table.texture_or_error(slot);
+                            mres.bind_group_for_slot(gpu, 0, err_tex)?
+                        }
                     } else {
                         mres.white_bg
                     };

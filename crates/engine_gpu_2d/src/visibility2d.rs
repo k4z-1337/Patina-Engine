@@ -406,11 +406,28 @@ impl FogOfWarGrid2d {
         let len = usize::try_from(w)
             .unwrap_or(1)
             .saturating_mul(usize::try_from(h).unwrap_or(1));
+        let clean_origin = [
+            if origin_world[0].is_finite() {
+                origin_world[0]
+            } else {
+                0.0
+            },
+            if origin_world[1].is_finite() {
+                origin_world[1]
+            } else {
+                0.0
+            },
+        ];
+        let clean_cs = if cell_size_px.is_finite() && cell_size_px > 0.0 {
+            cell_size_px.max(1.0)
+        } else {
+            1.0
+        };
         Self {
             width: w,
             height: h,
-            origin_world,
-            cell_size_px: cell_size_px.max(1.0),
+            origin_world: clean_origin,
+            cell_size_px: clean_cs,
             cells: vec![0u8; len],
         }
     }
@@ -511,9 +528,16 @@ impl FogOfWarGrid2d {
     /// Queries whether `world_pt` falls inside an explored cell (`true` when value >= 128).
     #[must_use]
     pub fn is_explored_world(&self, world_pt: [f32; 2]) -> bool {
+        if !world_pt[0].is_finite()
+            || !world_pt[1].is_finite()
+            || !self.cell_size_px.is_finite()
+            || self.cell_size_px <= 0.0
+        {
+            return false;
+        }
         let fx = (world_pt[0] - self.origin_world[0]) / self.cell_size_px;
         let fy = (world_pt[1] - self.origin_world[1]) / self.cell_size_px;
-        if fx < 0.0 || fy < 0.0 {
+        if !fx.is_finite() || !fy.is_finite() || fx < 0.0 || fy < 0.0 {
             return false;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

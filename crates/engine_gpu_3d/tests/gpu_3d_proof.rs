@@ -9103,3 +9103,83 @@ fn live_3d_cosmetic_destruction_fx_shards_dust_sparks_scorch_reset_and_100km() {
     assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
+fn live_3d_upload_pbr_texture_set_error_paths_roll_back_slots_and_leak_zero_textures() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            msaa_samples: 1,
+            enable_ssao: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Malformed byte slices (both NPOT and POT) in `upload_pbr_texture_set` must return Err
+    // and destroy temporary GPU textures!
+    let bad_npot = engine_gpu_3d::PbrTextureSet {
+        width: 3,
+        height: 3,
+        albedo_rgba8: vec![255; 4], // expected 36 bytes
+        normal_rgba8: vec![128; 36],
+        orm_rgba8: vec![255; 36],
+    };
+    assert!(
+        renderer
+            .upload_pbr_texture_set(&mut gpu, "bad_npot", &bad_npot)
+            .is_err()
+    );
+    let bad_pot = engine_gpu_3d::PbrTextureSet {
+        width: 4,
+        height: 4,
+        albedo_rgba8: vec![255; 4], // expected 64 bytes
+        normal_rgba8: vec![128; 64],
+        orm_rgba8: vec![255; 64],
+    };
+    assert!(
+        renderer
+            .upload_pbr_texture_set(&mut gpu, "bad_pot", &bad_pot)
+            .is_err()
+    );
+
+    // 2. Renderer3d::new reserves 1 default PBR set (3 of 31 user slots), so 9 more 3-texture sets
+    // reach 30 of 31 slots (1 slot left); the next set inserts `albedo_tex` into slot 31, fails on
+    // `normal_tex`, and must roll back `albedo_slot` without leaking any textures!
+    let ok_set = engine_gpu_3d::PbrTextureSet {
+        width: 2,
+        height: 2,
+        albedo_rgba8: vec![200; 16],
+        normal_rgba8: vec![128; 16],
+        orm_rgba8: vec![255; 16],
+    };
+    for i in 0..9 {
+        renderer
+            .upload_pbr_texture_set(&mut gpu, &format!("pbr_{i}"), &ok_set)
+            .unwrap();
+    }
+    assert!(
+        renderer
+            .upload_pbr_texture_set(&mut gpu, "pbr_overflow", &ok_set)
+            .is_err(),
+        "10th user PBR set (33 user slots > 31 capacity) must return PoolExhausted"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(
+        leaked.textures, 0,
+        "failed PBR upload leaked textures: {leaked:?}"
+    );
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+}

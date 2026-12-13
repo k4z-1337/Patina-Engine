@@ -525,3 +525,97 @@ fn color_lut_2d_sample_cpu_handles_non_finite_rgb_without_nan() {
         "ColorLut2d::sample_cpu must return finite RGB on non-finite input, got {out:?}"
     );
 }
+
+#[test]
+fn normal_map_2d_generators_cap_dimensions_without_capacity_overflow_panic() {
+    use engine_gpu_2d::{generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d};
+
+    let hemi = generate_hemisphere_normal_map_2d(u32::MAX);
+    assert!(!hemi.is_empty() && hemi.len() <= 1024 * 1024 * 4);
+    let bevel = generate_beveled_tile_normal_map_2d(u32::MAX, u32::MAX, 4);
+    assert!(!bevel.is_empty() && bevel.len() <= 1024 * 1024 * 4);
+}
+
+#[test]
+fn pick_sprites_shapes_and_fog_of_war_2d_reject_nan_coordinates_without_false_hits() {
+    use engine_gpu_2d::{
+        FogOfWarGrid2d, Sprite2d, VectorShape2d,
+        shapes::{pick_shapes_2d, pick_sprites_2d},
+    };
+
+    let sp = Sprite2d::new(TextureSlotHandle::invalid(), [0.0, 0.0], [32.0, 32.0]);
+    assert!(
+        pick_sprites_2d([f32::NAN, 10.0], &[sp]).is_empty(),
+        "NaN query point must never hit Sprite2d"
+    );
+    let mut bad_sp = sp;
+    bad_sp.pos_px = [f32::NAN, 0.0];
+    assert!(
+        pick_sprites_2d([10.0, 10.0], &[bad_sp]).is_empty(),
+        "Sprite2d with NaN position must never report a hit"
+    );
+
+    let sh = VectorShape2d::circle([16.0, 16.0], 12.0, [1.0; 4]);
+    assert!(
+        pick_shapes_2d([f32::NAN, 16.0], &[sh]).is_empty(),
+        "NaN query point must never hit VectorShape2d"
+    );
+
+    let mut fog = FogOfWarGrid2d::new(8, 8, [0.0, 0.0], 16.0);
+    fog.reveal_circle([8.0, 8.0], 24.0);
+    assert!(fog.is_explored_world([8.0, 8.0]));
+    assert!(
+        !fog.is_explored_world([f32::NAN, f32::NAN]),
+        "NaN world query must never alias cell (0, 0) in FogOfWarGrid2d::is_explored_world"
+    );
+}
+
+#[test]
+fn fog_of_war_grid_2d_and_mesh_cage_2d_constructors_preserve_serde_finiteness_invariants() {
+    let fog = FogOfWarGrid2d::new(4, 4, [f32::NAN, f32::INFINITY], f32::INFINITY);
+    let fog_json = serde_json::to_string(&fog).unwrap();
+    let fog_rt: FogOfWarGrid2d =
+        serde_json::from_str(&fog_json).expect("FogOfWarGrid2d::new must satisfy serde invariants");
+    assert_eq!(fog_rt.dimensions(), [4, 4]);
+
+    let mut cage = MeshCage2d::new(2, 2, [f32::NAN, 0.0], [f32::INFINITY, f32::NAN]);
+    cage.set_offset(1, 1, [f32::NAN, f32::INFINITY]);
+    let cage_json = serde_json::to_string(&cage).unwrap();
+    let cage_rt: MeshCage2d =
+        serde_json::from_str(&cage_json).expect("MeshCage2d must satisfy serde invariants");
+    assert!(cage_rt.offset(1, 1)[0].is_finite() && cage_rt.offset(1, 1)[1].is_finite());
+}
+
+#[test]
+fn camera_rig_2d_and_distortion_2d_guard_nan_and_inf_times_zero_poisoning() {
+    use engine_gpu_2d::{Camera2dRig, Distortion2d, DistortionShape2d};
+
+    let mut rig = Camera2dRig {
+        center: [100.0, 50.0],
+        viewport_px: [160, 90],
+        follow_stiffness: f32::INFINITY,
+        trauma: 0.8,
+        trauma_decay_per_sec: f32::INFINITY,
+        ..Camera2dRig::default()
+    };
+    rig.step_follow([120.0, 60.0], 0.0);
+    assert!(
+        rig.center[0].is_finite() && rig.center[1].is_finite() && rig.trauma.is_finite(),
+        "Inf stiffness/decay at dt=0 must not poison Camera2dRig to NaN: center={:?} trauma={}",
+        rig.center,
+        rig.trauma
+    );
+    let shake = rig.shake_offset_px();
+    assert!(shake[0].is_finite() && shake[1].is_finite());
+
+    let lens = Distortion2d {
+        shape: DistortionShape2d::ShockwaveRing,
+        ring_radius: f32::NAN,
+        ring_thickness: f32::NAN,
+        ..Distortion2d::shockwave_ring([80.0, 45.0], 24.0, 0.5, 4.0)
+    };
+    let m_nan = lens.evaluate_mask_local([f32::NAN, 0.0]);
+    let m_center = lens.evaluate_mask_local([0.0, 0.0]);
+    assert_eq!(m_nan, 0.0);
+    assert!(m_center.is_finite() && (0.0..=1.0).contains(&m_center));
+}

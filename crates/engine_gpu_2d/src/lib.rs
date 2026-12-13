@@ -68,10 +68,10 @@ pub use distortion::{
 };
 pub use lighting::{
     DynamicLighting2dFeature, GpuLight2d, GpuLighting2dBlock, Lighting2dSettings, MAX_LIGHTS_2D,
-    MAX_SHADOW_SEGMENTS_2D, PointLight2d, ShadowSegment2d, generate_beveled_tile_normal_map_2d,
-    generate_hemisphere_normal_map_2d, pack_raw_lights, pack_raw_lights_with_normal_height,
-    preprocess_lights_cpu, segment_occludes_ray_2d, segment_penumbra_occlusion_2d,
-    spot_cone_attenuation_2d,
+    MAX_NORMAL_MAP_DIM_2D, MAX_SHADOW_SEGMENTS_2D, PointLight2d, ShadowSegment2d,
+    generate_beveled_tile_normal_map_2d, generate_hemisphere_normal_map_2d, pack_raw_lights,
+    pack_raw_lights_with_normal_height, preprocess_lights_cpu, segment_occludes_ray_2d,
+    segment_penumbra_occlusion_2d, spot_cone_attenuation_2d,
 };
 pub use mesh2d::{
     LightningArc2d, MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, RibbonTrail2d,

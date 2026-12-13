@@ -218,15 +218,27 @@ impl Distortion2d {
     /// coordinates `local_xy` in `[-1.0, 1.0]^2` (useful for tests & hit-bounds queries).
     #[must_use]
     pub fn evaluate_mask_local(&self, local_xy: [f32; 2]) -> f32 {
+        if !local_xy[0].is_finite() || !local_xy[1].is_finite() {
+            return 0.0;
+        }
         let dist = (local_xy[0] * local_xy[0] + local_xy[1] * local_xy[1]).sqrt();
-        if dist >= 1.0 {
+        if !dist.is_finite() || dist >= 1.0 {
             return 0.0;
         }
         match self.shape {
             DistortionShape2d::ShockwaveRing => {
-                let d_ring = (dist - self.ring_radius.clamp(0.01, 0.98)).abs();
-                let half_w = self.ring_thickness.clamp(0.02, 1.0);
-                let ring = 1.0 - smoothstep(0.0, half_w, d_ring);
+                let rad = if self.ring_radius.is_finite() {
+                    self.ring_radius.clamp(0.01, 0.98)
+                } else {
+                    0.5
+                };
+                let thick = if self.ring_thickness.is_finite() {
+                    self.ring_thickness.clamp(0.02, 1.0)
+                } else {
+                    0.2
+                };
+                let d_ring = (dist - rad).abs();
+                let ring = 1.0 - smoothstep(0.0, thick, d_ring);
                 let edge_fade = 1.0 - smoothstep(0.84, 1.0, dist);
                 (ring * edge_fade).clamp(0.0, 1.0)
             }

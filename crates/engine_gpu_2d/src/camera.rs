@@ -231,41 +231,89 @@ fn hash_signed_unit(seed: u64, sample: u64) -> f32 {
 impl Camera2dRig {
     /// Adds trauma in `[0.0, 1.0]`, clamping at `1.0`.
     pub fn add_trauma(&mut self, amount: f32) {
-        self.trauma = (self.trauma + amount.max(0.0)).clamp(0.0, 1.0);
+        let base = if self.trauma.is_finite() {
+            self.trauma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let add = if amount.is_finite() {
+            amount.max(0.0)
+        } else {
+            0.0
+        };
+        self.trauma = (base + add).clamp(0.0, 1.0);
     }
 
     /// Advances the rig by one deterministic fixed tick toward `target_px`, enforcing deadzone,
     /// exponential smoothing, world-bounds clamping, and trauma decay.
     pub fn step_follow(&mut self, target_px: [f32; 2], dt_sec: f32) {
-        let dt = dt_sec.max(0.0);
+        let dt = if dt_sec.is_finite() {
+            dt_sec.max(0.0)
+        } else {
+            0.0
+        };
         self.tick = self.tick.wrapping_add(1);
+        for c in &mut self.center {
+            if !c.is_finite() {
+                *c = 0.0;
+            }
+        }
 
-        let dz_x = self.deadzone_half_px[0].max(0.0);
-        let dz_y = self.deadzone_half_px[1].max(0.0);
+        let dz_x = if self.deadzone_half_px[0].is_finite() {
+            self.deadzone_half_px[0].max(0.0)
+        } else {
+            0.0
+        };
+        let dz_y = if self.deadzone_half_px[1].is_finite() {
+            self.deadzone_half_px[1].max(0.0)
+        } else {
+            0.0
+        };
         let mut desired = self.center;
-        let dx = target_px[0] - self.center[0];
-        let dy = target_px[1] - self.center[1];
-        if dx > dz_x {
-            desired[0] = target_px[0] - dz_x;
-        } else if dx < -dz_x {
-            desired[0] = target_px[0] + dz_x;
+        if target_px[0].is_finite() {
+            let dx = target_px[0] - self.center[0];
+            if dx > dz_x {
+                desired[0] = target_px[0] - dz_x;
+            } else if dx < -dz_x {
+                desired[0] = target_px[0] + dz_x;
+            }
         }
-        if dy > dz_y {
-            desired[1] = target_px[1] - dz_y;
-        } else if dy < -dz_y {
-            desired[1] = target_px[1] + dz_y;
+        if target_px[1].is_finite() {
+            let dy = target_px[1] - self.center[1];
+            if dy > dz_y {
+                desired[1] = target_px[1] - dz_y;
+            } else if dy < -dz_y {
+                desired[1] = target_px[1] + dz_y;
+            }
         }
 
-        let alpha = if self.follow_stiffness <= 0.0 {
+        let alpha = if !self.follow_stiffness.is_finite() {
+            if self.follow_stiffness > 0.0 {
+                if dt > 0.0 { 1.0 } else { 0.0 }
+            } else {
+                1.0
+            }
+        } else if self.follow_stiffness <= 0.0 {
             1.0
+        } else if dt <= 0.0 {
+            0.0
         } else {
             1.0 - (-self.follow_stiffness * dt).exp()
         };
         self.center[0] += (desired[0] - self.center[0]) * alpha;
         self.center[1] += (desired[1] - self.center[1]) * alpha;
 
-        if let Some([min_x, min_y, max_x, max_y]) = self.world_bounds {
-            let z = self.zoom.clamp(0.1, 16.0);
+        if let Some([min_x, min_y, max_x, max_y]) = self.world_bounds
+            && min_x.is_finite()
+            && min_y.is_finite()
+            && max_x.is_finite()
+            && max_y.is_finite()
+        {
+            let z = if self.zoom.is_finite() {
+                self.zoom.clamp(0.1, 16.0)
+            } else {
+                1.0
+            };
             #[allow(clippy::cast_precision_loss)]
             let half_w = (self.viewport_px[0].max(1) as f32 * 0.5) / z;
             #[allow(clippy::cast_precision_loss)]
@@ -286,17 +334,41 @@ impl Camera2dRig {
             };
         }
 
-        self.trauma = (self.trauma - self.trauma_decay_per_sec.max(0.0) * dt).clamp(0.0, 1.0);
+        let cur_trauma = if self.trauma.is_finite() {
+            self.trauma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let decay = if !self.trauma_decay_per_sec.is_finite() {
+            if self.trauma_decay_per_sec > 0.0 && dt > 0.0 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            self.trauma_decay_per_sec.max(0.0) * dt
+        };
+        self.trauma = (cur_trauma - decay).clamp(0.0, 1.0);
     }
 
     /// Computes the current deterministic quadratic trauma screen-shake displacement in world pixels.
     #[must_use]
     pub fn shake_offset_px(&self) -> [f32; 2] {
-        let shake = self.trauma * self.trauma;
+        let tr = if self.trauma.is_finite() {
+            self.trauma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let shake = tr * tr;
         if shake <= 1e-5 {
             return [0.0, 0.0];
         }
-        let amp = shake * self.max_shake_offset_px.max(0.0);
+        let max_off = if self.max_shake_offset_px.is_finite() {
+            self.max_shake_offset_px.max(0.0)
+        } else {
+            0.0
+        };
+        let amp = shake * max_off;
         let nx = hash_signed_unit(self.seed, self.tick.wrapping_mul(2));
         let ny = hash_signed_unit(self.seed, self.tick.wrapping_mul(2).wrapping_add(1));
         [nx * amp, ny * amp]

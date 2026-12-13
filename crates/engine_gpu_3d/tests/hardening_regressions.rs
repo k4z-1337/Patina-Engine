@@ -421,3 +421,164 @@ fn color_lut_3d_and_shadow_projections_guard_nan_and_infinite_light_ranges() {
         "point_light_cube_face_view_projs must remain finite under Inf radius"
     );
 }
+
+#[test]
+fn skeleton_debug_lines_skinning_pose_and_decal_on_surface_guard_zero_and_non_finite_quaternions() {
+    use engine_gpu_3d::{
+        DebugLines3d, Decal3d, DecalShape3d, Joint3d, JointTransform3d, Skeleton3d,
+        SkeletonDebugStyle3d,
+    };
+
+    let id_ibm = glam::Mat4::IDENTITY.to_cols_array_2d();
+    let skel = Skeleton3d {
+        joints: vec![
+            Joint3d {
+                name: "root".into(),
+                parent: None,
+                rest_local: JointTransform3d::default(),
+                inverse_bind_matrix: id_ibm,
+            },
+            Joint3d {
+                name: "child".into(),
+                parent: Some(0),
+                rest_local: JointTransform3d::default(),
+                inverse_bind_matrix: id_ibm,
+            },
+        ],
+    };
+    let mut lines = DebugLines3d::default();
+    lines.skeleton_bones(
+        &skel,
+        &[
+            JointTransform3d {
+                rotation: [0.0, 0.0, 0.0, 0.0],
+                ..JointTransform3d::default()
+            },
+            JointTransform3d {
+                rotation: [f32::NAN, 0.0, 0.0, 1.0],
+                ..JointTransform3d::default()
+            },
+        ],
+        [0.0, 0.0, 0.0],
+        SkeletonDebugStyle3d::default(),
+    );
+    assert!(
+        !lines.overlay.is_empty()
+            && lines.overlay.iter().all(|seg| {
+                seg.start_world.iter().all(|v| v.is_finite())
+                    && seg.end_world.iter().all(|v| v.is_finite())
+            }),
+        "skeleton_bones with zero/NaN joint rotations must emit finite overlay segments: {:?}",
+        lines.overlay
+    );
+
+    let inf_q = JointTransform3d {
+        rotation: [f32::INFINITY, 0.0, 0.0, 1.0],
+        ..JointTransform3d::default()
+    };
+    assert!(
+        inf_q.to_mat4().is_finite(),
+        "JointTransform3d::to_mat4 with Inf rotation component must stay finite"
+    );
+    let big_q = JointTransform3d {
+        rotation: [1.0e20, 0.0, 0.0, 0.0],
+        ..JointTransform3d::default()
+    };
+    let blended = big_q.blend(JointTransform3d::default(), 0.5);
+    assert!(blended.to_mat4().is_finite());
+
+    let decal = Decal3d::on_surface(
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        f32::NAN,
+        [1.0, 0.5, 1.0],
+        DecalShape3d::SoftCircle,
+        [1.0; 4],
+    );
+    assert!(
+        decal.rotation.iter().all(|v| v.is_finite()),
+        "Decal3d::on_surface with NaN yaw must store finite rotation: {:?}",
+        decal.rotation
+    );
+}
+
+#[test]
+fn ray_intersect_aabb_local_rejects_nan_rays_and_inverted_aabbs() {
+    use engine_gpu_3d::{Aabb3d, picking::ray_intersect_aabb_local};
+
+    let valid_box = Aabb3d {
+        min: [-1.0, -1.0, -1.0],
+        max: [1.0, 1.0, 1.0],
+    };
+    assert!(
+        ray_intersect_aabb_local(glam::Vec3::NAN, glam::Vec3::NEG_Z, valid_box, 10.0).is_none(),
+        "NaN ray origin must never intersect Aabb3d"
+    );
+    assert!(
+        ray_intersect_aabb_local(
+            glam::Vec3::new(0.0, 0.0, 5.0),
+            glam::Vec3::NAN,
+            valid_box,
+            10.0
+        )
+        .is_none(),
+        "NaN ray direction must never intersect Aabb3d"
+    );
+
+    let inverted_box = Aabb3d {
+        min: [2.0, 2.0, 2.0],
+        max: [-2.0, -2.0, -2.0],
+    };
+    assert!(
+        ray_intersect_aabb_local(
+            glam::Vec3::new(0.0, 0.0, 5.0),
+            glam::Vec3::NEG_Z,
+            inverted_box,
+            10.0
+        )
+        .is_none(),
+        "inverted Aabb3d (min > max) must never intersect"
+    );
+}
+
+#[test]
+fn heightfield_generate_procedural_hills_preserves_serde_finiteness_invariants() {
+    let hf = Heightfield3d::generate_procedural_hills(
+        4,
+        4,
+        1.0,
+        [f64::NAN, 0.0, f64::INFINITY],
+        f32::INFINITY,
+        7,
+    );
+    let json = serde_json::to_string(&hf).unwrap();
+    let rt: Heightfield3d = serde_json::from_str(&json).expect(
+        "Heightfield3d::generate_procedural_hills must satisfy serde finiteness invariants",
+    );
+    assert_eq!(rt.width(), 4);
+    assert_eq!(rt.depth(), 4);
+}
+
+#[test]
+fn dof_3d_evaluate_signed_coc_guards_nan_and_infinite_depths() {
+    use engine_gpu_3d::DepthOfField3dSettings;
+
+    let bad = DepthOfField3dSettings {
+        enabled: true,
+        focus_distance: f32::INFINITY,
+        focus_range: f32::NAN,
+        near_blur_scale: f32::NAN,
+        far_blur_scale: f32::INFINITY,
+        ..DepthOfField3dSettings::default()
+    };
+    let coc_nan = bad.evaluate_signed_coc(f32::NAN);
+    let coc_inf = bad.evaluate_signed_coc(f32::INFINITY);
+    assert!(
+        coc_nan.is_finite() && (-1.0..=1.0).contains(&coc_nan),
+        "CoC on NaN depth must stay finite in [-1, 1], got {coc_nan}"
+    );
+    assert!(
+        coc_inf.is_finite() && (-1.0..=1.0).contains(&coc_inf),
+        "CoC on Inf focus/depth must stay finite in [-1, 1], got {coc_inf}"
+    );
+}

@@ -490,11 +490,14 @@ fn pack_normal_rgba8(nx: f32, ny: f32, nz: f32, alpha: u8) -> [u8; 4] {
     [q(nx), q(ny), q(nz), alpha]
 }
 
+/// Maximum width/height policy cap for procedural 2D normal-map generators (`1024 × 1024`, `4 MiB`).
+pub const MAX_NORMAL_MAP_DIM_2D: u32 = 1024;
+
 /// Generates a 2D tangent-space RGBA8 normal map for a smooth 3D hemisphere/dome of `diameter × diameter`
 /// pixels (`+X` right, `+Y` down in 2D screen coordinates, `+Z` toward viewer; transparent outside circle).
 #[must_use]
 pub fn generate_hemisphere_normal_map_2d(diameter: u32) -> Vec<u8> {
-    let d = diameter.max(2);
+    let d = diameter.clamp(2, MAX_NORMAL_MAP_DIM_2D);
     #[allow(clippy::cast_precision_loss)]
     let df = d as f32;
     let r = df * 0.5;
@@ -525,8 +528,8 @@ pub fn generate_hemisphere_normal_map_2d(diameter: u32) -> Vec<u8> {
 /// with sloped borders of `bevel_px` pixels around a flat center face.
 #[must_use]
 pub fn generate_beveled_tile_normal_map_2d(width: u32, height: u32, bevel_px: u32) -> Vec<u8> {
-    let w = width.max(2);
-    let h = height.max(2);
+    let w = width.clamp(2, MAX_NORMAL_MAP_DIM_2D);
+    let h = height.clamp(2, MAX_NORMAL_MAP_DIM_2D);
     let b = bevel_px.max(1).min(w / 2).min(h / 2);
     #[allow(clippy::cast_precision_loss)]
     let bf = b as f32;

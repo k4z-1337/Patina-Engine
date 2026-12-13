@@ -547,6 +547,17 @@ pub struct ShapePickHit2d {
 /// `SPRITE_BOUNDED_WGSL`'s center-pivot rotation) and returns the sampled texture UV on hit.
 #[must_use]
 pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Option<[f32; 2]> {
+    if !world_px[0].is_finite()
+        || !world_px[1].is_finite()
+        || !sprite.pos_px[0].is_finite()
+        || !sprite.pos_px[1].is_finite()
+        || !sprite.size_px[0].is_finite()
+        || !sprite.size_px[1].is_finite()
+        || !sprite.rotation_rad.is_finite()
+        || !sprite.uv_rect.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
     let w = sprite.size_px[0];
     let h = sprite.size_px[1];
     if w <= 0.0 || h <= 0.0 {
@@ -562,7 +573,13 @@ pub fn sprite_contains_world_point(sprite: &Sprite2d, world_px: [f32; 2]) -> Opt
     // Exact inverse of shader rotation: R(local) = (lx*c - ly*s, lx*s + ly*c).
     let lx = dx * c + dy * s;
     let ly = -dx * s + dy * c;
-    if lx < -half_w || lx > half_w || ly < -half_h || ly > half_h {
+    if !lx.is_finite()
+        || !ly.is_finite()
+        || lx < -half_w
+        || lx > half_w
+        || ly < -half_h
+        || ly > half_h
+    {
         return None;
     }
     let corner_u = (lx / w) + 0.5;
@@ -616,10 +633,18 @@ pub fn pick_top_sprite_2d(world_px: [f32; 2], sprites: &[Sprite2d]) -> Option<Pi
 /// Returns all [`VectorShape2d`]s containing `world_px`, sorted strictly **front-to-back**.
 #[must_use]
 pub fn pick_shapes_2d(world_px: [f32; 2], shapes: &[VectorShape2d]) -> Vec<ShapePickHit2d> {
+    if !world_px[0].is_finite() || !world_px[1].is_finite() {
+        return Vec::new();
+    }
     let mut hits = Vec::new();
     for (seq, shape) in shapes.iter().enumerate() {
         let dist = shape.signed_distance_px(world_px);
-        if dist > shape.stroke_width_px.max(0.0) * 0.5 {
+        let half_stroke = if shape.stroke_width_px.is_finite() {
+            shape.stroke_width_px.max(0.0) * 0.5
+        } else {
+            0.0
+        };
+        if !dist.is_finite() || dist > half_stroke {
             continue;
         }
         let Ok(shape_index) = u32::try_from(seq) else {

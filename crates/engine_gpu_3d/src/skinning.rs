@@ -32,11 +32,37 @@ impl Default for JointTransform3d {
 }
 
 fn norm_quat(q: Quat) -> Quat {
-    if q.length_squared() > 1e-12 {
-        q.normalize()
-    } else {
-        Quat::IDENTITY
+    let arr = q.to_array();
+    if !arr.iter().all(|v| v.is_finite()) {
+        return Quat::IDENTITY;
     }
+    let max_abs = arr[0]
+        .abs()
+        .max(arr[1].abs())
+        .max(arr[2].abs())
+        .max(arr[3].abs());
+    if max_abs <= 1e-12 {
+        return Quat::IDENTITY;
+    }
+    let inv_max = 1.0 / max_abs;
+    let sx = arr[0] * inv_max;
+    let sy = arr[1] * inv_max;
+    let sz = arr[2] * inv_max;
+    let sw = arr[3] * inv_max;
+    let len = (sx * sx + sy * sy + sz * sz + sw * sw).sqrt();
+    if !len.is_finite() || len <= 1e-12 {
+        return Quat::IDENTITY;
+    }
+    let inv_len = 1.0 / len;
+    Quat::from_xyzw(sx * inv_len, sy * inv_len, sz * inv_len, sw * inv_len)
+}
+
+fn clean_vec3(v: [f32; 3], fallback: f32) -> Vec3 {
+    Vec3::new(
+        if v[0].is_finite() { v[0] } else { fallback },
+        if v[1].is_finite() { v[1] } else { fallback },
+        if v[2].is_finite() { v[2] } else { fallback },
+    )
 }
 
 impl JointTransform3d {
@@ -45,9 +71,9 @@ impl JointTransform3d {
     pub fn to_mat4(self) -> Mat4 {
         let q = norm_quat(Quat::from_array(self.rotation));
         Mat4::from_scale_rotation_translation(
-            Vec3::from_array(self.scale),
+            clean_vec3(self.scale, 1.0),
             q,
-            Vec3::from_array(self.translation),
+            clean_vec3(self.translation, 0.0),
         )
     }
 

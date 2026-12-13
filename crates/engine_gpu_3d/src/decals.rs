@@ -199,9 +199,18 @@ impl Decal3d {
         shape: DecalShape3d,
         color: [f32; 4],
     ) -> Self {
-        let n = Vec3::from_array(surface_normal).normalize_or(Vec3::Y);
+        let n = if surface_normal.iter().all(|v| v.is_finite()) {
+            Vec3::from_array(surface_normal).normalize_or(Vec3::Y)
+        } else {
+            Vec3::Y
+        };
         let align = Quat::from_rotation_arc(Vec3::Y, n);
-        let spin = Quat::from_axis_angle(n, yaw_radians);
+        let clean_yaw = if yaw_radians.is_finite() {
+            yaw_radians
+        } else {
+            0.0
+        };
+        let spin = Quat::from_axis_angle(n, clean_yaw);
         let q = (spin * align).normalize();
         Self {
             position_world,

@@ -536,11 +536,35 @@ impl MeshCage2d {
         let c = cols.clamp(1, MAX_MESH_CAGE_CELLS_2D);
         let r = rows.clamp(1, MAX_MESH_CAGE_CELLS_2D);
         let count = usize::try_from((c + 1).saturating_mul(r + 1)).unwrap_or(4);
+        let clean_min = [
+            if bounds_min_px[0].is_finite() {
+                bounds_min_px[0]
+            } else {
+                0.0
+            },
+            if bounds_min_px[1].is_finite() {
+                bounds_min_px[1]
+            } else {
+                0.0
+            },
+        ];
+        let clean_size = [
+            if bounds_size_px[0].is_finite() && bounds_size_px[0] > 0.0 {
+                bounds_size_px[0].max(1e-3)
+            } else {
+                1.0
+            },
+            if bounds_size_px[1].is_finite() && bounds_size_px[1] > 0.0 {
+                bounds_size_px[1].max(1e-3)
+            } else {
+                1.0
+            },
+        ];
         Self {
             cols: c,
             rows: r,
-            bounds_min_px,
-            bounds_size_px: [bounds_size_px[0].max(1e-3), bounds_size_px[1].max(1e-3)],
+            bounds_min_px: clean_min,
+            bounds_size_px: clean_size,
             offsets_px: vec![[0.0, 0.0]; count],
         }
     }
@@ -559,6 +583,9 @@ impl MeshCage2d {
 
     /// Sets the displacement delta (in pixels) of control point `(ix, iy)`.
     pub fn set_offset(&mut self, ix: u32, iy: u32, delta_px: [f32; 2]) {
+        if !delta_px[0].is_finite() || !delta_px[1].is_finite() {
+            return;
+        }
         if ix <= self.cols
             && iy <= self.rows
             && let Ok(idx) = usize::try_from(iy * (self.cols + 1) + ix)

@@ -6,7 +6,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode};
-use glam::{Mat4, Quat, Vec3};
+use glam::Mat4;
 use serde::{Deserialize, Serialize};
 
 use crate::camera3d::Camera3d;
@@ -385,18 +385,13 @@ impl DebugLines3d {
         style: SkeletonDebugStyle3d,
     ) {
         let count = skeleton.joints.len();
-        if count == 0 {
+        if count == 0 || !root_world.iter().all(|v| v.is_finite()) {
             return;
         }
         let mut locals = Vec::with_capacity(count);
         for (i, j) in skeleton.joints.iter().enumerate() {
             let tr = pose.get(i).copied().unwrap_or(j.rest_local);
-            let q = Quat::from_array(tr.rotation).normalize();
-            locals.push(Mat4::from_scale_rotation_translation(
-                Vec3::from_array(tr.scale),
-                q,
-                Vec3::from_array(tr.translation),
-            ));
+            locals.push(tr.to_mat4());
         }
         let mut globals = vec![Mat4::IDENTITY; count];
         let mut resolved = vec![false; count];
@@ -433,7 +428,11 @@ impl DebugLines3d {
             ]
         };
 
-        let jr = style.joint_radius.max(0.01);
+        let jr = if style.joint_radius.is_finite() {
+            style.joint_radius.max(0.01)
+        } else {
+            0.06
+        };
         for (i, joint) in skeleton.joints.iter().enumerate() {
             let jp = pos_world(i);
             if let Some(p_idx) = joint.parent.and_then(|p| usize::try_from(p).ok())

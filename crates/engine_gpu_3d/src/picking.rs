@@ -316,6 +316,17 @@ pub fn ray_intersect_aabb_local(
     aabb: Aabb3d,
     max_t: f32,
 ) -> Option<(f32, f32)> {
+    if !origin.is_finite() || !dir.is_finite() || !max_t.is_finite() || max_t < 0.0 {
+        return None;
+    }
+    for axis in 0..3 {
+        if !aabb.min[axis].is_finite()
+            || !aabb.max[axis].is_finite()
+            || aabb.min[axis] > aabb.max[axis]
+        {
+            return None;
+        }
+    }
     let mut t_min = 0.0_f32;
     let mut t_max = max_t.max(0.0);
     let o = origin.to_array();
@@ -330,6 +341,9 @@ pub fn ray_intersect_aabb_local(
             let inv = 1.0 / da;
             let mut t0 = (aabb.min[axis] - o[axis]) * inv;
             let mut t1 = (aabb.max[axis] - o[axis]) * inv;
+            if !t0.is_finite() || !t1.is_finite() {
+                return None;
+            }
             if t0 > t1 {
                 std::mem::swap(&mut t0, &mut t1);
             }

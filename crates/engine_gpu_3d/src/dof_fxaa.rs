@@ -70,20 +70,57 @@ impl DepthOfField3dSettings {
     /// - `> 0.0`: far background out-of-focus
     #[must_use]
     pub fn evaluate_signed_coc(&self, linear_depth: f32) -> f32 {
-        let focus = self.focus_distance.max(0.1);
-        let range = self.focus_range.max(0.05);
+        if !linear_depth.is_finite() {
+            return if linear_depth.is_sign_positive() && linear_depth.is_infinite() {
+                if self.far_blur_scale.is_finite() {
+                    self.far_blur_scale.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
+        }
+        let focus = if self.focus_distance.is_finite() {
+            self.focus_distance.clamp(0.1, 1.0e6)
+        } else {
+            8.0
+        };
+        let range = if self.focus_range.is_finite() {
+            self.focus_range.clamp(0.05, 1.0e5)
+        } else {
+            2.0
+        };
+        let near_scale = if self.near_blur_scale.is_finite() {
+            self.near_blur_scale.clamp(0.0, 16.0)
+        } else {
+            1.0
+        };
+        let far_scale = if self.far_blur_scale.is_finite() {
+            self.far_blur_scale.clamp(0.0, 16.0)
+        } else {
+            1.0
+        };
         let delta = linear_depth - focus;
-        if delta.abs() <= range {
+        if !delta.is_finite() || delta.abs() <= range {
             return 0.0;
         }
         if delta < 0.0 {
             let near_span = (focus - range).max(0.25);
-            let t = ((-delta - range) / near_span) * self.near_blur_scale.max(0.0);
-            -t.clamp(0.0, 1.0)
+            let t = ((-delta - range) / near_span) * near_scale;
+            if t.is_finite() {
+                -t.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         } else {
             let far_span = (focus * 0.85 + range).max(0.5);
-            let t = ((delta - range) / far_span) * self.far_blur_scale.max(0.0);
-            t.clamp(0.0, 1.0)
+            let t = ((delta - range) / far_span) * far_scale;
+            if t.is_finite() {
+                t.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
         }
     }
 

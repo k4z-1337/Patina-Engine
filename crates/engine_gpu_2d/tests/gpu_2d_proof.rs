@@ -6135,3 +6135,118 @@ fn eight_channel_hardware_stencil_sprite_masks_match_cpu_lighting_ui_resize_and_
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn renderer2d_error_paths_leak_zero_textures_and_mesh2d_rejects_stale_slot_generations() {
+    use engine_gpu_2d::{Mesh2d, SPRITE_TABLE_SLOTS};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // 1. Stale TextureSlotHandle generation check on Mesh2d:
+    // Register pure-red texture -> `stale_slot`, unregister it, advance 3 frames so the slot index
+    // is recycled, register pure-green texture -> `reused_slot` (same index, newer generation!).
+    let red_slot = renderer
+        .register_rgba8_texture(&mut gpu, "red", 2, 2, &make_solid([240, 20, 20, 255]))
+        .unwrap();
+    renderer
+        .unregister_rgba8_texture(&mut gpu, red_slot)
+        .unwrap();
+    for _ in 0..3 {
+        let _ = renderer.render(&mut gpu, &cam, &[], None).unwrap();
+    }
+    let green_slot = renderer
+        .register_rgba8_texture(&mut gpu, "green", 2, 2, &make_solid([20, 240, 20, 255]))
+        .unwrap();
+    assert_eq!(red_slot.index(), green_slot.index());
+    assert_ne!(red_slot.generation(), green_slot.generation());
+
+    let stale_mesh = Mesh2d::textured_quad_deformed(
+        [[20.0, 20.0], [60.0, 20.0], [60.0, 60.0], [20.0, 60.0]],
+        [[0.25, 0.25]; 4],
+        [[1.0; 4]; 4],
+        red_slot,
+        Layer2d::ACTORS,
+    );
+    let (tex, _) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[],
+            &[stale_mesh],
+            &[],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+    let px = pixel(&gpu.readback_rgba8(tex).unwrap(), 40, 40);
+    assert_ne!(
+        px,
+        [20, 240, 20, 255],
+        "stale TextureSlotHandle on Mesh2d must never silently alias reused slot's green texture"
+    );
+
+    // 2. Error-path GPU handle cleanup: short byte slice & TableFull must leak 0 textures!
+    assert!(
+        renderer
+            .register_rgba8_texture(&mut gpu, "bad_bytes", 4, 4, &[255; 4])
+            .is_err()
+    );
+    assert!(
+        renderer
+            .replace_rgba8_texture(&mut gpu, green_slot, "bad_replace", 4, 4, &[255; 4])
+            .is_err()
+    );
+    assert!(
+        renderer
+            .register_sdf_font_atlas(&mut gpu, "bad_sdf", 4, 4, &[255; 4])
+            .is_err()
+    );
+    let mut filled = vec![green_slot];
+    for i in 1..(SPRITE_TABLE_SLOTS - 1) {
+        filled.push(
+            renderer
+                .register_rgba8_texture(&mut gpu, &format!("fill_{i}"), 1, 1, &[255; 4])
+                .unwrap(),
+        );
+    }
+    assert!(
+        renderer
+            .register_rgba8_texture(&mut gpu, "overflow_slot", 1, 1, &[255; 4])
+            .is_err(),
+        "32nd user texture must fail with TableFull"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(
+        leaked.textures, 0,
+        "error paths leaked GPU textures: {leaked:?}"
+    );
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}
