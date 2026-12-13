@@ -258,13 +258,7 @@ impl SideView2d {
                 continue;
             }
             let Some(PieceShape::Box { half_m }) = &p.shape else {
-                return Err(issue(
-                    "destruction.shapeless_piece",
-                    format!("pieces[{i}].shape"),
-                    "a shape on every structural piece",
-                    "none".into(),
-                    "Recook the structure; recipes give every piece a shape.",
-                ));
+                return Err(Issue::shapeless_piece(i));
             };
             view.pieces.insert(
                 p.id,

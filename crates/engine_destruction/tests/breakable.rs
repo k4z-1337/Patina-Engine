@@ -421,3 +421,41 @@ fn a_floor_saved_while_it_sags_gives_way_on_the_same_tick_after_loading() {
     }
     assert_eq!(broken_at(&journal), Some(first), "{journal:?}");
 }
+
+/// The first structural piece with no shape keeps a structure from standing in a side view;
+/// anchors need none, and a cooked recipe gives every piece one.
+#[test]
+fn a_structural_piece_with_no_shape_is_found_first_and_anchors_need_none() {
+    let four: StructureDef = serde_json::from_str(include_str!(
+        "../../../testdata/destruction/four_pillars.structure.json"
+    ))
+    .unwrap();
+    let i = four.shapeless().unwrap();
+    assert_eq!(
+        (i.code, i.path.as_str(), i.expected.as_str(), i.got.as_str()),
+        (
+            "destruction.shapeless_piece",
+            "pieces[1].shape",
+            "a shape on every structural piece",
+            "none"
+        )
+    );
+    assert_eq!(
+        i.hint,
+        "Recook the structure; recipes give every piece a shape."
+    );
+    assert!(four.check().is_empty(), "the data itself is fine");
+    let house: StructureDef = serde_json::from_str(include_str!(
+        "../../../testdata/destruction/dollhouse.structure.json"
+    ))
+    .unwrap();
+    assert!(house.pieces[0].shape.is_none(), "its anchor has no shape");
+    assert_eq!(house.shapeless(), None);
+    let mut one_off = house.clone();
+    one_off.pieces[5].shape = None;
+    assert_eq!(
+        one_off.shapeless().map(|i| i.path),
+        Some("pieces[5].shape".into())
+    );
+    assert_eq!(wall().shapeless(), None);
+}

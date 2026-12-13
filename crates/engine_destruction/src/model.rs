@@ -123,6 +123,19 @@ impl Issue {
             hint: hint.into(),
         }
     }
+
+    /// Structural piece `index` (in `pieces`) has no shape, so no side view, 2D or 3D, can stand
+    /// it: each stands one box per structural piece.
+    #[must_use]
+    pub fn shapeless_piece(index: usize) -> Self {
+        Self::new(
+            "destruction.shapeless_piece",
+            format!("pieces[{index}].shape"),
+            "a shape on every structural piece",
+            "none",
+            "Recook the structure; recipes give every piece a shape.",
+        )
+    }
 }
 
 fn count(n: usize) -> u64 {
@@ -130,6 +143,17 @@ fn count(n: usize) -> u64 {
 }
 
 impl StructureDef {
+    /// The first structural piece with no shape ([`Issue::shapeless_piece`]), which keeps the
+    /// structure from standing in a world: the 2D and 3D side views stand a box per structural
+    /// piece. Anchors and other pieces need none. The structure can still be built and analysed.
+    #[must_use]
+    pub fn shapeless(&self) -> Option<Issue> {
+        self.pieces
+            .iter()
+            .position(|p| p.role == Role::Structural && p.shape.is_none())
+            .map(Issue::shapeless_piece)
+    }
+
     /// Problems with the data itself: limits, unknown references, non-finite or impossible
     /// numbers. Empty when the structure can be built; [`Self::validate`] adds load checks.
     #[must_use]
