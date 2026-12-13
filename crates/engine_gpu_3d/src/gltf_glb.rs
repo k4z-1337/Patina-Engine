@@ -652,6 +652,8 @@ struct GltfAccessor {
     byte_offset: u64,
     #[serde(rename = "componentType")]
     component_type: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    normalized: bool,
     count: u32,
     #[serde(rename = "type")]
     accessor_type: String,
@@ -982,6 +984,7 @@ struct AccessorSlice<'a> {
     stride: usize,
     count: u32,
     component_type: u32,
+    normalized: bool,
 }
 
 fn resolve_accessor<'a>(
@@ -1119,6 +1122,7 @@ fn resolve_accessor<'a>(
         stride,
         count: acc.count,
         component_type: acc.component_type,
+        normalized: acc.normalized,
     })
 }
 
@@ -1385,14 +1389,20 @@ fn try_encode_rgba8_to_png(width: u32, height: u32, rgba8: &[u8]) -> Option<Vec<
 
 fn fallback_tangent_for_normal(normal: [f32; 3]) -> [f32; 4] {
     let n = if normal.iter().all(|c| c.is_finite()) {
-        let dv = glam::DVec3::new(
-            f64::from(normal[0]),
-            f64::from(normal[1]),
-            f64::from(normal[2]),
-        );
-        let len = dv.length();
-        if len.is_finite() && len > 1e-12 {
-            (dv / len).as_vec3()
+        let max_abs = normal[0].abs().max(normal[1].abs()).max(normal[2].abs());
+        if max_abs > 0.0 {
+            let inv = 1.0 / f64::from(max_abs);
+            let dv = glam::DVec3::new(
+                f64::from(normal[0]) * inv,
+                f64::from(normal[1]) * inv,
+                f64::from(normal[2]) * inv,
+            );
+            let len = dv.length();
+            if len.is_finite() && len > 0.0 {
+                (dv / len).as_vec3()
+            } else {
+                Vec3::Y
+            }
         } else {
             Vec3::Y
         }
@@ -1661,7 +1671,37 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
             let uvs = if let Some(&uv_idx) = prim.attributes.get("TEXCOORD_0") {
                 let s = resolve_accessor(&root, bin_bytes, uv_idx, "VEC2")?;
                 check_attr_vcount(s.count, pos_slice.count, "texcoords")?;
-                read_vec_f32::<2>(&s)?
+                match (s.component_type, s.normalized) {
+                    (COMP_FLOAT, false) => read_vec_f32::<2>(&s)?,
+                    (COMP_UNSIGNED_BYTE, true) => {
+                        let mut out = Vec::with_capacity(vcount);
+                        for i in 0..usize::try_from(s.count).unwrap_or(0) {
+                            let b = i * s.stride;
+                            out.push([
+                                f32::from(s.data[b]) / 255.0,
+                                f32::from(s.data[b + 1]) / 255.0,
+                            ]);
+                        }
+                        out
+                    }
+                    (COMP_UNSIGNED_SHORT, true) => {
+                        let mut out = Vec::with_capacity(vcount);
+                        for i in 0..usize::try_from(s.count).unwrap_or(0) {
+                            let b = i * s.stride;
+                            let u0 = u16::from_le_bytes([s.data[b], s.data[b + 1]]);
+                            let v0 = u16::from_le_bytes([s.data[b + 2], s.data[b + 3]]);
+                            out.push([f32::from(u0) / 65_535.0, f32::from(v0) / 65_535.0]);
+                        }
+                        out
+                    }
+                    (other, norm) => {
+                        return Err(GlbError::UnsupportedFormat {
+                            detail: format!(
+                                "unsupported TEXCOORD_0 componentType {other} (normalized={norm})"
+                            ),
+                        });
+                    }
+                }
             } else {
                 vec![[0.0, 0.0]; vcount]
             };
@@ -1720,21 +1760,43 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 let s = resolve_accessor(&root, bin_bytes, w_idx, "VEC4")?;
                 check_attr_vcount(s.count, pos_slice.count, "weights")?;
                 let mut out = Vec::with_capacity(vcount);
-                match s.component_type {
-                    COMP_FLOAT => {
+                match (s.component_type, s.normalized) {
+                    (COMP_FLOAT, false) => {
                         for w in read_vec_f32::<4>(&s)? {
                             out.push(pack_joint_weights(w));
                         }
                     }
-                    COMP_UNSIGNED_BYTE => {
+                    (COMP_UNSIGNED_BYTE, _) => {
                         for i in 0..usize::try_from(s.count).unwrap_or(0) {
                             let b = i * s.stride;
-                            out.push([s.data[b], s.data[b + 1], s.data[b + 2], s.data[b + 3]]);
+                            out.push(pack_joint_weights([
+                                f32::from(s.data[b]) / 255.0,
+                                f32::from(s.data[b + 1]) / 255.0,
+                                f32::from(s.data[b + 2]) / 255.0,
+                                f32::from(s.data[b + 3]) / 255.0,
+                            ]));
                         }
                     }
-                    other => {
+                    (COMP_UNSIGNED_SHORT, true) => {
+                        for i in 0..usize::try_from(s.count).unwrap_or(0) {
+                            let b = i * s.stride;
+                            let w0 = u16::from_le_bytes([s.data[b], s.data[b + 1]]);
+                            let w1 = u16::from_le_bytes([s.data[b + 2], s.data[b + 3]]);
+                            let w2 = u16::from_le_bytes([s.data[b + 4], s.data[b + 5]]);
+                            let w3 = u16::from_le_bytes([s.data[b + 6], s.data[b + 7]]);
+                            out.push(pack_joint_weights([
+                                f32::from(w0) / 65_535.0,
+                                f32::from(w1) / 65_535.0,
+                                f32::from(w2) / 65_535.0,
+                                f32::from(w3) / 65_535.0,
+                            ]));
+                        }
+                    }
+                    (other, norm) => {
                         return Err(GlbError::UnsupportedFormat {
-                            detail: format!("unsupported WEIGHTS_0 componentType {other}"),
+                            detail: format!(
+                                "unsupported WEIGHTS_0 componentType {other} (normalized={norm})"
+                            ),
                         });
                     }
                 }
@@ -1798,11 +1860,20 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 }
             };
 
-            let (material, textures, double_sided) = if let Some(gm) = prim
-                .material
-                .and_then(|m| usize::try_from(m).ok())
-                .and_then(|m| root.materials.get(m))
-            {
+            let resolved_gm = match prim.material {
+                Some(mat_idx) => {
+                    let m_usize = usize::try_from(mat_idx).unwrap_or(usize::MAX);
+                    let gm = root.materials.get(m_usize).ok_or(GlbError::OutOfBounds {
+                        context: "material_index",
+                        requested: u64::from(mat_idx),
+                        available: u64::try_from(root.materials.len()).unwrap_or(0),
+                    })?;
+                    Some(gm)
+                }
+                None => None,
+            };
+
+            let (material, textures, double_sided) = if let Some(gm) = resolved_gm {
                 let pbr = gm.pbr_metallic_roughness.as_ref();
                 let base_rgba = pbr
                     .and_then(|p| p.base_color_factor)
@@ -1848,7 +1919,11 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 let normal_image = match gm.normal_texture.as_ref() {
                     Some(info) => {
                         if let Some(scale) = info.scale {
-                            mat.normal_strength = scale.max(0.0);
+                            mat.normal_strength = if scale.is_finite() {
+                                scale.clamp(0.0, 16.0)
+                            } else {
+                                1.0
+                            };
                         } else {
                             mat.normal_strength = 1.0;
                         }
@@ -2528,6 +2603,7 @@ fn encode_glb_internal(
             buffer_view: Some(bv_idx),
             byte_offset: 0,
             component_type: comp_ty,
+            normalized: false,
             count,
             accessor_type: acc_ty.to_owned(),
             min: None,
@@ -3218,6 +3294,7 @@ pub fn encode_glb_scene(
             buffer_view: Some(bv_idx),
             byte_offset: 0,
             component_type: comp_ty,
+            normalized: false,
             count,
             accessor_type: acc_ty.to_owned(),
             min: None,

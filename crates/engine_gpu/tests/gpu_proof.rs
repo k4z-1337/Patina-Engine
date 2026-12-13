@@ -972,3 +972,230 @@ fn stale_handles_and_tier0_compute_rejection_fail_safely_without_panicking() {
         GpuError::InvalidHandle { kind: "buffer", .. }
     ));
 }
+
+#[test]
+fn captured_image_png_multi_block_roundtrip_and_sha256_parity() {
+    use engine_gpu::{CapturedImageRgba8, sha256_hex};
+
+    // 192 x 128 x 4 = 98,304 bytes (> 65,535 B -> exercises multi-block RFC 1951 stored DEFLATE + Adler-32 + CRC-32).
+    let (w, h) = (192_u32, 128_u32);
+    let mut raw = Vec::with_capacity(usize::try_from(w * h * 4).unwrap());
+    for y in 0..h {
+        for x in 0..w {
+            raw.push(u8::try_from((x * 3 + y) & 0xff).unwrap());
+            raw.push(u8::try_from((x + y * 5) & 0xff).unwrap());
+            raw.push(u8::try_from((x ^ y) & 0xff).unwrap());
+            raw.push(255_u8.wrapping_sub(u8::try_from((x + y) & 0x3f).unwrap()));
+        }
+    }
+    let img = CapturedImageRgba8::new(w, h, raw.clone()).unwrap();
+    let digest_a = img.sha256_hex();
+    assert_eq!(digest_a.len(), 64);
+
+    let png_bytes = img.encode_png_rgba8().unwrap();
+    let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+    let mut reader = decoder
+        .read_info()
+        .expect("RFC 2083 PNG header must decode");
+    let mut decoded_buf = vec![0_u8; reader.output_buffer_size().unwrap()];
+    let info = reader
+        .next_frame(&mut decoded_buf)
+        .expect("RFC 1950/1951 multi-block PNG IDAT must decode");
+    assert_eq!(info.width, w);
+    assert_eq!(info.height, h);
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    assert_eq!(&decoded_buf[..info.buffer_size()], raw.as_slice());
+
+    let roundtrip_img =
+        CapturedImageRgba8::new(w, h, decoded_buf[..info.buffer_size()].to_vec()).unwrap();
+    assert_eq!(roundtrip_img.sha256_hex(), digest_a);
+
+    let cropped = img.crop(17, 29, 31, 19).unwrap();
+    assert_eq!(cropped.width, 31);
+    assert_eq!(cropped.height, 19);
+    assert_eq!(cropped.pixel_rgba8(0, 0), img.pixel_rgba8(17, 29));
+    assert_eq!(cropped.pixel_rgba8(30, 18), img.pixel_rgba8(47, 47));
+    assert_ne!(sha256_hex(&png_bytes), digest_a);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU proof"
+)]
+fn live_capture_ring_subrect_bgra_swizzle_fifo_and_debug_pause_gate() {
+    use engine_gpu::{CaptureFrameTag, CaptureRing};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let baseline = gpu.resource_stats();
+
+    let mut ring = CaptureRing::new(3);
+    assert_eq!(ring.slot_count(), 3);
+    assert_eq!(
+        ring.allocated_buffer_count(),
+        0,
+        "CaptureRing must allocate zero GPU buffers until first capture"
+    );
+
+    let (tw, th) = (16_u32, 16_u32);
+    let mut rgba_src = Vec::with_capacity(16 * 16 * 4);
+    let mut bgra_src = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..th {
+        for x in 0..tw {
+            let r = u8::try_from(10 + x * 12).unwrap();
+            let g = u8::try_from(20 + y * 10).unwrap();
+            let b = u8::try_from(200 - x * 5 - y * 3).unwrap();
+            let a = 255_u8;
+            rgba_src.extend_from_slice(&[r, g, b, a]);
+            bgra_src.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+
+    let rgba_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "capture_test_rgba8".to_owned(),
+            width: tw,
+            height: th,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::COPY_SRC | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let bgra_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "capture_test_bgra8".to_owned(),
+            width: tw,
+            height: th,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::COPY_SRC | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(rgba_tex, &rgba_src).unwrap();
+    gpu.write_texture_2d(bgra_tex, &bgra_src).unwrap();
+
+    // 1. Canonical full & sub-rectangle readbacks must swizzle Bgra8Unorm to match Rgba8Unorm bit-for-bit!
+    let full_rgba = gpu.readback_rgba8_canonical(rgba_tex, 0).unwrap();
+    let full_bgra = gpu.readback_rgba8_canonical(bgra_tex, 0).unwrap();
+    assert_eq!(full_rgba, full_bgra);
+    assert_eq!(full_rgba.sha256_hex(), full_bgra.sha256_hex());
+
+    let sub_rgba = gpu
+        .readback_rgba8_canonical_region(rgba_tex, 0, [4, 5], [7, 6])
+        .unwrap();
+    let sub_bgra = gpu
+        .readback_rgba8_canonical_region(bgra_tex, 0, [4, 5], [7, 6])
+        .unwrap();
+    assert_eq!(sub_rgba, sub_bgra);
+    assert_eq!(sub_rgba, full_rgba.crop(4, 5, 7, 6).unwrap());
+
+    // 2. Explicit `FrameEncoder::copy_texture_region_to_buffer` sub-rect copy into a 256-byte row-aligned buffer.
+    let dst_buf = gpu
+        .create_buffer(&BufferDesc {
+            label: "subrect_copy_dst".to_owned(),
+            size_bytes: 256 * 4,
+            usage: BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
+        })
+        .unwrap();
+    let mut copy_enc = gpu.create_encoder("subrect_copy_enc");
+    copy_enc
+        .copy_texture_region_to_buffer(&gpu, rgba_tex, 0, [2, 3], [3, 4], dst_buf, 0, 256)
+        .unwrap();
+    gpu.try_submit(copy_enc).unwrap();
+    let raw_buf = gpu.readback_buffer(dst_buf).unwrap();
+    assert_eq!(
+        &raw_buf[0..4],
+        full_rgba.pixel_rgba8(2, 3).unwrap().as_slice()
+    );
+    assert_eq!(
+        &raw_buf[256..260],
+        full_rgba.pixel_rgba8(2, 4).unwrap().as_slice()
+    );
+
+    // 3. 3-slot `CaptureRing`: FIFO drain order, full-ring non-stalling `Ok(false)`, and `DebugPause` freeze gate!
+    let mut enc = gpu.create_encoder("capture_ring_batch");
+    for (i, (tex, orig)) in [
+        (rgba_tex, [0_u32, 0_u32]),
+        (bgra_tex, [3, 4]),
+        (rgba_tex, [8, 9]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let idx_u64 = u64::try_from(i).unwrap();
+        let ok = ring
+            .enqueue_capture(
+                &mut gpu,
+                &mut enc,
+                tex,
+                0,
+                CaptureFrameTag {
+                    frame_index: 10 + idx_u64,
+                    sim_tick: 100 + idx_u64,
+                    origin: orig,
+                    size: [5, 4],
+                },
+            )
+            .unwrap();
+        assert!(ok, "slot {i} must accept capture");
+    }
+    assert_eq!(ring.allocated_buffer_count(), 3);
+    // 4th enqueue while all 3 slots are occupied returns `Ok(false)` without stalling.
+    assert!(
+        !ring
+            .enqueue_capture(
+                &mut gpu,
+                &mut enc,
+                rgba_tex,
+                0,
+                CaptureFrameTag {
+                    frame_index: 13,
+                    sim_tick: 103,
+                    origin: [0, 0],
+                    size: [5, 4],
+                },
+            )
+            .unwrap()
+    );
+    gpu.try_submit(enc).unwrap();
+
+    let drained = ring.flush_ready_blocking(&gpu).unwrap();
+    assert_eq!(drained.len(), 3);
+    assert_eq!(drained[0].tag.frame_index, 10);
+    assert_eq!(drained[1].tag.frame_index, 11);
+    assert_eq!(drained[2].tag.frame_index, 12);
+    assert_eq!(drained[0].image, full_rgba.crop(0, 0, 5, 4).unwrap());
+    assert_eq!(drained[1].image, full_rgba.crop(3, 4, 5, 4).unwrap());
+    assert_eq!(drained[2].image, full_rgba.crop(8, 9, 5, 4).unwrap());
+
+    // `DebugPause` freeze gate rejects new enqueues cleanly.
+    ring.set_frozen(true);
+    assert!(ring.is_frozen());
+    let mut frozen_enc = gpu.create_encoder("frozen_capture_enc");
+    assert!(
+        !ring
+            .enqueue_capture(
+                &mut gpu,
+                &mut frozen_enc,
+                rgba_tex,
+                0,
+                CaptureFrameTag {
+                    frame_index: 20,
+                    sim_tick: 200,
+                    origin: [0, 0],
+                    size: [4, 4],
+                },
+            )
+            .unwrap()
+    );
+    gpu.try_submit(frozen_enc).unwrap();
+
+    ring.destroy(&mut gpu);
+    assert_eq!(ring.allocated_buffer_count(), 0);
+    gpu.destroy_buffer(dst_buf).unwrap();
+    gpu.destroy_texture(bgra_tex).unwrap();
+    gpu.destroy_texture(rgba_tex).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+}

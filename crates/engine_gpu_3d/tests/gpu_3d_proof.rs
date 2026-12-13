@@ -11212,3 +11212,237 @@ fn live_3d_gpu_encode_to_target_subviewport_load_margin_srgb_parity_stylized_ban
     assert_eq!(leaked.render_pipelines, 0);
     assert_eq!(leaked.bind_groups, 0);
 }
+
+#[test]
+fn unproject_pixel_depth_3d_exact_at_100km_across_perspective_ortho_and_oblique() {
+    use engine_gpu_3d::{
+        Camera3d, ProjectionMode3d, decode_depth_u24_rgba8, encode_depth_u24_rgba8,
+        unproject_pixel_depth_3d,
+    };
+
+    let sky_enc = encode_depth_u24_rgba8(0.42, false);
+    assert_eq!(decode_depth_u24_rgba8(sky_enc), (1.0, false));
+    let hit_enc = encode_depth_u24_rgba8(0.345_678_9, true);
+    let (dec_z, dec_hit) = decode_depth_u24_rgba8(hit_enc);
+    assert!(dec_hit);
+    assert!((dec_z - 0.345_678_9).abs() < 1.0e-7);
+
+    let cam = Camera3d {
+        position_world: [100_000.0, -50_000.0 + 3.0, 100_008.0],
+        target_world: [100_000.0, -50_000.0, 100_000.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_radians: 45.0_f32.to_radians(),
+        near: 0.2,
+        far: 120.0,
+    };
+    let vp_size = [320_u32, 180_u32];
+    let aspect = (vp_size[0] as f32) / (vp_size[1] as f32);
+    let world_pt = [100_001.25_f64, -49_999.40, 100_001.75];
+
+    for mode in [
+        ProjectionMode3d::Perspective,
+        ProjectionMode3d::Orthographic {
+            vertical_size: 12.0,
+        },
+        ProjectionMode3d::Oblique2p5d {
+            vertical_size: 14.0,
+            height_range_meters: 64.0,
+        },
+    ] {
+        let vp = cam.view_proj_camera_relative_with_projection(aspect, mode);
+        let rel = cam.relative_position(world_pt);
+        let clip = vp * glam::Vec4::new(rel.x, rel.y, rel.z, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        let px_x = (f64::from(ndc.x) * 0.5 + 0.5) * f64::from(vp_size[0]);
+        let px_y = (0.5 - f64::from(ndc.y) * 0.5) * f64::from(vp_size[1]);
+        let recovered =
+            unproject_pixel_depth_3d([px_x, px_y], vp_size, f64::from(ndc.z), &cam, mode)
+                .expect("point inside frustum must unproject");
+        for axis in 0..3 {
+            let err = (recovered[axis] - world_pt[axis]).abs();
+            assert!(
+                err < 1.0e-4,
+                "mode={mode:?} axis={axis}: +100 km unprojection error {err} m (got {recovered:?}, expected {world_pt:?})"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D capture and +100 km depth pin proof"
+)]
+fn live_3d_clean_capture_s1_ring_and_100km_scissored_depth_pin_unprojection() {
+    use engine_gpu::CaptureRing;
+    use engine_gpu_3d::{
+        Camera3d, CaptureMode3d, DebugLine3d, DebugView3d, DrawItem3d, GpuObjectPick3d, Material3d,
+        Renderer3d, Renderer3dConfig, Scene3d, generate_box,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let baseline = gpu.resource_stats();
+
+    let (vw, vh) = (96_u32, 72_u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: vw,
+            height: vh,
+            msaa_samples: 1,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            enable_cel_outlines: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(renderer.viewport_size_px(), [vw, vh]);
+    assert!(
+        renderer.depth_pin_texture().is_none(),
+        "depth_pin_texture must remain unallocated until sample_pin_at_pixel is used"
+    );
+
+    // 2.0 x 2.0 x 2.0 box (`half_extents = [1.0, 1.0, 1.0]`) centered at `[100_000.0, 0.0, 100_000.0]`
+    // -> front face sits at exact `z = 100_001.0`!
+    let box_mesh = renderer
+        .upload_mesh(&mut gpu, "s43_pin_box", &generate_box([1.0, 1.0, 1.0]))
+        .unwrap();
+
+    let mut scene = Scene3d {
+        camera: Camera3d {
+            position_world: [100_000.0, 0.0, 100_006.0],
+            target_world: [100_000.0, 0.0, 100_000.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 45.0_f32.to_radians(),
+            near: 0.5,
+            far: 50.0,
+        },
+        items: vec![DrawItem3d {
+            mesh: box_mesh,
+            position_world: [100_000.0, 0.0, 100_000.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: Material3d::pbr([0.18, 0.36, 0.82], 0.0, 0.6),
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    // Enable Studio selection outline + X-ray green debug line across center on `DebugView3d::Lit`:
+    scene.selection.enabled = true;
+    scene.selection.selected_items = vec![0];
+    scene.selection.outline_color = [1.0, 0.55, 0.05, 1.0];
+    scene.selection.fill_tint = [1.0, 0.50, 0.0, 0.45];
+    scene.debug_lines.overlay.push(DebugLine3d {
+        start_world: [99_997.0, 0.0, 100_002.0],
+        end_world: [100_003.0, 0.0, 100_002.0],
+        color: [0.0, 1.0, 0.0, 1.0],
+    });
+    scene.debug_view = DebugView3d::Lit;
+
+    let cap_tex = Renderer3d::create_capture_target(&mut gpu, [vw, vh], false).unwrap();
+
+    // 1. `CaptureMode3d::CleanTonemapped` (`ADR-0011` `S1` default) suppresses selection outline,
+    //    `debug_lines`, and diagnostic `DebugView3d` modes without mutating `scene`!
+    let (clean_stats, clean_img) = renderer
+        .capture_frame_rgba8(&mut gpu, cap_tex, &scene, CaptureMode3d::CleanTonemapped)
+        .unwrap();
+    assert!(
+        scene.selection.enabled,
+        "caller Scene3d must not be mutated"
+    );
+    assert!(!clean_stats.selection_outline_enabled);
+    assert_eq!(clean_stats.debug_line_segments_drawn, 0);
+
+    let (dbg_stats, dbg_img) = renderer
+        .capture_frame_rgba8(
+            &mut gpu,
+            cap_tex,
+            &scene,
+            CaptureMode3d::WithDebugAndSelection,
+        )
+        .unwrap();
+    assert!(dbg_stats.selection_outline_enabled);
+    assert_eq!(dbg_stats.debug_line_segments_drawn, 1);
+    assert_ne!(
+        clean_img.sha256_hex(),
+        dbg_img.sha256_hex(),
+        "CleanTonemapped must differ from WithDebugAndSelection when selection/gizmos are active"
+    );
+
+    // Also verify `DebugView3d::WorldNormal` is forced back to `DebugView3d::Lit` by `CleanTonemapped`!
+    scene.debug_view = DebugView3d::WorldNormal;
+    let (_, clean_from_diag) = renderer
+        .capture_frame_rgba8(&mut gpu, cap_tex, &scene, CaptureMode3d::CleanTonemapped)
+        .unwrap();
+    assert_eq!(scene.debug_view, DebugView3d::WorldNormal);
+    assert_eq!(clean_from_diag, clean_img);
+
+    // 2. Rolling `CaptureRing` (`encode_and_enqueue_capture`) + lossless PNG decode parity!
+    let mut ring = CaptureRing::new(2);
+    let (_, enq) = renderer
+        .encode_and_enqueue_capture(
+            &mut gpu,
+            &mut ring,
+            cap_tex,
+            &scene,
+            CaptureMode3d::CleanTonemapped,
+            5,
+            50,
+        )
+        .unwrap();
+    assert!(enq);
+    let completed = ring.flush_ready_blocking(&gpu).unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].image, clean_img);
+    let png = completed[0].image.encode_png_rgba8().unwrap();
+    let dec = png::Decoder::new(std::io::Cursor::new(&png));
+    let mut rdr = dec.read_info().unwrap();
+    let mut decoded = vec![0_u8; rdr.output_buffer_size().unwrap()];
+    let pinfo = rdr.next_frame(&mut decoded).unwrap();
+    assert_eq!((pinfo.width, pinfo.height), (vw, vh));
+    assert_eq!(&decoded[..pinfo.buffer_size()], clean_img.rgba8.as_slice());
+
+    // 3. `sample_pin_at_pixel` at `+100 km`: center `(48, 36)` hits box front face `z = 100_001.0`,
+    //    corner `(2, 2)` hits empty sky (`hit_geometry = false, picked_object = None, ndc_depth = 1.0`)!
+    let center_pin = renderer
+        .sample_pin_at_pixel(&mut gpu, &scene, vw / 2, vh / 2)
+        .unwrap()
+        .expect("in-bounds pixel must return Some(PinSample3d)");
+    assert!(renderer.depth_pin_texture().is_some());
+    assert!(center_pin.hit_geometry);
+    assert_eq!(
+        center_pin.picked_object,
+        Some(GpuObjectPick3d::Item { item_index: 0 })
+    );
+    assert!(
+        (center_pin.world_pos_m[0] - 100_000.0).abs() < 0.08
+            && (center_pin.world_pos_m[1] - 0.0).abs() < 0.08
+            && (center_pin.world_pos_m[2] - 100_001.0).abs() < 0.02,
+        "+100 km 3D pin sample must recover front face [100_000.0, 0.0, 100_001.0] accurately, got {:?}",
+        center_pin.world_pos_m
+    );
+
+    let sky_pin = renderer
+        .sample_pin_at_pixel(&mut gpu, &scene, 2, 2)
+        .unwrap()
+        .unwrap();
+    assert!(!sky_pin.hit_geometry);
+    assert_eq!(sky_pin.picked_object, None);
+    assert!((sky_pin.ndc_depth - 1.0).abs() < 1.0e-6);
+    assert!(
+        renderer
+            .sample_pin_at_pixel(&mut gpu, &scene, vw, vh)
+            .unwrap()
+            .is_none()
+    );
+
+    ring.destroy(&mut gpu);
+    gpu.destroy_texture(cap_tex).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+}

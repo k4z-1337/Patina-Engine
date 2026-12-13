@@ -18559,3 +18559,434 @@ fn live_2d_gpu_stencil_masks_scene_cache_zoom_bar_isolation_and_12phase_coexiste
     }
     assert_eq!(gpu.resource_stats(), baseline);
 }
+
+#[test]
+fn pin_unprojection_2d_exact_at_100km_across_ui_zoom_subpixel_and_bars() {
+    use engine_gpu_2d::{
+        ExtractedUi2d, HAssumptionSource2d, PinSpace2d, ScalingMode2d, UiQuad2d, UiTarget2d,
+        ViewportConfig2d, ViewportLayout2d, to_plane_2d, unproject_window_pin_2d,
+    };
+
+    // 64 x 36 logical world on 160 x 120 surface -> 2x integer scale (`128 x 72` aperture at `[16, 24]`).
+    let cfg = ViewportConfig2d {
+        internal_size_px: [64, 36],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [12, 16, 24, 255],
+        },
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&cfg, [160, 120]);
+    assert_eq!(layout.scale, 2);
+    assert_eq!(layout.dst_origin_px, [16, 24]);
+    assert_eq!(layout.dst_size_px, [128, 72]);
+
+    // `+100 km` camera origin (`100_000_000.0` world px at `art_zoom = 2 -> target_origin_texels = 200_000_000 - 1`
+    // so interior texel `(1, 1)` top-left sits at exact `[100_000_000.0, -75_000_000.0]`!).
+    let origin_texels = [200_000_000_i64 - 1, -150_000_000_i64 - 1];
+
+    // 1. Letterbox bar pixel `(10, 10)` outside UI returns `None`.
+    assert!(
+        unproject_window_pin_2d(
+            [10.5, 10.5],
+            &layout,
+            origin_texels,
+            [0.0, 0.0],
+            2,
+            None,
+            None
+        )
+        .is_none()
+    );
+
+    // 2. Top-left active aperture pixel `[16.0, 24.0]` -> interior `SceneTarget` `[1.0, 1.0]` -> exact `[1e8, -7.5e7]`!
+    let p0 = unproject_window_pin_2d(
+        [16.0, 24.0],
+        &layout,
+        origin_texels,
+        [0.0, 0.0],
+        2,
+        None,
+        None,
+    )
+    .expect("aperture top-left must unproject");
+    assert_eq!(p0.space, PinSpace2d::World2d);
+    assert_eq!(p0.h_source, HAssumptionSource2d::GroundZero);
+    assert!((p0.plane_px[0] - 100_000_000.0).abs() < 1e-8);
+    assert!((p0.plane_px[1] - (-75_000_000.0)).abs() < 1e-8);
+    assert_eq!(p0.world_xyh, [p0.plane_px[0], p0.plane_px[1], 0.0]);
+
+    // 3. Explicit `assumed_h_px = Some(24.5)` lifts `(x, y)` -> `(x, y + 24.5, 24.5)` and tags `PinDescriber`.
+    let ph = unproject_window_pin_2d(
+        [20.0, 32.0],
+        &layout,
+        origin_texels,
+        [0.0, 0.0],
+        2,
+        Some(24.5),
+        None,
+    )
+    .expect("aperture interior must unproject");
+    assert_eq!(ph.h_source, HAssumptionSource2d::PinDescriber);
+    // `dx = 4` physical px at `scale = 2` -> `+2` scene texels at `art_zoom = 2` -> `+1.0` world px!
+    // `dy = 8` physical px at `scale = 2` -> `+4` scene texels at `art_zoom = 2` -> `+2.0` world px!
+    assert!((ph.plane_px[0] - 100_000_001.0).abs() < 1e-8);
+    assert!((ph.plane_px[1] - (-74_999_998.0)).abs() < 1e-8);
+    assert!((ph.world_xyh[2] - 24.5).abs() < 1e-12);
+    assert!((ph.world_xyh[1] - (ph.plane_px[1] + 24.5)).abs() < 1e-8);
+    // Verify `to_plane_2d` relative delta round-trips `(Y - H) == plane_y`:
+    let rel_plane = to_plane_2d([
+        (ph.world_xyh[0] - 100_000_000.0) as f32,
+        (ph.world_xyh[1] - (-75_000_000.0)) as f32,
+        ph.world_xyh[2] as f32,
+    ]);
+    assert!((rel_plane[0] - 1.0).abs() < 1e-6 && (rel_plane[1] - 2.0).abs() < 1e-6);
+
+    // 4. Retained `Ui` quads take front-to-back precedence (honoring `clip_rect_px` and ignoring `alpha == 0`).
+    let ui_target = UiTarget2d::compute(&cfg, [160, 120]);
+    assert_eq!(ui_target.scale, 2);
+    let mut ui = ExtractedUi2d::new();
+    ui.push(UiQuad2d::solid(
+        [2.0, 2.0, 20.0, 16.0],
+        [0.2, 0.4, 0.9, 1.0],
+    )); // quad 0 (over letterbox bar!)
+    ui.push(
+        UiQuad2d::solid([2.0, 2.0, 20.0, 16.0], [1.0, 0.0, 0.0, 1.0])
+            .with_clip_rect(Some([10, 10, 12, 8])),
+    ); // quad 1 (clipped out at ui=(5, 5))
+    ui.push(UiQuad2d::solid(
+        [2.0, 2.0, 20.0, 16.0],
+        [1.0, 1.0, 1.0, 0.0],
+    )); // quad 2 (transparent)
+
+    // Physical `(10.0, 10.0)` -> UI `(5.0, 5.0)`: quad 2 is transparent, quad 1 is clipped out -> hits quad 0!
+    let ui_hit0 = unproject_window_pin_2d(
+        [10.0, 10.0],
+        &layout,
+        origin_texels,
+        [0.0, 0.0],
+        2,
+        None,
+        Some((&ui_target, &ui)),
+    )
+    .expect("UI quad over letterbox bar must hit");
+    assert_eq!(ui_hit0.space, PinSpace2d::Ui);
+    assert_eq!(ui_hit0.ui_quad_index, Some(0));
+    assert!((ui_hit0.ui_px[0] - 5.0).abs() < 1e-9);
+
+    // Physical `(24.0, 24.0)` -> UI `(12.0, 12.0)` inside quad 1's clip `[10..22, 10..18]` -> hits front-most quad 1!
+    let ui_hit1 = unproject_window_pin_2d(
+        [24.0, 24.0],
+        &layout,
+        origin_texels,
+        [0.0, 0.0],
+        2,
+        None,
+        Some((&ui_target, &ui)),
+    )
+    .expect("clipped front UI quad must hit inside clip rect");
+    assert_eq!(ui_hit1.space, PinSpace2d::Ui);
+    assert_eq!(ui_hit1.ui_quad_index, Some(1));
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D capture modes and CaptureRing proof"
+)]
+fn live_2d_capture_modes_s1_clean_vs_debug_overlay_visible_aperture_and_ring() {
+    use engine_gpu::{
+        BlendMode, CaptureRing, ClearColor, ColorAttachment, ColorTarget, ColorTargetState,
+        CullMode, DynamicBufferRing, FrameEncoder, LoadOp, PrimitiveTopology, RenderPassDesc,
+        RenderPipelineDesc, RenderPipelineHandle, ShaderDesc, StoreOp, TextureDesc, TextureFormat,
+        TextureHandle, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        CaptureMode2d, ExtractedLighting2d, ExtractedUi2d, LitSpriteInput2d, LookFrame2d,
+        LookFramePhases2d, LookPasses2d, LookSettings2d, OverlayPass2d, RenderPhase2d,
+        ScalingMode2d, SceneCache2d, UiQuad2d, UiTarget2d, ViewportConfig2d, ViewportLayout2d,
+    };
+
+    struct MagentaGizmoOverlay2d {
+        pipe: RenderPipelineHandle,
+    }
+    impl OverlayPass2d for MagentaGizmoOverlay2d {
+        fn encode_overlay(
+            &mut self,
+            device: &mut GpuDevice,
+            encoder: &mut FrameEncoder,
+            _ring: Option<&mut DynamicBufferRing>,
+            output_target: TextureHandle,
+            _output_format: TextureFormat,
+            _output_size: [u32; 2],
+        ) -> Result<u32, engine_gpu::GpuError> {
+            let desc = RenderPassDesc {
+                label: "s43_magenta_gizmo_overlay_2d".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: ColorTarget::Texture(output_target),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            };
+            encoder.render_pass(device, None, &desc, |rp| {
+                rp.set_pipeline(self.pipe)?;
+                rp.set_scissor_rect(20, 28, 12, 12);
+                rp.draw(0..3, 0..1);
+                Ok(())
+            })?;
+            Ok(1)
+        }
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let baseline = gpu.resource_stats();
+
+    let bar_rgba8 = [18_u8, 26, 44, 255];
+    let cfg = ViewportConfig2d {
+        internal_size_px: [64, 36],
+        scaling_mode: ScalingMode2d::Letterbox { bar_rgba8 },
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&cfg, [160, 120]);
+    assert_eq!(layout.dst_origin_px, [16, 24]);
+    assert_eq!(layout.dst_size_px, [128, 72]);
+
+    let mut scene_cache = SceneCache2d::new();
+    let st = scene_cache
+        .acquire(
+            &mut gpu,
+            layout.scene_target_size_px(),
+            layout.scene_target_size_px(),
+            false,
+            false,
+        )
+        .unwrap();
+    let out_target =
+        LookPasses2d::create_offscreen_output_target(&mut gpu, layout.surface_size_px, false)
+            .unwrap();
+
+    let emerald_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s43_2d_emerald_sprite".to_owned(),
+            width: 24,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(emerald_tex, &[32_u8, 220, 96, 255].repeat(24 * 16))
+        .unwrap();
+
+    let gizmo_sh = gpu
+        .create_shader(&ShaderDesc {
+            label: "s43_magenta_gizmo_sh".to_owned(),
+            wgsl: r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(vi & 1u) * 4 - 1);
+    let y = f32(i32(vi & 2u) * 2 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+}
+"#
+            .to_owned(),
+        })
+        .unwrap();
+    let gizmo_pipe = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "s43_magenta_gizmo_pipe".to_owned(),
+            shader: gizmo_sh,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+        .unwrap();
+
+    let sprites = [LitSpriteInput2d::ground_rgba(
+        1,
+        emerald_tex,
+        [24, 16],
+        [4.0, 4.0],
+    )];
+    let ui_target = UiTarget2d::compute(&cfg, layout.surface_size_px);
+    let mut ui = ExtractedUi2d::new();
+    // Gold HUD badge at UI `[60..72, 4..10]` -> physical `[120..144, 8..20]` (inside top letterbox bar!).
+    ui.push(UiQuad2d::solid(
+        [60.0, 4.0, 12.0, 6.0],
+        [1.0, 0.85, 0.15, 1.0],
+    ));
+
+    let settings = LookSettings2d::default();
+    let rig = ExtractedLighting2d::default();
+    let frame = LookFrame2d {
+        scene_target: st.color,
+        scene_target_size: st.size,
+        clear_scene: Some(ClearColor {
+            r: 0.05,
+            g: 0.07,
+            b: 0.10,
+            a: 1.0,
+        }),
+        output_target: out_target,
+        output_format: TextureFormat::Rgba8Unorm,
+        layout: &layout,
+        base_viewport_scale: layout.scale,
+        target_origin_texels: [-1, -1],
+        sub_texel_frac: [0.0, 0.0],
+        art_zoom: 1,
+        settings: &settings,
+        reduced_motion_period: None,
+        grade_lut_a: None,
+        grade_lut_b: None,
+        fog_state: None,
+        fog_noise_texture: None,
+        globals_vec4: [0.0; 4],
+        lit_rig: &rig,
+        sprites: &sprites,
+        shadow_casters: &[],
+        oblique_meshes: &[],
+        particle_batches: &[],
+        post_lights: &[],
+        ui: Some((&ui_target, &ui)),
+    };
+
+    let mut look_passes = LookPasses2d::new();
+    let mut gizmo = MagentaGizmoOverlay2d { pipe: gizmo_pipe };
+
+    // 1. `CleanScene`: exact `64x36` interior scene target (no 1px border, no UI, no magenta gizmo).
+    let mut ph = LookFramePhases2d {
+        opaque_3d: None,
+        debug_overlay: Some(&mut gizmo),
+        overlay_ring: None,
+        include_debug_overlay: true,
+    };
+    let (stats_scene, img_scene) = look_passes
+        .capture_frame_rgba8(
+            &mut gpu,
+            &frame,
+            None,
+            Some(&mut ph),
+            CaptureMode2d::CleanScene,
+        )
+        .unwrap();
+    assert!(
+        ph.include_debug_overlay,
+        "caller phase flag must be restored"
+    );
+    assert_eq!(stats_scene.debug_overlay_draws, 0);
+    assert_eq!((img_scene.width, img_scene.height), (64, 36));
+    let spx = img_scene.pixel_rgba8(10, 10).unwrap();
+    assert!(
+        spx[1] > 180 && spx[0] < 80,
+        "emerald sprite expected in CleanScene, got {spx:?}"
+    );
+
+    // 2. `CleanCompositeWithUi` (`ADR-0011` `S1` default): `160x120`, includes UI gold badge, omits magenta gizmo!
+    let (stats_s1, img_s1) = look_passes
+        .capture_frame_rgba8(
+            &mut gpu,
+            &frame,
+            None,
+            Some(&mut ph),
+            CaptureMode2d::CleanCompositeWithUi,
+        )
+        .unwrap();
+    assert_eq!(stats_s1.debug_overlay_draws, 0);
+    assert!(
+        !stats_s1
+            .executed_phases
+            .contains(&RenderPhase2d::DebugOverlay)
+    );
+    assert_eq!((img_s1.width, img_s1.height), (160, 120));
+    // `(24, 32)` is inside emerald sprite AND inside magenta gizmo scissor `[20..32, 28..40]` -> MUST be emerald, NOT magenta!
+    let clean_gizmo_spot = img_s1.pixel_rgba8(24, 32).unwrap();
+    assert!(
+        clean_gizmo_spot[1] > 180 && clean_gizmo_spot[0] < 80,
+        "S1 CleanCompositeWithUi must omit DebugOverlay magenta gizmo: got {clean_gizmo_spot:?}"
+    );
+    // Gold UI badge at `(126, 12)` IS included!
+    let ui_spot = img_s1.pixel_rgba8(126, 12).unwrap();
+    assert!(
+        ui_spot[0] > 230 && ui_spot[1] > 190 && ui_spot[2] < 80,
+        "S1 CleanCompositeWithUi must retain RenderPhase2d::Ui HUD: got {ui_spot:?}"
+    );
+
+    // 3. `VisibleApertureClean`: exact `128x72` active game aperture (letterbox bars stripped, gizmo omitted)!
+    let (_, img_ap) = look_passes
+        .capture_frame_rgba8(
+            &mut gpu,
+            &frame,
+            None,
+            Some(&mut ph),
+            CaptureMode2d::VisibleApertureClean,
+        )
+        .unwrap();
+    assert_eq!((img_ap.width, img_ap.height), (128, 72));
+    assert_eq!(img_ap, img_s1.crop(16, 24, 128, 72).unwrap());
+
+    // 4. `WithDebugOverlay`: includes magenta gizmo at `(24, 32)`!
+    let (stats_dbg, img_dbg) = look_passes
+        .capture_frame_rgba8(
+            &mut gpu,
+            &frame,
+            None,
+            Some(&mut ph),
+            CaptureMode2d::WithDebugOverlay,
+        )
+        .unwrap();
+    assert_eq!(stats_dbg.debug_overlay_draws, 1);
+    assert_eq!(img_dbg.pixel_rgba8(24, 32), Some([255, 0, 255, 255]));
+
+    // 5. Rolling `CaptureRing` (`encode_and_enqueue_capture`) + PNG decode proof!
+    let mut ring = CaptureRing::new(2);
+    let (_, enq) = look_passes
+        .encode_and_enqueue_capture(
+            &mut gpu,
+            &mut ring,
+            &frame,
+            None,
+            Some(&mut ph),
+            CaptureMode2d::VisibleApertureClean,
+            77,
+            770,
+        )
+        .unwrap();
+    assert!(enq);
+    let ready = ring.flush_ready_blocking(&gpu).unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].tag.frame_index, 77);
+    assert_eq!(ready[0].image, img_ap);
+    let png_bytes = ready[0].image.encode_png_rgba8().unwrap();
+    let dec = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+    let mut rdr = dec.read_info().unwrap();
+    let mut out_png = vec![0_u8; rdr.output_buffer_size().unwrap()];
+    let pinfo = rdr.next_frame(&mut out_png).unwrap();
+    assert_eq!((pinfo.width, pinfo.height), (128, 72));
+    assert_eq!(&out_png[..pinfo.buffer_size()], img_ap.rgba8.as_slice());
+
+    ring.destroy(&mut gpu);
+    gpu.destroy_render_pipeline(gizmo_pipe).unwrap();
+    gpu.destroy_shader(gizmo_sh).unwrap();
+    gpu.destroy_texture(emerald_tex).unwrap();
+    gpu.destroy_texture(out_target).unwrap();
+    scene_cache.destroy(&mut gpu).unwrap();
+    look_passes.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+}

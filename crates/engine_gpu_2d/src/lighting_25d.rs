@@ -16,7 +16,7 @@ use crate::light_proxy2d::{
 };
 use crate::shadow2d::{ShadowSettings2d, pillow_ellipse_rows_2d};
 use crate::sort_key::RenderLayer2d;
-use crate::world_space::{from_plane_2d, shadow_ground_point_2d};
+use crate::world_space::from_plane_2d;
 
 /// A geometry decision within this world-pixel distance of flipping is flagged as a tie (`ADR-0007` §10).
 pub const TIE_EPS_GEOM_PX_2D: f32 = 1.0 / 1024.0;
@@ -1252,15 +1252,17 @@ impl OcclusionMapCpu2d {
                 let carve = (opts.carve && p.is_carved())
                     .then_some((&c.alpha, part_cutoff_2d(p, c.alpha_cutoff)));
                 for gy in gy0..gy1 {
-                    #[allow(clippy::cast_precision_loss)]
-                    let y = ((gy as f32 + 0.5) + opts.offset[1]) - (c.foot[1] as f32);
+                    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                    let y = (((i64::from(gy) - i64::from(c.foot[1])) as f64 + 0.5)
+                        + f64::from(opts.offset[1])) as f32;
                     let Ok(dy_u) = usize::try_from(i64::from(gy) - i64::from(rect.y0)) else {
                         continue;
                     };
                     let row = dy_u * w;
                     for gx in gx0..gx1 {
-                        #[allow(clippy::cast_precision_loss)]
-                        let x = ((gx as f32 + 0.5) + opts.offset[0]) - (c.foot[0] as f32);
+                        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                        let x = (((i64::from(gx) - i64::from(c.foot[0])) as f64 + 0.5)
+                            + f64::from(opts.offset[0])) as f32;
                         let z = ground_zmax_2d(&p.shape, d, x, y, carve);
                         let Ok(dx_u) = usize::try_from(i64::from(gx) - i64::from(rect.x0)) else {
                             continue;
@@ -1293,6 +1295,13 @@ impl OcclusionMapCpu2d {
     /// Reads the map texel at `floor(q)` (`(0.0, 0, -∞)` outside `self.rect`).
     #[must_use]
     pub fn lookup(&self, q: [f32; 2]) -> MapSample2d {
+        self.lookup_f64([f64::from(q[0]), f64::from(q[1])])
+    }
+
+    /// Reads the map texel at `floor(q)` with `f64` world-pixel precision so `+100 km`
+    /// coordinates preserve sub-texel parity with near-origin coordinates.
+    #[must_use]
+    pub fn lookup_f64(&self, q: [f64; 2]) -> MapSample2d {
         if !(q[0].is_finite() && q[1].is_finite()) {
             return MapSample2d {
                 zq: 0.0,
@@ -1637,8 +1646,9 @@ pub fn light_ground_cpu_2d(
             let Some(&alb) = albedo.get(i) else {
                 return out;
             };
-            #[allow(clippy::cast_precision_loss)]
-            let p = [x as f32 + 0.5, y as f32 + 0.5, 0.0];
+            let p_d = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+            #[allow(clippy::cast_possible_truncation)]
+            let p = [p_d[0] as f32, p_d[1] as f32, 0.0];
             let mut gm = f32::INFINITY;
             let mut flip = false;
             let mut shadowed = 0_u8;
@@ -1646,7 +1656,7 @@ pub fn light_ground_cpu_2d(
             for (k, v) in vis.iter_mut().enumerate() {
                 *v = 1.0;
                 let Some(m) = f.map(k) else { continue };
-                let smp = m.lookup([p[0], p[1]]);
+                let smp = m.lookup_f64(p_d);
                 let sh = smp.zq > 0.0 + bias;
                 let bit = if k < 8 { 1_u8 << k } else { 0 };
                 if sh {
@@ -1663,7 +1673,7 @@ pub fn light_ground_cpu_2d(
                 };
                 gm = np_min_2d(gm, g);
                 for pm in f.perturbed(k) {
-                    flip |= (pm.lookup([p[0], p[1]]).zq > bias) != sh;
+                    flip |= (pm.lookup_f64(p_d).zq > bias) != sh;
                 }
             }
             let ao_contact = f.contact.get(i64::from(x), i64::from(y)).unwrap_or(false);
@@ -1772,8 +1782,12 @@ pub fn light_sprite_cpu_2d(
             } else {
                 nb
             };
-            #[allow(clippy::cast_precision_loss)]
-            let p = [(r.foot[0] as f32) + sx, (r.foot[1] as f32) + (sy + h), h];
+            let p_d = [
+                f64::from(r.foot[0]) + f64::from(sx),
+                f64::from(r.foot[1]) + f64::from(sy) + f64::from(h),
+            ];
+            #[allow(clippy::cast_possible_truncation)]
+            let p = [p_d[0] as f32, p_d[1] as f32, h];
             let card = !hit;
             let decide = |zq: f32, id: u16, thr: f32| {
                 if ground {
@@ -1798,6 +1812,7 @@ pub fn light_sprite_cpu_2d(
                     }
                 }
             };
+            let eps_d = f64::from(eps);
             let mut gm = f32::INFINITY;
             let mut flip = false;
             let mut shadowed = 0_u8;
@@ -1806,8 +1821,11 @@ pub fn light_sprite_cpu_2d(
                 *v = 1.0;
                 let Some(m) = f.map(k) else { continue };
                 let d = f.rig.lights[k].d;
-                let q = shadow_ground_point_2d(p, d);
-                let smp = m.lookup(q);
+                let q_d = [
+                    p_d[0] + f64::from(d[0]) * f64::from(h),
+                    p_d[1] + f64::from(d[1]) * f64::from(h),
+                ];
+                let smp = m.lookup_f64(q_d);
                 let bit = if k < 8 { 1_u8 << k } else { 0 };
                 if !smp.in_bounds {
                     q_outside |= bit;
@@ -1830,33 +1848,33 @@ pub fn light_sprite_cpu_2d(
                 };
                 gm = np_min_2d(gm, g);
                 for ax in 0..2 {
-                    let fr = q[ax] - q[ax].round_ties_even();
-                    if fr.abs() < eps {
-                        let nudge = if fr >= 0.0 { -2.0 * eps } else { 2.0 * eps };
-                        let mut q2 = q;
-                        q2[ax] = q[ax].round_ties_even() + nudge;
-                        let s2 = m.lookup(q2);
+                    let fr = q_d[ax] - q_d[ax].round_ties_even();
+                    if fr.abs() < eps_d {
+                        let nudge = if fr >= 0.0 { -2.0 * eps_d } else { 2.0 * eps_d };
+                        let mut q2_d = q_d;
+                        q2_d[ax] = q_d[ax].round_ties_even() + nudge;
+                        let s2 = m.lookup_f64(q2_d);
                         if decide(s2.zq, s2.id, thr_of(s2.texel, d)) != sh {
                             flip = true;
                         }
                     }
                 }
                 for pm in f.perturbed(k) {
-                    let s3 = pm.lookup(q);
+                    let s3 = pm.lookup_f64(q_d);
                     if decide(s3.zq, s3.id, thr) != sh {
                         flip = true;
                     }
                 }
             }
             #[allow(clippy::cast_possible_truncation)]
-            let gx = p[0].floor() as i64;
+            let gx = p_d[0].floor() as i64;
             #[allow(clippy::cast_possible_truncation)]
-            let gy = p[1].floor() as i64;
+            let gy = p_d[1].floor() as i64;
             let ao_here = f.contact.get(gx, gy);
             let ao_contact = ao_here.unwrap_or(false);
-            let fpy = p[1] - p[1].round_ties_even();
-            if fpy.abs() < eps && ao_here.is_some() {
-                let ry = p[1].round_ties_even();
+            let fpy = p_d[1] - p_d[1].round_ties_even();
+            if fpy.abs() < eps_d && ao_here.is_some() {
+                let ry = p_d[1].round_ties_even();
                 #[allow(clippy::cast_possible_truncation)]
                 let g2y = (if fpy >= 0.0 { ry - 0.5 } else { ry + 0.5 }).floor() as i64;
                 if let Some(v2) = f.contact.get(gx, g2y)

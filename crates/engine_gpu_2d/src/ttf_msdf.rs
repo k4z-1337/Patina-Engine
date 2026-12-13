@@ -2152,6 +2152,29 @@ pub fn bake_ttf_msdf_atlas(
     })
 }
 
+#[inline]
+fn clean_sdf_f32(v: f32, lo: f32, hi: f32, def: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { def }
+}
+
+#[inline]
+fn clean_sdf_rgba(rgba: [f32; 4], def_rgb: f32, def_a: f32) -> [f32; 4] {
+    [
+        clean_sdf_f32(rgba[0], 0.0, 16.0, def_rgb),
+        clean_sdf_f32(rgba[1], 0.0, 16.0, def_rgb),
+        clean_sdf_f32(rgba[2], 0.0, 16.0, def_rgb),
+        clean_sdf_f32(rgba[3], 0.0, 16.0, def_a),
+    ]
+}
+
+#[inline]
+fn clamp_f64_to_f32(v: f64) -> f32 {
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+    }
+}
+
 impl MsdfFont2d {
     /// Uploads this baked MSDF atlas into [`Renderer2d`] and returns its [`SdfFontHandle2d`].
     pub fn upload(
@@ -2183,38 +2206,39 @@ impl MsdfFont2d {
         font_size_px: f32,
         extra_line_spacing_px: f32,
     ) -> [f32; 2] {
-        let size = if font_size_px.is_finite() {
-            font_size_px.clamp(4.0, 4096.0)
-        } else {
-            20.0
-        };
-        let extra_spacing = if extra_line_spacing_px.is_finite() {
-            extra_line_spacing_px
+        let size = clean_sdf_f32(font_size_px, 4.0, 4096.0, 20.0);
+        let size_d = f64::from(size);
+        let extra_spacing_d = if extra_line_spacing_px.is_finite() {
+            f64::from(extra_line_spacing_px)
         } else {
             0.0
         };
-        let line_h = (self.line_height_em * size + extra_spacing).max(0.0);
-        let mut max_w = 0.0_f32;
-        let mut line_count = 0u32;
+        let line_h_d =
+            (f64::from(self.line_height_em) * size_d + extra_spacing_d).clamp(0.0, 1.0e9);
+        let mut max_w_d = 0.0_f64;
+        let mut line_count = 0_u64;
         for line in text.split('\n') {
             line_count = line_count.saturating_add(1);
-            let mut w = 0.0_f32;
+            let mut w_d = 0.0_f64;
             let mut prev: Option<char> = None;
             for ch in line.chars() {
                 if let Some(p) = prev {
-                    w += self.kerning_em(p, ch) * size;
+                    w_d += f64::from(self.kerning_em(p, ch)) * size_d;
                 }
-                w += self
+                w_d += self
                     .glyphs
                     .get(&ch)
-                    .map_or(0.5 * size, |m| m.advance_em * size);
+                    .map_or(0.5 * size_d, |m| f64::from(m.advance_em) * size_d);
                 prev = Some(ch);
             }
-            max_w = max_w.max(w);
+            max_w_d = max_w_d.max(w_d);
         }
         #[allow(clippy::cast_precision_loss)]
-        let total_h = (line_count as f32) * line_h;
-        [max_w, total_h]
+        let total_h_d = (line_count as f64) * line_h_d;
+        [
+            clamp_f64_to_f32(max_w_d).max(0.0),
+            clamp_f64_to_f32(total_h_d).max(0.0),
+        ]
     }
 
     /// Emits proportionally laid-out, pair-kerned GPU [`SdfGlyphQuad2d`] instances for `text`
@@ -2231,80 +2255,92 @@ impl MsdfFont2d {
         if !origin_px[0].is_finite() || !origin_px[1].is_finite() {
             return 0;
         }
-        let size = if style.font_size_px.is_finite() {
-            style.font_size_px.clamp(4.0, 4096.0)
-        } else {
-            20.0
-        };
-        let extra_spacing = if style.extra_line_spacing_px.is_finite() {
-            style.extra_line_spacing_px
+        let origin_x_d = f64::from(origin_px[0]);
+        let origin_y_d = f64::from(origin_px[1]);
+        let size = clean_sdf_f32(style.font_size_px, 4.0, 4096.0, 20.0);
+        let size_d = f64::from(size);
+        let extra_spacing_d = if style.extra_line_spacing_px.is_finite() {
+            f64::from(style.extra_line_spacing_px)
         } else {
             0.0
         };
-        let line_h = (self.line_height_em * size + extra_spacing).max(0.0);
-        let baseline_y0 = origin_px[1] + self.ascender_em * size;
+        let line_h_d =
+            (f64::from(self.line_height_em) * size_d + extra_spacing_d).clamp(0.0, 1.0e9);
+        let ascender_px_d = f64::from(self.ascender_em) * size_d;
+        let fill_rgba = clean_sdf_rgba(style.fill_rgba, 1.0, 1.0);
+        let outline_rgba = clean_sdf_rgba(style.outline_rgba, 0.0, 0.0);
+        let shadow_rgba = clean_sdf_rgba(style.shadow_rgba, 0.0, 0.0);
+        let outline_width_sdf = clean_sdf_f32(style.outline_width_sdf, 0.0, 0.5, 0.0);
+        let softness = clean_sdf_f32(style.softness, 0.0, 0.5, 0.06);
+        let shadow_ox = clean_sdf_f32(style.shadow_offset_px[0], -1.0e6, 1.0e6, 0.0);
+        let shadow_oy = clean_sdf_f32(style.shadow_offset_px[1], -1.0e6, 1.0e6, 0.0);
+        let sort_y = clean_sdf_f32(style.sort_y, -f32::MAX, f32::MAX, 0.0);
         let mut emitted = 0u32;
 
         for (line_idx, line) in text.split('\n').enumerate() {
-            let mut line_w = 0.0_f32;
+            let mut line_w_d = 0.0_f64;
             let mut prev_m: Option<char> = None;
             for c in line.chars() {
                 if let Some(p) = prev_m {
-                    line_w += self.kerning_em(p, c) * size;
+                    line_w_d += f64::from(self.kerning_em(p, c)) * size_d;
                 }
-                line_w += self
+                line_w_d += self
                     .glyphs
                     .get(&c)
-                    .map_or(0.5 * size, |m| m.advance_em * size);
+                    .map_or(0.5 * size_d, |m| f64::from(m.advance_em) * size_d);
                 prev_m = Some(c);
             }
-            let start_x = match style.align {
-                TextAlign2d::Left => origin_px[0],
-                TextAlign2d::Center => origin_px[0] - line_w * 0.5,
-                TextAlign2d::Right => origin_px[0] - line_w,
+            let local_start_x = match style.align {
+                TextAlign2d::Left => 0.0,
+                TextAlign2d::Center => -line_w_d * 0.5,
+                TextAlign2d::Right => -line_w_d,
             };
             #[allow(clippy::cast_precision_loss)]
-            let baseline_y = baseline_y0 + (line_idx as f32) * line_h;
-            let mut pen_x = start_x;
+            let local_baseline_y = ascender_px_d + (line_idx as f64) * line_h_d;
+            let mut local_pen_x = local_start_x;
             let mut prev_ch: Option<char> = None;
 
             for ch in line.chars() {
                 if let Some(p) = prev_ch {
-                    pen_x += self.kerning_em(p, ch) * size;
+                    local_pen_x += f64::from(self.kerning_em(p, ch)) * size_d;
                 }
                 prev_ch = Some(ch);
                 let Some(m) = self.glyphs.get(&ch) else {
-                    pen_x += 0.5 * size;
+                    local_pen_x += 0.5 * size_d;
                     continue;
                 };
                 if m.plane_width_em > 0.0 && m.plane_height_em > 0.0 {
                     let qw = m.plane_width_em * size;
                     let qh = m.plane_height_em * size;
-                    let qx = pen_x + m.plane_left_em * size;
-                    let qy = baseline_y + m.plane_top_em * size;
+                    let qx = clamp_f64_to_f32(
+                        origin_x_d + local_pen_x + f64::from(m.plane_left_em) * size_d,
+                    );
+                    let qy = clamp_f64_to_f32(
+                        origin_y_d + local_baseline_y + f64::from(m.plane_top_em) * size_d,
+                    );
                     let uv_w = m.uv_rect[2] - m.uv_rect[0];
                     let uv_h = m.uv_rect[3] - m.uv_rect[1];
-                    let sh_u = (style.shadow_offset_px[0] / qw.max(1.0)) * uv_w;
-                    let sh_v = (style.shadow_offset_px[1] / qh.max(1.0)) * uv_h;
+                    let sh_u = (shadow_ox / qw.max(1.0)) * uv_w;
+                    let sh_v = (shadow_oy / qh.max(1.0)) * uv_h;
                     out.push(SdfGlyphQuad2d {
                         font: handle,
                         pos_px: [qx, qy],
                         size_px: [qw, qh],
                         uv_rect: m.uv_rect,
-                        fill_rgba: style.fill_rgba,
-                        outline_rgba: style.outline_rgba,
-                        shadow_rgba: style.shadow_rgba,
-                        outline_width_sdf: style.outline_width_sdf,
+                        fill_rgba,
+                        outline_rgba,
+                        shadow_rgba,
+                        outline_width_sdf,
                         shadow_offset_uv: [sh_u, sh_v],
-                        softness: style.softness,
+                        softness,
                         layer: style.layer,
-                        sort_y: style.sort_y,
+                        sort_y,
                         clip_rect_px: None,
                         stable_id: stable_id_base.saturating_add(u64::from(emitted)),
                     });
                     emitted = emitted.saturating_add(1);
                 }
-                pen_x += m.advance_em * size;
+                local_pen_x += f64::from(m.advance_em) * size_d;
             }
         }
         emitted
@@ -2391,8 +2427,13 @@ impl MsdfFont2d {
             } else {
                 1.0
             };
-            let sc_size = (base_size * scale).max(4.0);
-            let outline = span.outline_rgba.unwrap_or(base_style.outline_rgba);
+            let sc_size = (base_size * scale).clamp(4.0, 16_384.0);
+            let span_fill = clean_sdf_rgba(span.fill_rgba, 1.0, 1.0);
+            let outline = clean_sdf_rgba(
+                span.outline_rgba.unwrap_or(base_style.outline_rgba),
+                0.0,
+                0.0,
+            );
             for ch in span.text.chars() {
                 if ch == '\n' {
                     if !cur_word.is_empty() {
@@ -2405,14 +2446,14 @@ impl MsdfFont2d {
                     }
                     tokens.push(Token::Space(StyledChar {
                         ch: ' ',
-                        fill_rgba: span.fill_rgba,
+                        fill_rgba: span_fill,
                         outline_rgba: outline,
                         size_px: sc_size,
                     }));
                 } else {
                     cur_word.push(StyledChar {
                         ch,
-                        fill_rgba: span.fill_rgba,
+                        fill_rgba: span_fill,
                         outline_rgba: outline,
                         size_px: sc_size,
                     });
@@ -2503,54 +2544,71 @@ impl MsdfFont2d {
         }
 
         // Emit quads line-by-line with alignment, cross-span kerning, and baseline alignment.
-        let mut emitted = 0u32;
-        let mut max_measured_w = 0.0_f32;
-        let mut cursor_y = origin_px[1];
+        let origin_x_d = f64::from(origin_px[0]);
+        let origin_y_d = f64::from(origin_px[1]);
+        let shadow_rgba = clean_sdf_rgba(base_style.shadow_rgba, 0.0, 0.0);
+        let outline_width_sdf = clean_sdf_f32(base_style.outline_width_sdf, 0.0, 0.5, 0.0);
+        let softness = clean_sdf_f32(base_style.softness, 0.0, 0.5, 0.06);
+        let shadow_ox = clean_sdf_f32(base_style.shadow_offset_px[0], -1.0e6, 1.0e6, 0.0);
+        let shadow_oy = clean_sdf_f32(base_style.shadow_offset_px[1], -1.0e6, 1.0e6, 0.0);
+        let sort_y = clean_sdf_f32(base_style.sort_y, -f32::MAX, f32::MAX, 0.0);
 
-        let extra_spacing = if base_style.extra_line_spacing_px.is_finite() {
-            base_style.extra_line_spacing_px
+        let mut emitted = 0u32;
+        let mut max_measured_w_d = 0.0_f64;
+        let mut local_cursor_y_d = 0.0_f64;
+
+        let extra_spacing_d = if base_style.extra_line_spacing_px.is_finite() {
+            f64::from(base_style.extra_line_spacing_px)
         } else {
             0.0
         };
         for line in &lines {
             let max_size_in_line = line.iter().map(|c| c.size_px).fold(base_size, f32::max);
-            let line_h = (self.line_height_em * max_size_in_line + extra_spacing).max(0.0);
-            let baseline_y = cursor_y + self.ascender_em * max_size_in_line;
+            let line_h_d = (f64::from(self.line_height_em) * f64::from(max_size_in_line)
+                + extra_spacing_d)
+                .clamp(0.0, 1.0e9);
+            let local_baseline_y_d =
+                local_cursor_y_d + f64::from(self.ascender_em) * f64::from(max_size_in_line);
 
-            let mut line_w = 0.0_f32;
+            let mut line_w_d = 0.0_f64;
             let mut prev_m: Option<char> = None;
             for &sc in line {
-                line_w += char_adv(prev_m, sc);
+                line_w_d += f64::from(char_adv(prev_m, sc));
                 prev_m = Some(sc.ch);
             }
-            max_measured_w = max_measured_w.max(line_w);
+            max_measured_w_d = max_measured_w_d.max(line_w_d);
 
-            let start_x = match base_style.align {
-                TextAlign2d::Left => origin_px[0],
-                TextAlign2d::Center => origin_px[0] - line_w * 0.5,
-                TextAlign2d::Right => origin_px[0] - line_w,
+            let local_start_x_d = match base_style.align {
+                TextAlign2d::Left => 0.0,
+                TextAlign2d::Center => -line_w_d * 0.5,
+                TextAlign2d::Right => -line_w_d,
             };
 
-            let mut pen_x = start_x;
+            let mut local_pen_x_d = local_start_x_d;
             let mut prev_ch: Option<char> = None;
             for &sc in line {
+                let sc_size_d = f64::from(sc.size_px);
                 if let Some(p) = prev_ch {
-                    pen_x += self.kerning_em(p, sc.ch) * sc.size_px;
+                    local_pen_x_d += f64::from(self.kerning_em(p, sc.ch)) * sc_size_d;
                 }
                 prev_ch = Some(sc.ch);
                 let Some(m) = self.glyphs.get(&sc.ch) else {
-                    pen_x += 0.5 * sc.size_px;
+                    local_pen_x_d += 0.5 * sc_size_d;
                     continue;
                 };
                 if m.plane_width_em > 0.0 && m.plane_height_em > 0.0 {
                     let qw = m.plane_width_em * sc.size_px;
                     let qh = m.plane_height_em * sc.size_px;
-                    let qx = pen_x + m.plane_left_em * sc.size_px;
-                    let qy = baseline_y + m.plane_top_em * sc.size_px;
+                    let qx = clamp_f64_to_f32(
+                        origin_x_d + local_pen_x_d + f64::from(m.plane_left_em) * sc_size_d,
+                    );
+                    let qy = clamp_f64_to_f32(
+                        origin_y_d + local_baseline_y_d + f64::from(m.plane_top_em) * sc_size_d,
+                    );
                     let uv_w = m.uv_rect[2] - m.uv_rect[0];
                     let uv_h = m.uv_rect[3] - m.uv_rect[1];
-                    let sh_u = (base_style.shadow_offset_px[0] / qw.max(1.0)) * uv_w;
-                    let sh_v = (base_style.shadow_offset_px[1] / qh.max(1.0)) * uv_h;
+                    let sh_u = (shadow_ox / qw.max(1.0)) * uv_w;
+                    let sh_v = (shadow_oy / qh.max(1.0)) * uv_h;
                     out.push(SdfGlyphQuad2d {
                         font: handle,
                         pos_px: [qx, qy],
@@ -2558,23 +2616,29 @@ impl MsdfFont2d {
                         uv_rect: m.uv_rect,
                         fill_rgba: sc.fill_rgba,
                         outline_rgba: sc.outline_rgba,
-                        shadow_rgba: base_style.shadow_rgba,
-                        outline_width_sdf: base_style.outline_width_sdf,
+                        shadow_rgba,
+                        outline_width_sdf,
                         shadow_offset_uv: [sh_u, sh_v],
-                        softness: base_style.softness,
+                        softness,
                         layer: base_style.layer,
-                        sort_y: base_style.sort_y,
+                        sort_y,
                         clip_rect_px,
                         stable_id: stable_id_base.saturating_add(u64::from(emitted)),
                     });
                     emitted = emitted.saturating_add(1);
                 }
-                pen_x += m.advance_em * sc.size_px;
+                local_pen_x_d += f64::from(m.advance_em) * sc_size_d;
             }
-            cursor_y += line_h;
+            local_cursor_y_d += line_h_d;
         }
 
-        (emitted, [max_measured_w, cursor_y - origin_px[1]])
+        (
+            emitted,
+            [
+                clamp_f64_to_f32(max_measured_w_d).max(0.0),
+                clamp_f64_to_f32(local_cursor_y_d).max(0.0),
+            ],
+        )
     }
 }
 

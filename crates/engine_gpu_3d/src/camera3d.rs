@@ -8,9 +8,18 @@
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
+fn orthogonal_right_for_forward(f: Vec3, up: Vec3) -> Vec3 {
+    let c = f.cross(up);
+    if c.is_finite() && c.length_squared() > 1.0e-12 {
+        return c.normalize();
+    }
+    let alt_up = if f.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+    f.cross(alt_up).normalize_or(Vec3::X)
+}
+
 pub(crate) fn look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
     let f = dir.normalize_or(Vec3::NEG_Z);
-    let s = f.cross(up).normalize_or(Vec3::X);
+    let s = orthogonal_right_for_forward(f, up);
     let u = s.cross(f);
     Mat4::from_cols(
         Vec4::new(s.x, u.x, -f.x, 0.0),
@@ -117,11 +126,22 @@ impl ProjectionMode3d {
     }
 }
 
-/// Exact GPU-free equivalent of `engine_mesh::projection::oblique_view_proj_xyh` mapping
-/// `ADR-0008` `(X, Y, H)` world pixels onto `[0, 1]` clip space for a target of `logical_size`
-/// (with `SceneTarget`'s `+2` texel margin) centred on `camera_xy_px` at integer `zoom`.
-#[must_use]
-pub fn oblique_view_proj_xyh(camera_xy_px: [f32; 2], zoom: u32, logical_size: [u32; 2]) -> Mat4 {
+fn clamp_f64_finite_f32(v: f64) -> f32 {
+    if v.is_finite() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+        }
+    } else {
+        0.0
+    }
+}
+
+fn oblique_view_proj_xyh_dmat4(
+    camera_xy_px: [f32; 2],
+    zoom: u32,
+    logical_size: [u32; 2],
+) -> glam::DMat4 {
     let z = zoom.max(1);
     let logical_w = logical_size[0].max(1);
     let logical_h = logical_size[1].max(1);
@@ -162,21 +182,31 @@ pub fn oblique_view_proj_xyh(camera_xy_px: [f32; 2], zoom: u32, logical_size: [u
     let near = bottom + reach;
     let span = (bottom - top) + 2.0 * reach;
 
-    #[allow(clippy::cast_possible_truncation)]
-    let (sx, sy, tx, ty, dz, tz) = (
-        (2.0 * zf / size_x) as f32,
-        (-2.0 * zf / size_y) as f32,
-        (-2.0 * orig_x / size_x - 1.0) as f32,
-        (2.0 * orig_y / size_y + 1.0) as f32,
-        (-1.0 / span) as f32,
-        (near / span) as f32,
-    );
+    let sx = 2.0 * zf / size_x;
+    let sy = -2.0 * zf / size_y;
+    let tx = -2.0 * orig_x / size_x - 1.0;
+    let ty = 2.0 * orig_y / size_y + 1.0;
+    let dz = -1.0 / span;
+    let tz = near / span;
 
-    Mat4::from_cols(
-        Vec4::new(sx, 0.0, 0.0, 0.0),
-        Vec4::new(0.0, sy, dz, 0.0),
-        Vec4::new(0.0, -sy, dz, 0.0),
-        Vec4::new(tx, ty, tz, 1.0),
+    glam::DMat4::from_cols(
+        glam::DVec4::new(sx, 0.0, 0.0, 0.0),
+        glam::DVec4::new(0.0, sy, dz, 0.0),
+        glam::DVec4::new(0.0, -sy, dz, 0.0),
+        glam::DVec4::new(tx, ty, tz, 1.0),
+    )
+}
+
+/// Exact GPU-free equivalent of `engine_mesh::projection::oblique_view_proj_xyh` mapping
+/// `ADR-0008` `(X, Y, H)` world pixels onto `[0, 1]` clip space for a target of `logical_size`
+/// (with `SceneTarget`'s `+2` texel margin) centred on `camera_xy_px` at integer `zoom`.
+#[must_use]
+pub fn oblique_view_proj_xyh(camera_xy_px: [f32; 2], zoom: u32, logical_size: [u32; 2]) -> Mat4 {
+    let base = oblique_view_proj_xyh_dmat4(camera_xy_px, zoom, logical_size);
+    Mat4::from_cols_array_2d(
+        &base
+            .to_cols_array_2d()
+            .map(|col| col.map(clamp_f64_finite_f32)),
     )
 }
 
@@ -195,11 +225,7 @@ pub fn oblique_view_proj_yup_meters(
     } else {
         32.0
     };
-    let base = glam::DMat4::from_cols_array_2d(
-        &oblique_view_proj_xyh(camera_xy_px, zoom, logical_size)
-            .to_cols_array_2d()
-            .map(|col| col.map(f64::from)),
-    );
+    let base = oblique_view_proj_xyh_dmat4(camera_xy_px, zoom, logical_size);
     let yup_to_xyh_px = glam::DMat4::from_cols(
         glam::DVec4::new(s, 0.0, 0.0, 0.0),
         glam::DVec4::new(0.0, 0.0, s, 0.0),
@@ -207,17 +233,11 @@ pub fn oblique_view_proj_yup_meters(
         glam::DVec4::W,
     );
     let prod = base * yup_to_xyh_px;
-    let clamp_f32 = |v: f64| -> f32 {
-        if v.is_finite() {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
-            }
-        } else {
-            0.0
-        }
-    };
-    Mat4::from_cols_array_2d(&prod.to_cols_array_2d().map(|col| col.map(clamp_f32)))
+    Mat4::from_cols_array_2d(
+        &prod
+            .to_cols_array_2d()
+            .map(|col| col.map(clamp_f64_finite_f32)),
+    )
 }
 
 /// Narrows a camera-relative `f64` delta (within view frustum precision) to `f32` for GPU matrices.
@@ -447,19 +467,31 @@ impl Camera3d {
         scale: [f32; 3],
     ) -> Mat4 {
         let rel = self.relative_position(world_pos);
-        let clean_ry = if rotation_y_radians.is_finite() {
-            rotation_y_radians
+        let rot_y = if rotation_y_radians.is_finite() {
+            if rotation_y_radians.abs() > std::f32::consts::TAU {
+                let (s_d, c_d) = f64::from(rotation_y_radians)
+                    .rem_euclid(std::f64::consts::TAU)
+                    .sin_cos();
+                #[allow(clippy::cast_possible_truncation)]
+                let (s, c) = (s_d as f32, c_d as f32);
+                Mat4::from_cols(
+                    Vec4::new(c, 0.0, -s, 0.0),
+                    Vec4::Y,
+                    Vec4::new(s, 0.0, c, 0.0),
+                    Vec4::W,
+                )
+            } else {
+                Mat4::from_rotation_y(rotation_y_radians)
+            }
         } else {
-            0.0
+            Mat4::IDENTITY
         };
         let clean_scale = Vec3::new(
             if scale[0].is_finite() { scale[0] } else { 1.0 },
             if scale[1].is_finite() { scale[1] } else { 1.0 },
             if scale[2].is_finite() { scale[2] } else { 1.0 },
         );
-        Mat4::from_translation(rel)
-            * Mat4::from_rotation_y(clean_ry)
-            * Mat4::from_scale(clean_scale)
+        Mat4::from_translation(rel) * rot_y * Mat4::from_scale(clean_scale)
     }
 
     /// Returns orthonormal camera basis `(right, up, forward)` in world/camera-relative axes.
@@ -467,7 +499,7 @@ impl Camera3d {
     pub fn basis_vectors(&self) -> (Vec3, Vec3, Vec3) {
         let forward = self.look_direction_f64();
         let up_hint = normalize_vec3_f64_or(self.up, Vec3::Y);
-        let right = forward.cross(up_hint).normalize_or(Vec3::X);
+        let right = orthogonal_right_for_forward(forward, up_hint);
         let up = right.cross(forward).normalize_or(Vec3::Y);
         (right, up, forward)
     }

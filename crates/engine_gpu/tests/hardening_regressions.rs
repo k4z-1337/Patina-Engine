@@ -3792,3 +3792,294 @@ fn repro_s42_bug2_pass_plan_resolves_transitive_fallback_target_and_cascades_opt
         Err(PassValidationError::UninitializedRead { .. })
     ));
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+)]
+fn repro_s43_bug1_pipeline_entry_stage_ubo_sampler_and_mrt_bytes_per_sample_validation() {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use engine_gpu::{
+            BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
+            ComputePipelineDesc, GpuDevice, GpuError, NegotiationPolicy, RenderPipelineDesc,
+            ShaderDesc, ShaderStages, TextureFormat,
+        };
+
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+            .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+        let sh = gpu
+            .create_shader(&ShaderDesc {
+                label: "s43_sh".to_owned(),
+                wgsl: r#"
+@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+@compute @workgroup_size(1) fn cs_main() {}
+"#
+                .to_owned(),
+            })
+            .unwrap();
+
+        // 1. Swapped stage (fragment fn passed as `vertex_entry`) & missing/swapped compute entry
+        //    must return structured `Err(GpuError::InvalidDescriptor)` without panicking inside `wgpu`:
+        assert!(matches!(
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "bad_stage".to_owned(),
+                shader: sh,
+                vertex_entry: "fs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                ..RenderPipelineDesc::default()
+            }),
+            Err(GpuError::InvalidDescriptor { .. })
+        ));
+        if gpu.capabilities().has_compute {
+            assert!(matches!(
+                gpu.create_compute_pipeline(&ComputePipelineDesc {
+                    label: "wrong_stage_cs".to_owned(),
+                    shader: sh,
+                    entry_point: "vs_main".to_owned(),
+                    bind_group_layouts: Vec::new(),
+                }),
+                Err(GpuError::InvalidDescriptor { .. })
+            ));
+        }
+
+        // 2. Excessive per-stage UBOs & Samplers must return structured `Err(GpuError)` before `wgpu` panics:
+        let ubo_entries: Vec<BindGroupLayoutEntry> = (0..256_u32)
+            .map(|b| BindGroupLayoutEntry {
+                binding: b,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            })
+            .collect();
+        assert!(
+            gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "too_many_ubos".to_owned(),
+                entries: ubo_entries,
+            })
+            .is_err()
+        );
+
+        let samp_entries: Vec<BindGroupLayoutEntry> = (0..256_u32)
+            .map(|b| BindGroupLayoutEntry {
+                binding: b,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::Sampler,
+                array_count: None,
+            })
+            .collect();
+        assert!(
+            gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "too_many_samplers".to_owned(),
+                entries: samp_entries,
+            })
+            .is_err()
+        );
+
+        // 3. 5 x `Rgba32Float` (`5 * 16 = 80 B/sample`, exceeding WebGPU/device `max_color_attachment_bytes_per_sample`
+        //    even though `5 <= 8` `max_color_attachments`!) must fail cleanly with `Err(GpuError)`:
+        let sh_mrt = gpu
+            .create_shader(&ShaderDesc {
+                label: "s43_mrt_sh".to_owned(),
+                wgsl: r#"
+struct MrtOut {
+    @location(0) c0: vec4<f32>,
+    @location(1) c1: vec4<f32>,
+    @location(2) c2: vec4<f32>,
+    @location(3) c3: vec4<f32>,
+    @location(4) c4: vec4<f32>,
+    @location(5) c5: vec4<f32>,
+    @location(6) c6: vec4<f32>,
+    @location(7) c7: vec4<f32>,
+};
+@vertex fn vs_mrt() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+@fragment fn fs_mrt() -> MrtOut {
+    var o: MrtOut;
+    return o;
+}
+"#
+                .to_owned(),
+            })
+            .unwrap();
+        assert!(
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "mrt_bytes_overflow".to_owned(),
+                shader: sh_mrt,
+                vertex_entry: "vs_mrt".to_owned(),
+                fragment_entry: Some("fs_mrt".to_owned()),
+                color_targets: vec![
+                    ColorTargetState {
+                        format: TextureFormat::Rgba32Float,
+                        blend: BlendMode::Opaque,
+                    };
+                    8
+                ],
+                ..RenderPipelineDesc::default()
+            })
+            .is_err()
+        );
+
+        gpu.destroy_shader(sh_mrt).unwrap();
+        gpu.destroy_shader(sh).unwrap();
+    }
+}
+
+#[test]
+fn repro_s43_bug2_feature_registry_cross_feature_cascade_duplicate_target_and_zero_pass_required() {
+    use engine_gpu::{
+        BackendKind, DeclaredPass, DeclaredTarget, DeviceKind, FeatureManifest, FeaturePlanError,
+        FeatureStatus, GpuCapabilities, GpuTier, PassKind, PassValidationError, RenderFeature,
+        RenderFeatureRegistry, ResourceTableMode, TextureFormat,
+    };
+
+    let tier0_caps = GpuCapabilities {
+        tier: GpuTier::Tier0WebGl2Compat,
+        backend: BackendKind::Gl,
+        device_kind: DeviceKind::IntegratedGpu,
+        adapter_name: "tier0".to_owned(),
+        has_compute: false,
+        has_storage_buffers: false,
+        has_indirect_draw: false,
+        has_timestamps: false,
+        has_hdr_render_targets: false,
+        has_texture_binding_arrays: false,
+        has_subgroups: false,
+        resource_table_mode: ResourceTableMode::CompatBatched,
+        max_texture_dimension_2d: 2048,
+        max_texture_array_layers: 256,
+        max_bind_groups: 4,
+        max_sampled_textures_per_stage: 16,
+        max_storage_buffers_per_stage: 0,
+        max_binding_array_elements: 0,
+        max_uniform_buffer_binding_bytes: 65_536,
+        max_storage_buffer_binding_bytes: 0,
+        max_buffer_size_bytes: 256 * 1024 * 1024,
+        max_compute_workgroups_per_dim: 0,
+        max_compute_invocations_per_workgroup: 0,
+        max_msaa_samples_rgba8: 4,
+        max_msaa_samples_hdr: 1,
+        min_uniform_buffer_offset_alignment: 256,
+        min_storage_buffer_offset_alignment: 256,
+        fallback_reason: None,
+    };
+
+    struct OptProducer;
+    impl RenderFeature for OptProducer {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "opt_producer".to_owned(),
+                version: 1,
+                required_tier: GpuTier::Tier2WebGpuEnhanced,
+                optional: true,
+                fallback_description: "skipped on tier0".to_owned(),
+                declared_targets: vec![DeclaredTarget {
+                    name: "aux_buf".to_owned(),
+                    format: TextureFormat::Rgba8Unorm,
+                    external: false,
+                }],
+                declared_passes: vec![DeclaredPass {
+                    name: "produce_aux".to_owned(),
+                    kind: PassKind::Render,
+                    outputs: vec!["aux_buf".to_owned()],
+                    optional: true,
+                    ..DeclaredPass::default()
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+    struct OptConsumer;
+    impl RenderFeature for OptConsumer {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "opt_consumer".to_owned(),
+                version: 1,
+                required_tier: GpuTier::Tier0WebGl2Compat,
+                optional: true,
+                fallback_description: "skipped when aux_buf unavailable".to_owned(),
+                declared_targets: vec![DeclaredTarget {
+                    name: "final_aux".to_owned(),
+                    format: TextureFormat::Rgba8Unorm,
+                    external: false,
+                }],
+                declared_passes: vec![DeclaredPass {
+                    name: "consume_aux".to_owned(),
+                    kind: PassKind::Render,
+                    inputs: vec!["aux_buf".to_owned()],
+                    outputs: vec!["final_aux".to_owned()],
+                    optional: true,
+                    ..DeclaredPass::default()
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+
+    // 1. Tier0 skips OptProducer at manifest level; OptConsumer must cascade-skip cleanly instead of crashing with UnknownTarget!
+    let mut reg = RenderFeatureRegistry::new();
+    reg.register(Box::new(OptProducer)).unwrap();
+    reg.register(Box::new(OptConsumer)).unwrap();
+    let compiled = reg
+        .compile_plan(&tier0_caps)
+        .expect("downstream optional consumer feature must cascade-skip");
+    assert!(compiled.pass_plan.active_passes.is_empty());
+    assert!(matches!(
+        compiled.feature_statuses["opt_consumer"],
+        FeatureStatus::SkippedUnsupported { .. }
+    ));
+
+    // 2. Conflicting target format on a disabled optional feature must still be caught as DuplicateTarget!
+    struct ConflictingTargetFeat;
+    impl RenderFeature for ConflictingTargetFeat {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "conflict_feat".to_owned(),
+                version: 1,
+                optional: true,
+                declared_targets: vec![DeclaredTarget {
+                    name: "aux_buf".to_owned(),
+                    format: TextureFormat::Rgba16Float,
+                    external: false,
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+    reg.register(Box::new(ConflictingTargetFeat)).unwrap();
+    reg.set_enabled("conflict_feat", false);
+    assert!(matches!(
+        reg.compile_plan(&tier0_caps),
+        Err(FeaturePlanError::InvalidPassPlan(PassValidationError::DuplicateTarget { ref name })) if name == "aux_buf"
+    ));
+
+    // 3. Required (`optional: false`) feature whose passes all skip (or has 0 passes) must fail with UnsupportedRequiredFeature!
+    struct BrokenRequiredFeat;
+    impl RenderFeature for BrokenRequiredFeat {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "broken_required".to_owned(),
+                version: 1,
+                optional: false,
+                declared_passes: vec![DeclaredPass {
+                    name: "opt_compute_inside_req".to_owned(),
+                    kind: PassKind::Compute,
+                    optional: true,
+                    ..DeclaredPass::default()
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+    let mut req_reg = RenderFeatureRegistry::new();
+    req_reg.register(Box::new(BrokenRequiredFeat)).unwrap();
+    assert!(matches!(
+        req_reg.compile_plan(&tier0_caps),
+        Err(FeaturePlanError::UnsupportedRequiredFeature { ref feature, .. }) if feature == "broken_required"
+    ));
+}

@@ -77,7 +77,7 @@ pub fn select_shadow_lights_2d(
     sorted.sort_by_key(|l| l.stable_id);
 
     let mut ranked: ShadowLights2d = [None, None];
-    let mut scores = [f32::NEG_INFINITY; 2];
+    let mut scores = [f64::NEG_INFINITY; 2];
     let elevation = if settings.min_shadow_elevation_deg.is_finite() {
         settings.min_shadow_elevation_deg.clamp(0.01, 90.0)
     } else {
@@ -95,14 +95,14 @@ pub fn select_shadow_lights_2d(
     };
 
     for light in &sorted {
-        if !light.shadows {
+        if !light.shadows || !light.intensity.is_finite() || light.intensity <= 0.0 {
             continue;
         }
         let Some(raw_d) = shadow_offset_per_height_2d(light.direction) else {
             continue;
         };
-        let energy = luma709_2d(light.color) * light.intensity;
-        if !energy.is_finite() || energy <= scores[1] {
+        let energy = f64::from(luma709_2d(light.color)) * f64::from(light.intensity);
+        if !energy.is_finite() || energy <= 0.0 || energy <= scores[1] {
             continue;
         }
         let mut dx = f64::from(raw_d[0]);

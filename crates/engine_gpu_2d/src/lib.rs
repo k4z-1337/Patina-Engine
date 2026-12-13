@@ -20,6 +20,7 @@ pub mod atlas;
 pub mod autotile_terrain2d;
 pub mod bloom_post2d;
 pub mod camera;
+pub mod capture2d;
 pub mod composite;
 pub mod destruction2d;
 pub mod destruction_fx2d;
@@ -99,6 +100,9 @@ pub use camera::{
     ZoomRequest, ZoomResolution, ZoomScales, ZoomStop, allowed_zoom_scales, camera_pose_digest_u64,
     camera_trace_digest_u64, engine_camera, mul_mat4_vec4_2d, replay_camera_rig, resolve_zoom,
     zoom_step_count, zoomed_scale,
+};
+pub use capture2d::{
+    CaptureMode2d, HAssumptionSource2d, PinSpace2d, ResolvedPin2d, unproject_window_pin_2d,
 };
 pub use composite::{
     COMPOSITE_UPSCALE_2D_WGSL, CompositeUniform2d, CompositeUpscaler2d, ScalingMode2d,

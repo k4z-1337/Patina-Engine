@@ -773,7 +773,9 @@ pub(crate) fn freeze_capabilities(
         && granted_features.contains(native_binding_array_req)
         && granted_limits.max_binding_array_elements_per_shader_stage > 0;
 
-    let has_hdr_render_targets = !policy.force_tier0_compat && probe.rgba16f_renderable_filterable;
+    let strip_optional_hdr =
+        policy.force_tier0_compat || (forced_compat && probe.backend != BackendKind::Gl);
+    let has_hdr_render_targets = !strip_optional_hdr && probe.rgba16f_renderable_filterable;
 
     let tier = if !has_compute || !has_storage_buffers {
         GpuTier::Tier0WebGl2Compat
@@ -865,7 +867,7 @@ pub(crate) fn freeze_capabilities(
             0
         },
         max_msaa_samples_rgba8: if probe.rgba8_msaa_4x { 4 } else { 1 },
-        max_msaa_samples_hdr: if !policy.force_tier0_compat && probe.rgba16f_msaa_4x {
+        max_msaa_samples_hdr: if !strip_optional_hdr && probe.rgba16f_msaa_4x {
             4
         } else {
             1
@@ -1097,6 +1099,27 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("forced"))
         );
+
+        // Also verify reduced_retry (`forced_compat = true` while `policy.force_tier0_compat = false`)
+        // strips `has_hdr_render_targets` and clamps `max_msaa_samples_hdr` to 1:
+        let default_policy = NegotiationPolicy::default();
+        let mut hdr_probe = probe.clone();
+        hdr_probe.rgba16f_renderable_filterable = true;
+        hdr_probe.rgba16f_msaa_4x = true;
+        let retry = plan_device_request(&hdr_probe, &default_policy)
+            .reduced_retry
+            .expect("reduced_retry present");
+        let retry_caps = freeze_capabilities(
+            &hdr_probe,
+            &default_policy,
+            retry.required_features,
+            &retry.required_limits,
+            retry.forced_compat,
+            retry.fallback_reason,
+        );
+        assert_eq!(retry_caps.tier, GpuTier::Tier0WebGl2Compat);
+        assert!(!retry_caps.has_hdr_render_targets);
+        assert_eq!(retry_caps.max_msaa_samples_hdr, 1);
     }
 
     #[test]

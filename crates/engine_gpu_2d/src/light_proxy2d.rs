@@ -921,10 +921,10 @@ pub fn exit_height_2d(
     foot_px: [i32; 2],
     shadow_offset_d: [f32; 2],
 ) -> f32 {
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     let o = [
-        (q_texel[0] as f32 + 0.5) - (foot_px[0] as f32),
-        (q_texel[1] as f32 + 0.5) - (foot_px[1] as f32),
+        ((q_texel[0].saturating_sub(i64::from(foot_px[0]))) as f64 + 0.5) as f32,
+        ((q_texel[1].saturating_sub(i64::from(foot_px[1]))) as f64 + 0.5) as f32,
         0.0,
     ];
     let dir = [-shadow_offset_d[0], -shadow_offset_d[1], 1.0];

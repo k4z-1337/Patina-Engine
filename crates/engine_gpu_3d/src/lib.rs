@@ -36,6 +36,7 @@
 
 pub mod bridge25d;
 pub mod camera3d;
+pub mod capture3d;
 pub mod cluster;
 pub mod culling;
 pub mod debris3d;
@@ -73,6 +74,10 @@ pub use camera3d::{
     Camera3d, DirectionalLight3d, Fog3dSettings, OBLIQUE_HEIGHT_RANGE_3D, PointLight3d,
     ProjectionMode3d, SpotLight3d, normal_matrix_from_model, oblique_view_proj_xyh,
     oblique_view_proj_yup_meters,
+};
+pub use capture3d::{
+    CaptureMode3d, PinSample3d, decode_depth_u24_rgba8, decode_pin_sample_rgba8_3d,
+    encode_depth_u24_rgba8, unproject_pixel_depth_3d,
 };
 pub use cluster::{
     CLUSTER_COUNT, CLUSTER_CULL_COMPUTE_WGSL, CLUSTER_PACKED_VEC4S, CLUSTER_X, CLUSTER_Y,

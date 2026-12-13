@@ -81,6 +81,31 @@ pub struct VectorShape2d {
     pub stable_id: u64,
 }
 
+#[inline]
+const fn clean_f32(v: f32, lo: f32, hi: f32, def: f32) -> f32 {
+    if v.is_finite() {
+        if v < lo {
+            lo
+        } else if v > hi {
+            hi
+        } else {
+            v
+        }
+    } else {
+        def
+    }
+}
+
+#[inline]
+const fn clean_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        clean_f32(rgba[0], 0.0, 16.0, 0.0),
+        clean_f32(rgba[1], 0.0, 16.0, 0.0),
+        clean_f32(rgba[2], 0.0, 16.0, 0.0),
+        clean_f32(rgba[3], 0.0, 16.0, 0.0),
+    ]
+}
+
 impl VectorShape2d {
     /// Creates a rounded rectangle from top-left `pos_px` and `size_px`.
     #[must_use]
@@ -90,24 +115,51 @@ impl VectorShape2d {
         corner_radius_px: f32,
         fill_rgba: [f32; 4],
     ) -> Self {
-        let half = [size_px[0].max(0.0) * 0.5, size_px[1].max(0.0) * 0.5];
-        let center = [pos_px[0] + half[0], pos_px[1] + half[1]];
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
+        let px = if pos_px[0].is_finite() {
+            f64::from(pos_px[0])
+        } else {
+            0.0
+        };
+        let py = if pos_px[1].is_finite() {
+            f64::from(pos_px[1])
+        } else {
+            0.0
+        };
+        let sx = if size_px[0].is_finite() {
+            f64::from(size_px[0]).max(0.0)
+        } else {
+            0.0
+        };
+        let sy = if size_px[1].is_finite() {
+            f64::from(size_px[1]).max(0.0)
+        } else {
+            0.0
+        };
+        let half = [clamp_f32(sx * 0.5).max(0.0), clamp_f32(sy * 0.5).max(0.0)];
+        let center = [clamp_f32(px + sx * 0.5), clamp_f32(py + sy * 0.5)];
+        let max_r = half[0].min(half[1]);
         Self {
             kind: SdfShapeKind2d::RoundedRect,
             center_px: center,
             half_extents_px: half,
             rotation_rad: 0.0,
-            param_px: corner_radius_px.clamp(0.0, half[0].min(half[1])),
+            param_px: clean_f32(corner_radius_px, 0.0, max_r, 0.0),
             stroke_width_px: 0.0,
             aa_width_px: 0.0,
-            fill_rgba,
+            fill_rgba: clean_rgba(fill_rgba),
             stroke_rgba: [0.0; 4],
             shadow_rgba: [0.0; 4],
             shadow_offset_px: [0.0; 2],
             shadow_blur_px: 0.0,
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
-            sort_y: pos_px[1] + size_px[1],
+            sort_y: clamp_f32(py + sy),
             clip_rect_px: None,
             stable_id: 0,
         }
@@ -116,23 +168,28 @@ impl VectorShape2d {
     /// Creates a circle centered at `center_px` with `radius_px`.
     #[must_use]
     pub fn circle(center_px: [f32; 2], radius_px: f32, fill_rgba: [f32; 4]) -> Self {
-        let r = radius_px.max(0.0);
+        let cx = clean_f32(center_px[0], -f32::MAX, f32::MAX, 0.0);
+        let cy = clean_f32(center_px[1], -f32::MAX, f32::MAX, 0.0);
+        let r = clean_f32(radius_px, 0.0, f32::MAX, 0.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let sort_y =
+            (f64::from(cy) + f64::from(r)).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
         Self {
             kind: SdfShapeKind2d::Circle,
-            center_px,
+            center_px: [cx, cy],
             half_extents_px: [r, r],
             rotation_rad: 0.0,
             param_px: 0.0,
             stroke_width_px: 0.0,
             aa_width_px: 0.0,
-            fill_rgba,
+            fill_rgba: clean_rgba(fill_rgba),
             stroke_rgba: [0.0; 4],
             shadow_rgba: [0.0; 4],
             shadow_offset_px: [0.0; 2],
             shadow_blur_px: 0.0,
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
-            sort_y: center_px[1] + r,
+            sort_y,
             clip_rect_px: None,
             stable_id: 0,
         }
@@ -146,24 +203,29 @@ impl VectorShape2d {
         inner_radius_px: f32,
         fill_rgba: [f32; 4],
     ) -> Self {
-        let outer = outer_radius_px.max(0.0);
-        let inner = inner_radius_px.clamp(0.0, outer);
+        let cx = clean_f32(center_px[0], -f32::MAX, f32::MAX, 0.0);
+        let cy = clean_f32(center_px[1], -f32::MAX, f32::MAX, 0.0);
+        let outer = clean_f32(outer_radius_px, 0.0, f32::MAX, 0.0);
+        let inner = clean_f32(inner_radius_px, 0.0, outer, 0.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let sort_y = (f64::from(cy) + f64::from(outer))
+            .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
         Self {
             kind: SdfShapeKind2d::Ring,
-            center_px,
+            center_px: [cx, cy],
             half_extents_px: [outer, outer],
             rotation_rad: 0.0,
             param_px: inner,
             stroke_width_px: 0.0,
             aa_width_px: 0.0,
-            fill_rgba,
+            fill_rgba: clean_rgba(fill_rgba),
             stroke_rgba: [0.0; 4],
             shadow_rgba: [0.0; 4],
             shadow_offset_px: [0.0; 2],
             shadow_blur_px: 0.0,
             layer: Layer2d::UI,
             blend: BlendMode::AlphaBlend,
-            sort_y: center_px[1] + outer,
+            sort_y,
             clip_rect_px: None,
             stable_id: 0,
         }
@@ -207,7 +269,7 @@ impl VectorShape2d {
             param_px: 0.0,
             stroke_width_px: 0.0,
             aa_width_px: 0.0,
-            fill_rgba,
+            fill_rgba: clean_rgba(fill_rgba),
             stroke_rgba: [0.0; 4],
             shadow_rgba: [0.0; 4],
             shadow_offset_px: [0.0; 2],
@@ -230,31 +292,34 @@ impl VectorShape2d {
     /// Attaches a crisp anti-aliased border stroke centered on the shape boundary.
     #[must_use]
     pub const fn with_stroke(mut self, width_px: f32, rgba: [f32; 4]) -> Self {
-        self.stroke_width_px = width_px.max(0.0);
-        self.stroke_rgba = rgba;
+        self.stroke_width_px = clean_f32(width_px, 0.0, 1.0e6, 0.0);
+        self.stroke_rgba = clean_rgba(rgba);
         self
     }
 
     /// Attaches a soft world-aligned drop shadow beneath the shape.
     #[must_use]
     pub const fn with_shadow(mut self, offset_px: [f32; 2], blur_px: f32, rgba: [f32; 4]) -> Self {
-        self.shadow_offset_px = offset_px;
-        self.shadow_blur_px = blur_px.max(0.0);
-        self.shadow_rgba = rgba;
+        self.shadow_offset_px = [
+            clean_f32(offset_px[0], -1.0e6, 1.0e6, 0.0),
+            clean_f32(offset_px[1], -1.0e6, 1.0e6, 0.0),
+        ];
+        self.shadow_blur_px = clean_f32(blur_px, 0.0, 1.0e6, 0.0);
+        self.shadow_rgba = clean_rgba(rgba);
         self
     }
 
     /// Sets clockwise rotation in radians around `center_px`.
     #[must_use]
     pub const fn with_rotation(mut self, rotation_rad: f32) -> Self {
-        self.rotation_rad = rotation_rad;
+        self.rotation_rad = clean_f32(rotation_rad, -f32::MAX, f32::MAX, 0.0);
         self
     }
 
     /// Sets explicit edge anti-aliasing half-width in world pixels (`0.0` = automatic `fwidth`).
     #[must_use]
     pub const fn with_aa(mut self, aa_width_px: f32) -> Self {
-        self.aa_width_px = aa_width_px.max(0.0);
+        self.aa_width_px = clean_f32(aa_width_px, 0.0, 1.0e6, 0.0);
         self
     }
 
@@ -275,7 +340,7 @@ impl VectorShape2d {
     /// Sets the painter/Y-sort coordinate.
     #[must_use]
     pub const fn with_sort_y(mut self, sort_y: f32) -> Self {
-        self.sort_y = sort_y;
+        self.sort_y = clean_f32(sort_y, -f32::MAX, f32::MAX, 0.0);
         self
     }
 
@@ -294,19 +359,19 @@ impl VectorShape2d {
             return f32::INFINITY;
         }
         let cx = if self.center_px[0].is_finite() {
-            f64::from(self.center_px[0].clamp(-1.0e12, 1.0e12))
+            f64::from(self.center_px[0])
         } else {
             0.0
         };
         let cy = if self.center_px[1].is_finite() {
-            f64::from(self.center_px[1].clamp(-1.0e12, 1.0e12))
+            f64::from(self.center_px[1])
         } else {
             0.0
         };
         let dx = f64::from(world_px[0]) - cx;
         let dy = f64::from(world_px[1]) - cy;
         let clean_rot = if self.rotation_rad.is_finite() {
-            f64::from(self.rotation_rad)
+            f64::from(self.rotation_rad).rem_euclid(std::f64::consts::TAU)
         } else {
             0.0
         };
@@ -418,11 +483,13 @@ pub fn pack_gpu_sdf_shape(shape: &VectorShape2d) -> GpuSdfShape2d {
         if v.is_finite() { v.clamp(lo, hi) } else { def }
     };
     let clean_rot = if shape.rotation_rad.is_finite() {
-        shape.rotation_rad
+        f64::from(shape.rotation_rad).rem_euclid(std::f64::consts::TAU)
     } else {
         0.0
     };
-    let (rot_sin, rot_cos) = clean_rot.sin_cos();
+    let (rot_sin_f64, rot_cos_f64) = clean_rot.sin_cos();
+    #[allow(clippy::cast_possible_truncation)]
+    let (rot_sin, rot_cos) = (rot_sin_f64 as f32, rot_cos_f64 as f32);
     let cx = fin_clamp(shape.center_px[0], -1.0e12, 1.0e12, 0.0);
     let cy = fin_clamp(shape.center_px[1], -1.0e12, 1.0e12, 0.0);
     let hx = fin_clamp(shape.half_extents_px[0], 0.0, 1.0e9, 0.0);

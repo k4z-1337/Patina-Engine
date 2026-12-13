@@ -1,0 +1,424 @@
+//! Offscreen 2D/2.5D clean game capture (`ADR-0011` §3.4 `S1`–`S2`) and `+100 km`-exact `f64`
+//! window-pin unprojection (`ADR-0011` §3.4 `S4`, `AGENTS.md` Hard Rule #4 Read Parity;
+//! `#![forbid(unsafe_code)]`, pointer-width clean).
+
+#[cfg(not(target_family = "wasm"))]
+use engine_gpu::CapturedImageRgba8;
+use engine_gpu::{
+    CaptureFrameTag, CaptureRing, GpuDevice, GpuError, TextureDesc, TextureFormat, TextureHandle,
+    TextureUsage,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::composite::{ViewportLayout2d, intersect_scissor_2d, sub_pixel_shift_2d};
+use crate::look_passes2d::{
+    LookFrame2d, LookFrameMaterials2d, LookFramePhases2d, LookFrameStats2d, LookPasses2d,
+};
+use crate::ui_pass::{ExtractedUi2d, UiTarget2d, ui_source_pixel_2d};
+
+/// `ADR-0011` §3.4 `S1` capture target & debug-overlay policy for [`LookPasses2d`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode2d {
+    /// Captures the interior `(W*D) × (H*D)` pixel-art `SceneTarget` (excluding the 1-texel
+    /// sub-pixel border margin, letterbox bars, native post-stack, `Ui`, and `DebugOverlay`).
+    CleanScene,
+    /// `ADR-0011` `S1` default: captures the full `output_target` (`World2d` + Look + `Composite` +
+    /// `POST_STACK` + `Ui`) while forcing `include_debug_overlay = false` so Studio gizmos and
+    /// debug overlays never pollute game captures.
+    #[default]
+    CleanCompositeWithUi,
+    /// Captures only the visible game aperture on `output_target` (stripping letterbox bars and
+    /// `zoom_steps` overflow bands via sub-rectangle GPU copy) with `include_debug_overlay = false`.
+    VisibleApertureClean,
+    /// Captures the full `output_target` including `RenderPhase2d::DebugOverlay` (`include_debug_overlay = true`).
+    WithDebugOverlay,
+}
+
+/// Coordinate space hit by [`unproject_window_pin_2d`] (`ADR-0011` §3.4 `S4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinSpace2d {
+    /// Hit inside the active `World2d` game aperture (not covered by an opaque/visible UI quad).
+    World2d,
+    /// Hit on a visible retained [`crate::UiQuad2d`] in `RenderPhase2d::Ui`.
+    Ui,
+}
+
+/// Provenance of the height coordinate `H` used when lifting a 2D world-plane pin `(x, y)` to
+/// `(X, Y, H) = (x, y + H, H)` (`ADR-0011` §3.4 `S4`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HAssumptionSource2d {
+    /// Default ground-plane intersection `H = 0.0` explicitly tagged per `ADR-0011` §3.4 `S4`.
+    #[default]
+    GroundZero,
+    /// Explicit finite `H` supplied by the caller / pin describer (e.g. picked entity's elevation).
+    PinDescriber,
+}
+
+/// Structured 2D/2.5D pin unprojection result (`ADR-0011` §3.4 `S4`, `+100 km`-exact `f64`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedPin2d {
+    /// Hit space (`World2d` or `Ui`).
+    pub space: PinSpace2d,
+    /// Input physical surface pixel coordinate `[x, y]`.
+    pub window_px: [f64; 2],
+    /// Logical UI canvas pixel `[ux, uy]` when `space == PinSpace2d::Ui` (or `[0.0, 0.0]` otherwise).
+    pub ui_px: [f64; 2],
+    /// Front-most hit [`ExtractedUi2d::quads`] index when `space == PinSpace2d::Ui`.
+    pub ui_quad_index: Option<u32>,
+    /// Continuous `(W*D + 2) × (H*D + 2)` `SceneTarget` texel coordinate `[tx, ty]` when `space == PinSpace2d::World2d`.
+    pub scene_target_px: [f64; 2],
+    /// `+100 km`-exact `f64` 2D world-plane coordinate `[x, y]` (`X = x`, `Y - H = y`).
+    pub plane_px: [f64; 2],
+    /// `+100 km`-exact `f64` 2.5D lighting-space coordinate `[X, Y, H] = [plane_x, plane_y + H, H]`.
+    pub world_xyh: [f64; 3],
+    /// Explicit height assumption provenance (`GroundZero` vs `PinDescriber`).
+    pub h_source: HAssumptionSource2d,
+}
+
+fn visible_aperture_region_2d(layout: &ViewportLayout2d) -> Option<([u32; 2], [u32; 2])> {
+    let [sw, sh] = layout.surface_size_px;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let ox = i64::from(layout.dst_origin_px[0]);
+    let oy = i64::from(layout.dst_origin_px[1]);
+    let dw = i64::from(layout.dst_size_px[0]);
+    let dh = i64::from(layout.dst_size_px[1]);
+    let x0 = ox.clamp(0, i64::from(sw));
+    let y0 = oy.clamp(0, i64::from(sh));
+    let x1 = ox.saturating_add(dw).clamp(0, i64::from(sw));
+    let y1 = oy.saturating_add(dh).clamp(0, i64::from(sh));
+    let w = u32::try_from(x1.saturating_sub(x0)).unwrap_or(0);
+    let h = u32::try_from(y1.saturating_sub(y0)).unwrap_or(0);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let dst_rect = [
+        u32::try_from(x0).unwrap_or(0),
+        u32::try_from(y0).unwrap_or(0),
+        w,
+        h,
+    ];
+    let rect = match layout.scissor_rect_px {
+        Some(sc) => intersect_scissor_2d(dst_rect, sc, [sw, sh])?,
+        None => dst_rect,
+    };
+    Some(([rect[0], rect[1]], [rect[2], rect[3]]))
+}
+
+fn resolve_capture_source_2d(
+    frame: &LookFrame2d<'_>,
+    mode: CaptureMode2d,
+) -> Result<(TextureHandle, [u32; 2], [u32; 2], bool), GpuError> {
+    match mode {
+        CaptureMode2d::CleanScene => {
+            let [sw, sh] = frame.scene_target_size;
+            if sw == 0 || sh == 0 {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "LookFrame2d.scene_target_size",
+                    detail: format!("scene_target_size {sw}x{sh} must be non-zero"),
+                });
+            }
+            let (origin, size) = if sw >= 3 && sh >= 3 {
+                ([1, 1], [sw - 2, sh - 2])
+            } else {
+                ([0, 0], [sw, sh])
+            };
+            Ok((frame.scene_target, origin, size, false))
+        }
+        CaptureMode2d::CleanCompositeWithUi => Ok((
+            frame.output_target,
+            [0, 0],
+            frame.layout.surface_size_px,
+            false,
+        )),
+        CaptureMode2d::VisibleApertureClean => {
+            let (origin, size) = visible_aperture_region_2d(frame.layout).ok_or_else(|| {
+                GpuError::InvalidDescriptor {
+                    field: "ViewportLayout2d.aperture",
+                    detail: "visible 2D viewport aperture is empty on output surface".to_owned(),
+                }
+            })?;
+            Ok((frame.output_target, origin, size, false))
+        }
+        CaptureMode2d::WithDebugOverlay => Ok((
+            frame.output_target,
+            [0, 0],
+            frame.layout.surface_size_px,
+            true,
+        )),
+    }
+}
+
+impl LookPasses2d {
+    /// Creates an offscreen `RENDER_ATTACHMENT | SAMPLED | COPY_SRC` 8-bit output texture suitable
+    /// for headless [`Self::capture_frame_rgba8`] or rolling [`Self::encode_and_enqueue_capture`].
+    pub fn create_offscreen_output_target(
+        gpu: &mut GpuDevice,
+        size: [u32; 2],
+        srgb: bool,
+    ) -> Result<TextureHandle, GpuError> {
+        if size[0] == 0 || size[1] == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "output_target.size",
+                detail: format!(
+                    "offscreen 2D capture target {}x{} must be non-zero",
+                    size[0], size[1]
+                ),
+            });
+        }
+        gpu.create_texture(&TextureDesc {
+            label: "look_passes_2d_offscreen_capture_output".to_owned(),
+            width: size[0],
+            height: size[1],
+            format: if srgb {
+                TextureFormat::Rgba8UnormSrgb
+            } else {
+                TextureFormat::Rgba8Unorm
+            },
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+    }
+
+    /// Encodes the full 2D/2.5D frame applying `mode`'s `ADR-0011` `S1` clean-capture gate and
+    /// enqueues a non-blocking sub-rectangle copy into `ring` (`ADR-0011` `S2`, native and `wasm32`)
+    /// in a single GPU submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_and_enqueue_capture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        ring: &mut CaptureRing,
+        frame: &LookFrame2d<'_>,
+        materials: Option<&mut LookFrameMaterials2d<'_>>,
+        mut phases: Option<&mut LookFramePhases2d<'_>>,
+        mode: CaptureMode2d,
+        frame_index: u64,
+        sim_tick: u64,
+    ) -> Result<(LookFrameStats2d, bool), GpuError> {
+        let (src_tex, origin, size, include_overlay) = resolve_capture_source_2d(frame, mode)?;
+        let saved_flag = phases.as_ref().map(|p| p.include_debug_overlay);
+        if let Some(p) = phases.as_deref_mut() {
+            p.include_debug_overlay = include_overlay;
+        }
+        let mut enc = gpu.create_encoder("look_passes_2d_capture_encoder");
+        let encode_res =
+            self.encode_frame_with_phases(gpu, &mut enc, frame, materials, phases.as_deref_mut());
+        if let (Some(p), Some(prev)) = (phases, saved_flag) {
+            p.include_debug_overlay = prev;
+        }
+        let stats = encode_res?;
+        let enqueued = ring.enqueue_capture(
+            gpu,
+            &mut enc,
+            src_tex,
+            0,
+            CaptureFrameTag {
+                frame_index,
+                sim_tick,
+                origin,
+                size,
+            },
+        )?;
+        gpu.try_submit(enc)?;
+        Ok((stats, enqueued))
+    }
+
+    /// Renders a 2D/2.5D frame under `mode` (`ADR-0011` `S1` clean-capture policy) and reads back
+    /// the canonical `RGBA8` [`CapturedImageRgba8`] synchronously (native headless/MCP/CLI/tests).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn capture_frame_rgba8(
+        &mut self,
+        gpu: &mut GpuDevice,
+        frame: &LookFrame2d<'_>,
+        materials: Option<&mut LookFrameMaterials2d<'_>>,
+        mut phases: Option<&mut LookFramePhases2d<'_>>,
+        mode: CaptureMode2d,
+    ) -> Result<(LookFrameStats2d, CapturedImageRgba8), GpuError> {
+        let (src_tex, origin, size, include_overlay) = resolve_capture_source_2d(frame, mode)?;
+        let saved_flag = phases.as_ref().map(|p| p.include_debug_overlay);
+        if let Some(p) = phases.as_deref_mut() {
+            p.include_debug_overlay = include_overlay;
+        }
+        let render_res =
+            self.render_frame_with_phases(gpu, frame, materials, phases.as_deref_mut());
+        if let (Some(p), Some(prev)) = (phases, saved_flag) {
+            p.include_debug_overlay = prev;
+        }
+        let stats = render_res?;
+        let image = gpu.readback_rgba8_canonical_region(src_tex, 0, origin, size)?;
+        Ok((stats, image))
+    }
+}
+
+/// Unprojects a physical output-window coordinate `window_px` (`[x, y]`, top-left `(0, 0)`) into
+/// either a front-most [`PinSpace2d::Ui`] quad hit or a `+100 km`-exact `f64` [`PinSpace2d::World2d`]
+/// `(X, Y, H)` coordinate (`ADR-0011` §3.4 `S4`).
+///
+/// Returns `None` when `window_px` is non-finite, outside `layout.surface_size_px`, or lands on a
+/// letterbox bar / `zoom_steps` overflow band not covered by a visible UI quad.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn unproject_window_pin_2d(
+    window_px: [f64; 2],
+    layout: &ViewportLayout2d,
+    target_origin_texels: [i64; 2],
+    sub_texel_frac: [f32; 2],
+    art_zoom: u32,
+    assumed_h_px: Option<f64>,
+    ui: Option<(&UiTarget2d, &ExtractedUi2d)>,
+) -> Option<ResolvedPin2d> {
+    if !window_px[0].is_finite() || !window_px[1].is_finite() {
+        return None;
+    }
+    let [surf_w, surf_h] = layout.surface_size_px;
+    if surf_w == 0
+        || surf_h == 0
+        || window_px[0] < 0.0
+        || window_px[1] < 0.0
+        || window_px[0] >= f64::from(surf_w)
+        || window_px[1] >= f64::from(surf_h)
+    {
+        return None;
+    }
+
+    // 1. Check retained `RenderPhase2d::Ui` quads front-to-back (reverse painter's order).
+    if let Some((ui_target, extracted_ui)) = ui
+        && !extracted_ui.is_empty()
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let surf_ipx = [
+            window_px[0].floor().clamp(0.0, f64::from(i32::MAX)) as i32,
+            window_px[1].floor().clamp(0.0, f64::from(i32::MAX)) as i32,
+        ];
+        if ui_source_pixel_2d(ui_target, surf_ipx).is_some() {
+            let ui_scale_f64 = f64::from(ui_target.scale.max(1));
+            let ux = window_px[0] / ui_scale_f64;
+            let uy = window_px[1] / ui_scale_f64;
+            for (idx, q) in extracted_ui.quads.iter().enumerate().rev() {
+                if !q.rect_px.iter().all(|v| v.is_finite())
+                    || q.rect_px[2] <= 0.0
+                    || q.rect_px[3] <= 0.0
+                    || !q.tint_rgba[3].is_finite()
+                    || q.tint_rgba[3] <= 0.0
+                {
+                    continue;
+                }
+                if let Some([cx, cy, cw, ch]) = q.clip_rect_px {
+                    if cw == 0 || ch == 0 {
+                        continue;
+                    }
+                    let cx0 = f64::from(cx);
+                    let cy0 = f64::from(cy);
+                    let cx1 = cx0 + f64::from(cw);
+                    let cy1 = cy0 + f64::from(ch);
+                    if ux < cx0 || uy < cy0 || ux >= cx1 || uy >= cy1 {
+                        continue;
+                    }
+                }
+                let qx0 = f64::from(q.rect_px[0]);
+                let qy0 = f64::from(q.rect_px[1]);
+                let qx1 = qx0 + f64::from(q.rect_px[2]);
+                let qy1 = qy0 + f64::from(q.rect_px[3]);
+                if ux >= qx0 && uy >= qy0 && ux < qx1 && uy < qy1 {
+                    return Some(ResolvedPin2d {
+                        space: PinSpace2d::Ui,
+                        window_px,
+                        ui_px: [ux, uy],
+                        ui_quad_index: u32::try_from(idx).ok(),
+                        scene_target_px: [0.0, 0.0],
+                        plane_px: [0.0, 0.0],
+                        world_xyh: [0.0, 0.0, 0.0],
+                        h_source: HAssumptionSource2d::GroundZero,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Validate visible `World2d` aperture (rejecting letterbox bars and zoom-overflow bands).
+    if let Some([sx, sy, sw, sh]) = layout.scissor_rect_px {
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let sx0 = f64::from(sx);
+        let sy0 = f64::from(sy);
+        let sx1 = sx0 + f64::from(sw);
+        let sy1 = sy0 + f64::from(sh);
+        if window_px[0] < sx0 || window_px[1] < sy0 || window_px[0] >= sx1 || window_px[1] >= sy1 {
+            return None;
+        }
+    }
+
+    let dx = window_px[0] - f64::from(layout.dst_origin_px[0]);
+    let dy = window_px[1] - f64::from(layout.dst_origin_px[1]);
+    let dw = f64::from(layout.dst_size_px[0]);
+    let dh = f64::from(layout.dst_size_px[1]);
+    if dx < 0.0 || dy < 0.0 || dx >= dw || dy >= dh || dw <= 0.0 || dh <= 0.0 {
+        return None;
+    }
+
+    let clean_fx = if sub_texel_frac[0].is_finite() {
+        f64::from(sub_texel_frac[0].clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let clean_fy = if sub_texel_frac[1].is_finite() {
+        f64::from(sub_texel_frac[1].clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+
+    let scene_target_px = if let Some(ts) = layout.texel_upscale() {
+        let shift = sub_pixel_shift_2d(sub_texel_frac, ts);
+        let ts_f64 = f64::from(ts.max(1));
+        [
+            (dx + f64::from(shift[0])) / ts_f64 + 1.0,
+            (dy + f64::from(shift[1])) / ts_f64 + 1.0,
+        ]
+    } else {
+        let [sw, sh] = layout.scene_size_px();
+        let raw_sx = (dw / f64::from(sw.max(1))).max(1.0e-4);
+        let raw_sy = (dh / f64::from(sh.max(1))).max(1.0e-4);
+        [dx / raw_sx + clean_fx + 1.0, dy / raw_sy + clean_fy + 1.0]
+    };
+
+    // 3. `+100 km`-exact `i64`/`f64` Euclidean quotient + remainder unprojection (`Lit2dPass` inverse).
+    let az = art_zoom.max(1);
+    let density = layout.scene_density.max(1);
+    let scene_zoom_u64 = u64::from(az).saturating_mul(u64::from(density)).max(1);
+    let scene_zoom_i64 = i64::try_from(scene_zoom_u64).unwrap_or(i64::MAX).max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let scene_zoom_f64 = scene_zoom_u64 as f64;
+
+    let w0_x = target_origin_texels[0].div_euclid(scene_zoom_i64);
+    let w0_y = target_origin_texels[1].div_euclid(scene_zoom_i64);
+    let rem_x = target_origin_texels[0].rem_euclid(scene_zoom_i64);
+    let rem_y = target_origin_texels[1].rem_euclid(scene_zoom_i64);
+
+    #[allow(clippy::cast_precision_loss)]
+    let plane_px = [
+        (w0_x as f64) + (scene_target_px[0] + (rem_x as f64)) / scene_zoom_f64,
+        (w0_y as f64) + (scene_target_px[1] + (rem_y as f64)) / scene_zoom_f64,
+    ];
+
+    let (h, h_source) = match assumed_h_px {
+        Some(raw_h) if raw_h.is_finite() => (raw_h, HAssumptionSource2d::PinDescriber),
+        _ => (0.0, HAssumptionSource2d::GroundZero),
+    };
+    let world_xyh = [plane_px[0], plane_px[1] + h, h];
+
+    Some(ResolvedPin2d {
+        space: PinSpace2d::World2d,
+        window_px,
+        ui_px: [0.0, 0.0],
+        ui_quad_index: None,
+        scene_target_px,
+        plane_px,
+        world_xyh,
+        h_source,
+    })
+}

@@ -41,20 +41,26 @@ fn norm_quat(q: Quat) -> Quat {
         .max(arr[1].abs())
         .max(arr[2].abs())
         .max(arr[3].abs());
-    if max_abs <= 1e-12 {
+    if max_abs <= 0.0 {
         return Quat::IDENTITY;
     }
-    let inv_max = 1.0 / max_abs;
-    let sx = arr[0] * inv_max;
-    let sy = arr[1] * inv_max;
-    let sz = arr[2] * inv_max;
-    let sw = arr[3] * inv_max;
+    let inv_max = 1.0 / f64::from(max_abs);
+    let sx = f64::from(arr[0]) * inv_max;
+    let sy = f64::from(arr[1]) * inv_max;
+    let sz = f64::from(arr[2]) * inv_max;
+    let sw = f64::from(arr[3]) * inv_max;
     let len = (sx * sx + sy * sy + sz * sz + sw * sw).sqrt();
-    if !len.is_finite() || len <= 1e-12 {
+    if !len.is_finite() || len <= 0.0 {
         return Quat::IDENTITY;
     }
     let inv_len = 1.0 / len;
-    Quat::from_xyzw(sx * inv_len, sy * inv_len, sz * inv_len, sw * inv_len)
+    #[allow(clippy::cast_possible_truncation)]
+    Quat::from_xyzw(
+        (sx * inv_len) as f32,
+        (sy * inv_len) as f32,
+        (sz * inv_len) as f32,
+        (sw * inv_len) as f32,
+    )
 }
 
 fn clean_vec3(v: [f32; 3], fallback: f32) -> Vec3 {
@@ -995,6 +1001,56 @@ fn quat_from_unit_vecs(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
     Quat::from_rotation_arc(f, t)
 }
 
+fn is_strict_ancestor(skeleton: &Skeleton3d, ancestor: usize, descendant: usize) -> bool {
+    let count = skeleton.joints.len();
+    if ancestor >= count || descendant >= count || ancestor == descendant {
+        return false;
+    }
+    let mut cur = descendant;
+    for _ in 0..count {
+        let Some(p_u32) = skeleton.joints[cur].parent else {
+            return false;
+        };
+        let Ok(p) = usize::try_from(p_u32) else {
+            return false;
+        };
+        if p >= count || p == cur {
+            return false;
+        }
+        if p == ancestor {
+            return true;
+        }
+        cur = p;
+    }
+    false
+}
+
+fn dvec3_unit_or(v: glam::DVec3, fallback: Vec3) -> Vec3 {
+    let max_abs = v.x.abs().max(v.y.abs()).max(v.z.abs());
+    if !max_abs.is_finite() || max_abs <= 0.0 {
+        return fallback;
+    }
+    let scaled = v / max_abs;
+    let len = scaled.length();
+    if len.is_finite() && len > 0.0 {
+        (scaled / len).as_vec3()
+    } else {
+        fallback
+    }
+}
+
+fn dist_f64_clamped_f32(a: Vec3, b: Vec3) -> f32 {
+    let d = (a.as_dvec3() - b.as_dvec3()).length();
+    if d.is_finite() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            d.min(f64::from(f32::MAX)) as f32
+        }
+    } else {
+        f32::MAX
+    }
+}
+
 fn world_parent_rotation(
     skeleton: &Skeleton3d,
     worlds: &[Mat4],
@@ -1087,6 +1143,8 @@ pub fn solve_two_bone_ik(
         || root_i == end_i
         || !target.is_finite()
         || !pole.is_finite()
+        || !is_strict_ancestor(skeleton, root_i, mid_i)
+        || !is_strict_ancestor(skeleton, mid_i, end_i)
     {
         return TwoBoneIkResult3d {
             solved: false,
@@ -1111,35 +1169,37 @@ pub fn solve_two_bone_ik(
         return TwoBoneIkResult3d {
             solved: true,
             end_position_model: p_end.to_array(),
-            residual_error: (p_end - target).length(),
+            residual_error: dist_f64_clamped_f32(p_end, target),
         };
     }
 
-    let l1 = (p_mid - p_root).length();
-    let l2 = (p_end - p_mid).length();
-    if !l1.is_finite() || !l2.is_finite() || l1 < 1e-5 || l2 < 1e-5 {
+    let p_root_d = p_root.as_dvec3();
+    let p_mid_d = p_mid.as_dvec3();
+    let p_end_d = p_end.as_dvec3();
+    let l1_d = (p_mid_d - p_root_d).length();
+    let l2_d = (p_end_d - p_mid_d).length();
+    if !l1_d.is_finite() || !l2_d.is_finite() || l1_d < 1e-5 || l2_d < 1e-5 {
         return TwoBoneIkResult3d {
             solved: false,
             end_position_model: p_end.to_array(),
-            residual_error: (p_end - target).length(),
+            residual_error: dist_f64_clamped_f32(p_end, target),
         };
     }
 
-    let to_target_d = target.as_dvec3() - p_root.as_dvec3();
+    let to_target_d = target.as_dvec3() - p_root_d;
     let raw_dist_d = to_target_d.length();
-    let min_reach = (l1 - l2).abs() + 1e-4;
-    let max_reach = (l1 + l2 - 1e-4).max(min_reach);
-    #[allow(clippy::cast_possible_truncation)]
-    let d = (raw_dist_d.clamp(f64::from(min_reach), f64::from(max_reach))) as f32;
+    let min_reach_d = (l1_d - l2_d).abs() + 1e-4;
+    let max_reach_d = (l1_d + l2_d - 1e-4).max(min_reach_d);
+    let d_d = raw_dist_d.clamp(min_reach_d, max_reach_d);
     let t_dir = if raw_dist_d.is_finite() && raw_dist_d > 1e-6 {
         (to_target_d / raw_dist_d).as_vec3()
     } else {
-        (p_mid - p_root).normalize_or(Vec3::Y)
+        dvec3_unit_or(p_mid_d - p_root_d, Vec3::Y)
     };
 
     // Orthonormal pole-plane direction perpendicular to `t_dir` (evaluated in `f64` for large coordinates).
     let t_dir_d = t_dir.as_dvec3();
-    let pole_vec_d = pole.as_dvec3() - p_root.as_dvec3();
+    let pole_vec_d = pole.as_dvec3() - p_root_d;
     let pole_proj_d = pole_vec_d - t_dir_d * pole_vec_d.dot(t_dir_d);
     let pole_proj_len = pole_proj_d.length();
     let bend_dir = if pole_proj_len.is_finite() && pole_proj_len > 1e-6 {
@@ -1152,16 +1212,19 @@ pub fn solve_two_bone_ik(
         };
         (fallback - t_dir * fallback.dot(t_dir)).normalize_or(Vec3::Z)
     };
+    let bend_dir_d = bend_dir.as_dvec3();
 
-    // Law of Cosines for exact hinge angle at `root_joint`.
-    let cos_alpha = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
-    let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
-    let desired_mid = p_root + t_dir * (l1 * cos_alpha) + bend_dir * (l1 * sin_alpha);
-    let desired_end = p_root + t_dir * d;
+    // Law of Cosines for exact hinge angle at `root_joint` (evaluated in `f64` so wide limbs never overflow `l1 * l1`).
+    let cos_alpha_d =
+        ((l1_d * l1_d + d_d * d_d - l2_d * l2_d) / (2.0 * l1_d * d_d)).clamp(-1.0, 1.0);
+    let sin_alpha_d = (1.0 - cos_alpha_d * cos_alpha_d).max(0.0).sqrt();
+    let desired_mid_d =
+        p_root_d + t_dir_d * (l1_d * cos_alpha_d) + bend_dir_d * (l1_d * sin_alpha_d);
+    let desired_end_d = p_root_d + t_dir_d * d_d;
 
     // 1. Rotate `root_joint` to point upper limb at `desired_mid`.
-    let u_cur = (p_mid - p_root).normalize_or(Vec3::Y);
-    let u_des = (desired_mid - p_root).normalize_or(Vec3::Y);
+    let u_cur = dvec3_unit_or(p_mid_d - p_root_d, Vec3::Y);
+    let u_des = dvec3_unit_or(desired_mid_d - p_root_d, Vec3::Y);
     let q_root_delta_world = quat_from_unit_vecs(u_cur, u_des, bend_dir);
     let parent_rot_root = world_parent_rotation(skeleton, &worlds_0, local_poses, root_i);
     let q_root_local_old = norm_quat(Quat::from_array(local_poses[root_i].rotation));
@@ -1180,8 +1243,8 @@ pub fn solve_two_bone_ik(
     let worlds_1 = skeleton.evaluate_world_matrices(local_poses);
     let p_mid1 = worlds_1[mid_i].transform_point3(Vec3::ZERO);
     let p_end1 = worlds_1[end_i].transform_point3(Vec3::ZERO);
-    let l_cur = (p_end1 - p_mid1).normalize_or(Vec3::Y);
-    let l_des = (desired_end - p_mid1).normalize_or(Vec3::Y);
+    let l_cur = dvec3_unit_or(p_end1.as_dvec3() - p_mid1.as_dvec3(), Vec3::Y);
+    let l_des = dvec3_unit_or(desired_end_d - p_mid1.as_dvec3(), Vec3::Y);
     let q_mid_delta_world = quat_from_unit_vecs(l_cur, l_des, bend_dir);
     let parent_rot_mid = world_parent_rotation(skeleton, &worlds_1, local_poses, mid_i);
     let q_mid_local_old = norm_quat(Quat::from_array(local_poses[mid_i].rotation));
@@ -1201,7 +1264,7 @@ pub fn solve_two_bone_ik(
     TwoBoneIkResult3d {
         solved: true,
         end_position_model: final_end.to_array(),
-        residual_error: (final_end - target).length(),
+        residual_error: dist_f64_clamped_f32(final_end, target),
     }
 }
 
@@ -1296,14 +1359,10 @@ pub fn solve_fabrik_ik(
         }
         chain.push(idx);
     }
-
-    let worlds_0 = skeleton.evaluate_world_matrices(local_poses);
-    let n = chain.len();
-    let mut pts: Vec<Vec3> = chain
-        .iter()
-        .map(|&idx| worlds_0[idx].transform_point3(Vec3::ZERO))
-        .collect();
-    if !pts.iter().all(|p| p.is_finite()) {
+    if !chain
+        .windows(2)
+        .all(|w| is_strict_ancestor(skeleton, w[0], w[1]))
+    {
         return FabrikIkResult3d {
             solved: false,
             iterations_used: 0,
@@ -1311,42 +1370,57 @@ pub fn solve_fabrik_ik(
             residual_error: 0.0,
         };
     }
-    let root_origin = pts[0];
+
+    let worlds_0 = skeleton.evaluate_world_matrices(local_poses);
+    let n = chain.len();
+    let pts_f32: Vec<Vec3> = chain
+        .iter()
+        .map(|&idx| worlds_0[idx].transform_point3(Vec3::ZERO))
+        .collect();
+    if !pts_f32.iter().all(|p| p.is_finite()) {
+        return FabrikIkResult3d {
+            solved: false,
+            iterations_used: 0,
+            end_position_model: [0.0; 3],
+            residual_error: 0.0,
+        };
+    }
+    let mut pts: Vec<glam::DVec3> = pts_f32.iter().map(|p| p.as_dvec3()).collect();
+    let root_origin_d = pts[0];
+    let target_d = target.as_dvec3();
 
     if weight <= 0.0 {
-        let end_p = pts[n - 1];
+        let end_p = pts_f32[n - 1];
         return FabrikIkResult3d {
             solved: true,
             iterations_used: 0,
             end_position_model: end_p.to_array(),
-            residual_error: (end_p - target).length(),
+            residual_error: dist_f64_clamped_f32(end_p, target),
         };
     }
 
     let mut lengths = Vec::with_capacity(n - 1);
-    let mut total_reach = 0.0_f32;
+    let mut total_reach_d = 0.0_f64;
     for i in 0..(n - 1) {
-        let len = (pts[i + 1] - pts[i]).length();
-        if len < 1e-5 {
+        let len_d = (pts[i + 1] - pts[i]).length();
+        if !len_d.is_finite() || len_d < 1e-5 {
             return FabrikIkResult3d {
                 solved: false,
                 iterations_used: 0,
-                end_position_model: pts[n - 1].to_array(),
-                residual_error: (pts[n - 1] - target).length(),
+                end_position_model: pts_f32[n - 1].to_array(),
+                residual_error: dist_f64_clamped_f32(pts_f32[n - 1], target),
             };
         }
-        lengths.push(len);
-        total_reach += len;
+        lengths.push(len_d);
+        total_reach_d += len_d;
     }
 
-    let to_target_d = target.as_dvec3() - root_origin.as_dvec3();
+    let to_target_d = target_d - root_origin_d;
     let dist_to_target_d = to_target_d.length();
-    #[allow(clippy::cast_possible_truncation)]
-    let dist_to_target = dist_to_target_d.min(f64::from(f32::MAX)) as f32;
     let t_dir = if dist_to_target_d.is_finite() && dist_to_target_d > 1e-6 {
         (to_target_d / dist_to_target_d).as_vec3()
     } else {
-        (pts[1] - pts[0]).normalize_or(Vec3::Y)
+        dvec3_unit_or(pts[1] - pts[0], Vec3::Y)
     };
 
     // Determine optional pole bend plane direction perpendicular to root->target (evaluated in `f64`).
@@ -1356,7 +1430,7 @@ pub fn solve_fabrik_ik(
         .map(Vec3::from_array)
         .filter(|p| p.is_finite())
         .map(|pole| {
-            let pv = pole.as_dvec3() - root_origin.as_dvec3();
+            let pv = pole.as_dvec3() - root_origin_d;
             let proj = pv - t_dir_d * pv.dot(t_dir_d);
             let len = proj.length();
             if len.is_finite() && len > 1e-6 {
@@ -1372,10 +1446,10 @@ pub fn solve_fabrik_ik(
         });
 
     let mut iterations_used = 0u32;
-    if dist_to_target >= total_reach - 1e-4 {
+    if dist_to_target_d >= total_reach_d - 1e-4 {
         // Out of reach: stretch straight along t_dir preserving exact segment lengths.
         for i in 0..(n - 1) {
-            pts[i + 1] = pts[i] + t_dir * lengths[i];
+            pts[i + 1] = pts[i] + t_dir_d * lengths[i];
         }
         iterations_used = 1;
     } else {
@@ -1384,18 +1458,19 @@ pub fn solve_fabrik_ik(
             let max_off_axis = pts[1..(n - 1)]
                 .iter()
                 .map(|&p| {
-                    let v = p - root_origin;
-                    (v - t_dir * v.dot(t_dir)).length()
+                    let v = p - root_origin_d;
+                    (v - t_dir_d * v.dot(t_dir_d)).length()
                 })
-                .fold(0.0_f32, f32::max);
+                .fold(0.0_f64, f64::max);
             if let Some(bend) = pole_bend_dir {
+                let bend_d = bend.as_dvec3();
                 for (i, p) in pts.iter_mut().enumerate().take(n - 1).skip(1) {
-                    let frac = f32::from(u16::try_from(i).unwrap_or(1))
-                        / f32::from(u16::try_from(n - 1).unwrap_or(1));
-                    let arch = (frac * std::f32::consts::PI).sin();
-                    *p = root_origin
-                        + t_dir * (dist_to_target * frac)
-                        + bend * (total_reach * 0.35 * arch);
+                    let frac = f64::from(u16::try_from(i).unwrap_or(1))
+                        / f64::from(u16::try_from(n - 1).unwrap_or(1));
+                    let arch = (frac * std::f64::consts::PI).sin();
+                    *p = root_origin_d
+                        + t_dir_d * (dist_to_target_d * frac)
+                        + bend_d * (total_reach_d * 0.35 * arch);
                 }
             } else if max_off_axis < 1e-3 {
                 let helper = if t_dir.y.abs() < 0.9 {
@@ -1403,33 +1478,39 @@ pub fn solve_fabrik_ik(
                 } else {
                     Vec3::X
                 };
-                let nudge_dir = (helper - t_dir * helper.dot(t_dir)).normalize_or(Vec3::Z);
+                let nudge_dir_d = (helper - t_dir * helper.dot(t_dir))
+                    .normalize_or(Vec3::Z)
+                    .as_dvec3();
                 for (i, p) in pts.iter_mut().enumerate().take(n - 1).skip(1) {
-                    let frac = f32::from(u16::try_from(i).unwrap_or(1))
-                        / f32::from(u16::try_from(n - 1).unwrap_or(1));
-                    let arch = (frac * std::f32::consts::PI).sin();
-                    *p += nudge_dir * (total_reach * 0.12 * arch);
+                    let frac = f64::from(u16::try_from(i).unwrap_or(1))
+                        / f64::from(u16::try_from(n - 1).unwrap_or(1));
+                    let arch = (frac * std::f64::consts::PI).sin();
+                    *p += nudge_dir_d * (total_reach_d * 0.12 * arch);
                 }
             }
         }
 
         let max_iters = params.max_iterations.clamp(1, 64);
-        let tol = params.tolerance.max(1e-5);
+        let tol_d = if params.tolerance.is_finite() {
+            f64::from(params.tolerance).clamp(1e-5, 1.0e9)
+        } else {
+            1e-3
+        };
         for iter in 0..max_iters {
             iterations_used = iter + 1;
             // Forward reaching: place end-effector on target, pull backwards toward root.
-            pts[n - 1] = target;
+            pts[n - 1] = target_d;
             for i in (0..(n - 1)).rev() {
-                let dir = (pts[i] - pts[i + 1]).normalize_or(-t_dir);
+                let dir = dvec3_unit_or(pts[i] - pts[i + 1], -t_dir).as_dvec3();
                 pts[i] = pts[i + 1] + dir * lengths[i];
             }
             // Backward reaching: re-pin root, push forward preserving exact bone lengths.
-            pts[0] = root_origin;
+            pts[0] = root_origin_d;
             for i in 0..(n - 1) {
-                let dir = (pts[i + 1] - pts[i]).normalize_or(t_dir);
+                let dir = dvec3_unit_or(pts[i + 1] - pts[i], t_dir).as_dvec3();
                 pts[i + 1] = pts[i] + dir * lengths[i];
             }
-            if (pts[n - 1] - target).length() <= tol {
+            if (pts[n - 1] - target_d).length() <= tol_d {
                 break;
             }
         }
@@ -1443,8 +1524,8 @@ pub fn solve_fabrik_ik(
         let worlds_cur = skeleton.evaluate_world_matrices(local_poses);
         let p_cur = worlds_cur[j_idx].transform_point3(Vec3::ZERO);
         let p_next = worlds_cur[next_idx].transform_point3(Vec3::ZERO);
-        let cur_dir = (p_next - p_cur).normalize_or(Vec3::Y);
-        let des_dir = (pts[i + 1] - pts[i]).normalize_or(cur_dir);
+        let cur_dir = dvec3_unit_or(p_next.as_dvec3() - p_cur.as_dvec3(), Vec3::Y);
+        let des_dir = dvec3_unit_or(pts[i + 1] - pts[i], cur_dir);
         let q_delta_world = quat_from_unit_vecs(cur_dir, des_dir, fallback_axis);
         let parent_rot = world_parent_rotation(skeleton, &worlds_cur, local_poses, j_idx);
         let q_local_old = norm_quat(Quat::from_array(local_poses[j_idx].rotation));
@@ -1464,7 +1545,7 @@ pub fn solve_fabrik_ik(
         solved: true,
         iterations_used,
         end_position_model: final_end.to_array(),
-        residual_error: (final_end - target).length(),
+        residual_error: dist_f64_clamped_f32(final_end, target),
     }
 }
 

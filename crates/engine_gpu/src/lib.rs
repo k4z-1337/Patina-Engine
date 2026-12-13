@@ -23,6 +23,7 @@
 )]
 
 pub mod capabilities;
+pub mod capture;
 pub mod device;
 pub mod error;
 pub mod feature;
@@ -38,6 +39,10 @@ pub mod types;
 pub use capabilities::{
     BackendKind, DeviceKind, DiagnosticReport, GpuCapabilities, GpuTier, NegotiationPolicy,
     PowerPreference, ResourceTableMode,
+};
+pub use capture::{
+    CaptureFrameTag, CaptureRing, CapturedImageRgba8, CompletedCapture, DEFAULT_CAPTURE_RING_SLOTS,
+    MAX_CAPTURE_IMAGE_BYTES, MAX_CAPTURE_IMAGE_DIM, sha256_hex,
 };
 #[cfg(feature = "raw-wgpu")]
 pub use device::RawWgpuRefs;

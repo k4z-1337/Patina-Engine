@@ -65,6 +65,49 @@ struct SamplerEntry {
 struct ShaderEntry {
     raw: wgpu::ShaderModule,
     desc: ShaderDesc,
+    entry_points: std::collections::BTreeMap<String, wgpu::naga::ShaderStage>,
+}
+
+fn collect_naga_entry_points(
+    module: &wgpu::naga::Module,
+) -> std::collections::BTreeMap<String, wgpu::naga::ShaderStage> {
+    module
+        .entry_points
+        .iter()
+        .map(|ep| (ep.name.clone(), ep.stage))
+        .collect()
+}
+
+fn validate_mrt_bytes_per_sample(
+    label: &str,
+    formats: impl IntoIterator<Item = wgpu::TextureFormat>,
+    max_bytes: u32,
+) -> Result<(), GpuError> {
+    let mut total_bytes: u64 = 0;
+    let mut max_align: u64 = 1;
+    for fmt in formats {
+        let cost = u64::from(fmt.target_pixel_byte_cost().unwrap_or(16));
+        let align = u64::from(fmt.target_component_alignment().unwrap_or(4)).max(1);
+        let rem = total_bytes % align;
+        if rem != 0 {
+            total_bytes = total_bytes.saturating_add(align - rem);
+        }
+        total_bytes = total_bytes.saturating_add(cost);
+        max_align = max_align.max(align);
+    }
+    let rem = total_bytes % max_align;
+    if rem != 0 {
+        total_bytes = total_bytes.saturating_add(max_align - rem);
+    }
+    let limit = u64::from(max_bytes);
+    if total_bytes > limit {
+        return Err(GpuError::SizeOutOfBounds {
+            label: format!("{label}.color_attachment_bytes_per_sample"),
+            requested: total_bytes,
+            limit,
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -405,6 +448,11 @@ impl GpuDevice {
         self.recovery_epoch
     }
 
+    #[inline]
+    pub(crate) const fn raw_device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
     /// Total CPU bytes currently retained for device-loss recovery of uploaded buffers and textures.
     #[must_use]
     pub const fn retained_cpu_bytes(&self) -> u64 {
@@ -552,10 +600,15 @@ impl GpuDevice {
             .iter_live()
             .map(|(i, g, e)| (i, g, e.desc.clone()))
             .collect();
-        let live_shaders: Vec<(u32, u32, ShaderDesc)> = self
+        let live_shaders: Vec<(
+            u32,
+            u32,
+            ShaderDesc,
+            std::collections::BTreeMap<String, wgpu::naga::ShaderStage>,
+        )> = self
             .shaders
             .iter_live()
-            .map(|(i, g, e)| (i, g, e.desc.clone()))
+            .map(|(i, g, e)| (i, g, e.desc.clone(), e.entry_points.clone()))
             .collect();
         let live_bgls: Vec<(u32, u32, BindGroupLayoutDesc)> = self
             .bind_group_layouts
@@ -729,7 +782,7 @@ impl GpuDevice {
 
         // 4. Stage shaders.
         let mut staged_shaders = Vec::with_capacity(live_shaders.len());
-        for (idx, generation, desc) in &live_shaders {
+        for (idx, generation, desc, entry_points) in &live_shaders {
             let raw = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(&desc.label),
                 source: wgpu::ShaderSource::Wgsl(desc.wgsl.as_str().into()),
@@ -740,6 +793,7 @@ impl GpuDevice {
                 ShaderEntry {
                     raw,
                     desc: desc.clone(),
+                    entry_points: entry_points.clone(),
                 },
             ));
         }
@@ -1561,6 +1615,20 @@ impl GpuDevice {
         Ok(TextureHandle::from_raw_parts(idx, generation))
     }
 
+    /// Returns the stored [`TextureDesc`] for a live [`TextureHandle`].
+    pub fn texture_desc(&self, handle: TextureHandle) -> Result<&TextureDesc, GpuError> {
+        let entry = self.textures.get(handle.index(), handle.generation())?;
+        Ok(&entry.desc)
+    }
+
+    #[inline]
+    pub(crate) fn texture_desc_checked(
+        &self,
+        handle: TextureHandle,
+    ) -> Result<&TextureDesc, GpuError> {
+        self.texture_desc(handle)
+    }
+
     /// Uploads tightly packed pixel data into mip 0 of a 2D texture.
     ///
     /// Retains a droppable CPU shadow copy within `policy.max_retained_recovery_bytes` for
@@ -1904,6 +1972,7 @@ impl GpuDevice {
                 name: desc.label.clone(),
                 detail: format!("naga validation error: {e}"),
             })?;
+        let entry_points = collect_naga_entry_points(&module);
         let raw = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1913,6 +1982,7 @@ impl GpuDevice {
         let (idx, generation) = self.shaders.insert(ShaderEntry {
             raw,
             desc: desc.clone(),
+            entry_points,
         })?;
         Ok(ShaderHandle::from_raw_parts(idx, generation))
     }
@@ -2090,12 +2160,25 @@ impl GpuDevice {
         }
 
         // 5. Commit all replacements atomically behind existing stable handles.
+        let reloaded_entry_points = validated
+            .entry_points
+            .iter()
+            .map(|(k, v)| {
+                let stage = match v {
+                    ShaderStage::Vertex => wgpu::naga::ShaderStage::Vertex,
+                    ShaderStage::Fragment => wgpu::naga::ShaderStage::Fragment,
+                    ShaderStage::Compute => wgpu::naga::ShaderStage::Compute,
+                };
+                (k.clone(), stage)
+            })
+            .collect();
         let _ = self.shaders.replace(
             handle.index(),
             handle.generation(),
             ShaderEntry {
                 raw: staged_shader,
                 desc: new_shader_desc,
+                entry_points: reloaded_entry_points,
             },
         )?;
 
@@ -2159,6 +2242,8 @@ impl GpuDevice {
         let mut sampled_tex_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE] non-array bindings
         let mut array_tex_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE] binding_array elements
         let mut storage_buf_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE]
+        let mut uniform_buf_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE]
+        let mut sampler_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE]
         for entry in &desc.entries {
             if !seen_bindings.insert(entry.binding) {
                 return Err(GpuError::InvalidDescriptor {
@@ -2353,6 +2438,55 @@ impl GpuDevice {
                                 label: format!("{}.storage_buffers_per_stage", desc.label),
                                 requested: storage_buf_per_stage[si],
                                 limit: max_sb,
+                            });
+                        }
+                    }
+                }
+            }
+            if entry.kind == BindingKind::UniformBuffer {
+                let max_ub = u64::from(device.limits().max_uniform_buffers_per_shader_stage);
+                for (si, stage_flag) in [
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::ShaderStages::COMPUTE,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if vis.contains(stage_flag) {
+                        uniform_buf_per_stage[si] = uniform_buf_per_stage[si].saturating_add(1);
+                        if uniform_buf_per_stage[si] > max_ub {
+                            return Err(GpuError::SizeOutOfBounds {
+                                label: format!("{}.uniform_buffers_per_stage", desc.label),
+                                requested: uniform_buf_per_stage[si],
+                                limit: max_ub,
+                            });
+                        }
+                    }
+                }
+            }
+            if matches!(
+                entry.kind,
+                BindingKind::Sampler
+                    | BindingKind::NonFilteringSampler
+                    | BindingKind::ComparisonSampler
+            ) {
+                let max_samp = u64::from(device.limits().max_samplers_per_shader_stage);
+                for (si, stage_flag) in [
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::ShaderStages::COMPUTE,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if vis.contains(stage_flag) {
+                        sampler_per_stage[si] = sampler_per_stage[si].saturating_add(1);
+                        if sampler_per_stage[si] > max_samp {
+                            return Err(GpuError::SizeOutOfBounds {
+                                label: format!("{}.samplers_per_stage", desc.label),
+                                requested: sampler_per_stage[si],
+                                limit: max_samp,
                             });
                         }
                     }
@@ -2876,10 +3010,36 @@ impl GpuDevice {
         let shader_module = match shader_override {
             Some(m) => m,
             None => {
-                &self
+                let shader_entry = self
                     .shaders
-                    .get(desc.shader.index(), desc.shader.generation())?
-                    .raw
+                    .get(desc.shader.index(), desc.shader.generation())?;
+                match shader_entry.entry_points.get(&desc.vertex_entry) {
+                    Some(&wgpu::naga::ShaderStage::Vertex) => {}
+                    other => {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "RenderPipelineDesc.vertex_entry",
+                            detail: format!(
+                                "render pipeline `{}` requires @vertex entry point `{}` in shader `{}` (found {other:?})",
+                                desc.label, desc.vertex_entry, shader_entry.desc.label
+                            ),
+                        });
+                    }
+                }
+                if let Some(frag) = &desc.fragment_entry {
+                    match shader_entry.entry_points.get(frag) {
+                        Some(&wgpu::naga::ShaderStage::Fragment) => {}
+                        other => {
+                            return Err(GpuError::InvalidDescriptor {
+                                field: "RenderPipelineDesc.fragment_entry",
+                                detail: format!(
+                                    "render pipeline `{}` requires @fragment entry point `{frag}` in shader `{}` (found {other:?})",
+                                    desc.label, shader_entry.desc.label
+                                ),
+                            });
+                        }
+                    }
+                }
+                &shader_entry.raw
             }
         };
         let mut ephemeral_bgls = Vec::new();
@@ -3110,6 +3270,11 @@ impl GpuDevice {
                 }
             }
         }
+        validate_mrt_bytes_per_sample(
+            &desc.label,
+            desc.color_targets.iter().map(|ct| ct.format.to_wgpu()),
+            device.limits().max_color_attachment_bytes_per_sample,
+        )?;
         if let Some(d) = desc.depth
             && !d.format.is_depth()
         {
@@ -3290,10 +3455,22 @@ impl GpuDevice {
         let shader_module = match shader_override {
             Some(m) => m,
             None => {
-                &self
+                let shader_entry = self
                     .shaders
-                    .get(desc.shader.index(), desc.shader.generation())?
-                    .raw
+                    .get(desc.shader.index(), desc.shader.generation())?;
+                match shader_entry.entry_points.get(&desc.entry_point) {
+                    Some(&wgpu::naga::ShaderStage::Compute) => {}
+                    other => {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "ComputePipelineDesc.entry_point",
+                            detail: format!(
+                                "compute pipeline `{}` requires @compute entry point `{}` in shader `{}` (found {other:?})",
+                                desc.label, desc.entry_point, shader_entry.desc.label
+                            ),
+                        });
+                    }
+                }
+                &shader_entry.raw
             }
         };
         let mut ephemeral_bgls = Vec::new();
@@ -3568,6 +3745,32 @@ impl GpuDevice {
             });
         }
         let entry = self.textures.get(texture.index(), texture.generation())?;
+        self.readback_texture_region_bytes(
+            texture,
+            0,
+            [0, 0],
+            [entry.desc.width, entry.desc.height],
+        )
+    }
+
+    /// Copies a `size[0] × size[1]` sub-rectangle starting at `origin` of `mip_level` from any
+    /// single-sample `COPY_SRC` colour texture back to CPU memory as tightly packed rows of
+    /// `format.bytes_per_texel()` bytes per texel (native only).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn readback_texture_region_bytes(
+        &self,
+        texture: TextureHandle,
+        mip_level: u32,
+        origin: [u32; 2],
+        size: [u32; 2],
+    ) -> Result<Vec<u8>, GpuError> {
+        if self.is_device_lost() {
+            return Err(GpuError::DeviceLost {
+                detail: "cannot read back while device is lost; call recreate_device first"
+                    .to_owned(),
+            });
+        }
+        let entry = self.textures.get(texture.index(), texture.generation())?;
         if entry.desc.sample_count.max(1) != 1 {
             return Err(GpuError::InvalidDescriptor {
                 field: "TextureDesc.sample_count",
@@ -3586,6 +3789,16 @@ impl GpuDevice {
                 ),
             });
         }
+        let mip_count = entry.desc.mip_levels.max(1);
+        if mip_level >= mip_count {
+            return Err(GpuError::InvalidDescriptor {
+                field: "mip_level",
+                detail: format!(
+                    "texture `{}` mip_level {mip_level} >= mip_levels {mip_count}",
+                    entry.desc.label
+                ),
+            });
+        }
         let bpp =
             entry
                 .desc
@@ -3598,8 +3811,19 @@ impl GpuDevice {
                         entry.desc.format
                     ),
                 })?;
-        let width = entry.desc.width;
-        let height = entry.desc.height;
+        let (mip_w, mip_h) = mip_extent_2d(entry.desc.width, entry.desc.height, mip_level);
+        let [x, y] = origin;
+        let [width, height] = size;
+        let fits = |o: u32, n: u32, max: u32| o.checked_add(n).is_some_and(|end| end <= max);
+        if width == 0 || height == 0 || !fits(x, width, mip_w) || !fits(y, height, mip_h) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "region",
+                detail: format!(
+                    "texture `{}` mip {mip_level} is {mip_w}x{mip_h}; readback region {width}x{height} at ({x}, {y}) is empty or out of bounds",
+                    entry.desc.label
+                ),
+            });
+        }
         let (unpadded, padded, staging_bytes) = checked_readback_layout(width, height, bpp)?;
         if staging_bytes > self.capabilities.max_buffer_size_bytes {
             return Err(GpuError::SizeOutOfBounds {
@@ -3623,8 +3847,8 @@ impl GpuDevice {
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &entry.raw,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                mip_level,
+                origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
@@ -3691,6 +3915,59 @@ impl GpuDevice {
         staging.unmap();
         staging.destroy();
         Ok(out)
+    }
+
+    /// Reads back full `mip_level` of an 8-bit `Rgba8*` or `Bgra8*` single-sample `COPY_SRC`
+    /// texture into a canonical `[R, G, B, A]` [`crate::capture::CapturedImageRgba8`] (native only).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn readback_rgba8_canonical(
+        &self,
+        texture: TextureHandle,
+        mip_level: u32,
+    ) -> Result<crate::capture::CapturedImageRgba8, GpuError> {
+        let entry = self.textures.get(texture.index(), texture.generation())?;
+        let mip_count = entry.desc.mip_levels.max(1);
+        if mip_level >= mip_count {
+            return Err(GpuError::InvalidDescriptor {
+                field: "mip_level",
+                detail: format!(
+                    "texture `{}` mip_level {mip_level} >= mip_levels {mip_count}",
+                    entry.desc.label
+                ),
+            });
+        }
+        let (mip_w, mip_h) = mip_extent_2d(entry.desc.width, entry.desc.height, mip_level);
+        self.readback_rgba8_canonical_region(texture, mip_level, [0, 0], [mip_w, mip_h])
+    }
+
+    /// Reads back a `size[0] × size[1]` sub-rectangle starting at `origin` of `mip_level` from an
+    /// 8-bit `Rgba8*` or `Bgra8*` single-sample `COPY_SRC` texture into a canonical `[R, G, B, A]`
+    /// [`crate::capture::CapturedImageRgba8`], normalizing any `Bgra8*` byte order automatically
+    /// (native only).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn readback_rgba8_canonical_region(
+        &self,
+        texture: TextureHandle,
+        mip_level: u32,
+        origin: [u32; 2],
+        size: [u32; 2],
+    ) -> Result<crate::capture::CapturedImageRgba8, GpuError> {
+        let entry = self.textures.get(texture.index(), texture.generation())?;
+        let swizzle_bgra =
+            crate::capture::is_canonical_rgba8_readback_format(entry.desc.format).ok_or_else(
+                || GpuError::InvalidDescriptor {
+                    field: "TextureDesc.format",
+                    detail: format!(
+                        "readback_rgba8_canonical_region requires an 8-bit RGBA/BGRA color format, got {:?}",
+                        entry.desc.format
+                    ),
+                },
+            )?;
+        let mut bytes = self.readback_texture_region_bytes(texture, mip_level, origin, size)?;
+        if swizzle_bgra {
+            crate::capture::swizzle_bgra8_in_place(&mut bytes);
+        }
+        crate::capture::CapturedImageRgba8::new(size[0], size[1], bytes)
     }
 
     /// Reads back a `MAP_READ` / `COPY_SRC` GPU buffer on native platforms (useful for compute
@@ -4045,6 +4322,8 @@ impl FrameEncoder {
         }
 
         let mut pass_extent: Option<(u32, u32, u32)> = None;
+        let mut color_formats: Vec<wgpu::TextureFormat> =
+            Vec::with_capacity(desc.color_attachments.len());
         let mut seen_color_targets: Vec<ColorTarget> =
             Vec::with_capacity(desc.color_attachments.len() * 2);
         let mut color_attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> =
@@ -4114,6 +4393,7 @@ impl FrameEncoder {
             };
             let (view, tw, th, ts, tfmt) =
                 resolve_view(attachment.target, "ColorAttachment.target")?;
+            color_formats.push(tfmt);
             if let Some((pw, ph, ps)) = pass_extent {
                 if (tw, th) != (pw, ph) || ts != ps {
                     return Err(GpuError::InvalidDescriptor {
@@ -4189,6 +4469,11 @@ impl FrameEncoder {
                 },
             }));
         }
+        validate_mrt_bytes_per_sample(
+            &desc.label,
+            color_formats,
+            gpu.device.limits().max_color_attachment_bytes_per_sample,
+        )?;
 
         let depth_stencil_attachment = if let Some(depth) = &desc.depth_attachment {
             let entry = gpu
@@ -4631,6 +4916,189 @@ impl FrameEncoder {
             wgpu::Extent3d {
                 width,
                 height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
+    /// Copies a `size[0] × size[1]` sub-rectangle starting at `origin` of `mip_level` from a
+    /// single-sample `COPY_SRC` color texture into a `256`-byte row-aligned `COPY_DST` buffer,
+    /// validating all bounds and alignments with checked `u64` arithmetic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_texture_region_to_buffer(
+        &mut self,
+        gpu: &GpuDevice,
+        src: TextureHandle,
+        mip_level: u32,
+        origin: [u32; 2],
+        size: [u32; 2],
+        dst: BufferHandle,
+        dst_offset: u64,
+        bytes_per_row: u32,
+    ) -> Result<(), GpuError> {
+        let src_entry = gpu.textures.get(src.index(), src.generation())?;
+        let dst_entry = gpu.buffers.get(dst.index(), dst.generation())?;
+        if !src_entry.desc.usage.contains(TextureUsage::COPY_SRC) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "src.usage",
+                detail: format!("texture `{}` lacks COPY_SRC", src_entry.desc.label),
+            });
+        }
+        if !dst_entry.desc.usage.contains(BufferUsage::COPY_DST) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "dst.usage",
+                detail: format!("buffer `{}` lacks COPY_DST", dst_entry.desc.label),
+            });
+        }
+        if src_entry.desc.sample_count.max(1) != 1 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "src.sample_count",
+                detail: format!(
+                    "copy_texture_region_to_buffer requires sample_count == 1 on `{}`",
+                    src_entry.desc.label
+                ),
+            });
+        }
+        let mip_count = src_entry.desc.mip_levels.max(1);
+        if mip_level >= mip_count {
+            return Err(GpuError::InvalidDescriptor {
+                field: "mip_level",
+                detail: format!(
+                    "texture `{}` mip_level {mip_level} >= mip_levels {mip_count}",
+                    src_entry.desc.label
+                ),
+            });
+        }
+        let bpp =
+            src_entry
+                .desc
+                .format
+                .bytes_per_texel()
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "src.format",
+                    detail: format!(
+                        "cannot copy depth format {:?} directly to raw buffer",
+                        src_entry.desc.format
+                    ),
+                })?;
+        let (mip_w, mip_h) = mip_extent_2d(src_entry.desc.width, src_entry.desc.height, mip_level);
+        let [x, y] = origin;
+        let [w, h] = size;
+        let fits = |o: u32, n: u32, max: u32| o.checked_add(n).is_some_and(|end| end <= max);
+        if w == 0 || h == 0 || !fits(x, w, mip_w) || !fits(y, h, mip_h) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "region",
+                detail: format!(
+                    "texture `{}` mip {mip_level} is {mip_w}x{mip_h}; region {w}x{h} at ({x}, {y}) is empty or out of bounds",
+                    src_entry.desc.label
+                ),
+            });
+        }
+        let unpadded_row =
+            u64::from(w)
+                .checked_mul(u64::from(bpp))
+                .ok_or(GpuError::ArithmeticOverflow {
+                    context: "copy_texture_region_to_buffer::unpadded_row",
+                })?;
+        if bytes_per_row == 0 || !bytes_per_row.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "bytes_per_row",
+                detail: format!(
+                    "bytes_per_row ({bytes_per_row}) must be a non-zero multiple of {}",
+                    wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+                ),
+            });
+        }
+        if u64::from(bytes_per_row) < unpadded_row {
+            return Err(GpuError::InvalidDescriptor {
+                field: "bytes_per_row",
+                detail: format!(
+                    "bytes_per_row ({bytes_per_row}) < unpadded row size ({unpadded_row}) for `{}` region {w}x{h}",
+                    src_entry.desc.label
+                ),
+            });
+        }
+        let block_align = u64::from(bpp).max(wgpu::COPY_BUFFER_ALIGNMENT);
+        if !dst_offset.is_multiple_of(block_align) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "dst_offset",
+                detail: format!(
+                    "dst_offset ({dst_offset}) must be aligned to {block_align} bytes for {:?}",
+                    src_entry.desc.format
+                ),
+            });
+        }
+        let required_bytes = u64::from(h - 1)
+            .checked_mul(u64::from(bytes_per_row))
+            .and_then(|rows| rows.checked_add(unpadded_row))
+            .ok_or(GpuError::ArithmeticOverflow {
+                context: "copy_texture_region_to_buffer::required_bytes",
+            })?;
+        checked_buffer_range(
+            &dst_entry.desc.label,
+            dst_offset,
+            required_bytes,
+            dst_entry.desc.size_bytes,
+        )?;
+        self.encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src_entry.raw,
+                mip_level,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &dst_entry.raw,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: dst_offset,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_raw_texture_region_to_staging_buffer(
+        &mut self,
+        gpu: &GpuDevice,
+        src: TextureHandle,
+        mip_level: u32,
+        origin: [u32; 2],
+        size: [u32; 2],
+        dst: &wgpu::Buffer,
+        padded_bytes_per_row: u32,
+    ) -> Result<(), GpuError> {
+        let src_entry = gpu.textures.get(src.index(), src.generation())?;
+        self.encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src_entry.raw,
+                mip_level,
+                origin: wgpu::Origin3d {
+                    x: origin[0],
+                    y: origin[1],
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: dst,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(size[1]),
+                },
+            },
+            wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
                 depth_or_array_layers: 1,
             },
         );

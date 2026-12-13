@@ -477,6 +477,13 @@ impl<'a> Reader<'a> {
         let b = self.read_slice(4, context)?;
         Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
+
+    fn read_u64_be(&mut self, context: &'static str) -> Result<u64, PsdError> {
+        let b = self.read_slice(8, context)?;
+        Ok(u64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
 }
 
 /// Decodes one PackBits RLE scanline into exact `expected_width` bytes safely.
@@ -659,14 +666,21 @@ fn parse_layer_name_from_extra(extra: &[u8]) -> Result<String, PsdError> {
     if pad > 0 && r.pos.saturating_add(pad) <= r.total_len() {
         let _ = r.read_slice(pad, "layer_pascal_pad")?;
     }
-    // 4. Optional additional layer info tagged blocks (`8BIM` + `luni` Unicode name)
+    // 4. Optional additional layer info tagged blocks (`8BIM` / `8B64` + `luni` Unicode name)
     while r.pos.saturating_add(12) <= r.total_len() {
         let sig = r.read_slice(4, "extra_tag_sig")?;
         if sig != BLEND_SIG && sig != b"8B64" {
             break;
         }
         let key = r.read_slice(4, "extra_tag_key")?;
-        let block_len = u64::from(r.read_u32_be("extra_tag_len")?);
+        let block_len = if sig == b"8B64" {
+            if r.pos.saturating_add(8) > r.total_len() {
+                break;
+            }
+            r.read_u64_be("extra_tag_len64")?
+        } else {
+            u64::from(r.read_u32_be("extra_tag_len")?)
+        };
         let padded_len = block_len.checked_add(block_len & 1).unwrap_or(block_len);
         if r.pos.saturating_add(padded_len) > r.total_len() {
             break;
@@ -774,11 +788,13 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument2d, PsdError> {
 
     let mut layers = Vec::new();
     let mut total_pixels: u64 = 0;
+    let mut has_layer_section = false;
 
     if lm_len >= 4 {
         let mut lr = Reader::new(lm_bytes);
         let layer_info_len = u64::from(lr.read_u32_be("layer_info_len")?);
         if layer_info_len > 0 {
+            has_layer_section = true;
             let layer_info_bytes = lr.read_slice(layer_info_len, "layer_info_body")?;
             let mut ir = Reader::new(layer_info_bytes);
             let raw_count = ir.read_i16_be("layer_count")?;
@@ -901,12 +917,61 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument2d, PsdError> {
                 for (ch_id, ch_len) in &meta.channels {
                     let payload = ir.read_slice(u64::from(*ch_len), "layer_channel_payload")?;
                     match *ch_id {
-                        0 => ch_r = Some(decode_channel_plane(payload, meta.width, meta.height)?),
-                        1 => ch_g = Some(decode_channel_plane(payload, meta.width, meta.height)?),
-                        2 => ch_b = Some(decode_channel_plane(payload, meta.width, meta.height)?),
-                        -1 => ch_a = Some(decode_channel_plane(payload, meta.width, meta.height)?),
+                        0 => {
+                            if ch_r.is_some() {
+                                return Err(PsdError::InvalidChannelData {
+                                    detail: format!(
+                                        "layer `{}` declares duplicate Red channel (id 0)",
+                                        meta.name
+                                    ),
+                                });
+                            }
+                            ch_r = Some(decode_channel_plane(payload, meta.width, meta.height)?);
+                        }
+                        1 => {
+                            if ch_g.is_some() {
+                                return Err(PsdError::InvalidChannelData {
+                                    detail: format!(
+                                        "layer `{}` declares duplicate Green channel (id 1)",
+                                        meta.name
+                                    ),
+                                });
+                            }
+                            ch_g = Some(decode_channel_plane(payload, meta.width, meta.height)?);
+                        }
+                        2 => {
+                            if ch_b.is_some() {
+                                return Err(PsdError::InvalidChannelData {
+                                    detail: format!(
+                                        "layer `{}` declares duplicate Blue channel (id 2)",
+                                        meta.name
+                                    ),
+                                });
+                            }
+                            ch_b = Some(decode_channel_plane(payload, meta.width, meta.height)?);
+                        }
+                        -1 => {
+                            if ch_a.is_some() {
+                                return Err(PsdError::InvalidChannelData {
+                                    detail: format!(
+                                        "layer `{}` declares duplicate Alpha channel (id -1)",
+                                        meta.name
+                                    ),
+                                });
+                            }
+                            ch_a = Some(decode_channel_plane(payload, meta.width, meta.height)?);
+                        }
                         _ => {}
                     }
+                }
+
+                if layer_px > 0 && (ch_r.is_none() || ch_g.is_none() || ch_b.is_none()) {
+                    return Err(PsdError::InvalidChannelData {
+                        detail: format!(
+                            "non-empty RGB layer `{}` is missing one or more required R/G/B channels",
+                            meta.name
+                        ),
+                    });
                 }
 
                 let px_usize = usize::try_from(layer_px).unwrap_or(0);
@@ -935,6 +1000,104 @@ pub fn parse_psd(bytes: &[u8]) -> Result<PsdDocument2d, PsdError> {
                 });
             }
         }
+    }
+
+    // Section 5: Flattened Image Data fallback when no Layer Info block was stored.
+    if !has_layer_section && r.pos < r.total_len() {
+        let canvas_px =
+            u64::from(width)
+                .checked_mul(u64::from(height))
+                .ok_or(PsdError::TooLarge {
+                    context: "section5_pixels",
+                    actual: u64::MAX,
+                    limit: MAX_PSD_TOTAL_PIXELS,
+                })?;
+        if canvas_px > MAX_PSD_TOTAL_PIXELS {
+            return Err(PsdError::TooLarge {
+                context: "section5_pixels",
+                actual: canvas_px,
+                limit: MAX_PSD_TOTAL_PIXELS,
+            });
+        }
+        let px_usize = usize::try_from(canvas_px).map_err(|_| PsdError::TooLarge {
+            context: "section5_pixels",
+            actual: canvas_px,
+            limit: MAX_PSD_TOTAL_PIXELS,
+        })?;
+        let ch_usize = usize::from(channels);
+        let w_usize = usize::try_from(width).unwrap_or(0);
+        let h_usize = usize::try_from(height).unwrap_or(0);
+        let comp = r.read_u16_be("section5_compression")?;
+        let mut planes: Vec<Vec<u8>> = Vec::with_capacity(ch_usize.min(4));
+        match comp {
+            0 => {
+                for ch_idx in 0..ch_usize {
+                    let slice = r.read_slice(canvas_px, "section5_raw_plane")?;
+                    if ch_idx < 4 {
+                        planes.push(slice.to_vec());
+                    }
+                }
+            }
+            1 => {
+                let total_rows =
+                    ch_usize
+                        .checked_mul(h_usize)
+                        .ok_or_else(|| PsdError::InvalidChannelData {
+                            detail: "Section 5 RLE row count overflow".to_owned(),
+                        })?;
+                let mut row_lens = Vec::with_capacity(total_rows);
+                for _ in 0..total_rows {
+                    row_lens.push(u64::from(r.read_u16_be("section5_rle_row_len")?));
+                }
+                for ch_idx in 0..ch_usize {
+                    let mut plane = if ch_idx < 4 {
+                        Vec::with_capacity(px_usize)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut scratch_row = Vec::new();
+                    for row in 0..h_usize {
+                        let rlen = row_lens[ch_idx * h_usize + row];
+                        let row_bytes = r.read_slice(rlen, "section5_rle_row_data")?;
+                        if ch_idx < 4 {
+                            decode_packbits_row(row_bytes, w_usize, &mut plane)?;
+                        } else {
+                            scratch_row.clear();
+                            decode_packbits_row(row_bytes, w_usize, &mut scratch_row)?;
+                        }
+                    }
+                    if ch_idx < 4 {
+                        planes.push(plane);
+                    }
+                }
+            }
+            other => {
+                return Err(PsdError::UnsupportedFormat {
+                    detail: format!(
+                        "unsupported PSD Section 5 compression {other} (only Raw=0 and PackBits=1 supported)"
+                    ),
+                });
+            }
+        }
+
+        let mut rgba8 = Vec::with_capacity(px_usize.saturating_mul(4));
+        for p in 0..px_usize {
+            rgba8.push(planes[0][p]);
+            rgba8.push(planes[1][p]);
+            rgba8.push(planes[2][p]);
+            rgba8.push(if planes.len() >= 4 { planes[3][p] } else { 255 });
+        }
+        layers.push(PsdLayer2d {
+            name: "Background".to_owned(),
+            left: 0,
+            top: 0,
+            width,
+            height,
+            opacity: 255,
+            visible: true,
+            blend_mode: PsdBlendMode::Normal,
+            rgba8,
+        });
     }
 
     Ok(PsdDocument2d {

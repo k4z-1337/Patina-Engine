@@ -513,6 +513,7 @@ struct IdVsOut {
     @location(2) world_normal: vec3<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) @interpolate(flat) object_index: u32,
+    @location(5) clip_zw: vec2<f32>,
 };
 
 fn eval_id_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
@@ -612,13 +613,13 @@ fn vs_object_id(
     out.world_normal = safe_n;
     out.uv = uv;
     out.object_index = idx;
+    out.clip_zw = vec2<f32>(out.clip_pos.z, out.clip_pos.w);
     return out;
 }
 "#,
             $mat_sampler,
             r#"
-@fragment
-fn fs_object_id(in: IdVsOut) -> @location(0) vec4<f32> {
+fn eval_id_alpha_cutout_passes(in: IdVsOut) -> bool {
     let obj = objects.items[in.object_index];
     let cutoff_milli = obj.texture_slots.w & 0xFFFFu;
     if (cutoff_milli > 0u) {
@@ -638,10 +639,40 @@ fn fs_object_id(in: IdVsOut) -> @location(0) vec4<f32> {
         }
         let base_alpha = clamp(raw_a * obj.outline_color_pad.w, 0.0, 1.0);
         if (base_alpha < f32(cutoff_milli) * 0.001) {
-            discard;
+            return false;
         }
     }
+    return true;
+}
+
+@fragment
+fn fs_object_id(in: IdVsOut) -> @location(0) vec4<f32> {
+    if (!eval_id_alpha_cutout_passes(in)) {
+        discard;
+    }
     return in.encoded_rgba;
+}
+
+struct ObjectIdDepthFragOut {
+    @location(0) encoded_id: vec4<f32>,
+    @location(1) packed_depth: vec4<f32>,
+};
+
+@fragment
+fn fs_object_id_and_depth(in: IdVsOut) -> ObjectIdDepthFragOut {
+    if (!eval_id_alpha_cutout_passes(in)) {
+        discard;
+    }
+    let w_safe = select(in.clip_zw.y, 1.0, abs(in.clip_zw.y) < 1e-12);
+    let z_ndc = clamp(in.clip_zw.x / w_safe, 0.0, 1.0);
+    let z_u24 = u32(clamp(floor(z_ndc * 16777215.0 + 0.5), 0.0, 16777215.0));
+    let b0 = f32(z_u24 & 255u) / 255.0;
+    let b1 = f32((z_u24 >> 8u) & 255u) / 255.0;
+    let b2 = f32((z_u24 >> 16u) & 255u) / 255.0;
+    var out: ObjectIdDepthFragOut;
+    out.encoded_id = in.encoded_rgba;
+    out.packed_depth = vec4<f32>(b0, b1, b2, 1.0);
+    return out;
 }
 "#
         )

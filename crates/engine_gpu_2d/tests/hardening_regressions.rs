@@ -5716,3 +5716,392 @@ fn repro_s42_bug6_foliage_sway2d_100km_time_phase_wide_miniature_shear_and_strip
         sp.pos_px[0]
     );
 }
+
+#[test]
+fn repro_s43_bug3_vector_shape2d_wide_overflow_nan_sanitization_1e15_hit_and_large_angle_sync() {
+    use engine_gpu_2d::{VectorShape2d, shapes::pack_gpu_sdf_shape};
+
+    // 1. Wide finite overflow & NaN sanitization across VectorShape2d builders:
+    let mut rect_wide =
+        VectorShape2d::rounded_rect([2.0e38, 2.0e38], [2.0e38, 2.0e38], f32::NAN, [f32::NAN; 4])
+            .with_stroke(f32::NAN, [f32::NAN; 4])
+            .with_shadow([f32::NAN; 2], f32::NAN, [f32::NAN; 4]);
+    rect_wide.aa_width_px = f32::NAN;
+    assert!(
+        rect_wide.center_px.iter().all(|v| v.is_finite()) && rect_wide.sort_y.is_finite(),
+        "wide rounded_rect overflowed center/sort_y: {rect_wide:?}"
+    );
+    assert!(
+        rect_wide.param_px.is_finite()
+            && rect_wide.stroke_width_px.is_finite()
+            && rect_wide.shadow_blur_px.is_finite()
+            && rect_wide.shadow_offset_px.iter().all(|v| v.is_finite())
+            && rect_wide.fill_rgba.iter().all(|v| v.is_finite())
+            && rect_wide.stroke_rgba.iter().all(|v| v.is_finite())
+            && rect_wide.shadow_rgba.iter().all(|v| v.is_finite()),
+        "NaN builder inputs leaked into VectorShape2d: {rect_wide:?}"
+    );
+
+    // 2. Symmetric large-coordinate hit-testing at 1e15 (must not asymmetrically clamp center to 1e12):
+    let far_circle = VectorShape2d::circle([1.0e15, 0.0], 10.0, [1.0; 4]);
+    assert!(
+        far_circle.contains_point([1.0e15, 0.0]),
+        "circle at 1e15 must contain its own center"
+    );
+    assert!(
+        !far_circle.contains_point([1.0e12, 0.0]),
+        "circle at 1e15 must not phantom-hit 1e12"
+    );
+
+    // 3. CPU signed_distance_px vs GPU pack_gpu_sdf_shape cos/sin parity at rotation_rad = 1.0e6:
+    let rot_shape =
+        VectorShape2d::rounded_rect([0.0, 0.0], [40.0, 10.0], 2.0, [1.0; 4]).with_rotation(1.0e6);
+    let packed = pack_gpu_sdf_shape(&rot_shape);
+    let (exp_sin_d, exp_cos_d) = f64::from(1.0e6_f32)
+        .rem_euclid(std::f64::consts::TAU)
+        .sin_cos();
+    #[allow(clippy::cast_possible_truncation)]
+    let (exp_sin, exp_cos) = (exp_sin_d as f32, exp_cos_d as f32);
+    assert!(
+        (packed.rot_kind_param[0] - exp_cos).abs() < 1.0e-6
+            && (packed.rot_kind_param[1] - exp_sin).abs() < 1.0e-6,
+        "pack_gpu_sdf_shape f32 sin_cos diverged from f64 CPU signed_distance_px at 1e6 rad: got {:?}",
+        packed.rot_kind_param
+    );
+}
+
+#[test]
+fn repro_s43_bug4_msdf_font2d_100km_pen_advance_line0_inf_spacing_nan_and_style_sanitization() {
+    use engine_gpu_2d::{
+        RichTextSpan2d, SdfFontHandle2d, SdfTextStyle2d, TextAlign2d,
+        ttf_msdf::{
+            MsdfBakeConfig2d, TtfGlyphInput2d, bake_ttf_msdf_atlas,
+            encode_minimal_ttf_with_kerning, parse_ttf,
+        },
+    };
+
+    let rect_contour = vec![vec![
+        (100, 0, true),
+        (500, 0, true),
+        (500, 700, true),
+        (100, 700, true),
+    ]];
+    let glyphs = vec![
+        TtfGlyphInput2d {
+            ch: 'M',
+            advance_width: 600,
+            left_side_bearing: 100,
+            contours: rect_contour.clone(),
+        },
+        TtfGlyphInput2d {
+            ch: 'A',
+            advance_width: 600,
+            left_side_bearing: 100,
+            contours: rect_contour,
+        },
+    ];
+    let ttf_bytes = encode_minimal_ttf_with_kerning(1000, 800, -200, &glyphs, &[]);
+    let ttf = parse_ttf(&ttf_bytes).unwrap();
+    let font = bake_ttf_msdf_atlas(&ttf, &['M', 'A'], &MsdfBakeConfig2d::default()).unwrap();
+    let dummy_handle: SdfFontHandle2d = serde_json::from_str("0").unwrap();
+
+    // 1. +100 km (`1.0e8 px`, f32 ULP = 8.0 px, half-ULP = 4.0 px): at `font_size_px = 4.0`,
+    //    each glyph advances `0.6 * 4.0 = 2.4 px < 4.0 px`! Accumulating `pen_x` in `f32`
+    //    freezes all 20 glyphs at `1.0e8` (`span_100km == 0.0` instead of `~48 px`)!
+    let style = SdfTextStyle2d {
+        font_size_px: 4.0,
+        align: TextAlign2d::Left,
+        ..SdfTextStyle2d::default()
+    };
+    let text = "MMMMMMMMMMMMMMMMMMMM";
+    let mut quads_origin = Vec::new();
+    let mut quads_100km = Vec::new();
+    font.emit_text(dummy_handle, text, [0.0, 0.0], &style, 1, &mut quads_origin);
+    font.emit_text(
+        dummy_handle,
+        text,
+        [1.0e8, 1.0e8],
+        &style,
+        1,
+        &mut quads_100km,
+    );
+    assert_eq!(quads_origin.len(), 20);
+    let span_origin =
+        quads_origin.last().unwrap().pos_px[0] - quads_origin.first().unwrap().pos_px[0];
+    let span_100km = quads_100km.last().unwrap().pos_px[0] - quads_100km.first().unwrap().pos_px[0];
+    assert!(
+        span_100km > span_origin * 0.8,
+        "+100km 20-glyph span collapsed due to f32 pen freeze: origin_span={span_origin}, 100km_span={span_100km}"
+    );
+
+    // 2. Multi-line wrapped rich text at +100 km must advance Y across 10 lines:
+    let mut rich_quads = Vec::new();
+    let (_, bounds) = font.emit_rich_text_wrapped(
+        dummy_handle,
+        &[RichTextSpan2d {
+            text: "A\nA\nA\nA\nA\nA\nA\nA\nA\nA".to_owned(),
+            fill_rgba: [1.0; 4],
+            outline_rgba: None,
+            scale: 1.0,
+        }],
+        [1.0e8, 1.0e8],
+        1000.0,
+        &style,
+        None,
+        1,
+        &mut rich_quads,
+    );
+    let y_span = rich_quads.last().unwrap().pos_px[1] - rich_quads.first().unwrap().pos_px[1];
+    assert!(
+        bounds[1] > 20.0 && y_span > 20.0,
+        "10-line rich text collapsed at +100km: bounds={bounds:?}, y_span={y_span}"
+    );
+
+    // 3. `extra_line_spacing_px = f32::MAX` (`0.0 * Inf = NaN` on line 0!) + NaN style fields:
+    let bad_style = SdfTextStyle2d {
+        font_size_px: 16.0,
+        extra_line_spacing_px: f32::MAX,
+        outline_width_sdf: f32::NAN,
+        softness: f32::NAN,
+        shadow_offset_px: [f32::NAN, f32::INFINITY],
+        fill_rgba: [f32::NAN; 4],
+        outline_rgba: [f32::NAN; 4],
+        shadow_rgba: [f32::NAN; 4],
+        sort_y: f32::NAN,
+        ..SdfTextStyle2d::default()
+    };
+    let mut bad_quads = Vec::new();
+    font.emit_text(
+        dummy_handle,
+        "MA",
+        [0.0, 0.0],
+        &bad_style,
+        1,
+        &mut bad_quads,
+    );
+    assert!(!bad_quads.is_empty());
+    assert!(
+        bad_quads
+            .iter()
+            .all(|q| q.pos_px.iter().all(|v| v.is_finite())
+                && q.outline_width_sdf.is_finite()
+                && q.softness.is_finite()
+                && q.shadow_offset_uv.iter().all(|v| v.is_finite())
+                && q.fill_rgba.iter().all(|v| v.is_finite())
+                && q.outline_rgba.iter().all(|v| v.is_finite())
+                && q.shadow_rgba.iter().all(|v| v.is_finite())
+                && q.sort_y.is_finite()),
+        "emit_text leaked NaN/Inf into SdfGlyphQuad2d: {bad_quads:?}"
+    );
+}
+
+#[test]
+fn repro_s43_bug5_psd_8b64_extra_preserves_luni_flattened_section5_decodes_and_missing_rgb_errors()
+{
+    use engine_gpu_2d::psd::{PsdError, parse_psd};
+
+    // 1. Flattened PSD (`lm_len == 0`) with Section 5 Raw planar RGB [200, 100, 50] on 2x1 canvas:
+    let mut flat = Vec::new();
+    flat.extend_from_slice(b"8BPS");
+    flat.extend_from_slice(&1_u16.to_be_bytes());
+    flat.extend_from_slice(&[0_u8; 6]);
+    flat.extend_from_slice(&3_u16.to_be_bytes()); // 3 channels (RGB)
+    flat.extend_from_slice(&1_u32.to_be_bytes()); // height = 1
+    flat.extend_from_slice(&2_u32.to_be_bytes()); // width = 2
+    flat.extend_from_slice(&8_u16.to_be_bytes()); // depth = 8
+    flat.extend_from_slice(&3_u16.to_be_bytes()); // RGB mode = 3
+    flat.extend_from_slice(&0_u32.to_be_bytes()); // color mode len = 0
+    flat.extend_from_slice(&0_u32.to_be_bytes()); // image resources len = 0
+    flat.extend_from_slice(&0_u32.to_be_bytes()); // layer & mask len = 0 (flattened!)
+    flat.extend_from_slice(&0_u16.to_be_bytes()); // Section 5 compression = 0 (Raw)
+    flat.extend_from_slice(&[200, 200, 100, 100, 50, 50]);
+    let doc_flat = parse_psd(&flat).expect("flattened PSD must decode Section 5 Background");
+    assert_eq!(doc_flat.layers.len(), 1);
+    assert_eq!(&doc_flat.layers[0].rgba8[0..4], &[200, 100, 50, 255]);
+
+    // 2. Layer extra data containing an `8B64` block (8-byte u64 length) before `8BIM` + `luni` ("火"):
+    let mut psd = Vec::new();
+    psd.extend_from_slice(b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03");
+    psd.extend_from_slice(&1_u32.to_be_bytes());
+    psd.extend_from_slice(&1_u32.to_be_bytes());
+    psd.extend_from_slice(&8_u16.to_be_bytes());
+    psd.extend_from_slice(&3_u16.to_be_bytes());
+    psd.extend_from_slice(&0_u32.to_be_bytes());
+    psd.extend_from_slice(&0_u32.to_be_bytes());
+    let mut layer_info = Vec::new();
+    layer_info.extend_from_slice(&1_i16.to_be_bytes());
+    for b in [0_i32, 0, 1, 1] {
+        layer_info.extend_from_slice(&b.to_be_bytes());
+    }
+    layer_info.extend_from_slice(&3_u16.to_be_bytes());
+    for ch in 0..3_i16 {
+        layer_info.extend_from_slice(&ch.to_be_bytes());
+        layer_info.extend_from_slice(&3_u32.to_be_bytes());
+    }
+    layer_info.extend_from_slice(b"8BIMnorm\xff\x00\x00\x00");
+    let mut extra = Vec::new();
+    extra.extend_from_slice(&0_u32.to_be_bytes());
+    extra.extend_from_slice(&0_u32.to_be_bytes());
+    extra.extend_from_slice(&[1, b'?', 0, 0]);
+    extra.extend_from_slice(b"8B64LMsk");
+    extra.extend_from_slice(&4_u64.to_be_bytes());
+    extra.extend_from_slice(&[0_u8; 4]);
+    extra.extend_from_slice(b"8BIMluni");
+    extra.extend_from_slice(&6_u32.to_be_bytes());
+    extra.extend_from_slice(&1_u32.to_be_bytes());
+    extra.extend_from_slice(&0x706B_u16.to_be_bytes());
+    layer_info.extend_from_slice(&u32::try_from(extra.len()).unwrap().to_be_bytes());
+    layer_info.extend_from_slice(&extra);
+    for v in [10_u8, 20, 30] {
+        layer_info.extend_from_slice(&[0, 0, v]);
+    }
+    if layer_info.len() % 2 != 0 {
+        layer_info.push(0);
+    }
+    let mut lm = Vec::new();
+    lm.extend_from_slice(&u32::try_from(layer_info.len()).unwrap().to_be_bytes());
+    lm.extend_from_slice(&layer_info);
+    psd.extend_from_slice(&u32::try_from(lm.len()).unwrap().to_be_bytes());
+    psd.extend_from_slice(&lm);
+    psd.extend_from_slice(&[0, 0, 0, 0, 0]);
+    let doc_luni = parse_psd(&psd).unwrap();
+    assert_eq!(doc_luni.layers[0].name, "火");
+
+    // 3. Non-empty RGB layer with duplicate channel 1 & missing channel 2 (Blue) must fail cleanly:
+    let mut bad_ch = psd;
+    let ch2_pos = bad_ch
+        .windows(6)
+        .position(|w| w == [0, 2, 0, 0, 0, 3])
+        .unwrap();
+    bad_ch[ch2_pos + 1] = 1;
+    assert!(matches!(
+        parse_psd(&bad_ch),
+        Err(PsdError::InvalidChannelData { .. })
+    ));
+}
+
+#[test]
+fn repro_s43_bug6_lighting_25d_100km_translation_invariance_and_zero_intensity_shadow_light_filter()
+{
+    use engine_gpu_2d::{
+        light_proxy2d::{
+            DirectionalRigLight2d, ExitGroup2d, LightingSettings2d, PaintedLightingRig2d,
+            PartShape2d, ProxyPart2d, ReferenceRig2d, SkyRig2d,
+        },
+        lighting_25d::{
+            ContactMaskCpu2d, CpuCaster2d, ExitSets2d, IRect2d, LitFrameCpu2d, MapBuild2d,
+            OcclusionMapCpu2d, ReceiverMode2d, SpriteAlpha2d, SpriteReceiver2d,
+            light_ground_cpu_2d, light_sprite_cpu_2d,
+        },
+        proxy_occlusion2d::{ExtractedDirectionalLight2d, select_shadow_lights_2d},
+    };
+
+    let l = DirectionalRigLight2d {
+        l: [
+            -std::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
+        d: [1.0, 0.0],
+        ci: [0.8, 0.8, 0.8],
+    };
+    let sky = SkyRig2d {
+        sky: [0.2, 0.2, 0.2],
+        bounce: [0.1, 0.1, 0.1],
+    };
+    let rig = PaintedLightingRig2d {
+        lights: vec![l],
+        sky,
+        lamp_scale: 0.0,
+        exposure: 1.0,
+        is_reference: false,
+        reference: ReferenceRig2d {
+            lights: vec![l],
+            sky,
+        },
+    };
+    let settings = LightingSettings2d::default();
+
+    let eval_at_base = |base: i32| -> ([u8; 3], u8, [u8; 3]) {
+        // Narrow 2px-wide pillar `[base + 1, base + 3)` of height 12 px at `foot = [base + 2, base + 2]`.
+        // At `base = 100_000_000`, `100_000_001` and `100_000_003` both round to `100_000_000.0_f32`!
+        let parts = [ProxyPart2d::new(PartShape2d::Box {
+            min: [-1.0, -2.0, 0.0],
+            max: [1.0, 2.0, 12.0],
+        })
+        .in_exit_group(ExitGroup2d(0))];
+        let exits = ExitSets2d::new(&parts);
+        let alpha = [255_u8; 16];
+        let caster = CpuCaster2d {
+            foot: [base + 2, base + 2],
+            group: 1,
+            parts: &parts,
+            alpha: SpriteAlpha2d {
+                alpha: &alpha,
+                width: 4,
+                height: 4,
+                pivot: [2, 4],
+            },
+            alpha_cutoff: 0.03,
+        };
+        let rect = IRect2d::new(base - 4, base - 4, base + 20, base + 12);
+        let map = OcclusionMapCpu2d::build(&[caster], l.d, rect, &MapBuild2d::default());
+        let contact = ContactMaskCpu2d::new(&[], rect);
+        let maps = [Some(&map)];
+        let frame = LitFrameCpu2d {
+            rig: &rig,
+            maps: &maps,
+            perturbed: &[],
+            contact: &contact,
+            lamps: &[],
+            spot_lamps: &[],
+            settings: &settings,
+        };
+        let ground_grid = IRect2d::new(base + 5, base + 1, base + 6, base + 2);
+        let g = light_ground_cpu_2d(&[[200, 200, 200]], ground_grid, &frame);
+        let recv = SpriteReceiver2d {
+            foot: [base + 2, base + 2],
+            pivot: [1, 4],
+            width: 2,
+            height: 4,
+            group: 1,
+            mode: ReceiverMode2d::Proxy,
+            parts: &parts,
+            exits: &exits,
+            mask: None,
+            normal_strength: 0.0,
+            wrap: 0.5,
+            readability_floor: 0.0,
+            emissive: None,
+        };
+        let s = light_sprite_cpu_2d(&recv, &[200_u8; 32], &frame);
+        (g[0].shade.out, g[0].shadowed, s[0].shade.out)
+    };
+
+    // 1. Exact translation invariance between near-origin (`100`) and `+100 km` (`100_000_000`):
+    let (g_near, sh_near, s_near) = eval_at_base(100);
+    let (g_100km, sh_100km, s_100km) = eval_at_base(100_000_000);
+    assert_eq!(
+        (sh_near, g_near),
+        (sh_100km, g_100km),
+        "+100km ground shadow/lighting diverged from near-origin"
+    );
+    assert_eq!(
+        s_near, s_100km,
+        "+100km sprite self-exit/lighting diverged from near-origin"
+    );
+
+    // 2. Zero/negative intensity shadow-flagged directional lights must NOT hijack shadow-map slots:
+    let off_sun = ExtractedDirectionalLight2d {
+        stable_id: 1,
+        direction: [0.5, -0.5, 0.7],
+        color: [1.0, 1.0, 1.0],
+        intensity: 0.0,
+        shadows: true,
+    };
+    assert_eq!(
+        select_shadow_lights_2d(&[off_sun], &settings),
+        [None, None],
+        "zero-intensity directional light must not hijack a shadow-map slot"
+    );
+}

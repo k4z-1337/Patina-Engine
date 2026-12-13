@@ -189,6 +189,8 @@ impl Default for FoliageField3d {
     }
 }
 
+const WIND_HARMONIC_PERIOD_RAD: f64 = 100.0 * std::f64::consts::TAU;
+
 impl FoliageField3d {
     /// Creates a lush sunlit emerald meadow foliage field anchored at `origin_world`.
     #[must_use]
@@ -322,7 +324,7 @@ impl FoliageField3d {
         field
     }
 
-    /// Normalized XZ wind direction vector (`f64`-normalized so `[1e20, 0.0]` never overflows `f32`).
+    /// Normalized XZ wind direction vector (`f64`-normalized so `[1e20, 0.0]` and `[0.0, 1e-20]` never overflow or underflow).
     #[must_use]
     pub fn normalized_wind_xz(&self) -> [f32; 2] {
         let x = self.wind_direction_xz[0];
@@ -330,10 +332,16 @@ impl FoliageField3d {
         if !x.is_finite() || !z.is_finite() {
             return [1.0, 0.0];
         }
-        let len = f64::from(x).hypot(f64::from(z));
-        if len > 1e-12 {
+        let max_abs = x.abs().max(z.abs());
+        if max_abs <= 0.0 {
+            return [1.0, 0.0];
+        }
+        let sx = f64::from(x) / f64::from(max_abs);
+        let sz = f64::from(z) / f64::from(max_abs);
+        let len = sx.hypot(sz);
+        if len.is_finite() && len > 0.0 {
             #[allow(clippy::cast_possible_truncation)]
-            [(f64::from(x) / len) as f32, (f64::from(z) / len) as f32]
+            [(sx / len) as f32, (sz / len) as f32]
         } else {
             [1.0, 0.0]
         }
@@ -389,7 +397,7 @@ impl FoliageField3d {
         let clean_speed = f64::from(clean(self.wind_speed, -64.0, 64.0, 2.4));
         #[allow(clippy::cast_possible_truncation)]
         let wind_phase_time =
-            (clean_time * clean_speed).rem_euclid(std::f64::consts::TAU * 1024.0) as f32;
+            (clean_time * clean_speed).rem_euclid(WIND_HARMONIC_PERIOD_RAD) as f32;
         FoliageUniform3d {
             wind_dir_strength_time: [
                 wdx,
@@ -473,7 +481,7 @@ impl FoliageField3d {
         let proj = dx_f64 * f64::from(wdx) + dz_f64 * f64::from(wdz);
         let freq = f64::from(clean(self.wind_frequency, 0.01, 64.0, 0.65));
         let phase_f64 = if proj.is_finite() {
-            (proj * freq).rem_euclid(std::f64::consts::TAU)
+            (proj * freq).rem_euclid(WIND_HARMONIC_PERIOD_RAD)
         } else {
             0.0
         };
@@ -536,7 +544,7 @@ impl FoliageField3d {
         let freq = f64::from(clean(self.wind_frequency, 0.01, 64.0, 0.65));
         let proj = dx_f64 * f64::from(wdx) + dz_f64 * f64::from(wdz);
         let phase_f64 = if proj.is_finite() {
-            (proj * freq).rem_euclid(std::f64::consts::TAU)
+            (proj * freq).rem_euclid(WIND_HARMONIC_PERIOD_RAD)
         } else {
             0.0
         };
@@ -548,7 +556,7 @@ impl FoliageField3d {
         };
         let clean_speed = f64::from(clean(self.wind_speed, -64.0, 64.0, 2.4));
         #[allow(clippy::cast_possible_truncation)]
-        let tw = (clean_time * clean_speed).rem_euclid(std::f64::consts::TAU * 1024.0) as f32;
+        let tw = (clean_time * clean_speed).rem_euclid(WIND_HARMONIC_PERIOD_RAD) as f32;
         let gust = clean(self.gust_strength, 0.0, 1.5, 0.45);
         let wave = (phase - tw).sin() + gust * (phase * 2.13 - tw * 1.73).sin() * 0.45;
         let bend_w = (t * t) / clean(inst.stiffness, 0.25, 16.0, 1.0);
@@ -580,7 +588,7 @@ impl FoliageField3d {
                 } else {
                     (1.0, 0.0)
                 };
-                let clean_s = clean(inst.scale, 0.1, 32.0, 1.0);
+                let clean_s = clean(inst.scale, 0.05, 64.0, 1.0);
                 ox += nx * push * 0.85 * clean_s;
                 oz += nz * push * 0.85 * clean_s;
                 oy -= push * 0.65;

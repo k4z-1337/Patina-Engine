@@ -4277,6 +4277,14 @@ struct SelectionId3dResources {
 }
 
 #[derive(Debug)]
+struct DepthPin3dResources {
+    depth_rgba8_tex: TextureHandle,
+    pin_pipeline: RenderPipelineHandle,
+    pin_double_sided_pipeline: RenderPipelineHandle,
+    pin_cw_pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
 struct Foliage3dResources {
     tuft_vtx_buf: BufferHandle,
     tuft_idx_buf: BufferHandle,
@@ -4529,6 +4537,7 @@ pub struct Renderer3d {
     dof: Option<Dof3dResources>,
     fxaa: Option<Fxaa3dResources>,
     selection_id: Option<SelectionId3dResources>,
+    depth_pin: Option<DepthPin3dResources>,
     foliage: Option<Foliage3dResources>,
     debris3d: Option<Debris3dResources>,
     probe_capture: ProbeCaptureResources,
@@ -7787,6 +7796,7 @@ impl Renderer3d {
             dof: None,
             fxaa: None,
             selection_id: None,
+            depth_pin: None,
             foliage: None,
             debris3d: None,
             probe_capture,
@@ -9210,6 +9220,19 @@ impl Renderer3d {
                 None
             };
 
+            let staged_depth_pin = if self.depth_pin.is_some() {
+                Some(rb.tex(gpu.create_texture(&TextureDesc {
+                    label: "object_id_depth_rgba8_3d".to_owned(),
+                    width: new_w,
+                    height: new_h,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                    ..TextureDesc::default()
+                })?))
+            } else {
+                None
+            };
+
             let new_probe_stitch_bg = rb.bg(gpu.create_bind_group(&BindGroupDesc {
                 label: "ibl_probe_stitch_bg_3d".to_owned(),
                 layout: self.probe_capture.stitch_bgl,
@@ -9325,6 +9348,7 @@ impl Renderer3d {
                 staged_dof,
                 staged_fxaa,
                 staged_sel,
+                staged_depth_pin,
                 new_probe_stitch_bg,
                 new_tonemap_bg,
             ))
@@ -9344,6 +9368,7 @@ impl Renderer3d {
             staged_dof,
             staged_fxaa,
             staged_sel,
+            staged_depth_pin,
             new_probe_stitch_bg,
             new_tonemap_bg,
         ) = match staged {
@@ -9499,6 +9524,10 @@ impl Renderer3d {
             let _ = gpu.destroy_texture(old_dep);
             let _ = gpu.destroy_texture(old_id);
         }
+        if let (Some(dp), Some(new_dp_tex)) = (&mut self.depth_pin, staged_depth_pin) {
+            let old_dp_tex = std::mem::replace(&mut dp.depth_rgba8_tex, new_dp_tex);
+            let _ = gpu.destroy_texture(old_dp_tex);
+        }
 
         let old_probe_stitch_bg =
             std::mem::replace(&mut self.probe_capture.stitch_bg, new_probe_stitch_bg);
@@ -9557,11 +9586,24 @@ impl Renderer3d {
         self.ldr_color_tex
     }
 
+    /// Returns the active internal 3D viewport dimensions `[width, height]` in pixels.
+    #[must_use]
+    pub const fn viewport_size_px(&self) -> [u32; 2] {
+        [self.config.width, self.config.height]
+    }
+
     /// Returns the GPU Object/Instance-ID buffer (`Rgba8Unorm`, `COPY_SRC`) once lazily allocated
     /// by either [`Self::render_object_id_buffer`] or an active [`SelectionOutline3dSettings`] frame.
     #[must_use]
     pub fn object_id_texture(&self) -> Option<TextureHandle> {
         self.selection_id.as_ref().map(|s| s.object_id_tex)
+    }
+
+    /// Returns the lazy 24-bit fixed-point depth `Rgba8Unorm` pin buffer (`COPY_SRC`) once allocated
+    /// by [`Self::render_object_id_and_depth_buffers`] or [`Self::sample_pin_at_pixel`].
+    #[must_use]
+    pub fn depth_pin_texture(&self) -> Option<TextureHandle> {
+        self.depth_pin.as_ref().map(|d| d.depth_rgba8_tex)
     }
 
     /// Uploads a packed `16×16×16` [`ColorLut3d`] (`256×16` `Rgba8Unorm` strip) into the live
@@ -11946,6 +11988,188 @@ impl Renderer3d {
         }
     }
 
+    fn ensure_depth_pin_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        self.ensure_selection_id_resources(gpu)?;
+        if self.depth_pin.is_some() {
+            return Ok(());
+        }
+        let width = self.config.width;
+        let height = self.config.height;
+        let obj_bgl = self.object_bgl;
+        let mat_bgl = if self.use_binding_array_materials {
+            self.texture_table.bind_group_layout()
+        } else {
+            self.material_bounded_bgl
+                .expect("bounded material bgl present when not binding-array")
+        };
+        let (id_shader, id_pass_bgl) = {
+            let sel = self
+                .selection_id
+                .as_ref()
+                .expect("selection_id ensured above");
+            (sel.id_shader, sel.id_pass_bgl)
+        };
+        let mut rb = ResourceInitRollback3d::default();
+        let built = (|| -> Result<DepthPin3dResources, GpuError> {
+            let depth_rgba8_tex = rb.tex(gpu.create_texture(&TextureDesc {
+                label: "object_id_depth_rgba8_3d".to_owned(),
+                width,
+                height,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })?);
+            let id_vtx_layout = VertexBufferLayout {
+                array_stride: 56,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 12,
+                        shader_location: 4,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 24,
+                        shader_location: 12,
+                        format: VertexFormat::Float32x2,
+                    },
+                    VertexAttribute {
+                        offset: 48,
+                        shader_location: 5,
+                        format: VertexFormat::Uint32,
+                    },
+                    VertexAttribute {
+                        offset: 52,
+                        shader_location: 6,
+                        format: VertexFormat::Unorm8x4,
+                    },
+                ],
+            };
+            let id_inst_layout = VertexBufferLayout {
+                array_stride: INSTANCE_GPU_3D_STRIDE,
+                step_mode: VertexStepMode::Instance,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 3,
+                        format: VertexFormat::Uint32,
+                    },
+                    VertexAttribute {
+                        offset: 4,
+                        shader_location: 1,
+                        format: VertexFormat::Uint32,
+                    },
+                    VertexAttribute {
+                        offset: 8,
+                        shader_location: 2,
+                        format: VertexFormat::Uint32,
+                    },
+                    VertexAttribute {
+                        offset: 16,
+                        shader_location: 7,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 32,
+                        shader_location: 8,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 48,
+                        shader_location: 9,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 64,
+                        shader_location: 10,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        offset: 80,
+                        shader_location: 11,
+                        format: VertexFormat::Float32x4,
+                    },
+                ],
+            };
+            let mrt_targets = vec![
+                ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                },
+                ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                },
+            ];
+            let pin_desc_back = RenderPipelineDesc {
+                label: "object_id_depth_pin_pipeline_3d".to_owned(),
+                shader: id_shader,
+                vertex_entry: "vs_object_id".to_owned(),
+                fragment_entry: Some("fs_object_id_and_depth".to_owned()),
+                bind_group_layouts: vec![id_pass_bgl, obj_bgl, mat_bgl],
+                vertex_buffers: vec![id_vtx_layout.clone(), id_inst_layout.clone()],
+                color_targets: mrt_targets.clone(),
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    bias: DepthBias::default(),
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::Back,
+                sample_count: 1,
+            };
+            let pin_pipeline = rb.pipe(gpu.create_render_pipeline(&pin_desc_back)?);
+            let pin_cw_pipeline = rb.pipe(create_cw_pipeline(
+                gpu,
+                &RenderPipelineDesc {
+                    label: "object_id_depth_pin_cw_pipeline_3d".to_owned(),
+                    ..pin_desc_back
+                },
+            )?);
+            let pin_double_sided_pipeline =
+                rb.pipe(gpu.create_render_pipeline(&RenderPipelineDesc {
+                    label: "object_id_depth_pin_ds_pipeline_3d".to_owned(),
+                    shader: id_shader,
+                    vertex_entry: "vs_object_id".to_owned(),
+                    fragment_entry: Some("fs_object_id_and_depth".to_owned()),
+                    bind_group_layouts: vec![id_pass_bgl, obj_bgl, mat_bgl],
+                    vertex_buffers: vec![id_vtx_layout, id_inst_layout],
+                    color_targets: mrt_targets,
+                    depth: Some(DepthState {
+                        format: TextureFormat::Depth24Plus,
+                        depth_write: true,
+                        depth_compare: CompareOp::LessEqual,
+                        bias: DepthBias::default(),
+                    }),
+                    topology: PrimitiveTopology::TriangleList,
+                    cull_mode: CullMode::None,
+                    sample_count: 1,
+                })?);
+            Ok(DepthPin3dResources {
+                depth_rgba8_tex,
+                pin_pipeline,
+                pin_double_sided_pipeline,
+                pin_cw_pipeline,
+            })
+        })();
+        match built {
+            Ok(res) => {
+                self.depth_pin = Some(res);
+                Ok(())
+            }
+            Err(e) => {
+                rb.rollback(gpu);
+                Err(e)
+            }
+        }
+    }
+
     /// Renders ONLY the lightweight GPU Object/Instance-ID pass (`OBJECT_ID_3D_WGSL`) for `scene`
     /// into `object_id_tex` (`Rgba8Unorm`, `COPY_SRC`) and returns its handle.
     ///
@@ -11957,7 +12181,9 @@ impl Renderer3d {
         gpu: &mut GpuDevice,
         scene: &Scene3d,
     ) -> Result<TextureHandle, GpuError> {
-        self.render_object_id_buffer_internal(gpu, scene, None)
+        Ok(self
+            .render_object_id_buffer_internal(gpu, scene, None, false, None)?
+            .0)
     }
 
     /// Renders the lightweight GPU Object/Instance-ID pass (`OBJECT_ID_3D_WGSL`) for `scene`
@@ -11979,7 +12205,68 @@ impl Renderer3d {
         chunks: &[DebrisChunkInput3d],
         budget: &DebrisBudget3d,
     ) -> Result<TextureHandle, GpuError> {
-        self.render_object_id_buffer_internal(gpu, scene, Some((pool, materials, chunks, budget)))
+        Ok(self
+            .render_object_id_buffer_internal(
+                gpu,
+                scene,
+                Some((pool, materials, chunks, budget)),
+                false,
+                None,
+            )?
+            .0)
+    }
+
+    /// Renders both the GPU Object/Instance-ID buffer (`@location(0)`) and the 24-bit fixed-point
+    /// WebGPU `[0.0, 1.0]` NDC depth buffer (`@location(1)`, `Rgba8Unorm`, `COPY_SRC`) in a single
+    /// MRT pass (`fs_object_id_and_depth`, native and `wasm32`).
+    pub fn render_object_id_and_depth_buffers(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+    ) -> Result<(TextureHandle, TextureHandle), GpuError> {
+        self.render_object_id_and_depth_scissored(gpu, scene, None, None)
+    }
+
+    /// Renders both the GPU Object/Instance/Debris-ID buffer (`@location(0)`) and the 24-bit
+    /// fixed-point WebGPU `[0.0, 1.0]` NDC depth buffer (`@location(1)`) in a single MRT pass
+    /// including optional 3D destruction debris (native and `wasm32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_object_id_and_depth_buffers_with_debris(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        pool: &mut DebrisBatchPool3d,
+        materials: &[DebrisMaterialEntry3d],
+        chunks: &[DebrisChunkInput3d],
+        budget: &DebrisBudget3d,
+    ) -> Result<(TextureHandle, TextureHandle), GpuError> {
+        self.render_object_id_and_depth_scissored(
+            gpu,
+            scene,
+            Some((pool, materials, chunks, budget)),
+            None,
+        )
+    }
+
+    pub(crate) fn render_object_id_and_depth_scissored(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene: &Scene3d,
+        debris: Option<(
+            &mut DebrisBatchPool3d,
+            &[DebrisMaterialEntry3d],
+            &[DebrisChunkInput3d],
+            &DebrisBudget3d,
+        )>,
+        scissor_px: Option<[u32; 2]>,
+    ) -> Result<(TextureHandle, TextureHandle), GpuError> {
+        let (id_tex, depth_opt) =
+            self.render_object_id_buffer_internal(gpu, scene, debris, true, scissor_px)?;
+        let depth_tex = depth_opt.ok_or_else(|| GpuError::InvalidDescriptor {
+            field: "depth_pin",
+            detail: "depth_rgba8_tex missing after MRT object-ID/depth pass".to_owned(),
+        })?;
+        Ok((id_tex, depth_tex))
     }
 
     fn render_object_id_buffer_internal(
@@ -11992,8 +12279,14 @@ impl Renderer3d {
             &[DebrisChunkInput3d],
             &DebrisBudget3d,
         )>,
-    ) -> Result<TextureHandle, GpuError> {
-        self.ensure_selection_id_resources(gpu)?;
+        with_depth_rgba8: bool,
+        scissor_px: Option<[u32; 2]>,
+    ) -> Result<(TextureHandle, Option<TextureHandle>), GpuError> {
+        if with_depth_rgba8 {
+            self.ensure_depth_pin_resources(gpu)?;
+        } else {
+            self.ensure_selection_id_resources(gpu)?;
+        }
         #[allow(clippy::cast_possible_truncation)]
         let width_f = (f64::from(self.config.width.max(1)) as f32).max(1.0);
         #[allow(clippy::cast_possible_truncation)]
@@ -12229,7 +12522,15 @@ impl Renderer3d {
         )?;
 
         let id_u = scene.selection.to_id_pass_uniform();
-        let (object_id_tex, object_id_depth_tex, id_pass_bg, id_pipe, id_ds_pipe, id_cw_pipe) = {
+        let (
+            object_id_tex,
+            object_id_depth_tex,
+            depth_rgba8_opt,
+            id_pass_bg,
+            id_pipe,
+            id_ds_pipe,
+            id_cw_pipe,
+        ) = {
             let sel = self
                 .selection_id
                 .as_ref()
@@ -12238,26 +12539,61 @@ impl Renderer3d {
                     detail: "selection ID resources missing after ensure".to_owned(),
                 })?;
             gpu.write_buffer(sel.id_pass_ubo, 0, bytemuck::bytes_of(&id_u))?;
-            (
-                sel.object_id_tex,
-                sel.object_id_depth_tex,
-                sel.id_pass_bg,
-                sel.id_pipeline,
-                sel.id_double_sided_pipeline,
-                sel.id_cw_pipeline,
-            )
+            if with_depth_rgba8 {
+                let dp = self
+                    .depth_pin
+                    .as_ref()
+                    .ok_or_else(|| GpuError::InvalidDescriptor {
+                        field: "depth_pin",
+                        detail: "depth pin resources missing after ensure".to_owned(),
+                    })?;
+                (
+                    sel.object_id_tex,
+                    sel.object_id_depth_tex,
+                    Some(dp.depth_rgba8_tex),
+                    sel.id_pass_bg,
+                    dp.pin_pipeline,
+                    dp.pin_double_sided_pipeline,
+                    dp.pin_cw_pipeline,
+                )
+            } else {
+                (
+                    sel.object_id_tex,
+                    sel.object_id_depth_tex,
+                    None,
+                    sel.id_pass_bg,
+                    sel.id_pipeline,
+                    sel.id_double_sided_pipeline,
+                    sel.id_cw_pipeline,
+                )
+            }
         };
 
         let mut enc = gpu.create_encoder("object_id_pick_3d");
+        let mut color_attachments = vec![ColorAttachment::clear_texture(
+            object_id_tex,
+            ClearColor::TRANSPARENT,
+        )];
+        if let Some(depth_rgba8_tex) = depth_rgba8_opt {
+            color_attachments.push(ColorAttachment::clear_texture(
+                depth_rgba8_tex,
+                ClearColor {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.0,
+                },
+            ));
+        }
         let id_desc = RenderPassDesc {
             label: "object_id_3d".to_owned(),
-            color_attachments: vec![ColorAttachment::clear_texture(
-                object_id_tex,
-                ClearColor::TRANSPARENT,
-            )],
+            color_attachments,
             depth_attachment: Some(DepthAttachment::clear(object_id_depth_tex, 1.0)),
         };
         enc.render_pass(gpu, None, &id_desc, |pass| {
+            if let Some([sx, sy]) = scissor_px {
+                pass.set_scissor_rect(sx, sy, 1, 1);
+            }
             let mut active_pipe = id_pipe;
             let mut bound_mat_bg =
                 self.resolve_material_bind_group(MaterialTexturesHandle3d::default());
@@ -12401,7 +12737,7 @@ impl Renderer3d {
             Ok(())
         })?;
         gpu.try_submit(enc)?;
-        Ok(object_id_tex)
+        Ok((object_id_tex, depth_rgba8_opt))
     }
 
     /// Renders the GPU Object/Instance-ID buffer and decodes the exact item or instanced-batch
@@ -12418,7 +12754,8 @@ impl Renderer3d {
         if x >= self.config.width || y >= self.config.height {
             return Ok(None);
         }
-        let tex = self.render_object_id_buffer(gpu, scene)?;
+        let (tex, _) =
+            self.render_object_id_buffer_internal(gpu, scene, None, false, Some([x, y]))?;
         self.decode_picked_pixel_from_tex(gpu, tex, x, y)
     }
 
@@ -12445,8 +12782,13 @@ impl Renderer3d {
         if x >= self.config.width || y >= self.config.height {
             return Ok(None);
         }
-        let tex =
-            self.render_object_id_buffer_with_debris(gpu, scene, pool, materials, chunks, budget)?;
+        let (tex, _) = self.render_object_id_buffer_internal(
+            gpu,
+            scene,
+            Some((pool, materials, chunks, budget)),
+            false,
+            Some([x, y]),
+        )?;
         self.decode_picked_pixel_from_tex(gpu, tex, x, y)
     }
 
@@ -12458,24 +12800,8 @@ impl Renderer3d {
         x: u32,
         y: u32,
     ) -> Result<Option<GpuObjectPick3d>, GpuError> {
-        let rgba = gpu.readback_rgba8(tex)?;
-        let idx = usize::try_from(y)
-            .ok()
-            .and_then(|yu| yu.checked_mul(usize::try_from(self.config.width).ok()?))
-            .and_then(|row| row.checked_add(usize::try_from(x).ok()?))
-            .and_then(|p| p.checked_mul(4))
-            .ok_or(GpuError::ArithmeticOverflow {
-                context: "pick_object_at_pixel::offset",
-            })?;
-        if idx + 4 > rgba.len() {
-            return Ok(None);
-        }
-        Ok(decode_object_id_rgba8([
-            rgba[idx],
-            rgba[idx + 1],
-            rgba[idx + 2],
-            rgba[idx + 3],
-        ]))
+        let img = gpu.readback_rgba8_canonical_region(tex, 0, [x, y], [1, 1])?;
+        Ok(img.pixel_rgba8(0, 0).and_then(decode_object_id_rgba8))
     }
 
     /// Returns `true` if lazy persistent GPU buffers for instanced destruction debris have been
@@ -17275,6 +17601,12 @@ impl Renderer3d {
             gpu.destroy_buffer(fol.tuft_idx_buf)?;
             gpu.destroy_buffer(fol.tuft_vtx_buf)?;
         }
+        if let Some(dp) = self.depth_pin.take() {
+            gpu.destroy_render_pipeline(dp.pin_cw_pipeline)?;
+            gpu.destroy_render_pipeline(dp.pin_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(dp.pin_pipeline)?;
+            gpu.destroy_texture(dp.depth_rgba8_tex)?;
+        }
         if let Some(sel) = self.selection_id.take() {
             for (_, p) in sel.outline_ext_pipelines {
                 gpu.destroy_render_pipeline(p)?;
@@ -18544,6 +18876,7 @@ mod shader_contract_tests {
             entry_points: vec![
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_object_id"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_object_id"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_object_id_and_depth"),
             ],
             ..ShaderContract::default()
         })
@@ -18555,6 +18888,7 @@ mod shader_contract_tests {
             entry_points: vec![
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_object_id"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_object_id"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_object_id_and_depth"),
             ],
             fallback_shader: Some("object_id_3d".to_owned()),
             ..ShaderContract::default()

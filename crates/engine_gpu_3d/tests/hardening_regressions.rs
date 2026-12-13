@@ -5519,3 +5519,347 @@ fn repro_s42_bug10_water3d_continuous_time_across_zero_and_86400s_unclamped_f64_
     };
     assert_eq!(wave_z.normalized_dir(), [0.0, 1.0]);
 }
+
+#[test]
+fn repro_s43_bug7_camera3d_collinear_x_look_up_rank3_oblique_zoom_overflow_and_f64_yaw_wrap() {
+    use engine_gpu_3d::{
+        Camera3d, EXPECTED_CROSS_WIDTH_DIGEST, cross_width_golden_digest, oblique_view_proj_xyh,
+        oblique_view_proj_yup_meters,
+    };
+
+    // 1. Looking along +X with up = +X must still produce an orthonormal rank-3 view matrix & basis:
+    let cam_x = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        target_world: [10.0, 0.0, 0.0],
+        up: [1.0, 0.0, 0.0],
+        ..Camera3d::default()
+    };
+    let view_x = cam_x.view_matrix_camera_relative();
+    assert!(
+        (view_x.determinant() - 1.0).abs() < 1.0e-4,
+        "collinear +X forward/up produced singular view matrix: det={} mat={view_x:?}",
+        view_x.determinant()
+    );
+    let (right, up, fwd) = cam_x.basis_vectors();
+    assert!(
+        right.dot(fwd).abs() < 1.0e-5 && up.dot(fwd).abs() < 1.0e-5 && right.dot(up).abs() < 1.0e-5,
+        "basis_vectors non-orthogonal on collinear +X forward/up: right={right:?}, up={up:?}, fwd={fwd:?}"
+    );
+
+    // 2. High-zoom wide camera_xy_px must clamp finitely instead of overflowing to Inf/NaN:
+    let vp_xyh = oblique_view_proj_xyh([2.0e38, 2.0e38], 1000, [160, 90]);
+    let vp_yup = oblique_view_proj_yup_meters([2.0e38, 2.0e38], 1000, [160, 90], 32.0);
+    assert!(
+        vp_xyh.is_finite(),
+        "oblique_view_proj_xyh overflowed to Inf: {vp_xyh:?}"
+    );
+    assert!(
+        vp_yup.is_finite(),
+        "oblique_view_proj_yup_meters produced Inf/NaN: {vp_yup:?}"
+    );
+
+    // 3. Large yaw angle in model_matrix_camera_relative wraps in f64:
+    let big_yaw = 1.0e6_f32;
+    let m = Camera3d::default().model_matrix_camera_relative([0.0; 3], big_yaw, [1.0; 3]);
+    #[allow(clippy::cast_possible_truncation)]
+    let exp_cos = f64::from(big_yaw).rem_euclid(std::f64::consts::TAU).cos() as f32;
+    assert!((m.x_axis.x - exp_cos).abs() < 1.0e-5);
+
+    assert_eq!(cross_width_golden_digest(), EXPECTED_CROSS_WIDTH_DIGEST);
+}
+
+#[test]
+fn repro_s43_bug8_foliage3d_spatial_and_temporal_gust_continuity_mini_wind_dir_and_scale_parity() {
+    use engine_gpu_3d::{Camera3d, FoliageField3d, FoliageInstance3d};
+
+    let mut field = FoliageField3d {
+        wind_direction_xz: [1.0, 0.0],
+        wind_speed: 2.4,
+        wind_strength: 0.5,
+        wind_frequency: 1.0,
+        gust_strength: 0.6,
+        time_secs: 1.25,
+        ..FoliageField3d::default()
+    };
+
+    // 1. Two blades 2e-4 m apart straddling x = TAU / wind_frequency = TAU must sway nearly identically:
+    let b_left = FoliageInstance3d {
+        position_world: [std::f64::consts::TAU - 1.0e-4, 0.0, 0.0],
+        scale: 1.0,
+        ..FoliageInstance3d::default()
+    };
+    let b_right = FoliageInstance3d {
+        position_world: [std::f64::consts::TAU + 1.0e-4, 0.0, 0.0],
+        scale: 1.0,
+        ..FoliageInstance3d::default()
+    };
+    let off_l = field.evaluate_wind_offset_cpu(&b_left, 1.0);
+    let off_r = field.evaluate_wind_offset_cpu(&b_right, 1.0);
+    assert!(
+        (off_l[0] - off_r[0]).abs() < 1.0e-3,
+        "spatial gust tear across TAU boundary: left={off_l:?} right={off_r:?}"
+    );
+
+    // 2. Two frames straddling `tw = 1024 * TAU` (`time_secs * wind_speed = 1024 * TAU`) must be continuous:
+    #[allow(clippy::cast_possible_truncation)]
+    let t_wrap = ((1024.0 * std::f64::consts::TAU) / f64::from(field.wind_speed)) as f32;
+    let probe = FoliageInstance3d {
+        position_world: [1.5, 0.0, 0.7],
+        scale: 1.0,
+        ..FoliageInstance3d::default()
+    };
+    field.time_secs = t_wrap - 0.0005;
+    let off_t0 = field.evaluate_wind_offset_cpu(&probe, 1.0);
+    field.time_secs = t_wrap + 0.0005;
+    let off_t1 = field.evaluate_wind_offset_cpu(&probe, 1.0);
+    assert!(
+        (off_t0[0] - off_t1[0]).abs() < 0.01,
+        "temporal gust snap across 1024*TAU: t0={off_t0:?} t1={off_t1:?}"
+    );
+
+    // 3. Miniature +Z wind `[0.0, 1.0e-20]` must blow along +Z (not +X), and `scale = 0.05` must match GPU `[0.05, 64.0]`:
+    let field_z = FoliageField3d {
+        wind_direction_xz: [0.0, 1.0e-20],
+        wind_strength: 0.4,
+        ..FoliageField3d::default()
+    };
+    let u_z = field_z.to_uniform(&Camera3d::default(), 2.0, false, 0.0);
+    assert!(
+        u_z.wind_dir_strength_time[0].abs() < 1.0e-6
+            && (u_z.wind_dir_strength_time[1] - 1.0).abs() < 1.0e-6,
+        "miniature +Z wind snapped to +X: {:?}",
+        u_z.wind_dir_strength_time
+    );
+
+    field.time_secs = 0.5;
+    field.wind_strength = 0.0;
+    field.trample_world = Some([1.0, 0.0, 0.7]);
+    field.trample_radius = 2.0;
+    let b_s005 = FoliageInstance3d {
+        scale: 0.05,
+        ..probe
+    };
+    let b_s010 = FoliageInstance3d {
+        scale: 0.10,
+        ..probe
+    };
+    let o_005 = field.evaluate_wind_offset_cpu(&b_s005, 1.0);
+    let o_010 = field.evaluate_wind_offset_cpu(&b_s010, 1.0);
+    assert!(
+        o_005[0] > 0.0 && (o_010[0] - 2.0 * o_005[0]).abs() < 1.0e-5,
+        "CPU trample scale clamp [0.1, 32] disagreed with GPU [0.05, 64]: o_005={o_005:?}, o_010={o_010:?}"
+    );
+}
+
+#[test]
+fn repro_s43_bug9_glb_u16_weights_quantized_uvs_oob_material_error_and_inf_normal_scale() {
+    use engine_gpu_3d::{GlbError, parse_glb};
+
+    let build_glb = |json: &str, bin: &[u8]| -> Vec<u8> {
+        let mut j = json.as_bytes().to_vec();
+        while !j.len().is_multiple_of(4) {
+            j.push(b' ');
+        }
+        let mut b = bin.to_vec();
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+        let total = 12 + 8 + j.len() + 8 + b.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&0x4654_6C67_u32.to_le_bytes());
+        out.extend_from_slice(&2_u32.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(total).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(j.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        out.extend_from_slice(&j);
+        out.extend_from_slice(&u32::try_from(b.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+        out.extend_from_slice(&b);
+        out
+    };
+
+    let mut bin = Vec::new();
+    for p in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for uv in [[0_u16, 65535_u16], [32768, 65535], [0, 0]] {
+        for c in uv {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for _ in 0..3 {
+        bin.extend_from_slice(&[0_u8, 1, 0, 0]);
+    }
+    for w in [[65535_u16, 0, 0, 0], [32768, 32767, 0, 0], [0, 0, 0, 0]] {
+        for c in w {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    let json_valid = r#"{
+      "asset":{"version":"2.0"},
+      "buffers":[{"byteLength":84}],
+      "bufferViews":[
+        {"buffer":0,"byteOffset":0,"byteLength":36},
+        {"buffer":0,"byteOffset":36,"byteLength":12},
+        {"buffer":0,"byteOffset":48,"byteLength":12},
+        {"buffer":0,"byteOffset":60,"byteLength":24}
+      ],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":1,"componentType":5123,"normalized":true,"count":3,"type":"VEC2"},
+        {"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"},
+        {"bufferView":3,"componentType":5123,"normalized":true,"count":3,"type":"VEC4"}
+      ],
+      "textures":[{}],
+      "materials":[{"normalTexture":{"index":0,"scale":1e100}}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"JOINTS_0":2,"WEIGHTS_0":3},"material":0}]}]
+    }"#;
+    let scene = parse_glb(&build_glb(json_valid, &bin))
+        .expect("glTF 2.0 normalized u16 TEXCOORD_0 and WEIGHTS_0 must parse cleanly");
+    let v1 = &scene.primitives[0].mesh.vertices[1];
+    assert!((v1.uv[0] - (32768.0 / 65535.0)).abs() < 1.0e-4 && (v1.uv[1] - 1.0).abs() < 1.0e-5);
+    let w1_sum: u16 = v1.weights.iter().map(|&x| u16::from(x)).sum();
+    let w2_sum: u16 = scene.primitives[0].mesh.vertices[2]
+        .weights
+        .iter()
+        .map(|&x| u16::from(x))
+        .sum();
+    assert_eq!(w1_sum, 255);
+    assert_eq!(
+        w2_sum, 255,
+        "all-zero WEIGHTS_0 must normalize to [255, 0, 0, 0]"
+    );
+    assert!(
+        scene.primitives[0].material.normal_strength.is_finite(),
+        "1e100 normalTexture.scale leaked +Inf normal_strength"
+    );
+
+    let json_oob = json_valid.replace(r#""material":0"#, r#""material":5"#);
+    assert!(matches!(
+        parse_glb(&build_glb(&json_oob, &bin)),
+        Err(GlbError::OutOfBounds { .. })
+    ));
+}
+
+#[test]
+fn repro_s43_bug10_skinning3d_small_quat_norm_ik_ancestor_validation_wide_limb_f64_and_inf_tol() {
+    use engine_gpu_3d::{
+        FabrikIk3d, Joint3d, JointTransform3d, Skeleton3d, TwoBoneIk3d,
+        generate_articulated_pillar, solve_fabrik_ik, solve_two_bone_ik,
+    };
+    use glam::{Mat4, Vec3};
+
+    // 1. Small-magnitude 180-deg Y quaternion `[0, 1e-20, 0, 0]` must normalize to `[0, 1, 0, 0]`, NOT snap to Identity:
+    let tr_small = JointTransform3d {
+        rotation: [0.0, 1.0e-20, 0.0, 0.0],
+        ..JointTransform3d::default()
+    };
+    let mapped = tr_small.to_mat4().transform_vector3(Vec3::X);
+    assert!(
+        (mapped.x - (-1.0)).abs() < 1.0e-5,
+        "180-deg Y quat [0, 1e-20, 0, 0] snapped to identity: mapped +X -> {mapped:?}"
+    );
+
+    // 2. Reversed chain (2 -> 1 -> 0 on a 0 -> 1 -> 2 skeleton) must be rejected with solved=false & unmodified pose:
+    let (_, skel, _) = generate_articulated_pillar(2.0, 0.25, 12, 8);
+    let rest = skel.rest_pose();
+    let mut pose_rev = rest.clone();
+    let rev_2b = solve_two_bone_ik(
+        &skel,
+        &mut pose_rev,
+        TwoBoneIk3d {
+            root_joint: 2,
+            mid_joint: 1,
+            end_joint: 0,
+            target_model_space: [1.0, 1.0, 0.0],
+            pole_model_space: [0.0, 1.0, 1.0],
+            weight: 1.0,
+        },
+    );
+    assert!(
+        !rev_2b.solved && pose_rev == rest,
+        "reversed 2-bone IK chain must return solved=false"
+    );
+    let rev_fab = solve_fabrik_ik(
+        &skel,
+        &mut pose_rev,
+        &FabrikIk3d {
+            chain_joints: vec![2, 1, 0],
+            target_model_space: [1.0, 1.0, 0.0],
+            ..FabrikIk3d::default()
+        },
+    );
+    assert!(
+        !rev_fab.solved && pose_rev == rest,
+        "reversed FABRIK chain must return solved=false"
+    );
+
+    // 3. Wide 1e20 limb 2-bone IK must not overflow `l1 * l1` to Inf/NaN in Law of Cosines:
+    let wide_skel = Skeleton3d {
+        joints: vec![
+            Joint3d {
+                name: "r".into(),
+                parent: None,
+                rest_local: JointTransform3d::default(),
+                inverse_bind_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+            Joint3d {
+                name: "m".into(),
+                parent: Some(0),
+                rest_local: JointTransform3d {
+                    translation: [0.0, 1.0e20, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+            Joint3d {
+                name: "e".into(),
+                parent: Some(1),
+                rest_local: JointTransform3d {
+                    translation: [0.0, 1.0e20, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+        ],
+    };
+    let mut wide_pose = wide_skel.rest_pose();
+    let wide_res = solve_two_bone_ik(
+        &wide_skel,
+        &mut wide_pose,
+        TwoBoneIk3d {
+            root_joint: 0,
+            mid_joint: 1,
+            end_joint: 2,
+            target_model_space: [1.0e20, 1.0e20, 0.0],
+            pole_model_space: [0.0, 1.0e20, 1.0e20],
+            weight: 1.0,
+        },
+    );
+    assert!(
+        wide_res.solved && wide_res.residual_error < 1.0e15,
+        "wide 1e20 2-bone IK failed: {wide_res:?}"
+    );
+
+    // 4. FABRIK with `tolerance = +Inf` must sanitize tolerance to 1e-3 and converge accurately:
+    let mut fab_pose = skel.rest_pose();
+    let fab_res = solve_fabrik_ik(
+        &skel,
+        &mut fab_pose,
+        &FabrikIk3d {
+            chain_joints: vec![0, 1, 2],
+            target_model_space: [0.85, 1.15, 0.35],
+            pole_model_space: Some([0.0, 1.0, 2.0]),
+            max_iterations: 24,
+            tolerance: f32::INFINITY,
+            weight: 1.0,
+        },
+    );
+    assert!(
+        fab_res.solved && fab_res.residual_error < 5.0e-3,
+        "Inf tolerance aborted FABRIK early: {fab_res:?}"
+    );
+}

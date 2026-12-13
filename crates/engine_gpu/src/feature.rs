@@ -199,10 +199,26 @@ impl RenderFeatureRegistry {
         let mut plan = PassPlan::new();
         let mut seen_targets: BTreeMap<String, DeclaredTarget> = BTreeMap::new();
         let mut feature_statuses = BTreeMap::new();
-        let mut optional_feature_passes: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut reconcile_features: Vec<(String, bool, String, Vec<String>)> = Vec::new();
 
         for entry in &self.features {
             let manifest = entry.feature.manifest();
+            for target in &manifest.declared_targets {
+                match seen_targets.get(&target.name) {
+                    None => {
+                        seen_targets.insert(target.name.clone(), target.clone());
+                        plan.add_target(target.clone());
+                    }
+                    Some(existing) if existing == target => {}
+                    Some(_) => {
+                        return Err(PassValidationError::DuplicateTarget {
+                            name: target.name.clone(),
+                        }
+                        .into());
+                    }
+                }
+            }
+
             if !entry.enabled {
                 if !manifest.optional {
                     return Err(FeaturePlanError::UnsupportedRequiredFeature {
@@ -211,11 +227,25 @@ impl RenderFeatureRegistry {
                         active_tier: caps.tier,
                     });
                 }
+                for mut pass in manifest.declared_passes {
+                    pass.optional = true;
+                    pass.enabled = false;
+                    plan.add_pass(pass);
+                }
                 feature_statuses.insert(manifest.name, FeatureStatus::Disabled);
                 continue;
             }
             if let Some(reason) = missing_feature_requirement(&manifest, caps) {
                 if manifest.optional {
+                    for mut pass in manifest.declared_passes {
+                        pass.optional = true;
+                        pass.required_tier = pass.required_tier.max(manifest.required_tier);
+                        pass.requires_compute |= manifest.requires_compute;
+                        pass.requires_storage_buffers |= manifest.requires_storage_buffers;
+                        pass.requires_indirect_draw |= manifest.requires_indirect_draw;
+                        pass.requires_hdr |= manifest.requires_hdr;
+                        plan.add_pass(pass);
+                    }
                     feature_statuses.insert(
                         manifest.name,
                         FeatureStatus::SkippedUnsupported {
@@ -232,20 +262,6 @@ impl RenderFeatureRegistry {
                 });
             }
 
-            for target in manifest.declared_targets {
-                match seen_targets.get(&target.name) {
-                    None => {
-                        seen_targets.insert(target.name.clone(), target.clone());
-                        plan.add_target(target);
-                    }
-                    Some(existing) if existing == &target => {}
-                    Some(_) => {
-                        return Err(
-                            PassValidationError::DuplicateTarget { name: target.name }.into()
-                        );
-                    }
-                }
-            }
             let pass_names: Vec<String> = manifest
                 .declared_passes
                 .iter()
@@ -257,13 +273,11 @@ impl RenderFeatureRegistry {
                 plan.add_pass(pass);
             }
             feature_statuses.insert(manifest.name.clone(), FeatureStatus::Active);
-            if manifest.optional && !pass_names.is_empty() {
-                optional_feature_passes.push((manifest.name, fallback_desc, pass_names));
-            }
+            reconcile_features.push((manifest.name, manifest.optional, fallback_desc, pass_names));
         }
 
         let resolved = plan.resolve(caps)?;
-        for (feat_name, fallback_description, pass_names) in optional_feature_passes {
+        for (feat_name, is_optional, fallback_description, pass_names) in reconcile_features {
             let any_active = pass_names.iter().any(|pn| {
                 matches!(
                     resolved.statuses.get(pn),
@@ -283,6 +297,14 @@ impl RenderFeatureRegistry {
                             }) => Some(reason.clone()),
                             _ => None,
                         });
+                if !is_optional {
+                    return Err(FeaturePlanError::UnsupportedRequiredFeature {
+                        feature: feat_name,
+                        reason: first_skip_reason
+                            .unwrap_or_else(|| "required feature has no active passes".to_owned()),
+                        active_tier: caps.tier,
+                    });
+                }
                 let reconciled = match first_skip_reason {
                     Some(reason) => FeatureStatus::SkippedUnsupported {
                         reason,
