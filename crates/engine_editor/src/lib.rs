@@ -535,6 +535,166 @@ mod tests {
             }
         }
 
+        /// A map recovery copy that recovering would refuse is not offered (the File menu's
+        /// Recover Crash Autosave, the status note and the start screen all ask
+        /// `has_autosave_recovery`), and the reason recovering gives stays shown, word for word:
+        /// over the limit, a folder, a symlink to a valid scene, a FIFO, not UTF-8, not a scene
+        /// and unreadable. Judging it changes nothing on disk, and recovering it anyway is still
+        /// refused as before.
+        #[cfg(unix)]
+        #[test]
+        fn a_map_recovery_copy_recovery_would_refuse_is_not_offered() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let cases = [
+                "over the limit",
+                "a folder",
+                "a symlink",
+                "a FIFO",
+                "not UTF-8",
+                "not a scene",
+                "unreadable",
+            ];
+            for (n, what) in cases.into_iter().enumerate() {
+                let mut case = Case::new(&format!("not-offered-{n}"));
+                let valid = case.recovered.to_json_pretty().unwrap();
+                fs::remove_file(&case.sidecar).unwrap();
+                match what {
+                    "over the limit" => {
+                        let limit = engine_scene::document::MAX_MAP_RECOVERY_BYTES;
+                        let len = usize::try_from(limit).unwrap() + 1;
+                        let mut padded = valid.clone();
+                        padded.extend(std::iter::repeat_n(' ', len - valid.len()));
+                        fs::write(&case.sidecar, padded).unwrap();
+                    }
+                    "a folder" => fs::create_dir(&case.sidecar).unwrap(),
+                    "a symlink" => {
+                        let real = case.scene.with_file_name("elsewhere.json");
+                        fs::write(&real, &valid).unwrap();
+                        symlink(real, &case.sidecar).unwrap();
+                    }
+                    "a FIFO" => {
+                        let made = std::process::Command::new("mkfifo")
+                            .arg(&case.sidecar)
+                            .status();
+                        assert!(made.unwrap().success());
+                    }
+                    "not UTF-8" => fs::write(&case.sidecar, [0xff, 0xfe]).unwrap(),
+                    "not a scene" => fs::write(&case.sidecar, b"broken JSON").unwrap(),
+                    _ => {
+                        fs::write(&case.sidecar, &valid).unwrap();
+                        let none = fs::Permissions::from_mode(0o000);
+                        fs::set_permissions(&case.sidecar, none).unwrap();
+                        if fs::read(&case.sidecar).is_ok() {
+                            // Running as a user that reads anything: nothing to judge.
+                            continue;
+                        }
+                    }
+                }
+                let state = |p: &std::path::Path| {
+                    let m = fs::symlink_metadata(p).unwrap();
+                    (
+                        m.len(),
+                        m.modified().unwrap(),
+                        m.file_type(),
+                        fs::read_link(p).ok(),
+                    )
+                };
+                let (copy, map) = (state(&case.sidecar), fs::read(&case.scene).unwrap());
+
+                assert!(!case.studio.has_autosave_recovery(), "{what}: not offered");
+                let Some(Err(why)) = case.studio.autosave_recovery() else {
+                    panic!("{what}: the reason is shown");
+                };
+                assert_eq!(
+                    case.studio.autosave_recovery(),
+                    Some(Err(why.clone())),
+                    "{what}: judged once"
+                );
+                assert_eq!(
+                    state(&case.sidecar),
+                    copy,
+                    "{what}: judging leaves the copy"
+                );
+
+                case.request();
+                assert!(case.studio.confirm_discard_and_continue().is_err());
+                assert_eq!(
+                    case.studio.last_error_banner.as_deref(),
+                    Some(why.as_str()),
+                    "{what}: what recovering says"
+                );
+                case.assert_working_history();
+                assert_eq!(fs::read(&case.scene).unwrap(), map, "{what}: the map stays");
+                assert_eq!(state(&case.sidecar), copy, "{what}: the copy stays");
+                if what == "unreadable" {
+                    let back = fs::Permissions::from_mode(0o644);
+                    fs::set_permissions(&case.sidecar, back).unwrap();
+                }
+                if !matches!(what, "a folder" | "a FIFO") {
+                    let bytes = match what {
+                        "over the limit" => None,
+                        "a symlink" => Some(valid.clone().into_bytes()),
+                        "not UTF-8" => Some(vec![0xff, 0xfe]),
+                        "not a scene" => Some(b"broken JSON".to_vec()),
+                        _ => Some(valid.clone().into_bytes()),
+                    };
+                    let on_disk = fs::read(&case.sidecar).unwrap();
+                    match bytes {
+                        Some(bytes) => assert_eq!(on_disk, bytes, "{what}: byte for byte"),
+                        None => {
+                            assert!(on_disk.starts_with(valid.as_bytes()), "{what}: as written");
+                            assert!(on_disk[valid.len()..].iter().all(|b| *b == b' '));
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The neighbours: a good copy is offered and recovers exactly as before; one that turns
+        /// bad stops being offered and one made good again is offered again (it is judged afresh
+        /// whenever it changes); no copy is not offered and says nothing; and a copy of exactly
+        /// 32 MiB is offered and recovers.
+        #[test]
+        fn a_map_recovery_copy_is_offered_while_it_would_recover() {
+            let mut case = Case::new("offered");
+            assert!(case.studio.has_autosave_recovery());
+            assert_eq!(case.studio.autosave_recovery(), Some(Ok(())));
+
+            fs::write(&case.sidecar, b"broken JSON").unwrap();
+            assert!(!case.studio.has_autosave_recovery(), "turned bad");
+            let refused = format!(
+                "Failed to recover `{}`: JSON error: expected value at line 1 column 1",
+                case.sidecar.display()
+            );
+            assert_eq!(case.studio.autosave_recovery(), Some(Err(refused)));
+            case.recovered.write_autosave(&case.scene).unwrap();
+            assert!(case.studio.has_autosave_recovery(), "good again");
+
+            case.request();
+            case.studio.confirm_discard_and_continue().unwrap();
+            assert_eq!(case.studio.doc, case.recovered);
+            assert!(case.studio.undo.is_dirty());
+            assert_eq!(case.studio.undo.undo_len(), 0);
+            assert_eq!(
+                SceneDocument::load_from_path(&case.sidecar).unwrap(),
+                case.recovered
+            );
+
+            fs::remove_file(&case.sidecar).unwrap();
+            assert!(!case.studio.has_autosave_recovery(), "no copy");
+            assert_eq!(case.studio.autosave_recovery(), None);
+
+            let mut case = Case::new("at-the-limit");
+            let limit = usize::try_from(engine_scene::document::MAX_MAP_RECOVERY_BYTES).unwrap();
+            let mut padded = case.recovered.to_json_pretty().unwrap();
+            padded.extend(std::iter::repeat_n(' ', limit - padded.len()));
+            fs::write(&case.sidecar, padded).unwrap();
+            assert!(case.studio.has_autosave_recovery(), "exactly 32 MiB");
+            case.request();
+            case.studio.confirm_discard_and_continue().unwrap();
+            assert_eq!(case.studio.doc, case.recovered);
+        }
+
         #[test]
         fn invalid_recovery_never_saves_over_the_original() {
             let mut case = Case::new("invalid");

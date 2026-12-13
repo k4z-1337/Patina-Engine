@@ -263,6 +263,20 @@ impl Session {
     pub fn writable(&self) -> bool {
         self.writer.is_some()
     }
+    /// The open map's crash-recovery copy as Studio offers it
+    /// ([`engine_scene::document::map_recovery_offer`]): `null` when there is none, else its
+    /// project path, whether Studio offers it and, when it does not, the refusal recovering it
+    /// gives. Read only: nothing is recovered, written or removed.
+    fn recovery(&self) -> Value {
+        let copy = engine_scene::document::autosave_path_for(&self.relative)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match engine_scene::document::map_recovery_offer(&self.path) {
+            None => Value::Null,
+            Some(Ok(())) => json!({"copy": copy, "offered": true}),
+            Some(Err(err)) => json!({"copy": copy, "offered": false, "reason": err.to_string()}),
+        }
+    }
     pub fn set_actor(&mut self, name: &str) {
         self.actor = format!("stdio:{}", name.chars().take(100).collect::<String>());
     }
@@ -529,7 +543,7 @@ impl Session {
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.execute,"actor":self.actor}),
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.execute,"actor":self.actor,"recovery":self.recovery()}),
                 )
             }
             "scene_properties" => {

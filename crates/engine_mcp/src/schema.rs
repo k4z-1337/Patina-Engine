@@ -167,7 +167,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "session_info",
-            description: "Inspect session scope, permission and revision.",
+            description: "Inspect session scope, permission, revision and the map's recovery copy.",
             access: Access::Read,
             input: none.clone(),
         },

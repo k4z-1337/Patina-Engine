@@ -785,15 +785,26 @@ fn draw_title_menu_bar(
                             studio.execute_command_action(CommandAction::SaveSceneAsModal);
                             ui.close();
                         }
-                        if studio.has_autosave_recovery() {
-                            ui.separator();
-                            if ui
-                                .button(RichText::new("Recover Crash Autosave").color(p.warning))
-                                .clicked()
-                            {
-                                let _ = studio.request_recover_autosave();
-                                ui.close();
+                        match studio.autosave_recovery() {
+                            Some(Ok(())) => {
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new("Recover Crash Autosave").color(p.warning),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = studio.request_recover_autosave();
+                                    ui.close();
+                                }
                             }
+                            // Not offered: recovering it would be refused. Why stays shown.
+                            Some(Err(why)) => {
+                                ui.separator();
+                                ui.add_enabled(false, egui::Button::new("Recover Crash Autosave"))
+                                    .on_disabled_hover_text(why);
+                            }
+                            None => {}
                         }
                     });
 

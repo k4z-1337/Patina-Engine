@@ -965,6 +965,39 @@ impl MapTabState {
     }
 }
 
+/// What was on disk at a map's recovery copy when Studio judged it: the path, the entry's own
+/// type (a link is not followed), length, time and, on Unix, the file itself. Studio's own
+/// autosave replaces the copy with a new file, so each one is judged afresh.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, PartialEq)]
+struct RecoveryStamp {
+    copy: PathBuf,
+    kind: std::fs::FileType,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    file: Option<(u64, u64)>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl RecoveryStamp {
+    fn of(copy: PathBuf, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let file = None;
+        Self {
+            copy,
+            kind: meta.file_type(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            file,
+        }
+    }
+}
+
 /// Complete authoring, validation, and preview state for **Patina Studio**.
 pub struct StudioState {
     /// Active authoring `SceneDocument` (`*.scene.json`).
@@ -1024,6 +1057,10 @@ pub struct StudioState {
     /// recovery files.
     #[cfg(not(target_family = "wasm"))]
     pub draft_autosave_timer_secs: f32,
+    /// The open map's recovery copy as last judged ([`StudioState::autosave_recovery`]), with
+    /// what was on disk when it was judged.
+    #[cfg(not(target_family = "wasm"))]
+    recovery_offer: std::cell::RefCell<Option<(RecoveryStamp, Result<(), String>)>>,
     /// Optional modal dialog (closing via `cancel_modal` preserves `doc` & `undo`).
     pub modal: Option<StudioModal>,
     /// Whether the `Ctrl+P` searchable Command Palette is open.
@@ -1153,6 +1190,8 @@ impl StudioState {
             autosave_timer_secs: 0.0,
             #[cfg(not(target_family = "wasm"))]
             draft_autosave_timer_secs: 0.0,
+            #[cfg(not(target_family = "wasm"))]
+            recovery_offer: Default::default(),
             modal: None,
             command_palette_open: false,
             command_palette_just_opened: false,
@@ -3385,10 +3424,46 @@ impl StudioState {
         );
     }
 
-    /// Checks whether a crash-recovery `.autosave.json` exists for `self.scene_path`.
+    /// Whether the open map's crash-recovery `.autosave.json` is offered: there is one, and
+    /// recovering it would be accepted ([`StudioState::autosave_recovery`]).
     #[cfg(not(target_family = "wasm"))]
     pub fn has_autosave_recovery(&self) -> bool {
-        engine_scene::document::autosave_path_for(&self.scene_path).exists()
+        matches!(self.autosave_recovery(), Some(Ok(())))
+    }
+
+    /// The open map's crash-recovery `.autosave.json`: `None` when there is none, `Ok` when
+    /// recovering it would be accepted, or else the refusal recovering it gives ("Failed to
+    /// recover `…`: …"). It is judged with the read recovery uses
+    /// ([`engine_scene::document::map_recovery_offer`]), again whenever the copy on disk changes
+    /// (its type, length, time or file), so a copy recovery would refuse is not offered and its
+    /// reason stays shown. The copy is never written or removed.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn autosave_recovery(&self) -> Option<Result<(), String>> {
+        let copy = engine_scene::document::autosave_path_for(&self.scene_path);
+        let stamp = match std::fs::symlink_metadata(&copy) {
+            Ok(meta) => Some(RecoveryStamp::of(copy, &meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            // Not cached: the read refuses this at once, before opening anything.
+            Err(_) => None,
+        };
+        if let Some((seen, judged)) = self.recovery_offer.borrow().as_ref()
+            && stamp.as_ref() == Some(seen)
+        {
+            return Some(judged.clone());
+        }
+        let judged = engine_scene::document::map_recovery_offer(&self.scene_path)?
+            .map_err(|err| self.recovery_refusal(&err));
+        if let Some(stamp) = stamp {
+            *self.recovery_offer.borrow_mut() = Some((stamp, judged.clone()));
+        }
+        Some(judged)
+    }
+
+    /// What Studio says when the open map's recovery copy cannot be recovered.
+    #[cfg(not(target_family = "wasm"))]
+    fn recovery_refusal(&self, err: &SceneSdkError) -> String {
+        let autosave = engine_scene::document::autosave_path_for(&self.scene_path);
+        format!("Failed to recover `{}`: {err}", autosave.display())
     }
 
     /// Recovers the `<scene>.autosave.json` sidecar into `self.doc` as dirty unsaved state.
@@ -3401,20 +3476,14 @@ impl StudioState {
 
     #[cfg(not(target_family = "wasm"))]
     fn read_recovery(&mut self) -> Result<SceneDocument, SceneSdkError> {
-        let autosave = engine_scene::document::autosave_path_for(&self.scene_path);
         // Bounded, and only a regular file: never a folder, a symlink or a FIFO.
-        match engine_scene::document::read_map_recovery(&self.scene_path) {
-            Ok(Some(text)) => Ok(text),
-            Ok(None) => Err("it no longer exists".to_owned()),
-            Err(why) => Err(why),
-        }
-        .map_err(SceneSdkError::Io)
-        .and_then(|text| SceneDocument::from_json(&text))
-        .inspect_err(|err| {
-            let message = format!("Failed to recover `{}`: {err}", autosave.display());
-            self.last_error_banner = Some(message.clone());
-            self.log(LogLevel::Error, message);
-        })
+        engine_scene::document::load_map_recovery(&self.scene_path)
+            .and_then(|doc| doc.ok_or_else(|| SceneSdkError::Io("it no longer exists".to_owned())))
+            .inspect_err(|err| {
+                let message = self.recovery_refusal(err);
+                self.last_error_banner = Some(message.clone());
+                self.log(LogLevel::Error, message);
+            })
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -777,8 +777,8 @@ pub const MAX_DRAFT_RECOVERY_BYTES: u64 = 16 * 1024 * 1024;
 /// Whether the draft recovery file of `file` (at [`autosave_path_for`]) is offered back: a
 /// regular file of at most [`MAX_DRAFT_RECOVERY_BYTES`] that is not older than `reference` (the
 /// file it recovers, or what was last saved from it). A missing `reference` does not make it
-/// stale. A map's recovery copy has no age rule: it is offered whenever it exists, and read
-/// with [`read_map_recovery`].
+/// stale. A map's recovery copy has no age rule: it is offered whenever recovering it would be
+/// accepted ([`load_map_recovery`]).
 #[cfg(not(target_family = "wasm"))]
 pub fn draft_recovery_is_current(file: &Path, reference: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(autosave_path_for(file)) else {
@@ -824,12 +824,37 @@ pub const MAX_MAP_RECOVERY_BYTES: u64 = 32 << 20;
 /// none. Refused, with the reason, when it is not a regular file (a folder, a symlink, a FIFO),
 /// is over [`MAX_MAP_RECOVERY_BYTES`], cannot be read, is not UTF-8, or is swapped or grown past
 /// the limit after it was checked. It reads at most the limit plus one byte, and never writes or
-/// removes anything. Studio's map recovery reads the copy with this, and a script rename reads
-/// the map copies it re-points with it. A map's copy has no age rule: it is offered whenever it
-/// exists.
+/// removes anything. Studio's map recovery reads the copy with this ([`load_map_recovery`]),
+/// and a script rename reads the map copies it re-points with it. A map's copy has no age rule:
+/// it is offered whenever recovering it would be accepted.
 #[cfg(not(target_family = "wasm"))]
 pub fn read_map_recovery(scene: &Path) -> Result<Option<String>, String> {
     read_regular_text(&autosave_path_for(scene), MAX_MAP_RECOVERY_BYTES)
+}
+
+/// Map `scene`'s recovery copy as Studio recovers it: read with [`read_map_recovery`], then
+/// parsed with [`SceneDocument::from_json`]. `None` when there is none. Studio recovers the copy
+/// with this, and offers it only while this accepts it, so a copy recovery would refuse is never
+/// offered. It never writes or removes anything.
+#[cfg(not(target_family = "wasm"))]
+pub fn load_map_recovery(scene: &Path) -> Result<Option<SceneDocument>, SceneSdkError> {
+    read_map_recovery(scene)
+        .map_err(SceneSdkError::Io)?
+        .map(|text| SceneDocument::from_json(&text))
+        .transpose()
+}
+
+/// Whether map `scene`'s recovery copy is offered: `None` when there is none, `Ok` when
+/// recovering it would be accepted ([`load_map_recovery`]), or else the refusal recovering gives.
+/// Studio's File menu, status note and start screen offer the copy with this, and MCP's
+/// `session_info` reports it, so both say the same, in the same words.
+#[cfg(not(target_family = "wasm"))]
+pub fn map_recovery_offer(scene: &Path) -> Option<Result<(), SceneSdkError>> {
+    match load_map_recovery(scene) {
+        Ok(Some(_)) => Some(Ok(())),
+        Ok(None) => None,
+        Err(err) => Some(Err(err)),
+    }
 }
 
 /// What a recovery read says of a file that is not UTF-8: the words the read said before it was
