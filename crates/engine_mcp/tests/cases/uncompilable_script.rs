@@ -3624,6 +3624,300 @@ fn a_project_opened_second_keeps_no_pending_files_dialog() {
     assert_eq!(confirm_pending(&mut s), None, "a scene of another project");
 }
 
+/// Answers the pending close prompt for an unsaved tab as its window's buttons do: the window
+/// drops a prompt whose tab is gone, and otherwise Save & Close, Discard Changes or Cancel act on
+/// the tab at the prompt's index. `None` when no prompt is pending (the window does not show).
+fn answer_close_prompt(s: &mut StudioState, choice: &str) -> Option<String> {
+    let idx = s.files.pending_close_dirty_tab?;
+    let Some(tab) = s.files.open_tabs.get(idx).cloned() else {
+        s.files.pending_close_dirty_tab = None;
+        return Some("dropped: no tab at that index".to_owned());
+    };
+    let done = match choice {
+        "save" => format!(
+            "{:?}",
+            s.confirm_save_and_close_tab(idx).map_err(|e| e.to_string())
+        ),
+        "discard" => {
+            s.force_discard_and_close_tab(idx);
+            "discarded".to_owned()
+        }
+        _ => {
+            s.files.pending_close_dirty_tab = None;
+            "cancelled".to_owned()
+        }
+    };
+    Some(format!("{} {done}", tab.canonical_path()))
+}
+
+/// The close prompt, every tab with its unsaved mark, the active tab, the held guide's text, the
+/// banner and the last log line.
+fn close_prompt_state(s: &StudioState) -> String {
+    let tabs: Vec<(String, bool)> = s
+        .files
+        .open_tabs
+        .iter()
+        .map(|t| {
+            let path = t.canonical_path().to_owned();
+            let dirty = s.is_project_path_dirty(&path);
+            (path, dirty)
+        })
+        .collect();
+    format!(
+        "{:#?}",
+        (
+            s.files.pending_close_dirty_tab,
+            tabs,
+            s.files.active_tab,
+            s.scripts.documents.get(GUIDE).map(|d| &d.source),
+            &s.last_error_banner,
+            s.console.last().map(|e| &e.text),
+        )
+    )
+}
+
+/// Opening a different project leaves no close prompt for an unsaved tab pending, exactly as a
+/// fresh session opening it does, and this held at `52aadf4` already: the project open's scan
+/// (`ProjectExplorerState::scan_project_directory`) clears the prompt with the tabs. The real
+/// path to a second open with the prompt showing: an unsaved tab's close raises the prompt, its
+/// window is not modal, Save All saves everything while it shows, and nothing unsaved is left to
+/// refuse the open. After the open, the prompt state, tabs, banner and log equal a fresh
+/// open's, and with the new project's tabs at the prompt's index unsaved, answering as the
+/// window would has nothing to act on: nothing is saved, closed or discarded, and none of the
+/// new project's files change; MCP's problems equal Studio's for the sample-assets project. The
+/// result does not depend on reading the previous project (unreadable for that open), and none
+/// of its bytes change.
+/// The neighbours keep their results: the prompt answered within one project saves and closes,
+/// discards and closes, or keeps the draft; an open refused for unsaved edits, or one that fails
+/// to load a map, keeps the prompt with the project it was raised in; reopening the current
+/// project keeps it; opening a scene of another project ends as a fresh session opening it,
+/// with no prompt. Unix only: the unreadable previous project.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_second_keeps_no_close_prompt_for_an_unsaved_tab() {
+    use super::meadowbrook::meadowbrook_copy;
+    use engine_editor::CommandAction;
+    use std::os::unix::fs::PermissionsExt;
+    let second = |kind: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        if kind == "its own" {
+            std::fs::write(
+                b.join("patina.project.json"),
+                json!({"name": "Own", "include_sample_assets": false}).to_string(),
+            )
+            .unwrap();
+        }
+        (q, b)
+    };
+    // The guide's tab opened and edited, and the map edited when `map` (Rowan renamed).
+    let edit = |s: &mut StudioState, text: &str, map: bool| {
+        s.open_project_file(GUIDE);
+        let source = s.scripts.documents[GUIDE].source.clone();
+        s.update_active_script_source(format!("{source}\n# {text}\n"));
+        if map {
+            s.set_entity_property(SceneEntityId(2), "engine.name", "value", json!(text), None)
+                .unwrap();
+        }
+    };
+    let guide_tab = |s: &StudioState| {
+        s.files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == GUIDE)
+            .unwrap()
+    };
+    // The prompt raised for the guide's tab, or for the map's (index 0).
+    let raise = |s: &mut StudioState, on: &str| {
+        edit(s, "first", on == "map");
+        let idx = if on == "map" { 0 } else { guide_tab(s) };
+        s.request_close_tab(idx);
+        assert_eq!(
+            s.files.pending_close_dirty_tab,
+            Some(idx),
+            "the prompt for {on}"
+        );
+        idx
+    };
+
+    for on in ["script", "map"] {
+        for second_kind in ["sample assets", "its own"] {
+            for choice in ["save", "discard"] {
+                let case =
+                    format!("a prompt on the {on} tab, a project of {second_kind}, {choice}");
+                let (_qa, a) = with_prefabs();
+                let (_qb, b) = second(second_kind);
+                let mut f = StudioState::new_with_sample();
+                let expected = after_open(&mut f, &b).unwrap();
+                let mut s = StudioState::new_with_sample();
+                after_open(&mut s, &a).unwrap();
+                let idx = raise(&mut s, on);
+                // Save All while the prompt shows; nothing unsaved is left to refuse the open.
+                s.execute_command_action(CommandAction::SaveAll);
+                assert!(!s.has_any_unsaved_changes(), "{case}: all saved");
+                assert_eq!(
+                    s.files.pending_close_dirty_tab,
+                    Some(idx),
+                    "{case}: still showing"
+                );
+                let a_files = files(&a);
+                struct Readable<'a>(&'a Path);
+                impl Drop for Readable<'_> {
+                    fn drop(&mut self) {
+                        let _ = std::fs::set_permissions(
+                            self.0,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                }
+                let guard = Readable(&a);
+                std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let unreadable = std::fs::read_dir(&a).is_err();
+                let end = after_open(&mut s, &b);
+                drop(guard);
+                eprintln!("{case}: the first project unreadable for the open: {unreadable}");
+                assert_eq!(end.unwrap(), expected, "{case}: as a fresh open");
+                assert_eq!(s.files.pending_close_dirty_tab, None, "{case}: no prompt");
+                assert_eq!(
+                    close_prompt_state(&s),
+                    close_prompt_state(&f),
+                    "{case}: the open"
+                );
+                if second_kind == "sample assets" {
+                    let mut c = open(&b, false);
+                    assert_eq!(
+                        studio_problems(&s),
+                        mcp_problems(&mut c),
+                        "{case}: as MCP's"
+                    );
+                }
+                // The new project's tabs at the prompt's index, unsaved: nothing to answer.
+                for t in [&mut s, &mut f] {
+                    edit(t, "second", true);
+                }
+                let b_files = files(&b);
+                let answered = answer_close_prompt(&mut s, choice);
+                eprintln!("{case}: answered: {answered:?}");
+                assert_eq!(
+                    answered,
+                    answer_close_prompt(&mut f, choice),
+                    "{case}: nothing"
+                );
+                assert_eq!(
+                    close_prompt_state(&s),
+                    close_prompt_state(&f),
+                    "{case}: answered"
+                );
+                assert!(
+                    s.is_project_path_dirty(GUIDE) && s.is_project_path_dirty(MAIN),
+                    "{case}"
+                );
+                assert_eq!(
+                    files(&b),
+                    b_files,
+                    "{case}: no file of the new project changed"
+                );
+                assert_eq!(
+                    files(&a),
+                    a_files,
+                    "{case}: nothing of the first project changed"
+                );
+            }
+        }
+    }
+
+    // The neighbours keep their results.
+    // Answered within one project: Save & Close saves the guide and closes its tab; Discard
+    // Changes drops the edit and closes it; Cancel keeps the draft and the tab.
+    for (choice, saved, closed) in [
+        ("save", true, true),
+        ("discard", false, true),
+        ("cancel", false, false),
+    ] {
+        let (_qa, a) = with_prefabs();
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        let before = std::fs::read_to_string(a.join(GUIDE)).unwrap();
+        raise(&mut s, "script");
+        assert!(
+            answer_close_prompt(&mut s, choice).is_some(),
+            "{choice} within one project"
+        );
+        assert_eq!(
+            s.files.pending_close_dirty_tab, None,
+            "{choice} within one project"
+        );
+        let changed = std::fs::read_to_string(a.join(GUIDE)).unwrap() != before;
+        assert_eq!(changed, saved, "{choice}: the guide saved");
+        let open = s
+            .files
+            .open_tabs
+            .iter()
+            .any(|t| t.canonical_path() == GUIDE);
+        assert_eq!(open, !closed, "{choice}: the tab closed");
+        assert_eq!(
+            s.is_project_path_dirty(GUIDE),
+            !closed,
+            "{choice}: the draft"
+        );
+    }
+    // An open refused for unsaved edits keeps the prompt, with the project it was raised in.
+    let (_qa, a) = with_prefabs();
+    let (_qb, b) = second("sample assets");
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    let idx = raise(&mut s, "script");
+    let b_files = files(&b);
+    assert!(
+        s.open_project_directory(&b).is_err(),
+        "refused for unsaved edits"
+    );
+    assert_eq!(
+        s.files.pending_close_dirty_tab,
+        Some(idx),
+        "refused for unsaved edits"
+    );
+    assert_eq!(
+        s.files.project_root.as_deref(),
+        Some(a.as_path()),
+        "still the first"
+    );
+    assert_eq!(files(&b), b_files, "refused for unsaved edits");
+    // An open that fails to load a map keeps it too (after Save All, so not the refusal).
+    s.execute_command_action(CommandAction::SaveAll);
+    assert!(!s.has_any_unsaved_changes(), "all saved");
+    let empty = tempfile::tempdir().unwrap();
+    let failed = s
+        .open_project_directory(empty.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !failed.contains("Save or discard"),
+        "a load failure, not the refusal: {failed}"
+    );
+    assert_eq!(s.files.pending_close_dirty_tab, Some(idx), "no map to open");
+    // Reopening the current project keeps it.
+    s.open_project_directory(&a).unwrap();
+    assert_eq!(
+        s.files.pending_close_dirty_tab,
+        Some(idx),
+        "reopening the current project"
+    );
+    // Opening a scene of another project ends as a fresh session opening it, with no prompt.
+    s.open_scene_from(&b.join(MAIN)).unwrap();
+    let mut f = StudioState::new_with_sample();
+    f.open_scene_from(&b.join(MAIN)).unwrap();
+    assert_eq!(
+        s.files.pending_close_dirty_tab, None,
+        "a scene of another project"
+    );
+    assert_eq!(
+        close_prompt_state(&s),
+        close_prompt_state(&f),
+        "a scene of another project"
+    );
+}
+
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
 /// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
 /// script, selection and every held script (text and dirty state) unchanged, and the split left
