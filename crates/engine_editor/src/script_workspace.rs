@@ -472,17 +472,57 @@ impl ScriptDocument {
         self.redo_stack.clear();
     }
 
+    /// Writes this copy to its file under project `root` and marks it saved. With `own_file`
+    /// (`root` is the project the copy was held from, so the file is this copy's own), a clean
+    /// copy is not written over a file that has since stopped being UTF-8 text: the copy has
+    /// nothing of the user's to save, and the file's bytes are kept (an empty draft never saved
+    /// counts as clean too). A copy with unsaved edits is written, and so is a clean copy whose
+    /// file is gone, unreadable (which fails as before) or other text.
     #[cfg(not(target_family = "wasm"))]
-    fn save_under(&mut self, root: &Path) -> Result<(), String> {
+    fn save_under(&mut self, root: &Path, own_file: bool) -> Result<(), String> {
         use std::io::Write;
         let path = engine_scene::project_path::confined_join(root, &self.asset_path)
             .map_err(|reason| format!("Not saving script `{}`: {reason}.", self.asset_path))?;
+        if own_file && !self.is_dirty() && is_present_non_text(&path) {
+            return Ok(());
+        }
         engine_scene::document::write_replacement(&path, |f| f.write_all(self.source.as_bytes()))
             .map_err(|err| format!("Failed saving script `{}`: {err}", path.display()))?;
         self.mark_saved();
         // The draft is on disk now; its crash-recovery copy is obsolete.
         crate::draft_recovery::remove(&path);
         Ok(())
+    }
+}
+
+/// Whether the file at `path` is present and readable but not UTF-8 text, as Studio's loader
+/// would find it (an uncapped UTF-8 read), checked in bounded pieces so a large file is never
+/// held whole. A file that is absent, or cannot be opened or read, is not judged here.
+#[cfg(not(target_family = "wasm"))]
+fn is_present_non_text(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    // Bytes of a character split across reads, carried to the front: at most three.
+    let mut carry = 0;
+    loop {
+        let read = match file.read(&mut buf[carry..]) {
+            Ok(0) => return carry != 0,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        let filled = carry + read;
+        match std::str::from_utf8(&buf[..filled]) {
+            Ok(_) => carry = 0,
+            Err(err) if err.error_len().is_none() => {
+                buf.copy_within(err.valid_up_to()..filled, 0);
+                carry = filled - err.valid_up_to();
+            }
+            Err(_) => return true,
+        }
     }
 }
 
@@ -1003,7 +1043,11 @@ impl ScriptWorkspaceState {
         scene_path: &Path,
         referenced_assets: &[String],
     ) -> Result<(), String> {
-        self.save_all_drafts_under(&Self::project_root_for_scene(scene_path), referenced_assets)
+        self.save_all_drafts_under(
+            &Self::project_root_for_scene(scene_path),
+            referenced_assets,
+            true,
+        )
     }
 
     /// Saves a named script without changing sibling drafts.
@@ -1012,21 +1056,24 @@ impl ScriptWorkspaceState {
         self.documents
             .get_mut(rel)
             .ok_or_else(|| format!("No open script `{rel}`."))?
-            .save_under(root)
+            .save_under(root, true)
     }
 
+    /// Writes every dirty, scene-referenced or already-present draft under `root`. `own_files`
+    /// says `root` is the project the drafts are held from ([`ScriptDocument::save_under`]).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_all_drafts_under(
         &mut self,
         root: &Path,
         referenced_assets: &[String],
+        own_files: bool,
     ) -> Result<(), String> {
         for (rel_path, doc) in &mut self.documents {
             let is_referenced = referenced_assets.iter().any(|r| r == rel_path);
             if !doc.is_dirty() && !is_referenced && !root.join(rel_path).exists() {
                 continue;
             }
-            doc.save_under(root)?;
+            doc.save_under(root, own_files)?;
         }
         Ok(())
     }
@@ -1046,7 +1093,7 @@ impl ScriptWorkspaceState {
                     .try_exists()
                     .map_err(|err| format!("Cannot inspect script `{rel}`: {err}"))?;
             if doc.is_dirty() || missing {
-                doc.save_under(root)?;
+                doc.save_under(root, true)?;
             }
         }
         Ok(())

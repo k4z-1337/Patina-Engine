@@ -3316,6 +3316,12 @@ impl StudioState {
             return Err(err);
         }
         let old_path = self.current_map_path();
+        // The project the held scripts belong to, as Save on a script's tab finds it.
+        let held_root = self
+            .files
+            .project_root
+            .clone()
+            .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
         if let Err(err) = self.doc.save_to_path(path) {
             let msg = format!("Failed to save `{}`: {err}", path.display());
             self.last_error_banner = Some(msg.clone());
@@ -3330,10 +3336,11 @@ impl StudioState {
             .filter(|root| path.starts_with(root))
             .cloned()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(path));
-        if let Err(script_err) = self
-            .scripts
-            .save_all_drafts_under(&project_root, &referenced_scripts)
-        {
+        if let Err(script_err) = self.scripts.save_all_drafts_under(
+            &project_root,
+            &referenced_scripts,
+            project_root == held_root,
+        ) {
             self.last_error_banner = Some(script_err.clone());
             self.log(LogLevel::Error, script_err.clone());
             return Err(SceneSdkError::Io(script_err));

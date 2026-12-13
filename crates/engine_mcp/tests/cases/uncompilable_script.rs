@@ -14,7 +14,8 @@
 //! names, and a script fixed outside Studio with the file's own text; its behavior card judges
 //! a backslash-separated asset as that script. Play refuses every asset validation refuses
 //! (backslashes, absolute, outside the project, ...) in validation's words, never as missing.
-//! "Open beside Map" on a script with no file leaves the split as it was.
+//! "Open beside Map" on a script with no file leaves the split as it was. Saving never writes a
+//! clean held copy over its own file once that file has stopped being text.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1656,6 +1657,220 @@ fn a_refused_open_beside_map_leaves_the_layout_as_it_was() {
                 restore_permissions(&root.join(GUIDE));
             }
         }
+    }
+}
+
+/// Saving never writes a clean copy Studio holds over its own file once that file has stopped
+/// being UTF-8 text (not text throughout, over the size cap and not text, a character cut off at
+/// its end, a bad byte past the first piece read): Save on the script's tab, Save All, Save Scene
+/// and Save Scene As to a map under the project's root (which write the scripts the map uses)
+/// keep the file's bytes, and change no other file's length or read-only flag but the map they
+/// save. Save on the tab, Save Scene and Save Scene As used to write the held text over it; Save
+/// All already kept it. The held copy stays clean with its text, the tabs, active script, surface
+/// and selection stay as they were (Save Scene As moves the map tab to the new map, as before;
+/// its active script and selection stay), and no banner is shown, as before. MCP, which has no
+/// held-draft or Save verb, judges the file and reports it uncompilable; Studio, judging again,
+/// judges its clean copy and reports nothing uncompilable, as before (a held-copy difference).
+/// The neighbours keep their results: a copy with unsaved edits is written over the file; a
+/// clean copy is written by Save on the tab over a file that is gone, other text, UTF-8 text over
+/// the size cap or text with a character across two pieces read; Save All writes the gone one and
+/// keeps the other text; an unreadable file fails Save on the tab and Save Scene with the same
+/// error as before; Save Scene As into another folder writes the held text over a non-text file
+/// already there, as before, since that file is not the copy's own.
+#[test]
+fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let mut late = vec![b'#'; 10_000];
+    late.push(0xff);
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec()),
+        ("over the cap and not text", over_cap),
+        (
+            "a character cut off at its end",
+            b"object Guide\n\xe2\x82".to_vec(),
+        ),
+        ("a bad byte past the first piece", late),
+    ];
+    for (case, bytes) in cases {
+        for save in ["Save on its tab", "Save All", "Save Scene", "Save Scene As"] {
+            let (_p, root) = with_prefabs();
+            let mut s = studio(&root);
+            let held = s.scripts.documents[GUIDE].source.clone();
+            assert!(!s.scripts.documents[GUIDE].is_dirty());
+            std::fs::write(root.join(GUIDE), &bytes).unwrap();
+            let label = format!("{case}, {save}");
+            s.open_project_file(GUIDE);
+            assert_eq!(Some(s.files.active_tab), script_tab(&s, GUIDE), "{label}");
+            let mut c = open(&root, true);
+            let mcp = mcp_problems(&mut c);
+            drop(c);
+            assert_eq!(
+                uncompilable(&mcp).len(),
+                2,
+                "{label}: MCP judges the file: {mcp:?}"
+            );
+            s.refresh_validation();
+            let problems = studio_problems(&s);
+            let held_judged = uncompilable(&problems);
+            assert!(
+                held_judged.is_empty(),
+                "{label}: Studio judges its copy: {problems:?}"
+            );
+            let layout = |s: &StudioState| {
+                let tabs = (s.files.open_tabs.clone(), s.files.active_tab);
+                (
+                    tabs,
+                    s.scripts.active_script.clone(),
+                    s.scripts.surface,
+                    s.selected_entity,
+                )
+            };
+            let before_layout = layout(&s);
+            let copy = root.join("scenes/copy.scene.json");
+            let others = |root: &Path| {
+                let mut m = files_metadata(root);
+                let saved = |path: &Path| match save {
+                    "Save Scene" => path.ends_with(MAIN),
+                    "Save Scene As" => path == copy,
+                    _ => false,
+                };
+                m.retain(|(path, ..)| !saved(path));
+                m
+            };
+            let before = others(&root);
+
+            s.last_error_banner = None;
+            match save {
+                "Save on its tab" => {
+                    s.execute_command_action(engine_editor::CommandAction::SaveScene);
+                }
+                "Save All" => s.execute_command_action(engine_editor::CommandAction::SaveAll),
+                "Save Scene" => drop(s.save_scene().unwrap()),
+                _ => s.save_scene_to(&copy).unwrap(),
+            }
+            assert_eq!(others(&root), before, "{label}: nothing else written");
+            let now = std::fs::read(root.join(GUIDE)).unwrap();
+            assert!(now == bytes, "{label}: the file's bytes kept");
+            assert_eq!(s.last_error_banner, None, "{label}");
+            let doc = &s.scripts.documents[GUIDE];
+            let kept = (doc.source.as_str(), doc.is_dirty());
+            assert_eq!(
+                kept,
+                (held.as_str(), false),
+                "{label}: the held copy kept, clean"
+            );
+            if save == "Save Scene As" {
+                let (after, before) = (layout(&s), before_layout.clone());
+                assert_eq!((after.1, after.3), (before.1, before.3), "{label}");
+            } else {
+                assert_eq!(layout(&s), before_layout, "{label}");
+            }
+            s.refresh_validation();
+            assert_eq!(
+                studio_problems(&s),
+                problems,
+                "{label}: Studio judges its copy"
+            );
+        }
+    }
+
+    // The neighbours keep their results.
+    let mut big_text = b"# ".to_vec();
+    big_text.resize(300 * 1024, b'a');
+    big_text.push(b'\n');
+    let mut straddle = vec![b'#'; 8191];
+    straddle.extend_from_slice("é\n".as_bytes());
+    let other = b"object Guide\nend\n".to_vec();
+    for (case, save, expect) in [
+        ("unsaved edits", "tab", "the edits"),
+        ("unsaved edits", "all", "the edits"),
+        ("unsaved edits", "scene", "the edits"),
+        ("gone", "tab", "held"),
+        ("gone", "all", "held"),
+        ("other text", "tab", "held"),
+        ("other text", "all", "the file"),
+        ("text over the cap", "tab", "held"),
+        ("a character across two pieces", "tab", "held"),
+        ("unreadable", "tab", "the file"),
+        ("unreadable", "scene", "the file"),
+        ("not text in another folder", "save as there", "held"),
+    ] {
+        let label = format!("{case}, {save}");
+        let (_q, root) = with_prefabs();
+        let mut s = studio(&root);
+        let held = s.scripts.documents[GUIDE].source.clone();
+        let edited = format!("{held}# my edit\n");
+        let there = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(there.path().join("scenes")).unwrap();
+        std::fs::create_dir_all(there.path().join("behaviors")).unwrap();
+        let mut file = None;
+        match case {
+            "unsaved edits" => {
+                let registry = s.scripts.behavior_registry.clone();
+                let doc = s.scripts.documents.get_mut(GUIDE).unwrap();
+                doc.set_source(edited.clone(), &registry);
+                file = Some(NOT_TEXT.to_vec());
+            }
+            "gone" => std::fs::remove_file(root.join(GUIDE)).unwrap(),
+            "other text" | "unreadable" => file = Some(other.clone()),
+            "text over the cap" => file = Some(big_text.clone()),
+            "a character across two pieces" => file = Some(straddle.clone()),
+            _ => std::fs::write(there.path().join(GUIDE), NOT_TEXT).unwrap(),
+        }
+        if let Some(bytes) = &file {
+            std::fs::write(root.join(GUIDE), bytes).unwrap();
+        }
+        if case == "unreadable" && !make_unreadable(&root.join(GUIDE)) {
+            eprintln!("skipped {label}: this user can read a file with no permissions");
+            continue;
+        }
+        s.open_project_file(GUIDE);
+        s.last_error_banner = None;
+        let result = match save {
+            "tab" => {
+                s.execute_command_action(engine_editor::CommandAction::SaveScene);
+                Ok(())
+            }
+            "all" => {
+                s.execute_command_action(engine_editor::CommandAction::SaveAll);
+                Ok(())
+            }
+            "scene" => s.save_scene().map(drop),
+            _ => s.save_scene_to(&there.path().join("scenes/copy.scene.json")),
+        };
+        let written = if save == "save as there" {
+            there.path().join(GUIDE)
+        } else {
+            root.join(GUIDE)
+        };
+        if case == "unreadable" {
+            let denied = format!(
+                "Failed saving script `{}`: Permission denied (os error 13)",
+                root.join(GUIDE).display()
+            );
+            let want = format!("I/O error: {denied}");
+            if save == "scene" {
+                assert_eq!(s.last_error_banner, Some(denied), "{label}: as before");
+                assert_eq!(result.unwrap_err().to_string(), want, "{label}: as before");
+            } else {
+                assert_eq!(s.last_error_banner, Some(want), "{label}: as before");
+            }
+            restore_permissions(&written);
+        } else {
+            result.unwrap();
+            assert_eq!(s.last_error_banner, None, "{label}");
+        }
+        let want = match expect {
+            "the edits" => edited.as_bytes(),
+            "held" => held.as_bytes(),
+            _ => file.as_deref().unwrap(),
+        };
+        assert!(
+            std::fs::read(&written).unwrap() == want,
+            "{label}: as before"
+        );
+        assert!(!s.scripts.documents[GUIDE].is_dirty(), "{label}");
     }
 }
 
