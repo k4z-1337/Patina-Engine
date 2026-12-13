@@ -474,7 +474,8 @@ fn trilinear_sample_cube_2d(entries: &[[f32; 3]], dim: u32, uvw_in: [f32; 3]) ->
     let max_idx_u32 = dim.saturating_sub(1);
     let max_idx_f = f32::from(u16::try_from(max_idx_u32).unwrap_or(u16::MAX));
     let axis = |v: f32| -> (u32, u32, f32) {
-        let scaled = v.clamp(0.0, 1.0) * max_idx_f;
+        let vc = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        let scaled = vc * max_idx_f;
         let lo_f = scaled.floor();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let i0 = (lo_f as u32).min(max_idx_u32);

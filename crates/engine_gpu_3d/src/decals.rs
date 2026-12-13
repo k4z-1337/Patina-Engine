@@ -217,24 +217,47 @@ impl Decal3d {
         }
     }
 
-    /// Normalized orientation quaternion (safe against zero/unnormalized input).
+    /// Normalized orientation quaternion (safe against zero, non-finite, or `f32::MAX`-overflowing input).
     #[must_use]
     pub fn unit_rotation(&self) -> Quat {
-        let q = Quat::from_array(self.rotation);
-        if q.length_squared() > 1e-8 {
-            q.normalize()
+        if !self.rotation.iter().all(|v| v.is_finite()) {
+            return Quat::IDENTITY;
+        }
+        let max_abs = self
+            .rotation
+            .iter()
+            .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        if max_abs <= 1e-20 {
+            return Quat::IDENTITY;
+        }
+        let scaled = Quat::from_array([
+            self.rotation[0] / max_abs,
+            self.rotation[1] / max_abs,
+            self.rotation[2] / max_abs,
+            self.rotation[3] / max_abs,
+        ]);
+        if scaled.length_squared() > 1e-12 {
+            let n = scaled.normalize();
+            if n.is_finite() { n } else { Quat::IDENTITY }
         } else {
             Quat::IDENTITY
         }
     }
 
-    /// Safe positive box half-extents clamped to `>= 0.02` m.
+    /// Safe positive box half-extents clamped to `0.02..=1_000.0` m (non-finite defaults to `0.5` m).
     #[must_use]
     pub fn safe_half_extents(&self) -> Vec3 {
+        let clean = |v: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(0.02, 1_000.0)
+            } else {
+                0.5
+            }
+        };
         Vec3::new(
-            self.half_extents[0].max(0.02),
-            self.half_extents[1].max(0.02),
-            self.half_extents[2].max(0.02),
+            clean(self.half_extents[0]),
+            clean(self.half_extents[1]),
+            clean(self.half_extents[2]),
         )
     }
 
@@ -258,36 +281,55 @@ impl Decal3d {
     /// Packs this decal into its 192-byte GPU record [`DecalGpu3d`] for `camera` and `view`.
     #[must_use]
     pub fn to_gpu(&self, camera: &Camera3d, view: Mat4) -> DecalGpu3d {
+        let clean_pos = |v: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(0.0, hi)
+            } else {
+                fallback
+            }
+        };
+        let clean_range = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
         let model = self.model_matrix_camera_relative(camera);
         let mv = view * model;
-        let inv_mv = mv.inverse();
+        let inv_mv_raw = mv.inverse();
+        let inv_mv = if inv_mv_raw.is_finite() {
+            inv_mv_raw
+        } else {
+            Mat4::IDENTITY
+        };
         let axis_world = self.unit_rotation() * Vec3::Y;
         let axis_view = view.transform_vector3(axis_world).normalize_or(Vec3::Y);
         DecalGpu3d {
             model: model.to_cols_array_2d(),
             inv_mv: inv_mv.to_cols_array_2d(),
             color_alpha: [
-                self.color[0].max(0.0),
-                self.color[1].max(0.0),
-                self.color[2].max(0.0),
-                self.color[3].clamp(0.0, 1.0),
+                clean_pos(self.color[0], 64.0, 0.0),
+                clean_pos(self.color[1], 64.0, 0.0),
+                clean_pos(self.color[2], 64.0, 0.0),
+                clean_range(self.color[3], 0.0, 1.0, 1.0),
             ],
             emissive_shape: [
-                self.emissive[0].max(0.0),
-                self.emissive[1].max(0.0),
-                self.emissive[2].max(0.0),
+                clean_pos(self.emissive[0], 64.0, 0.0),
+                clean_pos(self.emissive[1], 64.0, 0.0),
+                clean_pos(self.emissive[2], 64.0, 0.0),
                 self.shape.as_f32(),
             ],
             axis_view_fade: [
                 axis_view.x,
                 axis_view.y,
                 axis_view.z,
-                self.normal_fade.clamp(0.0, 0.98),
+                clean_range(self.normal_fade, 0.0, 0.98, 0.25),
             ],
             params: [
-                self.edge_softness.clamp(0.005, 0.5),
-                self.ring_inner.clamp(0.05, 0.96),
-                self.uv_scale.max(0.01),
+                clean_range(self.edge_softness, 0.005, 0.5, 0.1),
+                clean_range(self.ring_inner, 0.05, 0.96, 0.65),
+                clean_range(self.uv_scale, 0.01, 1_000.0, 1.0),
                 if self.unlit { 1.0 } else { 0.0 },
             ],
         }

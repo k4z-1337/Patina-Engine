@@ -6,7 +6,7 @@
 //! proves the core adaptability invariant: disabling or removing an optional pass leaves
 //! the remaining frame plan valid without editing core code.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -139,6 +139,12 @@ pub enum PassValidationError {
         /// Missing fallback pass name.
         fallback: String,
     },
+    /// One or more passes form a cycle in their `fallback_pass` chain (e.g. `A -> A` or `A -> B -> A`).
+    #[error("pass `{pass}` participates in a cyclic fallback_pass chain")]
+    CyclicFallbackPass {
+        /// First offending pass name in declaration order.
+        pass: String,
+    },
 }
 
 /// Action taken for one pass during plan resolution.
@@ -241,9 +247,9 @@ impl PassPlan {
             }
         }
 
-        // First validate references and collect which fallback passes are activated.
-        let mut activated_fallbacks: BTreeSet<&str> = BTreeSet::new();
+        // First validate references and build fallback in-degrees for topological chain resolution.
         let mut fallback_targets: BTreeSet<&str> = BTreeSet::new();
+        let mut fallback_in_degree = vec![0usize; self.passes.len()];
         for pass in &self.passes {
             for target in pass.inputs.iter().chain(pass.outputs.iter()) {
                 if !target_external.contains_key(target.as_str()) {
@@ -262,31 +268,77 @@ impl PassPlan {
                 }
             }
             if let Some(fb) = &pass.fallback_pass {
-                if !pass_index.contains_key(fb.as_str()) {
+                let Some(&fb_idx) = pass_index.get(fb.as_str()) else {
                     return Err(PassValidationError::MissingFallbackPass {
                         pass: pass.name.clone(),
                         fallback: fb.clone(),
                     });
-                }
+                };
                 fallback_targets.insert(fb.as_str());
+                fallback_in_degree[fb_idx] = fallback_in_degree[fb_idx].saturating_add(1);
             }
         }
 
+        // Detect any cycle in the `fallback_pass` graph BEFORE resolving so a cyclic fallback can
+        // never silently drop a required pass.
+        {
+            let mut rem_in_deg = fallback_in_degree.clone();
+            let mut q: VecDeque<usize> = rem_in_deg
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &deg)| (deg == 0).then_some(i))
+                .collect();
+            let mut visited = 0usize;
+            while let Some(idx) = q.pop_front() {
+                visited += 1;
+                if let Some(fb) = &self.passes[idx].fallback_pass {
+                    let fb_idx = pass_index[fb.as_str()];
+                    rem_in_deg[fb_idx] -= 1;
+                    if rem_in_deg[fb_idx] == 0 {
+                        q.push_back(fb_idx);
+                    }
+                }
+            }
+            if visited < self.passes.len() {
+                let cycle_idx = rem_in_deg.iter().position(|&deg| deg > 0).unwrap_or(0);
+                return Err(PassValidationError::CyclicFallbackPass {
+                    pass: self.passes[cycle_idx].name.clone(),
+                });
+            }
+        }
+
+        // Resolve primary passes and arbitrary-depth multi-hop fallback chains in topological order.
         let mut statuses = BTreeMap::new();
         let mut will_run = vec![false; self.passes.len()];
+        let mut requested: Vec<bool> = self
+            .passes
+            .iter()
+            .map(|p| !fallback_targets.contains(p.name.as_str()))
+            .collect();
+        let mut queue: VecDeque<usize> = fallback_in_degree
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &deg)| (deg == 0).then_some(i))
+            .collect();
 
-        for (idx, pass) in self.passes.iter().enumerate() {
-            // A pass referenced purely as a fallback is activated only if its primary fell back.
-            if fallback_targets.contains(pass.name.as_str()) {
-                continue;
-            }
-            if !pass.enabled {
+        while let Some(idx) = queue.pop_front() {
+            let pass = &self.passes[idx];
+            let is_fallback_target = fallback_targets.contains(pass.name.as_str());
+            if !requested[idx] {
                 statuses.insert(pass.name.clone(), ResolvedPassStatus::Disabled);
-                continue;
-            }
-            if let Some(reason) = missing_requirement(pass, caps) {
+            } else if !pass.enabled {
+                if is_fallback_target {
+                    return Err(PassValidationError::UnsupportedRequiredPass {
+                        pass: pass.name.clone(),
+                        requirement: "fallback pass is disabled".to_owned(),
+                        active_tier: caps.tier,
+                    });
+                }
+                statuses.insert(pass.name.clone(), ResolvedPassStatus::Disabled);
+            } else if let Some(reason) = missing_requirement(pass, caps) {
                 if let Some(fb_name) = &pass.fallback_pass {
-                    activated_fallbacks.insert(fb_name.as_str());
+                    let fb_idx = pass_index[fb_name.as_str()];
+                    requested[fb_idx] = true;
                     statuses.insert(
                         pass.name.clone(),
                         ResolvedPassStatus::SubstitutedByFallback {
@@ -294,7 +346,7 @@ impl PassPlan {
                             reason,
                         },
                     );
-                } else if pass.optional {
+                } else if !is_fallback_target && pass.optional {
                     statuses.insert(
                         pass.name.clone(),
                         ResolvedPassStatus::SkippedUnsupported { reason },
@@ -310,33 +362,14 @@ impl PassPlan {
                 will_run[idx] = true;
                 statuses.insert(pass.name.clone(), ResolvedPassStatus::Active);
             }
-        }
 
-        // Resolve fallback passes.
-        for (idx, pass) in self.passes.iter().enumerate() {
-            if !fallback_targets.contains(pass.name.as_str()) {
-                continue;
+            if let Some(fb_name) = &pass.fallback_pass {
+                let fb_idx = pass_index[fb_name.as_str()];
+                fallback_in_degree[fb_idx] -= 1;
+                if fallback_in_degree[fb_idx] == 0 {
+                    queue.push_back(fb_idx);
+                }
             }
-            if !activated_fallbacks.contains(pass.name.as_str()) {
-                statuses.insert(pass.name.clone(), ResolvedPassStatus::Disabled);
-                continue;
-            }
-            if !pass.enabled {
-                return Err(PassValidationError::UnsupportedRequiredPass {
-                    pass: pass.name.clone(),
-                    requirement: "fallback pass is disabled".to_owned(),
-                    active_tier: caps.tier,
-                });
-            }
-            if let Some(reason) = missing_requirement(pass, caps) {
-                return Err(PassValidationError::UnsupportedRequiredPass {
-                    pass: pass.name.clone(),
-                    requirement: reason,
-                    active_tier: caps.tier,
-                });
-            }
-            will_run[idx] = true;
-            statuses.insert(pass.name.clone(), ResolvedPassStatus::Active);
         }
 
         // Verify deterministic read-after-write ordering across active passes.

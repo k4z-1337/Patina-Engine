@@ -437,8 +437,57 @@ pub struct Particle3d {
     pub spin_rad_s: f32,
 }
 
+const DEFAULT_NONZERO_SEED_3D: u64 = 0x9e37_79b9_7f4a_7c15;
+
+fn finite_or_3d(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[derive(Deserialize)]
+struct ParticlePool3dWire {
+    config: ParticleEmitter3dConfig,
+    max_particles: u32,
+    rng_state: u64,
+    tick: u64,
+    particles: Vec<Particle3d>,
+}
+
+impl From<ParticlePool3dWire> for ParticlePool3d {
+    fn from(wire: ParticlePool3dWire) -> Self {
+        let cap = wire.max_particles.clamp(1, MAX_BILLBOARD_QUADS_3D);
+        let cap_usize = usize::try_from(cap).unwrap_or(64);
+        let particles: Vec<Particle3d> = wire
+            .particles
+            .into_iter()
+            .filter(|p| {
+                p.position_world.iter().all(|v| v.is_finite())
+                    && p.velocity.iter().all(|v| v.is_finite())
+                    && p.age_s.is_finite()
+                    && p.lifetime_s.is_finite()
+                    && p.lifetime_s > 0.0
+                    && p.age_s < p.lifetime_s
+                    && p.rotation_rad.is_finite()
+                    && p.spin_rad_s.is_finite()
+            })
+            .take(cap_usize)
+            .collect();
+        Self {
+            config: wire.config,
+            max_particles: cap,
+            rng_state: if wire.rng_state == 0 {
+                DEFAULT_NONZERO_SEED_3D
+            } else {
+                wire.rng_state
+            },
+            tick: wire.tick,
+            particles,
+        }
+    }
+}
+
 /// Deterministic fixed-tick 3D particle emitter & pool using a fixed-width `u64` Xorshift64* PRNG.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ParticlePool3dWire")]
 pub struct ParticlePool3d {
     /// Emitter configuration.
     pub config: ParticleEmitter3dConfig,
@@ -454,7 +503,7 @@ impl ParticlePool3d {
     pub fn new(config: ParticleEmitter3dConfig, max_particles: u32, seed: u64) -> Self {
         let cap = max_particles.clamp(1, MAX_BILLBOARD_QUADS_3D);
         let safe_seed = if seed == 0 {
-            0x9e37_79b9_7f4a_7c15
+            DEFAULT_NONZERO_SEED_3D
         } else {
             seed
         };
@@ -486,6 +535,9 @@ impl ParticlePool3d {
     }
 
     fn next_u64(&mut self) -> u64 {
+        if self.rng_state == 0 {
+            self.rng_state = DEFAULT_NONZERO_SEED_3D;
+        }
         let mut x = self.rng_state;
         x ^= x >> 12;
         x ^= x << 25;
@@ -503,23 +555,41 @@ impl ParticlePool3d {
     }
 
     fn next_range(&mut self, lo: f32, hi: f32) -> f32 {
-        let a = lo.min(hi);
-        let b = lo.max(hi);
+        let lo_f = finite_or_3d(lo, 0.0);
+        let hi_f = finite_or_3d(hi, lo_f);
+        let a = lo_f.min(hi_f);
+        let b = lo_f.max(hi_f);
         a + (b - a) * self.next_unit_f32()
     }
 
     /// Advances all live particles by `dt_s` seconds and spawns up to `emit_count` new particles.
     pub fn step_tick(&mut self, dt_s: f32, emit_count: u32) {
-        let dt = dt_s.clamp(0.0, 0.25);
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
         self.tick = self.tick.wrapping_add(1);
-        let damp = (1.0 - self.config.drag.max(0.0) * dt).clamp(0.0, 1.0);
-        let grav = self.config.gravity;
+        let drag = if self.config.drag.is_finite() {
+            self.config.drag.max(0.0)
+        } else {
+            0.0
+        };
+        let damp = (1.0 - drag * dt).clamp(0.0, 1.0);
+        let grav = [
+            finite_or_3d(self.config.gravity[0], 0.0),
+            finite_or_3d(self.config.gravity[1], 0.0),
+            finite_or_3d(self.config.gravity[2], 0.0),
+        ];
 
         let mut write = 0usize;
         for read in 0..self.particles.len() {
             let mut p = self.particles[read];
+            if !p.age_s.is_finite() || !p.lifetime_s.is_finite() || p.lifetime_s <= 0.0 {
+                continue;
+            }
             p.age_s += dt;
-            if p.age_s >= p.lifetime_s {
+            if !p.age_s.is_finite() || p.age_s >= p.lifetime_s {
                 continue;
             }
             p.velocity[0] = (p.velocity[0] + grav[0] * dt) * damp;
@@ -529,13 +599,24 @@ impl ParticlePool3d {
             p.position_world[1] += f64::from(p.velocity[1] * dt);
             p.position_world[2] += f64::from(p.velocity[2] * dt);
             p.rotation_rad += p.spin_rad_s * dt;
-            self.particles[write] = p;
-            write += 1;
+            if p.position_world.iter().all(|v| v.is_finite())
+                && p.velocity.iter().all(|v| v.is_finite())
+                && p.rotation_rad.is_finite()
+            {
+                self.particles[write] = p;
+                write += 1;
+            }
         }
         self.particles.truncate(write);
 
-        let cap = usize::try_from(self.max_particles).unwrap_or(64);
-        let axis = Vec3::from_array(self.config.direction).normalize_or(Vec3::Y);
+        let cap =
+            usize::try_from(self.max_particles.clamp(1, MAX_BILLBOARD_QUADS_3D)).unwrap_or(64);
+        let raw_dir = [
+            finite_or_3d(self.config.direction[0], 0.0),
+            finite_or_3d(self.config.direction[1], 1.0),
+            finite_or_3d(self.config.direction[2], 0.0),
+        ];
+        let axis = Vec3::from_array(raw_dir).normalize_or(Vec3::Y);
         let helper = if axis.y.abs() < 0.99 {
             Vec3::Y
         } else {
@@ -543,10 +624,33 @@ impl ParticlePool3d {
         };
         let tangent = helper.cross(axis).normalize_or(Vec3::X);
         let bitangent = axis.cross(tangent).normalize_or(Vec3::Z);
-        let max_cone = self
-            .config
-            .cone_half_angle_rad
-            .clamp(0.0, std::f32::consts::PI);
+        let max_cone = if self.config.cone_half_angle_rad.is_finite() {
+            self.config
+                .cone_half_angle_rad
+                .clamp(0.0, std::f32::consts::PI)
+        } else {
+            0.0
+        };
+        let spawn_r = if self.config.spawn_radius.is_finite() {
+            self.config.spawn_radius.clamp(0.0, 1_000.0)
+        } else {
+            0.0
+        };
+        let ox = if self.config.origin_world[0].is_finite() {
+            self.config.origin_world[0]
+        } else {
+            0.0
+        };
+        let oy = if self.config.origin_world[1].is_finite() {
+            self.config.origin_world[1]
+        } else {
+            0.0
+        };
+        let oz = if self.config.origin_world[2].is_finite() {
+            self.config.origin_world[2]
+        } else {
+            0.0
+        };
 
         for _ in 0..emit_count {
             if self.particles.len() >= cap {
@@ -558,7 +662,7 @@ impl ParticlePool3d {
             let (sa, ca) = az.sin_cos();
             let dir = (axis * ct + (tangent * ca + bitangent * sa) * st).normalize_or(axis);
             let speed = self.next_range(self.config.speed_range[0], self.config.speed_range[1]);
-            let r_off = self.next_unit_f32() * self.config.spawn_radius.max(0.0);
+            let r_off = self.next_unit_f32() * spawn_r;
             let off_az = self.next_unit_f32() * std::f32::consts::TAU;
             let (os, oc) = off_az.sin_cos();
             let spawn_off = (tangent * oc + bitangent * os) * r_off;
@@ -572,9 +676,9 @@ impl ParticlePool3d {
             let spin = self.next_range(-2.5, 2.5);
             self.particles.push(Particle3d {
                 position_world: [
-                    self.config.origin_world[0] + f64::from(spawn_off.x),
-                    self.config.origin_world[1] + f64::from(spawn_off.y),
-                    self.config.origin_world[2] + f64::from(spawn_off.z),
+                    ox + f64::from(spawn_off.x),
+                    oy + f64::from(spawn_off.y),
+                    oz + f64::from(spawn_off.z),
                 ],
                 velocity: (dir * speed).to_array(),
                 age_s: 0.0,

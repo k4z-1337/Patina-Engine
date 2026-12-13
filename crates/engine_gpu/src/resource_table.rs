@@ -69,12 +69,54 @@ const _: () = {
     assert!(std::mem::size_of::<TextureSlotHandle>() == 8);
 };
 
+/// Hard policy ceiling on [`TextureTableDesc::max_slots`] across all [`ResourceTableMode`] lowerings
+/// (`4,096` slots), preventing unbounded multi-GiB slot/free-list allocations from untrusted inputs.
+pub const MAX_TEXTURE_TABLE_SLOTS: u32 = 4_096;
+
+#[derive(Deserialize)]
+struct TextureTableDescWire {
+    label: String,
+    max_slots: u32,
+    retirement_frames: u32,
+    force_mode: Option<ResourceTableMode>,
+    filter: FilterMode,
+    address_mode: AddressMode,
+}
+
+impl TryFrom<TextureTableDescWire> for TextureTableDesc {
+    type Error = String;
+
+    fn try_from(wire: TextureTableDescWire) -> Result<Self, Self::Error> {
+        if wire.max_slots < 2 {
+            return Err(format!(
+                "TextureTableDesc.max_slots must be >= 2, got {}",
+                wire.max_slots
+            ));
+        }
+        if wire.max_slots > MAX_TEXTURE_TABLE_SLOTS {
+            return Err(format!(
+                "TextureTableDesc.max_slots {} exceeds MAX_TEXTURE_TABLE_SLOTS ({MAX_TEXTURE_TABLE_SLOTS})",
+                wire.max_slots
+            ));
+        }
+        Ok(Self {
+            label: wire.label,
+            max_slots: wire.max_slots,
+            retirement_frames: wire.retirement_frames,
+            force_mode: wire.force_mode,
+            filter: wire.filter,
+            address_mode: wire.address_mode,
+        })
+    }
+}
+
 /// Descriptor for creating a [`TextureTable`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TextureTableDescWire")]
 pub struct TextureTableDesc {
     /// Debug label prefix.
     pub label: String,
-    /// Total slot capacity including reserved error slot `0` (must be `>= 2`).
+    /// Total slot capacity including reserved error slot `0` (must be `2..=MAX_TEXTURE_TABLE_SLOTS`).
     pub max_slots: u32,
     /// Number of [`TextureTable::begin_frame`] advances before a removed physical slot is
     /// eligible for reuse (prevents racing in-flight GPU work).
@@ -168,6 +210,13 @@ impl TextureTable {
                     "texture table `{}` max_slots must be >= 2 (slot 0 is reserved for error texture), got {}",
                     desc.label, desc.max_slots
                 ),
+            });
+        }
+        if desc.max_slots > MAX_TEXTURE_TABLE_SLOTS {
+            return Err(GpuError::SizeOutOfBounds {
+                label: format!("{}.max_slots", desc.label),
+                requested: u64::from(desc.max_slots),
+                limit: u64::from(MAX_TEXTURE_TABLE_SLOTS),
             });
         }
 

@@ -69,9 +69,17 @@ pub fn spot_light_view_proj_camera_relative(spot: &SpotLight3d, camera: &Camera3
     let dir = Vec3::from_array(spot.direction).normalize_or(Vec3::NEG_Y);
     let up = if dir.y.abs() > 0.97 { Vec3::Z } else { Vec3::Y };
     let view = look_at_rh(eye_rel, eye_rel + dir, up);
-    let outer = spot.outer_angle_rad.clamp(0.05, 1.48);
+    let outer = if spot.outer_angle_rad.is_finite() {
+        spot.outer_angle_rad.clamp(0.05, 1.48)
+    } else {
+        0.6
+    };
     let fov_y = (outer * 2.0).clamp(0.10, 2.96);
-    let far = spot.range.max(0.5);
+    let far = if spot.range.is_finite() {
+        spot.range.clamp(0.5, 10_000.0)
+    } else {
+        25.0
+    };
     let near = (far * 0.015).clamp(0.06, 0.40).min(far * 0.25);
     let proj = perspective_rh_zo(fov_y, 1.0, near, far);
     proj * view

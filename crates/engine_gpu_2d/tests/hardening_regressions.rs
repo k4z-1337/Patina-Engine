@@ -467,3 +467,61 @@ fn sdf_mask_baker_and_encode_psd_reject_oversized_or_short_inputs_cleanly() {
     );
     assert!(capped_chunk.cols <= 1024 && capped_chunk.rows <= 1024);
 }
+
+#[test]
+fn particle_pool_2d_deserialize_repairs_zero_rng_caps_max_particles_and_guards_nan_step() {
+    use engine_gpu_2d::{ParticleEmitterConfig2d, ParticlePool2d};
+
+    // Craft JSON bypassing ParticlePool2d::new with rng_state=0 and max_particles=u32::MAX.
+    let mut seed_pool = ParticlePool2d::new(
+        ParticleEmitterConfig2d {
+            spawn_jitter_px: [10.0, 10.0],
+            vel_jitter_px_per_tick: [5.0, 5.0],
+            ..ParticleEmitterConfig2d::default()
+        },
+        16,
+        42,
+    );
+    let mut val: serde_json::Value = serde_json::to_value(&seed_pool).unwrap();
+    val["rng_state"] = serde_json::json!(0u64);
+    val["max_particles"] = serde_json::json!(u32::MAX);
+    let mut restored: ParticlePool2d =
+        serde_json::from_value(val).expect("sanitized ParticlePool2d deserializes");
+
+    assert!(
+        restored.max_particles <= 4096,
+        "deserialized max_particles must be capped to <= 4096, got {}",
+        restored.max_particles
+    );
+    restored.spawn(4);
+    let d1 = restored.state_digest_u64();
+    restored.spawn(4);
+    let d2 = restored.state_digest_u64();
+    // Verify Xorshift64* did not lock at zero (jittered particles must not all share identical zero offset).
+    seed_pool.config.drag_per_tick = f32::NAN;
+    seed_pool.config.gravity_px_per_tick2 = [f32::NAN, f32::INFINITY];
+    seed_pool.config.spin_rad_per_tick = f32::NAN;
+    seed_pool.spawn(4);
+    seed_pool.step_tick();
+    let mut sprites = Vec::new();
+    seed_pool.emit_sprites(TextureSlotHandle::invalid(), 1, &mut sprites);
+    assert_ne!(d1, d2);
+    assert!(
+        sprites.iter().all(|s| {
+            s.pos_px[0].is_finite() && s.pos_px[1].is_finite() && s.rotation_rad.is_finite()
+        }),
+        "NaN/Inf emitter fields must never poison ParticlePool2d positions or rotations to NaN"
+    );
+}
+
+#[test]
+fn color_lut_2d_sample_cpu_handles_non_finite_rgb_without_nan() {
+    use engine_gpu_2d::ColorLut2d;
+
+    let lut = ColorLut2d::identity();
+    let out = lut.sample_cpu([f32::NAN, 0.5, f32::INFINITY]);
+    assert!(
+        out[0].is_finite() && out[1].is_finite() && out[2].is_finite(),
+        "ColorLut2d::sample_cpu must return finite RGB on non-finite input, got {out:?}"
+    );
+}

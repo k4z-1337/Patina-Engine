@@ -62,7 +62,8 @@ pub use pass_plan::{
 };
 pub use profiler::{FrameTimings, PassTiming, TimingSource, ticks_to_nanos};
 pub use resource_table::{
-    ERROR_TEXTURE_RGBA8, ResolvedTextureBinding, TextureSlotHandle, TextureTable, TextureTableDesc,
+    ERROR_TEXTURE_RGBA8, MAX_TEXTURE_TABLE_SLOTS, ResolvedTextureBinding, TextureSlotHandle,
+    TextureTable, TextureTableDesc,
 };
 pub use ring::{BufferRingDesc, DynamicBufferRing, RingAllocator, RingSlice};
 #[cfg(feature = "naga-validate")]

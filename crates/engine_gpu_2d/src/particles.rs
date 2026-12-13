@@ -78,12 +78,69 @@ pub struct Particle2d {
     pub id: u64,
 }
 
+/// Hard cap on simultaneous 2D particles in one [`ParticlePool2d`] (`4,096`).
+pub const MAX_PARTICLES_2D: u32 = 4_096;
+
+const DEFAULT_NONZERO_SEED_2D: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn finite_or_2d(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn finite_clamp_2d(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+#[derive(Deserialize)]
+struct ParticlePool2dWire {
+    config: ParticleEmitterConfig2d,
+    max_particles: u32,
+    rng_state: u64,
+    next_id: u64,
+    particles: Vec<Particle2d>,
+}
+
+impl From<ParticlePool2dWire> for ParticlePool2d {
+    fn from(wire: ParticlePool2dWire) -> Self {
+        let capped_max = wire.max_particles.min(MAX_PARTICLES_2D);
+        let cap_usize = usize::try_from(capped_max).unwrap_or(64);
+        let particles: Vec<Particle2d> = wire
+            .particles
+            .into_iter()
+            .filter(|p| {
+                p.pos_px[0].is_finite()
+                    && p.pos_px[1].is_finite()
+                    && p.vel_px[0].is_finite()
+                    && p.vel_px[1].is_finite()
+                    && p.rotation_rad.is_finite()
+            })
+            .take(cap_usize)
+            .collect();
+        Self {
+            config: wire.config,
+            max_particles: capped_max,
+            rng_state: if wire.rng_state == 0 {
+                DEFAULT_NONZERO_SEED_2D
+            } else {
+                wire.rng_state
+            },
+            next_id: wire.next_id.max(1),
+            particles,
+        }
+    }
+}
+
 /// Deterministic fixed-tick 2D particle pool with bounded capacity and `u64` Xorshift64* PRNG.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ParticlePool2dWire")]
 pub struct ParticlePool2d {
     /// Emitter physics & visual configuration.
     pub config: ParticleEmitterConfig2d,
-    /// Maximum simultaneous live particles.
+    /// Maximum simultaneous live particles (`<= MAX_PARTICLES_2D`).
     pub max_particles: u32,
     rng_state: u64,
     next_id: u64,
@@ -94,12 +151,13 @@ impl ParticlePool2d {
     /// Creates a new deterministic particle pool seeded with `seed` (never zero internally).
     #[must_use]
     pub fn new(config: ParticleEmitterConfig2d, max_particles: u32, seed: u64) -> Self {
-        let cap = usize::try_from(max_particles.min(4096)).unwrap_or(64);
+        let capped = max_particles.min(MAX_PARTICLES_2D);
+        let cap = usize::try_from(capped).unwrap_or(64);
         Self {
             config,
-            max_particles: max_particles.min(4096),
+            max_particles: capped,
             rng_state: if seed == 0 {
-                0x9E37_79B9_7F4A_7C15
+                DEFAULT_NONZERO_SEED_2D
             } else {
                 seed
             },
@@ -109,6 +167,9 @@ impl ParticlePool2d {
     }
 
     fn next_u64(&mut self) -> u64 {
+        if self.rng_state == 0 {
+            self.rng_state = DEFAULT_NONZERO_SEED_2D;
+        }
         let mut x = self.rng_state;
         x ^= x >> 12;
         x ^= x << 25;
@@ -130,29 +191,36 @@ impl ParticlePool2d {
         self.next_unit_f32() * 2.0 - 1.0
     }
 
-    /// Spawns `count` particles deterministically up to `max_particles`.
+    /// Spawns `count` particles deterministically up to `max_particles` (clamped to [`MAX_PARTICLES_2D`]).
     pub fn spawn(&mut self, count: u32) {
+        self.max_particles = self.max_particles.min(MAX_PARTICLES_2D);
         let cap = usize::try_from(self.max_particles).unwrap_or(0);
         let min_life = self.config.lifetime_ticks_range[0].max(1);
         let max_life = self.config.lifetime_ticks_range[1].max(min_life);
-        let life_span = max_life - min_life + 1;
+        let life_span = max_life.saturating_sub(min_life).saturating_add(1);
+        let ox = finite_or_2d(self.config.origin_px[0], 0.0);
+        let oy = finite_or_2d(self.config.origin_px[1], 0.0);
+        let sjx = finite_or_2d(self.config.spawn_jitter_px[0], 0.0);
+        let sjy = finite_or_2d(self.config.spawn_jitter_px[1], 0.0);
+        let bvx = finite_or_2d(self.config.base_vel_px_per_tick[0], 0.0);
+        let bvy = finite_or_2d(self.config.base_vel_px_per_tick[1], 0.0);
+        let vjx = finite_or_2d(self.config.vel_jitter_px_per_tick[0], 0.0);
+        let vjy = finite_or_2d(self.config.vel_jitter_px_per_tick[1], 0.0);
 
         for _ in 0..count {
             if self.particles.len() >= cap {
                 break;
             }
-            let jx = self.next_signed_f32() * self.config.spawn_jitter_px[0];
-            let jy = self.next_signed_f32() * self.config.spawn_jitter_px[1];
-            let vx = self.config.base_vel_px_per_tick[0]
-                + self.next_signed_f32() * self.config.vel_jitter_px_per_tick[0];
-            let vy = self.config.base_vel_px_per_tick[1]
-                + self.next_signed_f32() * self.config.vel_jitter_px_per_tick[1];
+            let jx = self.next_signed_f32() * sjx;
+            let jy = self.next_signed_f32() * sjy;
+            let vx = bvx + self.next_signed_f32() * vjx;
+            let vy = bvy + self.next_signed_f32() * vjy;
             let extra = u32::try_from(self.next_u64() % u64::from(life_span)).unwrap_or(0);
             let rot = self.next_unit_f32() * std::f32::consts::TAU;
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
             self.particles.push(Particle2d {
-                pos_px: [self.config.origin_px[0] + jx, self.config.origin_px[1] + jy],
+                pos_px: [ox + jx, oy + jy],
                 vel_px: [vx, vy],
                 rotation_rad: rot,
                 age_ticks: 0,
@@ -164,10 +232,10 @@ impl ParticlePool2d {
 
     /// Advances all live particles by one fixed simulation tick and removes expired ones.
     pub fn step_tick(&mut self) {
-        let gx = self.config.gravity_px_per_tick2[0];
-        let gy = self.config.gravity_px_per_tick2[1];
-        let drag = self.config.drag_per_tick.clamp(0.0, 1.0);
-        let spin = self.config.spin_rad_per_tick;
+        let gx = finite_or_2d(self.config.gravity_px_per_tick2[0], 0.0);
+        let gy = finite_or_2d(self.config.gravity_px_per_tick2[1], 0.0);
+        let drag = finite_clamp_2d(self.config.drag_per_tick, 0.0, 1.0, 1.0);
+        let spin = finite_or_2d(self.config.spin_rad_per_tick, 0.0);
 
         self.particles.retain_mut(|p| {
             p.age_ticks = p.age_ticks.saturating_add(1);
@@ -179,7 +247,11 @@ impl ParticlePool2d {
             p.pos_px[0] += p.vel_px[0];
             p.pos_px[1] += p.vel_px[1];
             p.rotation_rad += spin;
-            true
+            p.pos_px[0].is_finite()
+                && p.pos_px[1].is_finite()
+                && p.vel_px[0].is_finite()
+                && p.vel_px[1].is_finite()
+                && p.rotation_rad.is_finite()
         });
     }
 

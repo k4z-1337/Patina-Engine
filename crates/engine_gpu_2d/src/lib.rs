@@ -74,7 +74,7 @@ pub use mesh2d::{
     LightningArc2d, MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, RibbonTrail2d,
     Vertex2d,
 };
-pub use particles::{Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
+pub use particles::{MAX_PARTICLES_2D, Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
 pub use postfx::{
     COLOR_LUT_DIM_2D, COLOR_LUT_STRIP_BYTES_2D, COLOR_LUT_STRIP_HEIGHT_2D,
     COLOR_LUT_STRIP_WIDTH_2D, ColorLut2d, ColorLutError2d, ColorLutPreset2d, GpuBloom2dUniform,

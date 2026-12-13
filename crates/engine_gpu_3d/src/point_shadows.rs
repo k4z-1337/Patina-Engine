@@ -77,7 +77,11 @@ const _: () = {
 /// Returns the clamped `(near, far)` clip planes used for a shadow-casting [`PointLight3d`].
 #[must_use]
 pub fn point_light_shadow_clip_planes(radius: f32) -> (f32, f32) {
-    let far = radius.max(0.5);
+    let far = if radius.is_finite() {
+        radius.clamp(0.5, 10_000.0)
+    } else {
+        25.0
+    };
     let near = (far * 0.012).clamp(0.05, 0.25).min(far * 0.25);
     (near, far)
 }

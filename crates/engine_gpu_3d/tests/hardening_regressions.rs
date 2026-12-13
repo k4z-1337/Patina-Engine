@@ -279,3 +279,145 @@ fn heightfield_to_normal_rgba8_rejects_mismatched_or_oversized_inputs() {
     assert!(heightfield_to_normal_rgba8(8, 8, &[], 1.0).is_empty());
     assert!(heightfield_to_normal_rgba8(8192, 8192, &[], 1.0).is_empty());
 }
+
+#[test]
+fn particle_pool_3d_deserialize_repairs_zero_rng_caps_max_particles_and_never_creates_immortal_nan_particles()
+ {
+    use engine_gpu_3d::{MAX_BILLBOARD_QUADS_3D, ParticleEmitter3dConfig, ParticlePool3d};
+
+    let base = ParticlePool3d::new(
+        ParticleEmitter3dConfig {
+            lifetime_range_s: [0.2, 0.3],
+            ..ParticleEmitter3dConfig::default()
+        },
+        32,
+        77,
+    );
+    let mut val: serde_json::Value = serde_json::to_value(&base).unwrap();
+    val["rng_state"] = serde_json::json!(0u64);
+    val["max_particles"] = serde_json::json!(u32::MAX);
+    let mut pool: ParticlePool3d =
+        serde_json::from_value(val).expect("sanitized ParticlePool3d deserializes");
+
+    pool.step_tick(0.016, 2_000);
+    assert!(
+        pool.active_count() <= MAX_BILLBOARD_QUADS_3D,
+        "deserialized ParticlePool3d must enforce MAX_BILLBOARD_QUADS_3D ({MAX_BILLBOARD_QUADS_3D}), got {}",
+        pool.active_count()
+    );
+    // Verify rng_state=0 was repaired (not all particles spawned with identical 0 unit floats).
+    let p0 = pool.particles()[0].velocity;
+    let p1 = pool.particles()[1].velocity;
+    assert_ne!(
+        p0, p1,
+        "repaired rng_state must produce distinct particle velocities"
+    );
+
+    // Step with NaN dt, infinite drag, and NaN cone angle: particles must remain finite and expire normally!
+    pool.config.drag = f32::INFINITY;
+    pool.config.cone_half_angle_rad = f32::NAN;
+    pool.step_tick(f32::NAN, 4);
+    assert!(
+        pool.particles().iter().all(|p| {
+            p.age_s.is_finite()
+                && p.lifetime_s.is_finite()
+                && p.position_world.iter().all(|v| v.is_finite())
+                && p.velocity.iter().all(|v| v.is_finite())
+                && p.rotation_rad.is_finite()
+        }),
+        "NaN dt / Inf drag / NaN cone angle must never poison ParticlePool3d to NaN"
+    );
+    pool.config.drag = 0.1;
+    for _ in 0..10 {
+        pool.step_tick(0.1, 0);
+    }
+    assert_eq!(
+        pool.active_count(),
+        0,
+        "particles stepped through a prior NaN dt must still expire cleanly instead of becoming immortal"
+    );
+}
+
+#[test]
+fn decal_3d_guards_non_finite_or_overflowing_quaternions_and_infinite_extents() {
+    use engine_gpu_3d::{Camera3d, Decal3d};
+
+    let cam = Camera3d::default();
+    let view = cam.view_matrix_camera_relative();
+    for bad_rot in [
+        [f32::INFINITY, 0.0, 0.0, 1.0],
+        [f32::MAX, f32::MAX, 0.0, 1.0],
+        [f32::NAN, 0.0, 0.0, 1.0],
+    ] {
+        let mut d = Decal3d::scorch([0.0, 0.0, 0.0], 1.0, 0.5, 0.9);
+        d.rotation = bad_rot;
+        d.half_extents = [f32::INFINITY, f32::NAN, -5.0];
+        d.color = [f32::NAN, f32::INFINITY, -1.0, f32::NAN];
+        d.normal_fade = f32::NAN;
+        d.edge_softness = f32::NAN;
+        d.ring_inner = f32::NAN;
+        d.uv_scale = f32::INFINITY;
+
+        let q = d.unit_rotation();
+        assert!(
+            q.is_finite(),
+            "unit_rotation must stay finite for {bad_rot:?}"
+        );
+        let gpu_rec = d.to_gpu(&cam, view);
+        assert!(
+            gpu_rec.model.iter().flatten().all(|v| v.is_finite())
+                && gpu_rec.inv_mv.iter().flatten().all(|v| v.is_finite())
+                && gpu_rec.color_alpha.iter().all(|v| v.is_finite())
+                && gpu_rec.axis_view_fade.iter().all(|v| v.is_finite())
+                && gpu_rec.params.iter().all(|v| v.is_finite()),
+            "Decal3d::to_gpu must never emit NaN/Inf matrices or uniforms: {gpu_rec:?}"
+        );
+    }
+}
+
+#[test]
+fn color_lut_3d_and_shadow_projections_guard_nan_and_infinite_light_ranges() {
+    use engine_gpu_3d::{
+        Camera3d, ColorLut3d, PointLight3d, SpotLight3d, point_light_cube_face_view_projs,
+        spot_light_view_proj_camera_relative,
+    };
+
+    let lut = ColorLut3d::identity();
+    let sampled = lut.sample_cpu([f32::NAN, 0.5, f32::NEG_INFINITY]);
+    assert!(
+        sampled.iter().all(|v| v.is_finite()),
+        "ColorLut3d::sample_cpu must return finite RGB on non-finite input, got {sampled:?}"
+    );
+
+    let cam = Camera3d::default();
+    let bad_spot = SpotLight3d {
+        position_world: [0.0, 4.0, 0.0],
+        direction: [0.0, -1.0, 0.0],
+        range: f32::INFINITY,
+        color: [1.0, 1.0, 1.0],
+        intensity: 3.0,
+        inner_angle_rad: f32::NAN,
+        outer_angle_rad: f32::NAN,
+        casts_shadow: true,
+        shadow_bias: 0.002,
+    };
+    let spot_vp = spot_light_view_proj_camera_relative(&bad_spot, &cam);
+    assert!(
+        spot_vp.is_finite(),
+        "spot_light_view_proj_camera_relative must remain finite under NaN cone / Inf range: {spot_vp:?}"
+    );
+
+    let bad_pt = PointLight3d {
+        position_world: [0.0, 2.0, 0.0],
+        radius: f32::INFINITY,
+        color: [1.0, 1.0, 1.0],
+        intensity: 2.0,
+        casts_shadow: true,
+        shadow_bias: 0.003,
+    };
+    let pt_vps = point_light_cube_face_view_projs(&bad_pt, &cam);
+    assert!(
+        pt_vps.iter().all(glam::Mat4::is_finite),
+        "point_light_cube_face_view_projs must remain finite under Inf radius"
+    );
+}
