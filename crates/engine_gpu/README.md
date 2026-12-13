@@ -27,6 +27,14 @@
   - Enabling stencil on a depth-only format, or giving stencil ops to a depth-only texture, returns `GpuError::InvalidDescriptor`.
   - `create_render_pipeline` behaves exactly as before.
   - Proven live on Mesa Vulkan and Mesa GL (`tests/stencil_proof.rs`) and in Chromium WebGPU and WebGL2 (the `lean_proof` stencil cut-out).
+- **More of what `engine_render` needs (all additive):**
+  - `BlendMode::Custom(BlendState)`, with `BlendFactor`, `BlendOperation` and `BlendComponent::{REPLACE, ADD, MAX, OVER}`. This covers engine_render's Max shadow mask and its One/One light accumulation on both colour and alpha. Min/Max without `One` factors is refused, and so is any blend into `Rgba32Float`.
+  - `BindingKind::Texture2dUnfilterable` and `NonFilteringSampler`. Binding a non-filterable format (`Rgba32Float`) to a filtering `Texture2d` slot returns a structured error.
+  - New texture formats `Rgba32Float`, `Depth16Unorm` and `Rgb10a2Unorm`. Rendering to `Rgba32Float` is checked against the adapter's format features; Mesa GL / WebGL2 without `EXT_color_buffer_float` refuse it with `UnsupportedCapability`.
+  - New vertex formats `Float32` and `Uint32x4`.
+  - `GpuDevice::write_texture_region` for padded sub-rectangle uploads. Retained recovery copies are patched too, so device loss restores the updated texels.
+  - `GpuDevice::readback_texture_bytes` reads back any colour format.
+  - Proven live on Mesa Vulkan and GL (`tests/render_formats_proof.rs`), and the `lean_proof` Max-blend pixel is checked in Chromium WebGPU and WebGL2.
 - **Aligned multi-frame staging ring (`ring.rs`):** `DynamicBufferRing` & `RingAllocator` with `u64` offsets aligned to `min_uniform_buffer_offset_alignment` / `min_storage_buffer_offset_alignment`, cycling partitions with zero per-frame buffer allocations.
 - **Honest GPU timestamp profiler (`profiler.rs`):** Allocates a `wgpu::QuerySet` + resolve buffer only when `capabilities.has_timestamps` is granted, reading back real GPU nanoseconds (`TimingSource::GpuTimestamp`) and reporting `TimingSource::CpuOnly` honestly on adapters without timestamp queries.
 - **Coarse render-feature plugin registry (`feature.rs`):** `RenderFeature` + `RenderFeatureRegistry` proving that disabling or unregistering an optional feature leaves core and sibling features compiling and validating without editing core code.

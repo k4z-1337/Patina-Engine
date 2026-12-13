@@ -33,10 +33,10 @@ use crate::shader_contract::{ShaderContract, ValidatedShader, validate_contract}
 #[cfg(not(target_family = "wasm"))]
 use crate::types::checked_readback_layout;
 use crate::types::{
-    BindGroupDesc, BindGroupLayoutDesc, BindingKind, BindingResource, BufferDesc, BufferUsage,
-    ColorTarget, CompareOp, ComputePipelineDesc, IndexFormat, LoadOp, PipelineStencilExt,
-    RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderDesc, StencilOps, StoreOp,
-    SurfaceConfig, TextureDesc, TextureFormat, TextureUsage, checked_buffer_range,
+    BindGroupDesc, BindGroupLayoutDesc, BindingKind, BindingResource, BlendMode, BufferDesc,
+    BufferUsage, ColorTarget, CompareOp, ComputePipelineDesc, IndexFormat, LoadOp,
+    PipelineStencilExt, RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderDesc, StencilOps,
+    StoreOp, SurfaceConfig, TextureDesc, TextureFormat, TextureUsage, checked_buffer_range,
     checked_texture_byte_size, mip_extent_2d, mip_level_count_2d,
 };
 
@@ -1014,6 +1014,29 @@ impl GpuDevice {
             });
         }
 
+        if desc.format == TextureFormat::Rgba32Float {
+            if samples != 1 {
+                return Err(GpuError::UnsupportedCapability {
+                    capability: "rgba32float_msaa",
+                    active_tier: self.capabilities.tier,
+                    fix_hint: "use sample_count = 1 for TextureFormat::Rgba32Float",
+                });
+            }
+            if desc.usage.contains(TextureUsage::RENDER_ATTACHMENT)
+                && !self
+                    .adapter
+                    .get_texture_format_features(wgpu::TextureFormat::Rgba32Float)
+                    .allowed_usages
+                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            {
+                return Err(GpuError::UnsupportedCapability {
+                    capability: "rgba32float_render_target",
+                    active_tier: self.capabilities.tier,
+                    fix_hint: "this adapter cannot render to Rgba32Float (WebGL2 needs EXT_color_buffer_float); use Rgba16Float or Rgba8Unorm",
+                });
+            }
+        }
+
         let max_mips = mip_level_count_2d(desc.width, desc.height);
         let mip_levels = desc.mip_levels.max(1);
         if mip_levels > max_mips {
@@ -1151,6 +1174,136 @@ impl GpuDevice {
                 entry.retained_mips.push((mip_level, data.to_vec()));
             }
             self.retained_cpu_bytes = projected.unwrap_or(self.retained_cpu_bytes);
+        }
+        Ok(())
+    }
+
+    /// Uploads a `width x height` texel rectangle at `origin` into mip `mip_level`, reading rows
+    /// `bytes_per_row` apart from `data` (rows may be padded; `bytes_per_row` must be a multiple
+    /// of the texel size and cover `width` texels).
+    ///
+    /// When a CPU copy of that mip is retained for device-loss recovery, the same rectangle is
+    /// patched into it, so recovery restores the updated texels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_texture_region(
+        &mut self,
+        handle: TextureHandle,
+        mip_level: u32,
+        origin: [u32; 2],
+        size: [u32; 2],
+        bytes_per_row: u32,
+        data: &[u8],
+    ) -> Result<(), GpuError> {
+        let entry = self.textures.get_mut(handle.index(), handle.generation())?;
+        let label = entry.desc.label.clone();
+        if !entry.desc.usage.contains(TextureUsage::COPY_DST) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "TextureDesc.usage",
+                detail: format!(
+                    "texture `{label}` lacks COPY_DST usage required for write_texture_region"
+                ),
+            });
+        }
+        let mip_count = entry.desc.mip_levels.max(1);
+        if mip_level >= mip_count {
+            return Err(GpuError::InvalidDescriptor {
+                field: "mip_level",
+                detail: format!(
+                    "texture `{label}` mip_level {mip_level} >= mip_levels {mip_count}"
+                ),
+            });
+        }
+        let bpp =
+            entry
+                .desc
+                .format
+                .bytes_per_texel()
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "TextureDesc.format",
+                    detail: format!(
+                        "cannot upload raw CPU bytes directly to depth format {:?}",
+                        entry.desc.format
+                    ),
+                })?;
+        let (mip_w, mip_h) = mip_extent_2d(entry.desc.width, entry.desc.height, mip_level);
+        let [x, y] = origin;
+        let [w, h] = size;
+        let fits = |o: u32, n: u32, max: u32| o.checked_add(n).is_some_and(|end| end <= max);
+        if w == 0 || h == 0 || !fits(x, w, mip_w) || !fits(y, h, mip_h) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "region",
+                detail: format!(
+                    "texture `{label}` mip {mip_level} is {mip_w}x{mip_h}; region {w}x{h} at ({x}, {y}) is empty or out of bounds"
+                ),
+            });
+        }
+        let row_bytes = w.checked_mul(bpp).ok_or(GpuError::ArithmeticOverflow {
+            context: "write_texture_region::row_bytes",
+        })?;
+        if bytes_per_row < row_bytes || !bytes_per_row.is_multiple_of(bpp) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "bytes_per_row",
+                detail: format!(
+                    "texture `{label}` region rows need at least {row_bytes} bytes in multiples of {bpp}, got {bytes_per_row}"
+                ),
+            });
+        }
+        let needed = u64::from(bytes_per_row)
+            .checked_mul(u64::from(h - 1))
+            .and_then(|v| v.checked_add(u64::from(row_bytes)))
+            .ok_or(GpuError::ArithmeticOverflow {
+                context: "write_texture_region::needed",
+            })?;
+        let actual = u64::try_from(data.len()).map_err(|_| GpuError::ArithmeticOverflow {
+            context: "write_texture_region::actual",
+        })?;
+        if actual < needed {
+            return Err(GpuError::InvalidDescriptor {
+                field: "data.len()",
+                detail: format!(
+                    "texture `{label}` region {w}x{h} with {bytes_per_row}-byte rows needs {needed} bytes, got {actual}"
+                ),
+            });
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &entry.raw,
+                mip_level,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if let Some((_, retained)) = entry
+            .retained_mips
+            .iter_mut()
+            .find(|(l, _)| *l == mip_level)
+        {
+            let to_usize = |v: u64| {
+                usize::try_from(v).map_err(|_| GpuError::ArithmeticOverflow {
+                    context: "write_texture_region::retained_index",
+                })
+            };
+            let dst_row = u64::from(mip_w) * u64::from(bpp);
+            for row in 0..u64::from(h) {
+                let src = to_usize(row * u64::from(bytes_per_row))?;
+                let dst = to_usize((u64::from(y) + row) * dst_row + u64::from(x) * u64::from(bpp))?;
+                let n = to_usize(u64::from(row_bytes))?;
+                if let (Some(d), Some(s)) = (retained.get_mut(dst..dst + n), data.get(src..src + n))
+                {
+                    d.copy_from_slice(s);
+                }
+            }
         }
         Ok(())
     }
@@ -1445,6 +1598,14 @@ impl GpuDevice {
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
+                BindingKind::Texture2dUnfilterable => wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                BindingKind::NonFilteringSampler => {
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering)
+                }
                 BindingKind::DepthTexture2d => wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Depth,
                     view_dimension: wgpu::TextureViewDimension::D2,
@@ -1537,6 +1698,19 @@ impl GpuDevice {
                 }
                 BindingResource::Texture(tex) => {
                     let t = self.textures.get(tex.index(), tex.generation())?;
+                    let wants_filtering =
+                        layout_entry.desc.entries.iter().any(|e| {
+                            e.binding == entry.binding && e.kind == BindingKind::Texture2d
+                        });
+                    if wants_filtering && !t.desc.format.is_filterable() {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "BindGroupEntry.resource",
+                            detail: format!(
+                                "texture `{}` ({:?}) is not filterable but binding {} is BindingKind::Texture2d; use BindingKind::Texture2dUnfilterable",
+                                t.desc.label, t.desc.format, entry.binding
+                            ),
+                        });
+                    }
                     wgpu::BindingResource::TextureView(&t.view)
                 }
                 BindingResource::TextureArray(_) => {
@@ -1602,6 +1776,28 @@ impl GpuDevice {
         ext: &PipelineStencilExt,
         shader_override: Option<&wgpu::ShaderModule>,
     ) -> Result<wgpu::RenderPipeline, GpuError> {
+        for (i, ct) in desc.color_targets.iter().enumerate() {
+            if let BlendMode::Custom(state) = ct.blend
+                && !state.is_valid()
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "ColorTargetState.blend",
+                    detail: format!(
+                        "render pipeline `{}` target {i}: Min/Max blend operations need One factors, got {state:?}",
+                        desc.label
+                    ),
+                });
+            }
+            if ct.format == TextureFormat::Rgba32Float && ct.blend != BlendMode::Opaque {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "ColorTargetState.blend",
+                    detail: format!(
+                        "render pipeline `{}` target {i}: Rgba32Float is not blendable; use BlendMode::Opaque",
+                        desc.label
+                    ),
+                });
+            }
+        }
         if ext.stencil.is_enabled() && !desc.depth.is_some_and(|d| d.format.has_stencil()) {
             return Err(GpuError::InvalidDescriptor {
                 field: "PipelineStencilExt.stencil",
@@ -1979,15 +2175,6 @@ impl GpuDevice {
     #[cfg(not(target_family = "wasm"))]
     pub fn readback_rgba8(&self, texture: TextureHandle) -> Result<Vec<u8>, GpuError> {
         let entry = self.textures.get(texture.index(), texture.generation())?;
-        if !entry.desc.usage.contains(TextureUsage::COPY_SRC) {
-            return Err(GpuError::InvalidDescriptor {
-                field: "TextureDesc.usage",
-                detail: format!(
-                    "texture `{}` lacks COPY_SRC usage required for readback",
-                    entry.desc.label
-                ),
-            });
-        }
         if entry.desc.format.bytes_per_texel() != Some(4) {
             return Err(GpuError::InvalidDescriptor {
                 field: "TextureDesc.format",
@@ -1997,9 +2184,41 @@ impl GpuDevice {
                 ),
             });
         }
+        self.readback_texture_bytes(texture)
+    }
+
+    /// Copies mip 0 of any colour texture back to CPU memory as tightly packed rows of
+    /// `format.bytes_per_texel()` bytes per texel (e.g. 16 for [`TextureFormat::Rgba32Float`]).
+    ///
+    /// Texture must have been created with [`TextureUsage::COPY_SRC`]. Blocks until GPU
+    /// completion (native only).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn readback_texture_bytes(&self, texture: TextureHandle) -> Result<Vec<u8>, GpuError> {
+        let entry = self.textures.get(texture.index(), texture.generation())?;
+        if !entry.desc.usage.contains(TextureUsage::COPY_SRC) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "TextureDesc.usage",
+                detail: format!(
+                    "texture `{}` lacks COPY_SRC usage required for readback",
+                    entry.desc.label
+                ),
+            });
+        }
+        let bpp =
+            entry
+                .desc
+                .format
+                .bytes_per_texel()
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "TextureDesc.format",
+                    detail: format!(
+                        "readback requires a colour format, got depth format {:?}",
+                        entry.desc.format
+                    ),
+                })?;
         let width = entry.desc.width;
         let height = entry.desc.height;
-        let (unpadded, padded, staging_bytes) = checked_readback_layout(width, height, 4)?;
+        let (unpadded, padded, staging_bytes) = checked_readback_layout(width, height, bpp)?;
         if staging_bytes > self.capabilities.max_buffer_size_bytes {
             return Err(GpuError::SizeOutOfBounds {
                 label: format!("{}.readback_staging", entry.desc.label),

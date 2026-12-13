@@ -193,6 +193,13 @@ pub enum TextureFormat {
     Depth32Float,
     /// 24-bit+ depth with an 8-bit hardware stencil (required on WebGPU, WebGL2, Vulkan and GL).
     Depth24PlusStencil8,
+    /// 32-bit float RGBA (not filterable; rendering to it needs adapter support, which WebGL2
+    /// only has with `EXT_color_buffer_float`).
+    Rgba32Float,
+    /// 16-bit normalized depth (compact occlusion / shadow depth).
+    Depth16Unorm,
+    /// 10-bit RGB + 2-bit alpha normalized colour (wide swapchains).
+    Rgb10a2Unorm,
 }
 
 impl TextureFormat {
@@ -205,7 +212,12 @@ impl TextureFormat {
             }
             Self::R8Unorm => Some(1),
             Self::Rgba16Float => Some(8),
-            Self::Depth24Plus | Self::Depth32Float | Self::Depth24PlusStencil8 => None,
+            Self::Rgba32Float => Some(16),
+            Self::Rgb10a2Unorm => Some(4),
+            Self::Depth24Plus
+            | Self::Depth32Float
+            | Self::Depth24PlusStencil8
+            | Self::Depth16Unorm => None,
         }
     }
 
@@ -214,8 +226,15 @@ impl TextureFormat {
     pub const fn is_depth(self) -> bool {
         matches!(
             self,
-            Self::Depth24Plus | Self::Depth32Float | Self::Depth24PlusStencil8
+            Self::Depth24Plus | Self::Depth32Float | Self::Depth24PlusStencil8 | Self::Depth16Unorm
         )
+    }
+
+    /// Whether shaders may sample this format through a filtering sampler without optional
+    /// device features (`false` for [`Self::Rgba32Float`] and depth formats).
+    #[must_use]
+    pub const fn is_filterable(self) -> bool {
+        !matches!(self, Self::Rgba32Float) && !self.is_depth()
     }
 
     /// Whether this format carries a stencil aspect.
@@ -241,6 +260,9 @@ impl TextureFormat {
             Self::Depth24Plus => wgpu::TextureFormat::Depth24Plus,
             Self::Depth32Float => wgpu::TextureFormat::Depth32Float,
             Self::Depth24PlusStencil8 => wgpu::TextureFormat::Depth24PlusStencil8,
+            Self::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+            Self::Depth16Unorm => wgpu::TextureFormat::Depth16Unorm,
+            Self::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
         }
     }
 
@@ -255,6 +277,9 @@ impl TextureFormat {
             wgpu::TextureFormat::Depth24Plus => Some(Self::Depth24Plus),
             wgpu::TextureFormat::Depth32Float => Some(Self::Depth32Float),
             wgpu::TextureFormat::Depth24PlusStencil8 => Some(Self::Depth24PlusStencil8),
+            wgpu::TextureFormat::Rgba32Float => Some(Self::Rgba32Float),
+            wgpu::TextureFormat::Depth16Unorm => Some(Self::Depth16Unorm),
+            wgpu::TextureFormat::Rgb10a2Unorm => Some(Self::Rgb10a2Unorm),
             _ => None,
         }
     }
@@ -521,6 +546,11 @@ pub enum BindingKind {
     StorageBufferReadWrite,
     /// 2D sampled float texture (filterable).
     Texture2d,
+    /// 2D sampled float texture read without filtering (`textureLoad`, or float32 formats such
+    /// as [`TextureFormat::Rgba32Float`]).
+    Texture2dUnfilterable,
+    /// Non-filtering sampler (pairs with [`BindingKind::Texture2dUnfilterable`]).
+    NonFilteringSampler,
     /// 2D sampled depth texture (`texture_depth_2d`, e.g. shadow map).
     DepthTexture2d,
     /// Filtering sampler (`sampler`).
@@ -615,6 +645,10 @@ pub enum VertexFormat {
     Unorm8x4,
     /// Single unsigned 32-bit integer (`u32`).
     Uint32,
+    /// Single 32-bit float (`f32`).
+    Float32,
+    /// Four unsigned 32-bit integers (`vec4<u32>`).
+    Uint32x4,
 }
 
 impl VertexFormat {
@@ -625,6 +659,8 @@ impl VertexFormat {
             Self::Float32x4 => wgpu::VertexFormat::Float32x4,
             Self::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
             Self::Uint32 => wgpu::VertexFormat::Uint32,
+            Self::Float32 => wgpu::VertexFormat::Float32,
+            Self::Uint32x4 => wgpu::VertexFormat::Uint32x4,
         }
     }
 }
@@ -684,6 +720,148 @@ pub enum BlendMode {
     PremultipliedAlpha,
     /// Additive light/glow blending (`1`, `1`).
     Additive,
+    /// Explicit per-channel blend factors and operations (e.g. `Max` shadow masks, additive
+    /// light accumulation on both colour and alpha).
+    Custom(BlendState),
+}
+
+/// Blend factor applied to the source or destination term.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlendFactor {
+    /// `0`.
+    Zero,
+    /// `1`.
+    One,
+    /// Source colour.
+    Src,
+    /// `1 - source colour`.
+    OneMinusSrc,
+    /// Source alpha.
+    SrcAlpha,
+    /// `1 - source alpha`.
+    OneMinusSrcAlpha,
+    /// Destination colour.
+    Dst,
+    /// `1 - destination colour`.
+    OneMinusDst,
+    /// Destination alpha.
+    DstAlpha,
+    /// `1 - destination alpha`.
+    OneMinusDstAlpha,
+}
+
+impl BlendFactor {
+    fn to_wgpu(self) -> wgpu::BlendFactor {
+        match self {
+            Self::Zero => wgpu::BlendFactor::Zero,
+            Self::One => wgpu::BlendFactor::One,
+            Self::Src => wgpu::BlendFactor::Src,
+            Self::OneMinusSrc => wgpu::BlendFactor::OneMinusSrc,
+            Self::SrcAlpha => wgpu::BlendFactor::SrcAlpha,
+            Self::OneMinusSrcAlpha => wgpu::BlendFactor::OneMinusSrcAlpha,
+            Self::Dst => wgpu::BlendFactor::Dst,
+            Self::OneMinusDst => wgpu::BlendFactor::OneMinusDst,
+            Self::DstAlpha => wgpu::BlendFactor::DstAlpha,
+            Self::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
+        }
+    }
+}
+
+/// How the weighted source and destination terms combine.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlendOperation {
+    /// `src + dst`.
+    Add,
+    /// `src - dst`.
+    Subtract,
+    /// `dst - src`.
+    ReverseSubtract,
+    /// `min(src, dst)` (factors must be `One`).
+    Min,
+    /// `max(src, dst)` (factors must be `One`).
+    Max,
+}
+
+impl BlendOperation {
+    fn to_wgpu(self) -> wgpu::BlendOperation {
+        match self {
+            Self::Add => wgpu::BlendOperation::Add,
+            Self::Subtract => wgpu::BlendOperation::Subtract,
+            Self::ReverseSubtract => wgpu::BlendOperation::ReverseSubtract,
+            Self::Min => wgpu::BlendOperation::Min,
+            Self::Max => wgpu::BlendOperation::Max,
+        }
+    }
+}
+
+/// One channel group's blend equation: `operation(src * src_factor, dst * dst_factor)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlendComponent {
+    /// Factor applied to the fragment output.
+    pub src_factor: BlendFactor,
+    /// Factor applied to the stored value.
+    pub dst_factor: BlendFactor,
+    /// How the two terms combine.
+    pub operation: BlendOperation,
+}
+
+impl BlendComponent {
+    /// `src * 1 + dst * 0` (replace).
+    pub const REPLACE: Self = Self {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::Zero,
+        operation: BlendOperation::Add,
+    };
+    /// `src + dst`.
+    pub const ADD: Self = Self {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Add,
+    };
+    /// `max(src, dst)`.
+    pub const MAX: Self = Self {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Max,
+    };
+    /// Porter-Duff over for premultiplied values: `src + dst * (1 - src.a)`.
+    pub const OVER: Self = Self {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::OneMinusSrcAlpha,
+        operation: BlendOperation::Add,
+    };
+
+    fn to_wgpu(self) -> wgpu::BlendComponent {
+        wgpu::BlendComponent {
+            src_factor: self.src_factor.to_wgpu(),
+            dst_factor: self.dst_factor.to_wgpu(),
+            operation: self.operation.to_wgpu(),
+        }
+    }
+
+    fn is_valid(self) -> bool {
+        !matches!(self.operation, BlendOperation::Min | BlendOperation::Max)
+            || (self.src_factor == BlendFactor::One && self.dst_factor == BlendFactor::One)
+    }
+}
+
+/// Explicit colour and alpha blend equations for [`BlendMode::Custom`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlendState {
+    /// RGB blend equation.
+    pub color: BlendComponent,
+    /// Alpha blend equation.
+    pub alpha: BlendComponent,
+}
+
+impl BlendState {
+    /// Whether `Min`/`Max` operations use `One` factors, as WebGPU requires.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.color.is_valid() && self.alpha.is_valid()
+    }
 }
 
 impl BlendMode {
@@ -699,6 +877,10 @@ impl BlendMode {
                     operation: wgpu::BlendOperation::Add,
                 },
                 alpha: wgpu::BlendComponent::OVER,
+            }),
+            Self::Custom(state) => Some(wgpu::BlendState {
+                color: state.color.to_wgpu(),
+                alpha: state.alpha.to_wgpu(),
             }),
         }
     }

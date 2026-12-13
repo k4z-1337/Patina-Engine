@@ -80,6 +80,7 @@ PIXEL_CHECKS = [
     ("bottom_right_alpha_blend", 192, 192, BLEND_RGB, 4),
     ("stencil_mask_inside", 120, 128, STENCIL_RGB, 2),
     ("stencil_mask_outside_clear", 136, 128, CLEAR_RGB, 2),
+    ("custom_max_blend", 128, 77, (77, 230, 38), 2),
 ]
 
 

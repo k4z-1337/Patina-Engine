@@ -11,12 +11,13 @@
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
-    BindingKind, BindingResource, BlendMode, BufferDesc, BufferUsage, ClearColor, ColorAttachment,
-    ColorTargetState, ColorWriteMask, CompareOp, ComputePipelineDesc, CullMode, DeclaredPass,
-    DeclaredTarget, DepthAttachment, DepthState, FilterMode, GpuDevice, GpuTier, IndexFormat,
-    NegotiationPolicy, PassKind, PassPlan, PipelineStencilExt, PrimitiveTopology, RenderPassDesc,
-    RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages, StencilState, TextureDesc,
-    TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    BindingKind, BindingResource, BlendComponent, BlendMode, BlendState, BufferDesc, BufferUsage,
+    ClearColor, ColorAttachment, ColorTargetState, ColorWriteMask, CompareOp, ComputePipelineDesc,
+    CullMode, DeclaredPass, DeclaredTarget, DepthAttachment, DepthState, FilterMode, GpuDevice,
+    GpuTier, IndexFormat, NegotiationPolicy, PassKind, PassPlan, PipelineStencilExt,
+    PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages,
+    StencilState, TextureDesc, TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexStepMode,
 };
 
 /// Colour the stencil-tested quad writes, only where the mask set stencil bit 1.
@@ -33,6 +34,11 @@ fn vs_stencil(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs_stencil() -> @location(0) vec4<f32> {
     return vec4<f32>(232.0 / 255.0, 64.0 / 255.0, 200.0 / 255.0, 1.0);
+}
+
+@fragment
+fn fs_max() -> @location(0) vec4<f32> {
+    return vec4<f32>(77.0 / 255.0, 230.0 / 255.0, 10.0 / 255.0, 1.0);
 }
 ";
 
@@ -567,12 +573,26 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
             color_write_mask: ColorWriteMask::ALL,
         },
     )?;
+    // Custom Max blend over the clear colour: max((77, 230, 10), (18, 24, 38)) = (77, 230, 38).
+    let max_blend_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+        label: "max_blend".to_owned(),
+        fragment_entry: Some("fs_max".to_owned()),
+        color_targets: vec![ColorTargetState {
+            format: TextureFormat::Rgba8Unorm,
+            blend: BlendMode::Custom(BlendState {
+                color: BlendComponent::MAX,
+                alpha: BlendComponent::MAX,
+            }),
+        }],
+        ..stencil_desc.clone()
+    })?;
     let stencil_quad = |x0: f32, y0: f32, x1: f32, y1: f32| {
         [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]]
     };
-    let mut stencil_verts: Vec<[f32; 2]> = Vec::with_capacity(12);
+    let mut stencil_verts: Vec<[f32; 2]> = Vec::with_capacity(18);
     stencil_verts.extend_from_slice(&stencil_quad(-0.12, -0.12, 0.0, 0.12));
     stencil_verts.extend_from_slice(&stencil_quad(-0.12, -0.12, 0.12, 0.12));
+    stencil_verts.extend_from_slice(&stencil_quad(-0.1, 0.3, 0.1, 0.5));
     let stencil_vb = gpu.create_buffer_init(
         "stencil_vb",
         BufferUsage::VERTEX,
@@ -665,6 +685,8 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
             pass.draw(0..6, 0..1);
             pass.set_pipeline(mask_test_pipe)?;
             pass.draw(6..12, 0..1);
+            pass.set_pipeline(max_blend_pipe)?;
+            pass.draw(12..18, 0..1);
             Ok(())
         },
     )?;
@@ -708,6 +730,11 @@ fn main() {
         sample(192, 192),
         sample(120, 128),
         sample(136, 128),
+    );
+    assert_eq!(
+        sample(128, 77),
+        [77, 230, 38, 255],
+        "custom Max blend over the clear colour"
     );
     assert_eq!(
         sample(120, 128),
