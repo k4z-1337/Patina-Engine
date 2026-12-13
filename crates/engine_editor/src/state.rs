@@ -6026,10 +6026,11 @@ end
         // A new project starts with its own asset catalog. Legacy sample projects list the
         // built-in library and prefabs. Files start from the built-in folders, and a sample
         // project's from the built-in entries, and its prefabs from the built-in pack, as a fresh
-        // session's do: no entry, folder or prefab of the project opened before is kept.
+        // session's do: no entry, folder, filter or prefab of the project opened before is kept.
         let built_in = ProjectExplorerState::new_with_sample();
         self.files.folders = built_in.folders;
         self.files.expanded_folders = built_in.expanded_folders;
+        self.files.reset_filter();
         if !engine_scene::project::include_sample_assets(project_dir) {
             self.files.entries.clear();
             self.prefabs = PrefabRegistry::new();

@@ -3135,6 +3135,213 @@ fn a_project_opened_second_registers_only_its_own_prefabs() {
     );
 }
 
+/// The Files filter as Studio holds it: the text, the visible rows, the expanded folders and
+/// the selected row.
+fn filter_state(s: &StudioState) -> String {
+    format!(
+        "{:#?}",
+        (
+            &s.files.filter_query,
+            s.build_project_tree_rows(),
+            &s.files.expanded_folders,
+            &s.files.selected_row_key,
+        )
+    )
+}
+
+/// Opening a different project leaves the Files filter exactly as a fresh session opening it
+/// does: no filter text, and nothing saved for clearing it. Studio used to keep a filter typed in
+/// the previous project, so the new project's Files opened filtered by it, and clearing it then
+/// restored the previous project's expanded folders and selected row (a row the new project may
+/// not have), also after typing a new filter in the new project; a project of its own opened
+/// second did the same. Now the filter, rows, expanded folders and selected row equal a fresh
+/// open's before and after clearing, and after typing and clearing a filter of the new
+/// project's own; the rest of Studio's state after the open does too, and MCP's problems equal
+/// Studio's for a sample-assets project. The result does not depend on reading the previous
+/// project (unreadable for that open, where this user cannot read it anyway), and none of its
+/// bytes change.
+/// The neighbours keep their results: a filter typed and cleared within one project restores
+/// that project's own expanded folders and selected row; a collapsed folder with no filter
+/// starts as built in in the next project (item 131); opening a scene of another project with a
+/// filter active starts Files afresh; reopening the current project keeps its filter. Unix only:
+/// the unreadable previous project.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_second_starts_with_no_files_filter() {
+    use super::meadowbrook::meadowbrook_copy;
+    use std::os::unix::fs::PermissionsExt;
+    const HELD: &str = "prefabs/held_kit.prefab.json";
+    let own = |root: &Path| {
+        std::fs::write(
+            root.join("patina.project.json"),
+            json!({"name": "Own", "include_sample_assets": false}).to_string(),
+        )
+        .unwrap();
+    };
+    // In the first project: Prefabs collapsed, its held kit selected, then a filter typed.
+    let filter_in_first = |s: &mut StudioState| {
+        s.files.expanded_folders.remove("Prefabs");
+        s.files.expanded_folders.insert("Sounds".to_owned());
+        s.files.selected_row_key = Some(format!("file:{HELD}"));
+        s.files.set_filter("kit".to_owned());
+    };
+    let second = |kind: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        if kind == "its own" {
+            own(&b);
+        }
+        (q, b)
+    };
+
+    for second_kind in ["sample assets", "its own"] {
+        let case = format!("a project of {second_kind} after a filter in another");
+        let (_qa, a) = with_prefabs();
+        let (_qb, b) = second(second_kind);
+        let mut f = StudioState::new_with_sample();
+        let expected = after_open(&mut f, &b).unwrap();
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        filter_in_first(&mut s);
+        assert!(
+            s.build_project_tree_rows()
+                .iter()
+                .any(|r| r.key == format!("file:{HELD}"))
+        );
+        let a_files = files(&a);
+        struct Readable<'a>(&'a Path);
+        impl Drop for Readable<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let guard = Readable(&a);
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&a).is_err();
+        let end = after_open(&mut s, &b);
+        drop(guard);
+        eprintln!("{case}: the first project unreadable for the second open: {unreadable}");
+        assert_eq!(
+            files(&a),
+            a_files,
+            "{case}: nothing of the first project changed"
+        );
+        assert_eq!(end.unwrap(), expected, "{case}: as a fresh open");
+        assert_eq!(
+            filter_state(&s),
+            filter_state(&f),
+            "{case}: the filter after the open"
+        );
+        assert_eq!(s.files.filter_query, "", "{case}: no filter text");
+        // Clearing the filter (as the × does) stays at the fresh result.
+        for t in [&mut s, &mut f] {
+            t.files.set_filter(String::new());
+        }
+        assert_eq!(filter_state(&s), filter_state(&f), "{case}: after clearing");
+        assert_ne!(
+            s.files.selected_row_key,
+            Some(format!("file:{HELD}")),
+            "{case}"
+        );
+        assert!(
+            s.files.expanded_folders.contains("Prefabs"),
+            "{case}: Prefabs as built in"
+        );
+        // A filter of the new project's own, typed and cleared, restores the new project's state.
+        for t in [&mut s, &mut f] {
+            t.files.expanded_folders.remove("Maps");
+            t.files.set_filter("guide".to_owned());
+        }
+        assert_eq!(filter_state(&s), filter_state(&f), "{case}: a new filter");
+        for t in [&mut s, &mut f] {
+            t.files.set_filter(String::new());
+        }
+        assert_eq!(
+            filter_state(&s),
+            filter_state(&f),
+            "{case}: the new filter cleared"
+        );
+        assert!(
+            !s.files.expanded_folders.contains("Maps"),
+            "{case}: the new project's own"
+        );
+        if second_kind == "sample assets" {
+            let mut c = open(&b, false);
+            assert_eq!(
+                mcp_listed(&mut c, HELD),
+                None,
+                "{case}: MCP lists no held kit"
+            );
+            assert_eq!(
+                studio_problems(&s),
+                mcp_problems(&mut c),
+                "{case}: Problems equal MCP's"
+            );
+        }
+    }
+
+    // The neighbours keep their results.
+    // A filter typed and cleared within one project restores that project's own state.
+    let (_qa, a) = with_prefabs();
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    filter_in_first(&mut s);
+    s.files.set_filter(String::new());
+    assert_eq!(
+        s.files.selected_row_key,
+        Some(format!("file:{HELD}")),
+        "within one project"
+    );
+    assert!(
+        !s.files.expanded_folders.contains("Prefabs"),
+        "within one project"
+    );
+    assert!(
+        s.files.expanded_folders.contains("Sounds"),
+        "within one project"
+    );
+    // A collapsed folder with no filter starts as built in in the next project.
+    let (_qb, b) = second("sample assets");
+    let mut f = StudioState::new_with_sample();
+    let expected = after_open(&mut f, &b).unwrap();
+    assert_eq!(
+        after_open(&mut s, &b).unwrap(),
+        expected,
+        "no filter, a folder collapsed"
+    );
+    assert_eq!(
+        filter_state(&s),
+        filter_state(&f),
+        "no filter, a folder collapsed"
+    );
+    // Reopening the current project keeps its filter.
+    s.files.set_filter("guide".to_owned());
+    let before = filter_state(&s);
+    s.open_project_directory(&b).unwrap();
+    assert_eq!(filter_state(&s), before, "reopening the current project");
+    // Opening a scene of another project with a filter active starts Files afresh.
+    let (_qa2, a2) = with_prefabs();
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a2).unwrap();
+    filter_in_first(&mut s);
+    s.open_scene_from(&b.join(MAIN)).unwrap();
+    let mut f = StudioState::new_with_sample();
+    f.open_scene_from(&b.join(MAIN)).unwrap();
+    assert_eq!(
+        filter_state(&s),
+        filter_state(&f),
+        "a scene of another project"
+    );
+    for t in [&mut s, &mut f] {
+        t.files.set_filter(String::new());
+    }
+    assert_eq!(
+        filter_state(&s),
+        filter_state(&f),
+        "a scene of another project, cleared"
+    );
+}
+
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
 /// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
 /// script, selection and every held script (text and dirty state) unchanged, and the split left

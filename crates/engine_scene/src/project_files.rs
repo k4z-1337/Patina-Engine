@@ -546,6 +546,13 @@ impl ProjectExplorerState {
         self.filter_query = new_query;
     }
 
+    /// Clears the filter text and what typing it saved, with nothing restored: Files for another
+    /// project starts unfiltered, as a fresh session's does.
+    pub fn reset_filter(&mut self) {
+        self.filter_query.clear();
+        self.saved_pre_filter_state = None;
+    }
+
     /// Ensures a `.pscript` asset is registered in `self.entries` (creating any user subfolder too!).
     pub fn register_script_entry(&mut self, rel_path: &str, is_missing: bool) {
         let normalized = rel_path.replace('\\', "/");
