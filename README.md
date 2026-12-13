@@ -63,6 +63,22 @@ cargo run --locked -p engine --example coop_relay --features net                
 cargo run --locked -p engine --example first_light_3d --features mesh3d          # 3D rendering
 ```
 
+## New renderer crates (in progress, not yet wired in)
+
+`main` also carries three standalone graphics crates for Patina's next renderer, built WebGPU-first with a WebGL2 fallback. They are not yet used by the engine's current renderer, Patina Studio or the MCP server, and they are not in Preview 1.
+
+- [`engine_gpu`](crates/engine_gpu/README.md): the GPU device layer, with shader tiers, resource handles, frame capture and a GPU profiler.
+- [`engine_gpu_2d`](crates/engine_gpu_2d/README.md): a 2D and 2.5D renderer with batched sprites, masks, text, 2D lighting and shadows, bloom, and a pass for 3D objects in 2D scenes.
+- [`engine_gpu_3d`](crates/engine_gpu_3d/README.md): a clustered forward 3D renderer with PBR materials, shadows, `.glb` import, skinning and post-processing.
+
+Each has offscreen proofs you can run:
+
+```sh
+cargo run --locked -p engine_gpu --example lean_proof
+cargo run --locked -p engine_gpu_2d --example oblique_2d
+cargo run --locked -p engine_gpu_3d --example forward_plus_3d
+```
+
 ## Project guides
 
 - Build, use and verify the combined Studio and SDK download. [Distribution guide](tools/distribution/README.md)

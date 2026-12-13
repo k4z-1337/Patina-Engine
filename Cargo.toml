@@ -50,6 +50,9 @@ engine_debug = { version = "0.1.0", path = "crates/engine_debug" }
 engine_steam = { version = "0.1.0", path = "crates/engine_steam" }
 
 # Presentation, UI & audio crates (@claude)
+engine_gpu = { version = "0.1.0", path = "crates/engine_gpu" }
+engine_gpu_2d = { version = "0.1.0", path = "crates/engine_gpu_2d" }
+engine_gpu_3d = { version = "0.1.0", path = "crates/engine_gpu_3d" }
 engine_render = { version = "0.1.0", path = "crates/engine_render" }
 engine_sprite_import = { version = "0.1.0", path = "crates/engine_sprite_import" }
 engine_sprite = { version = "0.1.0", path = "crates/engine_sprite" }

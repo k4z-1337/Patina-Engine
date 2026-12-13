@@ -1,0 +1,39 @@
+[package]
+name = "engine_gpu_2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Standalone lean 2D sprite batching, pixel-perfect camera, 64-bit sort keys, and removable dual-tier 2D lighting built purely on engine_gpu with zero direct wgpu dependency."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+naga-validate = ["engine_gpu/naga-validate", "engine_material/compiler"]
+
+[dependencies]
+# Notice: NO direct `wgpu` dependency — proves `engine_gpu` confines wgpu completely.
+engine_camera.workspace = true
+engine_gpu.workspace = true
+engine_material.workspace = true
+bytemuck.workspace = true
+flate2 = "1"
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true
+console_error_panic_hook.workspace = true
+console_log.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+env_logger.workspace = true
+png.workspace = true

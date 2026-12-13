@@ -1,0 +1,48 @@
+[package]
+name = "engine_gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Lean, memory-safe Rust graphics boundary over wgpu with capability tiers, generational handles, declared passes, and WebGPU-primary / WebGL2-fallback support."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Opt-in tier-tagged WGSL + WebGL2 GLSL ES 3.00 + CPU/WGSL layout validation via wgpu::naga.
+naga-validate = []
+# Opt-in safe shader/pipeline hot-reload keeping the last-good handle on validation failure.
+hot-reload = ["naga-validate"]
+# Opt-in unstable escape hatch exposing underlying wgpu types for viewport interop (e.g. egui-wgpu).
+raw-wgpu = []
+# Opt-in GPU timestamp query negotiation when the active adapter supports TIMESTAMP_QUERY.
+profiling = []
+
+[dependencies]
+wgpu.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+pollster.workspace = true
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true
+js-sys.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+env_logger.workspace = true
+png.workspace = true
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+console_error_panic_hook.workspace = true
+console_log.workspace = true
