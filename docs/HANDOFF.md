@@ -5006,7 +5006,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Rust 1.95 itself was not run (CI and Homebase use a newer stable);
       - Windows and macOS were not run.
     - **New hard rule (hub #2849, Matthew):** AGENTS.md gains "README stays current at all times", added verbatim in this slice. Before every push, check the README against the slice and update it in the same slice, or verify it unaffected; every check-in says which.
-    - **For a decision (Matthew's wording, kept verbatim as assigned):** the networking bullet says a game can plug in its own simulation mode and codec "through the same public hooks". In code, `SimulationMode` and `NetCodec` are public and exercised only by custom implementations in `crates/engine_net/tests/custom_backend.rs`. No built-in mode (rollback, lockstep, replication) implements them, and no host, plugin or session takes one. Transport (`TransportAdapter`, which the hosts and plugins are generic over) and authentication (`with_authenticator`) are wired; custom server simulation goes through `DedicatedSimHook`. A narrower wording would be "plug in your own transport, authentication and server simulation through public hooks".
+    - **Networking bullet narrowed (hub #2853):** the approved bullet (Peter's wording, approved by Matthew) said a game could plug in its own simulation mode and codec "through the same public hooks". In code, `SimulationMode` and `NetCodec` are public and exercised only by the custom implementations in `crates/engine_net/tests/custom_backend.rs`: no built-in mode (rollback, lockstep, replication) implements them, and no host, plugin or session takes one. The clause now reads "plug in your own transport, authentication and server simulation through public hooks", re-checked in code: `DedicatedServerHost` drives any `TransportAdapter` and takes `with_authenticator` and `with_sim` (a `DedicatedSimHook`), and the ECS bridge plugins take a boxed `TransportAdapter`. The built-in QUIC TLS 1.3, WebTransport and WebSocket fallback wording and the Networking link are unchanged.
     - **Remains:**
       - **A fresh Studio screenshot.** Every file in `docs/screenshots` predates Preview 1 (`16fb6b3`, 2026-11-30) and shows none of the later Studio.
       - **Docs that disagree with the code, found and not changed here (README only):**
@@ -5018,6 +5018,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - `docs/spline-terrain.md:42` names a nonexistent `export_desktop`;
         - `ARCHITECTURE.md:53` names a nonexistent `MeshAsset3d`, and ADR-0010's status line predates M6;
         - `STATUS.md:11` implies Studio has navigation and save-slot UI (both are MCP or CLI only).
+      - **Networking: integrating `SimulationMode` and `NetCodec`.** Built-in modes, hosts, plugins or sessions should take them before the README can advertise them as wired.
       - **AGENTS.md parity gaps, checked in code:**
         - MCP has no destructive tier, and `protocol.rs` hard-codes `destructiveHint: false`;
         - no MCP op writes `.pscript` text or applies Cards edits (`project_file_edit` creates only the Talking character template);
