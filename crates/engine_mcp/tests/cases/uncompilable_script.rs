@@ -11,7 +11,7 @@
 //! with the file's own text. Files' "Make an editable copy in Scripts" does the same for its
 //! copy's path, and opens a copy Studio holds as held. A refused "Open beside Map" leaves the
 //! layout as it was. The Inspector opens a backslash-separated path as the script its `/` path
-//! names.
+//! names, and a script fixed outside Studio with the file's own text.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1460,6 +1460,119 @@ fn open_beside_map_keeps_its_results_for_other_scripts() {
     assert!(
         !s.files.split_script_beside_map,
         "a plain open leaves the split off"
+    );
+}
+
+/// The Inspector's Edit script for a script Studio could not load when the project opened (not
+/// UTF-8 text, over the cap and not text, unreadable), since fixed outside Studio, opens the
+/// file's own text, clean, loaded as a Files open loads it, whether the scene names it with `/`
+/// or with backslashes. It used to make up a dirty template there, which Play ran and Save All
+/// wrote over the fixed file. From the map: no banner; the script active on the Script surface
+/// in one Script tab; listed present; selected and owned by the entity; nothing written; Studio's
+/// problems equal MCP's; Save All keeps the text. Play starts for the `/` spelling and still
+/// calls the backslash one missing, as before. A copy Studio holds over a file since changed
+/// outside Studio opens as held. MCP has no script-open verb.
+#[test]
+fn the_inspector_opens_a_script_fixed_outside_studio_with_its_own_text() {
+    let entity = SceneEntityId(2);
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        for backslash in [false, true] {
+            let (_p, root) = with_prefabs();
+            if backslash {
+                let scene = std::fs::read_to_string(root.join(MAIN)).unwrap();
+                let scene = scene.replace(GUIDE, "behaviors\\\\guide.pscript");
+                std::fs::write(root.join(MAIN), scene).unwrap();
+            }
+            let fixed = std::fs::read_to_string(root.join(GUIDE))
+                .unwrap()
+                .replace("Greets", "Welcomes");
+            std::fs::write(root.join(GUIDE), &bytes).unwrap();
+            if unreadable && !make_unreadable(&root.join(GUIDE)) {
+                eprintln!("skipped {case}: this user can read a file with no permissions");
+                break;
+            }
+            let mut s = studio(&root);
+            assert!(
+                !s.scripts.documents.contains_key(GUIDE),
+                "{case}: not loaded"
+            );
+            if unreadable {
+                restore_permissions(&root.join(GUIDE));
+            }
+            std::fs::write(root.join(GUIDE), &fixed).unwrap();
+            let asset = s.doc.entities[&entity].components["patina.behavior"]["asset"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(asset.contains('\\'), backslash);
+            s.activate_open_tab(0);
+            let before = files(&root);
+            let tabs = s.files.open_tabs.len();
+            let label = format!("{case} ({asset})");
+
+            s.last_error_banner = None;
+            s.open_script_for_entity(entity, &asset);
+            assert_eq!(s.last_error_banner, None, "{label}");
+            let doc = &s.scripts.documents[GUIDE];
+            assert_eq!(
+                (doc.source.as_str(), doc.is_dirty()),
+                (fixed.as_str(), false),
+                "{label}: the file's own text, clean"
+            );
+            assert_eq!(s.scripts.active_script.as_deref(), Some(GUIDE), "{label}");
+            assert_eq!(s.scripts.surface, engine_editor::WorkspaceSurface::Script);
+            assert_eq!(Some(s.files.active_tab), script_tab(&s, GUIDE), "{label}");
+            assert_eq!(s.files.open_tabs.len(), tabs + 1, "{label}: one Script tab");
+            assert_eq!(
+                s.files.entries.get(GUIDE).map(|e| e.is_missing),
+                Some(false)
+            );
+            assert_eq!(
+                (s.selected_entity, s.scripts.owner_entity),
+                (Some(entity), Some(entity)),
+                "{label}"
+            );
+            assert_eq!(files(&root), before, "{label}: nothing written");
+            let mut c = open(&root, true);
+            assert_eq!(studio_problems(&s), mcp_problems(&mut c), "{label}");
+            drop(c);
+            if backslash {
+                let play = s.start_play().unwrap_err().to_string();
+                assert!(play.contains("is missing"), "{label}: as before: {play}");
+            } else {
+                s.start_play().unwrap();
+                s.stop_play();
+            }
+            s.execute_command_action(engine_editor::CommandAction::SaveAll);
+            assert_eq!(
+                std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+                fixed,
+                "{label}: saving keeps the file's text"
+            );
+        }
+    }
+
+    let (_q, root) = with_prefabs();
+    let mut s = studio(&root);
+    let held = s.scripts.documents[GUIDE].source.clone();
+    std::fs::write(
+        root.join(GUIDE),
+        "# Changed outside Studio\nobject Guide\nend\n",
+    )
+    .unwrap();
+    s.open_script_for_entity(entity, GUIDE);
+    let doc = &s.scripts.documents[GUIDE];
+    assert_eq!(
+        (doc.source.as_str(), doc.is_dirty()),
+        (held.as_str(), false),
+        "the held copy"
     );
 }
 

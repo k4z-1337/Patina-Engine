@@ -1370,11 +1370,11 @@ impl StudioState {
     /// Loads script `rel` from the project as opening the project and installing a map do
     /// ([`ScriptWorkspaceState::load_missing_drafts_from`]) when Studio holds no copy and the
     /// file reads as text (one it could not load when the project opened, since fixed outside
-    /// Studio), so opening it from Files, making Files' editable library copy there, switching to
-    /// its Script tab, or adding a starter template at its path, uses the file's own text, clean,
-    /// rather than a made-up draft that Play would run and Save would write over it, and Problems
-    /// judge that copy. A copy Studio
-    /// holds is kept; a script with no file loads nothing.
+    /// Studio), so opening it from Files or the Inspector, making Files' editable library copy
+    /// there, switching to its Script tab, or adding a starter template at its path, uses the
+    /// file's own text, clean, rather than a made-up draft that Play would run and Save would
+    /// write over it, and Problems judge that copy. A copy Studio holds is kept; a script with
+    /// no file loads nothing.
     #[cfg(not(target_family = "wasm"))]
     fn load_unheld_script(&mut self, rel: &str) {
         let root = self
@@ -4779,9 +4779,14 @@ impl StudioState {
         if self.check_project_rel(&rel).is_err() {
             return;
         }
+        // A script Studio could not load is refused; one it can read but holds no copy of (fixed
+        // outside Studio since the project opened) is loaded as a Files open loads it.
         #[cfg(not(target_family = "wasm"))]
-        if self.refuse_unloadable_script(&rel).is_err() {
-            return;
+        {
+            if self.refuse_unloadable_script(&rel).is_err() {
+                return;
+            }
+            self.load_unheld_script(&rel);
         }
         self.secondary_selection.clear();
         self.selected_entity = Some(entity_id);
