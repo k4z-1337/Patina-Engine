@@ -6,8 +6,9 @@ use std::io::Write;
 
 use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, TextureHandle};
 use engine_gpu_2d::{
-    Camera2d, CollapsePhase2d, DestructionArtCache2d, DestructionBatch2d, FrameStats2d, Layer2d,
-    Renderer2d, Renderer2dConfig, Sprite2d, generate_brick_wall_210_fixture,
+    Camera2d, CollapsePhase2d, CosmeticFxPool2d, DestructionArtCache2d, DestructionBatch2d,
+    EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D, FrameStats2d, Layer2d, Renderer2d, Renderer2dConfig,
+    Sprite2d, cosmetic_fx_golden_digest_2d, generate_brick_wall_210_fixture,
     generate_dollhouse_27_fixture, rasterize,
 };
 use flate2::Compression;
@@ -21,6 +22,9 @@ const H: u32 = 90;
 struct Destruction2dProofSummary {
     ptr_bits: u32,
     zero_cost_disabled_exact: bool,
+    fx_disabled_zero_bytes: bool,
+    fx_golden_exact: bool,
+    fx_digest: String,
     cpu_standing_reconstructs_art_exact: bool,
     steady_state_reallocations: u32,
     wall_draws_standing: u32,
@@ -124,6 +128,10 @@ fn run_proof(
         && rep_off.emitted_sprites == 0
         && batch.capacity() == 0
         && gpu.resource_stats() == base_res;
+    let fx_disabled_zero_bytes = CosmeticFxPool2d::default().reserved_bytes() == 0;
+    let fx_digest_u64 = cosmetic_fx_golden_digest_2d();
+    let fx_golden_exact = fx_digest_u64 == EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D;
+    let fx_digest = format!("{fx_digest_u64:016x}");
 
     // 2. Verify standing 210-brick wall ArtQuads reconstruct source Art pixel-for-pixel on 32/64-bit
     let (_, wall_stand_exact) =
@@ -215,6 +223,9 @@ fn run_proof(
     let summary = Destruction2dProofSummary {
         ptr_bits: usize::BITS,
         zero_cost_disabled_exact,
+        fx_disabled_zero_bytes,
+        fx_golden_exact,
+        fx_digest,
         cpu_standing_reconstructs_art_exact,
         steady_state_reallocations: steady_reallocs,
         wall_draws_standing: wall_draws[0],
@@ -240,7 +251,7 @@ fn main() {
     let pixels = gpu.readback_rgba8(tex).expect("readback");
     println!("stats: {stats:?}");
     println!(
-        "destruction_2d_summary: ptr_bits={} wall_draws=[{}, {}, {}] dh_draws=[{}, {}, {}] combined_draws={}",
+        "destruction_2d_summary: ptr_bits={} wall_draws=[{}, {}, {}] dh_draws=[{}, {}, {}] combined_draws={} fx_digest={} fx_golden_exact={}",
         summary.ptr_bits,
         summary.wall_draws_standing,
         summary.wall_draws_peak,
@@ -249,6 +260,8 @@ fn main() {
         summary.dollhouse_draws_peak,
         summary.dollhouse_draws_settled,
         summary.combined_sprite_draws,
+        summary.fx_digest,
+        summary.fx_golden_exact,
     );
     if let Some(out) = std::env::args().nth(1) {
         let file = std::fs::File::create(&out).expect("create PNG");

@@ -6250,3 +6250,269 @@ fn renderer2d_error_paths_leak_zero_textures_and_mesh2d_rejects_stale_slot_gener
     assert_eq!(leaked.render_pipelines, 0);
     assert_eq!(leaked.bind_groups, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D cosmetic destruction FX proof"
+)]
+fn live_2d_cosmetic_destruction_fx_zero_cost_100km_invariance_and_reset() {
+    use engine_gpu_2d::{
+        CollapsePhase2d, CosmeticFxBudget2d, CosmeticFxPool2d, DamageKind2d, DestructionArtCache2d,
+        DestructionBatch2d, EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D, FxEventContext2d,
+        FxJournalEvent2d, MaterialPreset2d, cosmetic_fx_golden_digest_2d,
+        generate_brick_wall_210_fixture,
+    };
+
+    assert_eq!(
+        cosmetic_fx_golden_digest_2d(),
+        EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D
+    );
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [16, 20, 30, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    let (wall_art, _) =
+        generate_brick_wall_210_fixture(5, [80.0, 76.0], CollapsePhase2d::Standing, false);
+    let mut art_cache = DestructionArtCache2d::new();
+    art_cache
+        .upload_or_bind_art(&mut renderer, &mut gpu, 5, &wall_art)
+        .unwrap();
+    let mut destruct_batch = DestructionBatch2d::new(128);
+    destruct_batch.set_enabled(true);
+
+    let floor_tex = renderer
+        .register_rgba8_texture(&mut gpu, "fx2d_floor", 2, 2, &make_solid([58, 66, 80, 255]))
+        .unwrap();
+    let puff_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "fx2d_puff",
+            2,
+            2,
+            &make_solid([255, 255, 255, 255]),
+        )
+        .unwrap();
+
+    let base_scene = || -> Vec<Sprite2d> {
+        let mut floor = Sprite2d::new(floor_tex, [0.0, 74.0], [160.0, 16.0]);
+        floor.layer = Layer2d::GROUND;
+        floor.blend = BlendMode::Opaque;
+        floor.stable_id = 1;
+        let mut wall_bg = Sprite2d::new(floor_tex, [48.0, 24.0], [64.0, 50.0]);
+        wall_bg.layer = Layer2d::GROUND;
+        wall_bg.tint = [0.68, 0.56, 0.52, 1.0];
+        wall_bg.stable_id = 2;
+        vec![floor, wall_bg]
+    };
+
+    let (baseline_tex, _) = renderer
+        .render_with_shapes(&mut gpu, &cam, &base_scene(), &[], None)
+        .unwrap();
+    let baseline_rgba = gpu.readback_rgba8(baseline_tex).unwrap();
+
+    // 1. Disabled default pool reserves 0 bytes, ignores events, and renders bit-identically to baseline.
+    let mut disabled_pool = CosmeticFxPool2d::default();
+    assert_eq!(disabled_pool.reserved_bytes(), 0);
+    let _ = disabled_pool.ingest(
+        &FxJournalEvent2d::Damage {
+            tick: 1,
+            structure: 5,
+            piece: 1,
+            kind: DamageKind2d::Explosive,
+            amount: 800.0,
+            position: [0.0, 0.8, 0.0],
+            direction: [0.0, 0.0, -1.0],
+            source: 1,
+        },
+        &FxEventContext2d::default(),
+    );
+    let mut off_quads = Vec::new();
+    let mut off_sprites = base_scene();
+    let mut off_shapes = Vec::new();
+    assert_eq!(disabled_pool.emit_art_quads(&mut off_quads), 0);
+    assert_eq!(
+        disabled_pool.emit_sprites(puff_tex, 100, true, &mut off_sprites),
+        0
+    );
+    assert_eq!(disabled_pool.emit_shapes(500, false, &mut off_shapes), 0);
+    let (off_tex, _) = renderer
+        .render_with_shapes(&mut gpu, &cam, &off_sprites, &off_shapes, None)
+        .unwrap();
+    assert_eq!(gpu.readback_rgba8(off_tex).unwrap(), baseline_rgba);
+
+    // 2. Enabled pools at [0, 0] and at +100 km ([+3,200,000 px, -3,200,000 px] at 32 px/m):
+    let far_offset_px = [3_200_000.0_f64, -3_200_000.0_f64];
+    let ingest_script = |pool: &mut CosmeticFxPool2d, off: [f64; 2]| {
+        let base_origin = [80.0 + off[0], 74.0 + off[1]];
+        pool.ingest(
+            &FxJournalEvent2d::Damage {
+                tick: 10,
+                structure: 5,
+                piece: 4,
+                kind: DamageKind2d::Explosive,
+                amount: 950.0,
+                position: [0.0, 0.9, 0.0],
+                direction: [0.0, 0.0, -1.0], // Studio/MCP Z-click
+                source: 77,
+            },
+            &FxEventContext2d {
+                origin_world_px: base_origin,
+                pixels_per_metre: 32.0,
+                material: MaterialPreset2d::Brick,
+                art_crop_src: Some([8, 8, 24, 12]),
+                anchor_local_m: None,
+            },
+        );
+        pool.ingest(
+            &FxJournalEvent2d::Damage {
+                tick: 11,
+                structure: 42,
+                piece: 2,
+                kind: DamageKind2d::Bullet,
+                amount: 35.0,
+                position: [-0.6, 1.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                source: 78,
+            },
+            &FxEventContext2d {
+                origin_world_px: base_origin,
+                pixels_per_metre: 32.0,
+                material: MaterialPreset2d::Metal,
+                art_crop_src: None,
+                anchor_local_m: None,
+            },
+        );
+        pool.ingest(
+            &FxJournalEvent2d::BondBroken {
+                tick: 12,
+                structure: 5,
+                bond: 9,
+            },
+            &FxEventContext2d {
+                origin_world_px: base_origin,
+                pixels_per_metre: 32.0,
+                material: MaterialPreset2d::Brick,
+                art_crop_src: Some([16, 4, 16, 8]),
+                anchor_local_m: Some([0.3, 1.1]),
+            },
+        );
+        pool.ingest(
+            &FxJournalEvent2d::Detached {
+                tick: 13,
+                structure: 42,
+                island: vec![3, 4, 5],
+            },
+            &FxEventContext2d {
+                origin_world_px: base_origin,
+                pixels_per_metre: 32.0,
+                material: MaterialPreset2d::Glass,
+                art_crop_src: None,
+                anchor_local_m: Some([-0.3, 1.2]),
+            },
+        );
+        for _ in 0..8 {
+            pool.step_tick();
+        }
+    };
+
+    let mut near_pool = CosmeticFxPool2d::new(CosmeticFxBudget2d::desktop_webgpu());
+    let mut far_pool = CosmeticFxPool2d::new(CosmeticFxBudget2d::desktop_webgpu());
+    ingest_script(&mut near_pool, [0.0, 0.0]);
+    ingest_script(&mut far_pool, far_offset_px);
+    assert_eq!(near_pool.state_digest_u64(), far_pool.state_digest_u64());
+    assert_eq!(near_pool.steady_state_reallocations(), 0);
+    assert_eq!(far_pool.steady_state_reallocations(), 0);
+
+    let mut render_fx = |pool: &CosmeticFxPool2d, render_origin: [f64; 2]| -> Vec<u8> {
+        let mut art_quads = Vec::new();
+        pool.emit_art_quads_relative(render_origin, &mut art_quads);
+        let _ = destruct_batch.prepare_art_quads(&art_cache, &art_quads);
+        let mut sprites = base_scene();
+        sprites.extend_from_slice(destruct_batch.sprites());
+        pool.emit_sprites_relative(render_origin, puff_tex, 1_000, true, &mut sprites);
+        let mut shapes = Vec::new();
+        pool.emit_shapes_relative(render_origin, 5_000, false, &mut shapes);
+        let (tex, _) = renderer
+            .render_with_shapes(&mut gpu, &cam, &sprites, &shapes, None)
+            .unwrap();
+        gpu.readback_rgba8(tex).unwrap()
+    };
+
+    let near_rgba = render_fx(&near_pool, [0.0, 0.0]);
+    let far_rgba = render_fx(&far_pool, far_offset_px);
+    let changed_px = near_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(baseline_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed_px >= 200,
+        "2D cosmetic FX must visibly render ArtQuad chips, dust/sparks, and SDF scorch/crack cues (changed_px={changed_px})"
+    );
+    assert_eq!(
+        near_rgba, far_rgba,
+        "+100 km (3,200,000 px) camera-relative 2D cosmetic FX frame must be bit-identical to origin"
+    );
+
+    // 3. Structure-scoped Reset removes structure 5 then structure 42, restoring baseline pixels bit-for-bit.
+    near_pool.ingest(
+        &FxJournalEvent2d::Reset {
+            tick: 30,
+            structure: 5,
+        },
+        &FxEventContext2d::default(),
+    );
+    let partial_reset_rgba = render_fx(&near_pool, [0.0, 0.0]);
+    assert_ne!(
+        partial_reset_rgba, baseline_rgba,
+        "resetting structure 5 must preserve structure 42 FX"
+    );
+    near_pool.ingest(
+        &FxJournalEvent2d::Reset {
+            tick: 31,
+            structure: 42,
+        },
+        &FxEventContext2d::default(),
+    );
+    assert_eq!(near_pool.live_counts(), [0, 0, 0, 0]);
+    let full_reset_rgba = render_fx(&near_pool, [0.0, 0.0]);
+    assert_eq!(
+        full_reset_rgba, baseline_rgba,
+        "resetting all structures must restore baseline pixels bit-for-bit"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] cosmetic_fx_2d_ok: backend={:?} changed_px={changed_px} digest=0x{:016x}",
+        gpu.capabilities().backend,
+        EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D,
+    );
+
+    art_cache.drop_all(&mut renderer, &mut gpu).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.compute_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}

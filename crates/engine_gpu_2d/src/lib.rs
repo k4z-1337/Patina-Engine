@@ -19,6 +19,7 @@ pub mod aseprite;
 pub mod atlas;
 pub mod camera;
 pub mod destruction2d;
+pub mod destruction_fx2d;
 pub mod distortion;
 pub mod lighting;
 pub mod mesh2d;
@@ -54,6 +55,11 @@ pub use atlas::{
     PackedAtlas2d, pack_sprite_atlas, slice_rgba8_grid,
 };
 pub use camera::{Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d};
+pub use destruction_fx2d::{
+    COSMETIC_FX_2D_TICK_SECONDS, CosmeticFxBudget2d, CosmeticFxPool2d, DamageKind2d,
+    EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_2D, FxEventContext2d, FxIngestReport2d, FxJournalEvent2d,
+    MAX_FX_CUES_2D, MAX_FX_SHARDS_2D, MaterialPreset2d, cosmetic_fx_golden_digest_2d,
+};
 pub use destruction2d::{
     Art, ArtError2d, ArtFallbackReason2d, ArtQuad, ArtQuadPickHit2d, CollapsePhase2d,
     DestructionArtCache2d, DestructionBatch2d, DestructionPrepareReport2d, DrawBody2d,

@@ -434,6 +434,16 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         if scene == "village_2d":
             if not (golden32 and "ptr_bits=32:sim_digest=0xdccd7abb058870b9" in golden32):
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm 2D sim digest, got {golden32!r}")
+        if scene == "destruction_2d":
+            if not (
+                debris
+                and debris.get("fx_disabled_zero_bytes") is True
+                and debris.get("fx_golden_exact") is True
+                and debris.get("fx_digest") == "717e45831da61ce8"
+            ):
+                raise RuntimeError(
+                    f"expected bit-exact 32-bit Wasm 2D cosmetic FX golden digest and zero-cost disabled pool, got {debris}"
+                )
 
         if backend == "webgpu":
             if caps["backend"] != "BrowserWebGpu":
