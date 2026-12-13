@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705), and a destructible placed beyond the side view's 1,000,000 px is judged once, where its transform places it, before Play (item 96, hub #2708), a body the 2D solver would refuse is judged once, in the world every host stands destructibles in, before Play (item 97, hub #2712), and a recipe alone whose cooked structure its check refuses is reported before Play (item 98, hub #2719).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705), and a destructible placed beyond the side view's 1,000,000 px is judged once, where its transform places it, before Play (item 96, hub #2708), a body the 2D solver would refuse is judged once, in the world every host stands destructibles in, before Play (item 97, hub #2712), a recipe alone whose cooked structure its check refuses is reported before Play (item 98, hub #2719), and Studio offers a map's crash-recovery copy only while recovering it would be accepted (item 99, hub #2722).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -2583,7 +2583,117 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **From item 93:** torn reads under the limit, and write by path.
       - **From item 92:**
         - ordinary map open and load unbounded, and Studio saving and autosaving at any size;
-        - Recover Crash Autosave offered for a copy that will be refused;
+        - Recover Crash Autosave offered for a copy that will be refused (taken in item 99);
+        - no MCP map recovery verb.
+      - **From item 91:**
+        - the open-time FIFO race and its `libc` dependency decision;
+        - no device/inode check off Unix.
+      - **Still named:**
+        - the aggregate export limits;
+        - browser Studio not reporting destructibles;
+        - export's `component_files` wording differing from Play's and validation's;
+        - the `destruction` tool's warning for an uncooked destructible;
+        - the over-limit script held-copy difference;
+        - the registry difference;
+        - the non-UTF-8 wording;
+        - held-copy differences;
+        - held drafts unsaved;
+        - number spelling;
+        - the general `UnknownField` decision;
+        - no Studio dry-run UI;
+        - MCP loop preview and no held draft over MCP;
+        - decoding bounded only by the file limit.
+
+99. **Studio offers a map's recovery copy only while recovering it would be accepted (hub #2722, queue item 3).**
+    - **Reproduced at `78b31d4`,** with a probe on real files: the sample map was saved, its copy written beside it, then Studio's real recovery was run.
+      - **The offering:** the File menu's Recover Crash Autosave, the status bar's "Recovery copy available" and the start screen's "↺ Recovery copy available" all asked `StudioState::has_autosave_recovery`. That was `Path::exists` on `<scene>.autosave.json`, which follows links and checks nothing else.
+      - **The recovery:** `read_recovery` reads with item 92's `read_map_recovery`, then parses with `SceneDocument::from_json`. A refusal sets Studio's banner and log line, and nothing changes.
+      - **Offered, then refused:** each of these was offered, and recovering it said, in the banner and log ("Failed to recover `…`: …"):
+        - over 32 MiB (a valid scene padded): "I/O error: it is larger than 33554432 bytes";
+        - a folder, a symlink to a valid scene, a FIFO: "I/O error: it is not a regular file";
+        - not UTF-8: "I/O error: stream did not contain valid UTF-8";
+        - not a scene (`broken JSON`): "JSON error: expected value at line 1 column 1";
+        - unreadable (mode 000): "I/O error: Permission denied (os error 13)".
+      - **Already not offered, and refused:** no copy, and a dangling symlink (`exists` is false).
+      - **Offered and recovered:** a valid copy, and one of exactly 32 MiB.
+      - **Not knowable when offering:** a copy swapped or grown after it was judged ("it changed while it was being read", item 92) is still refused only by recovering.
+      - **Reporting of a refused copy (hub #2723's question):**
+        - **What existed:** Studio's banner and log line, only after recovering was tried. The message ("Failed to recover `…`: …") was built in Studio (`read_recovery`); its reasons came from shared code (`read_regular_text`'s words, and `SceneDocument::from_json`'s).
+        - **Before a click:** nothing said a copy could not be recovered.
+      - **MCP:** it exposed nothing for this state, so there was no parity to keep. It has no map recovery, and `project_files` does not list `.autosave.json` copies (it uses the shared project scan, as Studio's Files panel does).
+    - **Fix:**
+      - **One judgement:** new `engine_scene::document::load_map_recovery` is what recovering ran, moved into shared code: `read_map_recovery`, then `SceneDocument::from_json`, with the same errors. Studio's `read_recovery` now calls it.
+      - **The offer, shared:** new `engine_scene::document::map_recovery_offer` returns `None` when there is no copy, `Ok` when `load_map_recovery` accepts it, or else that refusal.
+      - **Studio:** new `StudioState::autosave_recovery` gives that offer, with a refusal in recovering's own words ("Failed to recover `…`: …", from the same `recovery_refusal`). `has_autosave_recovery` now means "there is one and it is `Ok`", so the status note and the start screen show only a copy that recovers.
+      - **Judged once per copy:** the result is kept with what was on disk (the path, the entry's own type, length and time, and on Unix the device and inode), and judged again whenever that changes. Each frame costs one `symlink_metadata`, as `exists` did.
+      - **A refused copy is not lost (new reporting, both hosts):**
+        - Studio's File menu shows Recover Crash Autosave disabled, with the refusal as its hover text.
+        - MCP's `session_info` (read permission) now has `recovery`: `null` when there is no copy, `{copy, offered: true}`, or `{copy, offered: false, reason}`. The reason is the same refusal, word for word (Studio's text is "Failed to recover `<copy>`: " followed by it).
+        - The copy stays on disk untouched; judging never writes or removes anything.
+        - There is no MCP recovery verb.
+    - **Unchanged:**
+      - The bounded read, its limit and its refusals.
+      - Every refusal's wording.
+      - Recovering a good copy, through the Save, Discard and Cancel prompt as before.
+      - Recovering when asked anyway (for example after the copy changed) is still refused with the banner.
+      - Map open and load, saves and autosaves.
+      - Draft recovery (prefabs, scripts, loop points).
+    - **Named changes:**
+      - **Refused copies are not offered:** the status note and the start screen's entry no longer show for them, and the File menu's entry is disabled with the reason.
+      - **A dangling symlink:** it now shows that disabled entry ("it is not a regular file"), where nothing showed before.
+      - **`session_info`:** it gains `recovery`, judged afresh on each call (up to a 32 MiB read and parse when a copy exists). Its description now reads "Inspect session scope, permission, revision and the map's recovery copy.", kept short for the `tools/list` budget. No other key changes.
+      - **Judging cost:** offering now reads and parses the copy once each time the copy changes, on Studio's UI thread. That is at most 32 MiB; a larger copy is refused from its size without being read. It includes after each of Studio's own 60-second autosaves while the map is dirty, and each autosave already serialises and writes the same bytes on that thread.
+      - **A copy rewritten in place:** if the length, time and file all stay the same, it is not judged again. Studio's own autosave writes a new file. Recovering always reads again, so the worst case is today's banner.
+    - **Tests:**
+      - **`engine_editor` `autosave_recovery` (2, new):**
+        - **`a_map_recovery_copy_recovery_would_refuse_is_not_offered`:** the cases are over the limit, a folder, a symlink, a FIFO, not UTF-8, not a scene, and unreadable (skipped where the user can read anything).
+          - Each case is not offered and gives its reason, the same when asked again.
+          - Judging leaves the copy's type, length, time and link target unchanged.
+          - Recovering it anyway gives exactly that reason in the banner, and the working document and its history stay.
+          - The map and the copy stay byte for byte; a folder and a FIFO are compared by type, length and time.
+        - **`a_map_recovery_copy_is_offered_while_it_would_recover`:**
+          - A good copy is offered.
+          - Made bad, it is not offered, and gives the parse error.
+          - Made good again, it is offered and recovers exactly as before.
+          - No copy gives `None`.
+          - A copy of exactly 32 MiB is offered and recovers.
+      - **`engine_editor` `map_recovery_offer` (1, new):** real Studio frames, read through AccessKit and the painted text.
+        - No copy shows neither the note nor the File menu entry.
+        - A good copy shows both, with the entry enabled.
+        - A copy that is not a scene, or a folder, shows no note and a disabled entry. Clicking it does nothing (no prompt, no banner, the document unchanged), and the copy stays.
+        - When the copy is good again, clicking the entry recovers it.
+      - **`engine_mcp` `map_recovery_offer` (1, new): Studio and MCP on one project.**
+        - **Studio and MCP agree:**
+          - no copy is `null` and `None`;
+          - a good copy and one of exactly 32 MiB are offered;
+          - each refused case (over the limit, a folder, a symlink, a FIFO, not UTF-8, not a scene, unreadable) is `offered: false`, with its reason.
+        - **Studio's text is "Failed to recover `<copy>`: " followed by MCP's reason**, word for word.
+        - **Asking leaves the copy's type, length, time and link target, and its bytes, unchanged.**
+      - **Failed on the old code:**
+        - with `78b31d4`'s rule put back (offered whenever the copy exists), all three new `engine_editor` tests fail;
+        - with `78b31d4`'s `session_info`, the MCP test fails (no `recovery`).
+      - **Mutations:**
+        - Judging once and never again (ignoring what is on disk) fails the neighbours test and the frame test.
+        - Judging with the read alone, without the parse, fails both `autosave_recovery` tests ("not a scene") and the frame test. The same in the shared `map_recovery_offer` fails the MCP test at "not a scene".
+      - **Existing tests pass:**
+        - item 92's refusal test and the four good-path map recovery tests;
+        - `studio_t13_t25_ldtk`'s autosave;
+        - the rename tests, including `rename_recovery_references` over MCP;
+        - `engine_scene` `document::disk_tests`;
+        - the rest of `engine_editor`.
+      - **Docs:** `docs/design/studio-map-editor.md` and ADR 0012 (`session_info`) describe the offer. There is no `docs_search` change, because no registered type changed.
+    - **Run:** `cargo fmt --all --check`; `cargo test` for `engine_script` (53), `engine_scene` (27, `project-files` 39, all features 49), `engine_mcp`, `engine_editor` (166), `engine_sprite` (`scene` 23, `destruction` 31), `engine` `area_streaming` (5) and `destruction2d` (6), `engine_playtest` (4); clippy `-D warnings` on those, and for `wasm32-unknown-unknown` `engine_scene`, `engine_script`, `engine_editor` and the authored scene example; `cargo check --workspace --all-targets`; the browser gates, 10 on WebGPU and 10 on WebGL2, each asserting the backend wgpu selected. In that full run `engine_mcp` had 4 failures, all the `tools/list` 32 KiB budget (32,842 bytes): `session_info`'s first, longer description. It was shortened, then `engine_mcp` was run again alone (227 passed) with its clippy (`--all-targets`, clean); every other step was green in the full run. Map recovery is native-only Studio tooling (wasm Studio writes no copies), so these tests ran on 64-bit native Linux; device and inode are the platform's `u64`, and no integer is narrowed.
+    - **Remains:**
+      - **Newly named:**
+        - **A copy changed after it was judged:** it is refused only when it is recovered, with the banner.
+        - **No MCP recovery verb:** agents see the offer and the reason but cannot recover; that verb was not taken here.
+      - **Run time and saves:** the blast impulse, falling sections spawning and settling (and `section_def`'s range and mass), restoring a save's sections, and a save's "no such body".
+      - **Bodies after destructibles:** authored bodies spawn after destructibles, and are the dynamics plugin's issue.
+      - **Play's log:** Play logs every error finding for a destructible, while validation, export and the tool lead with the first.
+      - **Other scales:** a game standing scene destructibles at its own pixels per metre is judged at that scale only at run time.
+      - **From item 93:** torn reads under the limit, and write by path.
+      - **From item 92:**
+        - ordinary map open and load unbounded, and Studio saving and autosaving at any size;
         - no MCP map recovery verb.
       - **From item 91:**
         - the open-time FIFO race and its `libc` dependency decision;
@@ -2608,7 +2718,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-98).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-99).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
