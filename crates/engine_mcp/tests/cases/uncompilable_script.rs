@@ -3342,6 +3342,288 @@ fn a_project_opened_second_starts_with_no_files_filter() {
     );
 }
 
+/// Confirms the pending Files dialog as its Rename, Move or Move to Trash button does: the
+/// operation on the dialog's path, closing the dialog when it succeeds. `None` when no dialog is
+/// pending (nothing to confirm).
+fn confirm_pending(s: &mut StudioState) -> Option<Result<String, String>> {
+    use engine_scene::project_files::PendingFileDialog;
+    let done = match s.files.pending_file_dialog.clone()? {
+        PendingFileDialog::Rename { old_rel, new_name } => {
+            s.rename_project_file(&old_rel, &new_name)
+        }
+        PendingFileDialog::Move {
+            old_rel,
+            target_dir,
+        } => s.move_project_file(&old_rel, &target_dir),
+        PendingFileDialog::ConfirmTrash { rel_path, .. } => {
+            s.trash_project_file(&rel_path).map(|()| rel_path)
+        }
+    }
+    .map_err(|e| e.to_string());
+    if done.is_ok() {
+        s.files.pending_file_dialog = None;
+    }
+    Some(done)
+}
+
+/// What a confirmed (or refused) Files dialog can change: the dialog, entries, folders, tabs,
+/// scene, problems, banner, the last log line and the file undo stack.
+fn file_dialog_state(s: &StudioState) -> String {
+    let f = &s.files;
+    format!(
+        "{:#?}",
+        (
+            (&f.pending_file_dialog, &f.file_undo_stack),
+            (&f.entries, &f.folders, &f.open_tabs, f.active_tab),
+            (&s.scene_path, s.doc.entities.len(), studio_problems(s)),
+            (&s.last_error_banner, s.console.last().map(|e| &e.text)),
+        )
+    )
+}
+
+/// Opening a different project leaves no Files dialog pending, exactly as a fresh session
+/// opening it does. Studio used to keep a Rename, Move or Move to Trash dialog opened in the
+/// previous project, so it still showed after the open, and confirming it renamed, moved or
+/// trashed the new project's file at the previous project's path (a rename or move re-pointing
+/// the new map's references; each recording an undo step) where a fresh session has nothing to
+/// confirm; for a path the new project lacks, confirming refused with a banner. Now, for each
+/// dialog and both kinds of second project, the open ends as a fresh open's, no dialog is
+/// pending, nothing can be confirmed, and none of the new project's files change; MCP's
+/// `project_files` lists the new project's guide present, and its problems equal Studio's, for
+/// the sample-assets project. The result does not depend on reading the previous project
+/// (unreadable for that open), and none of its bytes change.
+/// The neighbours keep their results: a dialog confirmed within one project acts on that
+/// project; an open refused for unsaved edits, or one that fails to load a map, keeps the
+/// dialog with the project it was opened in; reopening the current project keeps its dialog;
+/// opening a scene of another project ends as a fresh session opening it, with no dialog. Unix
+/// only: the unreadable previous project.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_second_keeps_no_pending_files_dialog() {
+    use super::meadowbrook::meadowbrook_copy;
+    use super::rename_prefab_references::HELD;
+    use engine_scene::project_files::PendingFileDialog;
+    use std::os::unix::fs::PermissionsExt;
+    let dialog = |s: &StudioState, kind: &str, path: &str| match kind {
+        "rename" => PendingFileDialog::Rename {
+            old_rel: path.to_owned(),
+            new_name: "renamed".to_owned(),
+        },
+        "move" => PendingFileDialog::Move {
+            old_rel: path.to_owned(),
+            target_dir: "behaviors/north".to_owned(),
+        },
+        _ => PendingFileDialog::ConfirmTrash {
+            rel_path: path.to_owned(),
+            dependents: s.dependents_of_project_file(path),
+        },
+    };
+    let second = |kind: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        if kind == "its own" {
+            std::fs::write(
+                b.join("patina.project.json"),
+                json!({"name": "Own", "include_sample_assets": false}).to_string(),
+            )
+            .unwrap();
+        }
+        (q, b)
+    };
+
+    // GUIDE is at the same path in both projects; HELD only in the first.
+    for (kind, path) in [
+        ("rename", GUIDE),
+        ("move", GUIDE),
+        ("trash", GUIDE),
+        ("rename", HELD),
+        ("trash", HELD),
+    ] {
+        for second_kind in ["sample assets", "its own"] {
+            let case = format!("a {kind} dialog on {path}, then a project of {second_kind}");
+            let (_qa, a) = with_prefabs();
+            let (_qb, b) = second(second_kind);
+            let mut f = StudioState::new_with_sample();
+            let expected = after_open(&mut f, &b).unwrap();
+            let mut s = StudioState::new_with_sample();
+            after_open(&mut s, &a).unwrap();
+            let d = dialog(&s, kind, path);
+            s.files.pending_file_dialog = Some(d);
+            let a_files = files(&a);
+            struct Readable<'a>(&'a Path);
+            impl Drop for Readable<'_> {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            let guard = Readable(&a);
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::read_dir(&a).is_err();
+            let end = after_open(&mut s, &b);
+            drop(guard);
+            eprintln!("{case}: the first project unreadable for the second open: {unreadable}");
+            assert_eq!(end.unwrap(), expected, "{case}: as a fresh open");
+            assert_eq!(
+                s.files.pending_file_dialog, None,
+                "{case}: no dialog pending"
+            );
+            assert_eq!(
+                file_dialog_state(&s),
+                file_dialog_state(&f),
+                "{case}: after the open"
+            );
+            // Confirming, as the dialog's button does, has nothing to act on, as in a fresh session.
+            let b_files = files(&b);
+            let confirmed = confirm_pending(&mut s);
+            eprintln!("{case}: confirmed: {confirmed:?}");
+            assert_eq!(
+                confirmed,
+                confirm_pending(&mut f),
+                "{case}: nothing to confirm"
+            );
+            assert_eq!(
+                files(&b),
+                b_files,
+                "{case}: no file of the new project changed"
+            );
+            assert_eq!(
+                file_dialog_state(&s),
+                file_dialog_state(&f),
+                "{case}: after confirming"
+            );
+            assert_eq!(
+                files(&a),
+                a_files,
+                "{case}: nothing of the first project changed"
+            );
+            if second_kind == "sample assets" {
+                let mut c = open(&b, false);
+                assert_eq!(
+                    mcp_listed(&mut c, GUIDE),
+                    Some(false),
+                    "{case}: the guide is there"
+                );
+                assert_eq!(
+                    studio_listed(&s, GUIDE),
+                    Some(false),
+                    "{case}: in Studio too"
+                );
+                assert_eq!(
+                    mcp_listed(&mut c, HELD),
+                    None,
+                    "{case}: MCP lists no held kit"
+                );
+                assert_eq!(
+                    studio_problems(&s),
+                    mcp_problems(&mut c),
+                    "{case}: as MCP's"
+                );
+            }
+        }
+    }
+
+    // The neighbours keep their results.
+    // A dialog confirmed within one project acts on that project's file.
+    for (kind, to) in [
+        ("rename", "behaviors/renamed.pscript"),
+        ("move", "behaviors/north/guide.pscript"),
+        ("trash", GUIDE),
+    ] {
+        let (_qa, a) = with_prefabs();
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        let d = dialog(&s, kind, GUIDE);
+        s.files.pending_file_dialog = Some(d);
+        assert_eq!(
+            confirm_pending(&mut s),
+            Some(Ok(to.to_owned())),
+            "{kind} within one project"
+        );
+        assert_eq!(
+            s.files.pending_file_dialog, None,
+            "{kind} within one project"
+        );
+        assert!(!a.join(GUIDE).exists(), "{kind} within one project");
+        assert_eq!(
+            s.files.file_undo_stack.len(),
+            1,
+            "{kind} within one project"
+        );
+    }
+    // An open refused for unsaved edits keeps the dialog, with the project it was opened in.
+    let (_qa, a) = with_prefabs();
+    let (_qb, b) = second("sample assets");
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    let d = dialog(&s, "rename", GUIDE);
+    s.files.pending_file_dialog = Some(d.clone());
+    s.set_entity_property(
+        SceneEntityId(2),
+        "engine.name",
+        "value",
+        json!("Edited"),
+        None,
+    )
+    .unwrap();
+    let b_files = files(&b);
+    assert!(
+        s.open_project_directory(&b).is_err(),
+        "refused for unsaved edits"
+    );
+    assert_eq!(
+        s.files.pending_file_dialog,
+        Some(d.clone()),
+        "refused for unsaved edits"
+    );
+    assert_eq!(
+        s.files.project_root.as_deref(),
+        Some(a.as_path()),
+        "still the first"
+    );
+    assert_eq!(files(&b), b_files, "refused for unsaved edits");
+    s.undo().unwrap();
+    assert!(!s.has_any_unsaved_changes(), "the edit undone");
+    // An open that fails to load a map keeps it too.
+    let empty = tempfile::tempdir().unwrap();
+    let failed = s
+        .open_project_directory(empty.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !failed.contains("Save or discard"),
+        "a load failure, not the refusal: {failed}"
+    );
+    assert_eq!(
+        s.files.pending_file_dialog,
+        Some(d.clone()),
+        "no map to open"
+    );
+    // Reopening the current project keeps its dialog.
+    let d = dialog(&s, "rename", GUIDE);
+    s.files.pending_file_dialog = Some(d.clone());
+    s.open_project_directory(&a).unwrap();
+    assert_eq!(
+        s.files.pending_file_dialog,
+        Some(d),
+        "reopening the current project"
+    );
+    // Opening a scene of another project ends as a fresh session opening it, with no dialog.
+    s.open_scene_from(&b.join(MAIN)).unwrap();
+    let mut f = StudioState::new_with_sample();
+    f.open_scene_from(&b.join(MAIN)).unwrap();
+    assert_eq!(
+        s.files.pending_file_dialog, None,
+        "a scene of another project"
+    );
+    assert_eq!(
+        file_dialog_state(&s),
+        file_dialog_state(&f),
+        "a scene of another project"
+    );
+    assert_eq!(confirm_pending(&mut s), None, "a scene of another project");
+}
+
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
 /// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
 /// script, selection and every held script (text and dirty state) unchanged, and the split left
