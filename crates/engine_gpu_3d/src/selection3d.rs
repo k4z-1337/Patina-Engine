@@ -420,7 +420,7 @@ pub fn encode_debris_id_rgba8_with_selection(
 /// (`None` for empty background / sky `[0, 0, 0, 0]`).
 #[must_use]
 pub fn decode_object_id_rgba8(px: [u8; 4]) -> Option<GpuObjectPick3d> {
-    if px[0] == 0 || px[3] < 64 {
+    if px[0] == 0 || px[0] == 255 || (65..128).contains(&px[0]) || px[3] < 64 {
         return None;
     }
     if px[0] < 128 {

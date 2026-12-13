@@ -362,7 +362,25 @@ impl SkyAtmosphere3d {
     pub fn sample_cpu_radiance(&self, ray_dir: Vec3) -> Vec3 {
         let s = self.sanitized();
         let ray = if ray_dir.is_finite() {
-            ray_dir.normalize_or(Vec3::Y)
+            let max_abs = ray_dir.abs().max_element();
+            if max_abs > 0.0 {
+                let s = 1.0 / f64::from(max_abs);
+                let d = glam::DVec3::new(
+                    f64::from(ray_dir.x) * s,
+                    f64::from(ray_dir.y) * s,
+                    f64::from(ray_dir.z) * s,
+                );
+                let len = d.length();
+                if len > 0.0 {
+                    let u = d / len;
+                    #[allow(clippy::cast_possible_truncation)]
+                    Vec3::new(u.x as f32, u.y as f32, u.z as f32)
+                } else {
+                    Vec3::Y
+                }
+            } else {
+                Vec3::Y
+            }
         } else {
             Vec3::Y
         };

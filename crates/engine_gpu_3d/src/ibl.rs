@@ -757,17 +757,30 @@ impl ShIrradianceL2 {
     #[must_use]
     pub fn evaluate(&self, normal: Vec3) -> Vec3 {
         let n = normalize_vec3_f64_or_ibl(normal, Vec3::Y);
-        let c = |i: usize| Vec3::new(self.coeffs[i][0], self.coeffs[i][1], self.coeffs[i][2]);
+        let nd = glam::DVec3::new(f64::from(n.x), f64::from(n.y), f64::from(n.z));
+        let fin = |v: f32| -> f64 { if v.is_finite() { f64::from(v) } else { 0.0 } };
+        let c = |i: usize| {
+            glam::DVec3::new(
+                fin(self.coeffs[i][0]),
+                fin(self.coeffs[i][1]),
+                fin(self.coeffs[i][2]),
+            )
+        };
         let res = c(0)
-            + c(1) * n.y
-            + c(2) * n.z
-            + c(3) * n.x
-            + c(4) * (n.x * n.y)
-            + c(5) * (n.y * n.z)
-            + c(6) * (3.0 * n.z * n.z - 1.0)
-            + c(7) * (n.x * n.z)
-            + c(8) * (n.x * n.x - n.y * n.y);
-        res.max(Vec3::ZERO)
+            + c(1) * nd.y
+            + c(2) * nd.z
+            + c(3) * nd.x
+            + c(4) * (nd.x * nd.y)
+            + c(5) * (nd.y * nd.z)
+            + c(6) * (3.0 * nd.z * nd.z - 1.0)
+            + c(7) * (nd.x * nd.z)
+            + c(8) * (nd.x * nd.x - nd.y * nd.y);
+        #[allow(clippy::cast_possible_truncation)]
+        Vec3::new(
+            res.x.clamp(0.0, f64::from(f32::MAX)) as f32,
+            res.y.clamp(0.0, f64::from(f32::MAX)) as f32,
+            res.z.clamp(0.0, f64::from(f32::MAX)) as f32,
+        )
     }
 }
 
@@ -982,7 +995,24 @@ impl PrefilteredEnvMap3d {
                     let r_dir = oct_decode_dir([u, v]);
 
                     let rad = if mip == 0 {
-                        radiance(r_dir).max(Vec3::ZERO)
+                        let raw_s = radiance(r_dir);
+                        Vec3::new(
+                            if raw_s.x.is_finite() {
+                                raw_s.x.max(0.0)
+                            } else {
+                                0.0
+                            },
+                            if raw_s.y.is_finite() {
+                                raw_s.y.max(0.0)
+                            } else {
+                                0.0
+                            },
+                            if raw_s.z.is_finite() {
+                                raw_s.z.max(0.0)
+                            } else {
+                                0.0
+                            },
+                        )
                     } else {
                         let mut acc = Vec3::ZERO;
                         let mut total_weight = 0.0f32;

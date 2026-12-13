@@ -166,16 +166,22 @@ impl BillboardBatch3d {
         max_quads: usize,
     ) -> (Vec<BillboardVertex3d>, Vec<BillboardVertex3d>) {
         let (cam_right, cam_up, cam_fwd) = camera.basis_vectors();
-        let mut alpha_order: Vec<(usize, f32)> = Vec::new();
+        let mut alpha_order: Vec<(usize, f64)> = Vec::new();
         let mut additive_indices: Vec<usize> = Vec::new();
+        let cam_fwd_d = glam::DVec3::new(
+            f64::from(cam_fwd.x),
+            f64::from(cam_fwd.y),
+            f64::from(cam_fwd.z),
+        );
+        let cam_pos_sort_d = glam::DVec3::from_array(camera.position_world);
         for (i, bb) in self.quads.iter().enumerate() {
             if !bb.position_world.iter().all(|c| c.is_finite()) {
                 continue;
             }
             match bb.blend {
                 BillboardBlend3d::Alpha => {
-                    let rel = camera.relative_position(bb.position_world);
-                    let planar_depth = rel.dot(cam_fwd);
+                    let rel_d = glam::DVec3::from_array(bb.position_world) - cam_pos_sort_d;
+                    let planar_depth = rel_d.dot(cam_fwd_d);
                     alpha_order.push((
                         i,
                         if planar_depth.is_finite() {
@@ -224,9 +230,19 @@ impl BillboardBatch3d {
             let (base_r, base_u) = match bb.orientation {
                 BillboardOrientation3d::Spherical => (cam_right, cam_up),
                 BillboardOrientation3d::CylindricalY => {
-                    let to_cam_xz = Vec3::new(-center.x, 0.0, -center.z);
-                    let fwd_xz = if to_cam_xz.length_squared() > 1e-6 {
-                        to_cam_xz.normalize()
+                    let dx = camera.position_world[0] - bb.position_world[0];
+                    let dz = camera.position_world[2] - bb.position_world[2];
+                    let max_xz = dx.abs().max(dz.abs());
+                    let fwd_xz = if max_xz.is_finite() && max_xz > 1e-12 {
+                        let sx = dx / max_xz;
+                        let sz = dz / max_xz;
+                        let len = sx.hypot(sz);
+                        if len.is_finite() && len > 0.0 {
+                            #[allow(clippy::cast_possible_truncation)]
+                            Vec3::new((sx / len) as f32, 0.0, (sz / len) as f32)
+                        } else {
+                            Vec3::new(-cam_fwd.x, 0.0, -cam_fwd.z).normalize_or(Vec3::Z)
+                        }
                     } else {
                         Vec3::new(-cam_fwd.x, 0.0, -cam_fwd.z).normalize_or(Vec3::Z)
                     };
@@ -323,17 +339,36 @@ impl BillboardBatch3d {
             let seg_total = valid_points.len() - 1;
             #[allow(clippy::cast_precision_loss)]
             let inv_segs = 1.0 / (seg_total.max(1) as f64);
+            let norm_dvec3_or = |d: glam::DVec3, fallback: Vec3| -> Vec3 {
+                let max_abs = d.abs().max_element();
+                if !max_abs.is_finite() || max_abs <= 1e-9 {
+                    return fallback;
+                }
+                let scaled = d / max_abs;
+                let len = scaled.length();
+                if !len.is_finite() || len <= 0.0 {
+                    return fallback;
+                }
+                let u = scaled / len;
+                #[allow(clippy::cast_possible_truncation)]
+                Vec3::new(u.x as f32, u.y as f32, u.z as f32)
+            };
+            let cam_pos_d = glam::DVec3::from_array(camera.position_world);
             let mut side_offsets = Vec::with_capacity(rel_pts.len());
             for i in 0..rel_pts.len() {
-                let tangent = if i == 0 {
-                    rel_pts[1] - rel_pts[0]
+                let tangent_d = if i == 0 {
+                    glam::DVec3::from_array(valid_points[1].position_world)
+                        - glam::DVec3::from_array(valid_points[0].position_world)
                 } else if i + 1 == rel_pts.len() {
-                    rel_pts[i] - rel_pts[i - 1]
+                    glam::DVec3::from_array(valid_points[i].position_world)
+                        - glam::DVec3::from_array(valid_points[i - 1].position_world)
                 } else {
-                    rel_pts[i + 1] - rel_pts[i - 1]
+                    glam::DVec3::from_array(valid_points[i + 1].position_world)
+                        - glam::DVec3::from_array(valid_points[i - 1].position_world)
                 };
-                let t_dir = tangent.normalize_or(cam_right);
-                let to_cam = (-rel_pts[i]).normalize_or(-cam_fwd);
+                let t_dir = norm_dvec3_or(tangent_d, cam_right);
+                let to_cam_d = cam_pos_d - glam::DVec3::from_array(valid_points[i].position_world);
+                let to_cam = norm_dvec3_or(to_cam_d, -cam_fwd);
                 let side = t_dir
                     .cross(to_cam)
                     .try_normalize()

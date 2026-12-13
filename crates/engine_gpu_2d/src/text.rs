@@ -228,7 +228,7 @@ impl PixelFont2d {
     /// Wraps `text` deterministically into visual lines honoring explicit `\n` and `max_width_px`.
     #[must_use]
     pub fn wrap_lines(text: &str, style: &TextStyle2d) -> Vec<String> {
-        let scale = style.scale.max(1);
+        let scale = style.scale.clamp(1, 256);
         let adv_x = f32::from(u16::try_from(FONT_ADVANCE_X.saturating_mul(scale)).unwrap_or(6));
         let max_chars = style.max_width_px.filter(|mw| mw.is_finite()).map(|mw| {
             let ratio = (mw.max(adv_x) / adv_x).floor();
@@ -298,15 +298,17 @@ impl PixelFont2d {
     #[must_use]
     pub fn measure_text(text: &str, style: &TextStyle2d) -> [f32; 2] {
         let lines = Self::wrap_lines(text, style);
-        let scale = style.scale.max(1);
+        let scale = style.scale.clamp(1, 256);
         let adv_x = f32::from(u16::try_from(FONT_ADVANCE_X.saturating_mul(scale)).unwrap_or(6));
         let extra_spacing = if style.extra_line_spacing_px.is_finite() {
-            style.extra_line_spacing_px
+            style.extra_line_spacing_px.clamp(-1.0e6, 1.0e6)
         } else {
             0.0
         };
-        let line_h = f32::from(u16::try_from(FONT_LINE_HEIGHT.saturating_mul(scale)).unwrap_or(9))
-            + extra_spacing;
+        let line_h =
+            (f32::from(u16::try_from(FONT_LINE_HEIGHT.saturating_mul(scale)).unwrap_or(9))
+                + extra_spacing)
+                .max(0.0);
         let max_cols = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
         let w = f32::from(u16::try_from(max_cols).unwrap_or(u16::MAX)) * adv_x;
         let h = f32::from(u16::try_from(lines.len()).unwrap_or(u16::MAX)) * line_h;
@@ -325,23 +327,49 @@ impl PixelFont2d {
         out: &mut Vec<Sprite2d>,
     ) -> u32 {
         let lines = Self::wrap_lines(text, style);
-        let scale = style.scale.max(1);
+        let scale = style.scale.clamp(1, 256);
         let cell_w = f32::from(u16::try_from(FONT_CELL_W.saturating_mul(scale)).unwrap_or(8));
         let cell_h = f32::from(u16::try_from(FONT_CELL_H.saturating_mul(scale)).unwrap_or(8));
         let adv_x = f32::from(u16::try_from(FONT_ADVANCE_X.saturating_mul(scale)).unwrap_or(6));
         let extra_spacing = if style.extra_line_spacing_px.is_finite() {
-            style.extra_line_spacing_px
+            style.extra_line_spacing_px.clamp(-1.0e6, 1.0e6)
         } else {
             0.0
         };
-        let line_h = f32::from(u16::try_from(FONT_LINE_HEIGHT.saturating_mul(scale)).unwrap_or(9))
-            + extra_spacing;
+        let line_h =
+            (f32::from(u16::try_from(FONT_LINE_HEIGHT.saturating_mul(scale)).unwrap_or(9))
+                + extra_spacing)
+                .max(0.0);
         let inv_cols = 1.0 / f32::from(u16::try_from(FONT_ATLAS_COLS).unwrap_or(16));
         let inv_rows = 1.0 / f32::from(u16::try_from(FONT_ATLAS_ROWS).unwrap_or(6));
         let align_box_w = style
             .max_width_px
             .filter(|mw| mw.is_finite())
-            .unwrap_or(0.0);
+            .map_or(0.0, |mw| mw.max(0.0));
+        let clean_color = style.color.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        });
+        let clean_shadow = style.drop_shadow.map(|(sh_off, sh_col)| {
+            let off = sh_off.map(|o| {
+                if o.is_finite() {
+                    o.clamp(-1.0e6, 1.0e6)
+                } else {
+                    0.0
+                }
+            });
+            let col = sh_col.map(|c| {
+                if c.is_finite() {
+                    c.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            });
+            (off, col)
+        });
         let base_x = if pos_px[0].is_finite() {
             pos_px[0]
         } else {
@@ -383,7 +411,7 @@ impl PixelFont2d {
                 let uv_rect = [u0, v0, u0 + inv_cols, v0 + inv_rows];
                 let x = start_x + f32::from(u16::try_from(col_i).unwrap_or(u16::MAX)) * adv_x;
 
-                if let Some((sh_off, sh_col)) = style.drop_shadow {
+                if let Some((sh_off, sh_col)) = clean_shadow {
                     let mut sh = Sprite2d::new(
                         self.texture,
                         [x + sh_off[0], y + sh_off[1]],
@@ -401,7 +429,7 @@ impl PixelFont2d {
 
                 let mut sp = Sprite2d::new(self.texture, [x, y], [cell_w, cell_h]);
                 sp.uv_rect = uv_rect;
-                sp.tint = style.color;
+                sp.tint = clean_color;
                 sp.layer = style.layer;
                 sp.blend = BlendMode::AlphaBlend;
                 sp.sort_y = y + cell_h;

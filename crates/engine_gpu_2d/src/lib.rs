@@ -247,12 +247,16 @@ pub use sdf_font::{
     pack_gpu_sdf_glyph,
 };
 pub use shadow2d::{
-    CasterShadow2d, IndexedShadowCaster2d, MAX_CONTACT_ELLIPSE_DIM_2D, MAX_SHADOW_DENSITY_2D,
-    MAX_SHADOW_QUADS_2D, MAX_SHADOW_ZOOM_2D, OpaqueBounds2d, SHADOW_CONTACT_2D_WGSL,
-    SHADOW_MASK_BINDING_ARRAY_2D_WGSL, SHADOW_MASK_BOUNDED_2D_WGSL, SHADOW_MASK_INDEXED_2D_WGSL,
-    SHADOW_RESOLVE_2D_WGSL, ShadowCaster2d, ShadowQuad2d, ShadowSettings2d, ShadowSource2d,
-    SpriteShadowCaster2d, build_caster_shadow_2d, build_indexed_caster_shadow_2d,
-    opaque_bounds_indexed_2d, opaque_bounds_rgba8_2d, pillow_ellipse_rows_2d, shadow_mask_cpu_2d,
+    CasterShadow2d, InPassShadowResolve2d, IndexedShadowCaster2d, MAX_CONTACT_ELLIPSE_DIM_2D,
+    MAX_SHADOW_DENSITY_2D, MAX_SHADOW_QUADS_2D, MAX_SHADOW_ZOOM_2D, OpaqueBounds2d,
+    SHADOW_CONTACT_2D_WGSL, SHADOW_CONTACT_STANDALONE_2D_WGSL, SHADOW_MASK_BINDING_ARRAY_2D_WGSL,
+    SHADOW_MASK_BOUNDED_2D_WGSL, SHADOW_MASK_INDEXED_2D_WGSL,
+    SHADOW_MASK_STANDALONE_PALETTE_2D_WGSL, SHADOW_MASK_STANDALONE_RGBA_2D_WGSL,
+    SHADOW_RESOLVE_2D_WGSL, Shadow2dPass, ShadowCaster2d, ShadowCasterInput2d, ShadowFrame2d,
+    ShadowPassStats2d, ShadowQuad2d, ShadowResolveFrame2d, ShadowSettings2d, ShadowSource2d,
+    ShadowStandaloneUniform2d, SpriteShadowCaster2d, build_caster_shadow_2d,
+    build_indexed_caster_shadow_2d, opaque_bounds_indexed_2d, opaque_bounds_rgba8_2d,
+    pillow_ellipse_rows_2d, shadow_mask_cpu_2d, shadow_mask_standalone_cpu_2d,
     shadow_resolve_cpu_2d,
 };
 pub use shapes::{
@@ -274,11 +278,11 @@ pub use text::{
 };
 pub use tilemap::{
     AnimatedTileRule2d, AutoTileMode2d, AutoTileRuleSet2d, BIT_E, BIT_N, BIT_NE, BIT_NW, BIT_S,
-    BIT_SE, BIT_SW, BIT_W, BLOB47_CANONICAL_MASKS, MAX_TILEMAP_CHUNK_DIM_2D, TILE_FLIP_X,
-    TILE_FLIP_Y, TILE_ID_MASK, TileAnimation2d, TileAnimationSchema2d, TilePaletteCycle2d,
-    TileProjection2d, TilemapChunk2d, blob47_index_from_neighbors, canonicalize_blob47_mask,
-    cardinal16_index_from_neighbors, generate_blob47_tileset_rgba8, tile_phase_hash_2d,
-    whole_ticks_per_frame_2d,
+    BIT_SE, BIT_SW, BIT_W, BLOB47_CANONICAL_MASKS, MAX_TILE_ANIM_FRAMES_2D,
+    MAX_TILEMAP_CHUNK_DIM_2D, TILE_FLIP_X, TILE_FLIP_Y, TILE_ID_MASK, TileAnimation2d,
+    TileAnimationSchema2d, TilePaletteCycle2d, TileProjection2d, TilemapChunk2d,
+    blob47_index_from_neighbors, canonicalize_blob47_mask, cardinal16_index_from_neighbors,
+    generate_blob47_tileset_rgba8, tile_phase_hash_2d, whole_ticks_per_frame_2d,
 };
 pub use ttf_msdf::{
     MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_CMAP_ENTRIES, MAX_TTF_COMPOSITE_COMPONENTS,

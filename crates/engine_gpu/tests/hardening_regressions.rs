@@ -2794,3 +2794,193 @@ fn repro_s37_bug2_gpu_device_rejects_vertex_rw_storage_nontexture_arrays_nonstor
         assert_eq!(gpu.resource_stats(), before);
     }
 }
+
+#[test]
+#[cfg(feature = "naga-validate")]
+fn repro_s38_bug1_shader_contract_rejects_webgl2_ldexp_frexp_packed_dot_and_requires_msaa_fallback()
+{
+    use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract};
+
+    let bad_webgl2_ldexp = ShaderContract {
+        name: "s38_bad_webgl2_ldexp".to_owned(),
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: r#"
+            @vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(f32(v), 0.0, 0.0, 1.0);
+            }
+            @fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+                let s = ldexp(p.x, 2);
+                return vec4<f32>(s, 0.0, 0.0, 1.0);
+            }
+        "#
+        .to_owned(),
+        entry_points: vec![
+            EntryPointSpec {
+                name: "vs_main".to_owned(),
+                stage: ShaderStage::Vertex,
+            },
+            EntryPointSpec {
+                name: "fs_main".to_owned(),
+                stage: ShaderStage::Fragment,
+            },
+        ],
+        fallback_shader: None,
+        ..ShaderContract::default()
+    };
+    assert!(
+        validate_contract(&bad_webgl2_ldexp).is_err(),
+        "ShaderTier::WebGl2Compat must reject GLSL ES 3.10-only ldexp()"
+    );
+
+    let bad_core_msaa_no_fallback = ShaderContract {
+        name: "s38_bad_core_msaa_no_fallback".to_owned(),
+        tier: ShaderTier::WebGpuCore,
+        wgsl: r#"
+            @group(0) @binding(0) var ms_tex: texture_multisampled_2d<f32>;
+            @vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(f32(v), 0.0, 0.0, 1.0);
+            }
+            @fragment fn fs_main() -> @location(0) vec4<f32> {
+                return textureLoad(ms_tex, vec2<i32>(0, 0), 0);
+            }
+        "#
+        .to_owned(),
+        entry_points: vec![
+            EntryPointSpec {
+                name: "vs_main".to_owned(),
+                stage: ShaderStage::Vertex,
+            },
+            EntryPointSpec {
+                name: "fs_main".to_owned(),
+                stage: ShaderStage::Fragment,
+            },
+        ],
+        fallback_shader: None,
+        ..ShaderContract::default()
+    };
+    assert!(
+        validate_contract(&bad_core_msaa_no_fallback).is_err(),
+        "WebGpuCore shader using multisampled textures without fallback_shader must be rejected"
+    );
+
+    let bad_core_sample_idx_no_fallback = ShaderContract {
+        name: "s38_bad_core_sample_idx_no_fallback".to_owned(),
+        tier: ShaderTier::WebGpuCore,
+        wgsl: r#"
+            @vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(f32(v), 0.0, 0.0, 1.0);
+            }
+            @fragment fn fs_main(@builtin(sample_index) si: u32) -> @location(0) vec4<f32> {
+                return vec4<f32>(f32(si), 0.0, 0.0, 1.0);
+            }
+        "#
+        .to_owned(),
+        entry_points: vec![
+            EntryPointSpec {
+                name: "vs_main".to_owned(),
+                stage: ShaderStage::Vertex,
+            },
+            EntryPointSpec {
+                name: "fs_main".to_owned(),
+                stage: ShaderStage::Fragment,
+            },
+        ],
+        fallback_shader: None,
+        ..ShaderContract::default()
+    };
+    assert!(
+        validate_contract(&bad_core_sample_idx_no_fallback).is_err(),
+        "WebGpuCore shader using @builtin(sample_index) without fallback_shader must be rejected"
+    );
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+)]
+fn repro_s38_bug2_write_buffer_zero_byte_noop_and_render_pass_viewport_and_slice_validation() {
+    use engine_gpu::{
+        BufferDesc, BufferUsage, ClearColor, ColorAttachment, GpuDevice, IndexFormat,
+        NegotiationPolicy, RenderPassDesc, TextureDesc, TextureFormat, TextureUsage,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let before = gpu.resource_stats();
+    let before_retained = gpu.retained_cpu_bytes();
+
+    let vb = gpu
+        .create_buffer(&BufferDesc {
+            label: "s38_vb".to_owned(),
+            size_bytes: 64,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })
+        .unwrap();
+    gpu.write_buffer(vb, 0, &[]).unwrap();
+    assert_eq!(
+        gpu.retained_cpu_bytes(),
+        before_retained,
+        "0-byte no-op write_buffer must not allocate a 64-byte zeroed recovery shadow buffer"
+    );
+
+    let ib = gpu
+        .create_buffer(&BufferDesc {
+            label: "s38_ib".to_owned(),
+            size_bytes: 64,
+            usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
+        })
+        .unwrap();
+    let rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_rt64".to_owned(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let mut enc = gpu.create_encoder("s38_bug2_enc");
+    let pass_res = enc.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "s38_bug2_pass".to_owned(),
+            color_attachments: vec![ColorAttachment::clear_texture(rt, ClearColor::BLACK)],
+            depth_attachment: None,
+        },
+        |rp| {
+            assert!(
+                rp.set_vertex_buffer_slice(99, vb, 0, None).is_err(),
+                "vertex buffer slot >= 8 must return structured Err without panicking"
+            );
+            assert!(
+                rp.set_vertex_buffer_slice(0, vb, 2, None).is_err(),
+                "unaligned vertex buffer offset (2 % 4 != 0) must return structured Err"
+            );
+            assert!(
+                rp.set_index_buffer_slice(ib, IndexFormat::Uint32, 2, None)
+                    .is_err(),
+                "unaligned Uint32 index buffer offset (2 % 4 != 0) must return structured Err"
+            );
+            assert!(
+                rp.set_index_buffer_slice(ib, IndexFormat::Uint16, 1, None)
+                    .is_err(),
+                "unaligned Uint16 index buffer offset (1 % 2 != 0) must return structured Err"
+            );
+            rp.set_viewport(0.0, 0.0, 64.0005, 64.0, 0.0, 1.0);
+            Ok(())
+        },
+    );
+    assert!(
+        pass_res.is_err(),
+        "viewport overshooting 64x64 target by +5e-4 must return structured Err instead of panicking wgpu"
+    );
+
+    gpu.destroy_texture(rt).unwrap();
+    gpu.destroy_buffer(ib).unwrap();
+    gpu.destroy_buffer(vb).unwrap();
+    assert_eq!(gpu.resource_stats(), before);
+}

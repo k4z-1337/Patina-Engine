@@ -311,19 +311,44 @@ impl Camera3d {
         aspect: f32,
         mode: ProjectionMode3d,
     ) -> Ray3d {
-        let nx = if ndc_x.is_finite() { ndc_x } else { 0.0 };
-        let ny = if ndc_y.is_finite() { ndc_y } else { 0.0 };
+        let nx = if ndc_x.is_finite() {
+            f64::from(ndc_x)
+        } else {
+            0.0
+        };
+        let ny = if ndc_y.is_finite() {
+            f64::from(ndc_y)
+        } else {
+            0.0
+        };
         let clean_aspect = if aspect.is_finite() {
             aspect.clamp(0.05, 100.0)
         } else {
             1.0
         };
+        let to_dvec3 = |v: Vec3| glam::DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+        let norm_dvec3_to_f32 = |d: glam::DVec3, fallback: Vec3| -> Vec3 {
+            let max_abs = d.abs().max_element();
+            if !max_abs.is_finite() || max_abs <= 0.0 {
+                return fallback;
+            }
+            let scaled = d / max_abs;
+            let len = scaled.length();
+            if !len.is_finite() || len <= 0.0 {
+                return fallback;
+            }
+            let u = scaled / len;
+            #[allow(clippy::cast_possible_truncation)]
+            Vec3::new(u.x as f32, u.y as f32, u.z as f32)
+        };
         match mode {
             ProjectionMode3d::Perspective => {
                 let (right, up, forward) = self.basis_vectors();
                 let (tan_x, tan_y) = self.frustum_tangents(clean_aspect);
-                let dir =
-                    (forward + right * (nx * tan_x) + up * (ny * tan_y)).normalize_or(forward);
+                let raw_d = to_dvec3(forward)
+                    + to_dvec3(right) * (nx * f64::from(tan_x))
+                    + to_dvec3(up) * (ny * f64::from(tan_y));
+                let dir = norm_dvec3_to_f32(raw_d, forward);
                 Ray3d {
                     origin_world: self.position_world,
                     direction: dir.to_array(),
@@ -332,14 +357,19 @@ impl Camera3d {
             ProjectionMode3d::Orthographic { vertical_size } => {
                 let (right, up, forward) = self.basis_vectors();
                 let (near, _far) = self.safe_clip_planes();
-                let half_h = 0.5 * ProjectionMode3d::sanitized_ortho_vertical_size(vertical_size);
-                let half_w = half_h * clean_aspect;
-                let rel_origin = right * (nx * half_w) + up * (ny * half_h) + forward * near;
+                let half_h = 0.5
+                    * f64::from(ProjectionMode3d::sanitized_ortho_vertical_size(
+                        vertical_size,
+                    ));
+                let half_w = half_h * f64::from(clean_aspect);
+                let rel_origin = to_dvec3(right) * (nx * half_w)
+                    + to_dvec3(up) * (ny * half_h)
+                    + to_dvec3(forward) * f64::from(near);
                 Ray3d {
                     origin_world: [
-                        self.position_world[0] + f64::from(rel_origin.x),
-                        self.position_world[1] + f64::from(rel_origin.y),
-                        self.position_world[2] + f64::from(rel_origin.z),
+                        self.position_world[0] + rel_origin.x,
+                        self.position_world[1] + rel_origin.y,
+                        self.position_world[2] + rel_origin.z,
                     ],
                     direction: forward.to_array(),
                 }
@@ -350,22 +380,25 @@ impl Camera3d {
             } => {
                 let (v_size, h_range) =
                     ProjectionMode3d::sanitized_oblique_params(vertical_size, height_range_meters);
-                let half_h = 0.5 * v_size;
-                let half_w = half_h * clean_aspect;
-                let reach_m = 2.0 * h_range;
+                let half_h = 0.5 * f64::from(v_size);
+                let half_w = half_h * f64::from(clean_aspect);
+                let reach_m = 2.0 * f64::from(h_range);
                 let near_m = half_h + reach_m;
                 let (rel_target, r_east, f_north) = self.oblique_ground_frame();
-                let s_south = -f_north;
+                let s_south = -to_dvec3(f_north);
                 let x0 = nx * half_w;
                 let y0 = 0.5 * (ny * half_h + near_m);
                 let z0 = 0.5 * (near_m - ny * half_h);
-                let rel_origin = rel_target + r_east * x0 + Vec3::Y * y0 + s_south * z0;
+                let rel_origin = to_dvec3(rel_target)
+                    + to_dvec3(r_east) * x0
+                    + glam::DVec3::Y * y0
+                    + s_south * z0;
                 let dir = (-Vec3::Y + f_north).normalize_or(Vec3::NEG_Z);
                 Ray3d {
                     origin_world: [
-                        self.position_world[0] + f64::from(rel_origin.x),
-                        self.position_world[1] + f64::from(rel_origin.y),
-                        self.position_world[2] + f64::from(rel_origin.z),
+                        self.position_world[0] + rel_origin.x,
+                        self.position_world[1] + rel_origin.y,
+                        self.position_world[2] + rel_origin.z,
                     ],
                     direction: dir.to_array(),
                 }

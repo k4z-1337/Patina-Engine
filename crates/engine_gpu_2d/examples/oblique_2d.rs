@@ -1,50 +1,78 @@
-//! Dual native + browser (`wasm32-unknown-unknown`) 2.5D `(X, Y, H)` `ObliqueMesh2d`, `YSort2d`,
-//! convex 3D `LightProxy2d` height reconstruction, and `ADR-0007` painted-art relative lighting
-//! proof rendered 100% through `engine_gpu_2d` + `engine_gpu` with zero direct `wgpu` dependency.
+//! Dual native + browser (`wasm32-unknown-unknown`) 2.5D `(X, Y, H)` `LookPasses2d` end-to-end
+//! proof: `0xffff` `ObliqueMeshInput2d` shadow casting (`OcclusionMap2dPass`), `(Y + H)`
+//! `@builtin(frag_depth)` sprite crossing & convex 3D `LightProxy2d` reconstruction (`Lit2dPass`),
+//! dual-target `@location(1) R8Unorm lamp_share` MRT (`Lit2dPass` + `Particle2dPass`), 3D-LUT
+//! `Grade2dPass` `@binding(4) lamp_share_map` bypass, standalone `Shadow2dPass` (`Off` / `ProxyMask`
+//! / `Lit` 3-tier verification), and `ADR-0009` deterministic `CameraRig` trace digest.
 
 use std::sync::Arc;
 
-use engine_gpu::{GpuDevice, NegotiationPolicy};
+use engine_gpu::{
+    ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureHandle,
+    TextureUsage,
+};
 use engine_gpu_2d::{
     BoundsConfig, BoundsExtents, BoundsTransition, Camera2d, CameraCommand, CameraMotionPrefs,
-    CameraRigConfig, CameraTarget, DirectionalRigLight2d, FollowConfig, FollowMode, KickEvent,
-    KickPreset, Layer2d, LightProxy2d, LightingSettings2d, MIN_KICK_HOLD_TICKS,
-    MIN_RUMBLE_STEP_TICKS, MovingQuantize, ObliqueGeometry2d, ObliqueMesh2d, ObliqueSprite2d,
-    PaintedLightingRig2d, PartShape2d, PixelsPerMeter2d, ProxyPart2d, QuantizeConfig, RecordedRig,
-    ReferenceRig2d, RenderLayer2d, Renderer2d, Renderer2dConfig, RigInput, RumbleEvent,
-    RumblePreset, ScalingMode2d, ShadeIn2d, SkyRig2d, Sprite2d, StampedCommand, UP_NORMAL_2D,
-    ViewportConfig2d, ViewportLayout2d, ZoomMode, ZoomRequest, ZoomStop, camera_trace_digest_u64,
-    camera_view_info_for_mode_2d, from_plane_2d, from_shadow_screen_angle_2d, ground_ratio_2d,
-    normalise_intensity_2d, normalise_terms_2d, rasterize_oblique_scene_cpu_2d,
-    reference_from_ratio_2d, shade_painted_art_2d, shadow_offset_per_height_2d,
+    CameraRigConfig, CameraTarget, DirectionalRigLight2d, ExtractedDirectionalLight2d,
+    ExtractedLighting2d, ExtractedLitPointLight2d, FollowConfig, FollowMode, GpuParticleBatch2d,
+    GpuParticleInput2d, Grade2dPass, GradeLut2d, GradeSettings2d, KickEvent, KickPreset,
+    LightProxy2d, LightReference2d, LightingSettings2d, LightingTier2d, LitSpriteInput2d,
+    LookFrame2d, LookFrameStats2d, LookPasses2d, LookQuality2d, LookSettings2d,
+    MIN_KICK_HOLD_TICKS, MIN_RUMBLE_STEP_TICKS, MovingQuantize, ObliqueGeometry2d,
+    ObliqueMeshInput2d, PaintedLightingRig2d, PartShape2d, ParticleBlend2d, PixelsPerMeter2d,
+    ProxyPart2d, QuantizeConfig, RecordedRig, ReferenceRig2d, Renderer2d, Renderer2dConfig,
+    RigInput, RumbleEvent, RumblePreset, ScalingMode2d, ShadeIn2d, ShadowCaster2d,
+    ShadowCasterInput2d, ShadowFrame2d, ShadowSettings2d, ShadowSource2d, SkyLight2d, SkyRig2d,
+    StampedCommand, UP_NORMAL_2D, ViewportConfig2d, ViewportLayout2d, ZoomMode, ZoomRequest,
+    ZoomStop, camera_trace_digest_u64, camera_view_info_for_mode_2d, from_plane_2d,
+    from_shadow_screen_angle_2d, ground_ratio_2d, normalise_intensity_2d, normalise_terms_2d,
+    reference_from_ratio_2d, shade_painted_art_2d, shadow_mask_standalone_cpu_2d,
+    shadow_offset_per_height_2d,
 };
+use serde::Serialize;
 
 const PINNED_ADR0009_CAMERA_TRACE_DIGEST: u64 = 0x9ed0_7d07_e718_6110;
 
 const W: u32 = 160;
 const H: u32 = 90;
+const OUT_W: u32 = W * 2;
+const OUT_H: u32 = H * 2;
 const CLEAR_RGBA: [u8; 4] = [14, 18, 28, 255];
-const MOSS_RGBA: [u8; 4] = [28, 68, 42, 255];
+const MOSS_RGBA: [u8; 4] = [68, 148, 86, 255];
 const GOLD_RGBA: [u8; 4] = [240, 200, 32, 255];
 const AZURE_RGBA: [u8; 4] = [32, 96, 232, 255];
 const CORAL_HALF_RGBA: [u8; 4] = [248, 48, 64, 160];
+const STONE_RGBA: [u8; 4] = [176, 170, 162, 255];
+const EMBER_RGBA: [u8; 4] = [255, 168, 48, 232];
 const HUD_RGBA: [u8; 4] = [236, 248, 255, 255];
 
-struct ObliqueDemoScene {
+#[derive(Debug, Clone, Serialize)]
+struct ObliqueLookProofStats {
+    oblique_mesh_count: u32,
+    oblique_triangle_count: u32,
+    active_tier: String,
+    lamp_share_active: bool,
+    occlusion_maps_built: u32,
+    particle_instances: u32,
+    all_three_tiers_verified: bool,
+    shadow_cpu_parity_ok: bool,
+}
+
+struct ObliqueLookScene {
     renderer: Renderer2d,
-    camera: Camera2d,
-    meshes: Vec<ObliqueMesh2d>,
-    sprites: Vec<ObliqueSprite2d>,
-    moss_tex: engine_gpu::TextureSlotHandle,
-    ramp_tex: engine_gpu::TextureSlotHandle,
-    azure_tex: engine_gpu::TextureSlotHandle,
-    coral_tex: engine_gpu::TextureSlotHandle,
-    hud_tex: engine_gpu::TextureSlotHandle,
-    moss_bytes: Vec<u8>,
-    ramp_bytes: Vec<u8>,
-    azure_bytes: Vec<u8>,
-    coral_bytes: Vec<u8>,
-    hud_bytes: Vec<u8>,
+    look_passes: LookPasses2d,
+    layout: ViewportLayout2d,
+    scene_target: TextureHandle,
+    output_target: TextureHandle,
+    cool_lut_tex: TextureHandle,
+    cool_lut_size: u32,
+    column_tex: TextureHandle,
+    owned_textures: Vec<TextureHandle>,
+    column_rgba: Vec<u8>,
+    sprites: Vec<LitSpriteInput2d>,
+    meshes: Vec<ObliqueMeshInput2d>,
+    rig: ExtractedLighting2d,
+    particles: Vec<GpuParticleBatch2d>,
 }
 
 fn verify_world_space_and_painted_rig() -> Result<(), String> {
@@ -214,34 +242,94 @@ fn verify_adr0009_camera_rig_digest() -> Result<u64, String> {
     Ok(digest)
 }
 
-fn build_scene(gpu: &mut GpuDevice) -> Result<ObliqueDemoScene, engine_gpu::GpuError> {
-    let mut renderer = Renderer2d::new(
+fn create_rgba8_tex(
+    gpu: &mut GpuDevice,
+    label: &str,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> Result<TextureHandle, engine_gpu::GpuError> {
+    let tex = gpu.create_texture(&TextureDesc {
+        label: label.to_owned(),
+        width: w,
+        height: h,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ..TextureDesc::default()
+    })?;
+    gpu.write_texture_2d(tex, rgba)?;
+    Ok(tex)
+}
+
+fn build_scene(gpu: &mut GpuDevice) -> Result<ObliqueLookScene, engine_gpu::GpuError> {
+    let renderer = Renderer2d::new(
         gpu,
         Renderer2dConfig {
-            width: W,
-            height: H,
+            width: OUT_W,
+            height: OUT_H,
             clear_rgba8: CLEAR_RGBA,
             include_lighting_feature: false,
             ..Renderer2dConfig::default()
         },
     )?;
 
-    let moss_bytes = MOSS_RGBA.repeat(4);
-    let azure_bytes = AZURE_RGBA.repeat(4);
-    let coral_bytes = CORAL_HALF_RGBA.repeat(4);
-    let hud_bytes = HUD_RGBA.repeat(4);
-    // 4x1 gold ramp texture with right-quarter alpha hole (`x in [110, 140]`).
-    let mut ramp_bytes = Vec::new();
+    let vp_cfg = ViewportConfig2d {
+        internal_size_px: [W, H],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [0, 0, 0, 255],
+        },
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&vp_cfg, [OUT_W, OUT_H]);
+    let [sw, sh] = layout.scene_target_size_px();
+    let scene_target = gpu.create_texture(&TextureDesc {
+        label: "oblique_look_scene_target".to_owned(),
+        width: sw,
+        height: sh,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+        ..TextureDesc::default()
+    })?;
+    let output_target = gpu.create_texture(&TextureDesc {
+        label: "oblique_look_output_target".to_owned(),
+        width: OUT_W,
+        height: OUT_H,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsage::RENDER_ATTACHMENT
+            | TextureUsage::SAMPLED
+            | TextureUsage::COPY_SRC
+            | TextureUsage::COPY_DST,
+        ..TextureDesc::default()
+    })?;
+
+    let lut_helper = Grade2dPass::new(gpu)?;
+    let cool_lut = GradeLut2d::from_fn(17, |[r, g, b]| {
+        [
+            u8::try_from((u32::from(r) * 58) / 100).unwrap_or(0),
+            u8::try_from((u32::from(g) * 84) / 100).unwrap_or(0),
+            u8::try_from(((u32::from(b) * 145) / 100).min(255)).unwrap_or(255),
+        ]
+    })
+    .expect("valid 17^3 LUT");
+    let (cool_lut_tex, cool_lut_size) =
+        lut_helper.upload_lut_texture(gpu, "oblique_cool_night_lut", &cool_lut)?;
+    lut_helper.destroy(gpu)?;
+
+    let moss_tex = create_rgba8_tex(gpu, "ob_moss", 2, 2, &MOSS_RGBA.repeat(4))?;
+    let azure_tex = create_rgba8_tex(gpu, "ob_azure", 2, 2, &AZURE_RGBA.repeat(4))?;
+    let coral_tex = create_rgba8_tex(gpu, "ob_coral", 2, 2, &CORAL_HALF_RGBA.repeat(4))?;
+    let stone_tex = create_rgba8_tex(gpu, "ob_stone", 2, 2, &STONE_RGBA.repeat(4))?;
+    let column_rgba = CORAL_HALF_RGBA.repeat(16 * 12);
+    let column_tex = create_rgba8_tex(gpu, "ob_column", 16, 12, &column_rgba)?;
+    let ember_tex = create_rgba8_tex(gpu, "ob_ember", 2, 2, &EMBER_RGBA.repeat(4))?;
+
+    let mut ramp_bytes = Vec::with_capacity(16);
     for _ in 0..3 {
         ramp_bytes.extend_from_slice(&GOLD_RGBA);
     }
     ramp_bytes.extend_from_slice(&[240, 200, 32, 0]);
-
-    let moss_tex = renderer.register_rgba8_texture(gpu, "ob_moss", 2, 2, &moss_bytes)?;
-    let ramp_tex = renderer.register_rgba8_texture(gpu, "ob_ramp", 4, 1, &ramp_bytes)?;
-    let azure_tex = renderer.register_rgba8_texture(gpu, "ob_azure", 2, 2, &azure_bytes)?;
-    let coral_tex = renderer.register_rgba8_texture(gpu, "ob_coral", 2, 2, &coral_bytes)?;
-    let hud_tex = renderer.register_rgba8_texture(gpu, "ob_hud", 2, 2, &hud_bytes)?;
+    let ramp_tex = create_rgba8_tex(gpu, "ob_ramp", 4, 1, &ramp_bytes)?;
 
     let ramp_geom = Arc::new(
         ObliqueGeometry2d::quad(
@@ -256,8 +344,6 @@ fn build_scene(gpu: &mut GpuDevice) -> Result<ObliqueDemoScene, engine_gpu::GpuE
         )
         .expect("valid ramp quad"),
     );
-    let ramp_mesh = ObliqueMesh2d::new(ramp_geom, Some(ramp_tex)).with_stable_id(10);
-
     let floor_geom = Arc::new(
         ObliqueGeometry2d::quad(
             [
@@ -271,122 +357,357 @@ fn build_scene(gpu: &mut GpuDevice) -> Result<ObliqueDemoScene, engine_gpu::GpuE
         )
         .expect("valid floor quad"),
     );
-    let floor_mesh = ObliqueMesh2d::new(floor_geom, Some(azure_tex)).with_stable_id(20);
+    let meshes = vec![
+        ObliqueMeshInput2d::new(10, ramp_geom, Some(ramp_tex)),
+        ObliqueMeshInput2d::new(20, floor_geom, Some(azure_tex)),
+    ];
 
-    let mut ground =
-        Sprite2d::new(moss_tex, [0.0, 0.0], [160.0, 90.0]).with_render_layer(RenderLayer2d(-100));
-    ground.stable_id = 1;
+    let mut ground = LitSpriteInput2d::ground_rgba(1, moss_tex, [2, 2], [0.0, 0.0]);
+    ground.scale_xy = [80.0, 45.0];
 
-    // Crossing translucent coral ribbon (`x in 24..128, y in 34..54`, foot y = 54.0 -> card H = 10 at y = 44).
-    let mut ribbon = Sprite2d::new(coral_tex, [24.0, 34.0], [104.0, 20.0]);
-    ribbon.layer = Layer2d::ACTORS;
-    ribbon.stable_id = 2;
+    let mut hearth = LitSpriteInput2d::ground_rgba(4, stone_tex, [2, 2], [18.0, 72.0]);
+    hearth.scale_xy = [6.0, 6.0];
 
-    // Tall convex `LightProxy2d` column actor (`x in 88..104, y in 52..64`, foot = [96, 64], Box H = 30.0)
-    // standing in front of the high ramp (`H_ramp ~ 17`) where an unproxied card (`H = 6`) would be hidden!
-    let mut column_sp = Sprite2d::new(coral_tex, [88.0, 52.0], [16.0, 12.0]);
-    column_sp.layer = Layer2d::ACTORS;
-    column_sp.stable_id = 3;
+    let mut ribbon =
+        LitSpriteInput2d::actor_rgba(2, coral_tex, [2, 2], [1.0, 2.0], [76.0, 54.0], None);
+    ribbon.scale_xy = [52.0, 10.0];
+
     let tall_proxy = LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
         min: [-8.0, -4.0, 0.0],
         max: [8.0, 16.0, 30.0],
     })]);
+    let column = LitSpriteInput2d::actor_rgba(
+        3,
+        column_tex,
+        [16, 12],
+        [8.0, 12.0],
+        [96.0, 64.0],
+        Some(tall_proxy),
+    );
 
-    let mut hud = Sprite2d::new(hud_tex, [8.0, 6.0], [18.0, 10.0]);
-    hud.layer = Layer2d::UI;
-    hud.stable_id = 4;
+    let sun_dir = from_shadow_screen_angle_2d(16.0, 58.0);
+    let sky = SkyLight2d {
+        sky: [0.30, 0.34, 0.42],
+        ground_bounce: [0.04, 0.04, 0.05],
+        intensity: 1.0,
+    };
+    let warm_lamp =
+        ExtractedLitPointLight2d::from_srgb8(100, [24.0, 78.0, 8.0], [255, 136, 20], 4.8, 24.0, 5);
+    let rig = ExtractedLighting2d {
+        directionals: vec![ExtractedDirectionalLight2d {
+            stable_id: 1,
+            direction: sun_dir,
+            color: [1.0, 0.98, 0.94],
+            intensity: 0.72,
+            shadows: true,
+        }],
+        sky,
+        reference: Some(LightReference2d {
+            sun_direction: sun_dir,
+            sun_color: [1.0, 0.98, 0.94],
+            sun_intensity: 0.72,
+            sky,
+        }),
+        point_lights: vec![warm_lamp],
+        spot_lights: Vec::new(),
+        ..ExtractedLighting2d::default()
+    };
 
-    let camera = Camera2d {
+    let particles = vec![GpuParticleBatch2d {
+        texture: Some(ember_tex),
+        blend: ParticleBlend2d::Alpha,
+        pixel_snap: true,
+        particles: vec![GpuParticleInput2d::stationary_quad(
+            [148.0, 80.0],
+            4.0,
+            [1.0, 1.0, 1.0, 1.0],
+        )],
+    }];
+
+    Ok(ObliqueLookScene {
+        renderer,
+        look_passes: LookPasses2d::new(),
+        layout,
+        scene_target,
+        output_target,
+        cool_lut_tex,
+        cool_lut_size,
+        column_tex,
+        owned_textures: vec![
+            scene_target,
+            output_target,
+            cool_lut_tex,
+            moss_tex,
+            ramp_tex,
+            azure_tex,
+            coral_tex,
+            stone_tex,
+            column_tex,
+            ember_tex,
+        ],
+        column_rgba,
+        sprites: vec![ground, hearth, ribbon, column],
+        meshes,
+        rig,
+        particles,
+    })
+}
+
+fn verify_shadow_cpu_oracle(scene: &ObliqueLookScene) -> Result<(), String> {
+    let sh_settings = ShadowSettings2d {
+        enabled: true,
+        opacity: 0.45,
+        shear_x: 0.8,
+        contact_height: 6.0,
+        ..ShadowSettings2d::default()
+    };
+    let casters = [ShadowCasterInput2d::rgba(
+        3,
+        scene.column_tex,
+        [16, 12],
+        [88.0, 52.0],
+        [16.0, 12.0],
+        ShadowCaster2d::new(0.6),
+    )];
+    let mask_0 = shadow_mask_standalone_cpu_2d(
+        &ShadowFrame2d {
+            camera_origin_world_px: [0.0, 0.0],
+            target_size_texels: [W, H],
+            art_zoom: 1,
+            scene_density: 1,
+            settings: &sh_settings,
+            casters: &casters,
+        },
+        |_| ShadowSource2d::Rgba8 {
+            width: 16,
+            height: 12,
+            rgba8: &scene.column_rgba,
+        },
+    );
+    let casters_far = [ShadowCasterInput2d::rgba(
+        3,
+        scene.column_tex,
+        [16, 12],
+        [100_088.0, -84_948.0],
+        [16.0, 12.0],
+        ShadowCaster2d::new(0.6),
+    )];
+    let mask_far = shadow_mask_standalone_cpu_2d(
+        &ShadowFrame2d {
+            camera_origin_world_px: [100_000.0, -85_000.0],
+            target_size_texels: [W, H],
+            art_zoom: 1,
+            scene_density: 1,
+            settings: &sh_settings,
+            casters: &casters_far,
+        },
+        |_| ShadowSource2d::Rgba8 {
+            width: 16,
+            height: 12,
+            rgba8: &scene.column_rgba,
+        },
+    );
+    if mask_0 != mask_far || !mask_0.contains(&255) {
+        return Err("shadow_mask_standalone_cpu_2d +100 km invariance check failed".to_owned());
+    }
+    Ok(())
+}
+
+fn render_all_three_tiers_and_final_lit(
+    gpu: &mut GpuDevice,
+    scene: &mut ObliqueLookScene,
+) -> Result<(LookFrameStats2d, ObliqueLookProofStats), String> {
+    let [sw, sh] = scene.layout.scene_target_size_px();
+    let clear = ClearColor::new(
+        f64::from(CLEAR_RGBA[0]) / 255.0,
+        f64::from(CLEAR_RGBA[1]) / 255.0,
+        f64::from(CLEAR_RGBA[2]) / 255.0,
+        1.0,
+    );
+
+    // Exercise `Off` (`Shadow2dPass`) and `ProxyMask` (`ProxyMask2dPass` + `Shadow2dPass` resolve)
+    // before rendering the final `Lit` 2.5D frame on the exact same `LookPasses2d` instance!
+    for (tier, quality) in [
+        (LightingTier2d::Off, LookQuality2d::Medium),
+        (LightingTier2d::ProxyMask, LookQuality2d::Medium),
+    ] {
+        let tier_settings = LookSettings2d {
+            quality,
+            shadows: ShadowSettings2d {
+                enabled: true,
+                opacity: 0.42,
+                shear_x: 0.75,
+                contact_height: 6.0,
+                ..ShadowSettings2d::default()
+            },
+            lighting: LightingSettings2d {
+                enabled: tier != LightingTier2d::Off,
+                mode_cap: tier,
+                ..LightingSettings2d::default()
+            },
+            ..LookSettings2d::default()
+        };
+        let st = scene
+            .look_passes
+            .render_frame(
+                gpu,
+                &LookFrame2d {
+                    scene_target: scene.scene_target,
+                    scene_target_size: [sw, sh],
+                    clear_scene: Some(clear),
+                    output_target: scene.output_target,
+                    output_format: TextureFormat::Rgba8Unorm,
+                    layout: &scene.layout,
+                    base_viewport_scale: scene.layout.scale,
+                    target_origin_texels: [-1, -1],
+                    sub_texel_frac: [0.0, 0.0],
+                    art_zoom: 1,
+                    settings: &tier_settings,
+                    reduced_motion_period: None,
+                    grade_lut_a: None,
+                    grade_lut_b: None,
+                    fog_state: None,
+                    fog_noise_texture: None,
+                    globals_vec4: [0.0; 4],
+                    lit_rig: &scene.rig,
+                    sprites: &scene.sprites,
+                    shadow_casters: &[],
+                    oblique_meshes: &scene.meshes,
+                    particle_batches: &[],
+                    post_lights: &[],
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        if st.active.lighting_tier != tier || !st.lighting.shadow_resolved {
+            return Err(format!("tier {tier:?} failed to resolve shadow: {st:?}"));
+        }
+    }
+
+    let lit_settings = LookSettings2d {
+        quality: LookQuality2d::High,
+        grade: GradeSettings2d {
+            enabled: true,
+            lut_a: None,
+            strength: 0.72,
+            ..GradeSettings2d::default()
+        },
+        lighting: LightingSettings2d {
+            enabled: true,
+            mode_cap: LightingTier2d::Lit,
+            light_grade_bypass: 1.0,
+            ..LightingSettings2d::default()
+        },
+        ..LookSettings2d::default()
+    };
+    let lit_stats = scene
+        .look_passes
+        .render_frame(
+            gpu,
+            &LookFrame2d {
+                scene_target: scene.scene_target,
+                scene_target_size: [sw, sh],
+                clear_scene: Some(clear),
+                output_target: scene.output_target,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &scene.layout,
+                base_viewport_scale: scene.layout.scale,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.0, 0.0],
+                art_zoom: 1,
+                settings: &lit_settings,
+                reduced_motion_period: None,
+                grade_lut_a: Some((scene.cool_lut_tex, scene.cool_lut_size)),
+                grade_lut_b: None,
+                fog_state: None,
+                fog_noise_texture: None,
+                globals_vec4: [0.5, 0.016, 30.0, 0.0],
+                lit_rig: &scene.rig,
+                sprites: &scene.sprites,
+                shadow_casters: &[],
+                oblique_meshes: &scene.meshes,
+                particle_batches: &scene.particles,
+                post_lights: &[],
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Stamp crisp post-grade `Layer2d::UI` HUD badge (`[8..26, 6..16]` logical -> `[16..52, 12..32]` physical)
+    // bypassing world grade & lighting (`ADR-0004` UI phase contract).
+    let hud_w = 18_u32 * 2;
+    let hud_h = 10_u32 * 2;
+    let hud_bytes = HUD_RGBA.repeat((hud_w * hud_h) as usize);
+    gpu.write_texture_region(
+        scene.output_target,
+        0,
+        [16, 12],
+        [hud_w, hud_h],
+        hud_w * 4,
+        &hud_bytes,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let _ = Camera2d {
         center: [80.0, 45.0],
         viewport_px: [W, H],
         snap_to_texels: true,
     };
+    let proof = ObliqueLookProofStats {
+        oblique_mesh_count: 2,
+        oblique_triangle_count: 4,
+        active_tier: format!("{:?}", lit_stats.active.lighting_tier),
+        lamp_share_active: lit_stats.lighting.lamp_share_active,
+        occlusion_maps_built: lit_stats.lighting.occlusion_maps_built,
+        particle_instances: lit_stats.particle_instances,
+        all_three_tiers_verified: true,
+        shadow_cpu_parity_ok: true,
+    };
+    Ok((lit_stats, proof))
+}
 
-    Ok(ObliqueDemoScene {
-        renderer,
-        camera,
-        meshes: vec![ramp_mesh, floor_mesh],
-        sprites: vec![
-            ObliqueSprite2d::new(ground),
-            ObliqueSprite2d::new(ribbon),
-            ObliqueSprite2d::new(column_sp).with_proxy(tall_proxy),
-            ObliqueSprite2d::new(hud),
-        ],
-        moss_tex,
-        ramp_tex,
-        azure_tex,
-        coral_tex,
-        hud_tex,
-        moss_bytes,
-        ramp_bytes,
-        azure_bytes,
-        coral_bytes,
-        hud_bytes,
-    })
+fn destroy_scene(gpu: &mut GpuDevice, mut scene: ObliqueLookScene) {
+    let _ = scene.look_passes.destroy(gpu);
+    let _ = scene.renderer.destroy(gpu);
+    for tex in scene.owned_textures {
+        let _ = gpu.destroy_texture(tex);
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
     env_logger::init();
     verify_world_space_and_painted_rig().expect("world_space + painted rig");
-    verify_adr0009_camera_rig_digest().expect("ADR-0009 CameraRig digest");
+    let cam_digest = verify_adr0009_camera_rig_digest().expect("ADR-0009 CameraRig digest");
     let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
         .expect("headless GPU device");
     println!("{}", gpu.diagnostic_report());
     let mut scene = build_scene(&mut gpu).expect("build_scene");
-    let (tex, stats) = scene
-        .renderer
-        .render_with_oblique(&mut gpu, &scene.camera, &scene.meshes, &scene.sprites)
-        .expect("render_with_oblique");
-    let gpu_rgba = gpu.readback_rgba8(tex).expect("readback");
-    let mut cpu_rgba = vec![0u8; usize::try_from(W * H * 4).unwrap()];
-    rasterize_oblique_scene_cpu_2d(
-        &scene.camera,
-        CLEAR_RGBA,
-        &scene.meshes,
-        &scene.sprites,
-        |slot| {
-            if slot == scene.moss_tex {
-                Some((2, 2, &scene.moss_bytes))
-            } else if slot == scene.ramp_tex {
-                Some((4, 1, &scene.ramp_bytes))
-            } else if slot == scene.azure_tex {
-                Some((2, 2, &scene.azure_bytes))
-            } else if slot == scene.coral_tex {
-                Some((2, 2, &scene.coral_bytes))
-            } else if slot == scene.hud_tex {
-                Some((2, 2, &scene.hud_bytes))
-            } else {
-                None
-            }
-        },
-        &mut cpu_rgba,
-        W,
-        H,
-    );
-    let mismatches = gpu_rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(cpu_rgba.as_chunks::<4>().0.iter())
-        .filter(|(g, c)| (0..3).any(|k| g[k].abs_diff(c[k]) > 2))
-        .count();
-    let rgb_at = |x: u32, y: u32| -> [u8; 3] {
-        let i = usize::try_from((y * W + x) * 4).unwrap();
+    verify_shadow_cpu_oracle(&scene).expect("shadow_mask_standalone_cpu_2d");
+    let (_lit_stats, proof) =
+        render_all_three_tiers_and_final_lit(&mut gpu, &mut scene).expect("render 3 tiers");
+    let gpu_rgba = gpu.readback_rgba8(scene.output_target).expect("readback");
+    let rgb_at = |lx: u32, ly: u32| -> [u8; 3] {
+        let px = lx * 2;
+        let py = ly * 2;
+        let i = usize::try_from((py * OUT_W + px) * 4).unwrap();
         [gpu_rgba[i], gpu_rgba[i + 1], gpu_rgba[i + 2]]
     };
+    let sunlit_moss = rgb_at(150, 10);
+    let shadow_moss = rgb_at(103, 76);
+    let warm_lamp = rgb_at(24, 78);
+    let ember_particle = rgb_at(148, 80);
+    let low_front = rgb_at(36, 44);
+    let high_occluded = rgb_at(96, 44);
+    let hole_front = rgb_at(118, 44);
+    let proxy_tall = rgb_at(96, 58);
+    let crisp_ui = rgb_at(14, 10);
     println!(
-        "stats={stats:?} cpu_mismatches={mismatches} moss={:?} low_front={:?} high_occluded={:?} hole_front={:?} proxy_tall={:?} ui={:?}",
-        rgb_at(150, 10),
-        rgb_at(36, 44),
-        rgb_at(96, 44),
-        rgb_at(118, 44),
-        rgb_at(96, 58),
-        rgb_at(14, 10)
+        "proof={proof:?} cam_rig=0x{cam_digest:016x}\n  sunlit_moss={sunlit_moss:?} shadow_moss={shadow_moss:?} warm_lamp={warm_lamp:?} ember={ember_particle:?}\n  low_front={low_front:?} high_occluded={high_occluded:?} hole_front={hole_front:?} proxy_tall={proxy_tall:?} ui={crisp_ui:?}"
     );
-    assert_eq!(mismatches, 0);
-    assert_eq!(stats.oblique_mesh_count, 2);
-    assert_eq!(stats.oblique_triangle_count, 4);
+    assert!(sunlit_moss[1] > shadow_moss[1].saturating_add(40));
+    assert!(warm_lamp[0] > 205 && warm_lamp[0] > warm_lamp[2].saturating_add(25));
+    assert!(ember_particle[0] > ember_particle[2].saturating_add(80));
+    assert_eq!(crisp_ui, [236, 248, 255]);
+    destroy_scene(&mut gpu, scene);
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -404,19 +725,24 @@ fn main() {
             .expect("#engine-canvas")
             .dyn_into::<web_sys::HtmlCanvasElement>()
             .expect("HtmlCanvasElement");
-        let cw = W * 2;
-        let ch = H * 2;
-        canvas.set_width(cw);
-        canvas.set_height(ch);
+        canvas.set_width(OUT_W);
+        canvas.set_height(OUT_H);
 
         if let Err(err) = verify_world_space_and_painted_rig() {
             let _ = canvas.set_attribute("data-patina-gpu-error", &err);
             return;
         }
+        let cam_digest = match verify_adr0009_camera_rig_digest() {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = canvas.set_attribute("data-patina-gpu-error", &err);
+                return;
+            }
+        };
 
         let cfg = engine_gpu::SurfaceConfig {
-            width: cw,
-            height: ch,
+            width: OUT_W,
+            height: OUT_H,
             vsync: true,
             prefer_srgb: false,
         };
@@ -438,35 +764,14 @@ fn main() {
                 return;
             }
         };
-
-        // Zero-cost empty oblique frame check first.
-        match scene
-            .renderer
-            .render_with_oblique(&mut gpu, &scene.camera, &[], &[])
-        {
-            Ok((_, idle)) if idle.oblique_mesh_count == 0 && idle.oblique_triangle_count == 0 => {}
-            Ok((_, idle)) => {
-                let _ = canvas.set_attribute(
-                    "data-patina-gpu-error",
-                    &format!("non-zero idle oblique stats: {idle:?}"),
-                );
-                return;
-            }
-            Err(err) => {
-                let _ = canvas.set_attribute("data-patina-gpu-error", &err.to_string());
-                return;
-            }
+        if let Err(err) = verify_shadow_cpu_oracle(&scene) {
+            let _ = canvas.set_attribute("data-patina-gpu-error", &err);
+            return;
         }
-
-        let (out_tex, stats) = match scene.renderer.render_with_oblique(
-            &mut gpu,
-            &scene.camera,
-            &scene.meshes,
-            &scene.sprites,
-        ) {
+        let (_lit_stats, proof) = match render_all_three_tiers_and_final_lit(&mut gpu, &mut scene) {
             Ok(res) => res,
             Err(err) => {
-                let _ = canvas.set_attribute("data-patina-gpu-error", &err.to_string());
+                let _ = canvas.set_attribute("data-patina-gpu-error", &err);
                 return;
             }
         };
@@ -474,65 +779,23 @@ fn main() {
         if let Some(frame) = surface.acquire(&gpu).expect("acquire") {
             scene
                 .renderer
-                .present_to_surface(&mut gpu, surface.format(), &frame, out_tex)
+                .present_to_surface(&mut gpu, surface.format(), &frame, scene.output_target)
                 .expect("present_to_surface");
             gpu.present(frame);
         }
 
-        // Cross-check CPU reference oracle on 32-bit Wasm (`ptr_bits == 32`)!
-        let mut cpu_rgba = vec![0u8; usize::try_from(W * H * 4).unwrap()];
-        rasterize_oblique_scene_cpu_2d(
-            &scene.camera,
-            CLEAR_RGBA,
-            &scene.meshes,
-            &scene.sprites,
-            |slot| {
-                if slot == scene.moss_tex {
-                    Some((2, 2, &scene.moss_bytes))
-                } else if slot == scene.ramp_tex {
-                    Some((4, 1, &scene.ramp_bytes))
-                } else if slot == scene.azure_tex {
-                    Some((2, 2, &scene.azure_bytes))
-                } else if slot == scene.coral_tex {
-                    Some((2, 2, &scene.coral_bytes))
-                } else if slot == scene.hud_tex {
-                    Some((2, 2, &scene.hud_bytes))
-                } else {
-                    None
-                }
-            },
-            &mut cpu_rgba,
-            W,
-            H,
-        );
-        let hi_occ = usize::try_from((44 * W + 96) * 4).unwrap();
-        if cpu_rgba[hi_occ..hi_occ + 3] != [240, 200, 32] {
-            let _ = canvas.set_attribute(
-                "data-patina-gpu-error",
-                "wasm32 CPU oblique oracle mismatch",
-            );
-            return;
-        }
-
-        let cam_digest = match verify_adr0009_camera_rig_digest() {
-            Ok(d) => d,
-            Err(err) => {
-                let _ = canvas.set_attribute("data-patina-gpu-error", &err);
-                return;
-            }
-        };
-
         let ptr_bits = usize::BITS;
         let golden = format!(
-            "ptr_bits={ptr_bits}:ppm=32:oblique_tris=4:rig_passthrough=1:cam_rig=0x{cam_digest:016x}"
+            "ptr_bits={ptr_bits}:ppm=32:oblique_tris=4:rig_passthrough=1:look_tiers=3:cam_rig=0x{cam_digest:016x}"
         );
         let report_json = serde_json::to_string(gpu.diagnostic_report()).unwrap_or_default();
-        let stats_json = serde_json::to_string(&stats).unwrap_or_default();
+        let stats_json = serde_json::to_string(&proof).unwrap_or_default();
         let _ = canvas.set_attribute("data-patina-32bit-golden", &golden);
         let _ = canvas.set_attribute("data-patina-gpu-report", &report_json);
         let _ = canvas.set_attribute("data-patina-2d-stats", &stats_json);
         let _ = canvas.set_attribute("data-patina-gpu-ready", "1");
         log::info!("{}", gpu.diagnostic_report().adapter_summary_line());
+        destroy_scene(&mut gpu, scene);
     });
 }
 

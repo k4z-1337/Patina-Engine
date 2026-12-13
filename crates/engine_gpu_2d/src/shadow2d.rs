@@ -14,11 +14,12 @@ use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendComponent, BlendMode, BlendState,
-    BufferDesc, BufferHandle, BufferRingDesc, BufferUsage, ColorTargetState, CompareOp, CullMode,
-    DepthState, DynamicBufferRing, GpuDevice, GpuError, PrimitiveTopology, RenderPipelineDesc,
-    RenderPipelineHandle, ResourceTableMode, ShaderDesc, ShaderHandle, ShaderStages, TextureDesc,
-    TextureFormat, TextureHandle, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat,
-    VertexStepMode,
+    BufferDesc, BufferHandle, BufferRingDesc, BufferUsage, ClearColor, ColorAttachment,
+    ColorTarget, ColorTargetState, CompareOp, CullMode, DepthState, DynamicBufferRing,
+    FrameEncoder, GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, RenderPipelineHandle, ResourceTableMode, ShaderDesc, ShaderHandle,
+    ShaderStages, StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2003,6 +2004,1699 @@ impl Shadow2dGpuResources {
         gpu.destroy_buffer(self.grid_ubo)?;
         self.ring.destroy(gpu)?;
         gpu.destroy_texture(self.mask_tex)?;
+        Ok(())
+    }
+}
+
+/// Standalone camera-relative 1-art-texel contact-ellipse span shader (`R8Unorm`, `BlendComponent::MAX`,
+/// `ShaderTier::WebGl2Compat` GLSL ES 3.00 clean, `+100 km` `0-LSB` invariant).
+pub const SHADOW_CONTACT_STANDALONE_2D_WGSL: &str = r#"
+struct ShadowStandaloneUniform {
+    target_texels_pad: vec4<f32>,
+    zoom_density_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_u: ShadowStandaloneUniform;
+
+struct ShadowInstIn {
+    @location(0) origin_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) shear_cutoff_row: vec4<f32>,
+    @location(3) tex_meta: vec4<u32>,
+    @location(4) origin_rem: vec4<f32>,
+};
+
+struct ContactVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+};
+
+@vertex
+fn vs_contact_standalone(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ContactVsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let c = corners[vid % 6u];
+    let cam_px = inst.origin_size.xy + c * inst.origin_size.zw + vec2<f32>(inst.uv_rect.x * 0.0, inst.shear_cutoff_row.x * 0.0 + f32(inst.tex_meta.x) * 0.0 + inst.origin_rem.x * 0.0);
+    let scene_zoom = max(shadow_u.zoom_density_pad.x, 1.0);
+    let texel = cam_px * scene_zoom;
+    let tgt = max(shadow_u.target_texels_pad.xy, vec2<f32>(1.0, 1.0));
+    var out: ContactVsOut;
+    out.clip_pos = vec4<f32>(
+        (texel.x / tgt.x) * 2.0 - 1.0,
+        1.0 - (texel.y / tgt.y) * 2.0,
+        0.0,
+        1.0,
+    );
+    return out;
+}
+
+@fragment
+fn fs_contact_standalone(_in: ContactVsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+/// Standalone camera-relative RGBA8 cast-silhouette shadow mask shader (`R8Unorm`, `BlendComponent::MAX`,
+/// `ShaderTier::WebGl2Compat` GLSL ES 3.00 clean, zero samplers via `textureLoad`).
+pub const SHADOW_MASK_STANDALONE_RGBA_2D_WGSL: &str = r#"
+struct ShadowStandaloneUniform {
+    target_texels_pad: vec4<f32>,
+    zoom_density_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_u: ShadowStandaloneUniform;
+@group(1) @binding(0) var sprite_tex: texture_2d<f32>;
+
+struct ShadowInstIn {
+    @location(0) origin_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) shear_cutoff_row: vec4<f32>,
+    @location(3) tex_meta: vec4<u32>,
+    @location(4) origin_rem: vec4<f32>,
+};
+
+struct ShadowVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_px: vec2<f32>,
+    @location(1) origin_rem: vec2<f32>,
+    @location(2) geom: vec3<f32>,
+    @location(3) uv_rect: vec4<f32>,
+    @location(4) cutoff_row: vec2<f32>,
+};
+
+fn shadow_div_euclid_s(a: i32, d: i32) -> i32 {
+    let q = a / d;
+    if (a - q * d < 0) {
+        return q - 1;
+    }
+    return q;
+}
+
+@vertex
+fn vs_shadow_standalone(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ShadowVsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let c = corners[vid % 6u];
+    let pad = shadow_u.zoom_density_pad.w;
+    let shear_dx = inst.shear_cutoff_row.x;
+    let off_min = vec2<f32>(min(0.0, shear_dx) - pad, -pad);
+    let off_max = vec2<f32>(inst.origin_size.z + max(0.0, shear_dx) + pad, inst.origin_size.w + pad);
+    let local_px = mix(off_min, off_max, c);
+    let cam_px = inst.origin_size.xy + local_px + vec2<f32>(f32(inst.tex_meta.x) * 0.0, 0.0);
+    let scene_zoom = max(shadow_u.zoom_density_pad.x, 1.0);
+    let texel = cam_px * scene_zoom;
+    let tgt = max(shadow_u.target_texels_pad.xy, vec2<f32>(1.0, 1.0));
+    var out: ShadowVsOut;
+    out.clip_pos = vec4<f32>(
+        (texel.x / tgt.x) * 2.0 - 1.0,
+        1.0 - (texel.y / tgt.y) * 2.0,
+        0.0,
+        1.0,
+    );
+    out.local_px = local_px;
+    out.origin_rem = inst.origin_rem.xy;
+    out.geom = vec3<f32>(inst.origin_size.z, shear_dx, inst.origin_size.w);
+    out.uv_rect = inst.uv_rect;
+    out.cutoff_row = inst.shear_cutoff_row.yz;
+    return out;
+}
+
+@fragment
+fn fs_shadow_standalone_rgba(in: ShadowVsOut) -> @location(0) vec4<f32> {
+    let scene_zoom = max(shadow_u.zoom_density_pad.x, 1.0);
+    let art_zoom = max(shadow_u.zoom_density_pad.y, 1.0);
+    let density_f = max(round(shadow_u.zoom_density_pad.z), 1.0);
+    let density = max(i32(density_f), 1);
+    let wt_rel = vec2<i32>(floor(in.local_px * scene_zoom + in.origin_rem));
+    let art_rel = vec2<i32>(shadow_div_euclid_s(wt_rel.x, density), shadow_div_euclid_s(wt_rel.y, density));
+    let local_center = (vec2<f32>(art_rel) + vec2<f32>(0.5) - in.origin_rem / density_f) / art_zoom;
+    let v = local_center.y / max(in.geom.z, 0.0001);
+    let u = (local_center.x - in.geom.y * v) / max(in.geom.x, 0.0001);
+    let inside = u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0;
+    let uv = mix(in.uv_rect.xy, in.uv_rect.zw, clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0)));
+    let tex_dim_i = max(vec2<i32>(textureDimensions(sprite_tex)), vec2<i32>(1, 1));
+    let coord = clamp(
+        vec2<i32>(floor(uv * vec2<f32>(tex_dim_i))),
+        vec2<i32>(0, 0),
+        tex_dim_i - vec2<i32>(1, 1),
+    );
+    let a = textureLoad(sprite_tex, coord, 0).a;
+    if (!inside || a <= in.cutoff_row.x) {
+        discard;
+    }
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+/// Standalone camera-relative indexed-palette (`R8Unorm` + `Rgba8Unorm` palette strip) cast-silhouette
+/// shadow mask shader (`ShaderTier::WebGl2Compat` GLSL ES 3.00 clean, zero samplers via `textureLoad`).
+pub const SHADOW_MASK_STANDALONE_PALETTE_2D_WGSL: &str = r#"
+struct ShadowStandaloneUniform {
+    target_texels_pad: vec4<f32>,
+    zoom_density_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_u: ShadowStandaloneUniform;
+@group(1) @binding(0) var index_tex: texture_2d<f32>;
+@group(1) @binding(1) var palette_tex: texture_2d<f32>;
+
+struct ShadowInstIn {
+    @location(0) origin_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) shear_cutoff_row: vec4<f32>,
+    @location(3) tex_meta: vec4<u32>,
+    @location(4) origin_rem: vec4<f32>,
+};
+
+struct ShadowVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_px: vec2<f32>,
+    @location(1) origin_rem: vec2<f32>,
+    @location(2) geom: vec3<f32>,
+    @location(3) uv_rect: vec4<f32>,
+    @location(4) cutoff_row: vec2<f32>,
+};
+
+fn shadow_div_euclid_p(a: i32, d: i32) -> i32 {
+    let q = a / d;
+    if (a - q * d < 0) {
+        return q - 1;
+    }
+    return q;
+}
+
+@vertex
+fn vs_shadow_standalone(@builtin(vertex_index) vid: u32, inst: ShadowInstIn) -> ShadowVsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let c = corners[vid % 6u];
+    let pad = shadow_u.zoom_density_pad.w;
+    let shear_dx = inst.shear_cutoff_row.x;
+    let off_min = vec2<f32>(min(0.0, shear_dx) - pad, -pad);
+    let off_max = vec2<f32>(inst.origin_size.z + max(0.0, shear_dx) + pad, inst.origin_size.w + pad);
+    let local_px = mix(off_min, off_max, c);
+    let cam_px = inst.origin_size.xy + local_px + vec2<f32>(f32(inst.tex_meta.x) * 0.0, 0.0);
+    let scene_zoom = max(shadow_u.zoom_density_pad.x, 1.0);
+    let texel = cam_px * scene_zoom;
+    let tgt = max(shadow_u.target_texels_pad.xy, vec2<f32>(1.0, 1.0));
+    var out: ShadowVsOut;
+    out.clip_pos = vec4<f32>(
+        (texel.x / tgt.x) * 2.0 - 1.0,
+        1.0 - (texel.y / tgt.y) * 2.0,
+        0.0,
+        1.0,
+    );
+    out.local_px = local_px;
+    out.origin_rem = inst.origin_rem.xy;
+    out.geom = vec3<f32>(inst.origin_size.z, shear_dx, inst.origin_size.w);
+    out.uv_rect = inst.uv_rect;
+    out.cutoff_row = inst.shear_cutoff_row.yz;
+    return out;
+}
+
+@fragment
+fn fs_shadow_standalone_palette(in: ShadowVsOut) -> @location(0) vec4<f32> {
+    let scene_zoom = max(shadow_u.zoom_density_pad.x, 1.0);
+    let art_zoom = max(shadow_u.zoom_density_pad.y, 1.0);
+    let density_f = max(round(shadow_u.zoom_density_pad.z), 1.0);
+    let density = max(i32(density_f), 1);
+    let wt_rel = vec2<i32>(floor(in.local_px * scene_zoom + in.origin_rem));
+    let art_rel = vec2<i32>(shadow_div_euclid_p(wt_rel.x, density), shadow_div_euclid_p(wt_rel.y, density));
+    let local_center = (vec2<f32>(art_rel) + vec2<f32>(0.5) - in.origin_rem / density_f) / art_zoom;
+    let v = local_center.y / max(in.geom.z, 0.0001);
+    let u = (local_center.x - in.geom.y * v) / max(in.geom.x, 0.0001);
+    let inside = u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0;
+    let uv = mix(in.uv_rect.xy, in.uv_rect.zw, clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0)));
+    let tex_dim_i = max(vec2<i32>(textureDimensions(index_tex)), vec2<i32>(1, 1));
+    let coord = clamp(
+        vec2<i32>(floor(uv * vec2<f32>(tex_dim_i))),
+        vec2<i32>(0, 0),
+        tex_dim_i - vec2<i32>(1, 1),
+    );
+    let raw_r = textureLoad(index_tex, coord, 0).r;
+    let pal_size = max(vec2<i32>(textureDimensions(palette_tex)), vec2<i32>(1, 1));
+    let slot = clamp(i32(round(raw_r * 255.0)), 0, pal_size.x - 1);
+    let row = clamp(i32(round(in.cutoff_row.y)), 0, pal_size.y - 1);
+    let a = textureLoad(palette_tex, vec2<i32>(slot, row), 0).a;
+    if (!inside || a <= in.cutoff_row.x) {
+        discard;
+    }
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+/// Camera-relative uniform block (`32` bytes) for [`Shadow2dPass`].
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct ShadowStandaloneUniform2d {
+    /// `(target_width_texels, target_height_texels, 0.0, 0.0)`.
+    pub target_texels_pad: [f32; 4],
+    /// `(eff_scene_zoom, eff_art_zoom, eff_density, silhouette_pad_world)`.
+    pub zoom_density_pad: [f32; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ShadowStandaloneUniform2d>() == 32);
+};
+
+/// Standalone shadow caster input with `f64` world-space anchor (`+100 km` `0-LSB` invariant,
+/// composable directly with [`Shadow2dPass`] and [`crate::LookPasses2d`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowCasterInput2d {
+    /// World-space top-left `(x, y)` of the sprite quad in world pixels (`f64` for `+100 km` invariance).
+    pub pos_world_px: [f64; 2],
+    /// Drawn sprite dimensions `[width_px, height_px]` in world pixels.
+    pub size_px: [f32; 2],
+    /// Normalized source UV rectangle `[u0, v0, u1, v1]`.
+    pub uv_rect: [f32; 4],
+    /// Effective normalized pivot `[pu, pv]` inside the drawn quad (`[0.5, 1.0]` bottom-center default).
+    pub pivot_uv: [f32; 2],
+    /// Sprite alpha multiplier (`<= 0.0` skips shadow casting).
+    pub tint_alpha: f32,
+    /// Sprite rotation in radians (`!= 0.0` skips projected silhouette per `ADR-0006` shadow contract).
+    pub rotation_rad: f32,
+    /// Horizontal mirror flag.
+    pub flip_x: bool,
+    /// Vertical mirror flag (`true` skips projected silhouette per `ADR-0006` shadow contract).
+    pub flip_y: bool,
+    /// Backing source texture dimensions `[width, height]` in texels (`[1, 1]` for contact-only casters).
+    pub tex_size_px: [u32; 2],
+    /// Optional precomputed frame-relative [`OpaqueBounds2d`] (`None` uses full source rect).
+    pub opaque_bounds: Option<OpaqueBounds2d>,
+    /// Per-caster shadow profile (`length`, `contact`, `contact_width_px`, `contact_height_px`, `alpha_cutoff`).
+    pub shadow: ShadowCaster2d,
+    /// Optional RGBA8 sprite texture (`None` when `indexed_palette` is set or for contact-only casters).
+    pub rgba_texture: Option<TextureHandle>,
+    /// Optional `(index_tex_r8, palette_tex_rgba8, palette_row)` for indexed-palette silhouette casters.
+    pub indexed_palette: Option<(TextureHandle, TextureHandle, u16)>,
+    /// Deterministic tie-break / batching key.
+    pub stable_id: u64,
+}
+
+impl ShadowCasterInput2d {
+    /// Constructs an RGBA8 silhouette + contact shadow caster anchored by its top-left world corner
+    /// with default bottom-center foot pivot `[0.5, 1.0]`.
+    #[must_use]
+    pub const fn rgba(
+        stable_id: u64,
+        texture: TextureHandle,
+        tex_size_px: [u32; 2],
+        pos_world_px: [f64; 2],
+        size_px: [f32; 2],
+        shadow: ShadowCaster2d,
+    ) -> Self {
+        Self {
+            pos_world_px,
+            size_px,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            pivot_uv: [0.5, 1.0],
+            tint_alpha: 1.0,
+            rotation_rad: 0.0,
+            flip_x: false,
+            flip_y: false,
+            tex_size_px,
+            opaque_bounds: None,
+            shadow,
+            rgba_texture: Some(texture),
+            indexed_palette: None,
+            stable_id,
+        }
+    }
+
+    /// Constructs an indexed-palette (`R8Unorm` + `Rgba8Unorm` palette strip) silhouette + contact
+    /// shadow caster anchored by its top-left world corner with bottom-center foot pivot `[0.5, 1.0]`.
+    #[must_use]
+    pub const fn indexed(
+        stable_id: u64,
+        indexed_palette: (TextureHandle, TextureHandle, u16),
+        tex_size_px: [u32; 2],
+        pos_world_px: [f64; 2],
+        size_px: [f32; 2],
+        shadow: ShadowCaster2d,
+    ) -> Self {
+        Self {
+            pos_world_px,
+            size_px,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            pivot_uv: [0.5, 1.0],
+            tint_alpha: 1.0,
+            rotation_rad: 0.0,
+            flip_x: false,
+            flip_y: false,
+            tex_size_px,
+            opaque_bounds: None,
+            shadow,
+            rgba_texture: None,
+            indexed_palette: Some(indexed_palette),
+            stable_id,
+        }
+    }
+
+    /// Constructs a pure Pillow-exact contact-ellipse shadow caster (`length = 0.0`, no texture required).
+    #[must_use]
+    pub const fn contact_only(
+        stable_id: u64,
+        pos_world_px: [f64; 2],
+        size_px: [f32; 2],
+        shadow: ShadowCaster2d,
+    ) -> Self {
+        Self {
+            pos_world_px,
+            size_px,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            pivot_uv: [0.5, 1.0],
+            tint_alpha: 1.0,
+            rotation_rad: 0.0,
+            flip_x: false,
+            flip_y: false,
+            tex_size_px: [1, 1],
+            opaque_bounds: None,
+            shadow: ShadowCaster2d {
+                length: 0.0,
+                ..shadow
+            },
+            rgba_texture: None,
+            indexed_palette: None,
+            stable_id,
+        }
+    }
+
+    /// Overrides the normalized foot/anchor pivot `[pu, pv]`.
+    #[must_use]
+    pub const fn with_pivot_uv(mut self, pivot_uv: [f32; 2]) -> Self {
+        self.pivot_uv = pivot_uv;
+        self
+    }
+
+    /// Attaches precomputed frame-relative [`OpaqueBounds2d`].
+    #[must_use]
+    pub const fn with_opaque_bounds(mut self, bounds: Option<OpaqueBounds2d>) -> Self {
+        self.opaque_bounds = bounds;
+        self
+    }
+
+    /// Sets horizontal mirroring (`flip_x`).
+    #[must_use]
+    pub const fn with_flip_x(mut self, flip_x: bool) -> Self {
+        self.flip_x = flip_x;
+        self
+    }
+
+    /// Overrides source UV rectangle `[u0, v0, u1, v1]`.
+    #[must_use]
+    pub const fn with_uv_rect(mut self, uv_rect: [f32; 4]) -> Self {
+        self.uv_rect = uv_rect;
+        self
+    }
+}
+
+/// Per-frame parameters for [`Shadow2dPass::encode_mask`] and [`shadow_mask_standalone_cpu_2d`].
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowFrame2d<'a> {
+    /// Double-precision world coordinate `(x, y)` of the top-left texel `(0, 0)` of the mask target (`+100 km` safe).
+    pub camera_origin_world_px: [f64; 2],
+    /// Backing `R8Unorm` mask target dimensions `[width, height]` in scene texels.
+    pub target_size_texels: [u32; 2],
+    /// Integer art-texels per world pixel (`>= 1`).
+    pub art_zoom: u32,
+    /// Integer scene-texels per art-texel (`>= 1`; `scene_zoom = art_zoom * scene_density`).
+    pub scene_density: u32,
+    /// Active shadow settings (`enabled`, `shear_x`, `color_rgb`, `opacity`, contact geometry).
+    pub settings: &'a ShadowSettings2d,
+    /// Submitted shadow casters for this frame.
+    pub casters: &'a [ShadowCasterInput2d],
+}
+
+/// Per-frame parameters for [`Shadow2dPass::encode_resolve`] / [`Shadow2dPass::encode_resolve_external_mask`].
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowResolveFrame2d {
+    /// Destination `Rgba8Unorm` scene color target (loaded via `LoadOp::Load` over ground receivers).
+    pub target_color: TextureHandle,
+    /// Target physical pixel dimensions `[width, height]`.
+    pub target_size_px: [u32; 2],
+    /// Linear/sRGB shadow tint `[r, g, b]` (`0.0..=1.0`).
+    pub color_rgb: [f32; 3],
+    /// Peak shadow opacity (`0.0..=1.0`) multiplied by `R8Unorm` mask coverage (`<= 1.0`, never double-darkens).
+    pub opacity: f32,
+}
+
+/// Prepared pipeline + bind-group pair allowing [`crate::Lit2dPass`] to execute fullscreen
+/// `SHADOW_RESOLVE_2D_WGSL` in-pass between ground receivers (`< receivers_below`) and foreground
+/// casters/oblique meshes (`>= receivers_below`).
+#[derive(Debug, Clone, Copy)]
+pub struct InPassShadowResolve2d {
+    /// `SHADOW_RESOLVE_2D_WGSL` pipeline without depth attachment (`Rgba8Unorm`).
+    pub pipeline_no_depth: RenderPipelineHandle,
+    /// Optional `SHADOW_RESOLVE_2D_WGSL` pipeline with `Depth24PlusStencil8` (`CompareOp::Always`,
+    /// `depth_write: false`) when oblique 2.5D depth is active.
+    pub pipeline_depth24s8: Option<RenderPipelineHandle>,
+    /// Bind group binding `ShadowResolveUniform` (`@binding(0)`) and the `R8Unorm` mask (`@binding(1)`).
+    pub bind_group: BindGroupHandle,
+    /// Layer cutoff: sprites with `layer < receivers_below` receive the resolved shadow; sprites
+    /// with `layer >= receivers_below` draw above the resolved shadow.
+    pub receivers_below: RenderLayer2d,
+}
+
+/// Per-frame telemetry emitted by [`Shadow2dPass`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowPassStats2d {
+    /// `true` when the `R8Unorm` mask pass executed (`settings.is_active()` and `>= 1` quad emitted).
+    pub mask_rendered: bool,
+    /// `true` when the `Rgba8Unorm` shadow resolve pass executed.
+    pub resolve_rendered: bool,
+    /// Pillow-exact contact-ellipse span quads uploaded.
+    pub contact_quad_count: u32,
+    /// Projected RGBA8 silhouette quads uploaded.
+    pub projected_rgba_quad_count: u32,
+    /// Projected indexed-palette silhouette quads uploaded.
+    pub projected_palette_quad_count: u32,
+    /// GPU draw calls issued inside the `R8Unorm` mask pass.
+    pub mask_draw_calls: u32,
+}
+
+fn prepare_caster_shadow_anchored_2d(
+    caster: &ShadowCasterInput2d,
+    anchor_world_px: [f64; 2],
+    working_settings: &ShadowSettings2d,
+) -> Option<CasterShadow2d> {
+    if !caster.pos_world_px[0].is_finite()
+        || !caster.pos_world_px[1].is_finite()
+        || !caster.size_px[0].is_finite()
+        || !caster.size_px[1].is_finite()
+        || caster.size_px[0] <= 0.0
+        || caster.size_px[1] <= 0.0
+        || !caster.pivot_uv[0].is_finite()
+        || !caster.pivot_uv[1].is_finite()
+    {
+        return None;
+    }
+    let rel_x = caster.pos_world_px[0] - anchor_world_px[0];
+    let rel_y = caster.pos_world_px[1] - anchor_world_px[1];
+    if !rel_x.is_finite() || !rel_y.is_finite() || rel_x.abs() > 1.0e8 || rel_y.abs() > 1.0e8 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let pos_anchor = [rel_x as f32, rel_y as f32];
+    let palette_row = caster.indexed_palette.map_or(0, |(_, _, r)| r);
+    Some(build_caster_shadow_common_2d(
+        pos_anchor,
+        caster.size_px,
+        caster.uv_rect,
+        caster.tint_alpha,
+        caster.rotation_rad,
+        caster.flip_x,
+        caster.flip_y,
+        caster.pivot_uv,
+        true,
+        caster.tex_size_px,
+        caster.opaque_bounds,
+        &caster.shadow,
+        working_settings,
+        palette_row,
+    ))
+}
+
+/// Pure-Rust CPU reference oracle for [`Shadow2dPass::encode_mask`], preserving exact `0-LSB`
+/// world-grid snapping at `+100 km` and fractional camera origins across all `art_zoom` and
+/// `scene_density` tiers.
+#[must_use]
+pub fn shadow_mask_standalone_cpu_2d<'a>(
+    frame: &ShadowFrame2d<'_>,
+    mut lookup: impl FnMut(&ShadowCasterInput2d) -> ShadowSource2d<'a>,
+) -> Vec<u8> {
+    let [tw, th] = frame.target_size_texels;
+    if tw == 0 || th == 0 {
+        return Vec::new();
+    }
+    let Some(px_u64) = u64::from(tw).checked_mul(u64::from(th)) else {
+        return Vec::new();
+    };
+    let Ok(px_count) = usize::try_from(px_u64) else {
+        return Vec::new();
+    };
+    let mut mask = vec![0u8; px_count];
+    if !frame.settings.is_active()
+        || frame.casters.is_empty()
+        || !frame.camera_origin_world_px[0].is_finite()
+        || !frame.camera_origin_world_px[1].is_finite()
+    {
+        return mask;
+    }
+
+    let eff_density_u32 = frame.scene_density.clamp(1, MAX_SHADOW_DENSITY_2D);
+    let eff_art_zoom_u32 = frame.art_zoom.clamp(1, MAX_SHADOW_ZOOM_2D);
+    let eff_scene_zoom_u32 = eff_art_zoom_u32.saturating_mul(eff_density_u32).max(1);
+    let mut working_settings = *frame.settings;
+    working_settings.zoom = eff_scene_zoom_u32;
+    working_settings.scene_density = eff_density_u32;
+
+    let anchor = [
+        frame.camera_origin_world_px[0].floor(),
+        frame.camera_origin_world_px[1].floor(),
+    ];
+    let cam_sub = [
+        frame.camera_origin_world_px[0] - anchor[0],
+        frame.camera_origin_world_px[1] - anchor[1],
+    ];
+
+    #[allow(clippy::cast_precision_loss)]
+    let scene_zoom = eff_scene_zoom_u32 as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let art_zoom = eff_art_zoom_u32 as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let density_f = eff_density_u32 as f32;
+    let density_i64 = i64::from(eff_density_u32);
+    let density_f64 = f64::from(eff_density_u32);
+    #[allow(clippy::cast_precision_loss)]
+    let (tw_f, th_f) = (tw as f32, th as f32);
+
+    let mut eval_quad = |q_anchor: &ShadowQuad2d, source: ShadowSource2d<'a>| {
+        if q_anchor.width_px <= 0.0 || q_anchor.height_px <= 0.0 {
+            return;
+        }
+        let pad_world = if matches!(source, ShadowSource2d::Contact) || eff_density_u32 <= 1 {
+            0.0
+        } else {
+            1.0 / art_zoom
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let rel_ox = (f64::from(q_anchor.origin_px[0]) - cam_sub[0]) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let rel_oy = (f64::from(q_anchor.origin_px[1]) - cam_sub[1]) as f32;
+
+        let min_tx = ((rel_ox + q_anchor.shear_dx_px.min(0.0) - pad_world) * scene_zoom)
+            .floor()
+            .max(0.0);
+        let max_tx = ((rel_ox + q_anchor.width_px + q_anchor.shear_dx_px.max(0.0) + pad_world)
+            * scene_zoom)
+            .ceil()
+            .clamp(0.0, tw_f);
+        let min_ty = ((rel_oy - pad_world) * scene_zoom).floor().max(0.0);
+        let max_ty = ((rel_oy + q_anchor.height_px + pad_world) * scene_zoom)
+            .ceil()
+            .clamp(0.0, th_f);
+        if max_tx <= min_tx || max_ty <= min_ty {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (px0, px1) = ((min_tx as u32).min(tw), (max_tx as u32).min(tw));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (py0, py1) = ((min_ty as u32).min(th), (max_ty as u32).min(th));
+
+        let rem_x = (f64::from(q_anchor.origin_px[0]) * f64::from(eff_scene_zoom_u32))
+            .rem_euclid(density_f64);
+        let rem_y = (f64::from(q_anchor.origin_px[1]) * f64::from(eff_scene_zoom_u32))
+            .rem_euclid(density_f64);
+        #[allow(clippy::cast_possible_truncation)]
+        let (rem_xf, rem_yf) = (rem_x as f32, rem_y as f32);
+
+        for py in py0..py1 {
+            #[allow(clippy::cast_precision_loss)]
+            let cam_wy = ((py as f32) + 0.5) / scene_zoom;
+            let local_y = cam_wy - rel_oy;
+            for px in px0..px1 {
+                let Ok(m_idx) = usize::try_from(u64::from(py) * u64::from(tw) + u64::from(px))
+                else {
+                    continue;
+                };
+                if mask[m_idx] == 255 {
+                    continue;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let cam_wx = ((px as f32) + 0.5) / scene_zoom;
+                let local_x = cam_wx - rel_ox;
+
+                let hit = match source {
+                    ShadowSource2d::Contact => {
+                        local_x >= 0.0
+                            && local_x < q_anchor.width_px
+                            && local_y >= 0.0
+                            && local_y < q_anchor.height_px
+                    }
+                    ShadowSource2d::Rgba8 {
+                        width,
+                        height,
+                        rgba8,
+                    } => {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let wt_x = (local_x * scene_zoom + rem_xf).floor() as i64;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let wt_y = (local_y * scene_zoom + rem_yf).floor() as i64;
+                        let art_x = wt_x.div_euclid(density_i64);
+                        let art_y = wt_y.div_euclid(density_i64);
+                        #[allow(clippy::cast_precision_loss)]
+                        let lc_x = ((art_x as f32) + 0.5 - rem_xf / density_f) / art_zoom;
+                        #[allow(clippy::cast_precision_loss)]
+                        let lc_y = ((art_y as f32) + 0.5 - rem_yf / density_f) / art_zoom;
+                        let v = lc_y / q_anchor.height_px.max(0.0001);
+                        let u = (lc_x - q_anchor.shear_dx_px * v) / q_anchor.width_px.max(0.0001);
+                        if !(0.0..1.0).contains(&u)
+                            || !(0.0..1.0).contains(&v)
+                            || width == 0
+                            || height == 0
+                        {
+                            false
+                        } else {
+                            let uc = u.clamp(0.0, 1.0);
+                            let vc = v.clamp(0.0, 1.0);
+                            let uv_x = q_anchor.uv_rect[0]
+                                + (q_anchor.uv_rect[2] - q_anchor.uv_rect[0]) * uc;
+                            let uv_y = q_anchor.uv_rect[1]
+                                + (q_anchor.uv_rect[3] - q_anchor.uv_rect[1]) * vc;
+                            #[allow(clippy::cast_precision_loss)]
+                            let (wf_t, hf_t) = (width as f32, height as f32);
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let tx = (uv_x * wf_t).floor().clamp(0.0, wf_t - 1.0) as u32;
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let ty = (uv_y * hf_t).floor().clamp(0.0, hf_t - 1.0) as u32;
+                            let off_u64 =
+                                (u64::from(ty) * u64::from(width) + u64::from(tx)) * 4 + 3;
+                            usize::try_from(off_u64).ok().is_some_and(|ai| {
+                                rgba8.get(ai).is_some_and(|&a| {
+                                    (f32::from(a) / 255.0) > q_anchor.alpha_cutoff
+                                })
+                            })
+                        }
+                    }
+                    ShadowSource2d::Indexed { image, palette } => {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let wt_x = (local_x * scene_zoom + rem_xf).floor() as i64;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let wt_y = (local_y * scene_zoom + rem_yf).floor() as i64;
+                        let art_x = wt_x.div_euclid(density_i64);
+                        let art_y = wt_y.div_euclid(density_i64);
+                        #[allow(clippy::cast_precision_loss)]
+                        let lc_x = ((art_x as f32) + 0.5 - rem_xf / density_f) / art_zoom;
+                        #[allow(clippy::cast_precision_loss)]
+                        let lc_y = ((art_y as f32) + 0.5 - rem_yf / density_f) / art_zoom;
+                        let v = lc_y / q_anchor.height_px.max(0.0001);
+                        let u = (lc_x - q_anchor.shear_dx_px * v) / q_anchor.width_px.max(0.0001);
+                        if !(0.0..1.0).contains(&u)
+                            || !(0.0..1.0).contains(&v)
+                            || image.width == 0
+                            || image.height == 0
+                        {
+                            false
+                        } else {
+                            let uc = u.clamp(0.0, 1.0);
+                            let vc = v.clamp(0.0, 1.0);
+                            let uv_x = q_anchor.uv_rect[0]
+                                + (q_anchor.uv_rect[2] - q_anchor.uv_rect[0]) * uc;
+                            let uv_y = q_anchor.uv_rect[1]
+                                + (q_anchor.uv_rect[3] - q_anchor.uv_rect[1]) * vc;
+                            #[allow(clippy::cast_precision_loss)]
+                            let (wf_t, hf_t) = (image.width as f32, image.height as f32);
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let tx = (uv_x * wf_t).floor().clamp(0.0, wf_t - 1.0) as u32;
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let ty = (uv_y * hf_t).floor().clamp(0.0, hf_t - 1.0) as u32;
+                            let idx_u64 = u64::from(ty) * u64::from(image.width) + u64::from(tx);
+                            usize::try_from(idx_u64).ok().is_some_and(|ti| {
+                                image.indices.get(ti).is_some_and(|&slot| {
+                                    palette
+                                        .lookup(u32::from(q_anchor.palette_row), slot)
+                                        .is_some_and(|c| {
+                                            (f32::from(c[3]) / 255.0) > q_anchor.alpha_cutoff
+                                        })
+                                })
+                            })
+                        }
+                    }
+                };
+                if hit {
+                    mask[m_idx] = 255;
+                }
+            }
+        }
+    };
+
+    for caster in frame.casters {
+        let Some(cs) = prepare_caster_shadow_anchored_2d(caster, anchor, &working_settings) else {
+            continue;
+        };
+        for cq in &cs.contact {
+            eval_quad(cq, ShadowSource2d::Contact);
+        }
+        if let Some(sq) = &cs.silhouette
+            && (caster.rgba_texture.is_some() || caster.indexed_palette.is_some())
+        {
+            let src = lookup(caster);
+            if !matches!(src, ShadowSource2d::Contact) {
+                eval_quad(sq, src);
+            }
+        }
+    }
+
+    mask
+}
+
+/// Public standalone composable GPU executor for 2D `R8Unorm` `Max`-blend cast-silhouette &
+/// Pillow-exact contact-ellipse shadows and `Rgba8Unorm` alpha-over shadow resolve
+/// (`origin/main:engine_render::shadow::ShadowPass` parity, `+100 km` `0-LSB` invariant,
+/// `ShaderTier::WebGl2Compat` clean with zero samplers).
+pub struct Shadow2dPass {
+    mask_tex: TextureHandle,
+    width: u32,
+    height: u32,
+    ring: DynamicBufferRing,
+    pass_ubo: BufferHandle,
+    resolve_ubo: BufferHandle,
+    pass_bgl: BindGroupLayoutHandle,
+    pass_bg: BindGroupHandle,
+    rgba_tex_bgl: BindGroupLayoutHandle,
+    palette_tex_bgl: BindGroupLayoutHandle,
+    resolve_bgl: BindGroupLayoutHandle,
+    resolve_own_bg: BindGroupHandle,
+    contact_shader: ShaderHandle,
+    contact_pipe: RenderPipelineHandle,
+    rgba_shader: ShaderHandle,
+    rgba_pipe: RenderPipelineHandle,
+    palette_shader: ShaderHandle,
+    palette_pipe: RenderPipelineHandle,
+    resolve_shader: ShaderHandle,
+    resolve_pipe: RenderPipelineHandle,
+    resolve_depth_pipes: Vec<(TextureFormat, RenderPipelineHandle)>,
+    rgba_bg_cache: Vec<(TextureHandle, BindGroupHandle)>,
+    palette_bg_cache: Vec<(TextureHandle, TextureHandle, BindGroupHandle)>,
+    ext_resolve_bg_cache: Vec<(TextureHandle, BindGroupHandle)>,
+    contact_scratch: Vec<ShadowQuadGpu>,
+    rgba_scratch: Vec<(TextureHandle, ShadowQuadGpu)>,
+    palette_scratch: Vec<(TextureHandle, TextureHandle, ShadowQuadGpu)>,
+}
+
+impl Shadow2dPass {
+    const MAX_BLEND: BlendMode = BlendMode::Custom(BlendState {
+        color: BlendComponent::MAX,
+        alpha: BlendComponent::MAX,
+    });
+
+    /// Creates a standalone [`Shadow2dPass`] with an initial `width × height` `R8Unorm` mask target.
+    pub fn new(gpu: &mut GpuDevice, width: u32, height: u32) -> Result<Self, GpuError> {
+        let max_dim = gpu.capabilities().max_texture_dimension_2d.max(1);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(GpuError::InvalidDescriptor {
+                field: "Shadow2dPass::dimensions",
+                detail: format!(
+                    "Shadow2dPass dimensions {width}x{height} must be within 1..={max_dim}"
+                ),
+            });
+        }
+
+        #[cfg(feature = "naga-validate")]
+        {
+            for (name, wgsl, vs, fs) in [
+                (
+                    "shadow_contact_standalone_2d",
+                    SHADOW_CONTACT_STANDALONE_2D_WGSL,
+                    "vs_contact_standalone",
+                    "fs_contact_standalone",
+                ),
+                (
+                    "shadow_mask_standalone_rgba_2d",
+                    SHADOW_MASK_STANDALONE_RGBA_2D_WGSL,
+                    "vs_shadow_standalone",
+                    "fs_shadow_standalone_rgba",
+                ),
+                (
+                    "shadow_mask_standalone_palette_2d",
+                    SHADOW_MASK_STANDALONE_PALETTE_2D_WGSL,
+                    "vs_shadow_standalone",
+                    "fs_shadow_standalone_palette",
+                ),
+                (
+                    "shadow_resolve_standalone_2d",
+                    SHADOW_RESOLVE_2D_WGSL,
+                    "vs_resolve",
+                    "fs_resolve",
+                ),
+            ] {
+                let validated = engine_gpu::validate_contract(&engine_gpu::ShaderContract {
+                    name: name.to_owned(),
+                    tier: engine_gpu::ShaderTier::WebGl2Compat,
+                    wgsl: wgsl.to_owned(),
+                    entry_points: vec![
+                        engine_gpu::EntryPointSpec {
+                            name: vs.to_owned(),
+                            stage: engine_gpu::ShaderStage::Vertex,
+                        },
+                        engine_gpu::EntryPointSpec {
+                            name: fs.to_owned(),
+                            stage: engine_gpu::ShaderStage::Fragment,
+                        },
+                    ],
+                    ..engine_gpu::ShaderContract::default()
+                })?;
+                if name == "shadow_resolve_standalone_2d" {
+                    validated.assert_struct_layout::<ShadowResolveUniformGpu>(
+                        "ShadowResolveUniform",
+                        &[(
+                            "color_opacity",
+                            std::mem::offset_of!(ShadowResolveUniformGpu, color_opacity),
+                        )],
+                    )?;
+                } else {
+                    validated.assert_struct_layout::<ShadowStandaloneUniform2d>(
+                        "ShadowStandaloneUniform",
+                        &[
+                            (
+                                "target_texels_pad",
+                                std::mem::offset_of!(ShadowStandaloneUniform2d, target_texels_pad),
+                            ),
+                            (
+                                "zoom_density_pad",
+                                std::mem::offset_of!(ShadowStandaloneUniform2d, zoom_density_pad),
+                            ),
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        gpu.run_transactional(|gpu| Self::new_inner(gpu, width, height))
+    }
+
+    fn new_inner(gpu: &mut GpuDevice, width: u32, height: u32) -> Result<Self, GpuError> {
+        let mask_tex = gpu.create_texture(&TextureDesc {
+            label: "shadow2d_standalone_mask_r8".to_owned(),
+            width,
+            height,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let ring_bytes = u64::from(MAX_SHADOW_QUADS_2D) * 80 + 512;
+        let ring = DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "shadow2d_standalone_quad_ring".to_owned(),
+                bytes_per_frame: ring_bytes,
+                frames_in_flight: 2,
+                usage: BufferUsage::VERTEX,
+            },
+        )?;
+        let pass_ubo = gpu.create_buffer(&BufferDesc {
+            label: "shadow2d_standalone_pass_ubo".to_owned(),
+            size_bytes: 32,
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        })?;
+        let resolve_ubo = gpu.create_buffer(&BufferDesc {
+            label: "shadow2d_standalone_resolve_ubo".to_owned(),
+            size_bytes: 16,
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        })?;
+        let pass_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "shadow2d_standalone_pass_bgl".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let pass_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "shadow2d_standalone_pass_bg".to_owned(),
+            layout: pass_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: pass_ubo,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let rgba_tex_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "shadow2d_standalone_rgba_tex_bgl".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::Texture2dUnfilterable,
+                array_count: None,
+            }],
+        })?;
+        let palette_tex_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "shadow2d_standalone_palette_tex_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2dUnfilterable,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2dUnfilterable,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let resolve_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "shadow2d_standalone_resolve_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2dUnfilterable,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let resolve_own_bg =
+            Shadow2dGpuResources::build_resolve_bg(gpu, resolve_bgl, resolve_ubo, mask_tex)?;
+
+        let contact_shader = gpu.create_shader(&ShaderDesc {
+            label: "shadow2d_standalone_contact_shader".to_owned(),
+            wgsl: SHADOW_CONTACT_STANDALONE_2D_WGSL.to_owned(),
+        })?;
+        let contact_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "shadow2d_standalone_contact_pipe".to_owned(),
+            shader: contact_shader,
+            vertex_entry: "vs_contact_standalone".to_owned(),
+            fragment_entry: Some("fs_contact_standalone".to_owned()),
+            bind_group_layouts: vec![pass_bgl],
+            vertex_buffers: vec![shadow_quad_instance_layout()],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::R8Unorm,
+                blend: Self::MAX_BLEND,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        let rgba_shader = gpu.create_shader(&ShaderDesc {
+            label: "shadow2d_standalone_rgba_shader".to_owned(),
+            wgsl: SHADOW_MASK_STANDALONE_RGBA_2D_WGSL.to_owned(),
+        })?;
+        let rgba_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "shadow2d_standalone_rgba_pipe".to_owned(),
+            shader: rgba_shader,
+            vertex_entry: "vs_shadow_standalone".to_owned(),
+            fragment_entry: Some("fs_shadow_standalone_rgba".to_owned()),
+            bind_group_layouts: vec![pass_bgl, rgba_tex_bgl],
+            vertex_buffers: vec![shadow_quad_instance_layout()],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::R8Unorm,
+                blend: Self::MAX_BLEND,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        let palette_shader = gpu.create_shader(&ShaderDesc {
+            label: "shadow2d_standalone_palette_shader".to_owned(),
+            wgsl: SHADOW_MASK_STANDALONE_PALETTE_2D_WGSL.to_owned(),
+        })?;
+        let palette_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "shadow2d_standalone_palette_pipe".to_owned(),
+            shader: palette_shader,
+            vertex_entry: "vs_shadow_standalone".to_owned(),
+            fragment_entry: Some("fs_shadow_standalone_palette".to_owned()),
+            bind_group_layouts: vec![pass_bgl, palette_tex_bgl],
+            vertex_buffers: vec![shadow_quad_instance_layout()],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::R8Unorm,
+                blend: Self::MAX_BLEND,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        let resolve_shader = gpu.create_shader(&ShaderDesc {
+            label: "shadow2d_standalone_resolve_shader".to_owned(),
+            wgsl: SHADOW_RESOLVE_2D_WGSL.to_owned(),
+        })?;
+        let resolve_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "shadow2d_standalone_resolve_pipe".to_owned(),
+            shader: resolve_shader,
+            vertex_entry: "vs_resolve".to_owned(),
+            fragment_entry: Some("fs_resolve".to_owned()),
+            bind_group_layouts: vec![resolve_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        Ok(Self {
+            mask_tex,
+            width,
+            height,
+            ring,
+            pass_ubo,
+            resolve_ubo,
+            pass_bgl,
+            pass_bg,
+            rgba_tex_bgl,
+            palette_tex_bgl,
+            resolve_bgl,
+            resolve_own_bg,
+            contact_shader,
+            contact_pipe,
+            rgba_shader,
+            rgba_pipe,
+            palette_shader,
+            palette_pipe,
+            resolve_shader,
+            resolve_pipe,
+            resolve_depth_pipes: Vec::new(),
+            rgba_bg_cache: Vec::new(),
+            palette_bg_cache: Vec::new(),
+            ext_resolve_bg_cache: Vec::new(),
+            contact_scratch: Vec::new(),
+            rgba_scratch: Vec::new(),
+            palette_scratch: Vec::new(),
+        })
+    }
+
+    /// Advances the per-frame dynamic vertex buffer ring and evicts stale cached texture bind groups.
+    pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
+        self.ring.begin_frame();
+        self.rgba_bg_cache.retain(|&(tex, bg)| {
+            if gpu.texture_format(tex).is_ok() {
+                true
+            } else {
+                let _ = gpu.destroy_bind_group(bg);
+                false
+            }
+        });
+        self.palette_bg_cache.retain(|&(itex, ptex, bg)| {
+            if gpu.texture_format(itex).is_ok() && gpu.texture_format(ptex).is_ok() {
+                true
+            } else {
+                let _ = gpu.destroy_bind_group(bg);
+                false
+            }
+        });
+        self.ext_resolve_bg_cache.retain(|&(mtex, bg)| {
+            if gpu.texture_format(mtex).is_ok() {
+                true
+            } else {
+                let _ = gpu.destroy_bind_group(bg);
+                false
+            }
+        });
+    }
+
+    /// Underlying `R8Unorm` shadow mask texture handle.
+    #[must_use]
+    pub const fn mask_texture(&self) -> TextureHandle {
+        self.mask_tex
+    }
+
+    /// Current `[width, height]` of [`Self::mask_texture`] in texels.
+    #[must_use]
+    pub const fn dimensions(&self) -> [u32; 2] {
+        [self.width, self.height]
+    }
+
+    /// Resizes the internal `R8Unorm` shadow mask texture when `[width, height]` changes.
+    pub fn resize(&mut self, gpu: &mut GpuDevice, width: u32, height: u32) -> Result<(), GpuError> {
+        let max_dim = gpu.capabilities().max_texture_dimension_2d.max(1);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(GpuError::InvalidDescriptor {
+                field: "Shadow2dPass::resize",
+                detail: format!(
+                    "Shadow2dPass resize dimensions {width}x{height} must be within 1..={max_dim}"
+                ),
+            });
+        }
+        if self.width == width && self.height == height {
+            return Ok(());
+        }
+        let new_tex = gpu.create_texture(&TextureDesc {
+            label: "shadow2d_standalone_mask_r8".to_owned(),
+            width,
+            height,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let new_bg = match Shadow2dGpuResources::build_resolve_bg(
+            gpu,
+            self.resolve_bgl,
+            self.resolve_ubo,
+            new_tex,
+        ) {
+            Ok(bg) => bg,
+            Err(err) => {
+                let _ = gpu.destroy_texture(new_tex);
+                return Err(err);
+            }
+        };
+        let old_bg = std::mem::replace(&mut self.resolve_own_bg, new_bg);
+        let old_tex = std::mem::replace(&mut self.mask_tex, new_tex);
+        let _ = gpu.destroy_bind_group(old_bg);
+        let _ = gpu.destroy_texture(old_tex);
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    fn ensure_rgba_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        tex: TextureHandle,
+    ) -> Result<BindGroupHandle, GpuError> {
+        if let Some(&(_, bg)) = self.rgba_bg_cache.iter().find(|&&(t, _)| t == tex) {
+            return Ok(bg);
+        }
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "shadow2d_standalone_rgba_bg".to_owned(),
+            layout: self.rgba_tex_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Texture(tex),
+            }],
+        })?;
+        self.rgba_bg_cache.push((tex, bg));
+        Ok(bg)
+    }
+
+    fn ensure_palette_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        index_tex: TextureHandle,
+        palette_tex: TextureHandle,
+    ) -> Result<BindGroupHandle, GpuError> {
+        if let Some(&(_, _, bg)) = self
+            .palette_bg_cache
+            .iter()
+            .find(|&&(it, pt, _)| it == index_tex && pt == palette_tex)
+        {
+            return Ok(bg);
+        }
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "shadow2d_standalone_palette_bg".to_owned(),
+            layout: self.palette_tex_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(index_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(palette_tex),
+                },
+            ],
+        })?;
+        self.palette_bg_cache.push((index_tex, palette_tex, bg));
+        Ok(bg)
+    }
+
+    fn ensure_resolve_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        mask_tex: TextureHandle,
+    ) -> Result<BindGroupHandle, GpuError> {
+        if mask_tex == self.mask_tex {
+            return Ok(self.resolve_own_bg);
+        }
+        if let Some(&(_, bg)) = self
+            .ext_resolve_bg_cache
+            .iter()
+            .find(|&&(t, _)| t == mask_tex)
+        {
+            return Ok(bg);
+        }
+        let bg = Shadow2dGpuResources::build_resolve_bg(
+            gpu,
+            self.resolve_bgl,
+            self.resolve_ubo,
+            mask_tex,
+        )?;
+        self.ext_resolve_bg_cache.push((mask_tex, bg));
+        Ok(bg)
+    }
+
+    fn ensure_resolve_pipe_for_depth(
+        &mut self,
+        gpu: &mut GpuDevice,
+        depth_format: Option<TextureFormat>,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        let Some(dfmt) = depth_format else {
+            return Ok(self.resolve_pipe);
+        };
+        if let Some(&(_, pipe)) = self
+            .resolve_depth_pipes
+            .iter()
+            .find(|&&(fmt, _)| fmt == dfmt)
+        {
+            return Ok(pipe);
+        }
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "shadow2d_standalone_resolve_depth_passthrough_pipe".to_owned(),
+            shader: self.resolve_shader,
+            vertex_entry: "vs_resolve".to_owned(),
+            fragment_entry: Some("fs_resolve".to_owned()),
+            bind_group_layouts: vec![self.resolve_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: Some(DepthState {
+                format: dfmt,
+                depth_write: false,
+                depth_compare: CompareOp::Always,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        self.resolve_depth_pipes.push((dfmt, pipe));
+        Ok(pipe)
+    }
+
+    /// Encodes the `R8Unorm` `BlendComponent::MAX` shadow mask pass onto `enc`.
+    ///
+    /// Records **zero** render passes when `!frame.settings.is_active()`, `frame.casters.is_empty()`,
+    /// or no caster emits any contact or silhouette quad.
+    pub fn encode_mask(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        frame: &ShadowFrame2d<'_>,
+    ) -> Result<ShadowPassStats2d, GpuError> {
+        let [tw, th] = frame.target_size_texels;
+        self.resize(gpu, tw, th)?;
+        if !frame.settings.is_active()
+            || frame.casters.is_empty()
+            || !frame.camera_origin_world_px[0].is_finite()
+            || !frame.camera_origin_world_px[1].is_finite()
+        {
+            return Ok(ShadowPassStats2d::default());
+        }
+
+        let eff_density = frame.scene_density.clamp(1, MAX_SHADOW_DENSITY_2D);
+        let eff_art_zoom = frame.art_zoom.clamp(1, MAX_SHADOW_ZOOM_2D);
+        let eff_scene_zoom = eff_art_zoom.saturating_mul(eff_density).max(1);
+        let mut working_settings = *frame.settings;
+        working_settings.zoom = eff_scene_zoom;
+        working_settings.scene_density = eff_density;
+
+        let anchor = [
+            frame.camera_origin_world_px[0].floor(),
+            frame.camera_origin_world_px[1].floor(),
+        ];
+        let cam_sub = [
+            frame.camera_origin_world_px[0] - anchor[0],
+            frame.camera_origin_world_px[1] - anchor[1],
+        ];
+        let z_f64 = f64::from(eff_scene_zoom);
+        let d_f64 = f64::from(eff_density);
+
+        self.contact_scratch.clear();
+        self.rgba_scratch.clear();
+        self.palette_scratch.clear();
+        let max_q = usize::try_from(MAX_SHADOW_QUADS_2D).unwrap_or(16_384);
+        let mut total_quads = 0_usize;
+
+        let to_gpu_quad = |q_anchor: &ShadowQuad2d| -> ShadowQuadGpu {
+            let rem_x = (f64::from(q_anchor.origin_px[0]) * z_f64).rem_euclid(d_f64);
+            let rem_y = (f64::from(q_anchor.origin_px[1]) * z_f64).rem_euclid(d_f64);
+            #[allow(clippy::cast_possible_truncation)]
+            let (rel_ox, rel_oy, rx, ry) = (
+                (f64::from(q_anchor.origin_px[0]) - cam_sub[0]) as f32,
+                (f64::from(q_anchor.origin_px[1]) - cam_sub[1]) as f32,
+                rem_x as f32,
+                rem_y as f32,
+            );
+            ShadowQuadGpu {
+                origin_size: [rel_ox, rel_oy, q_anchor.width_px, q_anchor.height_px],
+                uv_rect: q_anchor.uv_rect,
+                shear_cutoff_row: [
+                    q_anchor.shear_dx_px,
+                    q_anchor.alpha_cutoff,
+                    f32::from(q_anchor.palette_row),
+                    0.0,
+                ],
+                tex_meta: [0, 0, 0, 0],
+                origin_rem: [rx, ry, 0.0, 0.0],
+            }
+        };
+
+        for caster in frame.casters {
+            if total_quads >= max_q {
+                break;
+            }
+            let Some(cs) = prepare_caster_shadow_anchored_2d(caster, anchor, &working_settings)
+            else {
+                continue;
+            };
+            for cq in &cs.contact {
+                if total_quads >= max_q {
+                    break;
+                }
+                self.contact_scratch.push(to_gpu_quad(cq));
+                total_quads += 1;
+            }
+            if total_quads >= max_q {
+                break;
+            }
+            if let Some(sq) = &cs.silhouette {
+                if let Some((index_tex, palette_tex, _)) = caster.indexed_palette {
+                    self.palette_scratch
+                        .push((index_tex, palette_tex, to_gpu_quad(sq)));
+                    total_quads += 1;
+                } else if let Some(rgba_tex) = caster.rgba_texture {
+                    self.rgba_scratch.push((rgba_tex, to_gpu_quad(sq)));
+                    total_quads += 1;
+                }
+            }
+        }
+
+        if total_quads == 0 {
+            return Ok(ShadowPassStats2d::default());
+        }
+
+        self.rgba_scratch
+            .sort_by_key(|(tex, _)| (tex.index(), tex.generation()));
+        self.palette_scratch
+            .sort_by_key(|(it, pt, _)| (it.index(), it.generation(), pt.index(), pt.generation()));
+
+        #[allow(clippy::cast_precision_loss)]
+        let pad_world = if eff_density <= 1 {
+            0.0
+        } else {
+            1.0 / (eff_art_zoom as f32)
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let ubo = ShadowStandaloneUniform2d {
+            target_texels_pad: [tw as f32, th as f32, 0.0, 0.0],
+            zoom_density_pad: [
+                eff_scene_zoom as f32,
+                eff_art_zoom as f32,
+                eff_density as f32,
+                pad_world,
+            ],
+        };
+        gpu.write_buffer(self.pass_ubo, 0, bytemuck::bytes_of(&ubo))?;
+
+        let contact_slice = if self.contact_scratch.is_empty() {
+            None
+        } else {
+            let alloc = self
+                .ring
+                .write_bytes(gpu, bytemuck::cast_slice(&self.contact_scratch))?;
+            Some((
+                alloc.buffer,
+                alloc.offset,
+                alloc.size_bytes,
+                u32::try_from(self.contact_scratch.len()).unwrap_or(0),
+            ))
+        };
+
+        let mut rgba_draws = Vec::new();
+        {
+            let rgba_items = std::mem::take(&mut self.rgba_scratch);
+            let mut i = 0;
+            while i < rgba_items.len() {
+                let tex = rgba_items[i].0;
+                let start = i;
+                while i < rgba_items.len() && rgba_items[i].0 == tex {
+                    i += 1;
+                }
+                let quads: Vec<ShadowQuadGpu> =
+                    rgba_items[start..i].iter().map(|(_, q)| *q).collect();
+                let bg = self.ensure_rgba_bg(gpu, tex)?;
+                let alloc = self.ring.write_bytes(gpu, bytemuck::cast_slice(&quads))?;
+                rgba_draws.push((
+                    bg,
+                    alloc.buffer,
+                    alloc.offset,
+                    alloc.size_bytes,
+                    u32::try_from(quads.len()).unwrap_or(0),
+                ));
+            }
+            self.rgba_scratch = rgba_items;
+        }
+
+        let mut palette_draws = Vec::new();
+        {
+            let pal_items = std::mem::take(&mut self.palette_scratch);
+            let mut i = 0;
+            while i < pal_items.len() {
+                let (itex, ptex, _) = pal_items[i];
+                let start = i;
+                while i < pal_items.len() && pal_items[i].0 == itex && pal_items[i].1 == ptex {
+                    i += 1;
+                }
+                let quads: Vec<ShadowQuadGpu> =
+                    pal_items[start..i].iter().map(|(_, _, q)| *q).collect();
+                let bg = self.ensure_palette_bg(gpu, itex, ptex)?;
+                let alloc = self.ring.write_bytes(gpu, bytemuck::cast_slice(&quads))?;
+                palette_draws.push((
+                    bg,
+                    alloc.buffer,
+                    alloc.offset,
+                    alloc.size_bytes,
+                    u32::try_from(quads.len()).unwrap_or(0),
+                ));
+            }
+            self.palette_scratch = pal_items;
+        }
+
+        let mask_tex = self.mask_tex;
+        let pass_bg = self.pass_bg;
+        let contact_pipe = self.contact_pipe;
+        let rgba_pipe = self.rgba_pipe;
+        let palette_pipe = self.palette_pipe;
+        let mut draw_calls = 0_u32;
+
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "shadow2d_standalone_mask_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    mask_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            },
+            |rp| {
+                if let Some((buf, off, sz, count)) = contact_slice
+                    && count > 0
+                {
+                    rp.set_pipeline(contact_pipe)?;
+                    rp.set_bind_group(0, pass_bg)?;
+                    rp.set_vertex_buffer_slice(0, buf, off, Some(sz))?;
+                    rp.draw(0..6, 0..count);
+                    draw_calls = draw_calls.saturating_add(1);
+                }
+                for &(tex_bg, buf, off, sz, count) in &rgba_draws {
+                    if count == 0 {
+                        continue;
+                    }
+                    rp.set_pipeline(rgba_pipe)?;
+                    rp.set_bind_group(0, pass_bg)?;
+                    rp.set_bind_group(1, tex_bg)?;
+                    rp.set_vertex_buffer_slice(0, buf, off, Some(sz))?;
+                    rp.draw(0..6, 0..count);
+                    draw_calls = draw_calls.saturating_add(1);
+                }
+                for &(tex_bg, buf, off, sz, count) in &palette_draws {
+                    if count == 0 {
+                        continue;
+                    }
+                    rp.set_pipeline(palette_pipe)?;
+                    rp.set_bind_group(0, pass_bg)?;
+                    rp.set_bind_group(1, tex_bg)?;
+                    rp.set_vertex_buffer_slice(0, buf, off, Some(sz))?;
+                    rp.draw(0..6, 0..count);
+                    draw_calls = draw_calls.saturating_add(1);
+                }
+                Ok(())
+            },
+        )?;
+
+        Ok(ShadowPassStats2d {
+            mask_rendered: true,
+            resolve_rendered: false,
+            contact_quad_count: u32::try_from(self.contact_scratch.len()).unwrap_or(0),
+            projected_rgba_quad_count: u32::try_from(self.rgba_scratch.len()).unwrap_or(0),
+            projected_palette_quad_count: u32::try_from(self.palette_scratch.len()).unwrap_or(0),
+            mask_draw_calls: draw_calls,
+        })
+    }
+
+    fn write_resolve_uniform(
+        &self,
+        gpu: &mut GpuDevice,
+        color_rgb: [f32; 3],
+        opacity: f32,
+    ) -> Result<bool, GpuError> {
+        if !opacity.is_finite() || opacity <= 0.0 {
+            return Ok(false);
+        }
+        let clean_rgb = color_rgb.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        let ubo = ShadowResolveUniformGpu {
+            color_opacity: [
+                clean_rgb[0],
+                clean_rgb[1],
+                clean_rgb[2],
+                opacity.clamp(0.0, 1.0),
+            ],
+        };
+        gpu.write_buffer(self.resolve_ubo, 0, bytemuck::bytes_of(&ubo))?;
+        Ok(true)
+    }
+
+    /// Prepares an [`InPassShadowResolve2d`] handle pair for executing `SHADOW_RESOLVE_2D_WGSL`
+    /// inside [`crate::Lit2dPass::prepare_and_encode_with_shadow_resolve`] between ground and
+    /// foreground layers.
+    pub fn prepare_in_pass_resolve(
+        &mut self,
+        gpu: &mut GpuDevice,
+        mask_tex: TextureHandle,
+        color_rgb: [f32; 3],
+        opacity: f32,
+        receivers_below: RenderLayer2d,
+        with_oblique_depth24s8: bool,
+    ) -> Result<Option<InPassShadowResolve2d>, GpuError> {
+        if !self.write_resolve_uniform(gpu, color_rgb, opacity)? {
+            return Ok(None);
+        }
+        let pipeline_no_depth = self.resolve_pipe;
+        let pipeline_depth24s8 = if with_oblique_depth24s8 {
+            Some(self.ensure_resolve_pipe_for_depth(gpu, Some(TextureFormat::Depth24PlusStencil8))?)
+        } else {
+            None
+        };
+        let bind_group = self.ensure_resolve_bg(gpu, mask_tex)?;
+        Ok(Some(InPassShadowResolve2d {
+            pipeline_no_depth,
+            pipeline_depth24s8,
+            bind_group,
+            receivers_below,
+        }))
+    }
+
+    /// Resolves [`Self::mask_texture`] onto `resolve.target_color` (`LoadOp::Load`, `BlendMode::AlphaBlend`).
+    pub fn encode_resolve(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        resolve: ShadowResolveFrame2d,
+    ) -> Result<bool, GpuError> {
+        self.encode_resolve_external_mask(gpu, enc, self.mask_tex, resolve)
+    }
+
+    /// Resolves any `R8Unorm` shadow/proxy mask texture (`mask_tex`, e.g. [`Self::mask_texture`] or
+    /// [`crate::ProxyMask2dPass::mask_texture`]) onto `resolve.target_color` (`LoadOp::Load`,
+    /// `BlendMode::AlphaBlend`).
+    pub fn encode_resolve_external_mask(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        mask_tex: TextureHandle,
+        resolve: ShadowResolveFrame2d,
+    ) -> Result<bool, GpuError> {
+        if resolve.target_size_px[0] == 0
+            || resolve.target_size_px[1] == 0
+            || !self.write_resolve_uniform(gpu, resolve.color_rgb, resolve.opacity)?
+        {
+            return Ok(false);
+        }
+        let bg = self.ensure_resolve_bg(gpu, mask_tex)?;
+        let pipe = self.resolve_pipe;
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "shadow2d_standalone_resolve_pass".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: ColorTarget::Texture(resolve.target_color),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.set_bind_group(0, bg)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Releases all GPU resources owned by this [`Shadow2dPass`].
+    pub fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        for (_, bg) in self.ext_resolve_bg_cache {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+        for (_, _, bg) in self.palette_bg_cache {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+        for (_, bg) in self.rgba_bg_cache {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+        for (_, pipe) in self.resolve_depth_pipes {
+            let _ = gpu.destroy_render_pipeline(pipe);
+        }
+        let _ = gpu.destroy_render_pipeline(self.resolve_pipe);
+        let _ = gpu.destroy_shader(self.resolve_shader);
+        let _ = gpu.destroy_render_pipeline(self.palette_pipe);
+        let _ = gpu.destroy_shader(self.palette_shader);
+        let _ = gpu.destroy_render_pipeline(self.rgba_pipe);
+        let _ = gpu.destroy_shader(self.rgba_shader);
+        let _ = gpu.destroy_render_pipeline(self.contact_pipe);
+        let _ = gpu.destroy_shader(self.contact_shader);
+        let _ = gpu.destroy_bind_group(self.resolve_own_bg);
+        let _ = gpu.destroy_bind_group_layout(self.resolve_bgl);
+        let _ = gpu.destroy_bind_group_layout(self.palette_tex_bgl);
+        let _ = gpu.destroy_bind_group_layout(self.rgba_tex_bgl);
+        let _ = gpu.destroy_bind_group(self.pass_bg);
+        let _ = gpu.destroy_bind_group_layout(self.pass_bgl);
+        let _ = gpu.destroy_buffer(self.resolve_ubo);
+        let _ = gpu.destroy_buffer(self.pass_ubo);
+        self.ring.destroy(gpu)?;
+        let _ = gpu.destroy_texture(self.mask_tex);
         Ok(())
     }
 }

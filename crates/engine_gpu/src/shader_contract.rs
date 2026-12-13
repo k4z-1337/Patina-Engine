@@ -272,6 +272,52 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
     let mut uses_binding_arrays = false;
     let mut uses_storage_textures = false;
     let mut uses_multisampled_textures = false;
+    let mut uses_sample_builtins = false;
+    let is_sample_builtin = |binding: Option<&naga::Binding>| -> bool {
+        matches!(
+            binding,
+            Some(naga::Binding::BuiltIn(
+                naga::BuiltIn::SampleIndex | naga::BuiltIn::SampleMask
+            ))
+        )
+    };
+    for (_, ty) in module.types.iter() {
+        if let naga::TypeInner::Struct { members, .. } = &ty.inner
+            && members
+                .iter()
+                .any(|m| is_sample_builtin(m.binding.as_ref()))
+        {
+            uses_sample_builtins = true;
+        }
+    }
+    for (_, func) in module.functions.iter() {
+        if func
+            .arguments
+            .iter()
+            .any(|a| is_sample_builtin(a.binding.as_ref()))
+            || func
+                .result
+                .as_ref()
+                .is_some_and(|r| is_sample_builtin(r.binding.as_ref()))
+        {
+            uses_sample_builtins = true;
+        }
+    }
+    for ep in &module.entry_points {
+        if ep
+            .function
+            .arguments
+            .iter()
+            .any(|a| is_sample_builtin(a.binding.as_ref()))
+            || ep
+                .function
+                .result
+                .as_ref()
+                .is_some_and(|r| is_sample_builtin(r.binding.as_ref()))
+        {
+            uses_sample_builtins = true;
+        }
+    }
     for (_, gv) in module.global_variables.iter() {
         if matches!(gv.space, naga::AddressSpace::Storage { .. }) {
             uses_storage_buffers = true;
@@ -337,7 +383,9 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
             let needs_fallback = uses_compute
                 || uses_storage_buffers
                 || uses_binding_arrays
-                || uses_storage_textures;
+                || uses_storage_textures
+                || uses_multisampled_textures
+                || uses_sample_builtins;
             let has_fallback = contract
                 .fallback_shader
                 .as_deref()
@@ -346,7 +394,7 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
                 return Err(GpuError::ShaderValidation {
                     name: contract.name.clone(),
                     detail: format!(
-                        "shader tagged {:?} uses modern GPU features (compute={uses_compute}, storage={uses_storage_buffers}, binding_arrays={uses_binding_arrays}, storage_textures={uses_storage_textures}) without declaring a non-empty `fallback_shader`",
+                        "shader tagged {:?} uses modern GPU features (compute={uses_compute}, storage={uses_storage_buffers}, binding_arrays={uses_binding_arrays}, storage_textures={uses_storage_textures}, msaa={uses_multisampled_textures}, sample_builtins={uses_sample_builtins}) without declaring a non-empty `fallback_shader`",
                         contract.tier
                     ),
                 });
@@ -562,7 +610,11 @@ fn check_webgl2_naga_ir(
                         | naga::MathFunction::Pack4x8snorm
                         | naga::MathFunction::Pack4x8unorm
                         | naga::MathFunction::Unpack4x8snorm
-                        | naga::MathFunction::Unpack4x8unorm),
+                        | naga::MathFunction::Unpack4x8unorm
+                        | naga::MathFunction::Ldexp
+                        | naga::MathFunction::Frexp
+                        | naga::MathFunction::Dot4I8Packed
+                        | naga::MathFunction::Dot4U8Packed),
                     ..
                 } => {
                     return Err(GpuError::ShaderValidation {
@@ -630,6 +682,8 @@ fn check_webgl2_glsl_denylist(
             "packSnorm4x8(",
             "unpackUnorm4x8(",
             "unpackSnorm4x8(",
+            "ldexp(",
+            "frexp(",
         ] {
             if line.contains(forbidden) {
                 return Err(GpuError::ShaderValidation {

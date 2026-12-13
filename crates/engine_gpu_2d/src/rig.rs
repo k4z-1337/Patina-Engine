@@ -428,33 +428,43 @@ pub struct RigClip2d {
     pub channels: Vec<BoneChannel2d>,
 }
 
-fn find_seg(times: &[f32], t: f32) -> (usize, usize, f32) {
-    if times.is_empty() || !t.is_finite() {
-        return (0, 0, 0.0);
+fn find_sorted_seg<T: Copy>(
+    times: &[f32],
+    values: &[T],
+    mut is_valid: impl FnMut(&T) -> bool,
+    t: f32,
+) -> Option<(T, T, f32)> {
+    if times.len() != values.len() || times.is_empty() || !t.is_finite() {
+        return None;
     }
-    let mut prev_idx: Option<usize> = None;
-    for (idx, &ts) in times.iter().enumerate() {
-        if !ts.is_finite() {
-            continue;
-        }
-        let Some(p_idx) = prev_idx else {
-            if t <= ts {
-                return (idx, idx, 0.0);
+    let mut keys: Vec<(f32, T)> = times
+        .iter()
+        .copied()
+        .zip(values.iter().copied())
+        .filter(|(ts, val)| ts.is_finite() && is_valid(val))
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if t <= keys[0].0 || keys.len() == 1 {
+        return Some((keys[0].1, keys[0].1, 0.0));
+    }
+    for pair in keys.windows(2) {
+        let (t0, v0) = pair[0];
+        let (t1, v1) = pair[1];
+        if t <= t1 {
+            let dt = f64::from(t1) - f64::from(t0);
+            if !dt.is_finite() || dt <= 1e-6 {
+                return Some((v1, v1, 0.0));
             }
-            prev_idx = Some(idx);
-            continue;
-        };
-        let t0 = times[p_idx];
-        if t <= ts {
-            let dt = (f64::from(ts) - f64::from(t0)).max(1e-6);
             #[allow(clippy::cast_possible_truncation)]
             let alpha = ((f64::from(t) - f64::from(t0)) / dt).clamp(0.0, 1.0) as f32;
-            return (p_idx, idx, if alpha.is_finite() { alpha } else { 0.0 });
+            return Some((v0, v1, if alpha.is_finite() { alpha } else { 0.0 }));
         }
-        prev_idx = Some(idx);
     }
-    let last_valid = prev_idx.unwrap_or(0);
-    (last_valid, last_valid, 0.0)
+    let last = keys[keys.len() - 1].1;
+    Some((last, last, 0.0))
 }
 
 impl RigClip2d {
@@ -493,23 +503,28 @@ impl RigClip2d {
             };
             let rest = dst.pos_px;
             let rest_scale = dst.scale;
-            if !ch.pos_times.is_empty() && ch.pos_times.len() == ch.positions.len() {
-                let (i0, i1, a) = find_seg(&ch.pos_times, t);
-                let p0 = ch.positions[i0];
-                let p1 = ch.positions[i1];
+            if let Some((p0, p1, a)) = find_sorted_seg(
+                &ch.pos_times,
+                &ch.positions,
+                |p| p[0].is_finite() || p[1].is_finite(),
+                t,
+            ) {
                 dst.pos_px = [
                     lerp_fin(p0[0], p1[0], a, rest[0]),
                     lerp_fin(p0[1], p1[1], a, rest[1]),
                 ];
             }
-            if !ch.rot_times.is_empty() && ch.rot_times.len() == ch.rotations.len() {
-                let (i0, i1, a) = find_seg(&ch.rot_times, t);
-                dst.rotation_rad = lerp_angle_rad(ch.rotations[i0], ch.rotations[i1], a);
+            if let Some((r0, r1, a)) =
+                find_sorted_seg(&ch.rot_times, &ch.rotations, |r| r.is_finite(), t)
+            {
+                dst.rotation_rad = lerp_angle_rad(r0, r1, a);
             }
-            if !ch.scale_times.is_empty() && ch.scale_times.len() == ch.scales.len() {
-                let (i0, i1, a) = find_seg(&ch.scale_times, t);
-                let s0 = ch.scales[i0];
-                let s1 = ch.scales[i1];
+            if let Some((s0, s1, a)) = find_sorted_seg(
+                &ch.scale_times,
+                &ch.scales,
+                |s| s[0].is_finite() || s[1].is_finite(),
+                t,
+            ) {
                 dst.scale = [
                     lerp_fin(s0[0], s1[0], a, rest_scale[0]),
                     lerp_fin(s0[1], s1[1], a, rest_scale[1]),
@@ -603,11 +618,29 @@ impl RigBlender2d {
         Some(alpha.clamp(0.0, 1.0))
     }
 
-    fn tick_to_secs(&self, tick: u64) -> f32 {
+    fn clip_time_at_tick(&self, tick: u64, duration_secs: f32, looping: bool) -> f32 {
+        if !duration_secs.is_finite() || duration_secs <= 1e-6 {
+            return 0.0;
+        }
+        let dur = f64::from(duration_secs);
+        let hz_u64 = u64::from(self.tick_rate_hz.max(1));
         let hz = f64::from(self.tick_rate_hz.max(1));
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        let secs = ((tick as f64) / hz) as f32;
-        secs
+        let whole_s = tick / hz_u64;
+        let frac_ticks = tick % hz_u64;
+        if looping {
+            let mut rem_s = 0.0_f64;
+            for shift in [48_u32, 32, 16, 0] {
+                let limb = f64::from(u16::try_from((whole_s >> shift) & 0xFFFF).unwrap_or(0));
+                rem_s = (rem_s * 65_536.0 + limb).rem_euclid(dur);
+            }
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let wrapped = (rem_s + (frac_ticks as f64) / hz).rem_euclid(dur) as f32;
+            wrapped
+        } else {
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let clamped = ((whole_s as f64) + (frac_ticks as f64) / hz).min(dur) as f32;
+            clamped
+        }
     }
 
     /// Evaluates the blended local bone pose for `rig`.
@@ -619,7 +652,10 @@ impl RigBlender2d {
                 .and_then(|i| clips.get(i))
                 .map_or_else(
                     || rig.rest_pose(),
-                    |c| c.sample_pose(rig, self.tick_to_secs(tick), looping),
+                    |c| {
+                        let t = self.clip_time_at_tick(tick, c.duration_secs, looping);
+                        c.sample_pose(rig, t, false)
+                    },
                 )
         };
         let active = sample(self.active_clip, self.active_tick, self.active_looping);

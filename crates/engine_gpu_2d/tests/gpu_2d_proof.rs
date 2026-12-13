@@ -15437,6 +15437,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 globals_vec4: [0.0; 4],
                 lit_rig: &empty_rig,
                 sprites: &base_ground,
+                shadow_casters: &[],
                 oblique_meshes: &[],
                 particle_batches: &[],
                 post_lights: &[],
@@ -15514,6 +15515,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 globals_vec4: [0.0; 4],
                 lit_rig: &low_rig,
                 sprites: &base_ground,
+                shadow_casters: &[],
                 oblique_meshes: &[],
                 particle_batches: &[],
                 post_lights: &[],
@@ -15662,6 +15664,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 globals_vec4: [0.0; 4],
                 lit_rig: &rig0,
                 sprites: &sprites0,
+                shadow_casters: &[],
                 oblique_meshes: &meshes0,
                 particle_batches: &particles0,
                 post_lights: &[],
@@ -15773,6 +15776,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 globals_vec4: [1.25, 0.016, 75.0, 0.0],
                 lit_rig: &rig0,
                 sprites: &sprites0,
+                shadow_casters: &[],
                 oblique_meshes: &meshes0,
                 particle_batches: &particles0,
                 post_lights: &[],
@@ -15821,6 +15825,7 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
                 globals_vec4: [1.25, 0.016, 75.0, 0.0],
                 lit_rig: &rig_far,
                 sprites: &sprites_far,
+                shadow_casters: &[],
                 oblique_meshes: &meshes_far,
                 particle_batches: &particles_far,
                 post_lights: &[],
@@ -15851,4 +15856,547 @@ fn live_2d_gpu_look_passes_orchestrator_particles_lamp_share_mrt_glow_bloom_fog_
         "LookPasses2d::destroy leaked GPU handles: {:?}",
         gpu.resource_stats()
     );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D GPU proof"
+)]
+fn live_2d_gpu_standalone_shadow2d_pass_cpu_parity_100km_fractional_and_look_passes_all_3_tiers() {
+    use engine_gpu::{
+        ClearColor, ColorAttachment, GpuDevice, NegotiationPolicy, RenderPassDesc, TextureDesc,
+        TextureFormat, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        ExtractedDirectionalLight2d, ExtractedLighting2d, IndexedImage2d, LightProxy2d,
+        LightReference2d, LightingSettings2d, LightingTier2d, LitSpriteInput2d, LookFrame2d,
+        LookPasses2d, LookQuality2d, LookSettings2d, Palette2d, PaletteStrip2d, PartShape2d,
+        ProxyPart2d, RenderPhase2d, ScalingMode2d, Shadow2dPass, ShadowCaster2d,
+        ShadowCasterInput2d, ShadowFrame2d, ShadowResolveFrame2d, ShadowSettings2d, ShadowSource2d,
+        SkyLight2d, ViewportConfig2d, ViewportLayout2d, shadow_mask_standalone_cpu_2d,
+        shadow_resolve_cpu_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let baseline = gpu.resource_stats();
+
+    // 1. Invalid dimensions rejected with zero leaked GPU handles.
+    assert!(Shadow2dPass::new(&mut gpu, 0, 64).is_err());
+    assert_eq!(gpu.resource_stats(), baseline);
+
+    // 2. Standalone `Shadow2dPass`: RGBA cutout + indexed-palette + contact-only casters at
+    //    `art_zoom = 1, scene_density = 2` (`target = 128 x 96` texels for `64 x 48` world px)
+    //    with fractional camera origin `(0.375, -0.625)` vs `(+100_000.375, -85_000.625)`.
+    let tw = 128_u32;
+    let th = 96_u32;
+    let mut shadow_pass = Shadow2dPass::new(&mut gpu, tw, th).unwrap();
+
+    // 8x12 RGBA cutout pillar (left & right 1px columns transparent, middle 6px opaque).
+    let cw = 8_u32;
+    let ch = 12_u32;
+    let mut rgba_bytes = vec![0_u8; (cw * ch * 4) as usize];
+    for y in 0..ch {
+        for x in 1..(cw - 1) {
+            let o = ((y * cw + x) * 4) as usize;
+            rgba_bytes[o..o + 4].copy_from_slice(&[220, 80, 60, 255]);
+        }
+    }
+    let rgba_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_rgba_caster".to_owned(),
+            width: cw,
+            height: ch,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(rgba_tex, &rgba_bytes).unwrap();
+
+    // 8x10 Indexed-palette statue (`R8Unorm` indices + 4x2 `PaletteStrip2d`, row 1).
+    let iw = 8_u32;
+    let ih = 10_u32;
+    let mut indices = vec![0_u8; (iw * ih) as usize];
+    for y in 0..ih {
+        for x in 2..(iw - 2) {
+            indices[(y * iw + x) as usize] = 2;
+        }
+    }
+    let idx_img = IndexedImage2d {
+        width: iw,
+        height: ih,
+        indices: indices.clone(),
+    };
+    let pal_row0 = Palette2d {
+        entries: vec![[0, 0, 0, 0], [80, 80, 80, 255], [240, 200, 40, 0], [255; 4]],
+    };
+    let pal_row1 = Palette2d {
+        entries: vec![
+            [0, 0, 0, 0],
+            [80, 80, 80, 255],
+            [240, 200, 40, 255],
+            [255; 4],
+        ],
+    };
+    let pal_strip = PaletteStrip2d::from_rows(&[pal_row0, pal_row1]).unwrap();
+    let idx_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_idx_caster".to_owned(),
+            width: iw,
+            height: ih,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(idx_tex, &indices).unwrap();
+    let pal_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_pal_strip".to_owned(),
+            width: pal_strip.colors_per_row,
+            height: pal_strip.row_count,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(pal_tex, &pal_strip.rgba8).unwrap();
+
+    let color_rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_resolve_rt".to_owned(),
+            width: tw,
+            height: th,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    // Zero-cost disabled check:
+    {
+        let mut enc = gpu.create_encoder("s38_disabled");
+        shadow_pass.begin_frame(&mut gpu);
+        let st = shadow_pass
+            .encode_mask(
+                &mut gpu,
+                &mut enc,
+                &ShadowFrame2d {
+                    camera_origin_world_px: [0.0, 0.0],
+                    target_size_texels: [tw, th],
+                    art_zoom: 1,
+                    scene_density: 2,
+                    settings: &ShadowSettings2d::default(),
+                    casters: &[],
+                },
+            )
+            .unwrap();
+        assert!(!st.mask_rendered && st.mask_draw_calls == 0);
+        gpu.try_submit(enc).unwrap();
+    }
+
+    let sh_settings = ShadowSettings2d {
+        enabled: true,
+        color_rgb: [0.08, 0.10, 0.18],
+        opacity: 0.45,
+        shear_x: 0.75,
+        anchor_offset_y: -1.0,
+        contact_pad_x: 4.0,
+        contact_height: 6.0,
+        contact_offset_y: -3.0,
+        zoom: 2,
+        scene_density: 2,
+        ..ShadowSettings2d::default()
+    };
+
+    let build_casters = |shift: [f64; 2]| -> Vec<ShadowCasterInput2d> {
+        vec![
+            ShadowCasterInput2d::rgba(
+                1,
+                rgba_tex,
+                [cw, ch],
+                [14.25 + shift[0], 14.5 + shift[1]],
+                [cw as f32, ch as f32],
+                ShadowCaster2d::new(0.8),
+            ),
+            // Partially overlaps caster 1's cast shadow to prove `BlendComponent::MAX` never double-darkens!
+            ShadowCasterInput2d::rgba(
+                2,
+                rgba_tex,
+                [cw, ch],
+                [17.25 + shift[0], 14.5 + shift[1]],
+                [cw as f32, ch as f32],
+                ShadowCaster2d::new(0.8),
+            ),
+            ShadowCasterInput2d::indexed(
+                3,
+                (idx_tex, pal_tex, 1),
+                [iw, ih],
+                [36.0 + shift[0], 16.0 + shift[1]],
+                [iw as f32, ih as f32],
+                ShadowCaster2d::new(0.9),
+            ),
+            ShadowCasterInput2d::contact_only(
+                4,
+                [48.0 + shift[0], 30.0 + shift[1]],
+                [8.0, 8.0],
+                ShadowCaster2d::contact_only(),
+            ),
+        ]
+    };
+
+    let run_standalone = |gpu: &mut GpuDevice,
+                          pass: &mut Shadow2dPass,
+                          shift: [f64; 2]|
+     -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let casters = build_casters(shift);
+        let sframe = ShadowFrame2d {
+            camera_origin_world_px: [0.375 + shift[0], -0.625 + shift[1]],
+            target_size_texels: [tw, th],
+            art_zoom: 1,
+            scene_density: 2,
+            settings: &sh_settings,
+            casters: &casters,
+        };
+        let cpu_mask = shadow_mask_standalone_cpu_2d(&sframe, |c| {
+            if c.indexed_palette.is_some() {
+                ShadowSource2d::Indexed {
+                    image: &idx_img,
+                    palette: &pal_strip,
+                }
+            } else if c.rgba_texture.is_some() {
+                ShadowSource2d::Rgba8 {
+                    width: cw,
+                    height: ch,
+                    rgba8: &rgba_bytes,
+                }
+            } else {
+                ShadowSource2d::Contact
+            }
+        });
+
+        let mut enc = gpu.create_encoder("s38_standalone");
+        pass.begin_frame(gpu);
+        let stats = pass.encode_mask(gpu, &mut enc, &sframe).unwrap();
+        assert!(stats.mask_rendered);
+        assert!(stats.contact_quad_count > 0);
+        assert_eq!(stats.projected_rgba_quad_count, 2);
+        assert_eq!(stats.projected_palette_quad_count, 1);
+
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "s38_clear_ground".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    color_rt,
+                    ClearColor::new(160.0 / 255.0, 190.0 / 255.0, 140.0 / 255.0, 1.0),
+                )],
+                depth_attachment: None,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        let resolved = pass
+            .encode_resolve(
+                gpu,
+                &mut enc,
+                ShadowResolveFrame2d {
+                    target_color: color_rt,
+                    target_size_px: [tw, th],
+                    color_rgb: sh_settings.color_rgb,
+                    opacity: sh_settings.opacity,
+                },
+            )
+            .unwrap();
+        assert!(resolved);
+        gpu.try_submit(enc).unwrap();
+
+        let gpu_mask = gpu.readback_texture_bytes(pass.mask_texture()).unwrap();
+        let gpu_color = gpu.readback_rgba8(color_rt).unwrap();
+        (cpu_mask, gpu_mask, gpu_color)
+    };
+
+    let (cpu_mask_0, gpu_mask_0, gpu_color_0) =
+        run_standalone(&mut gpu, &mut shadow_pass, [0.0, 0.0]);
+    let exact_mask_texels = cpu_mask_0
+        .iter()
+        .zip(gpu_mask_0.iter())
+        .filter(|(a, b)| a.abs_diff(**b) <= 1)
+        .count();
+    let match_pct = (exact_mask_texels as f64) * 100.0 / (cpu_mask_0.len() as f64);
+    assert!(
+        match_pct >= 99.5,
+        "Shadow2dPass R8Unorm mask vs CPU oracle match {match_pct:.2}% < 99.5%"
+    );
+    assert!(
+        gpu_mask_0.iter().filter(|&&m| m == 255).count() > 80,
+        "expected non-trivial shadow coverage in R8Unorm mask"
+    );
+
+    let mut cpu_color_0 = [160_u8, 190, 140, 255].repeat((tw * th) as usize);
+    shadow_resolve_cpu_2d(&mut cpu_color_0, &gpu_mask_0, &sh_settings);
+    let max_resolve_diff = cpu_color_0
+        .iter()
+        .zip(gpu_color_0.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_resolve_diff <= 2,
+        "Shadow2dPass encode_resolve vs shadow_resolve_cpu_2d max diff {max_resolve_diff} > 2"
+    );
+
+    let (_cpu_mask_far, gpu_mask_far, gpu_color_far) =
+        run_standalone(&mut gpu, &mut shadow_pass, [100_000.0, -85_000.0]);
+    assert_eq!(
+        gpu_mask_0, gpu_mask_far,
+        "Shadow2dPass R8Unorm mask must be 0-LSB bit-identical at (+100_000.375, -85_000.625) vs (0.375, -0.625)"
+    );
+    assert_eq!(
+        gpu_color_0, gpu_color_far,
+        "Shadow2dPass resolved Rgba8Unorm must be 0-LSB bit-identical at +100 km"
+    );
+
+    shadow_pass.destroy(&mut gpu).unwrap();
+
+    // 3. `LookPasses2d` All-3-Tier (`Off`, `ProxyMask`, `Lit`) matrix on ONE `LookPasses2d` instance:
+    let vp_cfg = ViewportConfig2d {
+        internal_size_px: [64, 64],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [0, 0, 0, 255],
+        },
+        scene_density: 1,
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&vp_cfg, [64, 64]);
+    let [sw, sh] = layout.scene_target_size_px();
+    let scene_target = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_look_scene".to_owned(),
+            width: sw,
+            height: sh,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let output_target = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_look_out".to_owned(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let ground_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_ground_tex".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(ground_tex, &[140, 180, 120, 255])
+        .unwrap();
+    let actor_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s38_actor_tex".to_owned(),
+            width: 8,
+            height: 12,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(actor_tex, &[240, 72, 60, 255].repeat(8 * 12))
+        .unwrap();
+
+    let proxy = LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
+        min: [-4.0, -3.0, 0.0],
+        max: [4.0, 3.0, 14.0],
+    })]);
+    let make_tier_sprites = |shift: [f64; 2]| -> Vec<LitSpriteInput2d> {
+        let mut g = LitSpriteInput2d::ground_rgba(1, ground_tex, [1, 1], shift);
+        g.scale_xy = [64.0, 64.0];
+        let a = LitSpriteInput2d::actor_rgba(
+            2,
+            actor_tex,
+            [8, 12],
+            [4.0, 12.0],
+            [24.0 + shift[0], 32.0 + shift[1]],
+            Some(proxy.clone()),
+        );
+        vec![g, a]
+    };
+    let sun_dir = [-0.55_f32, -0.45, 0.703];
+    let rig = ExtractedLighting2d {
+        directionals: vec![ExtractedDirectionalLight2d {
+            stable_id: 1,
+            direction: sun_dir,
+            color: [1.0, 0.96, 0.90],
+            intensity: 0.65,
+            shadows: true,
+        }],
+        sky: SkyLight2d {
+            sky: [0.35, 0.38, 0.45],
+            ground_bounce: [0.05, 0.05, 0.05],
+            intensity: 1.0,
+        },
+        reference: Some(LightReference2d {
+            sun_direction: sun_dir,
+            sun_color: [1.0, 0.96, 0.90],
+            sun_intensity: 0.65,
+            sky: SkyLight2d {
+                sky: [0.35, 0.38, 0.45],
+                ground_bounce: [0.05, 0.05, 0.05],
+                intensity: 1.0,
+            },
+        }),
+        ..ExtractedLighting2d::default()
+    };
+
+    let mut look_passes = LookPasses2d::new();
+    let sprites_0 = make_tier_sprites([0.0, 0.0]);
+    let sprites_far = make_tier_sprites([100_000.0, -80_000.0]);
+
+    for (tier_cap, quality) in [
+        (LightingTier2d::Off, LookQuality2d::Medium),
+        (LightingTier2d::ProxyMask, LookQuality2d::Medium),
+        (LightingTier2d::Lit, LookQuality2d::High),
+    ] {
+        let settings = LookSettings2d {
+            quality,
+            shadows: ShadowSettings2d {
+                enabled: true,
+                opacity: 0.45,
+                shear_x: 0.8,
+                anchor_offset_y: 0.0,
+                contact_height: 6.0,
+                ..ShadowSettings2d::default()
+            },
+            lighting: LightingSettings2d {
+                enabled: tier_cap != LightingTier2d::Off,
+                mode_cap: tier_cap,
+                ..LightingSettings2d::default()
+            },
+            ..LookSettings2d::default()
+        };
+        let st0 = look_passes
+            .render_frame(
+                &mut gpu,
+                &LookFrame2d {
+                    scene_target,
+                    scene_target_size: [sw, sh],
+                    clear_scene: Some(ClearColor::BLACK),
+                    output_target,
+                    output_format: TextureFormat::Rgba8Unorm,
+                    layout: &layout,
+                    base_viewport_scale: layout.scale,
+                    target_origin_texels: [-1, -1],
+                    sub_texel_frac: [0.0, 0.0],
+                    art_zoom: 1,
+                    settings: &settings,
+                    reduced_motion_period: None,
+                    grade_lut_a: None,
+                    grade_lut_b: None,
+                    fog_state: None,
+                    fog_noise_texture: None,
+                    globals_vec4: [0.0; 4],
+                    lit_rig: &rig,
+                    sprites: &sprites_0,
+                    shadow_casters: &[],
+                    oblique_meshes: &[],
+                    particle_batches: &[],
+                    post_lights: &[],
+                },
+            )
+            .unwrap();
+        assert_eq!(st0.active.lighting_tier, tier_cap);
+        let out0 = gpu.readback_rgba8(output_target).unwrap();
+
+        if tier_cap != LightingTier2d::Lit {
+            assert!(st0.executed_phases.contains(&RenderPhase2d::ShadowMask));
+            assert!(st0.lighting.shadow_resolved);
+            // Foreground actor body at (24, 24) must NOT be darkened by its own ground shadow!
+            let actor_px = &out0[(24 * 64 + 24) * 4..(24 * 64 + 24) * 4 + 3];
+            assert_eq!(
+                actor_px,
+                &[240, 72, 60],
+                "foreground actor in {tier_cap:?} must render above resolved ground shadow"
+            );
+        } else {
+            assert!(st0.executed_phases.contains(&RenderPhase2d::Occlusion));
+        }
+
+        // Verify darkened ground pixels exist in all 3 tiers (`green < 160` vs sunlit `180`):
+        let shadowed_ground_count = out0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 130 && px[1] < 160 && px[1] > px[0])
+            .count();
+        assert!(
+            shadowed_ground_count >= 20,
+            "tier {tier_cap:?} must darken ground shadow receivers, got {shadowed_ground_count} pixels"
+        );
+
+        let st_far = look_passes
+            .render_frame(
+                &mut gpu,
+                &LookFrame2d {
+                    scene_target,
+                    scene_target_size: [sw, sh],
+                    clear_scene: Some(ClearColor::BLACK),
+                    output_target,
+                    output_format: TextureFormat::Rgba8Unorm,
+                    layout: &layout,
+                    base_viewport_scale: layout.scale,
+                    target_origin_texels: [100_000 - 1, -80_000 - 1],
+                    sub_texel_frac: [0.0, 0.0],
+                    art_zoom: 1,
+                    settings: &settings,
+                    reduced_motion_period: None,
+                    grade_lut_a: None,
+                    grade_lut_b: None,
+                    fog_state: None,
+                    fog_noise_texture: None,
+                    globals_vec4: [0.0; 4],
+                    lit_rig: &rig,
+                    sprites: &sprites_far,
+                    shadow_casters: &[],
+                    oblique_meshes: &[],
+                    particle_batches: &[],
+                    post_lights: &[],
+                },
+            )
+            .unwrap();
+        assert_eq!(st_far.active.lighting_tier, tier_cap);
+        let out_far = gpu.readback_rgba8(output_target).unwrap();
+        assert_eq!(
+            out0, out_far,
+            "LookPasses2d tier {tier_cap:?} must be 0-LSB bit-identical at (+100_000, -80_000) vs (0, 0)"
+        );
+    }
+
+    look_passes.destroy(&mut gpu).unwrap();
+    for tex in [
+        rgba_tex,
+        idx_tex,
+        pal_tex,
+        color_rt,
+        scene_target,
+        output_target,
+        ground_tex,
+        actor_tex,
+    ] {
+        gpu.destroy_texture(tex).unwrap();
+    }
+    assert_eq!(gpu.resource_stats(), baseline);
 }

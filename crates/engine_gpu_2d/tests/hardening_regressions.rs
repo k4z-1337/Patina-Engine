@@ -4182,3 +4182,248 @@ fn repro_s37_bug6_distortion_and_weather_authored_state_digests_and_color_lut2d_
         "ColorLut2d::parse_cube must reject header directives after RGB table data begins"
     );
 }
+
+#[test]
+fn repro_s38_bug3_spline_terrain_f64_column_stepping_and_non_finite_sample_filtering() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        Layer2d, SplineSample2d, SplineTerrainStyle2d, emit_spline_terrain_sprites,
+    };
+
+    let samples_far = [
+        SplineSample2d {
+            pos_px: [20_000_000.0, 10.0],
+            tangent: [1.0, 0.0],
+            normal: [0.0, -1.0],
+            arc_length_px: 0.0,
+        },
+        SplineSample2d {
+            pos_px: [20_000_016.0, 10.0],
+            tangent: [1.0, 0.0],
+            normal: [0.0, -1.0],
+            arc_length_px: 16.0,
+        },
+    ];
+    let style = SplineTerrainStyle2d {
+        fill_texture: TextureSlotHandle::invalid(),
+        cap_texture: TextureSlotHandle::invalid(),
+        fill_column_width_px: 1.0,
+        fill_bottom_y_px: 40.0,
+        cap_thickness_px: 3.0,
+        fill_tint: [1.0; 4],
+        cap_tint: [1.0; 4],
+        layer: Layer2d::ACTORS,
+        sort_y: 0.0,
+    };
+    let mut out = Vec::new();
+    emit_spline_terrain_sprites(&samples_far, &style, 1, &mut out);
+    assert!(
+        (16..=20).contains(&out.len()),
+        "expected 16 fill + 1 cap sprites at 2e7 px without f32 x += col_w stall, got {}",
+        out.len()
+    );
+
+    let samples_with_trailing_inf = [
+        samples_far[0],
+        samples_far[1],
+        SplineSample2d {
+            pos_px: [f32::INFINITY, 10.0],
+            tangent: [1.0, 0.0],
+            normal: [0.0, -1.0],
+            arc_length_px: 32.0,
+        },
+    ];
+    let mut out_inf = Vec::new();
+    emit_spline_terrain_sprites(&samples_with_trailing_inf, &style, 1, &mut out_inf);
+    assert!(
+        out_inf.len() >= 16,
+        "trailing non-finite SplineSample2d must not drop subsurface fill on valid finite segments, got {}",
+        out_inf.len()
+    );
+}
+
+#[test]
+fn repro_s38_bug4_pixel_font2d_consistent_scale_cap_non_negative_height_and_finite_sprite_colors() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{PixelFont2d, TextAlign2d, TextStyle2d};
+
+    let big_style = TextStyle2d {
+        scale: 10_000,
+        extra_line_spacing_px: -100.0,
+        max_width_px: Some(-50.0),
+        align: TextAlign2d::Right,
+        color: [f32::NAN, 1.0, 1.0, f32::INFINITY],
+        drop_shadow: Some(([f32::NAN, 2.0], [0.0, 0.0, 0.0, f32::NAN])),
+        ..TextStyle2d::default()
+    };
+    let [w, h] = PixelFont2d::measure_text("AB\nCD", &big_style);
+    assert!(
+        w > 0.0 && h >= 0.0 && h >= w * 0.5,
+        "PixelFont2d::measure_text must keep scale proportional and height non-negative: w={w}, h={h}"
+    );
+
+    let font = PixelFont2d {
+        texture: TextureSlotHandle::invalid(),
+    };
+    let mut sprites = Vec::new();
+    font.emit_sprites("AB", [100.0, 50.0], &big_style, 1, &mut sprites);
+    assert!(!sprites.is_empty());
+    assert!(
+        sprites.iter().all(|sp| {
+            sp.pos_px.iter().all(|v| v.is_finite())
+                && sp.size_px.iter().all(|v| v.is_finite() && *v > 100.0)
+                && sp.tint.iter().all(|v| v.is_finite())
+        }),
+        "PixelFont2d::emit_sprites must sanitize non-finite color/drop_shadow and preserve proportional cell size: {:?}",
+        &sprites[..sprites.len().min(2)]
+    );
+}
+
+#[test]
+fn repro_s38_bug5_rig_clip2d_unsorted_keyframes_nan_rotation_rest_fallback_and_blender_large_tick_loop()
+ {
+    use engine_gpu_2d::{Bone2d, BoneChannel2d, BoneTransform2d, Rig2d, RigBlender2d, RigClip2d};
+
+    let rig = Rig2d {
+        bones: vec![Bone2d {
+            name: "b0".to_owned(),
+            parent: None,
+            length_px: 10.0,
+            rest_local: BoneTransform2d {
+                pos_px: [0.0, 0.0],
+                rotation_rad: 1.25,
+                scale: [1.0, 1.0],
+            },
+        }],
+        attachments: Vec::new(),
+    };
+    let unsorted_clip = RigClip2d {
+        name: "walk".to_owned(),
+        duration_secs: 1.0,
+        channels: vec![BoneChannel2d {
+            bone_index: 0,
+            pos_times: vec![1.0, 0.0],
+            positions: vec![[100.0, 0.0], [0.0, 0.0]],
+            rot_times: vec![0.0, 1.0],
+            rotations: vec![f32::NAN, f32::NAN],
+            ..BoneChannel2d::default()
+        }],
+    };
+    let p = unsorted_clip.sample_pose(&rig, 0.5, true);
+    assert!(
+        (p[0].pos_px[0] - 50.0).abs() < 1e-3,
+        "unsorted keyframes must interpolate cleanly instead of snapping: got {:?}",
+        p[0]
+    );
+    assert!(
+        (p[0].rotation_rad - 1.25).abs() < 1e-5,
+        "all-NaN rotation channel must preserve rest_local.rotation_rad=1.25, got {}",
+        p[0].rotation_rad
+    );
+
+    let loop_clip = RigClip2d {
+        name: "spin".to_owned(),
+        duration_secs: 1.0,
+        channels: vec![BoneChannel2d {
+            bone_index: 0,
+            pos_times: vec![0.0, 1.0],
+            positions: vec![[0.0, 0.0], [60.0, 0.0]],
+            ..BoneChannel2d::default()
+        }],
+    };
+    let mut blender = RigBlender2d::new(0, true, 60);
+    blender.advance_ticks(60 * 16_777_216 + 30);
+    let bp = blender.evaluate_pose(&rig, &[loop_clip]);
+    assert!(
+        (bp[0].pos_px[0] - 30.0).abs() < 1e-2,
+        "RigBlender2d looping clip must not freeze at t=0 on large u64 ticks: got {:?}",
+        bp[0].pos_px
+    );
+}
+
+#[test]
+fn repro_s38_bug6_tilemap_f64_frustum_bounds_frame_at_u64_max_hashed_flip_and_schema_cap() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        Camera2d, TILE_FLIP_X, TileAnimation2d, TileAnimationSchema2d, TilemapChunk2d,
+    };
+
+    let mut far_chunk = TilemapChunk2d::new(
+        [500_000_000.0, 0.0],
+        [16.0, 16.0],
+        2,
+        2,
+        2,
+        2,
+        TextureSlotHandle::invalid(),
+    );
+    far_chunk.set_tile(0, 0, 1);
+    let far_cam = Camera2d {
+        center: [500_000_008.0, 8.0],
+        viewport_px: [16, 16],
+        snap_to_texels: false,
+    };
+    let mut out = Vec::new();
+    assert_eq!(
+        far_chunk.emit_visible_sprites(&far_cam, &mut out),
+        1,
+        "TilemapChunk2d at 5e8 px must evaluate frustum bounds in f64 without false-culling visible tiles"
+    );
+
+    let anim = TileAnimation2d {
+        frames: vec![1, 2, 3, 4],
+        fps: 60.0,
+        sync: false,
+    };
+    assert_ne!(
+        anim.frame_at(u64::MAX - 1, 60.0, 2),
+        anim.frame_at(u64::MAX - 1, 60.0, 3),
+        "TileAnimation2d::frame_at must wrap modularly near u64::MAX without saturating tick + phase"
+    );
+
+    let mut flip_chunk = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [16.0, 16.0],
+        1,
+        1,
+        2,
+        1,
+        TextureSlotHandle::invalid(),
+    );
+    flip_chunk.set_tile(0, 0, 1);
+    let flip_anim = TileAnimation2d {
+        frames: vec![i32::from(2_u16 | TILE_FLIP_X)],
+        fps: 10.0,
+        sync: true,
+    };
+    let cam0 = Camera2d {
+        center: [8.0, 8.0],
+        viewport_px: [16, 16],
+        snap_to_texels: true,
+    };
+    let mut hashed_out = Vec::new();
+    flip_chunk.emit_visible_sprites_hashed(
+        &cam0,
+        [0, 0],
+        0,
+        &[(1, flip_anim)],
+        0,
+        60.0,
+        &mut hashed_out,
+    );
+    assert_eq!(hashed_out.len(), 1);
+    assert!(
+        hashed_out[0].flip_x,
+        "emit_visible_sprites_hashed must preserve TILE_FLIP_X on animated frames"
+    );
+
+    let huge_frames: Vec<String> = (0..5000).map(|_| "1".to_owned()).collect();
+    let huge_json = format!(
+        r#"{{"animation":{{"frames":[{}],"fps":10.0}}}}"#,
+        huge_frames.join(",")
+    );
+    assert!(
+        TileAnimationSchema2d::default().parse(&huge_json).is_none(),
+        "TileAnimationSchema2d::parse must enforce a bounded frame-count cap"
+    );
+}

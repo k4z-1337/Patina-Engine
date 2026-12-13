@@ -230,10 +230,13 @@ const _: () = {
     assert!(std::mem::size_of::<ClusterCullUniform3d>() == 96);
 };
 
-/// Computes the flat cluster index `0..256` from `(cx, cy, cz)`.
+/// Computes the flat cluster index `0..256` from `(cx, cy, cz)` (clamping out-of-range coordinates).
 #[must_use]
 pub const fn cluster_index(cx: u32, cy: u32, cz: u32) -> u32 {
-    cz * (CLUSTER_X * CLUSTER_Y) + cy * CLUSTER_X + cx
+    let cx_c = if cx < CLUSTER_X { cx } else { CLUSTER_X - 1 };
+    let cy_c = if cy < CLUSTER_Y { cy } else { CLUSTER_Y - 1 };
+    let cz_c = if cz < CLUSTER_Z { cz } else { CLUSTER_Z - 1 };
+    cz_c * (CLUSTER_X * CLUSTER_Y) + cy_c * CLUSTER_X + cx_c
 }
 
 /// Computes the exact view-space conservative AABB `(min, max)` for perspective cluster `(cx, cy, cz)`.
@@ -261,13 +264,13 @@ pub fn cluster_view_aabb_with_mode(
     frustum: [f32; 4],
 ) -> (Vec3, Vec3) {
     let [near, far, param_x, param_y] = frustum;
-    let inv_x = 1.0 / f32::from(u16::try_from(CLUSTER_X).unwrap_or(8));
-    let inv_y = 1.0 / f32::from(u16::try_from(CLUSTER_Y).unwrap_or(4));
-    let inv_z = 1.0 / f32::from(u16::try_from(CLUSTER_Z).unwrap_or(8));
+    let inv_x = 1.0 / f64::from(CLUSTER_X);
+    let inv_y = 1.0 / f64::from(CLUSTER_Y);
+    let inv_z = 1.0 / f64::from(CLUSTER_Z);
 
-    let cx_f = f32::from(u16::try_from(cx).unwrap_or(0));
-    let cy_f = f32::from(u16::try_from(cy).unwrap_or(0));
-    let cz_f = f32::from(u16::try_from(cz).unwrap_or(0));
+    let cx_f = f64::from(cx.min(CLUSTER_X - 1));
+    let cy_f = f64::from(cy.min(CLUSTER_Y - 1));
+    let cz_f = f64::from(cz.min(CLUSTER_Z - 1));
 
     let ndc_x0 = 2.0 * (cx_f * inv_x) - 1.0;
     let ndc_x1 = 2.0 * ((cx_f + 1.0) * inv_x) - 1.0;
@@ -275,37 +278,91 @@ pub fn cluster_view_aabb_with_mode(
     let ndc_y_top = 1.0 - 2.0 * (cy_f * inv_y);
     let ndc_y_bot = 1.0 - 2.0 * ((cy_f + 1.0) * inv_y);
 
-    if mode_code == 0 {
-        let ratio = far / near;
-        let z_near = near * ratio.powf(cz_f * inv_z);
-        let z_far = near * ratio.powf((cz_f + 1.0) * inv_z);
-
-        let x_near_0 = ndc_x0 * param_x * z_near;
-        let x_near_1 = ndc_x1 * param_x * z_near;
-        let x_far_0 = ndc_x0 * param_x * z_far;
-        let x_far_1 = ndc_x1 * param_x * z_far;
-
-        let y_near_bot = ndc_y_bot * param_y * z_near;
-        let y_near_top = ndc_y_top * param_y * z_near;
-        let y_far_bot = ndc_y_bot * param_y * z_far;
-        let y_far_top = ndc_y_top * param_y * z_far;
-
-        let min_v = Vec3::new(x_near_0.min(x_far_0), y_near_bot.min(y_far_bot), -z_far);
-        let max_v = Vec3::new(x_near_1.max(x_far_1), y_near_top.max(y_far_top), -z_near);
-        (min_v, max_v)
-    } else if mode_code == 1 {
-        let ratio = far / near;
-        let z_near = near * ratio.powf(cz_f * inv_z);
-        let z_far = near * ratio.powf((cz_f + 1.0) * inv_z);
-        let min_v = Vec3::new(ndc_x0 * param_x, ndc_y_bot * param_y, -z_far);
-        let max_v = Vec3::new(ndc_x1 * param_x, ndc_y_top * param_y, -z_near);
-        (min_v, max_v)
+    let near_f64 = if near.is_finite() && near > 1e-6 {
+        f64::from(near)
     } else {
-        let z_near = far * (cz_f * inv_z);
-        let z_far = far * ((cz_f + 1.0) * inv_z);
-        let min_v = Vec3::new(ndc_x0 * param_x, ndc_y_bot * param_y, -z_far);
-        let max_v = Vec3::new(ndc_x1 * param_x, ndc_y_top * param_y, -z_near);
-        (min_v, max_v)
+        1e-3
+    };
+    let far_f64 = if far.is_finite() && f64::from(far) > near_f64 {
+        f64::from(far)
+    } else {
+        near_f64 + 1e-3
+    };
+    let px = if param_x.is_finite() {
+        f64::from(param_x).abs()
+    } else {
+        0.0
+    };
+    let py = if param_y.is_finite() {
+        f64::from(param_y).abs()
+    } else {
+        0.0
+    };
+    let clamp_f32 = |v: f64| -> f32 {
+        if !v.is_finite() {
+            return 0.0;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+        }
+    };
+
+    if mode_code == 0 {
+        let log_ratio = far_f64.ln() - near_f64.ln();
+        let z_near = near_f64 * ((cz_f * inv_z) * log_ratio).exp();
+        let z_far = near_f64 * (((cz_f + 1.0) * inv_z) * log_ratio).exp();
+
+        let x_near_0 = ndc_x0 * px * z_near;
+        let x_near_1 = ndc_x1 * px * z_near;
+        let x_far_0 = ndc_x0 * px * z_far;
+        let x_far_1 = ndc_x1 * px * z_far;
+
+        let y_near_bot = ndc_y_bot * py * z_near;
+        let y_near_top = ndc_y_top * py * z_near;
+        let y_far_bot = ndc_y_bot * py * z_far;
+        let y_far_top = ndc_y_top * py * z_far;
+
+        let a = Vec3::new(
+            clamp_f32(x_near_0.min(x_far_0)),
+            clamp_f32(y_near_bot.min(y_far_bot)),
+            clamp_f32(-z_far),
+        );
+        let b = Vec3::new(
+            clamp_f32(x_near_1.max(x_far_1)),
+            clamp_f32(y_near_top.max(y_far_top)),
+            clamp_f32(-z_near),
+        );
+        (a.min(b), a.max(b))
+    } else if mode_code == 1 {
+        let log_ratio = far_f64.ln() - near_f64.ln();
+        let z_near = near_f64 * ((cz_f * inv_z) * log_ratio).exp();
+        let z_far = near_f64 * (((cz_f + 1.0) * inv_z) * log_ratio).exp();
+        let a = Vec3::new(
+            clamp_f32(ndc_x0 * px),
+            clamp_f32(ndc_y_bot * py),
+            clamp_f32(-z_far),
+        );
+        let b = Vec3::new(
+            clamp_f32(ndc_x1 * px),
+            clamp_f32(ndc_y_top * py),
+            clamp_f32(-z_near),
+        );
+        (a.min(b), a.max(b))
+    } else {
+        let z_near = far_f64 * (cz_f * inv_z);
+        let z_far = far_f64 * ((cz_f + 1.0) * inv_z);
+        let a = Vec3::new(
+            clamp_f32(ndc_x0 * px),
+            clamp_f32(ndc_y_bot * py),
+            clamp_f32(-z_far),
+        );
+        let b = Vec3::new(
+            clamp_f32(ndc_x1 * px),
+            clamp_f32(ndc_y_top * py),
+            clamp_f32(-z_near),
+        );
+        (a.min(b), a.max(b))
     }
 }
 

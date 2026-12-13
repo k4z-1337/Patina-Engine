@@ -355,22 +355,27 @@ impl Default for TileAnimationSchema2d {
     }
 }
 
+/// Policy cap on animated tile sequence length parsed from untrusted JSON (`AGENTS.md` Rule #10).
+pub const MAX_TILE_ANIM_FRAMES_2D: usize = 4096;
+
 impl TileAnimationSchema2d {
     /// Parses a [`TileAnimation2d`] from a tileset `customData` JSON object string (ignoring
-    /// unrelated sibling keys; returns `None` when missing, empty, or `fps <= 0`).
+    /// unrelated sibling keys; returns `None` when missing, empty, over [`MAX_TILE_ANIM_FRAMES_2D`], or `fps <= 0`).
     #[must_use]
     pub fn parse(&self, custom_data: &str) -> Option<TileAnimation2d> {
         let value: Value = serde_json::from_str(custom_data).ok()?;
         let anim = value.get(&self.root_key)?;
-        let frames: Vec<i32> = anim
-            .get(&self.frames_key)?
-            .as_array()?
+        let raw_arr = anim.get(&self.frames_key)?.as_array()?;
+        if raw_arr.is_empty() || raw_arr.len() > MAX_TILE_ANIM_FRAMES_2D {
+            return None;
+        }
+        let frames: Vec<i32> = raw_arr
             .iter()
             .map(|v| v.as_i64().and_then(|i| i32::try_from(i).ok()))
             .collect::<Option<_>>()?;
         #[allow(clippy::cast_possible_truncation)]
         let fps = anim.get(&self.fps_key)?.as_f64()? as f32;
-        if frames.is_empty() || !(fps.is_finite() && fps > 0.0) {
+        if !(fps.is_finite() && fps > 0.0) {
             return None;
         }
         let sync = anim
@@ -403,20 +408,20 @@ impl TileAnimation2d {
     /// Frame index (`0..self.frames.len()`) at fixed `tick`, offset by `phase_hash` unless `self.sync`.
     #[must_use]
     pub fn frame_at(&self, tick: u64, fixed_hz: f32, phase_hash: u32) -> usize {
-        let n = u64::try_from(self.frames.len().max(1)).unwrap_or(1);
-        let per_frame = u64::from(self.ticks_per_frame(fixed_hz));
-        let cycle_ticks = n.saturating_mul(per_frame).max(1);
+        let n = u128::try_from(self.frames.len().max(1)).unwrap_or(1);
+        let per_frame = u128::from(self.ticks_per_frame(fixed_hz).max(1));
+        let cycle_ticks = (n * per_frame).max(1);
         let phase = if self.sync {
-            0
+            0_u128
         } else {
-            u64::from(phase_hash) % cycle_ticks
+            u128::from(phase_hash) % cycle_ticks
         };
-        usize::try_from((tick.saturating_add(phase) / per_frame) % n).unwrap_or(0)
+        let pos = (u128::from(tick) + phase) % cycle_ticks;
+        let idx = (pos / per_frame) % n;
+        usize::try_from(idx).unwrap_or(0)
     }
 
-    /// Resolves the 1-based masked `u16` tile ID at `(cell_x, cell_y)` for `tick` (`None` if empty or `<= 0`).
-    #[must_use]
-    pub fn resolve_tile_id_at_cell(
+    pub(crate) fn resolve_raw_tile_at_cell(
         &self,
         tick: u64,
         fixed_hz: f32,
@@ -431,8 +436,21 @@ impl TileAnimation2d {
         let idx = self.frame_at(tick, fixed_hz, h);
         let raw = *self.frames.get(idx)?;
         let id = u16::try_from(raw).ok()?;
-        let masked = id & TILE_ID_MASK;
-        (masked != 0).then_some(masked)
+        ((id & TILE_ID_MASK) != 0).then_some(id)
+    }
+
+    /// Resolves the 1-based masked `u16` tile ID at `(cell_x, cell_y)` for `tick` (`None` if empty or `<= 0`).
+    #[must_use]
+    pub fn resolve_tile_id_at_cell(
+        &self,
+        tick: u64,
+        fixed_hz: f32,
+        cell_x: i32,
+        cell_y: i32,
+        salt: u32,
+    ) -> Option<u16> {
+        self.resolve_raw_tile_at_cell(tick, fixed_hz, cell_x, cell_y, salt)
+            .map(|id| id & TILE_ID_MASK)
     }
 }
 
@@ -667,38 +685,38 @@ impl TilemapChunk2d {
         written
     }
 
-    /// Computes the world-space top-left sprite position `[x, y]` of cell `(col, row)` under `projection`.
-    #[must_use]
-    pub fn cell_to_world_px(&self, col: u32, row: u32, projection: TileProjection2d) -> [f32; 2] {
-        let tw = self.tile_size_px[0];
-        let th = self.tile_size_px[1];
-        #[allow(clippy::cast_precision_loss)]
-        let cf = col as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let rf = row as f32;
+    fn cell_to_world_px_f64(&self, col: u32, row: u32, projection: TileProjection2d) -> [f64; 2] {
+        let ox = f64::from(self.origin_px[0]);
+        let oy = f64::from(self.origin_px[1]);
+        let tw = f64::from(self.tile_size_px[0]);
+        let th = f64::from(self.tile_size_px[1]);
+        let cf = f64::from(col);
+        let rf = f64::from(row);
         match projection {
-            TileProjection2d::Orthogonal => {
-                [self.origin_px[0] + cf * tw, self.origin_px[1] + rf * th]
+            TileProjection2d::Orthogonal => [ox + cf * tw, oy + rf * th],
+            TileProjection2d::IsometricDiamond => {
+                [ox + (cf - rf) * (tw * 0.5), oy + (cf + rf) * (th * 0.5)]
             }
-            TileProjection2d::IsometricDiamond => [
-                self.origin_px[0] + (cf - rf) * (tw * 0.5),
-                self.origin_px[1] + (cf + rf) * (th * 0.5),
-            ],
             TileProjection2d::HexPointyTop => {
                 let row_shift = if (row & 1) != 0 { tw * 0.5 } else { 0.0 };
-                [
-                    self.origin_px[0] + cf * tw + row_shift,
-                    self.origin_px[1] + rf * (th * 0.75),
-                ]
+                [ox + cf * tw + row_shift, oy + rf * (th * 0.75)]
             }
             TileProjection2d::HexFlatTop => {
                 let col_shift = if (col & 1) != 0 { th * 0.5 } else { 0.0 };
-                [
-                    self.origin_px[0] + cf * (tw * 0.75),
-                    self.origin_px[1] + rf * th + col_shift,
-                ]
+                [ox + cf * (tw * 0.75), oy + rf * th + col_shift]
             }
         }
+    }
+
+    /// Computes the world-space top-left sprite position `[x, y]` of cell `(col, row)` under `projection`.
+    #[must_use]
+    pub fn cell_to_world_px(&self, col: u32, row: u32, projection: TileProjection2d) -> [f32; 2] {
+        let [x, y] = self.cell_to_world_px_f64(col, row, projection);
+        #[allow(clippy::cast_possible_truncation)]
+        [
+            x.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+            y.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+        ]
     }
 
     /// Computes the world-space center `[cx, cy]` of cell `(col, row)` under `projection`.
@@ -820,6 +838,29 @@ impl TilemapChunk2d {
         (cu < self.cols && ru < self.rows).then_some((cu, ru))
     }
 
+    fn camera_view_bounds_f64(camera: &Camera2d) -> (f64, f64, f64, f64) {
+        let w = f64::from(camera.viewport_px[0].max(1));
+        let h = f64::from(camera.viewport_px[1].max(1));
+        let cx = if camera.center[0].is_finite() {
+            f64::from(camera.center[0]).clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let cy = if camera.center[1].is_finite() {
+            f64::from(camera.center[1]).clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let raw_x = cx - w * 0.5;
+        let raw_y = cy - h * 0.5;
+        let (min_x, min_y) = if camera.snap_to_texels {
+            (raw_x.floor(), raw_y.floor())
+        } else {
+            (raw_x, raw_y)
+        };
+        (min_x, min_y, min_x + w, min_y + h)
+    }
+
     fn visible_cell_bounds(&self, camera: &Camera2d) -> Option<(u32, u32, u32, u32)> {
         if self.cols == 0
             || self.rows == 0
@@ -832,38 +873,32 @@ impl TilemapChunk2d {
         {
             return None;
         }
-        let resolved = camera.resolve();
-        let view_min_x = resolved.origin[0];
-        let view_min_y = resolved.origin[1];
-        #[allow(clippy::cast_precision_loss)]
-        let view_max_x = view_min_x + (camera.viewport_px[0].max(1) as f32);
-        #[allow(clippy::cast_precision_loss)]
-        let view_max_y = view_min_y + (camera.viewport_px[1].max(1) as f32);
+        let (view_min_x, view_min_y, view_max_x, view_max_y) = Self::camera_view_bounds_f64(camera);
 
-        let tw = self.tile_size_px[0].max(1.0);
-        let th = self.tile_size_px[1].max(1.0);
-        let c_start_i = ((view_min_x - self.origin_px[0]) / tw).floor();
-        let c_end_i = ((view_max_x - self.origin_px[0]) / tw).ceil();
-        let r_start_i = ((view_min_y - self.origin_px[1]) / th).floor();
-        let r_end_i = ((view_max_y - self.origin_px[1]) / th).ceil();
+        let ox = f64::from(self.origin_px[0]);
+        let oy = f64::from(self.origin_px[1]);
+        let tw = f64::from(self.tile_size_px[0]).max(1e-6);
+        let th = f64::from(self.tile_size_px[1]).max(1e-6);
+        let c_start_i = ((view_min_x - ox) / tw).floor();
+        let c_end_i = ((view_max_x - ox) / tw).ceil();
+        let r_start_i = ((view_min_y - oy) / th).floor();
+        let r_end_i = ((view_max_y - oy) / th).ceil();
 
-        #[allow(clippy::cast_precision_loss)]
-        let max_cols_f = self.cols as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let max_rows_f = self.rows as f32;
+        let max_cols_f = f64::from(self.cols);
+        let max_rows_f = f64::from(self.rows);
 
         if c_end_i <= 0.0 || r_end_i <= 0.0 || c_start_i >= max_cols_f || r_start_i >= max_rows_f {
             return None;
         }
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let c0 = (c_start_i.max(0.0) as u32).min(self.cols);
+        let c0 = (c_start_i.clamp(0.0, max_cols_f) as u32).min(self.cols);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let c1 = (c_end_i.max(0.0) as u32).min(self.cols);
+        let c1 = (c_end_i.clamp(0.0, max_cols_f) as u32).min(self.cols);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let r0 = (r_start_i.max(0.0) as u32).min(self.rows);
+        let r0 = (r_start_i.clamp(0.0, max_rows_f) as u32).min(self.rows);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let r1 = (r_end_i.max(0.0) as u32).min(self.rows);
+        let r1 = (r_end_i.clamp(0.0, max_rows_f) as u32).min(self.rows);
         if c0 >= c1 || r0 >= r1 {
             return None;
         }
@@ -917,13 +952,7 @@ impl TilemapChunk2d {
         {
             return 0;
         }
-        let resolved = camera.resolve();
-        let view_min_x = resolved.origin[0];
-        let view_min_y = resolved.origin[1];
-        #[allow(clippy::cast_precision_loss)]
-        let view_max_x = view_min_x + (camera.viewport_px[0].max(1) as f32);
-        #[allow(clippy::cast_precision_loss)]
-        let view_max_y = view_min_y + (camera.viewport_px[1].max(1) as f32);
+        let (view_min_x, view_min_y, view_max_x, view_max_y) = Self::camera_view_bounds_f64(camera);
 
         let (c0, c1, r0, r1) = if matches!(projection, TileProjection2d::Orthogonal) {
             let Some(bounds) = self.visible_cell_bounds(camera) else {
@@ -936,6 +965,8 @@ impl TilemapChunk2d {
 
         let tw = self.tile_size_px[0];
         let th = self.tile_size_px[1];
+        let tw_f64 = f64::from(tw);
+        let th_f64 = f64::from(th);
         let ts_cols = self.tileset_cols.max(1);
         let ts_rows = self.tileset_rows.max(1);
         #[allow(clippy::cast_precision_loss)]
@@ -951,16 +982,17 @@ impl TilemapChunk2d {
                 if base_id == 0 {
                     continue;
                 }
-                let [px, py] = self.cell_to_world_px(col, row, projection);
-                if !px.is_finite()
-                    || !py.is_finite()
-                    || px + tw <= view_min_x
-                    || px >= view_max_x
-                    || py + th <= view_min_y
-                    || py >= view_max_y
+                let [px_f64, py_f64] = self.cell_to_world_px_f64(col, row, projection);
+                if !px_f64.is_finite()
+                    || !py_f64.is_finite()
+                    || px_f64 + tw_f64 <= view_min_x
+                    || px_f64 >= view_max_x
+                    || py_f64 + th_f64 <= view_min_y
+                    || py_f64 >= view_max_y
                 {
                     continue;
                 }
+                let [px, py] = self.cell_to_world_px(col, row, projection);
                 let resolved_raw = anim_rules
                     .iter()
                     .find(|r| (r.base_tile_id & TILE_ID_MASK) == base_id)
@@ -1055,13 +1087,7 @@ impl TilemapChunk2d {
         {
             return 0;
         }
-        let resolved = camera.resolve();
-        let view_min_x = resolved.origin[0];
-        let view_min_y = resolved.origin[1];
-        #[allow(clippy::cast_precision_loss)]
-        let view_max_x = view_min_x + (camera.viewport_px[0].max(1) as f32);
-        #[allow(clippy::cast_precision_loss)]
-        let view_max_y = view_min_y + (camera.viewport_px[1].max(1) as f32);
+        let (view_min_x, view_min_y, view_max_x, view_max_y) = Self::camera_view_bounds_f64(camera);
 
         let (c0, c1, r0, r1) = if matches!(projection, TileProjection2d::Orthogonal) {
             let Some(bounds) = self.visible_cell_bounds(camera) else {
@@ -1079,6 +1105,8 @@ impl TilemapChunk2d {
 
         let tw = self.tile_size_px[0];
         let th = self.tile_size_px[1];
+        let tw_f64 = f64::from(tw);
+        let th_f64 = f64::from(th);
         let ts_cols = self.tileset_cols.max(1);
         let ts_rows = self.tileset_rows.max(1);
         #[allow(clippy::cast_precision_loss)]
@@ -1094,16 +1122,17 @@ impl TilemapChunk2d {
                 if base_id == 0 {
                     continue;
                 }
-                let [px, py] = self.cell_to_world_px(col, row, projection);
-                if !px.is_finite()
-                    || !py.is_finite()
-                    || px + tw <= view_min_x
-                    || px >= view_max_x
-                    || py + th <= view_min_y
-                    || py >= view_max_y
+                let [px_f64, py_f64] = self.cell_to_world_px_f64(col, row, projection);
+                if !px_f64.is_finite()
+                    || !py_f64.is_finite()
+                    || px_f64 + tw_f64 <= view_min_x
+                    || px_f64 >= view_max_x
+                    || py_f64 + th_f64 <= view_min_y
+                    || py_f64 >= view_max_y
                 {
                     continue;
                 }
+                let [px, py] = self.cell_to_world_px(col, row, projection);
                 let resolved_raw = anim_rules
                     .iter()
                     .find(|r| (r.base_tile_id & TILE_ID_MASK) == base_id)
@@ -1154,16 +1183,12 @@ impl TilemapChunk2d {
         let Some((c0, c1, r0, r1)) = self.visible_cell_bounds(camera) else {
             return 0;
         };
-        let resolved = camera.resolve();
-        let view_min_x = resolved.origin[0];
-        let view_min_y = resolved.origin[1];
-        #[allow(clippy::cast_precision_loss)]
-        let view_max_x = view_min_x + (camera.viewport_px[0].max(1) as f32);
-        #[allow(clippy::cast_precision_loss)]
-        let view_max_y = view_min_y + (camera.viewport_px[1].max(1) as f32);
+        let (view_min_x, view_min_y, view_max_x, view_max_y) = Self::camera_view_bounds_f64(camera);
 
         let tw = self.tile_size_px[0];
         let th = self.tile_size_px[1];
+        let tw_f64 = f64::from(tw);
+        let th_f64 = f64::from(th);
         let ts_cols = self.tileset_cols.max(1);
         let ts_rows = self.tileset_rows.max(1);
         #[allow(clippy::cast_precision_loss)]
@@ -1181,21 +1206,25 @@ impl TilemapChunk2d {
                 if base_id == 0 {
                     continue;
                 }
-                let [px, py] = self.cell_to_world_px(col, row, TileProjection2d::Orthogonal);
-                if px + tw <= view_min_x
-                    || px >= view_max_x
-                    || py + th <= view_min_y
-                    || py >= view_max_y
+                let [px_f64, py_f64] =
+                    self.cell_to_world_px_f64(col, row, TileProjection2d::Orthogonal);
+                if !px_f64.is_finite()
+                    || !py_f64.is_finite()
+                    || px_f64 + tw_f64 <= view_min_x
+                    || px_f64 >= view_max_x
+                    || py_f64 + th_f64 <= view_min_y
+                    || py_f64 >= view_max_y
                 {
                     continue;
                 }
+                let [px, py] = self.cell_to_world_px(col, row, TileProjection2d::Orthogonal);
                 let col_i = i32::try_from(col).unwrap_or(i32::MAX);
                 let cx = cell_origin[0].saturating_add(col_i);
                 let resolved_raw = hashed_anims
                     .iter()
                     .find(|(bid, _)| (*bid & TILE_ID_MASK) == base_id)
                     .and_then(|(_, anim)| {
-                        anim.resolve_tile_id_at_cell(tick, fixed_hz, cx, cy, salt)
+                        anim.resolve_raw_tile_at_cell(tick, fixed_hz, cx, cy, salt)
                     })
                     .unwrap_or(base_id);
                 let resolved_id = resolved_raw & TILE_ID_MASK;

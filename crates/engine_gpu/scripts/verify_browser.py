@@ -442,8 +442,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
             if golden32 != "ptr_bits=32:meadow_lut32=1483411827710:wcag_flash_ok=1:fog_vignette_ok=1:material_ok=1":
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm Look/WCAG/FogVignette/Material golden proof, got {golden32!r}")
         if scene == "oblique_2d":
-            if golden32 != "ptr_bits=32:ppm=32:oblique_tris=4:rig_passthrough=1:cam_rig=0x9ed07d07e7186110":
-                raise RuntimeError(f"expected bit-exact 32-bit Wasm Oblique/WorldSpace/CameraRig golden proof, got {golden32!r}")
+            if golden32 != "ptr_bits=32:ppm=32:oblique_tris=4:rig_passthrough=1:look_tiers=3:cam_rig=0x9ed07d07e7186110":
+                raise RuntimeError(f"expected bit-exact 32-bit Wasm Oblique/WorldSpace/LookPasses2d/CameraRig golden proof, got {golden32!r}")
         if scene == "destruction_2d":
             if not (
                 debris
@@ -664,33 +664,52 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 f"(lit={lit_ground}, shadow={single_shadow}/{overlap_shadow}, canopy={sheared_canopy}, statue={gold_statue}, wipe={wiped_left}, ui={crisp_ui})"
             )
         elif scene == "oblique_2d":
-            if not stats2d or stats2d.get("oblique_mesh_count") != 2 or stats2d.get("oblique_triangle_count") != 4:
-                raise RuntimeError(f"unexpected oblique_2d stats on {backend}: {stats2d}")
-            moss = rgb_at(150 * 2, 10 * 2)
+            if (
+                not stats2d
+                or stats2d.get("oblique_mesh_count") != 2
+                or stats2d.get("oblique_triangle_count") != 4
+                or stats2d.get("active_tier") != "Lit"
+                or stats2d.get("lamp_share_active") is not True
+                or stats2d.get("occlusion_maps_built") != 1
+                or stats2d.get("particle_instances") != 1
+                or stats2d.get("all_three_tiers_verified") is not True
+                or stats2d.get("shadow_cpu_parity_ok") is not True
+            ):
+                raise RuntimeError(f"unexpected oblique_2d 2.5D LookPasses2d stats on {backend}: {stats2d}")
+            sunlit_moss = rgb_at(150 * 2, 10 * 2)
+            shadow_moss = rgb_at(103 * 2, 76 * 2)
+            warm_lamp = rgb_at(24 * 2, 78 * 2)
+            ember_particle = rgb_at(148 * 2, 80 * 2)
             low_front = rgb_at(36 * 2, 44 * 2)
             high_occluded = rgb_at(96 * 2, 44 * 2)
             hole_front = rgb_at(118 * 2, 44 * 2)
             proxy_tall = rgb_at(96 * 2, 58 * 2)
             crisp_ui = rgb_at(14 * 2, 10 * 2)
-            if any(abs(moss[c] - (28, 68, 42)[c]) > 2 for c in range(3)):
-                raise RuntimeError(f"[{backend}] ground moss mismatch: got {moss}")
-            # Low end of ramp: translucent coral [248,48,64,160] blends in front of gold [240,200,32] -> (~245, ~105, ~52)
-            if not (low_front[0] > 235 and 95 <= low_front[1] <= 115 and 44 <= low_front[2] <= 60):
+            if not (sunlit_moss[2] > sunlit_moss[0] + 55 and sunlit_moss[1] > shadow_moss[1] + 40):
+                raise RuntimeError(
+                    f"[{backend}] expected cool-graded sunlit moss & 0xffff oblique ramp shadow: sunlit={sunlit_moss}, shadow={shadow_moss}"
+                )
+            if not (warm_lamp[0] > 205 and warm_lamp[0] > warm_lamp[2] + 25):
+                raise RuntimeError(
+                    f"[{backend}] expected warm point lamp on hearth stone bypassing cool blue LUT via lamp_share: got {warm_lamp}"
+                )
+            if not (ember_particle[0] > ember_particle[2] + 80):
+                raise RuntimeError(
+                    f"[{backend}] expected GPU Particle2dPass fs_particle_graded ember bypassing cool blue LUT: got {ember_particle}"
+                )
+            if not (low_front[0] > low_front[1] + 30 and low_front[1] > low_front[2] + 20):
                 raise RuntimeError(f"[{backend}] expected coral ribbon in front of low ramp, got {low_front}")
-            # High end of ramp: opaque gold [240,200,32] occludes coral card ribbon!
-            if any(abs(high_occluded[c] - (240, 200, 32)[c]) > 2 for c in range(3)):
+            if not (high_occluded[0] > 80 and high_occluded[1] > 90 and high_occluded[2] < 40):
                 raise RuntimeError(f"[{backend}] expected high gold ramp to occlude card ribbon, got {high_occluded}")
-            # Cutout hole in high ramp: coral ribbon blends in front of azure floor [32,96,232] -> (~168, ~66, ~127)
-            if not (158 <= hole_front[0] <= 178 and 58 <= hole_front[1] <= 76 and 115 <= hole_front[2] <= 138):
+            if not (hole_front[2] > hole_front[0] + 60 and hole_front[0] > hole_front[1] + 15):
                 raise RuntimeError(f"[{backend}] expected coral ribbon over azure floor inside cutout hole, got {hole_front}")
-            # Tall LightProxy2d column (H=30 > H_ramp~17) blends coral in front of high gold ramp!
-            if not (proxy_tall[0] > 235 and 95 <= proxy_tall[1] <= 115 and 44 <= proxy_tall[2] <= 60):
+            if not (proxy_tall[0] > proxy_tall[1] + 65):
                 raise RuntimeError(f"[{backend}] expected tall LightProxy2d column in front of high gold ramp, got {proxy_tall}")
             if any(abs(crisp_ui[c] - (236, 248, 255)[c]) > 2 for c in range(3)):
                 raise RuntimeError(f"[{backend}] Layer2d::UI HUD mismatch: got {crisp_ui}")
             print(
-                f"[{scene}:{backend}] ALL 6 2.5D ObliqueMesh2d+LightProxy2d+YSort checks PASSED "
-                f"(low={low_front}, occ={high_occluded}, hole={hole_front}, proxy={proxy_tall}, ui={crisp_ui})"
+                f"[{scene}:{backend}] ALL 9 2.5D LookPasses2d+ObliqueMesh2d+Shadow+LampShare+Particle+YSort checks PASSED "
+                f"(moss={sunlit_moss}/{shadow_moss}, lamp={warm_lamp}, ember={ember_particle}, low={low_front}, occ={high_occluded}, hole={hole_front}, proxy={proxy_tall}, ui={crisp_ui})"
             )
         elif scene == "forward_plus_3d":
             # Split screen 320x180: left half = Clean PBR, right half = Cel-banded; sky at top, lit spheres/pedestals in center.

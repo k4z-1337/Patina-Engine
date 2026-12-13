@@ -30,7 +30,10 @@ use crate::proxy_occlusion2d::{
     OcclusionFrame2d, OcclusionMap2dPass, ProxyCasterInput2d, ProxyMask2dPass, ProxyMaskFrame2d,
     ShadowDirections2d,
 };
-use crate::shadow2d::ShadowSettings2d;
+use crate::shadow2d::{
+    InPassShadowResolve2d, Shadow2dPass, ShadowCaster2d, ShadowCasterInput2d, ShadowFrame2d,
+    ShadowSettings2d,
+};
 use crate::world_space::to_plane_2d;
 
 /// Fixed 10-phase 2D/2.5D frame execution contract (`origin/main:engine_render::phases::RenderPhase` parity).
@@ -276,6 +279,10 @@ pub struct LightingFrameStats2d {
     pub oblique_mesh_casters: u32,
     /// Directional `Rgba8Unorm` height-and-group maps built this frame (`0..=2`).
     pub occlusion_maps_built: u32,
+    /// 2D shadow mask quads uploaded in [`LightingTier2d::Off`] (`0` otherwise).
+    pub shadow_quads: u32,
+    /// Whether `SHADOW_RESOLVE_2D_WGSL` resolved a shadow/proxy mask over ground receivers.
+    pub shadow_resolved: bool,
     /// Whether `@location(1)` `R8Unorm` `lamp_share` MRT was active.
     pub lamp_share_active: bool,
 }
@@ -346,6 +353,10 @@ pub struct LookFrame2d<'a> {
     pub lit_rig: &'a ExtractedLighting2d,
     /// Ordered 2D ground & sprite receivers/casters.
     pub sprites: &'a [LitSpriteInput2d],
+    /// Optional explicit 2D shadow casters for [`LightingTier2d::Off`] (when empty and
+    /// `active.shadows` is true, [`LookPasses2d`] automatically projects `sprites` with
+    /// `layer >= settings.shadows.receivers_below && layer < settings.lighting.unlit_from`).
+    pub shadow_casters: &'a [ShadowCasterInput2d],
     /// Optional 2.5D `(X, Y, H)` oblique meshes (`0xffff` shadow casters + `(Y + H)` Z-buffered crossing).
     pub oblique_meshes: &'a [ObliqueMeshInput2d],
     /// Optional GPU unlit particle batches rendered in `RenderPhase2d::LightingAndGrade` before grading.
@@ -360,6 +371,7 @@ pub struct LookFrame2d<'a> {
 #[derive(Default)]
 pub struct LookPasses2d {
     shadow_directions: ShadowDirections2d,
+    shadow_pass: Option<Shadow2dPass>,
     proxy_mask_pass: Option<ProxyMask2dPass>,
     occlusion_pass: Option<OcclusionMap2dPass>,
     lit_pass: Option<Lit2dPass>,
@@ -370,6 +382,7 @@ pub struct LookPasses2d {
     world_bloom_pass: Option<WorldBloom2dPass>,
     post_resolve_pass: Option<PostResolve2dPass>,
     post_target_tex: Option<(TextureHandle, [u32; 2])>,
+    scratch_shadow_casters: Vec<ShadowCasterInput2d>,
     scratch_casters: Vec<ProxyCasterInput2d>,
     scratch_post_lights: Vec<ExtractedPostLight2d>,
     scratch_light_instances: Vec<LightInstance2d>,
@@ -381,6 +394,12 @@ impl LookPasses2d {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Active `R8Unorm` [`Shadow2dPass`] output texture when [`LightingTier2d::Off`] shadows have executed.
+    #[must_use]
+    pub fn shadow_mask_texture(&self) -> Option<TextureHandle> {
+        self.shadow_pass.as_ref().map(Shadow2dPass::mask_texture)
     }
 
     /// Active `R8Unorm` `ProxyMask2dPass` output texture when `ProxyMask` or `Lit` AO has executed.
@@ -452,6 +471,9 @@ impl LookPasses2d {
             });
         }
 
+        if let Some(sp) = &mut self.shadow_pass {
+            sp.begin_frame(gpu);
+        }
         if let Some(gp) = &mut self.grade_pass {
             gp.begin_frame(gpu);
         }
@@ -498,6 +520,8 @@ impl LookPasses2d {
             proxy_casters: 0,
             oblique_mesh_casters: u32::try_from(frame.oblique_meshes.len()).unwrap_or(u32::MAX),
             occlusion_maps_built: 0,
+            shadow_quads: 0,
+            shadow_resolved: false,
             lamp_share_active: false,
         };
 
@@ -518,6 +542,72 @@ impl LookPasses2d {
         } else {
             SHADOW_BIAS_PX_DEFAULT_2D
         };
+
+        let mut in_pass_shadow_resolve: Option<InPassShadowResolve2d> = None;
+        let has_oblique_meshes = !frame.oblique_meshes.is_empty();
+
+        if active.shadows {
+            let casters_slice: &[ShadowCasterInput2d] = if frame.shadow_casters.is_empty() {
+                self.scratch_shadow_casters.clear();
+                let want_contact = frame.settings.shadows.contact_height.is_finite()
+                    && frame.settings.shadows.contact_height > 0.0;
+                let default_sc = ShadowCaster2d {
+                    contact: want_contact,
+                    ..ShadowCaster2d::default()
+                };
+                for sp in frame.sprites {
+                    if sp.layer >= frame.settings.shadows.receivers_below
+                        && sp.layer < frame.settings.lighting.unlit_from
+                    {
+                        self.scratch_shadow_casters
+                            .push(sp.to_shadow_caster(default_sc, None));
+                    }
+                }
+                &self.scratch_shadow_casters
+            } else {
+                frame.shadow_casters
+            };
+
+            if !casters_slice.is_empty() {
+                if self.shadow_pass.is_none() {
+                    self.shadow_pass = Some(Shadow2dPass::new(gpu, scene_w, scene_h)?);
+                }
+                let sp_pass = self.shadow_pass.as_mut().expect("shadow_pass ensured");
+                #[allow(clippy::cast_precision_loss)]
+                let cam_origin_world = [
+                    w0_f64[0] + (rem_x as f64) / (scene_zoom_u64 as f64),
+                    w0_f64[1] + (rem_y as f64) / (scene_zoom_u64 as f64),
+                ];
+                let sh_stats = sp_pass.encode_mask(
+                    gpu,
+                    enc,
+                    &ShadowFrame2d {
+                        camera_origin_world_px: cam_origin_world,
+                        target_size_texels: [scene_w, scene_h],
+                        art_zoom,
+                        scene_density: density,
+                        settings: &frame.settings.shadows,
+                        casters: casters_slice,
+                    },
+                )?;
+                lighting_stats.shadow_quads = sh_stats
+                    .contact_quad_count
+                    .saturating_add(sh_stats.projected_rgba_quad_count)
+                    .saturating_add(sh_stats.projected_palette_quad_count);
+                if sh_stats.mask_rendered {
+                    executed_phases.push(RenderPhase2d::ShadowMask);
+                    let mask_tex = sp_pass.mask_texture();
+                    in_pass_shadow_resolve = sp_pass.prepare_in_pass_resolve(
+                        gpu,
+                        mask_tex,
+                        frame.settings.shadows.color_rgb,
+                        frame.settings.shadows.opacity,
+                        frame.settings.shadows.receivers_below,
+                        has_oblique_meshes,
+                    )?;
+                }
+            }
+        }
 
         if active.proxy_mask {
             self.scratch_casters.clear();
@@ -555,8 +645,26 @@ impl LookPasses2d {
                     casters: &self.scratch_casters,
                 },
             )?;
+            let pm_mask_tex = pm.mask_texture();
             lighting_stats.proxy_casters = pm_stats.casters;
             executed_phases.push(RenderPhase2d::ShadowMask);
+            if pm_stats.casters > 0
+                && frame.settings.shadows.opacity.is_finite()
+                && frame.settings.shadows.opacity > 0.0
+            {
+                if self.shadow_pass.is_none() {
+                    self.shadow_pass = Some(Shadow2dPass::new(gpu, scene_w, scene_h)?);
+                }
+                let sp_pass = self.shadow_pass.as_mut().expect("shadow_pass ensured");
+                in_pass_shadow_resolve = sp_pass.prepare_in_pass_resolve(
+                    gpu,
+                    pm_mask_tex,
+                    frame.settings.shadows.color_rgb,
+                    frame.settings.shadows.opacity,
+                    frame.settings.lighting.ground_layers_below,
+                    has_oblique_meshes,
+                )?;
+            }
         }
 
         let mut contacts_tex: Option<TextureHandle> = None;
@@ -709,7 +817,7 @@ impl LookPasses2d {
             } else {
                 None
             };
-            let _ = lit.prepare_and_encode(
+            let _ = lit.prepare_and_encode_with_shadow_resolve(
                 gpu,
                 enc,
                 &LitFrame2d {
@@ -730,7 +838,9 @@ impl LookPasses2d {
                     sprites: frame.sprites,
                     oblique_meshes: frame.oblique_meshes,
                 },
+                in_pass_shadow_resolve,
             )?;
+            lighting_stats.shadow_resolved = in_pass_shadow_resolve.is_some();
             executed_phases.push(RenderPhase2d::World2d);
         } else {
             // Caller pre-rendered `scene_target` externally.
@@ -1205,6 +1315,9 @@ impl LookPasses2d {
         }
         if let Some(pm) = self.proxy_mask_pass.take() {
             pm.destroy(gpu);
+        }
+        if let Some(sp) = self.shadow_pass.take() {
+            sp.destroy(gpu)?;
         }
         Ok(())
     }

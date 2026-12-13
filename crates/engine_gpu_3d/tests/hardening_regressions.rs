@@ -4535,3 +4535,160 @@ fn repro_s37_bug10_gltf_is_mirrored_winding_scale_extremes_and_decal3d_tiny_norm
         "Decal3d::on_surface must preserve normal-f32 +Z wall normal [0, 0, 1e-25], got proj_axis={proj_axis:?}"
     );
 }
+
+#[test]
+fn repro_s38_bug7_cluster_view_aabb_f64_log_depth_ratio_sanitized_bounds_and_clamped_index() {
+    use engine_gpu_3d::cluster::{cluster_index, cluster_view_aabb};
+    use engine_gpu_3d::{PointLightGpu3d, assign_clusters_cpu};
+
+    let near_light = PointLightGpu3d::point([0.0, 0.0, -2.0], 5.0, [1.0, 1.0, 1.0], 4.0);
+    let masks = assign_clusters_cpu(glam::Mat4::IDENTITY, 0.05, 2.0e37, 1.0, 1.0, &[near_light]);
+    assert!(
+        masks.non_empty_clusters() > 0,
+        "wide finite far/near ratio must not overflow f32 and extinguish all 256 clusters"
+    );
+
+    let (mn, mx) = cluster_view_aabb(0, 0, 0, 0.0, 100.0, -1.0, -1.0);
+    assert!(
+        mn.is_finite() && mx.is_finite() && mn.cmple(mx).all(),
+        "degenerate cluster_view_aabb inputs must return finite ordered bounds, got min={mn:?}, max={mx:?}"
+    );
+    assert!(
+        cluster_index(u32::MAX, 0, 1) < 256,
+        "cluster_index must clamp out-of-range coordinates without overflowing u32"
+    );
+}
+
+#[test]
+fn repro_s38_bug8_sky_atmosphere_f64_ray_norm_prefiltered_mip0_inf_and_sh_finite_coeffs() {
+    use engine_gpu_3d::{PrefilteredEnvMap3d, ShIrradianceL2, SkyAtmosphere3d};
+
+    let sky = SkyAtmosphere3d::sunset();
+    let r_unit = sky.sample_cpu_radiance(glam::Vec3::X);
+    let r_huge = sky.sample_cpu_radiance(glam::Vec3::new(1.0e20, 0.0, 0.0));
+    let r_tiny = sky.sample_cpu_radiance(glam::Vec3::new(1.0e-25, 0.0, 0.0));
+    assert!(
+        (r_unit - r_huge).length() < 1e-4 && (r_unit - r_tiny).length() < 1e-4,
+        "SkyAtmosphere3d::sample_cpu_radiance must normalize ray_dir in f64 without flipping to zenith: unit={r_unit:?}, huge={r_huge:?}, tiny={r_tiny:?}"
+    );
+
+    let env_inf = PrefilteredEnvMap3d::from_radiance(|_| glam::Vec3::splat(f32::INFINITY));
+    assert_eq!(
+        env_inf.mips[0][0], env_inf.mips[1][0],
+        "PrefilteredEnvMap3d::from_radiance mip 0 must sanitize non-finite radiance identically to mips 1..=4"
+    );
+
+    let mut sh = ShIrradianceL2::default();
+    sh.coeffs[0] = [f32::INFINITY, 0.0, 0.0, 0.0];
+    assert!(
+        sh.evaluate(glam::Vec3::Y).is_finite(),
+        "ShIrradianceL2::evaluate must sanitize non-finite SH coefficients"
+    );
+}
+
+#[test]
+fn repro_s38_bug9_ndc_to_ray_f64_finite_wide_coords_and_decode_object_id_strict_ranges() {
+    use engine_gpu_3d::{Camera3d, ProjectionMode3d, decode_object_id_rgba8};
+
+    let cam = Camera3d::default();
+    let ortho_ray = cam.ndc_to_ray_with_projection(
+        1.0e38,
+        0.0,
+        1.0,
+        ProjectionMode3d::Orthographic {
+            vertical_size: 20.0,
+        },
+    );
+    assert!(
+        ortho_ray.origin_world.iter().all(|v| v.is_finite()),
+        "Orthographic ndc_to_ray_with_projection must not produce Inf/0*Inf=NaN origin_world: {:?}",
+        ortho_ray.origin_world
+    );
+
+    let persp_ray = cam.ndc_to_ray_with_projection(1.0e20, 0.0, 1.0, ProjectionMode3d::Perspective);
+    assert!(
+        persp_ray.direction[0] > 0.9,
+        "Perspective ndc_to_ray_with_projection at ndc_x=1e20 must point +X instead of collapsing to forward: {:?}",
+        persp_ray.direction
+    );
+
+    assert_eq!(decode_object_id_rgba8([100, 0, 0, 255]), None);
+    assert_eq!(decode_object_id_rgba8([255, 255, 255, 255]), None);
+}
+
+#[test]
+fn repro_s38_bug10_billboard_cylindrical_miniature_alpha_sort_and_ribbon_trail_2e7_f64_tangents() {
+    use engine_gpu_3d::{
+        Billboard3d, BillboardBatch3d, BillboardBlend3d, BillboardOrientation3d, Camera3d,
+        RibbonTrail3d, TrailPoint3d,
+    };
+
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        target_world: [1.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        ..Camera3d::default()
+    };
+    let mut batch = BillboardBatch3d::default();
+    batch.push_billboard(Billboard3d {
+        position_world: [2.0e-4, 0.0, 2.0e-4],
+        size: [0.002, 0.002],
+        orientation: BillboardOrientation3d::CylindricalY,
+        blend: BillboardBlend3d::Additive,
+        ..Billboard3d::default()
+    });
+    // Alpha billboards submitted near-first (`1e38`) then far-second (`3e38`) along a 45° diagonal:
+    // previously `rel.dot(cam_fwd)` overflowed `f32` to `+Inf -> 0.0` on the far billboard, sorting it AFTER near!
+    let diag_cam = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        target_world: [1.0, 0.0, 1.0],
+        up: [0.0, 1.0, 0.0],
+        ..Camera3d::default()
+    };
+    batch.push_billboard(Billboard3d {
+        position_world: [1.0e38, 0.0, 1.0e38],
+        size: [2.0, 2.0],
+        blend: BillboardBlend3d::Alpha,
+        color_hdr: [0.25, 0.0, 0.0, 1.0],
+        ..Billboard3d::default()
+    });
+    batch.push_billboard(Billboard3d {
+        position_world: [3.0e38, 0.0, 3.0e38],
+        size: [2.0, 2.0],
+        blend: BillboardBlend3d::Alpha,
+        color_hdr: [0.75, 0.0, 0.0, 1.0],
+        ..Billboard3d::default()
+    });
+    batch.push_trail(RibbonTrail3d {
+        points: vec![
+            TrailPoint3d {
+                position_world: [20_000_000.0, 0.0, -5.0],
+                width: 2.0,
+                color_hdr: [1.0; 4],
+            },
+            TrailPoint3d {
+                position_world: [20_000_000.5, 0.0, -5.0],
+                width: 2.0,
+                color_hdr: [1.0; 4],
+            },
+        ],
+        blend: BillboardBlend3d::Additive,
+        soft_edges: false,
+    });
+    let (_, add_v) = batch.build_vertices(&cam, 16);
+    let bb_dx = add_v[1].position[0] - add_v[0].position[0];
+    assert!(
+        bb_dx.abs() > 5.0e-4,
+        "CylindricalY miniature billboard at (2e-4, 0, 2e-4) must face (-1,-1)/sqrt(2) instead of collapsing to cam_right: bb_dx={bb_dx}"
+    );
+    let trail_dy = (add_v[7].position[1] - add_v[6].position[1]).abs();
+    assert!(
+        trail_dy > 1.5,
+        "RibbonTrail3d at 2e7 m must compute tangents in f64 without collapsing to cam_right: dy={trail_dy}"
+    );
+    let (alpha_v, _) = batch.build_vertices(&diag_cam, 16);
+    assert_eq!(
+        alpha_v[0].color_hdr[0], 0.75,
+        "far (3e38) alpha billboard must sort before near (1e38) without f32 dot overflow to 0.0"
+    );
+}

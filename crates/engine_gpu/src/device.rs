@@ -1298,6 +1298,9 @@ impl GpuDevice {
                 ),
             });
         }
+        if data.is_empty() {
+            return Ok(());
+        }
         self.queue.write_buffer(&entry.raw, offset, data);
 
         // Maintain optional CPU recovery shadow copy within configured byte budget.
@@ -4536,6 +4539,22 @@ impl RenderPassEncoder<'_> {
         offset: u64,
         size: Option<u64>,
     ) -> Result<(), GpuError> {
+        if slot >= 8 {
+            return Err(GpuError::SizeOutOfBounds {
+                label: "RenderPass.vertex_buffer_slot".to_owned(),
+                requested: u64::from(slot),
+                limit: 7,
+            });
+        }
+        if !offset.is_multiple_of(wgpu::VERTEX_ALIGNMENT) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPassEncoder::set_vertex_buffer_slice::offset",
+                detail: format!(
+                    "vertex buffer offset {offset} must be a multiple of {} bytes",
+                    wgpu::VERTEX_ALIGNMENT
+                ),
+            });
+        }
         let entry = self.gpu.buffers.get(buffer.index(), buffer.generation())?;
         if !entry.desc.usage.contains(BufferUsage::VERTEX) {
             return Err(GpuError::InvalidDescriptor {
@@ -4568,6 +4587,18 @@ impl RenderPassEncoder<'_> {
         offset: u64,
         size: Option<u64>,
     ) -> Result<(), GpuError> {
+        let align = match format {
+            IndexFormat::Uint16 => 2_u64,
+            IndexFormat::Uint32 => 4_u64,
+        };
+        if !offset.is_multiple_of(align) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPassEncoder::set_index_buffer_slice::offset",
+                detail: format!(
+                    "index buffer offset {offset} must be a multiple of {align} bytes for {format:?}"
+                ),
+            });
+        }
         let entry = self.gpu.buffers.get(buffer.index(), buffer.generation())?;
         if !entry.desc.usage.contains(BufferUsage::INDEX) {
             return Err(GpuError::InvalidDescriptor {
@@ -4604,8 +4635,8 @@ impl RenderPassEncoder<'_> {
             && y >= 0.0
             && width > 0.0
             && height > 0.0
-            && f64::from(x) + f64::from(width) <= f64::from(self.target_width) + 1e-3
-            && f64::from(y) + f64::from(height) <= f64::from(self.target_height) + 1e-3
+            && f64::from(x) + f64::from(width) <= f64::from(self.target_width)
+            && f64::from(y) + f64::from(height) <= f64::from(self.target_height)
             && (0.0..=1.0).contains(&min_depth)
             && (0.0..=1.0).contains(&max_depth);
         if !valid {

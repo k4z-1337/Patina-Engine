@@ -516,14 +516,19 @@ pub fn emit_spline_terrain_sprites(
     if samples.len() < 2 {
         return 0;
     }
-    let min_x = samples
+    let finite_samples: Vec<SplineSample2d> = samples
         .iter()
-        .map(|s| s.pos_px[0])
-        .fold(f32::INFINITY, f32::min);
-    let max_x = samples
+        .copied()
+        .filter(|s| s.pos_px[0].is_finite() && s.pos_px[1].is_finite())
+        .collect();
+    let min_x = finite_samples
         .iter()
-        .map(|s| s.pos_px[0])
-        .fold(f32::NEG_INFINITY, f32::max);
+        .map(|s| f64::from(s.pos_px[0]))
+        .fold(f64::INFINITY, f64::min);
+    let max_x = finite_samples
+        .iter()
+        .map(|s| f64::from(s.pos_px[0]))
+        .fold(f64::NEG_INFINITY, f64::max);
     let col_w = if style.fill_column_width_px.is_finite() {
         style.fill_column_width_px.clamp(1.0, 1.0e6)
     } else {
@@ -537,20 +542,36 @@ pub fn emit_spline_terrain_sprites(
     };
     let mut emitted = 0u32;
 
-    if min_x.is_finite() && max_x.is_finite() && max_x > min_x && style.fill_bottom_y_px.is_finite()
+    if finite_samples.len() >= 2
+        && min_x.is_finite()
+        && max_x.is_finite()
+        && max_x > min_x
+        && style.fill_bottom_y_px.is_finite()
     {
-        let mut x = min_x;
+        let span = max_x - min_x;
+        let col_w_f64 = f64::from(col_w).max(span / 4096.0);
+        let col_w_eff = f64_to_finite_f32(col_w_f64).max(1.0);
         let mut col_idx = 0u64;
-        while x < max_x && col_idx < 4096 {
-            let sample_x = (x + col_w * 0.5).min(max_x);
-            if let Some((surf_y, _)) = Spline2d::height_at_x(samples, sample_x) {
+        while col_idx < 4096 {
+            #[allow(clippy::cast_precision_loss)]
+            let x_f64 = min_x + (col_idx as f64) * col_w_f64;
+            if x_f64 >= max_x {
+                break;
+            }
+            let sample_x_f64 = (x_f64 + col_w_f64 * 0.5).min(max_x);
+            let x = f64_to_finite_f32(x_f64);
+            let sample_x = f64_to_finite_f32(sample_x_f64);
+            if let Some((surf_y, _)) = Spline2d::height_at_x(&finite_samples, sample_x) {
                 let h = f64::from(style.fill_bottom_y_px) - f64::from(surf_y);
                 if h.is_finite() && h > 0.5 {
                     out.push(Sprite2d {
                         texture: style.fill_texture,
                         normal_texture: None,
                         pos_px: [x, surf_y],
-                        size_px: [col_w + 0.5, f64_to_finite_f32(h)],
+                        size_px: [
+                            f64_to_finite_f32(f64::from(col_w_eff) + 0.5),
+                            f64_to_finite_f32(h),
+                        ],
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
                         tint: clean_fill_tint,
                         layer: style.layer,
@@ -572,7 +593,6 @@ pub fn emit_spline_terrain_sprites(
                     emitted = emitted.saturating_add(1);
                 }
             }
-            x += col_w;
             col_idx = col_idx.saturating_add(1);
         }
     }

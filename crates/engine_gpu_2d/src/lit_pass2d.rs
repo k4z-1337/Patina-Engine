@@ -45,6 +45,7 @@ use crate::proxy_occlusion2d::{
     ProxyInstance2d, ProxySpriteSource2d,
 };
 use crate::renderer::{MaskInteraction, SpriteMaskInteraction};
+use crate::shadow2d::{InPassShadowResolve2d, OpaqueBounds2d, ShadowCaster2d, ShadowCasterInput2d};
 use crate::sort_key::RenderLayer2d;
 use crate::world_space::OBLIQUE_HEIGHT_RANGE_2D;
 
@@ -654,6 +655,95 @@ impl LitSpriteInput2d {
             surface: self.surface,
             layer: self.layer,
             contact,
+        }
+    }
+
+    /// Projects this sprite input into a [`ShadowCasterInput2d`] for standalone [`crate::Shadow2dPass`]
+    /// (`LightingTier2d::Off` 2D cast-silhouette & Pillow contact-ellipse shadows).
+    #[must_use]
+    pub fn to_shadow_caster(
+        &self,
+        shadow: ShadowCaster2d,
+        opaque_bounds: Option<OpaqueBounds2d>,
+    ) -> ShadowCasterInput2d {
+        #[allow(clippy::cast_precision_loss)]
+        let (tw, th) = (
+            self.texture_size[0].max(1) as f32,
+            self.texture_size[1].max(1) as f32,
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let (rx, ry, rw, rh) = (
+            self.source_rect[0] as f32,
+            self.source_rect[1] as f32,
+            self.source_rect[2] as f32,
+            self.source_rect[3] as f32,
+        );
+        let sx = if self.scale_xy[0].is_finite() && self.scale_xy[0] > 0.0 {
+            self.scale_xy[0]
+        } else {
+            1.0
+        };
+        let sy = if self.scale_xy[1].is_finite() && self.scale_xy[1] > 0.0 {
+            self.scale_xy[1]
+        } else {
+            1.0
+        };
+        let eff_px = if self.flip_x {
+            rw - self.pivot_px[0]
+        } else {
+            self.pivot_px[0]
+        };
+        let eff_py = if self.flip_y {
+            rh - self.pivot_px[1]
+        } else {
+            self.pivot_px[1]
+        };
+        let pos_world_px = [
+            self.translation_world[0] - f64::from(eff_px * sx),
+            self.translation_world[1] - f64::from(eff_py * sy),
+        ];
+        let pivot_uv = [
+            if rw > 0.0 {
+                (eff_px / rw).clamp(0.0, 1.0)
+            } else {
+                0.5
+            },
+            if rh > 0.0 {
+                (eff_py / rh).clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        ];
+        let (rgba_texture, indexed_palette) = match self.source {
+            ProxySpriteSource2d::Rgba { texture } => (Some(texture), None),
+            ProxySpriteSource2d::IndexedPalette {
+                index_texture,
+                palette_texture,
+                palette_row,
+            } => (
+                None,
+                Some((
+                    index_texture,
+                    palette_texture,
+                    u16::try_from(palette_row).unwrap_or(u16::MAX),
+                )),
+            ),
+        };
+        ShadowCasterInput2d {
+            pos_world_px,
+            size_px: [rw * sx, rh * sy],
+            uv_rect: [rx / tw, ry / th, (rx + rw) / tw, (ry + rh) / th],
+            pivot_uv,
+            tint_alpha: self.tint[3],
+            rotation_rad: self.rotation_x_y,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+            tex_size_px: self.texture_size,
+            opaque_bounds,
+            shadow,
+            rgba_texture,
+            indexed_palette,
+            stable_id: self.stable_id,
         }
     }
 }
@@ -2880,6 +2970,19 @@ impl Lit2dPass {
         encoder: &mut FrameEncoder,
         frame: &LitFrame2d<'_>,
     ) -> Result<LitPassStats2d, GpuError> {
+        self.prepare_and_encode_with_shadow_resolve(gpu, encoder, frame, None)
+    }
+
+    /// Variant of [`Self::prepare_and_encode`] accepting an optional [`InPassShadowResolve2d`]
+    /// executed in-pass between ground receivers (`< receivers_below`) and foreground casters /
+    /// oblique meshes (`>= receivers_below`) when `LightingTier2d::{Off, ProxyMask}` is active.
+    pub fn prepare_and_encode_with_shadow_resolve(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        frame: &LitFrame2d<'_>,
+        shadow_resolve: Option<InPassShadowResolve2d>,
+    ) -> Result<LitPassStats2d, GpuError> {
         let target_w = frame.target_size[0].max(1);
         let target_h = frame.target_size[1].max(1);
         let art_zoom = frame.art_zoom.max(1);
@@ -3399,13 +3502,16 @@ impl Lit2dPass {
             ));
 
             let mask_handle = valid_mask_tex.map(|(t, _)| t);
-            let above_ground = sp.layer >= RenderLayer2d::ACTORS;
+            let split_ground = oblique_active || shadow_resolve.is_some();
+            let cutoff_layer =
+                shadow_resolve.map_or(RenderLayer2d::ACTORS, |sr| sr.receivers_below);
+            let above_ground = sp.layer >= cutoff_layer;
             match self.batches.last_mut() {
                 Some(b)
                     if b.source == sp.source
                         && b.receiver_mask == mask_handle
                         && b.stencil_mask == sp.stencil_mask
-                        && (!oblique_active || b.above_ground == above_ground) =>
+                        && (!split_ground || b.above_ground == above_ground) =>
                 {
                     b.range.end = slot_u32 + 1;
                 }
@@ -3895,7 +4001,8 @@ impl Lit2dPass {
                 depth_attachment: effective_depth_attachment,
             },
             |rp| {
-                if !use_oblique_depth {
+                let split_ground = use_oblique_depth || shadow_resolve.is_some();
+                if !split_ground {
                     if !prepared.is_empty() {
                         rp.set_vertex_buffer(0, quad_vbo)?;
                         rp.set_vertex_buffer(1, mat_vbo)?;
@@ -3913,7 +4020,7 @@ impl Lit2dPass {
                         draw_calls = draw_calls.saturating_add(1);
                     }
                 } else {
-                    // Phase 1: Ground sprites (`layer < RenderLayer2d::ACTORS`) drawn before oblique meshes:
+                    // Phase 1: Ground sprites (`layer < cutoff_layer`) drawn before shadow resolve & oblique meshes:
                     let mut bound_sprite_vbos = false;
                     for run in prepared.iter().filter(|r| !r.above_ground) {
                         if !bound_sprite_vbos {
@@ -3931,6 +4038,19 @@ impl Lit2dPass {
                         rp.set_bind_group(3, run.mask_bg)?;
                         rp.draw(0..4, run.range.clone());
                         draw_calls = draw_calls.saturating_add(1);
+                    }
+                    // Phase 1.5: Optional in-pass 2D/ProxyMask shadow resolve over ground receivers:
+                    if let Some(sr) = shadow_resolve {
+                        let res_pipe = if depth_format.is_some() {
+                            sr.pipeline_depth24s8.unwrap_or(sr.pipeline_no_depth)
+                        } else {
+                            sr.pipeline_no_depth
+                        };
+                        rp.set_pipeline(res_pipe)?;
+                        rp.set_bind_group(0, sr.bind_group)?;
+                        rp.draw(0..3, 0..1);
+                        draw_calls = draw_calls.saturating_add(1);
+                        bound_sprite_vbos = false;
                     }
                     // Phase 2: Oblique 2.5D lit meshes (`depth_write: true`, `(Y + H)` Z-buffer):
                     if !prepared_meshes.is_empty() {
