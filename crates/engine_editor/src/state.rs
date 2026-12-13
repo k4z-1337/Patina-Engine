@@ -3419,8 +3419,12 @@ impl StudioState {
         self.scripts
             .load_missing_drafts_from(&root, &referenced_scripts);
         for asset in &referenced_scripts {
-            self.files
-                .register_script_entry(asset, !self.scripts.documents.contains_key(asset));
+            // Missing only when Studio holds no copy and the project has no such file, as
+            // validation judges it: a file Studio could not load (not UTF-8 text, unreadable)
+            // is present, as MCP's `project_files` lists it.
+            let held = self.scripts.documents.contains_key(asset);
+            let present = engine_sprite::project_checks::script_present(Some(&root), asset);
+            self.files.register_script_entry(asset, !held && !present);
         }
         self.scripts.active_script = referenced_scripts.first().cloned();
         self.scripts.owner_entity = None;
@@ -5344,6 +5348,20 @@ end
                     self.restore_focus_after_stop = false;
                 }
                 ProjectItemKind::Script => {
+                    // A file Studio holds no copy of because it could not load it (not UTF-8
+                    // text, unreadable, over the size cap) is refused in validation's words; no
+                    // draft is made up in its place, so Play and Save never use one.
+                    #[cfg(not(target_family = "wasm"))]
+                    if !self.scripts.documents.contains_key(&norm)
+                        && let Err(reason) = engine_sprite::project_checks::project_script(
+                            self.validation_root().as_deref(),
+                            &norm,
+                        )
+                    {
+                        self.last_error_banner = Some(reason.clone());
+                        self.log(LogLevel::Error, reason);
+                        return;
+                    }
                     self.files.open_or_focus_tab(OpenTabKind::Script {
                         rel_path: norm.clone(),
                     });

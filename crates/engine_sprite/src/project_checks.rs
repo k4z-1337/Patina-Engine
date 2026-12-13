@@ -313,13 +313,21 @@ fn project_scripts<'a>(
 /// two). Studio's Play judges a script it does not hold with this too, so it never calls a file
 /// validation reads "missing".
 pub fn project_script(root: Option<&Path>, rel: &str) -> Result<Option<String>, String> {
-    let Some(root) = root.filter(|root| {
-        root.exists()
-            && engine_scene::project_path::confined_join(root, rel).is_ok_and(|full| full.is_file())
-    }) else {
+    let Some(root) = root.filter(|root| script_present(Some(root), rel)) else {
         return Ok(None);
     };
     crate::project::export::read_script(root, rel).map(Some)
+}
+
+/// Whether the project at `root` has script file `rel`, whether or not it can be read or
+/// compiled: the line between a missing script and one validation reads ([`project_script`]).
+/// Studio's Files panel marks a script it holds no copy of as missing only when this is false,
+/// so a file it could not load is listed as present, as MCP's `project_files` lists it.
+pub fn script_present(root: Option<&Path>, rel: &str) -> bool {
+    root.is_some_and(|root| {
+        root.exists()
+            && engine_scene::project_path::confined_join(root, rel).is_ok_and(|full| full.is_file())
+    })
 }
 
 /// Asset problems in `doc`, whose project is `root`: imported sprites and tilemaps that cannot

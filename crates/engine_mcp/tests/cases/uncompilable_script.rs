@@ -3,7 +3,8 @@
 //! diagnostic. Studio judges a script it holds by its copy, as its Play does; MCP judges the
 //! project's file, as export does. Validation reports; it refuses and writes nothing. Studio's
 //! Play refuses a script file it could not load (one that is not UTF-8 text) in validation's
-//! and export's words, never as missing.
+//! and export's words, never as missing, and its Files panel lists such a file as present, as
+//! MCP's `project_files` does.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -358,6 +359,243 @@ fn play_keeps_its_words_for_missing_uncompilable_valid_and_held_scripts() {
         NOT_TEXT,
         "untouched"
     );
+}
+
+/// MCP's `project_files` entry for `path`: `Some(missing)` when it is listed.
+fn mcp_listed(c: &mut Client, path: &str) -> Option<bool> {
+    let page = c.call("project_files", json!({}), true);
+    let entries = page["entries"].as_array().unwrap();
+    let mut found = entries.iter().filter(|e| e["path"] == path);
+    let entry = found.next().map(|e| e["missing"].as_bool().unwrap());
+    assert!(found.next().is_none(), "{path} listed once");
+    entry
+}
+
+/// Studio's Files panel entry for `path`: `Some(missing)` when it is listed.
+fn studio_listed(s: &StudioState, path: &str) -> Option<bool> {
+    s.files.entries.get(path).map(|e| e.is_missing)
+}
+
+/// A script file that is there but Studio could not load (not UTF-8 text, over the size cap
+/// and not text, or unreadable) is listed as present in Studio's Files panel, as MCP's
+/// `project_files` lists it, while validation still reports why it cannot be used, once per
+/// entity and alike in both hosts. Listing and validating write nothing; fixing the file and
+/// reopening keeps it present and clears the problem.
+#[test]
+fn a_script_studio_could_not_load_is_listed_as_present_in_both_hosts() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        let (_p, root) = with_prefabs();
+        let good = std::fs::read(root.join(GUIDE)).unwrap();
+        std::fs::write(root.join(GUIDE), &bytes).unwrap();
+        if unreadable && !make_unreadable(&root.join(GUIDE)) {
+            eprintln!("skipped {case}: this user can read a file with no permissions");
+            continue;
+        }
+        let before = files_metadata(&root);
+        let bytes_before = (!unreadable).then(|| files(&root));
+
+        let mut s = studio(&root);
+        assert!(
+            !s.scripts.documents.contains_key(GUIDE),
+            "{case}: not loaded"
+        );
+        assert_eq!(studio_listed(&s, GUIDE), Some(false), "{case}: Studio");
+        let mut c = open(&root, true);
+        assert_eq!(mcp_listed(&mut c, GUIDE), Some(false), "{case}: MCP");
+        let mcp = mcp_problems(&mut c);
+        assert_eq!(uncompilable(&mcp).len(), 2, "{case}: {mcp:?}");
+        assert_eq!(mcp.len(), 2, "{case}: one problem each");
+        assert_eq!(studio_problems(&s), mcp, "{case}");
+        let reason = mcp[0]["diagnostic"]["title"].as_str().unwrap().to_owned();
+        let play = s.start_play().unwrap_err().to_string();
+        assert!(
+            play.ends_with(&reason) && !play.contains("missing"),
+            "{case}: {play}"
+        );
+
+        // Opening it from the Files panel refuses in validation's words and makes up no draft
+        // (so Save has none to write over the file): Play still refuses, validation still
+        // agrees, and nothing is written.
+        let tabs = s.files.open_tabs.clone();
+        s.open_project_file(GUIDE);
+        assert_eq!(
+            s.last_error_banner.as_deref(),
+            Some(reason.as_str()),
+            "{case}"
+        );
+        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert_eq!(s.files.open_tabs, tabs, "{case}: no tab");
+        let play = s.start_play().unwrap_err().to_string();
+        assert!(play.ends_with(&reason), "{case}: {play}");
+        assert_eq!(studio_problems(&s), mcp, "{case}");
+        assert_eq!(files_metadata(&root), before, "{case}: nothing written");
+        if let Some(bytes) = &bytes_before {
+            assert_eq!(&files(&root), bytes, "{case}: nothing written");
+        }
+
+        drop((s, c));
+        if unreadable {
+            restore_permissions(&root.join(GUIDE));
+        }
+        std::fs::write(root.join(GUIDE), &good).unwrap();
+        let s = studio(&root);
+        assert_eq!(studio_listed(&s, GUIDE), Some(false), "{case}: fixed");
+        assert_eq!(studio_problems(&s), Vec::<Value>::new(), "{case}: fixed");
+        let mut c = open(&root, true);
+        assert_eq!(mcp_listed(&mut c, GUIDE), Some(false), "{case}: fixed");
+        assert_eq!(mcp_problems(&mut c), Vec::<Value>::new(), "{case}: fixed");
+    }
+}
+
+/// A script file no map attaches, which Studio could not load, opens from the Files panel no
+/// more than an attached one: refused in validation's words with no draft (it used to open a
+/// made-up template).
+#[test]
+fn an_unattached_script_studio_could_not_load_is_refused_when_opened() {
+    let (_p, root) = with_prefabs();
+    std::fs::write(root.join(OTHER), NOT_TEXT).unwrap();
+    let before = files(&root);
+    let mut s = studio(&root);
+    assert_eq!(studio_listed(&s, OTHER), Some(false));
+    let mut c = open(&root, true);
+    assert_eq!(mcp_listed(&mut c, OTHER), Some(false));
+    let tabs = s.files.open_tabs.clone();
+    s.open_project_file(OTHER);
+    let reason = format!("{OTHER} is not UTF-8 text");
+    assert_eq!(s.last_error_banner.as_deref(), Some(reason.as_str()));
+    assert!(!s.scripts.documents.contains_key(OTHER), "no draft");
+    assert_eq!(s.files.open_tabs, tabs, "no tab");
+    s.start_play().unwrap();
+    assert_eq!(files(&root), before, "nothing written");
+}
+
+/// Every file under `root` with its length and permissions, but the MCP session's own lock,
+/// for comparing a project holding a file that cannot be read; the others compare bytes too.
+fn files_metadata(root: &Path) -> Vec<(std::path::PathBuf, u64, bool)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if !path.ends_with(".patina-mcp.lock") {
+                let meta = std::fs::metadata(&path).unwrap();
+                out.push((path, meta.len(), meta.permissions().readonly()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Makes `path` unreadable: false where this user can read it anyway (root), or off Unix.
+fn make_unreadable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::read(path).is_err()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn restore_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The Files panel's neighbours keep their marks: a valid or uncompilable script is present in
+/// both hosts; a missing script is Studio's Missing entry and is not listed by MCP's scan; an
+/// empty path is listed by neither; an outside path is Studio's Missing entry and not MCP's;
+/// and a good copy Studio holds over a file that is no longer text, or is gone, stays present
+/// on reopening.
+#[test]
+fn the_files_panel_keeps_its_marks_for_other_scripts() {
+    let (_p, root) = with_prefabs();
+    assert_eq!(studio_listed(&studio(&root), GUIDE), Some(false));
+    let mut c = open(&root, true);
+    assert_eq!(mcp_listed(&mut c, GUIDE), Some(false));
+    drop(c);
+    std::fs::write(root.join(GUIDE), BROKEN).unwrap();
+    assert_eq!(studio_listed(&studio(&root), GUIDE), Some(false));
+    let mut c = open(&root, true);
+    assert_eq!(mcp_listed(&mut c, GUIDE), Some(false));
+    drop(c);
+
+    for (asset, studio_mark) in [
+        ("behaviors/missing.pscript", Some(true)),
+        ("", None),
+        ("../outside.pscript", Some(true)),
+    ] {
+        let (_q, root) = with_prefabs();
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+        v["entities"]["2"]["components"]["patina.behavior"]["asset"] = json!(asset);
+        std::fs::write(root.join(MAIN), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        assert_eq!(
+            studio_listed(&studio(&root), asset),
+            studio_mark,
+            "{asset:?}"
+        );
+        let mut c = open(&root, true);
+        assert_eq!(mcp_listed(&mut c, asset), None, "{asset:?}");
+    }
+
+    // Reopening the map alone, without the project's own scan of missing files: a script with
+    // no file is Missing, and one Studio could not load is present.
+    for (bytes, missing) in [(None, true), (Some(&NOT_TEXT[..]), false)] {
+        let (_q, root) = with_prefabs();
+        let mut s = studio(&root);
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+        v["entities"]["2"]["components"]["patina.behavior"]["asset"] = json!(OTHER);
+        std::fs::write(root.join(MAIN), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        if let Some(bytes) = bytes {
+            std::fs::write(root.join(OTHER), bytes).unwrap();
+        }
+        s.open_scene_from(&root.join(MAIN)).unwrap();
+        assert_eq!(studio_listed(&s, OTHER), Some(missing), "{bytes:?}");
+    }
+
+    let (_q, root) = with_prefabs();
+    let mut s = studio(&root);
+    std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+    s.open_scene_from(&root.join(MAIN)).unwrap();
+    assert!(s.scripts.documents.contains_key(GUIDE), "held");
+    assert_eq!(studio_listed(&s, GUIDE), Some(false));
+    // Opening a held copy from Files opens it, whatever the file now holds.
+    let tabs = s.files.open_tabs.len();
+    s.last_error_banner = None;
+    s.open_project_file(GUIDE);
+    assert_eq!(s.last_error_banner, None, "held copy opens");
+    assert_eq!(
+        s.files.open_tabs.len(),
+        tabs + 1,
+        "held copy opens in a tab"
+    );
+    assert_eq!(s.scripts.active_script.as_deref(), Some(GUIDE));
+    // A copy Studio holds over a file since deleted stays present, as before.
+    std::fs::remove_file(root.join(GUIDE)).unwrap();
+    s.open_scene_from(&root.join(MAIN)).unwrap();
+    assert!(s.scripts.documents.contains_key(GUIDE), "held");
+    assert_eq!(studio_listed(&s, GUIDE), Some(false));
 }
 
 /// Valid scripts and scenes stay clean, and a missing, empty or outside-project script keeps
