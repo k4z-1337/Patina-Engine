@@ -4772,26 +4772,24 @@ impl StudioState {
 
     /// Opens `asset_path` in the Script Workspace for `entity_id` (and registers/focuses its persistent Document Tab!).
     pub fn open_script_for_entity(&mut self, entity_id: SceneEntityId, asset_path: &str) {
-        if self
-            .check_project_rel(&asset_path.replace('\\', "/"))
-            .is_err()
-        {
+        // One identity for every step: an asset separated by backslashes (which validation
+        // reports) opens the script its `/` path names, as the checks, the Files entry and the
+        // tab already did.
+        let rel = asset_path.replace('\\', "/");
+        if self.check_project_rel(&rel).is_err() {
             return;
         }
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .refuse_unloadable_script(&asset_path.replace('\\', "/"))
-            .is_err()
-        {
+        if self.refuse_unloadable_script(&rel).is_err() {
             return;
         }
         self.secondary_selection.clear();
         self.selected_entity = Some(entity_id);
-        self.files.register_script_entry(asset_path, false);
+        self.files.register_script_entry(&rel, false);
         self.files.open_or_focus_tab(OpenTabKind::Script {
-            rel_path: asset_path.replace('\\', "/"),
+            rel_path: rel.clone(),
         });
-        self.scripts.open_script(asset_path, Some(entity_id));
+        self.scripts.open_script(&rel, Some(entity_id));
     }
 
     /// Updates the active `.pscript` source buffer, re-links the package, clears any resolved

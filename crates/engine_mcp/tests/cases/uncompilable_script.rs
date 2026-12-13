@@ -10,7 +10,8 @@
 //! opens from Files, shows on its Script tab, and a starter template at its path attaches it,
 //! with the file's own text. Files' "Make an editable copy in Scripts" does the same for its
 //! copy's path, and opens a copy Studio holds as held. A refused "Open beside Map" leaves the
-//! layout as it was.
+//! layout as it was. The Inspector opens a backslash-separated path as the script its `/` path
+//! names.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1460,6 +1461,157 @@ fn open_beside_map_keeps_its_results_for_other_scripts() {
         !s.files.split_script_beside_map,
         "a plain open leaves the split off"
     );
+}
+
+/// What opening a script from the Inspector leaves: the banner, the active script and surface,
+/// the active tab, how many Script tabs name the guide, whether any Files entry or held script
+/// keeps a backslash, the guide's held text and dirty state, the selection and the script's owner.
+type InspectorOpen = (
+    Option<String>,
+    Option<String>,
+    engine_editor::WorkspaceSurface,
+    usize,
+    usize,
+    bool,
+    Option<(String, bool)>,
+    Option<SceneEntityId>,
+    Option<SceneEntityId>,
+);
+
+fn inspector_open(s: &mut StudioState, entity: SceneEntityId, path: &str) -> InspectorOpen {
+    s.last_error_banner = None;
+    s.open_script_for_entity(entity, path);
+    (
+        s.last_error_banner.clone(),
+        s.scripts.active_script.clone(),
+        s.scripts.surface,
+        s.files.active_tab,
+        s.files
+            .open_tabs
+            .iter()
+            .filter(|t| matches!(t, engine_editor::OpenTabKind::Script { rel_path } if rel_path == GUIDE))
+            .count(),
+        s.files.entries.keys().any(|k| k.contains('\\'))
+            || s.scripts.documents.keys().any(|k| k.contains('\\')),
+        s.scripts
+            .documents
+            .get(GUIDE)
+            .map(|d| (d.source.clone(), d.is_dirty())),
+        s.selected_entity,
+        s.scripts.owner_entity,
+    )
+}
+
+/// The Inspector's Edit script with a backslash-separated path (`behaviors\guide.pscript`, as a
+/// scene can hold and validation reports) opens the same script the `/` path does: its held copy
+/// active on the Script surface in its one Script tab, with no second entry, tab or copy. It used
+/// to focus the tab but leave the Script surface closed and the previous script active (and make
+/// no draft for a script with no file), because only the last step kept the backslash. For each
+/// neighbour (a held script, clean or with unsaved edits, an uncompilable one, a script with no
+/// file, one Studio cannot load, and one fixed outside Studio since the project opened) the
+/// backslash path ends exactly as the `/` path does, and nothing is written by opening.
+/// Validation is unchanged: Studio's problems equal MCP's, which still report the backslash asset.
+#[test]
+fn the_inspector_opens_a_backslash_path_as_its_script() {
+    const BACKSLASH: &str = "behaviors\\guide.pscript";
+    let entity = SceneEntityId(2);
+    // A scene that names its script with backslashes, opened from the entity's own asset.
+    let (_p, root) = with_prefabs();
+    let scene = std::fs::read_to_string(root.join(MAIN)).unwrap();
+    assert_eq!(scene.matches(GUIDE).count(), 1);
+    std::fs::write(
+        root.join(MAIN),
+        scene.replace(GUIDE, "behaviors\\\\guide.pscript"),
+    )
+    .unwrap();
+    let mut s = studio(&root);
+    let asset = s.doc.entities[&entity].components["patina.behavior"]["asset"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(asset, BACKSLASH);
+    let held = s.scripts.documents[GUIDE].source.clone();
+    // Another script was open; the Inspector is used from the map.
+    s.open_project_file(OTHER);
+    s.activate_open_tab(0);
+    assert_eq!(s.scripts.surface, engine_editor::WorkspaceSurface::Map);
+    let before = files(&root);
+    let opened = inspector_open(&mut s, entity, &asset);
+    assert_eq!(opened.0, None, "no banner");
+    assert_eq!(
+        opened.1.as_deref(),
+        Some(GUIDE),
+        "the guide is the active script"
+    );
+    assert_eq!(opened.2, engine_editor::WorkspaceSurface::Script);
+    assert_eq!(
+        Some(opened.3),
+        script_tab(&s, GUIDE),
+        "its Script tab is active"
+    );
+    assert_eq!(opened.4, 1, "one Script tab");
+    assert!(!opened.5, "no entry or copy keeps the backslash");
+    assert_eq!(opened.6, Some((held, false)), "the held copy, clean");
+    assert_eq!(
+        (opened.7, opened.8),
+        (Some(entity), Some(entity)),
+        "selected and owner"
+    );
+    assert_eq!(files(&root), before, "nothing written");
+    let mut c = open(&root, true);
+    let mcp = mcp_problems(&mut c);
+    drop(c);
+    assert!(
+        mcp.iter()
+            .any(|p| p.to_string().contains("patina.behavior.asset")),
+        "validation still reports the backslash asset: {mcp:?}"
+    );
+    assert_eq!(studio_problems(&s), mcp);
+
+    // Each neighbour ends the same way with either spelling.
+    for (case, edit) in [
+        ("a held script", false),
+        ("a held script with unsaved edits", true),
+        ("an uncompilable script", false),
+        ("a script with no file", false),
+        ("a script Studio cannot load", false),
+        ("a script fixed outside Studio", false),
+    ] {
+        let run = |path: &str| {
+            let (_q, root) = with_prefabs();
+            let fixed = std::fs::read_to_string(root.join(GUIDE))
+                .unwrap()
+                .replace("Greets", "Welcomes");
+            match case {
+                "an uncompilable script" => std::fs::write(root.join(GUIDE), BROKEN).unwrap(),
+                "a script with no file" => std::fs::remove_file(root.join(GUIDE)).unwrap(),
+                "a script Studio cannot load" | "a script fixed outside Studio" => {
+                    std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+                }
+                _ => {}
+            }
+            let mut s = studio(&root);
+            if case == "a script fixed outside Studio" {
+                std::fs::write(root.join(GUIDE), &fixed).unwrap();
+            }
+            if edit {
+                let registry = s.scripts.behavior_registry.clone();
+                let doc = s.scripts.documents.get_mut(GUIDE).unwrap();
+                let edited = format!("{}# my edit\n", doc.source);
+                doc.set_source(edited, &registry);
+            }
+            s.open_project_file(OTHER);
+            s.activate_open_tab(0);
+            let before = files(&root);
+            let opened = inspector_open(&mut s, entity, path);
+            assert_eq!(files(&root), before, "{case} ({path}): nothing written");
+            opened
+        };
+        let slash = run(GUIDE);
+        assert_eq!(run(BACKSLASH), slash, "{case}: as the `/` path ends");
+        assert!(!slash.5, "{case}");
+        assert!(slash.4 <= 1, "{case}: at most one Script tab");
+    }
 }
 
 /// Switching to a Script tab keeps its results for other scripts: with no file it makes a new
