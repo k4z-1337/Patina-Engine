@@ -272,6 +272,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         module_name, exp_w, exp_h = "courtyard_2d", 320, 180
     elif scene == "village_2d":
         module_name, exp_w, exp_h = "village_2d", 320, 180
+    elif scene == "destruction_2d":
+        module_name, exp_w, exp_h = "destruction_2d", 320, 180
     elif scene == "forward_plus_3d":
         module_name, exp_w, exp_h = "forward_plus_3d", 320, 180
     elif scene == "debris_3d":
@@ -405,11 +407,16 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         stats2d = json.loads(ready_state["stats2d"]) if ready_state.get("stats2d") else None
         stats3d = json.loads(ready_state["stats3d"]) if ready_state.get("stats3d") else None
         debris = json.loads(ready_state["debris"]) if ready_state.get("debris") else None
+        debris_summary = (
+            {k: v for k, v in debris.items() if k != "cpu_rgb_zlib_hex"}
+            if isinstance(debris, dict)
+            else debris
+        )
         golden32 = ready_state.get("golden32")
         print(
             f"[{scene}:{backend}] backend={caps['backend']} tier={caps['tier']} "
             f"adapter={caps['adapter_name']!r} compute={caps['has_compute']} "
-            f"storage={caps['has_storage_buffers']} golden32={golden32} extra={debris or path or stats2d or stats3d}"
+            f"storage={caps['has_storage_buffers']} golden32={golden32} extra={debris_summary or path or stats2d or stats3d}"
         )
         if scene == "forward_plus_3d":
             if not (golden32 and "ptr_bits=32:" in golden32 and "big_off=4294967296" in golden32):
@@ -442,6 +449,21 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                     raise RuntimeError(f"WebGPU debris draws must be 1..49, got {debris}")
                 if not (debris.get("structural_drawn", 0) >= 200 and debris.get("lod0_drawn", 0) > 0 and debris.get("lod1_drawn", 0) > 0):
                     raise RuntimeError(f"expected multi-class + dual-LOD debris on WebGPU, got {debris}")
+            if scene == "destruction_2d":
+                if not debris or debris.get("ptr_bits") != 32:
+                    raise RuntimeError(f"expected wasm32 ptr_bits=32 on WebGPU destruction_2d, got {debris}")
+                if (
+                    not debris.get("zero_cost_disabled_exact")
+                    or not debris.get("cpu_standing_reconstructs_art_exact")
+                    or debris.get("steady_state_reallocations") != 0
+                ):
+                    raise RuntimeError(f"failed zero-cost, standing-art, or zero-realloc 2D destruction invariant: {debris}")
+                if not (debris.get("wall_draws_standing") == debris.get("wall_draws_peak") == debris.get("wall_draws_settled")):
+                    raise RuntimeError(f"210-brick wall collapse added draw calls on WebGPU: {debris}")
+                if not (debris.get("dollhouse_draws_standing") == debris.get("dollhouse_draws_peak") == debris.get("dollhouse_draws_settled")):
+                    raise RuntimeError(f"27-piece dollhouse collapse added draw calls on WebGPU: {debris}")
+                if not (0 < debris.get("combined_sprite_draws", 0) < 30 and debris.get("combined_pieces_drawn") == 236):
+                    raise RuntimeError(f"unexpected combined 2D destruction draw stats on WebGPU: {debris}")
         else:
             if caps["backend"] != "Gl":
                 raise RuntimeError(f"requested webgl2 but engine_gpu selected {caps['backend']}")
@@ -466,6 +488,21 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                     raise RuntimeError(f"WebGL2 debris draws must be 1..29, got {debris}")
                 if not (debris.get("cosmetic_dropped", 0) > 0 and debris.get("structural_drawn", 0) >= 200):
                     raise RuntimeError(f"WebGL2 must shed cosmetic first while keeping structural pieces: {debris}")
+            if scene == "destruction_2d":
+                if not debris or debris.get("ptr_bits") != 32:
+                    raise RuntimeError(f"expected wasm32 ptr_bits=32 on WebGL2 destruction_2d, got {debris}")
+                if (
+                    not debris.get("zero_cost_disabled_exact")
+                    or not debris.get("cpu_standing_reconstructs_art_exact")
+                    or debris.get("steady_state_reallocations") != 0
+                ):
+                    raise RuntimeError(f"failed zero-cost, standing-art, or zero-realloc 2D destruction invariant on WebGL2: {debris}")
+                if not (debris.get("wall_draws_standing") == debris.get("wall_draws_peak") == debris.get("wall_draws_settled")):
+                    raise RuntimeError(f"210-brick wall collapse added draw calls on WebGL2: {debris}")
+                if not (debris.get("dollhouse_draws_standing") == debris.get("dollhouse_draws_peak") == debris.get("dollhouse_draws_settled")):
+                    raise RuntimeError(f"27-piece dollhouse collapse added draw calls on WebGL2: {debris}")
+                if not (0 < debris.get("combined_sprite_draws", 0) < 30 and debris.get("combined_pieces_drawn") == 236):
+                    raise RuntimeError(f"unexpected combined 2D destruction draw stats on WebGL2: {debris}")
 
         # Let Chromium present one rAF before screenshot capture.
         cdp.send(
@@ -574,6 +611,58 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 f"[{scene}:{backend}] ALL 3D instanced debris screenshot checks PASSED "
                 f"(sky={sky}, warm_px={warm_px}, bright_px={bright_px})"
             )
+        elif scene == "destruction_2d":
+            bg = rgb_at(160, 8)
+            hud = rgb_at(12 * 2, 6 * 2)
+            cpu_rgb = zlib.decompress(bytes.fromhex(debris["cpu_rgb_zlib_hex"]))
+            lw, lh = 160, 90
+
+            def cpu_at(lx, ly):
+                o = (ly * lw + lx) * 3
+                return (cpu_rgb[o], cpu_rgb[o + 1], cpu_rgb[o + 2])
+
+            matched_px = 0
+            total_px = 0
+            brick_px = 0
+            window_px = 0
+            for ly in range(1, lh - 1):
+                for lx in range(1, lw - 1):
+                    total_px += 1
+                    gr, gg, gb = rgb_at(lx * 2, ly * 2)
+                    if gr > 150 and gr > gg + 45:
+                        brick_px += 1
+                    if gr > 200 and gg > 165 and gb < 140:
+                        window_px += 1
+                    ok = False
+                    for ny in (ly - 1, ly, ly + 1):
+                        for nx in (lx - 1, lx, lx + 1):
+                            cr, cg, cb = cpu_at(nx, ny)
+                            if abs(gr - cr) <= 2 and abs(gg - cg) <= 2 and abs(gb - cb) <= 2:
+                                ok = True
+                                break
+                        if ok:
+                            break
+                    if ok:
+                        matched_px += 1
+            parity_pct = matched_px * 100.0 / max(total_px, 1)
+            if parity_pct < 99.0:
+                raise RuntimeError(
+                    f"[{backend}] 2D destruction GPU canvas vs CPU rasterize parity {parity_pct:.2f}% < 99.0%"
+                )
+            if not (bg[0] < 35 and bg[2] < 50):
+                raise RuntimeError(f"expected dark backdrop at top of destruction_2d, got {bg}")
+            if not (hud[0] > 210 and hud[1] > 210):
+                raise RuntimeError(f"expected crisp white HUD badge on Layer2d::UI, got {hud}")
+            if brick_px < 40 or window_px < 10:
+                raise RuntimeError(
+                    f"expected visible collapsing brick wall + lit dollhouse windows: brick_px={brick_px}, window_px={window_px}"
+                )
+            print(
+                f"[{scene}:{backend}] ALL 2D ArtQuad destruction checks PASSED "
+                f"(cpu_gpu_parity={parity_pct:.2f}%, wall_draws={[debris['wall_draws_standing'], debris['wall_draws_peak'], debris['wall_draws_settled']]}, "
+                f"dh_draws={[debris['dollhouse_draws_standing'], debris['dollhouse_draws_peak'], debris['dollhouse_draws_settled']]}, "
+                f"combined_draws={debris['combined_sprite_draws']}, brick_px={brick_px}, window_px={window_px})"
+            )
         return rgba
     finally:
         if cdp:
@@ -590,7 +679,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle_dir", type=Path)
-    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "forward_plus_3d", "debris_3d"])
+    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "destruction_2d", "forward_plus_3d", "debris_3d"])
     parser.add_argument("--backends", default="webgpu,webgl2")
     parser.add_argument("--save-dir", type=Path, default=None)
     parser.add_argument("--max-cross-diff", type=int, default=4)
@@ -610,6 +699,37 @@ def main():
                 f"[{args.scene}] WebGPU (desktop_webgpu <50 draws) vs WebGL2 (webgl2_compat <30 draws, cosmetic-shed) "
                 f"tier-budget pixel diff: max_channel_diff={max_diff}, differing={differing}/{len(a)} (expected tier delta)"
             )
+        elif args.scene == "destruction_2d":
+            w_px, h_px = 320, 180
+            nbr_mismatch = 0
+            for py in range(2, h_px - 2):
+                for px in range(2, w_px - 2):
+                    ia = (py * w_px + px) * 4
+                    ar, ag, ab = a[ia], a[ia + 1], a[ia + 2]
+                    ok = False
+                    for ny in range(py - 2, py + 3):
+                        for nx in range(px - 2, px + 3):
+                            ib = (ny * w_px + nx) * 4
+                            if (
+                                abs(ar - b[ib]) <= args.max_cross_diff
+                                and abs(ag - b[ib + 1]) <= args.max_cross_diff
+                                and abs(ab - b[ib + 2]) <= args.max_cross_diff
+                            ):
+                                ok = True
+                                break
+                        if ok:
+                            break
+                    if not ok:
+                        nbr_mismatch += 1
+            exact_pct = (1.0 - differing / len(a)) * 100.0
+            print(
+                f"[{args.scene}] WebGPU vs WebGL2 rotated-ArtQuad cross-backend parity: "
+                f"exact_channel_identity={exact_pct:.2f}% (differing={differing}/{len(a)}), 1px_neighbor_mismatches={nbr_mismatch}"
+            )
+            if exact_pct < 99.5 or nbr_mismatch > 32:
+                raise RuntimeError(
+                    f"[{args.scene}] WebGPU vs WebGL2 rotated-ArtQuad parity failed: exact={exact_pct:.2f}%, nbr_mismatch={nbr_mismatch}"
+                )
         else:
             print(f"[{args.scene}] WebGPU vs WebGL2 cross-backend diff: max_channel_diff={max_diff}, differing={differing}/{len(a)}")
             if max_diff > args.max_cross_diff:

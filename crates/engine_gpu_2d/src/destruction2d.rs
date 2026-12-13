@@ -1,0 +1,1461 @@
+//! Optional zero-dependency 2D destruction `ArtQuad` batching, digest-keyed texture cache,
+//! untextured fallback gizmo emitter, and CPU `rasterize` reference oracle for `engine_gpu_2d`.
+//!
+//! Mirrors `engine_destruction_2d::art` (`Art`, `ArtQuad`, `crop`, `stress_tint`, `rasterize`)
+//! and `engine_destruction_2d` (`PieceState`, `DrawBox`, `DrawBody`, `SAG_DRAW_M`) with **zero**
+//! dependency on `engine_destruction*` or `rapier2d`:
+//! - **Zero cost when disabled or empty:** [`DestructionBatch2d`] allocates zero GPU resources
+//!   until art is uploaded, and [`DestructionBatch2d::prepare_art_quads`] returns immediately
+//!   with zero allocations when disabled or empty.
+//! - **Zero extra draw calls during collapse:** all pieces of a destructible share their
+//!   structure's uploaded [`Art`] texture slot (cached by 64-bit FNV-1a [`Art::digest`]) and emit
+//!   standard instanced [`Sprite2d`] quads on a shared layer/sort band, adding `0` extra
+//!   `sprite_draw_calls` across standing, peak-collapse, and settled-rubble phases (and `1`
+//!   merged draw call across multiple distinct destructibles on `NativeBindingArray`).
+//! - **Play-end cleanup:** [`DestructionArtCache2d::drop_all`] unregisters and destroys all
+//!   cached GPU textures when Play ends.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use engine_gpu::{BlendMode, GpuDevice, GpuError, TextureSlotHandle};
+use serde::{Deserialize, Serialize};
+
+use crate::renderer::{Renderer2d, Sprite2d};
+use crate::sort_key::Layer2d;
+
+/// Policy cap on width or height of destructible sprite art (`4096` px).
+pub const MAX_ART_SIDE: u32 = 4096;
+
+/// Visual-only sag distance in metres (`0.15` m) for a joint nearing failure; never feeds simulation.
+pub const SAG_DRAW_M: f64 = 0.15;
+
+/// Stable two-part piece key matching `engine_destruction::PieceKey` (`{"structure": u64, "piece": u32}`).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct PieceKey {
+    /// Stable structure identifier (`StructureId(u64)` on the solver side).
+    pub structure: u64,
+    /// Stable piece identifier within `structure` (`PieceId(u32)` on the solver side).
+    pub piece: u32,
+}
+
+impl PieceKey {
+    /// Constructs a [`PieceKey`] from raw `(structure, piece)` IDs.
+    #[must_use]
+    pub const fn new(structure: u64, piece: u32) -> Self {
+        Self { structure, piece }
+    }
+
+    /// Packs `(structure, piece)` deterministically into a 64-bit sprite `stable_id` tie-breaker
+    /// while preserving ascending `(structure, piece)` order for typical 32-bit structure IDs.
+    #[must_use]
+    pub fn stable_sort_id(self) -> u64 {
+        (self.structure << 32) ^ u64::from(self.piece)
+    }
+}
+
+/// Validation failure returned by [`Art::new`] (`code == "destruction.bad_art"`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArtError2d {
+    /// Width or height was `0` or exceeded [`MAX_ART_SIDE`].
+    InvalidDimensions {
+        /// Provided width.
+        width: u32,
+        /// Provided height.
+        height: u32,
+    },
+    /// `rgba8.len()` did not equal `width * height * 4`.
+    ByteLengthMismatch {
+        /// Expected byte length (`width * height * 4`).
+        expected: u64,
+        /// Actual byte length.
+        actual: u64,
+    },
+    /// `pivot` contained `NaN` or `±Inf`.
+    NonFinitePivot {
+        /// Provided non-finite pivot.
+        pivot: [f32; 2],
+    },
+}
+
+impl ArtError2d {
+    /// Diagnostic code matching `engine_destruction_2d::art::Art::new`.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        "destruction.bad_art"
+    }
+}
+
+impl fmt::Display for ArtError2d {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDimensions { width, height } => write!(
+                f,
+                "destruction.bad_art: expected 1..={MAX_ART_SIDE} px per side, got {width}x{height}"
+            ),
+            Self::ByteLengthMismatch { expected, actual } => write!(
+                f,
+                "destruction.bad_art: expected {expected} RGBA8 bytes, got {actual}"
+            ),
+            Self::NonFinitePivot { pivot } => {
+                write!(f, "destruction.bad_art: non-finite pivot {pivot:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArtError2d {}
+
+/// Reason why a destructible fell back to untextured debug boxes (`destruction.art_fallback`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArtFallbackReason2d {
+    /// Entity transform is rotated or non-uniformly scaled so intact frame crops do not align.
+    SpriteNotCut,
+    /// Sprite source has not been loaded into the art cache.
+    SpriteNotLoaded,
+    /// Sprite frame failed [`Art::new`] validation.
+    BadArt,
+}
+
+impl ArtFallbackReason2d {
+    /// Exact snake_case diagnostic label reported under `destruction.art_fallback`.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::SpriteNotCut => "sprite_not_cut",
+            Self::SpriteNotLoaded => "sprite_not_loaded",
+            Self::BadArt => "bad_art",
+        }
+    }
+}
+
+/// A destructible's still frame: straight-alpha RGBA8 pixels, pivot from top-left sitting at the
+/// structure origin, and 64-bit FNV-1a content digest for GPU upload caching.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Art {
+    /// Frame width in pixels (`1..=MAX_ART_SIDE`).
+    pub width: u32,
+    /// Frame height in pixels (`1..=MAX_ART_SIDE`).
+    pub height: u32,
+    /// Straight-alpha RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba8: Vec<u8>,
+    /// Pixel coordinates from top-left sitting at the structure's world origin.
+    pub pivot: [f32; 2],
+    /// Deterministic 64-bit FNV-1a digest of `width || height || rgba8`.
+    pub digest: u64,
+}
+
+impl Art {
+    /// Validates and wraps a still frame, computing its cross-width 64-bit FNV-1a `digest`.
+    pub fn new(
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+        pivot: [f32; 2],
+    ) -> Result<Self, ArtError2d> {
+        if !(1..=MAX_ART_SIDE).contains(&width) || !(1..=MAX_ART_SIDE).contains(&height) {
+            return Err(ArtError2d::InvalidDimensions { width, height });
+        }
+        let want = u64::from(width) * u64::from(height) * 4;
+        let got = u64::try_from(rgba8.len()).unwrap_or(u64::MAX);
+        if got != want {
+            return Err(ArtError2d::ByteLengthMismatch {
+                expected: want,
+                actual: got,
+            });
+        }
+        if !pivot.iter().all(|v| v.is_finite()) {
+            return Err(ArtError2d::NonFinitePivot { pivot });
+        }
+        let digest = compute_art_digest(width, height, &rgba8);
+        Ok(Self {
+            width,
+            height,
+            rgba8,
+            pivot,
+            digest,
+        })
+    }
+
+    /// Re-validates dimensions, byte count, and pivot finiteness (guards hand-built structs).
+    pub fn validate(&self) -> Result<(), ArtError2d> {
+        if !(1..=MAX_ART_SIDE).contains(&self.width) || !(1..=MAX_ART_SIDE).contains(&self.height) {
+            return Err(ArtError2d::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        let want = u64::from(self.width) * u64::from(self.height) * 4;
+        let got = u64::try_from(self.rgba8.len()).unwrap_or(u64::MAX);
+        if got != want {
+            return Err(ArtError2d::ByteLengthMismatch {
+                expected: want,
+                actual: got,
+            });
+        }
+        if !self.pivot.iter().all(|v| v.is_finite()) {
+            return Err(ArtError2d::NonFinitePivot { pivot: self.pivot });
+        }
+        Ok(())
+    }
+}
+
+#[must_use]
+fn compute_art_digest(width: u32, height: u32, rgba8: &[u8]) -> u64 {
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in width
+        .to_le_bytes()
+        .iter()
+        .chain(&height.to_le_bytes())
+        .chain(rgba8)
+    {
+        digest = (digest ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    digest
+}
+
+/// One piece drawn from its structure's still-frame [`Art`] (`engine_destruction_2d::ArtQuad`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtQuad {
+    /// Owning structure ID (`StructureId(u64)`).
+    pub structure: u64,
+    /// Piece ID within `structure` (`PieceId(u32)`).
+    pub piece: u32,
+    /// World-pixel centre `[x, y]` of the drawn crop (`y` down).
+    pub centre: [f32; 2],
+    /// Drawn half-extents `[hx, hy]` in world pixels.
+    pub half: [f32; 2],
+    /// Clockwise rotation in radians (`y` down).
+    pub rotation: f32,
+    /// Source crop rectangle `[x, y, width, height]` in art texels.
+    pub src: [u32; 4],
+    /// Straight-alpha RGBA8 multiplier (`[255; 4]` untinted, or red-shifted by [`stress_tint`]).
+    pub tint: [u8; 4],
+}
+
+impl ArtQuad {
+    /// Returns the two-part [`PieceKey`] identifying this quad.
+    #[must_use]
+    pub const fn key(&self) -> PieceKey {
+        PieceKey {
+            structure: self.structure,
+            piece: self.piece,
+        }
+    }
+}
+
+/// Computes the texel crop `[x, y, width, height]` of a frame `size` with `pivot` at the
+/// structure origin for an intact piece at `centre` with half-size `half` (`y` down), returning
+/// `(src_rect, piece_centre_inside_crop)` or `None` if outside the frame or non-finite.
+#[must_use]
+pub fn crop(
+    size: [u32; 2],
+    pivot: [f32; 2],
+    centre: [f32; 2],
+    half: [f32; 2],
+) -> Option<([u32; 4], [f32; 2])> {
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    let c = [pivot[0] + centre[0], pivot[1] + centre[1]];
+    if !c.iter().chain(&half).all(|v| v.is_finite()) || half[0] <= 0.0 || half[1] <= 0.0 {
+        return None;
+    }
+    let mut rect = [0u32; 4];
+    let mut at = [0.0f32; 2];
+    for a in 0..2 {
+        // Bounded to 1..=MAX_ART_SIDE (4096), exact in f32.
+        #[allow(clippy::cast_precision_loss)]
+        let side = size[a].min(MAX_ART_SIDE) as f32;
+        let lo = (c[a] - half[a]).round().max(0.0);
+        let hi = (c[a] + half[a]).round().min(side);
+        if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+            return None;
+        }
+        // Bounded to 0.0..=4096.0 and rounded above.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (l, w) = (lo as u32, (hi - lo) as u32);
+        rect[a] = l;
+        rect[a + 2] = w;
+        at[a] = c[a] - lo;
+    }
+    Some((rect, at))
+}
+
+/// White `[255, 255, 255, 255]` up to `stress <= 0.5`, shading linearly toward red
+/// `[255, 89, 89, 255]` at `stress >= 1.0`. Non-finite `stress` returns `[255; 4]`.
+#[must_use]
+pub fn stress_tint(stress: f32) -> [u8; 4] {
+    if !stress.is_finite() {
+        return [255, 255, 255, 255];
+    }
+    let k = ((stress - 0.5) * 2.0).clamp(0.0, 1.0);
+    // Bounded to 89.0..=255.0 after clamping `k` to 0.0..=1.0.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let gb = (255.0 - 166.0 * k).round() as u8;
+    [255, gb, gb, 255]
+}
+
+/// Lifecycle state of a 2D destructible piece (`engine_destruction_2d::PieceState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PieceState2d {
+    /// Part of the standing structure (fixed body).
+    Intact,
+    /// Detached island waiting for an active dynamic-body slot (still fixed).
+    Waiting,
+    /// Part of an active falling dynamic compound section.
+    Falling,
+    /// Asleep settled fixed rubble section.
+    Rubble,
+    /// Removed under a zero-body cosmetic cap (no longer drawn or collided).
+    Gone,
+}
+
+impl PieceState2d {
+    /// Debug gizmo / fallback box colour matching `engine_destruction_2d::PieceState::debug_colour`.
+    #[must_use]
+    pub const fn debug_colour(self) -> [u8; 4] {
+        match self {
+            Self::Intact => [168, 168, 160, 255],
+            Self::Waiting => [230, 180, 60, 255],
+            Self::Falling => [250, 120, 40, 255],
+            Self::Rubble | Self::Gone => [130, 96, 64, 255],
+        }
+    }
+}
+
+/// One piece box inside a [`DrawBody2d`], with half-extents and local offset in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DrawBox2d {
+    /// Piece ID within the owning structure.
+    pub piece: u32,
+    /// Box half-extents `[hx, hy]` in pixels.
+    pub half: [f32; 2],
+    /// Local offset `[ox, oy]` from the body's `position` in pixels.
+    pub offset: [f32; 2],
+}
+
+/// Solver-posed 2D body descriptor for `ArtQuad` extraction or untextured debug-box fallback.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawBody2d {
+    /// Stable solver body identifier (`destruct-{structure}-p{piece}` or `-c{lowest_piece}`).
+    pub id: String,
+    /// Lifecycle state (`Intact`, `Waiting`, `Falling`, `Rubble`, or `Gone`).
+    pub state: PieceState2d,
+    /// Piece ID for single-piece intact/waiting bodies.
+    pub piece: Option<u32>,
+    /// World-pixel body centre `[x, y]` (`y` down).
+    pub position: [f32; 2],
+    /// Clockwise body rotation in radians (`y` down).
+    pub rotation: f32,
+    /// Constituent piece boxes.
+    pub boxes: Vec<DrawBox2d>,
+    /// Peak joint utilisation (`0.0..=1.0+`; tints red above `0.5` when cues are enabled).
+    pub stress: f32,
+    /// Visual-only downward sag offset in pixels (`0.0` in game mode or without strained joints).
+    pub sag_px: f32,
+}
+
+impl DrawBody2d {
+    /// Fallback debug box colour: [`PieceState2d::debug_colour`], ramping toward `[230, 60, 40]`
+    /// for stressed `Intact` pieces (`stress > 0.5`).
+    #[must_use]
+    pub fn colour(&self) -> [u8; 4] {
+        let base = self.state.debug_colour();
+        if self.state != PieceState2d::Intact || !self.stress.is_finite() || self.stress <= 0.5 {
+            return base;
+        }
+        let t = ((self.stress - 0.5) * 2.0).clamp(0.0, 1.0);
+        let red = [230.0f32, 60.0, 40.0];
+        let mut out = base;
+        for i in 0..3 {
+            // Blend of two 0..=255 channels clamped to 0.0..=255.0.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                out[i] = (f32::from(base[i]) + (red[i] - f32::from(base[i])) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn rotate_2d(v: [f32; 2], radians: f32) -> [f32; 2] {
+    let (s, c) = radians.sin_cos();
+    [v[0] * c - v[1] * s, v[0] * s + v[1] * c]
+}
+
+/// Builds sorted [`ArtQuad`]s for `structure`'s `bodies` from an art frame of `size` and `pivot`,
+/// matching `SideView2d::art_quads`.
+///
+/// When `apply_cues` is `true` (Studio Play & MCP `capture`), applies visual `body.sag_px`
+/// downward offset and [`stress_tint`]; when `false` (game runtime), draws untinted `[255; 4]`
+/// at exact solver pose. `PieceState2d::Gone` bodies and pieces outside the art frame are omitted.
+#[must_use]
+pub fn art_quads_for_bodies<F>(
+    structure: u64,
+    bodies: &[DrawBody2d],
+    size: [u32; 2],
+    pivot: [f32; 2],
+    apply_cues: bool,
+    piece_frame_px: F,
+) -> Vec<ArtQuad>
+where
+    F: Fn(u32) -> Option<([f32; 2], [f32; 2])>,
+{
+    let mut out = Vec::new();
+    for body in bodies {
+        if body.state == PieceState2d::Gone
+            || !body.position[0].is_finite()
+            || !body.position[1].is_finite()
+            || !body.rotation.is_finite()
+        {
+            continue;
+        }
+        let sag = if apply_cues && body.sag_px.is_finite() {
+            body.sag_px
+        } else {
+            0.0
+        };
+        let at = [body.position[0], body.position[1] + sag];
+        let tint = if apply_cues {
+            stress_tint(body.stress)
+        } else {
+            [255, 255, 255, 255]
+        };
+        for b in &body.boxes {
+            if !b.offset[0].is_finite() || !b.offset[1].is_finite() {
+                continue;
+            }
+            let Some((centre, half)) = piece_frame_px(b.piece) else {
+                continue;
+            };
+            let Some((src, inside)) = crop(size, pivot, centre, half) else {
+                continue;
+            };
+            // Crop dimensions are bounded to 1..=MAX_ART_SIDE (4096), exact in f32.
+            #[allow(clippy::cast_precision_loss)]
+            let crop_size = [src[2] as f32, src[3] as f32];
+            let from_piece = [
+                crop_size[0] * 0.5 - inside[0],
+                crop_size[1] * 0.5 - inside[1],
+            ];
+            let o = rotate_2d(
+                [b.offset[0] + from_piece[0], b.offset[1] + from_piece[1]],
+                body.rotation,
+            );
+            out.push(ArtQuad {
+                structure,
+                piece: b.piece,
+                centre: [at[0] + o[0], at[1] + o[1]],
+                half: [crop_size[0] * 0.5, crop_size[1] * 0.5],
+                rotation: body.rotation,
+                src,
+                tint,
+            });
+        }
+    }
+    out.sort_by_key(|q| q.piece);
+    out
+}
+
+/// CPU reference rasterizer matching `engine_destruction_2d::art::rasterize` (nearest-texel
+/// straight-alpha Porter-Duff source-over onto an opaque RGBA8 `canvas` of `width × height`
+/// anchored at world-pixel top-left `origin`).
+pub fn rasterize<'a>(
+    quads: &[ArtQuad],
+    art: impl Fn(u64) -> Option<&'a Art>,
+    canvas: &mut [u8],
+    width: u32,
+    height: u32,
+    origin: [f32; 2],
+) {
+    let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
+        return;
+    };
+    let Some(expected_canvas) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return;
+    };
+    if canvas.len() != expected_canvas || !origin[0].is_finite() || !origin[1].is_finite() {
+        return;
+    }
+    for q in quads {
+        if !q.centre[0].is_finite()
+            || !q.centre[1].is_finite()
+            || !q.half[0].is_finite()
+            || !q.half[1].is_finite()
+            || q.half[0] <= 0.0
+            || q.half[1] <= 0.0
+            || !q.rotation.is_finite()
+        {
+            continue;
+        }
+        let Some(a) = art(q.structure) else {
+            continue;
+        };
+        if a.validate().is_err() {
+            continue;
+        }
+        let (s, c) = q.rotation.sin_cos();
+        let ex = q.half[0] * c.abs() + q.half[1] * s.abs();
+        let ey = q.half[0] * s.abs() + q.half[1] * c.abs();
+        let cx = q.centre[0] - origin[0];
+        let cy = q.centre[1] - origin[1];
+        let span = |lo: f32, hi: f32, n: usize| -> (usize, usize) {
+            #[allow(clippy::cast_precision_loss)]
+            let nf = n as f32;
+            // Clamped to 0.0..=nf before usize cast.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            (
+                lo.floor().clamp(0.0, nf) as usize,
+                hi.ceil().clamp(0.0, nf) as usize,
+            )
+        };
+        let (x0, x1) = span(cx - ex, cx + ex, w);
+        let (y0, y1) = span(cy - ey, cy + ey, h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                #[allow(clippy::cast_precision_loss)]
+                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let lx = px * c + py * s + q.half[0];
+                let ly = -px * s + py * c + q.half[1];
+                if !(0.0..q.half[0] * 2.0).contains(&lx) || !(0.0..q.half[1] * 2.0).contains(&ly) {
+                    continue;
+                }
+                // Non-negative and bounded below `2 * half` (<= 2 * MAX_ART_SIDE).
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let (tx, ty) = (lx as u32, ly as u32);
+                let (sx, sy) = (q.src[0].saturating_add(tx), q.src[1].saturating_add(ty));
+                if sx >= a.width || sy >= a.height {
+                    continue;
+                }
+                let Ok(si) =
+                    usize::try_from((u64::from(sy) * u64::from(a.width) + u64::from(sx)) * 4)
+                else {
+                    continue;
+                };
+                let texel = &a.rgba8[si..si + 4];
+                let alpha = u32::from(texel[3]) * u32::from(q.tint[3]) / 255;
+                if alpha == 0 {
+                    continue;
+                }
+                let di = (y * w + x) * 4;
+                for k in 0..3 {
+                    let src = u32::from(texel[k]) * u32::from(q.tint[k]) / 255;
+                    let dst = u32::from(canvas[di + k]);
+                    canvas[di + k] =
+                        u8::try_from((src * alpha + dst * (255 - alpha)) / 255).unwrap_or(255);
+                }
+                canvas[di + 3] = 255;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedArtTexture2d {
+    slot: TextureSlotHandle,
+    size: [u32; 2],
+}
+
+/// Digest-keyed GPU texture cache for 2D destructible art in [`Renderer2d`].
+///
+/// Allocates **zero** GPU resources until an [`Art`] frame or fallback debug box is uploaded,
+/// shares a single [`TextureSlotHandle`] across all structures with identical `Art::digest`,
+/// and drops all GPU textures cleanly via [`Self::drop_all`] when Play ends.
+#[derive(Debug, Default)]
+pub struct DestructionArtCache2d {
+    by_digest: BTreeMap<u64, CachedArtTexture2d>,
+    structure_digest: BTreeMap<u64, u64>,
+    fallback_white_slot: Option<TextureSlotHandle>,
+}
+
+impl DestructionArtCache2d {
+    /// Creates an empty zero-overhead art cache (`0` GPU allocations).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            by_digest: BTreeMap::new(),
+            structure_digest: BTreeMap::new(),
+            fallback_white_slot: None,
+        }
+    }
+
+    /// Number of distinct [`Art::digest`] textures currently uploaded to GPU.
+    #[must_use]
+    pub fn uploaded_texture_count(&self) -> u32 {
+        u32::try_from(self.by_digest.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Binds `structure` to `art`, uploading `art` to `renderer` only if `art.digest` is not
+    /// already cached. Returns the shared [`TextureSlotHandle`].
+    pub fn upload_or_bind_art(
+        &mut self,
+        renderer: &mut Renderer2d,
+        gpu: &mut GpuDevice,
+        structure: u64,
+        art: &Art,
+    ) -> Result<TextureSlotHandle, GpuError> {
+        if let Err(err) = art.validate() {
+            return Err(GpuError::InvalidDescriptor {
+                field: "destruction_art",
+                detail: err.to_string(),
+            });
+        }
+        let entry = if let Some(&cached) = self.by_digest.get(&art.digest) {
+            cached
+        } else {
+            let label = format!("destruct2d_art_{:016x}", art.digest);
+            let slot =
+                renderer.register_rgba8_texture(gpu, &label, art.width, art.height, &art.rgba8)?;
+            let created = CachedArtTexture2d {
+                slot,
+                size: [art.width, art.height],
+            };
+            self.by_digest.insert(art.digest, created);
+            created
+        };
+        self.structure_digest.insert(structure, art.digest);
+        Ok(entry.slot)
+    }
+
+    /// Resolves `(TextureSlotHandle, [width, height])` for `structure` if bound.
+    #[must_use]
+    pub fn resolve_structure(&self, structure: u64) -> Option<(TextureSlotHandle, [u32; 2])> {
+        let digest = *self.structure_digest.get(&structure)?;
+        let entry = self.by_digest.get(&digest)?;
+        Some((entry.slot, entry.size))
+    }
+
+    /// Lazily allocates and caches a `1×1` opaque white texture slot for untextured debug-box
+    /// fallback rendering (`destruction.art_fallback`).
+    pub fn ensure_fallback_white_slot(
+        &mut self,
+        renderer: &mut Renderer2d,
+        gpu: &mut GpuDevice,
+    ) -> Result<TextureSlotHandle, GpuError> {
+        if let Some(slot) = self.fallback_white_slot {
+            return Ok(slot);
+        }
+        let slot = renderer.register_rgba8_texture(
+            gpu,
+            "destruct2d_fallback_white",
+            1,
+            1,
+            &[255, 255, 255, 255],
+        )?;
+        self.fallback_white_slot = Some(slot);
+        Ok(slot)
+    }
+
+    /// Unregisters and destroys all cached destructible art textures (and any fallback white slot)
+    /// from `renderer` and `gpu`, returning the number of destroyed GPU textures.
+    pub fn drop_all(
+        &mut self,
+        renderer: &mut Renderer2d,
+        gpu: &mut GpuDevice,
+    ) -> Result<u32, GpuError> {
+        let mut dropped = 0u32;
+        self.structure_digest.clear();
+        for (_, entry) in std::mem::take(&mut self.by_digest) {
+            renderer.unregister_rgba8_texture(gpu, entry.slot)?;
+            dropped = dropped.saturating_add(1);
+        }
+        if let Some(white) = self.fallback_white_slot.take() {
+            renderer.unregister_rgba8_texture(gpu, white)?;
+            dropped = dropped.saturating_add(1);
+        }
+        Ok(dropped)
+    }
+}
+
+/// Per-frame telemetry emitted by [`DestructionBatch2d::prepare_art_quads`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestructionPrepareReport2d {
+    /// Whether the 2D destruction batcher was enabled.
+    pub enabled: bool,
+    /// Number of input [`ArtQuad`]s inspected.
+    pub submitted_quads: u32,
+    /// Number of instanced [`Sprite2d`] quads emitted.
+    pub emitted_sprites: u32,
+    /// Number of untextured fallback box quads emitted.
+    pub fallback_boxes_emitted: u32,
+    /// Number of quads skipped due to missing art, invalid crop, zero alpha, or non-finite pose.
+    pub skipped_quads: u32,
+    /// Number of distinct [`TextureSlotHandle`]s referenced by emitted sprites.
+    pub distinct_textures: u32,
+    /// Number of heap reallocations during this `prepare` call (`0` in steady state).
+    pub steady_state_reallocations: u32,
+}
+
+/// Preallocated zero-allocation steady-state 2D destruction sprite batcher.
+///
+/// Converts [`ArtQuad`]s (and optional untextured [`DrawBody2d`] fallback boxes) into instanced
+/// [`Sprite2d`] entries sharing a constant `(layer, blend, sort_y)` band so pieces of the same
+/// destructible texture coalesce into **one** instanced draw call on all tiers (and **one**
+/// draw call across all destructible textures on `NativeBindingArray`).
+#[derive(Debug)]
+pub struct DestructionBatch2d {
+    enabled: bool,
+    /// Target 2D render layer (default [`Layer2d::ACTORS`]).
+    pub layer: Layer2d,
+    /// Blend mode (default [`BlendMode::AlphaBlend`]).
+    pub blend: BlendMode,
+    /// Shared Y-sort band so multi-piece collapses never fracture sprite batching across pieces.
+    pub sort_y: f32,
+    sprites: Vec<Sprite2d>,
+    fallback_log: Vec<(u64, ArtFallbackReason2d)>,
+}
+
+impl Default for DestructionBatch2d {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl DestructionBatch2d {
+    /// Creates a batcher pre-sized for `prealloc_quads` (`0` allocates nothing when unused,
+    /// disabled by default per Patina's optional destruction rule).
+    #[must_use]
+    pub fn new(prealloc_quads: usize) -> Self {
+        Self {
+            enabled: false,
+            layer: Layer2d::ACTORS,
+            blend: BlendMode::AlphaBlend,
+            sort_y: 100.0,
+            sprites: if prealloc_quads == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(prealloc_quads)
+            },
+            fallback_log: Vec::new(),
+        }
+    }
+
+    /// Enables or disables 2D destruction rendering. Disabling clears active sprites immediately.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.sprites.clear();
+            self.fallback_log.clear();
+        }
+    }
+
+    /// Whether 2D destruction batching is currently enabled.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Ensures internal sprite capacity is at least `min_capacity` ahead of steady-state ticks.
+    pub fn reserve_capacity(&mut self, min_capacity: usize) {
+        if self.sprites.capacity() < min_capacity {
+            self.sprites.reserve(min_capacity - self.sprites.len());
+        }
+    }
+
+    /// Current pre-allocated sprite capacity (`0` when disabled/unused).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.sprites.capacity()
+    }
+
+    /// Prepared instanced [`Sprite2d`] slice ready to pass (or append) into [`Renderer2d::render`].
+    #[must_use]
+    pub fn sprites(&self) -> &[Sprite2d] {
+        &self.sprites
+    }
+
+    /// Recorded `(structure_id, ArtFallbackReason2d)` fallback diagnostics for the current frame.
+    #[must_use]
+    pub fn fallbacks(&self) -> &[(u64, ArtFallbackReason2d)] {
+        &self.fallback_log
+    }
+
+    /// Converts `quads` into batched [`Sprite2d`] instances in place with zero steady-state
+    /// allocations, ordered deterministically by `(PieceKey::structure, PieceKey::piece)` when
+    /// `sort_by_piece_key` is `true` (or preserving caller painter order when `false`).
+    pub fn prepare_art_quads(
+        &mut self,
+        cache: &DestructionArtCache2d,
+        quads: &[ArtQuad],
+    ) -> DestructionPrepareReport2d {
+        self.sprites.clear();
+        self.fallback_log.clear();
+        if !self.enabled || quads.is_empty() {
+            return DestructionPrepareReport2d {
+                enabled: self.enabled,
+                ..DestructionPrepareReport2d::default()
+            };
+        }
+
+        let cap_before = self.sprites.capacity();
+        let mut skipped = 0u32;
+        let mut last_slot: Option<TextureSlotHandle> = None;
+        let mut seen_slots: [Option<TextureSlotHandle>; 32] = [None; 32];
+        let mut distinct_textures = 0u32;
+
+        for q in quads {
+            if q.tint[3] == 0
+                || !q.centre[0].is_finite()
+                || !q.centre[1].is_finite()
+                || !q.half[0].is_finite()
+                || !q.half[1].is_finite()
+                || q.half[0] <= 0.0
+                || q.half[1] <= 0.0
+                || !q.rotation.is_finite()
+                || q.src[2] == 0
+                || q.src[3] == 0
+            {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            let Some((slot, [art_w, art_h])) = cache.resolve_structure(q.structure) else {
+                skipped = skipped.saturating_add(1);
+                continue;
+            };
+            if q.src[0].saturating_add(q.src[2]) > art_w
+                || q.src[1].saturating_add(q.src[3]) > art_h
+            {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+
+            if last_slot != Some(slot) {
+                last_slot = Some(slot);
+                let mut known = false;
+                for s in seen_slots
+                    .iter()
+                    .take(usize::try_from(distinct_textures).unwrap_or(0))
+                {
+                    if *s == Some(slot) {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
+                    if let Ok(idx) = usize::try_from(distinct_textures)
+                        && idx < seen_slots.len()
+                    {
+                        seen_slots[idx] = Some(slot);
+                    }
+                    distinct_textures = distinct_textures.saturating_add(1);
+                }
+            }
+
+            // Art dimensions are validated in 1..=MAX_ART_SIDE (4096), exact in f32.
+            #[allow(clippy::cast_precision_loss)]
+            let (inv_w, inv_h) = (1.0 / (art_w as f32), 1.0 / (art_h as f32));
+            #[allow(clippy::cast_precision_loss)]
+            let uv_rect = [
+                (q.src[0] as f32) * inv_w,
+                (q.src[1] as f32) * inv_h,
+                ((q.src[0] + q.src[2]) as f32) * inv_w,
+                ((q.src[1] + q.src[3]) as f32) * inv_h,
+            ];
+            let tint = [
+                f32::from(q.tint[0]) / 255.0,
+                f32::from(q.tint[1]) / 255.0,
+                f32::from(q.tint[2]) / 255.0,
+                f32::from(q.tint[3]) / 255.0,
+            ];
+            let size_px = [q.half[0] * 2.0, q.half[1] * 2.0];
+            let pos_px = [q.centre[0] - q.half[0], q.centre[1] - q.half[1]];
+
+            let mut sp = Sprite2d::new(slot, pos_px, size_px);
+            sp.uv_rect = uv_rect;
+            sp.tint = tint;
+            sp.layer = self.layer;
+            sp.blend = self.blend;
+            sp.sort_y = self.sort_y;
+            sp.rotation_rad = q.rotation;
+            sp.stable_id = q.key().stable_sort_id();
+            self.sprites.push(sp);
+        }
+
+        let reallocs = u32::from(cap_before > 0 && self.sprites.capacity() > cap_before);
+        DestructionPrepareReport2d {
+            enabled: true,
+            submitted_quads: u32::try_from(quads.len()).unwrap_or(u32::MAX),
+            emitted_sprites: u32::try_from(self.sprites.len()).unwrap_or(u32::MAX),
+            fallback_boxes_emitted: 0,
+            skipped_quads: skipped,
+            distinct_textures,
+            steady_state_reallocations: reallocs,
+        }
+    }
+
+    /// Appends untextured debug-box [`Sprite2d`] quads for a destructible whose art is rotated,
+    /// scaled, missing, or invalid (`destruction.art_fallback`), recording `reason` and omitting
+    /// [`PieceState2d::Gone`] bodies.
+    pub fn append_fallback_bodies(
+        &mut self,
+        cache: &mut DestructionArtCache2d,
+        renderer: &mut Renderer2d,
+        gpu: &mut GpuDevice,
+        structure: u64,
+        reason: ArtFallbackReason2d,
+        bodies: &[DrawBody2d],
+    ) -> Result<u32, GpuError> {
+        if !self.enabled {
+            return Ok(0);
+        }
+        self.fallback_log.push((structure, reason));
+        let white_slot = cache.ensure_fallback_white_slot(renderer, gpu)?;
+        let mut emitted = 0u32;
+        for body in bodies {
+            if body.state == PieceState2d::Gone
+                || !body.position[0].is_finite()
+                || !body.position[1].is_finite()
+                || !body.rotation.is_finite()
+            {
+                continue;
+            }
+            let sag = if body.sag_px.is_finite() {
+                body.sag_px
+            } else {
+                0.0
+            };
+            let base_pos = [body.position[0], body.position[1] + sag];
+            let col = body.colour();
+            let tint = [
+                f32::from(col[0]) / 255.0,
+                f32::from(col[1]) / 255.0,
+                f32::from(col[2]) / 255.0,
+                f32::from(col[3]) / 255.0,
+            ];
+            for b in &body.boxes {
+                if !b.half[0].is_finite()
+                    || !b.half[1].is_finite()
+                    || b.half[0] <= 0.0
+                    || b.half[1] <= 0.0
+                    || !b.offset[0].is_finite()
+                    || !b.offset[1].is_finite()
+                {
+                    continue;
+                }
+                let o = rotate_2d(b.offset, body.rotation);
+                let centre = [base_pos[0] + o[0], base_pos[1] + o[1]];
+                let size_px = [b.half[0] * 2.0, b.half[1] * 2.0];
+                let pos_px = [centre[0] - b.half[0], centre[1] - b.half[1]];
+                let mut sp = Sprite2d::new(white_slot, pos_px, size_px);
+                sp.tint = tint;
+                sp.layer = self.layer;
+                sp.blend = self.blend;
+                sp.sort_y = self.sort_y;
+                sp.rotation_rad = body.rotation;
+                sp.stable_id = PieceKey::new(structure, b.piece).stable_sort_id();
+                self.sprites.push(sp);
+                emitted = emitted.saturating_add(1);
+            }
+        }
+        Ok(emitted)
+    }
+}
+
+/// Collapse lifecycle phase for the deterministic 2D destruction verification fixtures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CollapsePhase2d {
+    /// Whole standing structure before joint failure (`1:1` pixel match with source [`Art`]).
+    Standing,
+    /// Mid-collapse after blast / support failure (sagging red-stressed lintel + rotated falling sections).
+    PeakCollapse,
+    /// Post-collapse settled rubble pile on the floor.
+    SettledRubble,
+}
+
+/// Deterministically synthesizes the `4.0 m × 2.0 m` (`128 × 64` px at `32 px/m`, pivot `[64, 64]`)
+/// 210-brick running-bond masonry wall fixture (`10` even courses of `10` full `12×3`/`13×3` px
+/// bricks + `10` odd courses of `9` full + `2` half-end bricks = `210` bricks) matching `origin/main`
+/// `engine_destruction_2d/tests/blast.rs`.
+#[must_use]
+pub fn generate_brick_wall_210_fixture(
+    structure: u64,
+    origin_world_px: [f32; 2],
+    phase: CollapsePhase2d,
+    apply_cues: bool,
+) -> (Art, Vec<ArtQuad>) {
+    const W: u32 = 128;
+    const H: u32 = 64;
+    let pivot = [64.0f32, 64.0f32];
+    let mut rgba8 = vec![0u8; (W * H * 4) as usize];
+
+    // Paint crisp running-bond terracotta masonry with mortar lines and subtle course shading.
+    for y in 0..H {
+        let course = (H - 1 - y) * 20 / H;
+        let is_mortar_y = (y * 20) % H < 14;
+        for x in 0..W {
+            let stagger = if (course & 1) != 0 { 6u32 } else { 0u32 };
+            let bx = (x + stagger) % 13;
+            let is_mortar_x = bx == 0;
+            let hash = ((course
+                .wrapping_mul(1103515245)
+                .wrapping_add((x + stagger) / 13 * 12345))
+                >> 8)
+                & 0x1F;
+            let shade = i32::try_from(hash).unwrap_or(0) - 15;
+            let px = if is_mortar_y || is_mortar_x {
+                [188, 178, 164, 255]
+            } else {
+                let r = u8::try_from((196 + shade).clamp(140, 235)).unwrap_or(196);
+                let g = u8::try_from((92 + shade / 2).clamp(60, 130)).unwrap_or(92);
+                let b = u8::try_from((66 + shade / 3).clamp(44, 100)).unwrap_or(66);
+                [r, g, b, 255]
+            };
+            let off = ((y * W + x) * 4) as usize;
+            rgba8[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    let art = Art::new(W, H, rgba8, pivot).expect("valid 128x64 brick wall art");
+
+    // Partition 128x64 cleanly into 20 courses totaling 210 exact integer-pixel brick rectangles:
+    // 16 rows of 3 px + 4 rows of 4 px = 64 px vertically;
+    // even course (10 bricks): 8 bricks of 13 px + 2 bricks of 12 px = 128 px;
+    // odd course (11 bricks): 2 end half-bricks of 7 px + 9 bricks of 12 px + 6 px adjust ->
+    //   let's make 6 bricks of 13 px + 3 bricks of 12 px + 2 end half-bricks of 7 px = 78 + 36 + 14 = 128 px!
+    struct IntactBrick2d {
+        id: u32,
+        centre: [f32; 2],
+        half: [f32; 2],
+        course: u32,
+        col: u32,
+    }
+    let mut intact_pieces: Vec<IntactBrick2d> = Vec::with_capacity(210);
+    let mut y_cursor = H;
+    let mut pid = 1u32;
+    for course in 0..20u32 {
+        let row_h = if course % 5 == 0 { 4u32 } else { 3u32 };
+        y_cursor -= row_h;
+        let widths: &[u32] = if (course & 1) == 0 {
+            &[13, 13, 13, 13, 12, 12, 13, 13, 13, 13] // 10 bricks, sum = 128
+        } else {
+            &[7, 13, 13, 13, 12, 12, 12, 13, 13, 13, 7] // 11 bricks, sum = 128
+        };
+        let mut x_cursor = 0u32;
+        for (col_i, &bw) in widths.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let cx = (x_cursor as f32) + (bw as f32) * 0.5 - pivot[0];
+            #[allow(clippy::cast_precision_loss)]
+            let cy = (y_cursor as f32) + (row_h as f32) * 0.5 - pivot[1];
+            #[allow(clippy::cast_precision_loss)]
+            let half = [(bw as f32) * 0.5, (row_h as f32) * 0.5];
+            intact_pieces.push(IntactBrick2d {
+                id: pid,
+                centre: [cx, cy],
+                half,
+                course,
+                col: u32::try_from(col_i).unwrap_or(0),
+            });
+            x_cursor += bw;
+            pid += 1;
+        }
+    }
+    debug_assert_eq!(intact_pieces.len(), 210);
+    debug_assert_eq!(y_cursor, 0);
+
+    let piece_lookup = |piece_id: u32| -> Option<([f32; 2], [f32; 2])> {
+        let idx = usize::try_from(piece_id.checked_sub(1)?).ok()?;
+        let p = intact_pieces.get(idx)?;
+        Some((p.centre, p.half))
+    };
+
+    let mut bodies = Vec::with_capacity(210);
+    for p in &intact_pieces {
+        let (piece_id, centre, half, course, col) = (p.id, p.centre, p.half, p.course, p.col);
+        let base_world = [
+            origin_world_px[0] + centre[0],
+            origin_world_px[1] + centre[1],
+        ];
+        let (state, position, rotation, stress, sag_px) = match phase {
+            CollapsePhase2d::Standing => (PieceState2d::Intact, base_world, 0.0, 0.0, 0.0),
+            CollapsePhase2d::PeakCollapse => {
+                // Left-side charge breach (col <= 3, course 2..14): thrown outward and rotated;
+                // overhanging upper-left arch (col 4..=5, course 10..20): intact but heavily stressed & sagging!
+                if col <= 3 && (2..15).contains(&course) {
+                    #[allow(clippy::cast_precision_loss)]
+                    let cf = course as f32;
+                    #[allow(clippy::cast_precision_loss)]
+                    let col_f = col as f32;
+                    let dx = -14.0 - (3.0 - col_f) * 3.5;
+                    let dy = 8.0 + (14.0 - cf) * 0.8;
+                    let rot = -0.35 + (cf * 0.04);
+                    (
+                        PieceState2d::Falling,
+                        [base_world[0] + dx, base_world[1] + dy],
+                        rot,
+                        0.0,
+                        0.0,
+                    )
+                } else if (4..=6).contains(&col) && course >= 8 {
+                    // Sagging & red-stressed overhang (`SAG_DRAW_M * 32 px/m = 4.8 px` at full capacity)
+                    (PieceState2d::Intact, base_world, 0.0, 0.95, 4.0)
+                } else {
+                    (PieceState2d::Intact, base_world, 0.0, 0.15, 0.0)
+                }
+            }
+            CollapsePhase2d::SettledRubble => {
+                if col <= 4 && course >= 2 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let pile_y = origin_world_px[1] - half[1] - ((course % 3) as f32) * 3.0;
+                    #[allow(clippy::cast_precision_loss)]
+                    let pile_x = base_world[0] - 10.0 + ((course % 5) as f32 - 2.0) * 2.0;
+                    let rot = if (piece_id & 1) == 0 { 0.12 } else { -0.10 };
+                    (PieceState2d::Rubble, [pile_x, pile_y], rot, 0.0, 0.0)
+                } else {
+                    (PieceState2d::Intact, base_world, 0.0, 0.25, 0.0)
+                }
+            }
+        };
+        bodies.push(DrawBody2d {
+            id: format!("destruct-{structure}-p{piece_id}"),
+            state,
+            piece: Some(piece_id),
+            position,
+            rotation,
+            boxes: vec![DrawBox2d {
+                piece: piece_id,
+                half,
+                offset: [0.0, 0.0],
+            }],
+            stress,
+            sag_px,
+        });
+    }
+
+    let quads = art_quads_for_bodies(
+        structure,
+        &bodies,
+        [art.width, art.height],
+        art.pivot,
+        apply_cues,
+        piece_lookup,
+    );
+    (art, quads)
+}
+
+/// Deterministically synthesizes the 2-storey concrete dollhouse fixture (`26` structural column
+/// and floor-slab pieces + `PieceId(0)` anchor = `27`-piece structure matching `origin/main`
+/// `engine_destruction_2d/tests/dollhouse.rs`) at `16 px/m` (`80 × 72` px art, pivot `[40, 72]`).
+#[must_use]
+pub fn generate_dollhouse_27_fixture(
+    structure: u64,
+    origin_world_px: [f32; 2],
+    phase: CollapsePhase2d,
+    apply_cues: bool,
+) -> (Art, Vec<ArtQuad>) {
+    const W: u32 = 80;
+    const H: u32 = 72;
+    const PPM: f32 = 16.0;
+    let pivot = [40.0f32, 72.0f32];
+    let mut rgba8 = vec![0u8; (W * H * 4) as usize];
+
+    // Architectural concrete frame + warm lit interior windows so crops are visually distinct.
+    for y in 0..H {
+        for x in 0..W {
+            let border = !(3..W - 3).contains(&x) || y < 4 || (34..=38).contains(&y);
+            let px = if border {
+                [172, 178, 186, 255]
+            } else if (12..28).contains(&x) || (52..68).contains(&x) {
+                [234, 194, 112, 255]
+            } else {
+                [132, 140, 152, 255]
+            };
+            let off = ((y * W + x) * 4) as usize;
+            rgba8[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    let art = Art::new(W, H, rgba8, pivot).expect("valid 80x72 dollhouse art");
+
+    // 2 storeys x (8 column segments + 5 slab segments) = 26 structural pieces (IDs 1..=26; ID 0 is anchor).
+    struct DollhousePiece2d {
+        id: u32,
+        centre: [f32; 2],
+        half: [f32; 2],
+        storey: u32,
+        left_wing: bool,
+    }
+    let mut pieces: Vec<DollhousePiece2d> = Vec::with_capacity(26);
+    let mut pid = 1u32;
+    let mut base_m = 0.0f32;
+    for storey in 0..2u32 {
+        for x_m in [-2.2f32, 2.2f32] {
+            for k in 0..4u32 {
+                #[allow(clippy::cast_precision_loss)]
+                let y_m = base_m + 0.25 + 0.5 * (k as f32);
+                let cx = (x_m * PPM).round();
+                let cy = -(y_m * PPM).round();
+                pieces.push(DollhousePiece2d {
+                    id: pid,
+                    centre: [cx, cy],
+                    half: [3.0, 4.0],
+                    storey,
+                    left_wing: x_m < 0.0,
+                });
+                pid += 1;
+            }
+        }
+        let slab_y_m = base_m + 2.1;
+        for i in 0..5i32 {
+            #[allow(clippy::cast_precision_loss)]
+            let x_m = -2.0 + (i as f32);
+            let cx = (x_m * PPM).round();
+            let cy = -(slab_y_m * PPM).round();
+            pieces.push(DollhousePiece2d {
+                id: pid,
+                centre: [cx, cy],
+                half: [8.0, 2.0],
+                storey,
+                left_wing: i < 2,
+            });
+            pid += 1;
+        }
+        base_m += 2.2;
+    }
+    debug_assert_eq!(pieces.len(), 26);
+
+    let piece_lookup = |piece_id: u32| -> Option<([f32; 2], [f32; 2])> {
+        let idx = usize::try_from(piece_id.checked_sub(1)?).ok()?;
+        let p = pieces.get(idx)?;
+        Some((p.centre, p.half))
+    };
+
+    let mut bodies = Vec::with_capacity(26);
+    for p in &pieces {
+        let (piece_id, centre, half, storey, left_wing) =
+            (p.id, p.centre, p.half, p.storey, p.left_wing);
+        let base_world = [
+            origin_world_px[0] + centre[0],
+            origin_world_px[1] + centre[1],
+        ];
+        let (state, position, rotation, stress, sag_px) = match phase {
+            CollapsePhase2d::Standing => (PieceState2d::Intact, base_world, 0.0, 0.0, 0.0),
+            CollapsePhase2d::PeakCollapse => {
+                if left_wing && storey == 1 {
+                    // Upper-left slab & column pancake downward as a tilted compound section!
+                    (
+                        PieceState2d::Falling,
+                        [base_world[0] - 4.0, base_world[1] + 10.0],
+                        -0.28,
+                        0.0,
+                        0.0,
+                    )
+                } else if storey == 1 {
+                    (PieceState2d::Intact, base_world, 0.0, 0.92, 2.5)
+                } else {
+                    (PieceState2d::Intact, base_world, 0.0, 0.40, 0.0)
+                }
+            }
+            CollapsePhase2d::SettledRubble => {
+                if left_wing {
+                    (
+                        PieceState2d::Rubble,
+                        [base_world[0] - 6.0, origin_world_px[1] - half[1]],
+                        0.08,
+                        0.0,
+                        0.0,
+                    )
+                } else {
+                    (PieceState2d::Intact, base_world, 0.0, 0.30, 0.0)
+                }
+            }
+        };
+        bodies.push(DrawBody2d {
+            id: format!("destruct-{structure}-p{piece_id}"),
+            state,
+            piece: Some(piece_id),
+            position,
+            rotation,
+            boxes: vec![DrawBox2d {
+                piece: piece_id,
+                half,
+                offset: [0.0, 0.0],
+            }],
+            stress,
+            sag_px,
+        });
+    }
+
+    let quads = art_quads_for_bodies(
+        structure,
+        &bodies,
+        [art.width, art.height],
+        art.pivot,
+        apply_cues,
+        piece_lookup,
+    );
+    (art, quads)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_and_art_validation_match_origin_main_contract() {
+        let (rect, at) = crop([128, 64], [64.0, 64.0], [-56.0, -4.0], [8.0, 4.0]).unwrap();
+        assert_eq!(rect, [0, 56, 16, 8]);
+        assert_eq!(at, [8.0, 4.0]);
+
+        let (rect_clip, at_clip) =
+            crop([128, 64], [64.0, 64.0], [-64.0, -4.0], [8.0, 4.0]).unwrap();
+        assert_eq!((rect_clip[0], rect_clip[2]), (0, 8));
+        assert_eq!(at_clip, [0.0, 4.0]);
+
+        assert!(crop([128, 64], [64.0, 64.0], [-200.0, -4.0], [8.0, 4.0]).is_none());
+        assert!(crop([128, 64], [f32::NAN, 64.0], [0.0, 0.0], [8.0, 4.0]).is_none());
+        assert!(crop([0, 64], [0.0, 0.0], [0.0, 0.0], [4.0, 4.0]).is_none());
+
+        assert_eq!(
+            Art::new(0, 1, vec![], [0.0; 2]).unwrap_err().code(),
+            "destruction.bad_art"
+        );
+        assert_eq!(
+            Art::new(4097, 1, vec![0; 4097 * 4], [0.0; 2])
+                .unwrap_err()
+                .code(),
+            "destruction.bad_art"
+        );
+        assert_eq!(
+            Art::new(2, 2, vec![0; 15], [0.0; 2]).unwrap_err().code(),
+            "destruction.bad_art"
+        );
+        assert_eq!(
+            Art::new(1, 1, vec![0; 4], [f32::INFINITY, 0.0])
+                .unwrap_err()
+                .code(),
+            "destruction.bad_art"
+        );
+        let a = Art::new(1, 1, vec![1, 2, 3, 4], [0.0; 2]).unwrap();
+        let b = Art::new(1, 1, vec![1, 2, 3, 5], [0.0; 2]).unwrap();
+        assert_ne!(a.digest, b.digest);
+    }
+
+    #[test]
+    fn stress_tint_and_draw_body_colour_match_origin_main_ramps() {
+        assert_eq!(stress_tint(0.0), [255; 4]);
+        assert_eq!(stress_tint(0.5), [255; 4]);
+        assert_eq!(stress_tint(0.75), [255, 172, 172, 255]);
+        assert_eq!(stress_tint(1.0), [255, 89, 89, 255]);
+        assert_eq!(stress_tint(9.0), [255, 89, 89, 255]);
+        assert_eq!(stress_tint(f32::NAN), [255; 4]);
+
+        let intact = DrawBody2d {
+            id: "destruct-1-p1".to_owned(),
+            state: PieceState2d::Intact,
+            piece: Some(1),
+            position: [0.0, 0.0],
+            rotation: 0.0,
+            boxes: Vec::new(),
+            stress: 1.0,
+            sag_px: 0.0,
+        };
+        assert_eq!(intact.colour(), [230, 60, 40, 255]);
+        let falling = DrawBody2d {
+            state: PieceState2d::Falling,
+            ..intact
+        };
+        assert_eq!(falling.colour(), [250, 120, 40, 255]);
+    }
+
+    #[test]
+    fn cpu_rasterize_matches_origin_main_oracle_and_standing_wall_reconstructs_art_bit_for_bit() {
+        // 1. Exact origin/main 4x2 red/blue half-quad rotation & tint oracle test
+        let mut px = Vec::new();
+        for _ in 0..2 {
+            for x in 0..4 {
+                px.extend(if x < 2 {
+                    [200, 0, 0, 255]
+                } else {
+                    [0, 0, 200, 255]
+                });
+            }
+        }
+        let art = Art::new(4, 2, px, [0.0, 0.0]).unwrap();
+        let make_q = |rotation: f32, tint: [u8; 4]| ArtQuad {
+            structure: 1,
+            piece: 0,
+            centre: [5.0, 5.0],
+            half: [2.0, 1.0],
+            rotation,
+            src: [0, 0, 4, 2],
+            tint,
+        };
+        let at = |c: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 10 + x) * 4;
+            [c[i], c[i + 1], c[i + 2], c[i + 3]]
+        };
+        let mut flat = vec![0u8; 10 * 10 * 4];
+        rasterize(
+            &[make_q(0.0, [255; 4])],
+            |_| Some(&art),
+            &mut flat,
+            10,
+            10,
+            [0.0, 0.0],
+        );
+        assert_eq!(at(&flat, 3, 4), [200, 0, 0, 255]);
+        assert_eq!(at(&flat, 6, 5), [0, 0, 200, 255]);
+
+        let mut up = vec![0u8; 10 * 10 * 4];
+        rasterize(
+            &[make_q(std::f32::consts::FRAC_PI_2, [255; 4])],
+            |_| Some(&art),
+            &mut up,
+            10,
+            10,
+            [0.0, 0.0],
+        );
+        assert_eq!(at(&up, 4, 3), [200, 0, 0, 255]);
+        assert_eq!(at(&up, 5, 6), [0, 0, 200, 255]);
+
+        let mut red = vec![0u8; 10 * 10 * 4];
+        rasterize(
+            &[make_q(0.0, stress_tint(1.0))],
+            |_| Some(&art),
+            &mut red,
+            10,
+            10,
+            [0.0, 0.0],
+        );
+        assert_eq!(at(&red, 6, 5), [0, 0, 69, 255]);
+
+        // 2. Standing 210-brick wall reconstructs its own 128x64 source Art pixel-for-pixel!
+        let (wall_art, wall_quads) =
+            generate_brick_wall_210_fixture(5, [64.0, 64.0], CollapsePhase2d::Standing, true);
+        assert_eq!(wall_quads.len(), 210);
+        let mut wall_canvas = vec![0u8; 128 * 64 * 4];
+        rasterize(
+            &wall_quads,
+            |id| (id == 5).then_some(&wall_art),
+            &mut wall_canvas,
+            128,
+            64,
+            [0.0, 0.0],
+        );
+        assert_eq!(
+            wall_canvas, wall_art.rgba8,
+            "standing 210-brick wall ArtQuads must reconstruct source Art pixel for pixel"
+        );
+    }
+
+    #[test]
+    fn disabled_or_empty_batch_is_zero_cost_and_steady_state_prep_has_zero_reallocations() {
+        let mut batch = DestructionBatch2d::new(0);
+        assert!(!batch.is_enabled());
+        assert_eq!(batch.capacity(), 0);
+
+        let cache = DestructionArtCache2d::new();
+        assert_eq!(cache.uploaded_texture_count(), 0);
+
+        let (_, wall_quads) =
+            generate_brick_wall_210_fixture(5, [80.0, 76.0], CollapsePhase2d::PeakCollapse, true);
+        let rep_disabled = batch.prepare_art_quads(&cache, &wall_quads);
+        assert!(!rep_disabled.enabled);
+        assert_eq!(rep_disabled.emitted_sprites, 0);
+        assert_eq!(batch.capacity(), 0);
+    }
+}

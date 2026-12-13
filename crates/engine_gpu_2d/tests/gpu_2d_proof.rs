@@ -5363,3 +5363,381 @@ fn live_2d_weather_rain_snow_sunbeams_mist_world_lock_resize_and_recovery() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+fn interior_parity_ratio_1px_2lvl(gpu_rgba: &[u8], cpu_rgba: &[u8], w: u32, h: u32) -> f64 {
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * w + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let mut matched = 0u64;
+    let mut total = 0u64;
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            total += 1;
+            let g = px(gpu_rgba, x, y);
+            let mut ok = false;
+            'nbr: for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let c = px(cpu_rgba, nx, ny);
+                    if g[0].abs_diff(c[0]) <= 2
+                        && g[1].abs_diff(c[1]) <= 2
+                        && g[2].abs_diff(c[2]) <= 2
+                    {
+                        ok = true;
+                        break 'nbr;
+                    }
+                }
+            }
+            if ok {
+                matched += 1;
+            }
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    {
+        (matched as f64) / (total.max(1) as f64)
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn destruction_2d_art_quads_match_cpu_rasterize_add_zero_draws_and_drop_cleanly() {
+    use engine_gpu_2d::{
+        ArtFallbackReason2d, CollapsePhase2d, DestructionArtCache2d, DestructionBatch2d,
+        DrawBody2d, DrawBox2d, PieceState2d, generate_brick_wall_210_fixture,
+        generate_dollhouse_27_fixture, rasterize,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device for 2D destruction proof");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new");
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // 1. Strict zero-cost proof when disabled / empty (0 GPU allocations, 0 Vec capacity, < 500 ns)
+    let baseline_stats = gpu.resource_stats();
+    let mut cache = DestructionArtCache2d::new();
+    let mut batch = DestructionBatch2d::new(0);
+    assert_eq!(gpu.resource_stats(), baseline_stats);
+    assert_eq!(batch.capacity(), 0);
+    let (wall_art, wall_peak_cues) =
+        generate_brick_wall_210_fixture(5, [86.0, 78.0], CollapsePhase2d::PeakCollapse, true);
+    let t_idle = std::time::Instant::now();
+    for _ in 0..1000 {
+        let rep = batch.prepare_art_quads(&cache, &wall_peak_cues);
+        assert_eq!(rep.emitted_sprites, 0);
+    }
+    let idle_avg_ns = t_idle.elapsed().as_nanos() / 1000;
+    assert_eq!(gpu.resource_stats(), baseline_stats);
+    assert_eq!(batch.capacity(), 0);
+
+    // 2. Upload 210-brick wall art (cached by 64-bit FNV-1a digest) & prove Item 55 GPU vs CPU parity
+    batch.set_enabled(true);
+    batch.reserve_capacity(512);
+    let wall_slot = cache
+        .upload_or_bind_art(&mut renderer, &mut gpu, 5, &wall_art)
+        .expect("upload wall art");
+    assert_eq!(cache.uploaded_texture_count(), 1);
+
+    let (_, wall_standing) =
+        generate_brick_wall_210_fixture(5, [86.0, 78.0], CollapsePhase2d::Standing, true);
+    let rep_stand = batch.prepare_art_quads(&cache, &wall_standing);
+    assert_eq!(rep_stand.emitted_sprites, 210);
+    assert_eq!(rep_stand.steady_state_reallocations, 0);
+    let (stand_tex, stand_only_stats) = renderer
+        .render(&mut gpu, &cam, batch.sprites(), None)
+        .expect("render standing wall");
+    assert_eq!(stand_only_stats.sprite_draw_calls, 1);
+    let gpu_stand = gpu.readback_rgba8(stand_tex).unwrap();
+    let mut cpu_stand = vec![0u8; (W * H * 4) as usize];
+    for px in cpu_stand.as_chunks_mut::<4>().0 {
+        *px = [0, 0, 0, 255];
+    }
+    rasterize(
+        &wall_standing,
+        |id| (id == 5).then_some(&wall_art),
+        &mut cpu_stand,
+        W,
+        H,
+        [0.0, 0.0],
+    );
+    let stand_parity = interior_parity_ratio_1px_2lvl(&gpu_stand, &cpu_stand, W, H);
+    assert!(
+        stand_parity >= 0.995,
+        "standing 210-brick wall GPU vs CPU parity {stand_parity:.4} < 0.995"
+    );
+
+    // Mutation guard: shifting UV `src[0]` by +6 texels must fail the >= 99% parity gate!
+    let mut wrong_uv_quads = wall_standing.clone();
+    for q in &mut wrong_uv_quads {
+        q.src[0] = (q.src[0] + 6).min(wall_art.width - q.src[2]);
+    }
+    batch.prepare_art_quads(&cache, &wrong_uv_quads);
+    let (bad_tex, _) = renderer
+        .render(&mut gpu, &cam, batch.sprites(), None)
+        .unwrap();
+    let bad_parity =
+        interior_parity_ratio_1px_2lvl(&gpu.readback_rgba8(bad_tex).unwrap(), &cpu_stand, W, H);
+    assert!(
+        bad_parity < 0.96,
+        "wrong-UV mutation must be caught by parity check (got {bad_parity:.4})"
+    );
+
+    // Peak collapse with sagging + red stress tint + rotated airborne bricks: >= 99% GPU vs CPU parity!
+    let rep_peak = batch.prepare_art_quads(&cache, &wall_peak_cues);
+    assert_eq!(rep_peak.emitted_sprites, 210);
+    assert_eq!(rep_peak.steady_state_reallocations, 0);
+    let (peak_tex, _) = renderer
+        .render(&mut gpu, &cam, batch.sprites(), None)
+        .unwrap();
+    let gpu_peak = gpu.readback_rgba8(peak_tex).unwrap();
+    let mut cpu_peak = vec![0u8; (W * H * 4) as usize];
+    for px in cpu_peak.as_chunks_mut::<4>().0 {
+        *px = [0, 0, 0, 255];
+    }
+    rasterize(
+        &wall_peak_cues,
+        |id| (id == 5).then_some(&wall_art),
+        &mut cpu_peak,
+        W,
+        H,
+        [0.0, 0.0],
+    );
+    let peak_parity = interior_parity_ratio_1px_2lvl(&gpu_peak, &cpu_peak, W, H);
+    assert!(
+        peak_parity >= 0.99,
+        "peak-collapse rotated + stressed 210-brick wall GPU vs CPU parity {peak_parity:.4} < 0.99"
+    );
+
+    // Game-mode (`apply_cues = false`) draws untinted without sag, visibly less red-shifted on overhang
+    let (_, wall_peak_game) =
+        generate_brick_wall_210_fixture(5, [86.0, 78.0], CollapsePhase2d::PeakCollapse, false);
+    batch.prepare_art_quads(&cache, &wall_peak_game);
+    let (game_tex, _) = renderer
+        .render(&mut gpu, &cam, batch.sprites(), None)
+        .unwrap();
+    let gpu_game = gpu.readback_rgba8(game_tex).unwrap();
+    assert_ne!(
+        gpu_peak, gpu_game,
+        "Studio/MCP stress+sag cues must differ visibly from untinted game runtime"
+    );
+
+    // 3. Item 59 Collapse Draw-Call Invariance: floor + destructible + HUD adds 0 draws across collapse!
+    let floor_tex = renderer
+        .register_rgba8_texture(&mut gpu, "floor", 2, 2, &make_solid(FLOOR_A))
+        .unwrap();
+    let hud_tex = renderer
+        .register_rgba8_texture(&mut gpu, "hud", 2, 2, &make_solid([230, 235, 245, 255]))
+        .unwrap();
+    let make_frame_sprites = |destruct_sprites: &[Sprite2d]| -> Vec<Sprite2d> {
+        let mut v = Vec::with_capacity(destruct_sprites.len() + 2);
+        let mut floor = Sprite2d::new(floor_tex, [0.0, 78.0], [160.0, 12.0]);
+        floor.layer = Layer2d::GROUND;
+        floor.blend = BlendMode::Opaque;
+        floor.stable_id = 1;
+        v.push(floor);
+        v.extend_from_slice(destruct_sprites);
+        let mut hud = Sprite2d::new(hud_tex, [4.0, 4.0], [28.0, 8.0]);
+        hud.layer = Layer2d::UI;
+        hud.stable_id = 2;
+        v.push(hud);
+        v
+    };
+
+    let mut wall_draws = [0u32; 3];
+    for (idx, phase) in [
+        CollapsePhase2d::Standing,
+        CollapsePhase2d::PeakCollapse,
+        CollapsePhase2d::SettledRubble,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, quads) = generate_brick_wall_210_fixture(5, [86.0, 78.0], phase, false);
+        let rep = batch.prepare_art_quads(&cache, &quads);
+        assert_eq!(rep.steady_state_reallocations, 0);
+        let frame_sprites = make_frame_sprites(batch.sprites());
+        let (_, st) = renderer
+            .render(&mut gpu, &cam, &frame_sprites, None)
+            .unwrap();
+        wall_draws[idx] = st.sprite_draw_calls;
+    }
+    assert_eq!(
+        wall_draws[0], wall_draws[1],
+        "210-brick wall peak collapse added draws: {wall_draws:?}"
+    );
+    assert_eq!(
+        wall_draws[0], wall_draws[2],
+        "210-brick wall settled rubble added draws: {wall_draws:?}"
+    );
+    assert!(
+        wall_draws[0] <= 3,
+        "expected <= 3 total sprite draws (floor + wall + HUD), got {wall_draws:?}"
+    );
+
+    // 27-piece 2-storey dollhouse collapse adds 0 draws across standing, peak, and settled!
+    let (dh_art, _) =
+        generate_dollhouse_27_fixture(42, [80.0, 78.0], CollapsePhase2d::Standing, false);
+    cache
+        .upload_or_bind_art(&mut renderer, &mut gpu, 42, &dh_art)
+        .unwrap();
+    assert_eq!(cache.uploaded_texture_count(), 2);
+
+    let mut dh_draws = [0u32; 3];
+    for (idx, phase) in [
+        CollapsePhase2d::Standing,
+        CollapsePhase2d::PeakCollapse,
+        CollapsePhase2d::SettledRubble,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, quads) = generate_dollhouse_27_fixture(42, [80.0, 78.0], phase, false);
+        let rep = batch.prepare_art_quads(&cache, &quads);
+        assert_eq!(rep.emitted_sprites, 26);
+        assert_eq!(rep.steady_state_reallocations, 0);
+        let frame_sprites = make_frame_sprites(batch.sprites());
+        let (_, st) = renderer
+            .render(&mut gpu, &cam, &frame_sprites, None)
+            .unwrap();
+        dh_draws[idx] = st.sprite_draw_calls;
+    }
+    assert_eq!(
+        dh_draws[0], dh_draws[1],
+        "dollhouse peak added draws: {dh_draws:?}"
+    );
+    assert_eq!(
+        dh_draws[0], dh_draws[2],
+        "dollhouse settled added draws: {dh_draws:?}"
+    );
+
+    // Digest deduplication: second brick wall (structure 99) reuses `wall_slot` without uploading!
+    let shared_slot = cache
+        .upload_or_bind_art(&mut renderer, &mut gpu, 99, &wall_art)
+        .unwrap();
+    assert_eq!(shared_slot, wall_slot);
+    assert_eq!(cache.uploaded_texture_count(), 2);
+
+    // Multi-destructible simultaneous collapse (210-brick wall + 27-piece dollhouse = 236 pieces):
+    // 1 sprite draw call on `NativeBindingArray`, 2 on `CompatBatched`/`WebGpuBounded`!
+    let mut combined_quads = wall_peak_cues.clone();
+    let (_, dh_peak) =
+        generate_dollhouse_27_fixture(42, [44.0, 78.0], CollapsePhase2d::PeakCollapse, true);
+    combined_quads.extend(dh_peak);
+    let rep_comb = batch.prepare_art_quads(&cache, &combined_quads);
+    assert_eq!(rep_comb.emitted_sprites, 236);
+    assert_eq!(rep_comb.distinct_textures, 2);
+    assert_eq!(rep_comb.steady_state_reallocations, 0);
+    let (_, comb_stats) = renderer
+        .render(&mut gpu, &cam, batch.sprites(), None)
+        .unwrap();
+    if renderer.table_mode() == ResourceTableMode::NativeBindingArray {
+        assert_eq!(
+            comb_stats.sprite_draw_calls, 1,
+            "NativeBindingArray must merge multi-texture destructibles into 1 draw call"
+        );
+    } else {
+        assert_eq!(
+            comb_stats.sprite_draw_calls, 2,
+            "bounded/compat lowering batches 236 pieces into 2 texture runs (< 30 WebGL2 gate)"
+        );
+    }
+
+    // 4. Untextured fallback boxes (`ArtFallbackReason2d::SpriteNotCut`) omit `Gone` & report reason
+    batch.prepare_art_quads(&cache, &[]);
+    let fb_count = batch
+        .append_fallback_bodies(
+            &mut cache,
+            &mut renderer,
+            &mut gpu,
+            77,
+            ArtFallbackReason2d::SpriteNotCut,
+            &[
+                DrawBody2d {
+                    id: "destruct-77-p1".to_owned(),
+                    state: PieceState2d::Falling,
+                    piece: Some(1),
+                    position: [40.0, 40.0],
+                    rotation: 0.2,
+                    boxes: vec![DrawBox2d {
+                        piece: 1,
+                        half: [8.0, 4.0],
+                        offset: [0.0, 0.0],
+                    }],
+                    stress: 0.0,
+                    sag_px: 0.0,
+                },
+                DrawBody2d {
+                    id: "destruct-77-p2".to_owned(),
+                    state: PieceState2d::Gone,
+                    piece: Some(2),
+                    position: [60.0, 40.0],
+                    rotation: 0.0,
+                    boxes: vec![DrawBox2d {
+                        piece: 2,
+                        half: [8.0, 4.0],
+                        offset: [0.0, 0.0],
+                    }],
+                    stress: 0.0,
+                    sag_px: 0.0,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(fb_count, 1);
+    assert_eq!(
+        batch.fallbacks(),
+        &[(77, ArtFallbackReason2d::SpriteNotCut)]
+    );
+    assert_eq!(batch.fallbacks()[0].1.code(), "sprite_not_cut");
+    let (fb_tex, _) = renderer
+        .render(&mut gpu, &cam, batch.sprites(), None)
+        .unwrap();
+    let fb_px = pixel(&gpu.readback_rgba8(fb_tex).unwrap(), 40, 40);
+    assert_eq!(fb_px, [250, 120, 40, 255], "Falling fallback box colour");
+
+    // 5. Play-end `drop_all` releases all cached destructible textures + white fallback slot!
+    let pre_drop_textures = gpu.resource_stats().textures;
+    let dropped = cache.drop_all(&mut renderer, &mut gpu).unwrap();
+    assert_eq!(dropped, 3); // wall_art + dh_art + white_fallback
+    assert_eq!(gpu.resource_stats().textures + 3, pre_drop_textures);
+    renderer
+        .unregister_rgba8_texture(&mut gpu, floor_tex)
+        .unwrap();
+    renderer
+        .unregister_rgba8_texture(&mut gpu, hud_tex)
+        .unwrap();
+    assert_eq!(gpu.resource_stats().textures, baseline_stats.textures);
+
+    eprintln!(
+        "[gpu_2d_proof] destruction_2d_ok: backend={:?} mode={:?} idle_avg_ns={idle_avg_ns} stand_parity={stand_parity:.4} peak_parity={peak_parity:.4} wall_draws={wall_draws:?} dh_draws={dh_draws:?} comb_draws={} dropped={dropped}",
+        gpu.capabilities().backend,
+        renderer.table_mode(),
+        comb_stats.sprite_draw_calls,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.compute_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}

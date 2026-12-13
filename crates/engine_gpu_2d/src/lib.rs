@@ -18,6 +18,7 @@ pub mod anim;
 pub mod aseprite;
 pub mod atlas;
 pub mod camera;
+pub mod destruction2d;
 pub mod distortion;
 pub mod lighting;
 pub mod mesh2d;
@@ -53,6 +54,12 @@ pub use atlas::{
     PackedAtlas2d, pack_sprite_atlas, slice_rgba8_grid,
 };
 pub use camera::{Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d};
+pub use destruction2d::{
+    Art, ArtError2d, ArtFallbackReason2d, ArtQuad, CollapsePhase2d, DestructionArtCache2d,
+    DestructionBatch2d, DestructionPrepareReport2d, DrawBody2d, DrawBox2d, MAX_ART_SIDE, PieceKey,
+    PieceState2d, SAG_DRAW_M, art_quads_for_bodies, crop, generate_brick_wall_210_fixture,
+    generate_dollhouse_27_fixture, rasterize, stress_tint,
+};
 pub use distortion::{
     DISTORTION_2D_WGSL, Distortion2d, DistortionShape2d, GpuDistortion2d, MAX_DISTORTIONS_2D,
 };

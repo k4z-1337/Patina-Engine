@@ -3581,6 +3581,23 @@ impl Renderer2d {
         Ok(())
     }
 
+    /// Unregisters a live [`TextureSlotHandle`] from the sprite [`TextureTable`], invalidates any
+    /// cached 2D mesh bind group for that slot, and destroys the underlying GPU texture cleanly.
+    pub fn unregister_rgba8_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        slot: TextureSlotHandle,
+    ) -> Result<(), GpuError> {
+        self.table.remove(gpu, slot)?;
+        if let Some(mesh2d) = self.mesh2d.as_mut() {
+            mesh2d.invalidate_slot(gpu, slot.index())?;
+        }
+        if let Some(old_tex) = self.slot_textures.remove(&slot.index()) {
+            gpu.destroy_texture(old_tex)?;
+        }
+        Ok(())
+    }
+
     /// Returns the active logical render target dimensions `(width, height)`.
     #[must_use]
     pub const fn dimensions(&self) -> (u32, u32) {
