@@ -4213,6 +4213,316 @@ fn a_project_opened_second_keeps_no_tree_focus_request() {
     assert_eq!(focus(&s), focus(&f), "a scene of another project");
 }
 
+/// The close prompt for an unsaved tab acts only on the tab it was raised for. Its window is not
+/// modal, so while it shows other tabs can close and a map tab can be retargeted, and the prompt
+/// holds a tab index that Studio used to leave where it was. A clean tab before the prompt's
+/// closed or trashed, or the prompt's own file trashed, moved a later tab under it: the window
+/// named that tab, and Discard Changes threw away its unsaved edits (Save & Close wrote it).
+/// With no tab after, the prompt was dropped. Save Scene As onto a map already open removed the
+/// old map's tab, moving the prompt onto another tab or off the end. When the prompt's own map
+/// tab was retargeted (Save Scene As, or Open Scene, a template or sample, New Scene or an LDtk
+/// import through the Unsaved Changes window, or Save Scene As onto a map already open), the
+/// window named the new map or the next tab, and Save & Close wrote it (a sample, a new scene or
+/// an import never saved) and closed its tab. Now a tab
+/// removed before the prompt's moves it down one, as the active tab
+/// moves, and the prompt's own tab removed or retargeted clears it, as the window drops a prompt
+/// whose tab is gone; answering acts on the tab it was raised for, or on nothing, and no other
+/// tab's edits are saved, discarded or closed. Following its tab onto the only tab left (where
+/// it used to be dropped), Save & Close writes it and leaves the only tab open, as it did when
+/// the prompt's tab came first. MCP has no tab or close-prompt verb; for the same
+/// project its `project_files` lists the files and its problems equal Studio's.
+/// The neighbours keep their results: answered with no tab closed it acts on its tab; a tab
+/// closed after the prompt's leaves it; Save All saving its tab leaves it on that tab; renaming
+/// its file follows it; trashing its file with no tab after leaves no prompt acting on a tab
+/// (the window used to drop it; it is cleared now); Save Scene As to a new name with the prompt
+/// on a script leaves it on the script.
+#[test]
+fn the_close_prompt_acts_only_on_the_tab_it_was_raised_for() {
+    use engine_editor::CommandAction;
+    const SECOND: &str = "behaviors/second.pscript";
+    const THIRD: &str = "behaviors/third.pscript";
+    const NORTH: &str = "scenes/north.scene.json";
+    let setup = || {
+        let (q, a) = with_prefabs();
+        for p in [SECOND, THIRD] {
+            std::fs::copy(a.join(GUIDE), a.join(p)).unwrap();
+        }
+        std::fs::copy(a.join(MAIN), a.join(NORTH)).unwrap();
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        (q, a, s)
+    };
+    let edit = |s: &mut StudioState, p: &str| {
+        s.open_project_file(p);
+        let src = s.scripts.documents[p].source.clone();
+        s.update_active_script_source(format!("{src}\n# edited {p}\n"));
+    };
+    let edit_map = |s: &mut StudioState| {
+        s.set_entity_property(
+            SceneEntityId(2),
+            "engine.name",
+            "value",
+            json!("Edited"),
+            None,
+        )
+        .unwrap();
+    };
+    let tab = |s: &StudioState, p: &str| {
+        s.files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == p)
+    };
+    let prompt_for = |s: &StudioState| {
+        s.files.pending_close_dirty_tab.map(|i| {
+            s.files
+                .open_tabs
+                .get(i)
+                .map(|t| t.canonical_path().to_owned())
+        })
+    };
+    let held = |s: &StudioState, p: &str| {
+        s.scripts
+            .documents
+            .get(p)
+            .map(|d| (d.source.clone(), s.is_project_path_dirty(p)))
+    };
+    let raise = |s: &mut StudioState, p: &str| {
+        s.request_close_tab(tab(s, p).unwrap());
+        assert_eq!(prompt_for(s), Some(Some(p.to_owned())), "raised for {p}");
+    };
+    let read = |a: &Path, p: &str| std::fs::read(a.join(p)).ok();
+
+    // A clean tab before the prompt's closed or trashed, or the prompt's own file trashed, with
+    // an unsaved tab after it.
+    for how in [
+        "the guide closed",
+        "the guide trashed",
+        "its own file trashed",
+    ] {
+        for choice in ["save", "discard", "cancel"] {
+            let case = format!("{how}, then {choice}");
+            let (_q, a, mut s) = setup();
+            s.open_project_file(GUIDE);
+            edit(&mut s, SECOND);
+            edit(&mut s, THIRD);
+            raise(&mut s, SECOND);
+            let (second, third) = (held(&s, SECOND).unwrap(), held(&s, THIRD));
+            let (second_disk, third_disk) = (read(&a, SECOND), read(&a, THIRD));
+            match how {
+                "the guide closed" => s.request_close_tab(tab(&s, GUIDE).unwrap()),
+                "the guide trashed" => s.trash_project_file(GUIDE).unwrap(),
+                _ => s.trash_project_file(SECOND).unwrap(),
+            }
+            assert_eq!(
+                tab(&s, GUIDE).is_some(),
+                how == "its own file trashed",
+                "{case}"
+            );
+            let answered = answer_close_prompt(&mut s, choice);
+            assert_eq!(held(&s, THIRD), third, "{case}: the third's edits kept");
+            assert_eq!(read(&a, THIRD), third_disk, "{case}: the third not written");
+            assert!(tab(&s, THIRD).is_some(), "{case}: the third still open");
+            if how == "its own file trashed" {
+                assert_eq!(answered, None, "{case}: no prompt left");
+                continue;
+            }
+            let answered = answered.unwrap();
+            assert!(answered.starts_with(SECOND), "{case}: {answered}");
+            assert_eq!(s.files.pending_close_dirty_tab, None, "{case}: answered");
+            assert_eq!(tab(&s, SECOND).is_some(), choice == "cancel", "{case}");
+            let saved = read(&a, SECOND);
+            match choice {
+                "save" => assert_eq!(saved, Some(second.0.into_bytes()), "{case}: written"),
+                "discard" => {
+                    assert_eq!(saved, second_disk, "{case}");
+                    assert!(!held(&s, SECOND).unwrap().1, "{case}: discarded");
+                }
+                _ => assert_eq!(held(&s, SECOND), Some(second), "{case}: kept"),
+            }
+        }
+    }
+    // With no tab after the prompt's.
+    let (_q, a, mut s) = setup();
+    s.open_project_file(GUIDE);
+    edit(&mut s, SECOND);
+    raise(&mut s, SECOND);
+    let second = held(&s, SECOND).unwrap().0;
+    s.request_close_tab(tab(&s, GUIDE).unwrap());
+    assert_eq!(
+        prompt_for(&s),
+        Some(Some(SECOND.to_owned())),
+        "no tab after"
+    );
+    let answered = answer_close_prompt(&mut s, "save").unwrap();
+    assert!(answered.starts_with(SECOND), "no tab after: {answered}");
+    assert_eq!(read(&a, SECOND), Some(second.into_bytes()), "no tab after");
+    // MCP has no tab verb; it lists the same files and its problems equal Studio's.
+    let mut c = open(&a, false);
+    for p in [GUIDE, SECOND, THIRD] {
+        assert_eq!(mcp_listed(&mut c, p), Some(false), "MCP lists {p}");
+    }
+    assert_eq!(studio_problems(&s), mcp_problems(&mut c), "as MCP's");
+    // Following its tab onto the only tab left: Save & Close writes it and cannot close the only
+    // tab, as when the prompt's tab came first.
+    let (_q, a, mut s) = setup();
+    edit(&mut s, SECOND);
+    raise(&mut s, SECOND);
+    let second = held(&s, SECOND).unwrap().0;
+    s.request_close_tab(tab(&s, MAIN).unwrap());
+    assert_eq!(
+        prompt_for(&s),
+        Some(Some(SECOND.to_owned())),
+        "the only tab"
+    );
+    let answered = answer_close_prompt(&mut s, "save").unwrap();
+    assert!(answered.starts_with(SECOND), "the only tab: {answered}");
+    assert_eq!(read(&a, SECOND), Some(second.into_bytes()), "the only tab");
+    assert_eq!(tab(&s, SECOND), Some(0), "the only tab stays open");
+
+    // Save Scene As onto a map already open removes the old map's tab.
+    for second_first in [false, true] {
+        let case = format!("Save Scene As onto an open map, the script first: {second_first}");
+        let (_q, a, mut s) = setup();
+        if second_first {
+            edit(&mut s, SECOND);
+            s.open_project_file(NORTH);
+        } else {
+            s.open_project_file(NORTH);
+            edit(&mut s, SECOND);
+        }
+        s.open_project_file(MAIN);
+        raise(&mut s, SECOND);
+        s.save_scene_to(&a.join(NORTH)).unwrap();
+        assert_eq!(tab(&s, MAIN), None, "{case}: the old map's tab gone");
+        assert_eq!(prompt_for(&s), Some(Some(SECOND.to_owned())), "{case}");
+        let answered = answer_close_prompt(&mut s, "discard").unwrap();
+        assert!(answered.starts_with(SECOND), "{case}: {answered}");
+        assert!(tab(&s, NORTH).is_some(), "{case}: the map still open");
+        assert_eq!(tab(&s, SECOND), None, "{case}: its own tab closed");
+    }
+
+    // The prompt's own map tab retargeted.
+    let ldtk = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../engine/examples/overworld.ldtk"
+    );
+    let replacements = [
+        "Save Scene As onto an open map",
+        "Save Scene As",
+        "Open Scene, Save",
+        "Open Sample, Discard",
+        "New Scene, Discard",
+        "LDtk import, Discard",
+    ];
+    for kind in replacements {
+        let case = format!("{kind} with the prompt on the map");
+        let (_q, a, mut s) = setup();
+        if kind == "Save Scene As onto an open map" {
+            s.open_project_file(NORTH);
+        }
+        s.open_project_file(GUIDE);
+        s.open_project_file(MAIN);
+        edit_map(&mut s);
+        raise(&mut s, MAIN);
+        match kind {
+            "Save Scene As onto an open map" => s.save_scene_to(&a.join(NORTH)).unwrap(),
+            "Save Scene As" => s.save_scene_to(&a.join("scenes/other.scene.json")).unwrap(),
+            "Open Scene, Save" => {
+                s.request_open_scene(a.join(NORTH).display().to_string())
+                    .unwrap();
+                s.confirm_save_and_continue().unwrap();
+            }
+            _ => {
+                match kind {
+                    "Open Sample, Discard" => s.request_open_sample(),
+                    "New Scene, Discard" => s.request_new_scene("Fresh Field", 32),
+                    _ => s.request_import_ldtk(ldtk, None).unwrap(),
+                }
+                s.confirm_discard_and_continue().unwrap();
+            }
+        }
+        assert_eq!(tab(&s, MAIN), None, "{case}: retargeted");
+        let map = s.files.open_tabs[0].canonical_path().to_owned();
+        let (dirty, disk) = (s.is_project_path_dirty(&map), files(&a));
+        assert_eq!(s.files.pending_close_dirty_tab, None, "{case}: cleared");
+        assert_eq!(answer_close_prompt(&mut s, "save"), None, "{case}");
+        assert_eq!(tab(&s, &map), Some(0), "{case}: the new map still open");
+        assert_eq!(
+            s.is_project_path_dirty(&map),
+            dirty,
+            "{case}: nothing saved"
+        );
+        assert!(tab(&s, GUIDE).is_some(), "{case}: the guide still open");
+        assert_eq!(files(&a), disk, "{case}: nothing written");
+    }
+
+    // The neighbours keep their results.
+    // Answered with no tab closed, it acts on its own tab.
+    let (_q, a, mut s) = setup();
+    s.open_project_file(GUIDE);
+    edit(&mut s, SECOND);
+    edit(&mut s, THIRD);
+    raise(&mut s, SECOND);
+    let third = held(&s, THIRD);
+    let answered = answer_close_prompt(&mut s, "discard").unwrap();
+    assert!(answered.starts_with(SECOND), "no tab closed: {answered}");
+    assert_eq!(held(&s, THIRD), third, "no tab closed");
+    // A tab closed after the prompt's leaves it.
+    let (_q1, _a1, mut s) = setup();
+    edit(&mut s, SECOND);
+    s.open_project_file(GUIDE);
+    let guide_tab = tab(&s, GUIDE).unwrap();
+    raise(&mut s, SECOND);
+    assert!(tab(&s, SECOND).unwrap() < guide_tab, "the guide after");
+    s.request_close_tab(guide_tab);
+    assert_eq!(
+        prompt_for(&s),
+        Some(Some(SECOND.to_owned())),
+        "a tab closed after"
+    );
+    // Save All saving its tab leaves it on that tab.
+    s.execute_command_action(CommandAction::SaveAll);
+    assert_eq!(prompt_for(&s), Some(Some(SECOND.to_owned())), "Save All");
+    assert!(!s.is_project_path_dirty(SECOND), "Save All saved it");
+    // Renaming its file follows it.
+    let (_q2, _a2, mut s) = setup();
+    edit(&mut s, SECOND);
+    edit(&mut s, THIRD);
+    raise(&mut s, SECOND);
+    let renamed = s.rename_project_file(SECOND, "renamed.pscript").unwrap();
+    assert_eq!(prompt_for(&s), Some(Some(renamed.clone())), "renamed");
+    assert!(s.is_project_path_dirty(&renamed), "renamed, still unsaved");
+    // Trashing its file with no tab after drops it.
+    let (_q3, _a3, mut s) = setup();
+    edit(&mut s, SECOND);
+    raise(&mut s, SECOND);
+    s.trash_project_file(SECOND).unwrap();
+    let answered = answer_close_prompt(&mut s, "discard");
+    assert!(
+        answered.as_deref().is_none_or(|a| a.starts_with("dropped")),
+        "trashed, no tab after: {answered:?}"
+    );
+    assert_eq!(
+        s.files.pending_close_dirty_tab, None,
+        "trashed, no tab after"
+    );
+    // Save Scene As to a new name with the prompt on a script leaves it on the script.
+    let (_q4, a4, mut s) = setup();
+    s.open_project_file(GUIDE);
+    edit(&mut s, SECOND);
+    s.open_project_file(MAIN);
+    raise(&mut s, SECOND);
+    s.save_scene_to(&a4.join("scenes/other.scene.json"))
+        .unwrap();
+    assert_eq!(
+        prompt_for(&s),
+        Some(Some(SECOND.to_owned())),
+        "Save Scene As, a new name"
+    );
+    let _ = a;
+}
+
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
 /// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
 /// script, selection and every held script (text and dirty state) unchanged, and the split left

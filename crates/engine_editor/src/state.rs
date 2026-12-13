@@ -5261,10 +5261,15 @@ end
         if let Some(index) = old_index {
             if target_exists {
                 self.files.open_tabs.remove(index);
+                self.keep_close_prompt_after_removing(index);
             } else {
                 self.files.open_tabs[index] = OpenTabKind::MapScene {
                     rel_path: next.clone(),
                 };
+                // The tab now holds another map, not the one the close prompt was raised for.
+                if self.files.pending_close_dirty_tab == Some(index) {
+                    self.files.pending_close_dirty_tab = None;
+                }
             }
         }
         self.files
@@ -5880,11 +5885,23 @@ end
         self.remove_tab_unchecked(tab_index);
     }
 
+    /// Keeps a pending close prompt on the tab it was raised for once the tab at `removed` is
+    /// gone: a later tab moves down one, as the active tab does, and the prompt's own tab going
+    /// clears it, as its window drops a prompt whose tab is gone.
+    fn keep_close_prompt_after_removing(&mut self, removed: usize) {
+        self.files.pending_close_dirty_tab = match self.files.pending_close_dirty_tab {
+            Some(index) if index == removed => None,
+            Some(index) if index > removed => Some(index - 1),
+            kept => kept,
+        };
+    }
+
     fn remove_tab_unchecked(&mut self, tab_index: usize) {
         if self.files.open_tabs.len() <= 1 || tab_index >= self.files.open_tabs.len() {
             return;
         }
         let removed = self.files.open_tabs.remove(tab_index);
+        self.keep_close_prompt_after_removing(tab_index);
         self.prefab_drafts.remove(removed.canonical_path());
         self.loop_drafts.remove(removed.canonical_path());
         if let OpenTabKind::MapScene { rel_path } = removed {
