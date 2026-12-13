@@ -113,7 +113,7 @@ fn cached<T: Clone>(
 pub struct ImportChecks {
     root: PathBuf,
     entries: HashMap<String, Checked<Option<String>>>,
-    structures: HashMap<String, Checked<Option<ProblemFinding>>>,
+    structures: HashMap<String, Checked<Result<u32, ProblemFinding>>>,
 }
 
 impl ImportChecks {
@@ -140,16 +140,19 @@ impl ImportChecks {
 
     /// The first error the check Studio's Play, MCP's `debug_session` and export stand
     /// destructible `id` with ([`engine_scene::destruction::cooked`]) finds in it, with settings
-    /// `d`, placed at `place`. Kept until the structure file or its folder changes, or the
-    /// settings or placement do.
+    /// `d`, placed at `place`, or else the bodies the 2D side view stands it as. Kept until the
+    /// structure file or its folder changes, or the settings or placement do.
     #[cfg(feature = "destruction")]
     pub fn structure(
         &mut self,
         id: u64,
         d: &engine_scene::destruction::Destructible,
         place: Option<engine_scene::destruction::Placement2d>,
-    ) -> Option<ProblemFinding> {
-        let key = format!("{id}\0{}\0{place:?}", serde_json::to_string(d).ok()?);
+    ) -> Result<u32, ProblemFinding> {
+        let Ok(settings) = serde_json::to_string(d) else {
+            return Ok(0);
+        };
+        let key = format!("{id}\0{settings}\0{place:?}");
         let root = self.root.clone();
         cached(&mut self.structures, key, || {
             // An uncooked destructible's result turns on its settings alone.
@@ -161,17 +164,21 @@ impl ImportChecks {
                 }
                 watch.insert(0, file);
             }
-            let finding = engine_scene::destruction::cooked(Some(&root), id, d, place)
-                .err()
-                .and_then(|f| f.into_iter().next())
-                .map(|f| ProblemFinding {
-                    code: f.code.to_owned(),
-                    path: f.path,
-                    expected: f.expected,
-                    got: f.got,
-                    hint: f.hint,
-                });
-            (stamped(watch), finding)
+            let judged = match engine_scene::destruction::cooked(Some(&root), id, d, place) {
+                Ok(def) => Ok(def.side_view_bodies_2d()),
+                Err(findings) => findings
+                    .into_iter()
+                    .next()
+                    .map(|f| ProblemFinding {
+                        code: f.code.to_owned(),
+                        path: f.path,
+                        expected: f.expected,
+                        got: f.got,
+                        hint: f.hint,
+                    })
+                    .map_or(Ok(0), Err),
+            };
+            (stamped(watch), judged)
         })
     }
 
@@ -322,6 +329,9 @@ pub fn asset_problems(
     out: &mut Vec<ValidationProblem>,
 ) {
     checks.begin(root);
+    // Destructibles stand one after another in scene ID order, as every host stands them.
+    #[cfg(feature = "destruction")]
+    let mut standing = engine_scene::destruction::SideViewStanding::default();
     for (&id, rec) in &doc.entities {
         let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
             continue;
@@ -354,7 +364,7 @@ pub fn asset_problems(
         }
         missing_files(root, id, &resolved, out);
         #[cfg(feature = "destruction")]
-        structure_file(id, &resolved, checks, out);
+        structure_file(id, &resolved, checks, &mut standing, out);
         let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") else {
             continue;
         };
@@ -554,8 +564,10 @@ fn missing_files(
 /// has no file to read. The problem carries the first error, as export reports it. Settings
 /// that do not read are left to the component's own checks, and so is a recipe alone, which
 /// the component cooks, except where the 2D side view stands it: that check also judges the
-/// destructible where its transform places it (`destruction.out_of_range_2d`), whatever its
-/// source, after everything else.
+/// destructible where its transform places it (`destruction.out_of_range_2d`), then whether
+/// the 2D solver takes its bodies (`destruction.solver_refused`) in the world the
+/// destructibles before it, in scene ID order, stand in (`standing`, which each that stands
+/// adds to), whatever its source, after everything else.
 ///
 /// Export refuses a destructible with nowhere to stand ([`export::destructible_has_place`])
 /// before it judges anything else about it, so that is its one problem instead,
@@ -565,6 +577,7 @@ fn structure_file(
     id: engine_scene::SceneEntityId,
     resolved: &BTreeMap<String, Value>,
     checks: &mut ImportChecks,
+    standing: &mut engine_scene::destruction::SideViewStanding,
     out: &mut Vec<ValidationProblem>,
 ) {
     use engine_scene::destruction::{self, Destructible};
@@ -599,11 +612,18 @@ fn structure_file(
         return;
     };
     let recipe_alone = d.structure.is_empty() && d.recipe.is_some();
-    let Some(f) = checks.structure(id.0, &d, destruction::Placement2d::of(resolved)) else {
-        return;
+    let f = match checks.structure(id.0, &d, standing.place(resolved)) {
+        Ok(bodies) => {
+            standing.stood(bodies);
+            return;
+        }
+        Err(f) => f,
     };
-    // A recipe alone is the component's own check, but for where it stands.
-    if recipe_alone && f.code != destruction::OUT_OF_RANGE_2D {
+    // A recipe alone is the component's own check, but for how the side view stands it.
+    if recipe_alone
+        && f.code != destruction::OUT_OF_RANGE_2D
+        && f.code != destruction::SOLVER_REFUSED
+    {
         return;
     }
     // An uncooked destructible names no file, nor does a recipe.

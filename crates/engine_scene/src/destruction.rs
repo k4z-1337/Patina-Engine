@@ -30,6 +30,9 @@ pub const MAX_STRUCTURE_BYTES: u64 = 64 << 20;
 /// The side view's refusal of a piece placed beyond its range
 /// ([`StructureDef::out_of_range_2d`]).
 pub const OUT_OF_RANGE_2D: &str = "destruction.out_of_range_2d";
+/// The 2D solver's refusal of a body the side view would stand
+/// ([`StructureDef::solver_refuses_2d`]).
+pub const SOLVER_REFUSED: &str = "destruction.solver_refused";
 /// Most weak points a report lists, worst first.
 pub const MAX_WEAK_POINTS: u32 = 8;
 
@@ -234,7 +237,8 @@ fn component_path(id: u64, field: &str) -> String {
     format!("scene/entities/{id}/components/{COMPONENT}/{field}")
 }
 
-/// Check every destructible entity in `doc`, or only `entity`, lowest ID first. Cooked
+/// Check every destructible entity in `doc`, or only `entity`, lowest ID first, each in the
+/// side view's world after the destructibles before it ([`SideViewStanding`]). Cooked
 /// structures are read from `root`; without a project there is nothing to read.
 pub fn inspect(
     root: Option<&Path>,
@@ -254,8 +258,18 @@ pub fn inspect(
         });
     }
     let mut out = Vec::new();
+    // Every destructible before the one asked for stands first, so each is judged where the
+    // side view stands it.
+    let mut standing = SideViewStanding::default();
     for record in doc.entities.values() {
-        if entity.is_some_and(|id| id != record.id) {
+        let asked = entity.is_none_or(|id| id == record.id);
+        if !asked {
+            if entity.is_some_and(|id| id < record.id) {
+                break;
+            }
+            if let Ok(components) = record.resolve_components(registry, prefabs) {
+                stand(root, record.id.0, &components, &mut standing);
+            }
             continue;
         }
         let components = record
@@ -278,14 +292,45 @@ pub fn inspect(
             }
             continue;
         };
-        out.push(check(
-            root,
-            record.id.0,
-            value,
-            Placement2d::of(&components),
-        ));
+        let place = standing.place(&components);
+        let (report, loaded) = check_full(StructureFiles::Project(root), record.id.0, value, place);
+        stands(&report, loaded.as_ref(), place, &mut standing);
+        out.push(report);
     }
     Ok(out)
+}
+
+/// Destructible `id`, with these resolved `components` (if it is one), stands in the side
+/// view's world, judged as every host judges it before standing it.
+fn stand(
+    root: Option<&Path>,
+    id: u64,
+    components: &BTreeMap<String, Value>,
+    standing: &mut SideViewStanding,
+) {
+    let Some(value) = components.get(COMPONENT) else {
+        return;
+    };
+    let place = standing.place(components);
+    let (report, loaded) = check_full(StructureFiles::Project(root), id, value, place);
+    stands(&report, loaded.as_ref(), place, standing);
+}
+
+/// What a destructible judged `report` adds to the side view's world: its bodies when it
+/// stands (placed, refused for nothing), nothing otherwise.
+fn stands(
+    report: &StructureReport,
+    loaded: Option<&(Structure, StructureDef)>,
+    place: Option<Placement2d>,
+    standing: &mut SideViewStanding,
+) {
+    let refused = report
+        .findings
+        .iter()
+        .any(|f| f.severity == Severity::Error);
+    if let (false, Some(_), Some((_, def))) = (refused, place, loaded) {
+        standing.stood(def.side_view_bodies_2d());
+    }
 }
 
 /// Where destructibles' cooked `*.structure.json` files are read from. Either way they pass
@@ -307,35 +352,52 @@ impl<'a> From<Option<&'a Path>> for StructureFiles<'a> {
 }
 
 /// Where the 2D side view stands a scene destructible: its origin, pixels, in a world of
-/// `pixels_per_metre`. 2D-only; a destructible's structure is judged against it only where it
-/// is known (the side view's range, [`StructureDef::out_of_range_2d`]).
+/// `pixels_per_metre` already holding `standing` bodies. 2D-only; a destructible's structure
+/// is judged against it only where it is known (the side view's range,
+/// [`StructureDef::out_of_range_2d`], and the solver taking its bodies,
+/// [`StructureDef::solver_refuses_2d`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement2d {
     pub origin_px: [f32; 2],
     pub pixels_per_metre: f32,
+    pub standing: u32,
 }
 
-impl Placement2d {
-    /// Where Studio's Play, MCP's `debug_session` and an exported game stand a destructible
-    /// with these resolved `components`: its `engine.transform`'s `xy` as the game reads it
-    /// ([`crate::registry::transform_xy`]), in a world at the default pixels per metre. `None`
-    /// without a transform, when it has nowhere to stand.
+/// The world the 2D side view stands a scene's destructibles in, as Studio's Play, MCP's
+/// `debug_session` and an exported game stand them: a fresh world at the default pixels per
+/// metre, before any other body, one destructible at a time in scene ID order, each that
+/// stands adding one body per structural piece with a box
+/// ([`StructureDef::side_view_bodies_2d`]). One that does not stand, for any reason, adds
+/// nothing: the view stands all of a structure or none of it. Checks before Play keep one per
+/// scene, in scene ID order, so each destructible is judged where it stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SideViewStanding {
+    bodies: u32,
+}
+
+impl SideViewStanding {
+    /// Where the next destructible, with these resolved `components`, stands: its
+    /// `engine.transform`'s `xy` as the game reads it ([`crate::registry::transform_xy`]), in
+    /// this world. `None` without a transform, when it has nowhere to stand.
     #[must_use]
-    pub fn of(components: &BTreeMap<String, Value>) -> Option<Self> {
-        components.get("engine.transform").map(|t| Self {
+    pub fn place(&self, components: &BTreeMap<String, Value>) -> Option<Placement2d> {
+        components.get("engine.transform").map(|t| Placement2d {
             origin_px: crate::registry::transform_xy(t),
             pixels_per_metre: engine_physics_rapier2d::DEFAULT_PIXELS_PER_METRE,
+            standing: self.bodies,
         })
     }
-}
 
-fn check(
-    root: Option<&Path>,
-    id: u64,
-    value: &Value,
-    place: Option<Placement2d>,
-) -> StructureReport {
-    check_full(StructureFiles::Project(root), id, value, place).0
+    /// A destructible stood, as `bodies` bodies.
+    pub fn stood(&mut self, bodies: u32) {
+        self.bodies = self.bodies.saturating_add(bodies);
+    }
+
+    /// Bodies standing so far.
+    #[must_use]
+    pub fn bodies(&self) -> u32 {
+        self.bodies
+    }
 }
 
 /// The report, plus the structure when it loaded and passed its data checks. With `place`,
@@ -489,13 +551,19 @@ fn check_full(
     let side_view = def
         .not_side_view()
         .or_else(|| def.shapeless())
-        .or_else(|| place.and_then(|p| def.out_of_range_2d(p.origin_px, p.pixels_per_metre)));
+        .or_else(|| place.and_then(|p| def.out_of_range_2d(p.origin_px, p.pixels_per_metre)))
+        .or_else(|| place.and_then(|p| def.solver_refuses_2d(p.pixels_per_metre, p.standing)));
     if !refused && let Some(i) = side_view {
         report.findings.push(Finding {
             severity: Severity::Error,
             code: i.code,
             entity: entity.clone(),
-            path: format!("{source}#{}", i.path),
+            // The solver names the body it refuses, which is no place in the source.
+            path: if i.code == SOLVER_REFUSED {
+                i.path
+            } else {
+                format!("{source}#{}", i.path)
+            },
             expected: i.expected,
             got: i.got,
             hint: i.hint,
@@ -665,7 +733,7 @@ pub fn preview(
             hint: "Preview at most 64 hits at a time.".into(),
         });
     }
-    let (value, place) = lookup(doc, registry, prefabs, entity)?;
+    let (value, place) = lookup(root, doc, registry, prefabs, entity)?;
     let (report, loaded) = check_full(StructureFiles::Project(root), entity.0, &value, place);
     let mut out = Preview {
         entity: report.entity,
@@ -728,6 +796,7 @@ pub fn preview(
 
 /// Entity `entity`'s resolved `engine.destructible`, and where the side view stands it.
 fn lookup(
+    root: Option<&Path>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
@@ -747,7 +816,13 @@ fn lookup(
             path: format!("scene/entities/{}", entity.0),
             hint: "Fix the entity's prefab so its components resolve.".into(),
         })?;
-    let place = Placement2d::of(&components);
+    let mut standing = SideViewStanding::default();
+    for record in doc.entities.range(..entity).map(|(_, r)| r) {
+        if let Ok(components) = record.resolve_components(registry, prefabs) {
+            stand(root, record.id.0, &components, &mut standing);
+        }
+    }
+    let place = standing.place(&components);
     components
         .get(COMPONENT)
         .cloned()

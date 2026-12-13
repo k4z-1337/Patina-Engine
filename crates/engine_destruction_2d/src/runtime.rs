@@ -142,6 +142,7 @@ impl Destruction2d {
             let place = Placement2d {
                 origin_px: origin,
                 pixels_per_metre: sim.settings().pixels_per_metre,
+                standing: sim.body_count(),
             };
             let def = match cooked_from(files, id, &d, Some(place)) {
                 Ok(def) => def,

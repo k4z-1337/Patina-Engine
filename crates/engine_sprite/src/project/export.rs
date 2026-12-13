@@ -296,17 +296,19 @@ fn uses_destruction(
 /// `cooked`, which the game runs too), so a scene never exports with a destructible that
 /// stays unrun. A destructible standing from a cooked structure file returns that file's
 /// path and bytes, which the game carries: read with export's own project-confined reader
-/// (no symlinks) and checked again exactly as the game will read them.
+/// (no symlinks) and checked again exactly as the game will read them. Judged in the world
+/// the game stands it in, after the destructibles before it (`standing`, which one that
+/// stands adds to); export checks destructibles in scene ID order, as the game stands them.
 #[cfg(feature = "destruction")]
 fn check_destructible(
     root: &Path,
     id: u64,
     value: &serde_json::Value,
     components: &BTreeMap<String, serde_json::Value>,
+    standing: &mut Standing,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
     use engine_scene::destruction::{
-        Destructible, Finding, MAX_STRUCTURE_BYTES, Placement2d, StructureFiles, cooked,
-        cooked_from,
+        Destructible, Finding, MAX_STRUCTURE_BYTES, StructureFiles, cooked, cooked_from,
     };
     let refuse = |findings: Vec<Finding>| {
         findings.first().map_or_else(
@@ -327,10 +329,12 @@ fn check_destructible(
     let d: Destructible = serde_json::from_value(value.clone()).map_err(|e| {
         format!("Scene entity {id} has an engine.destructible that does not read: {e}")
     })?;
-    // Where the game stands it: its transform, in the game's world.
-    let place = Placement2d::of(components);
-    cooked(Some(root), id, &d, place).map_err(refuse)?;
+    // Where the game stands it: its transform, in the game's world, after every destructible
+    // before it.
+    let place = standing.place(components);
+    let def = cooked(Some(root), id, &d, place).map_err(refuse)?;
     if d.structure.is_empty() {
+        standing.stood(def.side_view_bodies_2d());
         return Ok(None);
     }
     let max = usize::try_from(MAX_STRUCTURE_BYTES)
@@ -338,9 +342,17 @@ fn check_destructible(
     let bytes = files::read(root, &d.structure, max)
         .map_err(|e| format!("Scene entity {id} structure {}: {e}", d.structure))?;
     let carried = BTreeMap::from([(d.structure.clone(), bytes)]);
-    cooked_from(StructureFiles::Carried(&carried), id, &d, place).map_err(refuse)?;
+    let def = cooked_from(StructureFiles::Carried(&carried), id, &d, place).map_err(refuse)?;
+    standing.stood(def.side_view_bodies_2d());
     Ok(carried.into_iter().next())
 }
+
+/// The world the game stands destructibles in, one after another in scene ID order.
+#[cfg(feature = "destruction")]
+type Standing = engine_scene::destruction::SideViewStanding;
+/// Without destruction built in, export stands none: a body count that stays 0.
+#[cfg(not(feature = "destruction"))]
+type Standing = u32;
 
 /// The component a destructible stands at, which export requires of it.
 pub const DESTRUCTIBLE_PLACE: &str = "engine.transform";
@@ -359,6 +371,7 @@ fn check_destructible(
     id: u64,
     _: &serde_json::Value,
     _: &BTreeMap<String, serde_json::Value>,
+    _: &mut Standing,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
     Err(format!(
         "Scene entity {id} uses engine.destructible, which this build of export cannot check. Export from Patina Studio or patina-mcp."
@@ -565,6 +578,7 @@ fn prepare(
     let mut scripts: BTreeMap<String, String> = BTreeMap::new();
     let mut materials = BTreeSet::new();
     let mut destructibles: u32 = 0;
+    let mut standing = Standing::default();
     for record in flattened.entities.values_mut() {
         record.components = record
             .resolve_components(registry, prefabs)
@@ -614,9 +628,13 @@ fn prepare(
             if name == DESTRUCTIBLE {
                 // Recipes cook in the game itself; a cooked structure file travels with the
                 // game as an asset, verified like every other.
-                if let Some((rel, bytes)) =
-                    check_destructible(&root, record.id.0, value, &record.components)?
-                {
+                if let Some((rel, bytes)) = check_destructible(
+                    &root,
+                    record.id.0,
+                    value,
+                    &record.components,
+                    &mut standing,
+                )? {
                     if verified
                         .insert(rel.clone(), sha256_hex(&bytes))
                         .is_some_and(|old| old != sha256_hex(&bytes))

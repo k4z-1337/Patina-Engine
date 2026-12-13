@@ -1327,18 +1327,23 @@ fn recipe_problem(id: u64, finding: &Value) -> Value {
 /// Every path's word on destructible #4: the destruction tool's finding, both hosts' problem,
 /// preflight's and the real export's refusal, and Play's log line, all from `finding`.
 fn judged_alike(root: &Path, want: &Value, problem: &Value, what: &str) {
+    judged_alike_on(root, 4, want, problem, what);
+}
+
+/// [`judged_alike`] for destructible `id`, the only one Play skips.
+fn judged_alike_on(root: &Path, id: u64, want: &Value, problem: &Value, what: &str) {
     let mut c = open(root, true);
-    assert_eq!(&tool_finding(&mut c, 4), want, "{what}");
+    assert_eq!(&tool_finding(&mut c, id), want, "{what}");
     assert_eq!(
         unusable(mcp_problems(&mut c)),
         std::slice::from_ref(problem),
         "{what}"
     );
-    assert_eq!(export_error(&mut c), Some(refusal(4, want)), "{what}");
+    assert_eq!(export_error(&mut c), Some(refusal(id, want)), "{what}");
     let real = super::file_caps::export_for_real(&mut c);
     assert_eq!(
         real,
-        Some(refusal(4, want)),
+        Some(refusal(id, want)),
         "{what}: the real export refuses alike"
     );
     let s = studio(root);
@@ -1349,7 +1354,7 @@ fn judged_alike(root: &Path, want: &Value, problem: &Value, what: &str) {
     );
     let f = want;
     let said = format!(
-        "Destructible 4 does not stand in Play: {} at {} (expected {}, got {}). {}",
+        "Destructible {id} does not stand in Play: {} at {} (expected {}, got {}). {}",
         str(&f["code"]),
         str(&f["path"]),
         str(&f["expected"]),
@@ -1547,4 +1552,279 @@ fn moving_a_destructible_back_in_range_clears_both_hosts() {
     assert_eq!(unusable(studio_problems(&s)).len(), 1);
     c.call("undo", json!({"expected_revision":"1"}), true);
     assert_eq!(unusable(mcp_problems(&mut c)).len(), 1);
+}
+
+/// The 2D solver's refusal of `body`, in its own words `got`: the body it names is no place in
+/// the source, so the path is the body.
+fn solver(body: &str, got: &str) -> Value {
+    json!({
+        "code": "destruction.solver_refused",
+        "path": body,
+        "expected": "a body the 2D solver accepts",
+        "got": got,
+        "hint": "Check the piece sizes and the world's pixels per metre.",
+    })
+}
+
+/// The dollhouse with its first structural piece's half extent `a` set to `half` metres.
+fn resized(a: usize, half: f64) -> String {
+    let mut v: Value = serde_json::from_str(HOUSE).unwrap();
+    v["pieces"][1]["shape"]["half_m"][a] = json!(half);
+    v.to_string()
+}
+
+fn cells(size_m: [f64; 3], cells: [u32; 3]) -> Value {
+    json!({"shape":"grid","size_m":size_m,"cells":cells})
+}
+
+/// A destructible whose piece the 2D solver would refuse does not stand, so Play skips it.
+/// Both hosts report it alike, the destruction tool reports the same finding, export refuses
+/// with it, and Play logs it, unchanged: a piece wider (300 m, 9,600 px) or thinner than the
+/// solver takes, from a cooked file or a recipe, and a recipe of more pieces than a world holds.
+#[test]
+fn a_piece_the_2d_solver_refuses_is_reported_alike() {
+    let wide = "invalid shape, offset or velocity for destruct-4-p1";
+    let cases = [
+        (
+            "300 m wide",
+            Some(resized(0, 300.0)),
+            None,
+            solver("destruct-4-p1", wide),
+        ),
+        (
+            "0.1 mm high",
+            Some(resized(1, 0.0001)),
+            None,
+            solver("destruct-4-p1", wide),
+        ),
+        (
+            "a 600 m cell",
+            None,
+            Some(cells([600.0, 2.0, 0.2], [1, 1, 1])),
+            solver("destruct-4-p1", wide),
+        ),
+        (
+            "4,160 cells",
+            None,
+            Some(cells([64.0, 65.0, 0.2], [64, 65, 1])),
+            solver(
+                "destruct-4-p4097",
+                "invalid or duplicate body destruct-4-p4097",
+            ),
+        ),
+    ];
+    for (what, file, recipe, want) in cases {
+        let (_p, root) = fixture(file.as_deref());
+        let problem = if let Some(r) = recipe {
+            set_destructible(&root, "4", both("", Some(r)));
+            recipe_problem(4, &want)
+        } else {
+            problem(4, WALL, &want)
+        };
+        judged_alike(&root, &want, &problem, what);
+    }
+}
+
+/// At the solver's limits a destructible stands as before: a 256 m half extent (8,192 px),
+/// a 1 mm one, and exactly 4,096 pieces.
+#[test]
+fn pieces_the_2d_solver_takes_stand_as_before() {
+    let cases = [
+        ("256 m wide", Some(resized(0, 256.0)), None),
+        ("1 mm high", Some(resized(1, 0.001)), None),
+        (
+            "4,096 cells",
+            None,
+            Some(cells([64.0, 64.0, 0.2], [64, 64, 1])),
+        ),
+    ];
+    for (what, file, recipe) in cases {
+        let (_p, root) = fixture(file.as_deref());
+        if let Some(r) = recipe {
+            set_destructible(&root, "4", both("", Some(r)));
+        }
+        let mut c = open(&root, true);
+        assert_eq!(
+            unusable(mcp_problems(&mut c)),
+            Vec::<Value>::new(),
+            "{what}"
+        );
+        assert_eq!(export_error(&mut c), None, "{what}");
+        drop(c);
+        assert_eq!(
+            unusable(studio_problems(&studio(&root))),
+            Vec::<Value>::new(),
+            "{what}"
+        );
+        assert_eq!(played(&root, 4), (true, Vec::new()), "{what}");
+    }
+}
+
+/// Every host stands destructibles one after another in scene ID order into a fresh world of
+/// at most 4,096 bodies. Two of 2,100 pieces each: #4 stands and #10, after it, does not.
+/// Both hosts report #10 alone, the destruction tool reports it for #10, export refuses with
+/// it, and Play logs it, naming the first body there is no room for.
+#[test]
+fn destructibles_share_one_world_in_scene_id_order() {
+    let (_p, root) = fixture(None);
+    let half = cells([60.0, 35.0, 0.2], [60, 35, 1]);
+    set_destructible(&root, "4", both("", Some(half.clone())));
+    set_destructible(&root, "10", both("", Some(half)));
+    let want = solver(
+        "destruct-10-p1997",
+        "invalid or duplicate body destruct-10-p1997",
+    );
+    judged_alike_on(&root, 10, &want, &recipe_problem(10, &want), "two of 2,100");
+    assert!(played(&root, 4).0, "#4 stands");
+    let mut c = open(&root, true);
+    let v = c.call(
+        "destruction",
+        json!({"operation":"validate","entity":"4"}),
+        true,
+    );
+    assert_eq!(v["ok"], true, "{v}");
+}
+
+/// Exactly 4,096 bodies across destructibles stand, export and are clean, a cover's pieces
+/// counting as any other's.
+#[test]
+fn exactly_a_worlds_bodies_across_destructibles_stand() {
+    let (_p, root) = fixture(None);
+    let mut cover = both("", Some(cells([60.0, 35.0, 0.2], [60, 35, 1])));
+    cover["preset"] = json!("cover");
+    set_destructible(&root, "4", cover);
+    set_destructible(
+        &root,
+        "10",
+        both("", Some(cells([49.9, 4.0, 0.2], [499, 4, 1]))),
+    );
+    let mut c = open(&root, true);
+    assert_eq!(unusable(mcp_problems(&mut c)), Vec::<Value>::new());
+    assert_eq!(export_error(&mut c), None);
+    drop(c);
+    assert_eq!(
+        unusable(studio_problems(&studio(&root))),
+        Vec::<Value>::new()
+    );
+    assert_eq!(played(&root, 4), (true, Vec::new()));
+    assert_eq!(played(&root, 10), (true, Vec::new()));
+}
+
+/// A destructible that does not stand, for any reason, adds no bodies, as Play stands none
+/// of it: #4 refused for its range, or for having more pieces than a world holds, and #10
+/// after it stands and is clean. Only #4 is reported, and only #4 is in Play's log.
+#[test]
+fn an_earlier_destructible_that_does_not_stand_takes_no_room() {
+    let half = cells([60.0, 35.0, 0.2], [60, 35, 1]);
+    let far = |root: &Path| place(root, "4", json!([1000000.0, 0.0]));
+    let over = |root: &Path| {
+        set_destructible(
+            root,
+            "4",
+            both("", Some(cells([64.0, 65.0, 0.2], [64, 65, 1]))),
+        );
+    };
+    for (what, refuse, code) in [
+        (
+            "out of range",
+            &far as &dyn Fn(&Path),
+            "destruction.out_of_range_2d",
+        ),
+        ("4,160 cells", &over, "destruction.solver_refused"),
+    ] {
+        let (_p, root) = fixture(None);
+        set_destructible(&root, "4", both("", Some(half.clone())));
+        set_destructible(&root, "10", both("", Some(half.clone())));
+        refuse(&root);
+        let mut c = open(&root, true);
+        let problems = unusable(mcp_problems(&mut c));
+        assert_eq!(problems.len(), 1, "{what}: {problems:?}");
+        assert_eq!(problems[0]["entity"], "4", "{what}");
+        assert_eq!(problems[0]["finding"]["code"], code, "{what}");
+        let v = c.call(
+            "destruction",
+            json!({"operation":"validate","entity":"10"}),
+            true,
+        );
+        assert_eq!(v["ok"], true, "{what}: {v}");
+        drop(c);
+        assert_eq!(
+            unusable(studio_problems(&studio(&root))),
+            problems,
+            "{what}"
+        );
+        let (stood, log) = played(&root, 10);
+        assert!(stood, "{what}: #10 stands");
+        assert_eq!(log.len(), 1, "{what}: {log:?}");
+        assert!(
+            log[0].starts_with("Destructible 4 does not stand"),
+            "{what}"
+        );
+    }
+}
+
+/// Shrinking or removing the earlier destructible makes room: both hosts clear, preflight
+/// accepts, and undo brings the refusal back.
+#[test]
+fn making_room_clears_both_hosts() {
+    let (_p, root) = fixture(None);
+    let half = cells([60.0, 35.0, 0.2], [60, 35, 1]);
+    set_destructible(&root, "4", both("", Some(half.clone())));
+    set_destructible(&root, "10", both("", Some(half)));
+    // A recipe's kept check watches no file, so it is trusted at once.
+    let mut c = open(&root, true);
+    let mut s = studio(&root);
+    for _ in 0..2 {
+        s.refresh_validation();
+        assert_eq!(unusable(studio_problems(&s)).len(), 1);
+        assert_eq!(unusable(mcp_problems(&mut c)).len(), 1);
+    }
+    let smaller = cells([60.0, 33.0, 0.2], [60, 33, 1]);
+    s.set_entity_property(
+        SceneEntityId(4),
+        DESTRUCTIBLE,
+        "recipe",
+        smaller.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(unusable(studio_problems(&s)), Vec::<Value>::new());
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Shrink it","dry_run":false,"edits":[{
+            "op":"component.set","entity":"4","component":DESTRUCTIBLE,
+            "field":"recipe","value":smaller}]}),
+        true,
+    );
+    assert_eq!(unusable(mcp_problems(&mut c)), Vec::<Value>::new());
+    let preflight = c.rpc(
+        "tools/call",
+        json!({"name":"scene_export","arguments":{"expected_revision":"1","target":"web","dry_run":true}}),
+    );
+    assert_eq!(
+        preflight["result"]["structuredContent"]["message"],
+        Value::Null,
+        "{preflight}"
+    );
+    s.undo().unwrap();
+    assert_eq!(unusable(studio_problems(&s)).len(), 1);
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    assert_eq!(unusable(mcp_problems(&mut c)).len(), 1);
+    drop(c);
+    // And with #4 no longer destructible, #10 stands alone.
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["4"]["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove(DESTRUCTIBLE);
+    });
+    let mut c = open(&root, true);
+    assert_eq!(unusable(mcp_problems(&mut c)), Vec::<Value>::new());
+    assert_eq!(export_error(&mut c), None);
+    drop(c);
+    assert_eq!(
+        unusable(studio_problems(&studio(&root))),
+        Vec::<Value>::new()
+    );
+    assert_eq!(played(&root, 10), (true, Vec::new()));
 }
