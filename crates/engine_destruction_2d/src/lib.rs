@@ -37,8 +37,9 @@ use engine_physics_rapier2d::{
 pub use save::{SectionSave, SideViewSave, VIEW_SAVE_VERSION};
 use std::collections::{BTreeMap, VecDeque};
 
-/// Largest pixel coordinate or size the bridge hands the solver.
-pub const MAX_PX: f64 = 1_000_000.0;
+/// Largest pixel coordinate or size the bridge hands the solver: the side view's limit
+/// ([`engine_destruction::model::MAX_SIDE_VIEW_PX`]).
+pub const MAX_PX: f64 = engine_destruction::model::MAX_SIDE_VIEW_PX;
 
 /// Kinetic energy, in joules, below which a falling section's touch deals no damage.
 pub const DEBRIS_MIN_J: f64 = 50.0;
@@ -195,13 +196,7 @@ fn issue(code: &'static str, path: String, expected: &str, got: String, hint: &s
 /// `v` as an `f32` pixel value, refused if it is not finite or beyond [`MAX_PX`].
 fn px(v: f64, path: impl FnOnce() -> String) -> Result<f32, Issue> {
     if !(v.is_finite() && v.abs() <= MAX_PX) {
-        return Err(issue(
-            "destruction.out_of_range_2d",
-            path(),
-            "within 1,000,000 px of the world origin",
-            v.to_string(),
-            "Move the structure nearer the origin, or use fewer pixels per metre.",
-        ));
+        return Err(Issue::out_of_range_2d(path(), v));
     }
     #[allow(
         clippy::cast_possible_truncation,
@@ -263,6 +258,11 @@ impl SideView2d {
                 },
             );
             view.state.insert(p.id, PieceState::Intact);
+        }
+        // Every piece fits where it is placed, judged as the scene check judges it.
+        let ppm = world.settings().pixels_per_metre;
+        if let Some(i) = def.out_of_range_2d(origin_px, ppm) {
+            return Err(i);
         }
         // Spawn only after every piece is known to fit, and undo a partial spawn.
         let ids: Vec<PieceId> = view.pieces.keys().copied().collect();

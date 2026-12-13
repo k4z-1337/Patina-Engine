@@ -313,6 +313,11 @@ pub use simulation::{BodyState, DynamicsWorld, Pair2d, RESTORE_ULPS, RayHit2d, S
 /// Bodies one world may hold, authored and engine-made together.
 pub const MAX_BODIES: u32 = 4096;
 
+/// Pixels per metre in a world with default settings: the world Studio's Play, MCP's
+/// `debug_session` and an exported game stand a scene in. Without the solver too, so checks
+/// before Play judge with the same scale.
+pub const DEFAULT_PIXELS_PER_METRE: f32 = 32.;
+
 #[cfg(feature = "solver")]
 mod plugin;
 #[cfg(feature = "solver")]

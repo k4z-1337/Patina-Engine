@@ -95,6 +95,11 @@ pub struct BondDef {
     pub material: u16,
 }
 
+/// Farthest from the world origin, in pixels, a 2D side view places anything: within `f32`
+/// precision for the solver. A policy limit.
+#[cfg(feature = "side-view-2d")]
+pub const MAX_SIDE_VIEW_PX: f64 = 1_000_000.0;
+
 /// A validation problem, structured for agents: stable code, path, expected, got, fix hint.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Issue {
@@ -136,6 +141,20 @@ impl Issue {
             "Recook the structure; recipes give every piece a shape.",
         )
     }
+
+    /// A value a 2D side view would place `got` pixels from the world origin, beyond
+    /// [`MAX_SIDE_VIEW_PX`], at `path` in the structure.
+    #[cfg(feature = "side-view-2d")]
+    #[must_use]
+    pub fn out_of_range_2d(path: impl Into<String>, got: f64) -> Self {
+        Self::new(
+            "destruction.out_of_range_2d",
+            path,
+            "within 1,000,000 px of the world origin",
+            got.to_string(),
+            "Move the structure nearer the origin, or use fewer pixels per metre.",
+        )
+    }
 }
 
 fn count(n: usize) -> u64 {
@@ -171,6 +190,51 @@ impl StructureDef {
                 "A side view stands structures cooked with y up.",
             )
         })
+    }
+
+    /// The first value a 2D side view would place beyond [`MAX_SIDE_VIEW_PX`] standing this
+    /// structure with its origin at `origin_px` in a world of `ppm` pixels per metre
+    /// ([`Issue::out_of_range_2d`]): for each structural piece with a box, in piece ID order,
+    /// its half width and height, then its centre (pixels run y down). A 2D-only judgement
+    /// that turns on where the structure is placed, built only with the `side-view-2d`
+    /// feature: it is no part of [`Self::check`] or [`Self::validate`], and a 3D view has its
+    /// own limits.
+    #[cfg(feature = "side-view-2d")]
+    #[must_use]
+    pub fn out_of_range_2d(&self, origin_px: [f32; 2], ppm: f32) -> Option<Issue> {
+        let ppm = f64::from(ppm);
+        let origin = origin_px.map(f64::from);
+        let mut boxes: Vec<_> = self
+            .pieces
+            .iter()
+            .filter(|p| p.role == Role::Structural)
+            .filter_map(|p| {
+                let Some(PieceShape::Box { half_m }) = &p.shape else {
+                    return None;
+                };
+                Some((p.id, p.centre_of_mass, *half_m))
+            })
+            .collect();
+        boxes.sort_by_key(|(id, _, _)| *id);
+        let beyond = |v: f64| !(v.is_finite() && v.abs() <= MAX_SIDE_VIEW_PX);
+        for (id, centre, half) in boxes {
+            for (a, v) in [(0, half[0] * ppm), (1, half[1] * ppm)] {
+                if beyond(v) {
+                    let path = format!("pieces[id={}].shape.half_m[{a}]", id.0);
+                    return Some(Issue::out_of_range_2d(path, v));
+                }
+            }
+            for (a, v) in [
+                (0, origin[0] + centre[0] * ppm),
+                (1, origin[1] - centre[1] * ppm),
+            ] {
+                if beyond(v) {
+                    let path = format!("pieces[id={}].centre_of_mass[{a}]", id.0);
+                    return Some(Issue::out_of_range_2d(path, v));
+                }
+            }
+        }
+        None
     }
 
     /// Problems with the data itself: limits, unknown references, non-finite or impossible

@@ -433,6 +433,44 @@ fn bad_structures_and_repeated_events_are_refused_without_side_effects() {
         .err()
         .unwrap();
     assert_eq!(far.code, "destruction.out_of_range_2d");
+    // The structure's own rule gives the view's refusal, word for word.
+    let ppm = world.settings().pixels_per_metre;
+    assert_eq!(dollhouse().out_of_range_2d([2.0e6, 0.0], ppm), Some(far));
+    // A column whose centre is exactly 1,000,000 px out stands; one f32 step further does not.
+    let column = CookSpec {
+        recipe: Recipe::Grid {
+            size_m: [1.0, 1.0, 1.0],
+            cells: [1, 1, 1],
+        },
+        material: MaterialPreset::Concrete,
+        origin: [0.0; 3],
+    }
+    .cook(StructureId(9))
+    .unwrap();
+    assert_eq!(column.out_of_range_2d([1.0e6, 0.0], ppm), None);
+    let past = column
+        .out_of_range_2d([1.0e6_f32.next_up(), 0.0], ppm)
+        .unwrap();
+    assert_eq!(
+        (
+            past.code,
+            past.path.as_str(),
+            past.expected.as_str(),
+            past.got.as_str(),
+            past.hint.as_str()
+        ),
+        (
+            "destruction.out_of_range_2d",
+            "pieces[id=1].centre_of_mass[0]",
+            "within 1,000,000 px of the world origin",
+            "1000000.0625",
+            "Move the structure nearer the origin, or use fewer pixels per metre."
+        )
+    );
+    let mut roomy = world_with_room();
+    assert!(SideView2d::build(&mut roomy, &column, [1.0e6, 0.0], budgets).is_ok());
+    let refused = SideView2d::build(&mut roomy, &column, [1.0e6_f32.next_up(), 0.0], budgets);
+    assert_eq!(refused.err(), Some(past));
     assert_eq!(
         world.ids().count(),
         1,
@@ -1148,4 +1186,9 @@ fn the_dollhouse_cut_against_the_gates() {
         &quiet,
         Some(("idle check", gates::IDLE_CHECK_MS)),
     );
+}
+
+/// A world with nothing in it, for standing structures far from the origin.
+fn world_with_room() -> DynamicsWorld {
+    DynamicsWorld::new(Settings::default()).unwrap()
 }

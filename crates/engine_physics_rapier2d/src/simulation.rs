@@ -15,7 +15,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            pixels_per_metre: 32.,
+            pixels_per_metre: super::DEFAULT_PIXELS_PER_METRE,
             gravity: [0., 320.],
             fixed_hz: 60,
         }
