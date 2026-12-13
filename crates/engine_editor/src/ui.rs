@@ -6432,47 +6432,60 @@ mod place_browser_tests {
         assert!(!pane(&window_labels(&mut studio)), "as a fresh open");
     }
 
-    /// Drives the Files panel headless, frame by frame, with pointer and key events and a clock,
-    /// and reads what it shows by accessible names. Only the Files panel is drawn (not Studio's
-    /// global shortcuts), and F2's row selection and tree focus are set as a click would set
-    /// them; menus, boxes, typing and Ctrl+Z go through egui's own input.
-    struct FilesPanel {
+    /// Draws one Studio panel into a window.
+    type DrawPanel = fn(&mut egui::Ui, &egui::Context, &mut StudioState, &StudioUiInteraction);
+
+    /// Drives one Studio panel headless, frame by frame, with pointer and key events and a
+    /// clock, and reads what it shows by accessible names. Only that panel is drawn (not
+    /// Studio's global shortcuts); menus, boxes, typing and Ctrl+Z go through egui's own input.
+    struct Window {
         ctx: egui::Context,
         ui_state: StudioUiInteraction,
+        draw: DrawPanel,
+        size: egui::Vec2,
         time: f64,
         nodes: Vec<(String, Option<String>, bool, egui::Rect)>,
     }
 
-    impl FilesPanel {
-        /// A fresh window: no egui memory, as a fresh session's.
-        fn new() -> Self {
+    impl Window {
+        /// A fresh window (no egui memory, as a fresh session's) drawing `draw`.
+        fn new(draw: DrawPanel, size: egui::Vec2) -> Self {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             Self {
                 ctx,
                 ui_state: StudioUiInteraction::new(),
+                draw,
+                size,
                 time: 0.0,
                 nodes: Vec::new(),
             }
+        }
+
+        /// A fresh window with the Files panel. F2's row selection and tree focus are set as a
+        /// click would set them.
+        fn files() -> Self {
+            Self::new(
+                |ui, ctx, studio, ui_state| {
+                    crate::files_ui::draw_files_panel_contents(ui, ctx, studio, ui_state);
+                },
+                egui::vec2(420.0, 900.0),
+            )
         }
 
         /// Draws one frame 0.1 s after the last with these events.
         fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
             self.time += 0.1;
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(420.0, 900.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
                 ..Default::default()
             };
             let ctx = self.ctx.clone();
             let ui_state = &self.ui_state;
-            let mut out = ctx.run_ui(input, |ui| {
-                crate::files_ui::draw_files_panel_contents(ui, &ctx, studio, ui_state);
-            });
+            let draw = self.draw;
+            let mut out = ctx.run_ui(input, |ui| draw(ui, &ctx, studio, ui_state));
             out.textures_delta.clear();
             self.nodes = out
                 .platform_output
@@ -6488,7 +6501,11 @@ mod place_browser_tests {
                             Some((
                                 node.label().unwrap_or_default().to_owned(),
                                 node.value().map(str::to_owned),
-                                node.role() == egui::accesskit::Role::TextInput,
+                                matches!(
+                                    node.role(),
+                                    egui::accesskit::Role::TextInput
+                                        | egui::accesskit::Role::MultilineTextInput
+                                ),
                                 egui::Rect::from_min_max(
                                     egui::pos2(b.x0 as f32, b.y0 as f32),
                                     egui::pos2(b.x1 as f32, b.y1 as f32),
@@ -6559,8 +6576,7 @@ mod place_browser_tests {
             self.click(studio, "Move to folder…");
         }
 
-        /// Clicks into the card's text box (its text input, not the text run inside), which
-        /// shows `text`.
+        /// Clicks into the text box (its text input, not the text run inside) that shows `text`.
         fn focus_box(&mut self, studio: &mut StudioState, text: &str) {
             let at = self
                 .rect_where("text box", |_, v, text_input| text_input && v == Some(text))
@@ -6614,7 +6630,7 @@ mod place_browser_tests {
 
     /// Opens a card on `rel` the way `opener` names: F2 on its selected row, or its row's
     /// right-click menu.
-    fn open_card(panel: &mut FilesPanel, studio: &mut StudioState, opener: &str, rel: &str) {
+    fn open_card(panel: &mut Window, studio: &mut StudioState, opener: &str, rel: &str) {
         let name = rel.rsplit('/').next().unwrap();
         match opener {
             "Rename (F2)" => panel.f2_on(studio, rel),
@@ -6632,7 +6648,7 @@ mod place_browser_tests {
 
     /// Opens a card on `rel`, clicks into its box and presses Ctrl+Z: the card's text after.
     fn undone_in_new_card(
-        panel: &mut FilesPanel,
+        panel: &mut Window,
         studio: &mut StudioState,
         opener: &str,
         rel: &str,
@@ -6646,7 +6662,7 @@ mod place_browser_tests {
 
     /// Types `typed` into the open card's box and lets it settle (egui saves an undo point once
     /// a change has stood for a second).
-    fn type_and_settle(panel: &mut FilesPanel, studio: &mut StudioState, typed: &str) {
+    fn type_and_settle(panel: &mut Window, studio: &mut StudioState, typed: &str) {
         let before = card_text(studio).unwrap();
         panel.focus_box(studio, &before);
         panel.type_text(studio, typed);
@@ -6692,7 +6708,7 @@ mod place_browser_tests {
                 // A fresh session's card.
                 let mut fresh = StudioState::new_with_sample();
                 open_later(&mut fresh);
-                let mut panel = FilesPanel::new();
+                let mut panel = Window::files();
                 panel.frame(&mut fresh, Vec::new());
                 let fresh_card = undone_in_new_card(&mut panel, &mut fresh, opener, later);
                 let expected = if opener.starts_with("Move") {
@@ -6704,7 +6720,7 @@ mod place_browser_tests {
 
                 let mut studio = StudioState::new_with_sample();
                 studio.open_project_directory(a.path()).unwrap();
-                let mut panel = FilesPanel::new();
+                let mut panel = Window::files();
                 panel.frame(&mut studio, Vec::new());
                 open_card(&mut panel, &mut studio, opener, GUIDE);
                 type_and_settle(&mut panel, &mut studio, "_typed");
@@ -6737,7 +6753,7 @@ mod place_browser_tests {
         let b = two_scripts();
         let mut studio = StudioState::new_with_sample();
         studio.open_project_directory(a.path()).unwrap();
-        let mut panel = FilesPanel::new();
+        let mut panel = Window::files();
         panel.frame(&mut studio, Vec::new());
         let bytes = |root: &std::path::Path| {
             let mut out = Vec::new();
@@ -6770,7 +6786,7 @@ mod place_browser_tests {
 
         // Each part below starts in a fresh window, so earlier parts' typing cannot reach it.
         // Undo and redo within one card, of either kind.
-        let mut panel = FilesPanel::new();
+        let mut panel = Window::files();
         panel.frame(&mut studio, Vec::new());
         for (opener, initial) in [
             ("Rename (F2)", "a_only.pscript"),
@@ -6800,7 +6816,7 @@ mod place_browser_tests {
 
         // A card open across a refused open, a failed open and reopening the current project
         // keeps its text and its own history.
-        let mut panel = FilesPanel::new();
+        let mut panel = Window::files();
         panel.frame(&mut studio, Vec::new());
         open_card(&mut panel, &mut studio, "Rename (F2)", GUIDE);
         type_and_settle(&mut panel, &mut studio, "_k");
@@ -6845,7 +6861,7 @@ mod place_browser_tests {
         panel.click(&mut studio, "Cancel");
 
         // A confirm renames the file, as before.
-        let mut panel = FilesPanel::new();
+        let mut panel = Window::files();
         panel.frame(&mut studio, Vec::new());
         open_card(&mut panel, &mut studio, "Rename (F2)", A_ONLY);
         panel.focus_box(&mut studio, "a_only.pscript");
@@ -6858,5 +6874,317 @@ mod place_browser_tests {
             "renamed"
         );
         assert!(!a.path().join(A_ONLY).exists(), "renamed");
+    }
+
+    /// Draws the full Script Workspace.
+    fn full_script_panel(
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        studio: &mut StudioState,
+        ui_state: &StudioUiInteraction,
+    ) {
+        crate::script_ui::draw_script_workspace(
+            ui,
+            ctx,
+            studio,
+            ui_state,
+            egui::TextureId::default(),
+            false,
+        );
+    }
+
+    /// Draws the split pane beside the map.
+    fn split_script_panel(
+        ui: &mut egui::Ui,
+        _: &egui::Context,
+        studio: &mut StudioState,
+        ui_state: &StudioUiInteraction,
+    ) {
+        crate::files_ui::draw_side_by_side_script_pane(ui, studio, ui_state);
+    }
+
+    fn script_panel(split: bool) -> DrawPanel {
+        if split {
+            split_script_panel
+        } else {
+            full_script_panel
+        }
+    }
+
+    /// A fresh window with the split pane (`split`) or the full Script Workspace.
+    fn script_window(split: bool) -> Window {
+        Window::new(script_panel(split), egui::vec2(1400.0, 900.0))
+    }
+
+    /// The script the active document holds: its path, its text and whether it is unsaved.
+    fn shown(studio: &StudioState) -> (String, String, bool) {
+        let d = studio.scripts.active_doc().unwrap();
+        (d.asset_path.clone(), d.source.clone(), d.is_dirty())
+    }
+
+    /// Opens `rel` as Files' "Open beside Map" does (`split`) or as opening its row does (Enter or
+    /// a double-click), in the Text view (set as its toggle sets it).
+    fn show_script(w: &mut Window, studio: &mut StudioState, split: bool, rel: &str) {
+        if split {
+            studio.open_project_file_beside_map(rel);
+        } else {
+            studio.open_project_file(rel);
+        }
+        studio.scripts.view_mode = crate::script_workspace::ScriptViewMode::Text;
+        w.frame(studio, Vec::new());
+        assert_eq!(shown(studio).0, rel, "shown");
+    }
+
+    /// Clicks into the shown script's text box and presses Ctrl+Z twice (the click moves the
+    /// box's cursor, which egui records as a step of its own): the script after.
+    fn undone_in_box(w: &mut Window, studio: &mut StudioState) -> (String, String, bool) {
+        let text = shown(studio).1;
+        w.focus_box(studio, &text);
+        for _ in 0..2 {
+            w.key(studio, egui::Key::Z, egui::Modifiers::COMMAND);
+        }
+        shown(studio)
+    }
+
+    /// Types into the shown script's text box, which has focus, and lets it settle.
+    fn type_into_box(w: &mut Window, studio: &mut StudioState, typed: &str) {
+        let before = shown(studio).1;
+        w.type_text(studio, typed);
+        w.wait(studio, 15);
+        let after = shown(studio);
+        assert!(
+            after.1.contains(typed) && after.1 != before && after.2,
+            "typed"
+        );
+    }
+
+    /// Two projects whose `guide.pscript`s differ (the second's starts with a comment), each
+    /// with an `a_only.pscript` that differs from its guide.
+    fn projects_a_and_b() -> (tempfile::TempDir, tempfile::TempDir) {
+        let prefix = |path: std::path::PathBuf, line: &str| {
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{line}\n{text}")).unwrap();
+        };
+        let a = two_scripts();
+        let b = two_scripts();
+        prefix(b.path().join(GUIDE), "# project b");
+        prefix(a.path().join(A_ONLY), "# a only");
+        prefix(b.path().join(A_ONLY), "# a only");
+        (a, b)
+    }
+
+    /// A script shown in either script text box after another undoes as a fresh session's does:
+    /// Ctrl+Z in it brings back no other script's text. Each box (the full Script Workspace's
+    /// and the split pane's beside the map) used to keep one egui state, undo history included,
+    /// so after text was typed into one script, Ctrl+Z in the box showing a later one put text
+    /// from before into it as an unsaved draft: for another script of the project, the
+    /// same-named script of another project opened after the first was saved, a script of
+    /// another project after opening a scene of it with the first discarded, and the same
+    /// script after its project was saved, left for another and opened again (its text from
+    /// before the save). Now a box starts afresh when the copy of the script it shows changes.
+    #[test]
+    fn a_script_shown_after_another_undoes_as_a_fresh_session_does() {
+        for split in [false, true] {
+            for between in [
+                "another script of the project",
+                "another project opened",
+                "a scene of another project opened",
+                "the project opened again after another",
+            ] {
+                let case = format!("split {split}, {between}");
+                let (a, b) = projects_a_and_b();
+                let scene_b = b.path().join("scenes/meadowbrook.scene.json");
+                let later = if between.starts_with("another script") {
+                    A_ONLY
+                } else {
+                    GUIDE
+                };
+
+                let mut studio = StudioState::new_with_sample();
+                studio.open_project_directory(a.path()).unwrap();
+                let mut w = script_window(split);
+                show_script(&mut w, &mut studio, split, GUIDE);
+                let text = shown(&studio).1;
+                w.focus_box(&mut studio, &text);
+                type_into_box(&mut w, &mut studio, "XYZ");
+                match between {
+                    "another script of the project" => {}
+                    "a scene of another project opened" => {
+                        studio
+                            .request_open_scene(scene_b.display().to_string())
+                            .unwrap();
+                        studio.confirm_discard_and_continue().unwrap();
+                    }
+                    _ => {
+                        studio.execute_command_action(crate::state::CommandAction::SaveAll);
+                        studio.open_project_directory(b.path()).unwrap();
+                        if between.starts_with("the project opened again") {
+                            // No script of the other project is shown before coming back.
+                            w.frame(&mut studio, Vec::new());
+                            studio.open_project_directory(a.path()).unwrap();
+                        }
+                    }
+                }
+                w.frame(&mut studio, Vec::new());
+
+                // A fresh session showing the later script (its files as they are now).
+                let mut fresh = StudioState::new_with_sample();
+                match between {
+                    "another project opened" => fresh.open_project_directory(b.path()),
+                    "a scene of another project opened" => fresh.open_scene_from(&scene_b),
+                    _ => fresh.open_project_directory(a.path()),
+                }
+                .unwrap();
+                let mut fresh_window = script_window(split);
+                show_script(&mut fresh_window, &mut fresh, split, later);
+                let own = shown(&fresh);
+                let fresh_undo = undone_in_box(&mut fresh_window, &mut fresh);
+                assert_eq!(fresh_undo, own, "{case}: fresh, unchanged");
+
+                show_script(&mut w, &mut studio, split, later);
+                assert_eq!(shown(&studio), own, "{case}: shown as fresh");
+                assert_eq!(
+                    undone_in_box(&mut w, &mut studio),
+                    fresh_undo,
+                    "{case}: undo as fresh"
+                );
+            }
+        }
+    }
+
+    /// A script text box keeps its own undo and redo and the neighbours keep their results:
+    /// across an open refused for unsaved edits, reopening the current project, an open that
+    /// fails to load a map, saving, and renaming the script, the box's Ctrl+Z and Ctrl+Shift+Z
+    /// still undo and redo its own typing, with the draft unsaved or not as before.
+    #[test]
+    fn a_script_text_box_keeps_its_own_undo_and_its_results() {
+        for split in [false, true] {
+            let (a, b) = projects_a_and_b();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(a.path()).unwrap();
+            let mut w = script_window(split);
+            show_script(&mut w, &mut studio, split, GUIDE);
+            let original = shown(&studio).1;
+            w.focus_box(&mut studio, &original);
+            type_into_box(&mut w, &mut studio, "XYZ");
+            let typed = shown(&studio).1;
+            let undo = |w: &mut Window, s: &mut StudioState| {
+                w.key(s, egui::Key::Z, egui::Modifiers::COMMAND);
+                shown(s)
+            };
+            let redo = |w: &mut Window, s: &mut StudioState| {
+                w.key(
+                    s,
+                    egui::Key::Z,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                );
+                shown(s)
+            };
+            let at = |text: &String, dirty| (GUIDE.to_owned(), text.clone(), dirty);
+
+            assert_eq!(
+                undo(&mut w, &mut studio),
+                at(&original, false),
+                "{split}: undo"
+            );
+            assert_eq!(redo(&mut w, &mut studio), at(&typed, true), "{split}: redo");
+
+            let refused = studio
+                .open_project_directory(b.path())
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("Save or discard"), "{split}: {refused}");
+            studio.open_project_directory(a.path()).unwrap();
+            // Reopening shows the map, where Studio draws no full workspace (and the click on
+            // Open takes focus from either box). Clicking back into the box moves its cursor,
+            // which egui records too, so undoing the typing takes a second Ctrl+Z.
+            w.draw = |_, _, _, _| {};
+            w.frame(&mut studio, Vec::new());
+            w.draw = script_panel(split);
+            show_script(&mut w, &mut studio, split, GUIDE);
+            w.focus_box(&mut studio, &typed);
+            undo(&mut w, &mut studio);
+            assert_eq!(
+                undo(&mut w, &mut studio),
+                at(&original, false),
+                "{split}: after a refused open and reopening"
+            );
+
+            let empty = tempfile::tempdir().unwrap();
+            let failed = studio
+                .open_project_directory(empty.path())
+                .unwrap_err()
+                .to_string();
+            assert!(!failed.contains("Save or discard"), "{split}: {failed}");
+            w.frame(&mut studio, Vec::new());
+            assert_eq!(
+                redo(&mut w, &mut studio),
+                at(&typed, true),
+                "{split}: after a failed open"
+            );
+
+            studio.execute_command_action(crate::state::CommandAction::SaveAll);
+            assert_eq!(shown(&studio), at(&typed, false), "{split}: saved");
+            assert_eq!(
+                std::fs::read_to_string(a.path().join(GUIDE)).unwrap(),
+                typed
+            );
+            assert_eq!(
+                undo(&mut w, &mut studio),
+                at(&original, true),
+                "{split}: undo after saving"
+            );
+            assert_eq!(
+                redo(&mut w, &mut studio),
+                at(&typed, false),
+                "{split}: redo"
+            );
+
+            let renamed = studio
+                .rename_project_file(GUIDE, "renamed.pscript")
+                .unwrap();
+            assert_eq!(renamed, "behaviors/renamed.pscript");
+            w.frame(&mut studio, Vec::new());
+            assert_eq!(
+                undo(&mut w, &mut studio),
+                (renamed, original.clone(), true),
+                "{split}: undo after renaming"
+            );
+        }
+    }
+
+    /// Each script text box starts afresh by what it showed itself: after text was typed into one
+    /// box's script and the other box showed another script, the first box showing that other
+    /// script undoes as a fresh session's does (one window draws each box in turn, sharing one
+    /// egui memory, as Studio's does).
+    #[test]
+    fn each_script_text_box_starts_afresh_by_what_it_showed() {
+        for first in [false, true] {
+            let (a, _b) = projects_a_and_b();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(a.path()).unwrap();
+            let mut w = script_window(first);
+            show_script(&mut w, &mut studio, first, GUIDE);
+            let text = shown(&studio).1;
+            w.focus_box(&mut studio, &text);
+            type_into_box(&mut w, &mut studio, "XYZ");
+
+            // Going to the full workspace is the split pane's "Full view" (split off).
+            let go = |w: &mut Window, studio: &mut StudioState, split: bool| {
+                w.draw = script_panel(split);
+                if !split {
+                    studio.files.split_script_beside_map = false;
+                }
+                show_script(w, studio, split, A_ONLY);
+            };
+            go(&mut w, &mut studio, !first);
+            go(&mut w, &mut studio, first);
+            let own = shown(&studio);
+            assert_eq!(
+                undone_in_box(&mut w, &mut studio),
+                own,
+                "first {first}: unchanged"
+            );
+        }
     }
 }

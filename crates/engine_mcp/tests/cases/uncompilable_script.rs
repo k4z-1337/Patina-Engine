@@ -2654,6 +2654,50 @@ fn after_open(s: &mut StudioState, root: &Path) -> Result<String, String> {
     ))
 }
 
+/// MCP has no script text box, so there is no box undo history on its side: a script reaches it
+/// as a project file and in validation's problems, and an MCP session opens one project. For a
+/// project Studio opened after another whose script was typed into and saved, Studio's
+/// problems equal a fresh Studio's, MCP's problems for that project equal them too, and the
+/// project's script file is its own.
+#[test]
+fn a_project_opened_after_typing_in_another_reports_as_a_fresh_one_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let qa = meadowbrook_copy();
+    let a = qa.path().canonicalize().unwrap();
+    let qb = meadowbrook_copy();
+    let b = qb.path().canonicalize().unwrap();
+    let own_b = format!(
+        "# project b\n{}",
+        std::fs::read_to_string(b.join(GUIDE)).unwrap()
+    );
+    std::fs::write(b.join(GUIDE), &own_b).unwrap();
+    let mut fresh = StudioState::new_with_sample();
+    fresh.open_project_directory(&b).unwrap();
+
+    let mut s = StudioState::new_with_sample();
+    s.open_project_directory(&a).unwrap();
+    s.open_project_file(GUIDE);
+    let typed = format!("{}XYZ", s.scripts.active_doc().unwrap().source);
+    s.update_active_script_source(typed.clone());
+    s.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert!(!s.has_any_unsaved_changes(), "saved");
+    assert_eq!(std::fs::read_to_string(a.join(GUIDE)).unwrap(), typed);
+    s.open_project_directory(&b).unwrap();
+    assert_eq!(
+        studio_problems(&s),
+        studio_problems(&fresh),
+        "Studio as fresh"
+    );
+
+    let mut c = open(&b, false);
+    assert_eq!(
+        mcp_problems(&mut c),
+        studio_problems(&fresh),
+        "MCP as fresh"
+    );
+    assert_eq!(std::fs::read_to_string(b.join(GUIDE)).unwrap(), own_b);
+}
+
 /// Opening a sample-assets project after another project leaves Files exactly as a fresh
 /// session opening it does. After a sample-assets project, Studio used to keep the previous
 /// project's prefab, sprite and sound entries (only maps and scripts were dropped), listed as

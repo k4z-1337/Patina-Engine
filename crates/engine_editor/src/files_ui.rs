@@ -1227,8 +1227,10 @@ pub fn draw_side_by_side_script_pane(
                         let mut buf = doc_snap.source.clone();
                         let pending_reveal = studio.scripts.reveal_span_in_text.take();
                         ScrollArea::vertical().show(ui, |ui| {
+                            let box_id = crate::script_ui::split_script_text_box_id();
+                            crate::script_ui::start_script_box_for(ui.ctx(), box_id, &doc_snap);
                             let mut te_out = TextEdit::multiline(&mut buf)
-                                .id(Id::unique("patina_split_pscript_text_editor"))
+                                .id(box_id)
                                 .font(egui::FontId::monospace(13.5))
                                 .code_editor()
                                 .desired_rows(20)

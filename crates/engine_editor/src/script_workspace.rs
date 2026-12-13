@@ -6,6 +6,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 #[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine_scene::{
     ComponentRegistry, EditorCommand, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
@@ -272,6 +273,11 @@ impl EditorCommand for SetEntityBehaviorCommand {
     }
 }
 
+/// Hands out [`ScriptDocument::copy_id`]s, one per document created or loaded in this session.
+/// In memory only: never saved, sent, hashed or simulated. Wrapping after 2^64 documents would
+/// only reuse an id, which is compared for equality alone.
+static NEXT_COPY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Authoring buffer, revision counters, undo history, and live AST/Cards/IR cache for one `.pscript` asset.
 #[derive(Debug, Clone)]
 pub struct ScriptDocument {
@@ -295,6 +301,9 @@ pub struct ScriptDocument {
     pub cards: Vec<EventCardGroup>,
     /// True when `source` has parse errors so `cards` reflects the last parsable AST snapshot.
     pub cards_stale: bool,
+    /// Which copy of the script this is, unique among the documents created or loaded in this
+    /// session (a clone keeps it). In memory only.
+    copy_id: u64,
 }
 
 impl ScriptDocument {
@@ -327,7 +336,15 @@ impl ScriptDocument {
             compile,
             cards,
             cards_stale,
+            copy_id: NEXT_COPY_ID.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// Which copy of the script this is: a script text box starts afresh when the copy it shows
+    /// changes (another script, or a script of another project or loaded again), so its undo
+    /// never brings back another copy's text. Edits keep the copy.
+    pub fn copy_id(&self) -> u64 {
+        self.copy_id
     }
 
     /// True when the current draft differs from the last saved version.

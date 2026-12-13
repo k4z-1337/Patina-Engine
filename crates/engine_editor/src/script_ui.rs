@@ -18,7 +18,7 @@ use engine_script::{
 use serde_json::{Value, json};
 
 use crate::script_workspace::{
-    BehaviorTemplateKind, ScriptLeftTab, ScriptViewMode, WorkspaceSurface,
+    BehaviorTemplateKind, ScriptDocument, ScriptLeftTab, ScriptViewMode, WorkspaceSurface,
 };
 use crate::state::{StudioState, UiMode, extract_xy};
 use crate::theme::{paint_focus_ring, palette_for};
@@ -677,6 +677,31 @@ fn help_return_focus_id() -> Id {
 
 pub(crate) fn help_search_input_id() -> Id {
     Id::unique("patina_script_help_search_input")
+}
+
+/// The full Script Workspace's text box.
+fn script_text_box_id() -> Id {
+    Id::unique("patina_pscript_text_editor")
+}
+
+/// The split pane's text box.
+pub(crate) fn split_script_text_box_id() -> Id {
+    Id::unique("patina_split_pscript_text_editor")
+}
+
+/// Starts the script text box `box_id` as a fresh session's when it is about to show another
+/// copy of a script than it last showed: another script, or one of another project or loaded
+/// again. egui keeps one state per box, undo history included, so without this Ctrl+Z in the box
+/// could put text from the script shown before into this one, as an unsaved draft. While it
+/// shows the same copy, its edits keep their undo and redo.
+pub(crate) fn start_script_box_for(ctx: &egui::Context, box_id: Id, doc: &ScriptDocument) {
+    let shown = box_id.with("patina_shown_script_copy");
+    ctx.data_mut(|d| {
+        if d.get_temp::<u64>(shown) != Some(doc.copy_id()) {
+            d.remove::<egui::text_edit::TextEditState>(box_id);
+            d.insert_temp(shown, doc.copy_id());
+        }
+    });
 }
 
 fn remember_editor_focus(response: &egui::Response) {
@@ -2504,8 +2529,9 @@ fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState)
 
                         let mut edit_buf = doc_snap.source.clone();
                         let pending_reveal = studio.scripts.reveal_span_in_text.take();
+                        start_script_box_for(ui.ctx(), script_text_box_id(), &doc_snap);
                         let mut te_out = TextEdit::multiline(&mut edit_buf)
-                            .id(Id::unique("patina_pscript_text_editor"))
+                            .id(script_text_box_id())
                             .font(FontId::new(font_px, FontFamily::Monospace))
                             .code_editor()
                             .margin(Margin::ZERO)
