@@ -626,10 +626,24 @@ pub(crate) fn plan_device_request(
     probe: &AdapterProbe,
     policy: &NegotiationPolicy,
 ) -> DeviceRequestPlan {
-    let webgl2_limits = clamp_limits_to_available(
-        &wgpu::Limits::downlevel_webgl2_defaults().using_resolution(probe.limits.clone()),
-        &probe.limits,
-    );
+    let mut base_webgl2 =
+        wgpu::Limits::downlevel_webgl2_defaults().using_resolution(probe.limits.clone());
+    if policy.max_requested_texture_dim_2d > 0 {
+        base_webgl2.max_texture_dimension_2d = base_webgl2
+            .max_texture_dimension_2d
+            .min(policy.max_requested_texture_dim_2d);
+    }
+    if policy.max_requested_buffer_bytes > 0 {
+        base_webgl2.max_buffer_size = base_webgl2
+            .max_buffer_size
+            .min(policy.max_requested_buffer_bytes);
+    }
+    if policy.max_requested_uniform_binding_bytes > 0 {
+        base_webgl2.max_uniform_buffer_binding_size = base_webgl2
+            .max_uniform_buffer_binding_size
+            .min(policy.max_requested_uniform_binding_bytes);
+    }
+    let webgl2_limits = clamp_limits_to_available(&base_webgl2, &probe.limits);
 
     let adapter_supports_compute_core = probe.backend != BackendKind::Gl
         && probe
@@ -757,7 +771,7 @@ pub(crate) fn freeze_capabilities(
         && granted_features.contains(native_binding_array_req)
         && granted_limits.max_binding_array_elements_per_shader_stage > 0;
 
-    let has_hdr_render_targets = probe.rgba16f_renderable_filterable;
+    let has_hdr_render_targets = !policy.force_tier0_compat && probe.rgba16f_renderable_filterable;
 
     let tier = if !has_compute || !has_storage_buffers {
         GpuTier::Tier0WebGl2Compat
@@ -849,7 +863,11 @@ pub(crate) fn freeze_capabilities(
             0
         },
         max_msaa_samples_rgba8: if probe.rgba8_msaa_4x { 4 } else { 1 },
-        max_msaa_samples_hdr: if probe.rgba16f_msaa_4x { 4 } else { 1 },
+        max_msaa_samples_hdr: if !policy.force_tier0_compat && probe.rgba16f_msaa_4x {
+            4
+        } else {
+            1
+        },
         min_uniform_buffer_offset_alignment: granted_limits
             .min_uniform_buffer_offset_alignment
             .max(16),

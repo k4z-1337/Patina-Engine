@@ -261,17 +261,28 @@ impl ColorLut3d {
 
         for (line_idx, raw_line) in text.lines().enumerate() {
             let line_no = u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX);
-            let stripped = raw_line.split('#').next().unwrap_or("").trim();
-            if stripped.is_empty() {
+            let raw_trimmed = raw_line.trim();
+            if raw_trimmed.is_empty() || raw_trimmed.starts_with('#') {
                 continue;
             }
-            if let Some(rest) = stripped.strip_prefix("TITLE")
-                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            if let Some(rest_raw) = raw_trimmed.strip_prefix("TITLE")
+                && (rest_raw.is_empty() || rest_raw.starts_with(char::is_whitespace))
             {
-                let trimmed = rest.trim().trim_matches('"').trim();
-                if !trimmed.is_empty() {
-                    title = trimmed.to_owned();
+                let rest = rest_raw.trim_start();
+                let extracted = if let Some(after_open) = rest.strip_prefix('"') {
+                    after_open
+                        .find('"')
+                        .map_or_else(|| after_open.trim(), |end_q| after_open[..end_q].trim())
+                } else {
+                    rest.split('#').next().unwrap_or("").trim()
+                };
+                if !extracted.is_empty() {
+                    title = extracted.to_owned();
                 }
+                continue;
+            }
+            let stripped = raw_trimmed.split('#').next().unwrap_or("").trim();
+            if stripped.is_empty() {
                 continue;
             }
             if stripped.starts_with("LUT_1D_SIZE") {

@@ -2803,3 +2803,262 @@ fn repro_s32_bug2_skinned_mesh2d_mesh2d_custom_blend_ribbon_uv_and_rig2d_nan_san
         "Rig2d::evaluate_world_bones must sanitize non-finite root/local poses: {world_bones:?}"
     );
 }
+
+#[test]
+fn repro_s33_bug3_spline2d_geometry_digest_beyond_7812px_and_terrain_non_finite_style() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{Layer2d, Spline2d, SplineTerrainStyle2d, emit_spline_terrain_sprites};
+
+    let sp_short = Spline2d::open(vec![[10_000.0, 10_000.0], [20_000.0, 10_000.0]]);
+    let sp_long = Spline2d::open(vec![[10_000.0, 10_000.0], [80_000.0, 10_000.0]]);
+    assert_ne!(
+        sp_short.geometry_digest_u64(4),
+        sp_long.geometry_digest_u64(4),
+        "Spline2d::geometry_digest_u64 must not clamp coordinates/arc-lengths at +-7,812.5 px"
+    );
+
+    let samples = Spline2d::open(vec![[0.0, 20.0], [32.0, 24.0]]).sample_polyline(4);
+    let bad_style = SplineTerrainStyle2d {
+        fill_texture: TextureSlotHandle::invalid(),
+        cap_texture: TextureSlotHandle::invalid(),
+        fill_column_width_px: f32::INFINITY,
+        fill_bottom_y_px: f32::INFINITY,
+        cap_thickness_px: 4.0,
+        fill_tint: [f32::NAN; 4],
+        cap_tint: [1.0; 4],
+        layer: Layer2d::GROUND,
+        sort_y: f32::NAN,
+    };
+    let mut out = Vec::new();
+    emit_spline_terrain_sprites(&samples, &bad_style, 100, &mut out);
+    assert!(
+        out.iter().all(|s| {
+            s.pos_px.iter().all(|v| v.is_finite())
+                && s.size_px.iter().all(|v| v.is_finite())
+                && s.tint.iter().all(|v| v.is_finite())
+                && s.sort_y.is_finite()
+        }),
+        "emit_spline_terrain_sprites must sanitize non-finite style fields: {out:?}"
+    );
+}
+
+#[test]
+fn repro_s33_bug4_aseprite_hsl_blend_modes_round_instead_of_truncating_neutral_greys() {
+    use engine_gpu_2d::{
+        AseBlendMode, AseCel2d, AseColorDepth, AseFrame2d, AseLayer2d, AsepriteDoc2d,
+        encode_aseprite, parse_aseprite,
+    };
+
+    for (mode, back_px, front_px) in [
+        (AseBlendMode::Hue, [5, 5, 5, 255], [255, 0, 0, 255]),
+        (AseBlendMode::Color, [5, 5, 5, 255], [0, 0, 0, 255]),
+        (AseBlendMode::Luminosity, [0, 0, 0, 255], [5, 5, 5, 255]),
+    ] {
+        let doc = AsepriteDoc2d {
+            width: 1,
+            height: 1,
+            color_depth: AseColorDepth::Rgba32,
+            transparent_index: 0,
+            palette: Vec::new(),
+            layers: vec![
+                AseLayer2d {
+                    index: 0,
+                    name: "bg".to_owned(),
+                    visible: true,
+                    is_group: false,
+                    blend_mode: AseBlendMode::Normal,
+                    opacity: 255,
+                },
+                AseLayer2d {
+                    index: 1,
+                    name: "fg".to_owned(),
+                    visible: true,
+                    is_group: false,
+                    blend_mode: mode,
+                    opacity: 255,
+                },
+            ],
+            frames: vec![AseFrame2d {
+                duration_ms: 100,
+                cels: vec![
+                    AseCel2d {
+                        layer_index: 0,
+                        x: 0,
+                        y: 0,
+                        opacity: 255,
+                        z_index: 0,
+                        width: 1,
+                        height: 1,
+                        rgba8: back_px.to_vec(),
+                    },
+                    AseCel2d {
+                        layer_index: 1,
+                        x: 0,
+                        y: 0,
+                        opacity: 255,
+                        z_index: 0,
+                        width: 1,
+                        height: 1,
+                        rgba8: front_px.to_vec(),
+                    },
+                ],
+            }],
+            tags: Vec::new(),
+            slices: Vec::new(),
+        };
+        let reparsed = parse_aseprite(&encode_aseprite(&doc, false)).unwrap();
+        let comp = reparsed.composite_frame(0).unwrap();
+        assert_eq!(
+            comp,
+            vec![5, 5, 5, 255],
+            "W3C HSL mode {mode:?} on {front_px:?} over {back_px:?} must round to [5, 5, 5, 255] instead of truncating to {comp:?}"
+        );
+    }
+}
+
+#[test]
+fn repro_s33_bug5_fog_of_war_rejects_non_finite_reveal_and_visibility_dedups_pi_wraparound() {
+    use engine_gpu_2d::ShadowSegment2d;
+    use engine_gpu_2d::visibility2d::{FogOfWarGrid2d, compute_visibility_polygon_2d};
+
+    let mut fow = FogOfWarGrid2d::new(16, 16, [0.0, 0.0], 8.0);
+    fow.reveal_circle([16.0, 16.0], f32::INFINITY);
+    fow.reveal_circle([f32::NAN, 16.0], 24.0);
+    assert!(
+        !fow.is_explored_world([4.0, 4.0]) && !fow.is_explored_world([100.0, 100.0]),
+        "FogOfWarGrid2d::reveal_circle must ignore non-finite radius/center instead of wiping all cells explored"
+    );
+
+    let poly = compute_visibility_polygon_2d(
+        [0.0, 0.0],
+        100.0,
+        &[ShadowSegment2d::new([-20.0, 0.0], [-20.0, 10.0])],
+        None,
+        0.0,
+    );
+    let first = poly.perimeter_world.first().copied().unwrap();
+    let last = poly.perimeter_world.last().copied().unwrap();
+    let dist_sq = (first[0] - last[0]).powi(2) + (first[1] - last[1]).powi(2);
+    assert!(
+        dist_sq > 1e-6,
+        "closed visibility ring must deduplicate -PI/+PI wraparound seam vertex instead of emitting duplicate {first:?} and {last:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D hardening tests"
+)]
+fn repro_s33_bug6_destruction2d_drop_all_leak_free_and_fx2d_canonical_nan_and_fifo_budget() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{
+        Art, CosmeticFxBudget2d, CosmeticFxPool2d, DamageKind2d, DestructionArtCache2d,
+        FxEventContext2d, FxJournalEvent2d, Renderer2d, Renderer2dConfig,
+    };
+
+    // 1. Canonical NaN payload hashing on `FxJournalEvent2d::seed_u64`.
+    let ev_nan_a = FxJournalEvent2d::Damage {
+        tick: 1,
+        structure: 9,
+        piece: 2,
+        kind: DamageKind2d::Impact,
+        amount: f32::from_bits(0x7fc0_0001),
+        position: [0.0, 0.0, 0.0],
+        direction: [0.0, 0.0, -1.0],
+        source: 3,
+    };
+    let ev_nan_b = FxJournalEvent2d::Damage {
+        tick: 1,
+        structure: 9,
+        piece: 2,
+        kind: DamageKind2d::Impact,
+        amount: f32::from_bits(0xffc0_0042),
+        position: [0.0, 0.0, 0.0],
+        direction: [0.0, 0.0, -1.0],
+        source: 3,
+    };
+    assert_eq!(
+        ev_nan_a.seed_u64(),
+        ev_nan_b.seed_u64(),
+        "FxJournalEvent2d::seed_u64 must canonicalize NaN sign/payload bits"
+    );
+
+    // 2. `CosmeticFxPool2d::set_budget` must FIFO-evict oldest head elements (preserving newest tail),
+    //    matching a pool originally configured at the smaller cap!
+    let wide_budget = CosmeticFxBudget2d {
+        max_cues: 8,
+        max_shards: 0,
+        max_dust: 0,
+        max_sparks: 0,
+        ..CosmeticFxBudget2d::webgl2_compat()
+    };
+    let narrow_budget = CosmeticFxBudget2d {
+        max_cues: 2,
+        max_shards: 0,
+        max_dust: 0,
+        max_sparks: 0,
+        ..CosmeticFxBudget2d::webgl2_compat()
+    };
+    let mut pool_shrunk = CosmeticFxPool2d::new(wide_budget);
+    let mut pool_fifo_ref = CosmeticFxPool2d::new(narrow_budget);
+    let ctx = FxEventContext2d::default();
+    for tick in 1..=4_u64 {
+        let ev = FxJournalEvent2d::Damage {
+            tick,
+            structure: 1,
+            piece: u32::try_from(tick).unwrap(),
+            kind: DamageKind2d::Explosive,
+            amount: 30.0,
+            position: [tick as f32 * 2.0, 1.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            source: tick,
+        };
+        pool_shrunk.ingest(&ev, &ctx);
+        pool_fifo_ref.ingest(&ev, &ctx);
+    }
+    pool_shrunk.set_budget(narrow_budget);
+    assert_eq!(
+        pool_shrunk.state_digest_u64(),
+        pool_fifo_ref.state_digest_u64(),
+        "CosmeticFxPool2d::set_budget must FIFO-drain oldest head elements instead of truncating newest tail elements"
+    );
+
+    // 3. `DestructionArtCache2d::drop_all` must attempt every remaining owned slot even if an earlier slot fails!
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 16,
+            height: 16,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let mut cache = DestructionArtCache2d::default();
+    let art1 = Art::new(2, 2, [255, 0, 0, 255].repeat(4), [1.0, 1.0]).unwrap();
+    let art2 = Art::new(2, 2, [0, 255, 0, 255].repeat(4), [1.0, 1.0]).unwrap();
+    let art3 = Art::new(2, 2, [0, 0, 255, 255].repeat(4), [1.0, 1.0]).unwrap();
+    let s1 = cache
+        .upload_or_bind_art(&mut renderer, &mut gpu, 1, &art1)
+        .unwrap();
+    let _s2 = cache
+        .upload_or_bind_art(&mut renderer, &mut gpu, 2, &art2)
+        .unwrap();
+    let _s3 = cache
+        .upload_or_bind_art(&mut renderer, &mut gpu, 3, &art3)
+        .unwrap();
+    let _white = cache
+        .ensure_fallback_white_slot(&mut renderer, &mut gpu)
+        .unwrap();
+    // Invalidate `s1` out-of-band so `drop_all` hits a stale-slot error on one entry:
+    renderer.unregister_rgba8_texture(&mut gpu, s1).unwrap();
+    assert!(cache.drop_all(&mut renderer, &mut gpu).is_err());
+    renderer.destroy(&mut gpu).unwrap();
+    assert_eq!(
+        gpu.resource_stats().textures,
+        0,
+        "DestructionArtCache2d::drop_all must still destroy all remaining valid owned textures on partial error"
+    );
+}

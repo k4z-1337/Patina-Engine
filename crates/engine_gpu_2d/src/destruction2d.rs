@@ -1321,17 +1321,34 @@ impl DestructionArtCache2d {
         gpu: &mut GpuDevice,
     ) -> Result<u32, GpuError> {
         let mut dropped = 0u32;
+        let mut first_err: Option<GpuError> = None;
         self.structure_digest.clear();
         self.structure_subframes.clear();
         for (_, entry) in std::mem::take(&mut self.by_digest) {
-            renderer.unregister_rgba8_texture(gpu, entry.slot)?;
-            dropped = dropped.saturating_add(1);
+            match renderer.unregister_rgba8_texture(gpu, entry.slot) {
+                Ok(()) => dropped = dropped.saturating_add(1),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
         if let Some(white) = self.fallback_white_slot.take() {
-            renderer.unregister_rgba8_texture(gpu, white)?;
-            dropped = dropped.saturating_add(1);
+            match renderer.unregister_rgba8_texture(gpu, white) {
+                Ok(()) => dropped = dropped.saturating_add(1),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
-        Ok(dropped)
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(dropped)
+        }
     }
 }
 

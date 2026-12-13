@@ -12873,3 +12873,384 @@ fn live_2d_adr0007_contact_occlusion_and_receive_25d_lighting_and_passthrough() 
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_gpu_proxy_mask_and_occlusion_map_0lsb_cpu_parity_palette_tie_and_100km() {
+    use engine_gpu::{TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        CasterGroupKey2d, ContactGeometry2d, ContactMaskCpu2d, CpuCaster2d, GableAxis2d, IRect2d,
+        LightProxy2d, LightingSettings2d, LookQuality2d, MapBuild2d, OcclusionFrame2d,
+        OcclusionMap2dPass, OcclusionMapCpu2d, PartShape2d, ProxyCasterInput2d, ProxyMask2dPass,
+        ProxyMaskFrame2d, ProxyPart2d, ProxySpriteSource2d, RenderLayer2d, ShadowSettings2d,
+        SpriteAlpha2d, contact_from_footprint_2d, footprint_x_2d, proxy_mask_cpu_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+
+    // 1. Upload an opaque 1x1 RGBA texture for uncarved analytic shapes, plus an 8x12 indexed
+    //    `R8Unorm` texture + 4x2 `Rgba8Unorm` palette strip with a carved interior window cutout!
+    let opaque_1x1 = gpu
+        .create_texture(&TextureDesc {
+            label: "proxy_opaque_1x1".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(opaque_1x1, &[255, 255, 255, 255])
+        .unwrap();
+
+    const PW: u32 = 8;
+    const PH: u32 = 12;
+    let mut index_bytes = vec![2_u8; (PW * PH) as usize];
+    let mut carved_alpha = vec![255_u8; (PW * PH) as usize];
+    // Transparent window cutout in columns 2..6, rows 3..7 (slot 0 -> alpha 0):
+    for ry in 3..7_u32 {
+        for rx in 2..6_u32 {
+            let i = (ry * PW + rx) as usize;
+            index_bytes[i] = 0;
+            carved_alpha[i] = 0;
+        }
+    }
+    let idx_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "proxy_carved_idx_r8".to_owned(),
+            width: PW,
+            height: PH,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(idx_tex, &index_bytes).unwrap();
+
+    // 4x2 palette strip: row 0 all transparent (proves row=1 selection works!), row 1 slot 0 transparent + slot 2 opaque.
+    let mut pal_rgba = vec![0_u8; 4 * 2 * 4];
+    let row1_slot2 = (4 + 2) * 4;
+    pal_rgba[row1_slot2..row1_slot2 + 4].copy_from_slice(&[220, 180, 90, 255]);
+    let pal_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "proxy_carved_pal_rgba".to_owned(),
+            width: 4,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(pal_tex, &pal_rgba).unwrap();
+
+    let gable_house_parts = vec![
+        ProxyPart2d::new(PartShape2d::Gable {
+            min: [-5.0, -4.0],
+            max: [5.0, 0.0],
+            eave: 8.0,
+            ridge: 14.0,
+            axis: GableAxis2d::Y,
+        }),
+        ProxyPart2d::new(PartShape2d::Capsule {
+            center: [7.0, -2.0],
+            radius: 2.5,
+            h: [0.0, 11.0],
+        }),
+    ];
+    let tie_box_parts = vec![ProxyPart2d::new(PartShape2d::Box {
+        min: [-3.0, -3.0, 0.0],
+        max: [3.0, 0.0, 10.0],
+    })];
+    let carved_wall_parts = vec![ProxyPart2d::new(PartShape2d::Silhouette {
+        plane_y: 0.0,
+        thickness: 2.0,
+        x: [-4.0, 4.0],
+        h: [0.0, 12.0],
+        alpha_cutoff: 0.05,
+    })];
+
+    let mut proxy_pass = ProxyMask2dPass::new(&mut gpu, 48, 48).unwrap();
+    let mut occ_pass = OcclusionMap2dPass::new(&mut gpu).unwrap();
+    let lighting_settings = LightingSettings2d {
+        enabled: true,
+        ..LightingSettings2d::default()
+    };
+    let shadow_settings = ShadowSettings2d::default();
+    let shadow_d = [0.5_f32, 0.25_f32];
+
+    let run_at_shift = |gpu: &mut GpuDevice,
+                        proxy_pass: &mut ProxyMask2dPass,
+                        occ_pass: &mut OcclusionMap2dPass,
+                        shift: [i32; 2]|
+     -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let sx = f64::from(shift[0]);
+        let sy = f64::from(shift[1]);
+        let view_rect = IRect2d::new(shift[0], shift[1], shift[0] + 48, shift[1] + 48);
+
+        // Submit `stable_id = 30` BEFORE `stable_id = 20` at the exact same foot `[28, 34]` to prove
+        // deterministic `stable_id` sorting + `Depth16Unorm` strict `CompareOp::Greater` tie-breaking!
+        let casters = vec![
+            ProxyCasterInput2d::rgba_proxy(
+                10,
+                opaque_1x1,
+                [1, 1],
+                [0.0, 0.0],
+                [sx + 14.0, sy + 20.0],
+                LightProxy2d::new(gable_house_parts.clone()),
+            ),
+            ProxyCasterInput2d::rgba_proxy(
+                30,
+                opaque_1x1,
+                [1, 1],
+                [0.0, 0.0],
+                [sx + 28.0, sy + 34.0],
+                LightProxy2d::new(tie_box_parts.clone()),
+            ),
+            ProxyCasterInput2d::rgba_proxy(
+                20,
+                opaque_1x1,
+                [1, 1],
+                [0.0, 0.0],
+                [sx + 28.0, sy + 34.0],
+                LightProxy2d::new(tie_box_parts.clone()),
+            ),
+            ProxyCasterInput2d {
+                stable_id: 40,
+                group_key: None,
+                source: ProxySpriteSource2d::IndexedPalette {
+                    index_texture: idx_tex,
+                    palette_texture: pal_tex,
+                    palette_row: 1,
+                },
+                source_rect: [0, 0, PW, PH],
+                translation_world: [sx + 16.0, sy + 38.0],
+                scale_xy: [1.0, 1.0],
+                rotation_x_y: 0.0,
+                pivot_px: [4.0, 12.0],
+                flip_x: false,
+                flip_y: false,
+                tint_alpha: 1.0,
+                proxy: Some(LightProxy2d::new(carved_wall_parts.clone())),
+                implicit_caster: None,
+                surface: Default::default(),
+                layer: RenderLayer2d::ACTORS,
+                contact: true,
+            },
+        ];
+
+        let mut enc = gpu.create_encoder("proxy_occ_2d_proof");
+        let occ_stats = occ_pass
+            .prepare_and_encode(
+                gpu,
+                &mut enc,
+                &OcclusionFrame2d {
+                    view_rect,
+                    art_zoom: 1,
+                    quality: LookQuality2d::Medium,
+                    lights: [Some((1, shadow_d)), None],
+                    extra_receiver_and_caster_height: 0.0,
+                    lighting_settings: &lighting_settings,
+                    shadow_settings: &shadow_settings,
+                    sprites: &casters,
+                },
+            )
+            .unwrap();
+        assert_eq!(occ_stats.active_maps, 1);
+
+        // Full `LightingTier2d::ProxyMask` (shadows + contact ellipses at alpha 1.0):
+        let pm_stats = proxy_pass
+            .encode(
+                gpu,
+                &mut enc,
+                &ProxyMaskFrame2d {
+                    target_size: [48, 48],
+                    target_origin_texels: [i64::from(shift[0]), i64::from(shift[1])],
+                    art_zoom: 1,
+                    density: 1,
+                    direction: Some(shadow_d),
+                    contact_strength: 1.0,
+                    shadow_bias_px: lighting_settings.shadow_bias_px,
+                    shadow_settings: &shadow_settings,
+                    casters: &casters,
+                },
+            )
+            .unwrap();
+        assert!(pm_stats.part_instances >= 4 && pm_stats.contact_quads > 0);
+        gpu.try_submit(enc).unwrap();
+
+        let map_entry = *occ_pass.map_entry(0).unwrap();
+        let occ_rgba = gpu.readback_rgba8(map_entry.texture).unwrap();
+        let full_mask_r8 = gpu
+            .readback_texture_bytes(proxy_pass.mask_texture())
+            .unwrap();
+
+        // Contacts-only `LightingTier2d::Lit` sky-AO mode (`direction: None`):
+        let mut enc_c = gpu.create_encoder("proxy_contacts_only_2d_proof");
+        proxy_pass
+            .encode(
+                gpu,
+                &mut enc_c,
+                &ProxyMaskFrame2d {
+                    target_size: [48, 48],
+                    target_origin_texels: [i64::from(shift[0]), i64::from(shift[1])],
+                    art_zoom: 1,
+                    density: 1,
+                    direction: None,
+                    contact_strength: 1.0,
+                    shadow_bias_px: lighting_settings.shadow_bias_px,
+                    shadow_settings: &shadow_settings,
+                    casters: &casters,
+                },
+            )
+            .unwrap();
+        gpu.try_submit(enc_c).unwrap();
+        let contacts_only_r8 = gpu
+            .readback_texture_bytes(proxy_pass.mask_texture())
+            .unwrap();
+
+        // Compare against CPU `OcclusionMapCpu2d`, `proxy_mask_cpu_2d`, and `ContactMaskCpu2d` at `shift == [0, 0]`:
+        if shift == [0, 0] {
+            let one_alpha = [255_u8];
+            let cpu_casters = [
+                CpuCaster2d {
+                    foot: [14, 20],
+                    group: occ_pass.group_id_of(CasterGroupKey2d::Entity(10)).unwrap(),
+                    parts: &gable_house_parts,
+                    alpha: SpriteAlpha2d {
+                        alpha: &one_alpha,
+                        width: 1,
+                        height: 1,
+                        pivot: [0, 0],
+                    },
+                    alpha_cutoff: 0.03,
+                },
+                CpuCaster2d {
+                    foot: [28, 34],
+                    group: occ_pass.group_id_of(CasterGroupKey2d::Entity(20)).unwrap(),
+                    parts: &tie_box_parts,
+                    alpha: SpriteAlpha2d {
+                        alpha: &one_alpha,
+                        width: 1,
+                        height: 1,
+                        pivot: [0, 0],
+                    },
+                    alpha_cutoff: 0.03,
+                },
+                CpuCaster2d {
+                    foot: [28, 34],
+                    group: occ_pass.group_id_of(CasterGroupKey2d::Entity(30)).unwrap(),
+                    parts: &tie_box_parts,
+                    alpha: SpriteAlpha2d {
+                        alpha: &one_alpha,
+                        width: 1,
+                        height: 1,
+                        pivot: [0, 0],
+                    },
+                    alpha_cutoff: 0.03,
+                },
+                CpuCaster2d {
+                    foot: [16, 38],
+                    group: occ_pass.group_id_of(CasterGroupKey2d::Entity(40)).unwrap(),
+                    parts: &carved_wall_parts,
+                    alpha: SpriteAlpha2d {
+                        alpha: &carved_alpha,
+                        width: PW,
+                        height: PH,
+                        pivot: [4, 12],
+                    },
+                    alpha_cutoff: 0.05,
+                },
+            ];
+            let cpu_occ = OcclusionMapCpu2d::build(
+                &cpu_casters,
+                map_entry.offset,
+                map_entry.rect,
+                &MapBuild2d::default(),
+            );
+            // Verify strict `CompareOp::Greater` tie-breaking: entity 20 (`group = 2`) beats entity 30 (`group = 3`)!
+            let tie_smp = cpu_occ.lookup([28.5, 33.5]);
+            assert_eq!(
+                tie_smp.id,
+                occ_pass.group_id_of(CasterGroupKey2d::Entity(20)).unwrap()
+            );
+            let cpu_occ_rgba = cpu_occ.pack_rgba8_2d();
+            assert_eq!(
+                occ_rgba, cpu_occ_rgba,
+                "GPU OcclusionMap2dPass Rgba8Unorm [z_lo, z_hi, id_lo, id_hi] must match CPU OcclusionMapCpu2d with 0-LSB drift"
+            );
+
+            // Verify contacts-only `R8Unorm` matches `ContactMaskCpu2d::pack_r8_2d` with 0-LSB drift:
+            let mut specs = Vec::new();
+            for (foot_i, parts_s) in [
+                ([14, 20], gable_house_parts.as_slice()),
+                ([28, 34], tie_box_parts.as_slice()),
+                ([28, 34], tie_box_parts.as_slice()),
+                ([16, 38], carved_wall_parts.as_slice()),
+            ] {
+                if let Some(fp) = footprint_x_2d(parts_s) {
+                    specs.push(contact_from_footprint_2d(
+                        fp,
+                        foot_i,
+                        &ContactGeometry2d::REFERENCE,
+                    ));
+                }
+            }
+            let cpu_contacts = ContactMaskCpu2d::new(&specs, view_rect);
+            assert_eq!(
+                contacts_only_r8,
+                cpu_contacts.pack_r8_2d(),
+                "GPU ProxyMask2dPass contacts-only R8Unorm must match CPU ContactMaskCpu2d with 0-LSB drift"
+            );
+
+            // Verify full `ProxyMask2dPass` (`BlendComponent::MAX` union of proxy rays & contact ellipses):
+            let cpu_proxy_rays = proxy_mask_cpu_2d(
+                &cpu_casters,
+                shadow_d,
+                view_rect,
+                lighting_settings.shadow_bias_px,
+                [0.0, 0.0],
+            );
+            let cpu_union_r8: Vec<u8> = cpu_proxy_rays
+                .iter()
+                .zip(cpu_contacts.mask.iter())
+                .map(|(&r, &c)| if r || c { 255 } else { 0 })
+                .collect();
+            assert_eq!(
+                full_mask_r8, cpu_union_r8,
+                "GPU ProxyMask2dPass R8Unorm MAX-blend union must match CPU proxy_mask_cpu_2d U ContactMaskCpu2d with 0-LSB drift"
+            );
+        }
+
+        (occ_rgba, full_mask_r8, contacts_only_r8)
+    };
+
+    let (occ_0, mask_0, contacts_0) =
+        run_at_shift(&mut gpu, &mut proxy_pass, &mut occ_pass, [0, 0]);
+    let (occ_far, mask_far, contacts_far) =
+        run_at_shift(&mut gpu, &mut proxy_pass, &mut occ_pass, [100_000, -50_000]);
+    assert_eq!(
+        occ_0, occ_far,
+        "GPU OcclusionMap2dPass must be 100% bit-identical at (+100,000, -50,000) world px"
+    );
+    assert_eq!(
+        mask_0, mask_far,
+        "GPU ProxyMask2dPass must be 100% bit-identical at (+100,000, -50,000) world px"
+    );
+    assert_eq!(contacts_0, contacts_far);
+
+    proxy_pass.destroy(&mut gpu);
+    occ_pass.destroy(&mut gpu);
+    gpu.destroy_texture(opaque_1x1).unwrap();
+    gpu.destroy_texture(idx_tex).unwrap();
+    gpu.destroy_texture(pal_tex).unwrap();
+
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked pipelines: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind_groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

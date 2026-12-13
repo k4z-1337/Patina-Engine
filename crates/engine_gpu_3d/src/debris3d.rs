@@ -724,6 +724,8 @@ struct AcceptedChunkMeta {
     key: Option<PieceKey>,
     bucket_idx: u8,
     casts_shadow: bool,
+    use_lod1: bool,
+    class_prio: u8,
     input_idx: u32,
 }
 
@@ -1039,6 +1041,20 @@ impl DebrisBatchPool3d {
                     use_lod1,
                     input_idx,
                 };
+                if self.candidates.len() == cand_cap && cand_cap > 0 {
+                    // Compact duplicate PieceKeys in-place before evicting any unique candidate.
+                    self.candidates
+                        .sort_unstable_by_key(|c| (c.order_key, c.input_idx));
+                    self.candidates.dedup_by(|b, a| {
+                        if a.order_key == b.order_key {
+                            report.duplicate_key_rejected =
+                                report.duplicate_key_rejected.saturating_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
                 if self.candidates.len() < cand_cap {
                     self.candidates.push(cand);
                 } else if cand_cap > 0 {
@@ -1088,10 +1104,17 @@ impl DebrisBatchPool3d {
                 if cand.casts_shadow {
                     shd_counts[b_usize] = shd_counts[b_usize].saturating_add(1);
                 }
+                let class_prio = match target_class {
+                    DebrisClass3d::StructuralPiece => 3,
+                    DebrisClass3d::SettledRubble => 2,
+                    DebrisClass3d::CosmeticShard => 1,
+                };
                 self.accepted.push(AcceptedChunkMeta {
                     key: Some(cand.order_key),
                     bucket_idx: cand.bucket_idx,
                     casts_shadow: cand.casts_shadow,
+                    use_lod1: cand.use_lod1,
+                    class_prio,
                     input_idx: cand.input_idx,
                 });
                 class_admitted = class_admitted.saturating_add(1);
@@ -1186,6 +1209,8 @@ impl DebrisBatchPool3d {
                 key: None,
                 bucket_idx: b_u8,
                 casts_shadow,
+                use_lod1,
+                class_prio: 1,
                 input_idx,
             });
             cosmetic_admitted = cosmetic_admitted.saturating_add(1);
@@ -1195,6 +1220,92 @@ impl DebrisBatchPool3d {
             } else {
                 report.lod0_drawn = report.lod0_drawn.saturating_add(1);
             }
+        }
+
+        // Enforce hard draw-call ceiling (`budget.max_total_draws`) BEFORE building GPU slices so
+        // CosmeticShard buckets are ALWAYS shed ahead of SettledRubble and StructuralPiece buckets,
+        // and dropped chunks are cleanly reconciled across `self.accepted` and `report`.
+        let mut bucket_top_prio = [0_u8; MAX_DEBRIS_BUCKETS_3D];
+        for meta in &self.accepted {
+            let b_i = usize::from(meta.bucket_idx);
+            bucket_top_prio[b_i] = bucket_top_prio[b_i].max(meta.class_prio);
+        }
+        let cascades = budget.shadow_cascade_count.min(4);
+        let casc_usize = usize::try_from(cascades).unwrap_or(0);
+        let max_draws = usize::try_from(budget.max_total_draws).unwrap_or(48);
+        let mut fwd_draws = vis_counts.iter().filter(|&&c| c > 0).count();
+        let mut shd_buckets = shd_counts.iter().filter(|&&c| c > 0).count();
+        let mut shed_shd = [false; MAX_DEBRIS_BUCKETS_3D];
+        let mut shed_fwd = [false; MAX_DEBRIS_BUCKETS_3D];
+
+        if fwd_draws + shd_buckets * casc_usize > max_draws && casc_usize > 0 {
+            for prio in [1_u8, 2, 3] {
+                for pass_lod in [1_usize, 0] {
+                    for b_idx in (0..MAX_DEBRIS_BUCKETS_3D).rev() {
+                        if fwd_draws + shd_buckets * casc_usize <= max_draws {
+                            break;
+                        }
+                        if bucket_top_prio[b_idx] == prio
+                            && (b_idx & 1) == pass_lod
+                            && shd_counts[b_idx] > 0
+                        {
+                            shd_counts[b_idx] = 0;
+                            shed_shd[b_idx] = true;
+                            shd_buckets = shd_buckets.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+        if fwd_draws > max_draws {
+            for prio in [1_u8, 2, 3] {
+                for pass_lod in [1_usize, 0] {
+                    for b_idx in (0..MAX_DEBRIS_BUCKETS_3D).rev() {
+                        if fwd_draws <= max_draws {
+                            break;
+                        }
+                        if bucket_top_prio[b_idx] == prio
+                            && (b_idx & 1) == pass_lod
+                            && vis_counts[b_idx] > 0
+                        {
+                            vis_counts[b_idx] = 0;
+                            shed_fwd[b_idx] = true;
+                            fwd_draws = fwd_draws.saturating_sub(1);
+                            if shd_counts[b_idx] > 0 {
+                                shd_counts[b_idx] = 0;
+                                shed_shd[b_idx] = true;
+                                shd_buckets = shd_buckets.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if shed_fwd.iter().any(|&v| v) || shed_shd.iter().any(|&v| v) {
+            self.accepted.retain_mut(|meta| {
+                let b_i = usize::from(meta.bucket_idx);
+                if shed_fwd[b_i] {
+                    match meta.class_prio {
+                        3 => report.structural_drawn = report.structural_drawn.saturating_sub(1),
+                        2 => report.rubble_drawn = report.rubble_drawn.saturating_sub(1),
+                        _ => {
+                            report.cosmetic_drawn = report.cosmetic_drawn.saturating_sub(1);
+                            report.cosmetic_dropped = report.cosmetic_dropped.saturating_add(1);
+                        }
+                    }
+                    if meta.use_lod1 {
+                        report.lod1_drawn = report.lod1_drawn.saturating_sub(1);
+                    } else {
+                        report.lod0_drawn = report.lod0_drawn.saturating_sub(1);
+                    }
+                    false
+                } else {
+                    if shed_shd[b_i] {
+                        meta.casts_shadow = false;
+                    }
+                    true
+                }
+            });
         }
 
         // Prefix sum bucket offsets into pre-allocated flat Vecs (zero allocations!).
@@ -1289,40 +1400,6 @@ impl DebrisBatchPool3d {
                 if sc < self.shadow_instances.len() {
                     self.shadow_instances[sc] = rec;
                     shd_cursors[b_idx] = sc + 1;
-                }
-            }
-        }
-
-        // Enforce hard draw-call ceiling (`budget.max_total_draws`) deterministically:
-        // shed LOD1 shadow buckets first, then LOD0 shadow buckets if needed.
-        let cascades = budget.shadow_cascade_count.min(4);
-        let mut fwd_draws = self.buckets.iter().filter(|b| b.visible_count > 0).count();
-        let mut shd_buckets = self.buckets.iter().filter(|b| b.shadow_count > 0).count();
-        let max_draws = usize::try_from(budget.max_total_draws).unwrap_or(48);
-        let casc_usize = usize::try_from(cascades).unwrap_or(0);
-        if fwd_draws + shd_buckets * casc_usize > max_draws && casc_usize > 0 {
-            // Drop LOD1 shadow buckets first (odd indices), then high-index LOD0 shadow buckets.
-            for pass_lod in [1u8, 0u8] {
-                for b in self.buckets.iter_mut().rev() {
-                    if fwd_draws + shd_buckets * casc_usize <= max_draws {
-                        break;
-                    }
-                    if b.lod == pass_lod && b.shadow_count > 0 {
-                        b.shadow_count = 0;
-                        shd_buckets = shd_buckets.saturating_sub(1);
-                    }
-                }
-            }
-        }
-        // Final hard clamp on forward buckets if a caller set an extremely tiny `max_total_draws`.
-        if fwd_draws > max_draws {
-            for b in self.buckets.iter_mut().rev() {
-                if fwd_draws <= max_draws {
-                    break;
-                }
-                if b.visible_count > 0 {
-                    b.visible_count = 0;
-                    fwd_draws = fwd_draws.saturating_sub(1);
                 }
             }
         }

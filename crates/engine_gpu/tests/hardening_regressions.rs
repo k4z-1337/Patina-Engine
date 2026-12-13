@@ -1614,6 +1614,118 @@ fn fs_main() -> @location(0) vec4<f32> {
         gpu.destroy_texture(depth_1).unwrap();
         gpu.destroy_texture(color_0).unwrap();
     }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+    )]
+    fn repro_s33_bug1_force_tier0_compat_disables_hdr_render_targets_and_clamps_policy_limits() {
+        use engine_gpu::{GpuError, GpuTier};
+
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
+            force_tier0_compat: true,
+            max_requested_texture_dim_2d: 2048,
+            ..NegotiationPolicy::default()
+        })
+        .unwrap();
+        assert_eq!(gpu.capabilities().tier, GpuTier::Tier0WebGl2Compat);
+        assert!(
+            !gpu.capabilities().has_hdr_render_targets,
+            "explicit force_tier0_compat must exercise unextended baseline Tier0 LDR fallback (has_hdr_render_targets == false)"
+        );
+        assert_eq!(
+            gpu.capabilities().max_msaa_samples_hdr,
+            1,
+            "explicit force_tier0_compat must freeze max_msaa_samples_hdr to 1"
+        );
+        assert_eq!(gpu.capabilities().max_texture_dimension_2d, 2048);
+        assert!(
+            matches!(
+                gpu.create_texture(&TextureDesc {
+                    label: "forced_tier0_hdr_attach".to_owned(),
+                    width: 16,
+                    height: 16,
+                    format: TextureFormat::Rgba16Float,
+                    usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                    ..TextureDesc::default()
+                }),
+                Err(GpuError::UnsupportedCapability {
+                    capability: "hdr_render_targets",
+                    ..
+                })
+            ),
+            "Rgba16Float RENDER_ATTACHMENT must be rejected under explicit force_tier0_compat"
+        );
+        assert!(
+            gpu.create_texture(&TextureDesc {
+                label: "oversized_2049".to_owned(),
+                width: 2049,
+                height: 16,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })
+            .is_err(),
+            "2049px texture must exceed max_requested_texture_dim_2d == 2048 under force_tier0_compat"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(engine_gpu_tests),
+        ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+    )]
+    fn repro_s33_bug2_texture_table_remove_with_zero_retirement_frames_reclaims_slot_immediately() {
+        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let mut table = TextureTable::new(
+            &mut gpu,
+            &TextureTableDesc {
+                label: "zero_retire_table".to_owned(),
+                max_slots: 2, // slot 0 reserved error + 1 user slot
+                retirement_frames: 0,
+                ..TextureTableDesc::default()
+            },
+        )
+        .unwrap();
+        let tex_a = gpu
+            .create_texture(&TextureDesc {
+                label: "tex_a".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let tex_b = gpu
+            .create_texture(&TextureDesc {
+                label: "tex_b".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+
+        let h_a = table.insert(&mut gpu, tex_a).unwrap();
+        table.remove(&mut gpu, h_a).unwrap();
+        assert_eq!(
+            table.pending_retired_count(),
+            0,
+            "retirement_frames == 0 must return removed slot directly to free_list instead of retired_queue"
+        );
+        let h_b = table
+            .insert(&mut gpu, tex_b)
+            .expect("retirement_frames == 0 must allow immediate slot reuse without begin_frame");
+        assert_ne!(h_a.generation(), h_b.generation());
+
+        table.remove(&mut gpu, h_b).unwrap();
+        table.destroy(&mut gpu).unwrap();
+        gpu.destroy_texture(tex_a).unwrap();
+        gpu.destroy_texture(tex_b).unwrap();
+    }
 }
 
 #[test]

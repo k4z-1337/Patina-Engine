@@ -618,7 +618,24 @@ impl ShIrradianceL2 {
             )
             .normalize_or(Vec3::Y);
 
-            let rad = radiance(dir);
+            let raw_rad = radiance(dir);
+            let rad = Vec3::new(
+                if raw_rad.x.is_finite() {
+                    raw_rad.x
+                } else {
+                    0.0
+                },
+                if raw_rad.y.is_finite() {
+                    raw_rad.y
+                } else {
+                    0.0
+                },
+                if raw_rad.z.is_finite() {
+                    raw_rad.z
+                } else {
+                    0.0
+                },
+            );
             let b = sh_basis_unscaled(dir);
             for k in 0..9 {
                 raw[k] += rad * (b[k] * d_omega);
@@ -975,14 +992,49 @@ impl PrefilteredEnvMap3d {
                             let l = (2.0 * r_dir.dot(h) * h - r_dir).normalize_or(r_dir);
                             let n_dot_l = r_dir.dot(l).max(0.0);
                             if n_dot_l > 0.0 {
-                                acc += radiance(l).max(Vec3::ZERO) * n_dot_l;
+                                let raw_s = radiance(l);
+                                let clean_s = Vec3::new(
+                                    if raw_s.x.is_finite() {
+                                        raw_s.x.max(0.0)
+                                    } else {
+                                        0.0
+                                    },
+                                    if raw_s.y.is_finite() {
+                                        raw_s.y.max(0.0)
+                                    } else {
+                                        0.0
+                                    },
+                                    if raw_s.z.is_finite() {
+                                        raw_s.z.max(0.0)
+                                    } else {
+                                        0.0
+                                    },
+                                );
+                                acc += clean_s * n_dot_l;
                                 total_weight += n_dot_l;
                             }
                         }
                         if total_weight > 1e-5 {
                             acc / total_weight
                         } else {
-                            radiance(r_dir).max(Vec3::ZERO)
+                            let raw_s = radiance(r_dir);
+                            Vec3::new(
+                                if raw_s.x.is_finite() {
+                                    raw_s.x.max(0.0)
+                                } else {
+                                    0.0
+                                },
+                                if raw_s.y.is_finite() {
+                                    raw_s.y.max(0.0)
+                                } else {
+                                    0.0
+                                },
+                                if raw_s.z.is_finite() {
+                                    raw_s.z.max(0.0)
+                                } else {
+                                    0.0
+                                },
+                            )
                         }
                     };
 
@@ -1013,12 +1065,35 @@ impl PrefilteredEnvMap3d {
         sun_color: [f32; 3],
         intensity_scale: f32,
     ) -> Self {
-        let z_col = Vec3::from_array(zenith);
-        let h_col = Vec3::from_array(horizon);
-        let g_col = Vec3::from_array(ground);
+        let clean3 = |c: [f32; 3]| {
+            Vec3::new(
+                if c[0].is_finite() {
+                    c[0].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[1].is_finite() {
+                    c[1].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[2].is_finite() {
+                    c[2].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+            )
+        };
+        let z_col = clean3(zenith);
+        let h_col = clean3(horizon);
+        let g_col = clean3(ground);
         let s_dir = normalize_vec3_f64_or_ibl(Vec3::from_array(sun_dir), Vec3::Y);
-        let s_col = Vec3::from_array(sun_color);
-        let scale = intensity_scale.max(0.0);
+        let s_col = clean3(sun_color);
+        let scale = if intensity_scale.is_finite() {
+            intensity_scale.clamp(0.0, 1.0e4)
+        } else {
+            1.0
+        };
 
         Self::from_radiance(|dir| {
             let up_t = dir.y.clamp(0.0, 1.0);
@@ -1051,7 +1126,24 @@ impl PrefilteredEnvMap3d {
             for x in 0..dim {
                 let u = (f32::from(u16::try_from(x).unwrap_or(0)) + 0.5) / dim_f;
                 let dir = oct_decode_dir([u, v]);
-                let rad = radiance(dir).max(Vec3::ZERO);
+                let raw_rad = radiance(dir);
+                let rad = Vec3::new(
+                    if raw_rad.x.is_finite() {
+                        raw_rad.x.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if raw_rad.y.is_finite() {
+                        raw_rad.y.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if raw_rad.z.is_finite() {
+                        raw_rad.z.max(0.0)
+                    } else {
+                        0.0
+                    },
+                );
                 data.push(encode_hdr_reinhard_u8(rad.x));
                 data.push(encode_hdr_reinhard_u8(rad.y));
                 data.push(encode_hdr_reinhard_u8(rad.z));
@@ -1071,12 +1163,35 @@ impl PrefilteredEnvMap3d {
         sun_color: [f32; 3],
         intensity_scale: f32,
     ) -> Vec<u8> {
-        let z_col = Vec3::from_array(zenith);
-        let h_col = Vec3::from_array(horizon);
-        let g_col = Vec3::from_array(ground);
+        let clean3 = |c: [f32; 3]| {
+            Vec3::new(
+                if c[0].is_finite() {
+                    c[0].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[1].is_finite() {
+                    c[1].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[2].is_finite() {
+                    c[2].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+            )
+        };
+        let z_col = clean3(zenith);
+        let h_col = clean3(horizon);
+        let g_col = clean3(ground);
         let s_dir = normalize_vec3_f64_or_ibl(Vec3::from_array(sun_dir), Vec3::Y);
-        let s_col = Vec3::from_array(sun_color);
-        let scale = intensity_scale.max(0.0);
+        let s_col = clean3(sun_color);
+        let scale = if intensity_scale.is_finite() {
+            intensity_scale.clamp(0.0, 1.0e4)
+        } else {
+            1.0
+        };
         Self::render_base_mip0_from_radiance(|dir| {
             let up_t = dir.y.clamp(0.0, 1.0);
             let sky = h_col.lerp(z_col, up_t.powf(0.58));

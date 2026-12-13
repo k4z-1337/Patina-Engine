@@ -430,10 +430,43 @@ impl WaterPlane3d {
         for c in self.center_world {
             mix_f64(&mut h, c);
         }
-        let u = self.to_uniform(&Camera3d::default(), 320, 180, 80.0, 1.0);
-        let lanes: &[f32] = bytemuck::cast_slice(bytemuck::bytes_of(&u));
-        for &v in lanes {
+        for v in [
+            self.half_extents_xz[0],
+            self.half_extents_xz[1],
+            self.time_sec,
+            self.shallow_rgba[0],
+            self.shallow_rgba[1],
+            self.shallow_rgba[2],
+            self.shallow_rgba[3],
+            self.deep_rgba[0],
+            self.deep_rgba[1],
+            self.deep_rgba[2],
+            self.deep_rgba[3],
+            self.foam_rgb[0],
+            self.foam_rgb[1],
+            self.foam_rgb[2],
+            self.foam_depth_m,
+            self.absorption_rate,
+            self.specular_power,
+            self.specular_intensity,
+            self.ibl_reflection_strength,
+            self.roughness,
+        ] {
             mix_f32(&mut h, v);
+        }
+        mix(&mut h, &[u8::from(self.stylized_cel)]);
+        for w in &self.waves {
+            for v in [
+                w.direction_xz[0],
+                w.direction_xz[1],
+                w.amplitude_m,
+                w.wavelength_m,
+                w.steepness,
+                w.speed_scale,
+                w.phase_offset,
+            ] {
+                mix_f32(&mut h, v);
+            }
         }
         h
     }

@@ -395,6 +395,13 @@ pub fn compute_visibility_polygon_2d(
             dedup.push(a);
         }
     }
+    if closed_ring {
+        while dedup.len() >= 2
+            && ((dedup[dedup.len() - 1] - dedup[0]) - std::f64::consts::TAU).abs() <= 1e-5
+        {
+            dedup.pop();
+        }
+    }
 
     let mut perimeter_world = Vec::with_capacity(dedup.len());
     for a in dedup {
@@ -563,7 +570,12 @@ impl FogOfWarGrid2d {
 
     /// Marks every cell whose center lies inside `polygon` as persistently explored (`255`).
     pub fn reveal_polygon(&mut self, polygon: &VisibilityPolygon2d) {
-        if polygon.radius_px <= 0.0 || polygon.perimeter_world.len() < 2 {
+        if !polygon.radius_px.is_finite()
+            || polygon.radius_px <= 0.0
+            || !polygon.origin_world[0].is_finite()
+            || !polygon.origin_world[1].is_finite()
+            || polygon.perimeter_world.len() < 2
+        {
             return;
         }
         let min_x_world = polygon.origin_world[0] - polygon.radius_px;
@@ -599,6 +611,9 @@ impl FogOfWarGrid2d {
 
     /// Marks every cell within `radius_px` of `center_world` as explored (`255`).
     pub fn reveal_circle(&mut self, center_world: [f32; 2], radius_px: f32) {
+        if !radius_px.is_finite() || !center_world[0].is_finite() || !center_world[1].is_finite() {
+            return;
+        }
         let r = radius_px.max(0.0);
         if r <= 0.0 {
             return;

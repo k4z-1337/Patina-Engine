@@ -471,10 +471,14 @@ impl TextureTable {
             (slot.bind_group.take(), should_retire)
         };
         if should_retire {
-            self.retired_queue.push_back(RetiredSlot {
-                index: handle.index,
-                reclaim_at_frame: reclaim_at,
-            });
+            if self.retirement_frames == 0 {
+                self.free_list.push(handle.index);
+            } else {
+                self.retired_queue.push_back(RetiredSlot {
+                    index: handle.index,
+                    reclaim_at_frame: reclaim_at,
+                });
+            }
         }
         if let Some(bg) = old_bg {
             let _ = gpu.destroy_bind_group(bg);

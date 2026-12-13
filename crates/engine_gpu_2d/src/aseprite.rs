@@ -814,7 +814,7 @@ fn compose_ase_pixel(back: [u8; 4], front: [u8; 4], weight: u8, mode: u16) -> [u
         };
         for i in 0..3 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let ch = (result[i].clamp(0.0, 1.0) * 255.0) as u8;
+            let ch = (result[i].clamp(0.0, 1.0) * 255.0).round() as u8;
             blended[i] = ch;
         }
     } else if matches!(mode, 1..=11 | 16..=18) {

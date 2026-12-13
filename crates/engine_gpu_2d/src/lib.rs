@@ -34,6 +34,7 @@ pub mod oblique;
 pub mod particles;
 pub mod post_lights_resolve2d;
 pub mod postfx;
+pub mod proxy_occlusion2d;
 pub mod psd;
 pub mod renderer;
 pub mod rig;
@@ -192,6 +193,15 @@ pub use postfx::{
     COLOR_LUT_STRIP_WIDTH_2D, ColorLut2d, ColorLutError2d, ColorLutPreset2d, GpuBloom2dUniform,
     GpuPostFx2dUniform, MAX_CUBE_LUT_BYTES_2D, MAX_CUBE_LUT_DIM_2D, POSTFX_2D_BLUR_WGSL,
     POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL, PostFx2dSettings,
+};
+pub use proxy_occlusion2d::{
+    CasterGroupKey2d, ExtractedDirectionalLight2d, GpuOcclusionMapEntry2d,
+    MAX_PROXY_CONTACT_QUADS_2D, MAX_PROXY_INSTANCES_2D, OBLIQUE_MESH_CASTER_GROUP_2D,
+    OcclusionFrame2d, OcclusionMap2dPass, OcclusionPassStats2d, PROXY_OCCLUSION_PALETTE_2D_WGSL,
+    PROXY_OCCLUSION_RGBA_2D_WGSL, ProxyCasterInput2d, ProxyContactInstance2d, ProxyInstance2d,
+    ProxyMask2dPass, ProxyMaskFrame2d, ProxyMaskStats2d, ProxySpriteSource2d, ProxyViewUniform2d,
+    ShadowDirections2d, ShadowLights2d, assign_dense_caster_groups_2d, fit_occlusion_map_2d,
+    implicit_proxy_parts_2d, select_shadow_lights_2d, unpack_occlusion_texel_rgba8_2d,
 };
 pub use psd::{
     MAX_PSD_BYTES, MAX_PSD_DIM, MAX_PSD_LAYERS, MAX_PSD_TOTAL_PIXELS, PsdBlendMode, PsdCompression,

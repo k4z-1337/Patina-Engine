@@ -3498,3 +3498,207 @@ fn repro_s32_bug10_heightfield_to_normal_rgba8_f64_normalization_and_ground_plan
         plane.vertices
     );
 }
+
+#[test]
+fn repro_s33_bug7_color_lut3d_parse_cube_preserves_hash_inside_quoted_title() {
+    use engine_gpu_3d::ColorLut3d;
+
+    for name in ["Cinema #1", "#1"] {
+        let lut = ColorLut3d::from_rgb_fn(name, |rgb| rgb);
+        let reparsed = ColorLut3d::parse_cube(lut.encode_cube().as_bytes()).unwrap();
+        assert_eq!(
+            reparsed.title(),
+            name,
+            "ColorLut3d::parse_cube must preserve `#` inside quoted TITLE \"{name}\""
+        );
+        assert_eq!(reparsed.state_digest_u64(), lut.state_digest_u64());
+    }
+}
+
+#[test]
+fn repro_s33_bug8_debris3d_sheds_cosmetic_before_structural_under_draw_cap_and_dedups_candidates() {
+    use engine_gpu_3d::{
+        Camera3d, DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
+        FrustumPlanes3d, MAX_DEBRIS_CHUNKS_3D, PieceKey,
+    };
+
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 10.0],
+        target_world: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_radians: 60.0_f32.to_radians(),
+        near: 0.1,
+        far: 100.0,
+    };
+    let frustum = FrustumPlanes3d::from_view_proj(cam.view_proj_camera_relative(1.0));
+
+    // 1. Tight `max_total_draws: 1`: `CosmeticShard` on `material_slot: 0` MUST be shed ahead of
+    //    `StructuralPiece` on `material_slot: 1`, and dropped chunks must not remain ghost-pickable!
+    let tight_budget = DebrisBudget3d {
+        enabled: true,
+        max_total_draws: 1,
+        shadow_cascade_count: 0,
+        ..DebrisBudget3d::desktop_webgpu()
+    };
+    let mixed = [
+        DebrisChunkInput3d {
+            key: None,
+            class: DebrisClass3d::CosmeticShard,
+            material_slot: 0,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.5, 0.5, 0.5],
+            tint: [1.0, 1.0, 1.0],
+            bounding_radius_local: 0.5,
+        },
+        DebrisChunkInput3d {
+            key: Some(PieceKey::new(1, 7)),
+            class: DebrisClass3d::StructuralPiece,
+            material_slot: 1,
+            position_world: [1.0, 0.0, 0.0],
+            rotation_quat: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.5, 0.5, 0.5],
+            tint: [1.0, 1.0, 1.0],
+            bounding_radius_local: 0.5,
+        },
+    ];
+    let mut pool = DebrisBatchPool3d::with_capacity(64);
+    let rep = pool.prepare_frame(&cam, &frustum, 2, &mixed, &tight_budget, 0);
+    assert_eq!(rep.planned_forward_draws, 1);
+    assert_eq!(
+        rep.structural_drawn, 1,
+        "StructuralPiece must survive max_total_draws=1 ahead of CosmeticShard: {rep:?}"
+    );
+    assert_eq!(
+        rep.cosmetic_drawn, 0,
+        "CosmeticShard must be shed and reconciled in report when max_total_draws=1: {rep:?}"
+    );
+    assert_eq!(pool.accepted_count(), 1);
+    assert_eq!(pool.accepted_piece_key(0), Some(PieceKey::new(1, 7)));
+
+    // 2. Submission-order invariance when duplicate PieceKeys exceed MAX_DEBRIS_CHUNKS_3D:
+    let cap_n = usize::try_from(MAX_DEBRIS_CHUNKS_3D).unwrap();
+    let dup_chunk = DebrisChunkInput3d {
+        key: Some(PieceKey::new(1, 0)),
+        class: DebrisClass3d::StructuralPiece,
+        material_slot: 0,
+        position_world: [0.0, 0.0, 0.0],
+        rotation_quat: [0.0, 0.0, 0.0, 1.0],
+        scale: [0.5, 0.5, 0.5],
+        tint: [1.0, 1.0, 1.0],
+        bounding_radius_local: 0.5,
+    };
+    let second_chunk = DebrisChunkInput3d {
+        key: Some(PieceKey::new(1, 1)),
+        ..dup_chunk
+    };
+    let mut dups_then_second = vec![dup_chunk; cap_n];
+    dups_then_second.push(second_chunk);
+    let mut pool_big = DebrisBatchPool3d::with_capacity(MAX_DEBRIS_CHUNKS_3D);
+    let rep_dup = pool_big.prepare_frame(
+        &cam,
+        &frustum,
+        1,
+        &dups_then_second,
+        &DebrisBudget3d::desktop_webgpu(),
+        0,
+    );
+    assert_eq!(
+        rep_dup.structural_drawn, 2,
+        "duplicate PieceKey(1, 0) entries must not starve unique PieceKey(1, 1)"
+    );
+}
+
+#[test]
+fn repro_s33_bug9_water_plane3d_state_digest_hashes_authored_fields_without_modulo_or_clamp_collisions()
+ {
+    use engine_gpu_3d::WaterPlane3d;
+
+    let w_base = WaterPlane3d::default();
+    let mut w_wrapped_time = w_base;
+    w_wrapped_time.time_sec = 86_400.0;
+    let mut w_nan_time = w_base;
+    w_nan_time.time_sec = f32::NAN;
+    let mut w_unclamped_rough = w_base;
+    w_unclamped_rough.roughness = 0.005;
+    let mut w_clamped_rough = w_base;
+    w_clamped_rough.roughness = 0.02;
+    let mut w_scaled_dir = w_base;
+    w_scaled_dir.waves[0].direction_xz = [
+        w_base.waves[0].direction_xz[0] * 2.0,
+        w_base.waves[0].direction_xz[1] * 2.0,
+    ];
+
+    assert_ne!(w_base.state_digest_u64(), w_wrapped_time.state_digest_u64());
+    assert_ne!(w_base.state_digest_u64(), w_nan_time.state_digest_u64());
+    assert_ne!(
+        w_unclamped_rough.state_digest_u64(),
+        w_clamped_rough.state_digest_u64()
+    );
+    assert_ne!(w_base.state_digest_u64(), w_scaled_dir.state_digest_u64());
+}
+
+#[test]
+fn repro_s33_bug10_spot_shadow_f64_dir_dof_cpu_gpu_clamp_parity_and_ibl_sky_sanitization() {
+    use engine_gpu_3d::{
+        Camera3d, DepthOfField3dSettings, PrefilteredEnvMap3d, ShIrradianceL2, SpotLight3d,
+        spot_light_view_proj_camera_relative,
+    };
+
+    // 1. `spot_light_view_proj_camera_relative` with large finite 45-deg direction `[2e19, -2e19, 0]`.
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        ..Camera3d::default()
+    };
+    let spot = SpotLight3d {
+        position_world: [0.0, 0.0, 0.0],
+        direction: [2.0e19, -2.0e19, 0.0],
+        range: 25.0,
+        ..SpotLight3d::default()
+    };
+    let vp = spot_light_view_proj_camera_relative(&spot, &cam);
+    let clip = vp * glam::Vec4::new(3.0, -3.0, 0.0, 1.0);
+    let ndc = clip.truncate() / clip.w;
+    assert!(
+        clip.w > 0.0 && ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4,
+        "spot_light_view_proj_camera_relative must normalize direction in f64 so [3, -3, 0] projects to NDC center (got clip={clip:?}, ndc={ndc:?})"
+    );
+
+    // 2. `DepthOfField3dSettings::evaluate_signed_coc` must use the exact same near/far/focus/range clamps as `to_uniform`.
+    let mut dof = DepthOfField3dSettings::cinematic(8.0, 2.0, 6.0);
+    dof.near_blur_scale = 8.0;
+    let u = dof.to_uniform(320, 180, 100.0, 1.0);
+    let focus = u.inv_wh_far_focus[3].max(0.1);
+    let range = u.range_blur_near_far[0].max(0.05);
+    let delta = 5.5_f32 - focus;
+    let near_span = (focus - range).max(0.25);
+    let gpu_coc =
+        -(((-delta - range) / near_span) * u.range_blur_near_far[2].max(0.0)).clamp(0.0, 1.0);
+    assert!(
+        (dof.evaluate_signed_coc(5.5) - gpu_coc).abs() < 1e-6,
+        "CPU evaluate_signed_coc ({}) must match GPU to_uniform dof_signed_coc ({gpu_coc})",
+        dof.evaluate_signed_coc(5.5)
+    );
+
+    // 3. `ShIrradianceL2::project` and `PrefilteredEnvMap3d::from_sky` must sanitize NaN / +Inf radiance!
+    let sh_nan = ShIrradianceL2::project(|_| glam::Vec3::splat(f32::NAN));
+    assert!(
+        sh_nan.coeffs.iter().flatten().all(|v| v.is_finite()),
+        "ShIrradianceL2::project must sanitize NaN radiance samples: {:?}",
+        sh_nan.coeffs
+    );
+    let env_inf = PrefilteredEnvMap3d::from_sky(
+        [0.0, 0.2, 0.6],
+        [0.0, 0.5, 0.9],
+        [0.0, 0.1, 0.2],
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.8],
+        f32::INFINITY,
+    );
+    // Zero red channel * +Inf intensity must NOT produce NaN -> 255 white blow-out on red!
+    let mip0 = &env_inf.mips[0];
+    assert!(
+        mip0.as_chunks::<4>().0.iter().all(|px| px[0] == 0),
+        "PrefilteredEnvMap3d::from_sky with 0.0 red channel and +Inf intensity_scale must not produce 0.0 * Inf = NaN -> 255 red blow-out"
+    );
+}

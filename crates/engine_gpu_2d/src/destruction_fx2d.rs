@@ -873,10 +873,22 @@ impl CosmeticFxPool2d {
             return;
         }
         let cap = |n: u32| usize::try_from(n).unwrap_or(0);
-        self.shards.truncate(cap(budget.max_shards));
-        self.dust.truncate(cap(budget.max_dust));
-        self.sparks.truncate(cap(budget.max_sparks));
-        self.cues.truncate(cap(budget.max_cues));
+        let c_shards = cap(budget.max_shards);
+        if self.shards.len() > c_shards {
+            self.shards.drain(0..self.shards.len() - c_shards);
+        }
+        let c_dust = cap(budget.max_dust);
+        if self.dust.len() > c_dust {
+            self.dust.drain(0..self.dust.len() - c_dust);
+        }
+        let c_sparks = cap(budget.max_sparks);
+        if self.sparks.len() > c_sparks {
+            self.sparks.drain(0..self.sparks.len() - c_sparks);
+        }
+        let c_cues = cap(budget.max_cues);
+        if self.cues.len() > c_cues {
+            self.cues.drain(0..self.cues.len() - c_cues);
+        }
         if self.shards.capacity() < cap(budget.max_shards) {
             self.shards
                 .reserve_exact(cap(budget.max_shards) - self.shards.len());
@@ -1973,11 +1985,23 @@ impl Fnv64 {
         self.bytes(&v.to_le_bytes());
     }
     fn f32(&mut self, v: f32) {
-        let bits = if v == 0.0 { 0 } else { v.to_bits() };
+        let bits = if v == 0.0 {
+            0
+        } else if v.is_nan() {
+            0x7fc0_0000_u32
+        } else {
+            v.to_bits()
+        };
         self.u32(bits);
     }
     fn f64(&mut self, v: f64) {
-        let bits = if v == 0.0 { 0 } else { v.to_bits() };
+        let bits = if v == 0.0 {
+            0
+        } else if v.is_nan() {
+            0x7ff8_0000_0000_0000_u64
+        } else {
+            v.to_bits()
+        };
         self.u64(bits);
     }
     const fn finish(&self) -> u64 {

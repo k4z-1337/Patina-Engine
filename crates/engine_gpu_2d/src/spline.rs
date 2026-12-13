@@ -349,10 +349,29 @@ impl Spline2d {
                 s.tangent[1],
                 s.arc_length_px,
             ] {
-                // Quantize to 1/256 px to eliminate platform libm ULP noise while proving geometry identity.
-                #[allow(clippy::cast_possible_truncation)]
-                let q = (v * 256.0).round().clamp(-2_000_000.0, 2_000_000.0) as i32;
-                mix(&q.to_le_bytes());
+                // Quantize to 1/256 px in i64 across [-3.5e16, 3.5e16] px (strictly within i64) to
+                // eliminate platform libm ULP noise without colliding coordinates beyond +-7,812.5 px;
+                // finite magnitudes above 9.0e18 / 256 have integer ULPs >> 1 px and hash exact f32 bits.
+                let scaled = (f64::from(v) * 256.0).round();
+                if (-9.0e18_f64..=9.0e18_f64).contains(&scaled) {
+                    // Bound proven: |scaled| <= 9.0e18 < i64::MAX (9.223e18).
+                    #[allow(clippy::cast_possible_truncation)]
+                    let q = scaled as i64;
+                    mix(&[1]);
+                    mix(&q.to_le_bytes());
+                } else if v.is_finite() {
+                    let bits = if v == 0.0 { 0_u32 } else { v.to_bits() };
+                    mix(&[2]);
+                    mix(&bits.to_le_bytes());
+                } else {
+                    let bits = if v.is_nan() {
+                        0x7fc0_0000_u32
+                    } else {
+                        v.to_bits()
+                    };
+                    mix(&[0]);
+                    mix(&bits.to_le_bytes());
+                }
             }
         }
         h
@@ -505,27 +524,38 @@ pub fn emit_spline_terrain_sprites(
         .iter()
         .map(|s| s.pos_px[0])
         .fold(f32::NEG_INFINITY, f32::max);
-    let col_w = style.fill_column_width_px.max(1.0);
+    let col_w = if style.fill_column_width_px.is_finite() {
+        style.fill_column_width_px.clamp(1.0, 1.0e6)
+    } else {
+        2.0
+    };
+    let clean_fill_tint = style.fill_tint.map(|c| if c.is_finite() { c } else { 1.0 });
+    let clean_sort_y = if style.sort_y.is_finite() {
+        style.sort_y
+    } else {
+        0.0
+    };
     let mut emitted = 0u32;
 
-    if min_x.is_finite() && max_x.is_finite() && max_x > min_x {
+    if min_x.is_finite() && max_x.is_finite() && max_x > min_x && style.fill_bottom_y_px.is_finite()
+    {
         let mut x = min_x;
         let mut col_idx = 0u64;
         while x < max_x && col_idx < 4096 {
             let sample_x = (x + col_w * 0.5).min(max_x);
             if let Some((surf_y, _)) = Spline2d::height_at_x(samples, sample_x) {
-                let h = style.fill_bottom_y_px - surf_y;
-                if h > 0.5 {
+                let h = f64::from(style.fill_bottom_y_px) - f64::from(surf_y);
+                if h.is_finite() && h > 0.5 {
                     out.push(Sprite2d {
                         texture: style.fill_texture,
                         normal_texture: None,
                         pos_px: [x, surf_y],
-                        size_px: [col_w + 0.5, h],
+                        size_px: [col_w + 0.5, f64_to_finite_f32(h)],
                         uv_rect: [0.0, 0.0, 1.0, 1.0],
-                        tint: style.fill_tint,
+                        tint: clean_fill_tint,
                         layer: style.layer,
                         blend: BlendMode::Opaque,
-                        sort_y: style.sort_y,
+                        sort_y: clean_sort_y,
                         rotation_rad: 0.0,
                         sway_shear_x: 0.0,
                         pivot_uv: [0.5, 0.5],
@@ -556,7 +586,7 @@ pub fn emit_spline_terrain_sprites(
             tint: style.cap_tint,
             layer: style.layer,
             blend: BlendMode::AlphaBlend,
-            sort_y: style.sort_y + 0.01,
+            sort_y: clean_sort_y + 0.01,
         },
         stable_id_base.saturating_add(10_000),
         out,

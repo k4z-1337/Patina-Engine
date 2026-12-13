@@ -81,25 +81,26 @@ impl DepthOfField3dSettings {
                 0.0
             };
         }
+        let def = Self::default();
         let focus = if self.focus_distance.is_finite() {
-            self.focus_distance.clamp(0.1, 1.0e6)
+            self.focus_distance.clamp(0.1, 1.0e7)
         } else {
-            8.0
+            def.focus_distance
         };
         let range = if self.focus_range.is_finite() {
-            self.focus_range.clamp(0.05, 1.0e5)
+            self.focus_range.clamp(0.05, 1.0e6)
         } else {
-            2.0
+            def.focus_range
         };
         let near_scale = if self.near_blur_scale.is_finite() {
-            self.near_blur_scale.clamp(0.0, 16.0)
+            self.near_blur_scale.clamp(0.0, 4.0)
         } else {
-            1.0
+            def.near_blur_scale
         };
         let far_scale = if self.far_blur_scale.is_finite() {
-            self.far_blur_scale.clamp(0.0, 16.0)
+            self.far_blur_scale.clamp(0.0, 4.0)
         } else {
-            1.0
+            def.far_blur_scale
         };
         let delta = linear_depth - focus;
         if !delta.is_finite() || delta.abs() <= range {
