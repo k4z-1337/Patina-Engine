@@ -22,6 +22,7 @@ use engine_gpu::{BlendMode, GpuDevice, GpuError, TextureSlotHandle};
 use serde::{Deserialize, Serialize};
 
 use crate::renderer::{Renderer2d, Sprite2d};
+use crate::shapes::{SdfShapeKind2d, VectorShape2d};
 use crate::sort_key::Layer2d;
 
 /// Policy cap on width or height of destructible sprite art (`4096` px).
@@ -554,6 +555,420 @@ pub fn rasterize<'a>(
             }
         }
     }
+}
+
+/// Lossless 96-bit [`PieceKey`] picking result for 2D [`ArtQuad`]s ([`pick_art_quads_2d`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ArtQuadPickHit2d {
+    /// Full 96-bit `(structure: u64, piece: u32)` piece identifier.
+    pub key: PieceKey,
+    /// Zero-based index into the submitted `quads` slice.
+    pub quad_index: u32,
+    /// Local normalized crop coordinates `[u, v]` in `[0.0, 1.0]`.
+    pub local_uv: [f32; 2],
+    /// Sampled straight-alpha texel `[r, g, b, a]` multiplied by `quad.tint` (`quad.tint` when no
+    /// [`Art`] lookup is supplied).
+    pub tinted_texel_rgba: [u8; 4],
+}
+
+/// Lossless 96-bit [`PieceKey`] picking result for untextured fallback [`DrawBody2d`] boxes
+/// ([`pick_draw_bodies_2d`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawBodyPickHit2d {
+    /// Full 96-bit `(structure: u64, piece: u32)` piece identifier.
+    pub key: PieceKey,
+    /// Zero-based index into the submitted `bodies` slice.
+    pub body_index: u32,
+    /// Zero-based index into `bodies[body_index].boxes`.
+    pub box_index: u32,
+    /// Lifecycle state of the struck body.
+    pub state: PieceState2d,
+}
+
+/// Studio / gameplay 2D destructible piece selection wireframe settings
+/// ([`emit_art_quad_selection_gizmos_2d`], [`emit_draw_body_selection_gizmos_2d`]).
+///
+/// Defaults to `enabled: false` (zero emitted shapes, zero overhead).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PieceSelection2dSettings {
+    /// Master enable switch (`false` by default).
+    pub enabled: bool,
+    /// Specific 96-bit [`PieceKey`]s (`{ structure: u64, piece: u32 }`) to highlight individually.
+    pub selected_piece_keys: Vec<PieceKey>,
+    /// Owning destructible `structure: u64` IDs whose visible pieces should all be highlighted.
+    pub selected_structures: Vec<u64>,
+    /// Linear RGBA outline stroke color (default Studio orange `[1.0, 0.62, 0.10, 1.0]`).
+    pub outline_rgba: [f32; 4],
+    /// Optional subtle linear RGBA interior highlight fill (`alpha = 0.0` = wireframe only).
+    pub fill_rgba: [f32; 4],
+    /// Wireframe stroke width in world pixels (default `1.5`).
+    pub stroke_width_px: f32,
+    /// Target 2D render layer (default [`Layer2d::UI`] so outlines render unlit on top of 2D lighting).
+    pub layer: Layer2d,
+}
+
+impl Default for PieceSelection2dSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            selected_piece_keys: Vec::new(),
+            selected_structures: Vec::new(),
+            outline_rgba: [1.0, 0.62, 0.10, 1.0],
+            fill_rgba: [1.0, 0.65, 0.15, 0.14],
+            stroke_width_px: 1.5,
+            layer: Layer2d::UI,
+        }
+    }
+}
+
+impl PieceSelection2dSettings {
+    /// Creates an enabled 2D selection highlight targeting `selected_piece_keys`.
+    #[must_use]
+    pub fn piece_keys(selected_piece_keys: Vec<PieceKey>) -> Self {
+        Self {
+            enabled: true,
+            selected_piece_keys,
+            ..Self::default()
+        }
+    }
+
+    /// Creates an enabled 2D selection highlight targeting all pieces of `selected_structures`.
+    #[must_use]
+    pub fn structures(selected_structures: Vec<u64>) -> Self {
+        Self {
+            enabled: true,
+            selected_structures,
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when at least one [`PieceKey`] or `structure` filter is active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && (!self.selected_piece_keys.is_empty() || !self.selected_structures.is_empty())
+    }
+
+    /// Returns `true` when `key` matches [`Self::selected_piece_keys`] or [`Self::selected_structures`].
+    #[must_use]
+    pub fn is_selected(&self, key: PieceKey) -> bool {
+        self.is_active()
+            && (self.selected_piece_keys.contains(&key)
+                || self.selected_structures.contains(&key.structure))
+    }
+}
+
+/// Picks all [`ArtQuad`]s at `world_px` in **front-to-back** reverse painter order, preserving the
+/// full lossless 96-bit [`PieceKey`] (`{ structure: u64, piece: u32 }`).
+///
+/// When `art` is `Some(lookup)`, tests the exact nearest-neighbor source texel matching
+/// [`rasterize`] and skips transparent crop pixels whose tinted alpha is `< min_alpha.max(1)` so
+/// clicking a transparent corner of a rotated foreground shard passes cleanly through to solid
+/// pieces behind it.
+#[must_use]
+pub fn pick_art_quads_2d<'a>(
+    world_px: [f32; 2],
+    quads: &[ArtQuad],
+    art: Option<&dyn Fn(u64) -> Option<&'a Art>>,
+    min_alpha: u8,
+) -> Vec<ArtQuadPickHit2d> {
+    if !world_px[0].is_finite() || !world_px[1].is_finite() {
+        return Vec::new();
+    }
+    let alpha_floor = u32::from(min_alpha.max(1));
+    let mut hits = Vec::new();
+    for (idx, q) in quads.iter().enumerate().rev() {
+        if q.tint[3] == 0
+            || !q.centre[0].is_finite()
+            || !q.centre[1].is_finite()
+            || !q.half[0].is_finite()
+            || !q.half[1].is_finite()
+            || q.half[0] <= 0.0
+            || q.half[1] <= 0.0
+            || !q.rotation.is_finite()
+            || q.src[2] == 0
+            || q.src[3] == 0
+        {
+            continue;
+        }
+        let Ok(quad_index) = u32::try_from(idx) else {
+            continue;
+        };
+        let dx = world_px[0] - q.centre[0];
+        let dy = world_px[1] - q.centre[1];
+        let (s, c) = q.rotation.sin_cos();
+        let lx = dx * c + dy * s + q.half[0];
+        let ly = -dx * s + dy * c + q.half[1];
+        let w = q.half[0] * 2.0;
+        let h = q.half[1] * 2.0;
+        if !(0.0..w).contains(&lx) || !(0.0..h).contains(&ly) {
+            continue;
+        }
+        let tinted_texel_rgba = if let Some(lookup) = art {
+            let Some(a) = lookup(q.structure) else {
+                continue;
+            };
+            if a.validate().is_err() {
+                continue;
+            }
+            // Non-negative and bounded below `2 * half`.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (tx, ty) = (lx as u32, ly as u32);
+            if tx >= q.src[2] || ty >= q.src[3] {
+                continue;
+            }
+            let sx = q.src[0].saturating_add(tx);
+            let sy = q.src[1].saturating_add(ty);
+            if sx >= a.width || sy >= a.height {
+                continue;
+            }
+            let Ok(si) = usize::try_from((u64::from(sy) * u64::from(a.width) + u64::from(sx)) * 4)
+            else {
+                continue;
+            };
+            let texel = &a.rgba8[si..si + 4];
+            let eff_a = u32::from(texel[3]) * u32::from(q.tint[3]) / 255;
+            if eff_a < alpha_floor {
+                continue;
+            }
+            [
+                u8::try_from(u32::from(texel[0]) * u32::from(q.tint[0]) / 255).unwrap_or(255),
+                u8::try_from(u32::from(texel[1]) * u32::from(q.tint[1]) / 255).unwrap_or(255),
+                u8::try_from(u32::from(texel[2]) * u32::from(q.tint[2]) / 255).unwrap_or(255),
+                u8::try_from(eff_a).unwrap_or(255),
+            ]
+        } else {
+            if u32::from(q.tint[3]) < alpha_floor {
+                continue;
+            }
+            q.tint
+        };
+        hits.push(ArtQuadPickHit2d {
+            key: q.key(),
+            quad_index,
+            local_uv: [(lx / w).clamp(0.0, 1.0), (ly / h).clamp(0.0, 1.0)],
+            tinted_texel_rgba,
+        });
+    }
+    hits
+}
+
+/// Returns the single topmost [`ArtQuad`] at `world_px` (honoring `art` texel alpha when supplied).
+#[must_use]
+pub fn pick_top_art_quad_2d<'a>(
+    world_px: [f32; 2],
+    quads: &[ArtQuad],
+    art: Option<&dyn Fn(u64) -> Option<&'a Art>>,
+    min_alpha: u8,
+) -> Option<ArtQuadPickHit2d> {
+    pick_art_quads_2d(world_px, quads, art, min_alpha)
+        .into_iter()
+        .next()
+}
+
+/// Picks all untextured fallback [`DrawBody2d`] piece boxes for `structure` containing `world_px`
+/// in **front-to-back** reverse submission order (`PieceState2d::Gone` bodies are skipped).
+#[must_use]
+pub fn pick_draw_bodies_2d(
+    world_px: [f32; 2],
+    structure: u64,
+    bodies: &[DrawBody2d],
+    apply_cues: bool,
+) -> Vec<DrawBodyPickHit2d> {
+    if !world_px[0].is_finite() || !world_px[1].is_finite() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for (body_idx, body) in bodies.iter().enumerate().rev() {
+        if body.state == PieceState2d::Gone
+            || !body.position[0].is_finite()
+            || !body.position[1].is_finite()
+            || !body.rotation.is_finite()
+        {
+            continue;
+        }
+        let Ok(body_index) = u32::try_from(body_idx) else {
+            continue;
+        };
+        let sag = if apply_cues && body.sag_px.is_finite() {
+            body.sag_px
+        } else {
+            0.0
+        };
+        let at = [body.position[0], body.position[1] + sag];
+        let (s, c) = body.rotation.sin_cos();
+        for (box_idx, b) in body.boxes.iter().enumerate().rev() {
+            if !b.offset[0].is_finite()
+                || !b.offset[1].is_finite()
+                || !b.half[0].is_finite()
+                || !b.half[1].is_finite()
+                || b.half[0] <= 0.0
+                || b.half[1] <= 0.0
+            {
+                continue;
+            }
+            let Ok(box_index) = u32::try_from(box_idx) else {
+                continue;
+            };
+            let o = rotate_2d(b.offset, body.rotation);
+            let cx = at[0] + o[0];
+            let cy = at[1] + o[1];
+            let dx = world_px[0] - cx;
+            let dy = world_px[1] - cy;
+            let lx = dx * c + dy * s;
+            let ly = -dx * s + dy * c;
+            if lx.abs() <= b.half[0] && ly.abs() <= b.half[1] {
+                hits.push(DrawBodyPickHit2d {
+                    key: PieceKey::new(structure, b.piece),
+                    body_index,
+                    box_index,
+                    state: body.state,
+                });
+            }
+        }
+    }
+    hits
+}
+
+/// Returns the single topmost untextured fallback [`DrawBody2d`] piece box at `world_px`.
+#[must_use]
+pub fn pick_top_draw_body_2d(
+    world_px: [f32; 2],
+    structure: u64,
+    bodies: &[DrawBody2d],
+    apply_cues: bool,
+) -> Option<DrawBodyPickHit2d> {
+    pick_draw_bodies_2d(world_px, structure, bodies, apply_cues)
+        .into_iter()
+        .next()
+}
+
+/// Emits rotated [`VectorShape2d`] Studio selection outlines (`SdfShapeKind2d::RoundedRect`) into
+/// `out` for every [`ArtQuad`] matching `selection` (`0` shapes emitted when `!selection.is_active()`).
+pub fn emit_art_quad_selection_gizmos_2d(
+    quads: &[ArtQuad],
+    selection: &PieceSelection2dSettings,
+    base_stable_id: u64,
+    out: &mut Vec<VectorShape2d>,
+) -> u32 {
+    if !selection.is_active() {
+        return 0;
+    }
+    let stroke_w = if selection.stroke_width_px.is_finite() {
+        selection.stroke_width_px.clamp(0.5, 16.0)
+    } else {
+        1.5
+    };
+    let mut emitted = 0u32;
+    for (i, q) in quads.iter().enumerate() {
+        if !selection.is_selected(q.key())
+            || q.tint[3] == 0
+            || !q.centre[0].is_finite()
+            || !q.centre[1].is_finite()
+            || !q.half[0].is_finite()
+            || !q.half[1].is_finite()
+            || q.half[0] <= 0.0
+            || q.half[1] <= 0.0
+            || !q.rotation.is_finite()
+        {
+            continue;
+        }
+        out.push(VectorShape2d {
+            kind: SdfShapeKind2d::RoundedRect,
+            center_px: q.centre,
+            half_extents_px: q.half,
+            rotation_rad: q.rotation,
+            param_px: 0.0,
+            stroke_width_px: stroke_w,
+            aa_width_px: 0.0,
+            fill_rgba: selection.fill_rgba,
+            stroke_rgba: selection.outline_rgba,
+            shadow_rgba: [0.0; 4],
+            shadow_offset_px: [0.0; 2],
+            shadow_blur_px: 0.0,
+            layer: selection.layer,
+            blend: BlendMode::AlphaBlend,
+            sort_y: q.centre[1] + q.half[1],
+            clip_rect_px: None,
+            stable_id: base_stable_id.saturating_add(u64::try_from(i).unwrap_or(0)),
+        });
+        emitted = emitted.saturating_add(1);
+    }
+    emitted
+}
+
+/// Emits rotated [`VectorShape2d`] Studio selection outlines into `out` for every untextured
+/// fallback [`DrawBody2d`] piece box of `structure` matching `selection`.
+pub fn emit_draw_body_selection_gizmos_2d(
+    structure: u64,
+    bodies: &[DrawBody2d],
+    apply_cues: bool,
+    selection: &PieceSelection2dSettings,
+    base_stable_id: u64,
+    out: &mut Vec<VectorShape2d>,
+) -> u32 {
+    if !selection.is_active() {
+        return 0;
+    }
+    let stroke_w = if selection.stroke_width_px.is_finite() {
+        selection.stroke_width_px.clamp(0.5, 16.0)
+    } else {
+        1.5
+    };
+    let mut emitted = 0u32;
+    let mut seq = 0u64;
+    for body in bodies {
+        if body.state == PieceState2d::Gone
+            || !body.position[0].is_finite()
+            || !body.position[1].is_finite()
+            || !body.rotation.is_finite()
+        {
+            continue;
+        }
+        let sag = if apply_cues && body.sag_px.is_finite() {
+            body.sag_px
+        } else {
+            0.0
+        };
+        let at = [body.position[0], body.position[1] + sag];
+        for b in &body.boxes {
+            let key = PieceKey::new(structure, b.piece);
+            if !selection.is_selected(key)
+                || !b.offset[0].is_finite()
+                || !b.offset[1].is_finite()
+                || !b.half[0].is_finite()
+                || !b.half[1].is_finite()
+                || b.half[0] <= 0.0
+                || b.half[1] <= 0.0
+            {
+                continue;
+            }
+            let o = rotate_2d(b.offset, body.rotation);
+            let center = [at[0] + o[0], at[1] + o[1]];
+            out.push(VectorShape2d {
+                kind: SdfShapeKind2d::RoundedRect,
+                center_px: center,
+                half_extents_px: b.half,
+                rotation_rad: body.rotation,
+                param_px: 0.0,
+                stroke_width_px: stroke_w,
+                aa_width_px: 0.0,
+                fill_rgba: selection.fill_rgba,
+                stroke_rgba: selection.outline_rgba,
+                shadow_rgba: [0.0; 4],
+                shadow_offset_px: [0.0; 2],
+                shadow_blur_px: 0.0,
+                layer: selection.layer,
+                blend: BlendMode::AlphaBlend,
+                sort_y: center[1] + b.half[1],
+                clip_rect_px: None,
+                stable_id: base_stable_id.saturating_add(seq),
+            });
+            seq = seq.saturating_add(1);
+            emitted = emitted.saturating_add(1);
+        }
+    }
+    emitted
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1457,5 +1872,141 @@ mod tests {
         assert!(!rep_disabled.enabled);
         assert_eq!(rep_disabled.emitted_sprites, 0);
         assert_eq!(batch.capacity(), 0);
+    }
+
+    #[test]
+    fn lossless_96bit_art_quad_and_draw_body_picking_and_selection_gizmos_honor_alpha_and_rotation()
+    {
+        // Two 96-bit structures whose `(structure << 32) ^ piece` would collide if packed lossily!
+        let struct_hi_a: u64 = 0x0001_0000_0000_0000;
+        let struct_hi_b: u64 = 0x0002_0000_0000_0000;
+        let key_back = PieceKey::new(struct_hi_a, 77);
+        let key_front = PieceKey::new(struct_hi_b, 77);
+        assert_eq!(
+            key_back.stable_sort_id(),
+            key_front.stable_sort_id(),
+            "demonstrate why 64-bit stable_sort_id is only a tie-breaker while PieceKey is lossless 96-bit"
+        );
+
+        // 4x4 art where left half (x < 2) is transparent (alpha=0) and right half (x >= 2) is opaque red!
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 2..4usize {
+                let i = (y * 4 + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[220, 40, 30, 255]);
+            }
+        }
+        let art_front = Art::new(4, 4, rgba, [2.0, 2.0]).unwrap();
+        let art_back = Art::new(4, 4, [40, 180, 240, 255].repeat(16), [2.0, 2.0]).unwrap();
+
+        let quads = [
+            ArtQuad {
+                structure: key_back.structure,
+                piece: key_back.piece,
+                centre: [20.0, 20.0],
+                half: [2.0, 2.0],
+                rotation: 0.0,
+                src: [0, 0, 4, 4],
+                tint: [255; 4],
+            },
+            ArtQuad {
+                structure: key_front.structure,
+                piece: key_front.piece,
+                centre: [20.0, 20.0],
+                half: [2.0, 2.0],
+                rotation: 0.0,
+                src: [0, 0, 4, 4],
+                tint: [255; 4],
+            },
+        ];
+        let lookup = |sid: u64| -> Option<&Art> {
+            if sid == key_front.structure {
+                Some(&art_front)
+            } else if sid == key_back.structure {
+                Some(&art_back)
+            } else {
+                None
+            }
+        };
+
+        // Clicking left half (18.5, 20.0) hits transparent texels on `front` -> passes through to `key_back`!
+        let hit_left =
+            pick_top_art_quad_2d([18.5, 20.0], &quads, Some(&lookup), 1).expect("left hit");
+        assert_eq!(hit_left.key, key_back);
+
+        // Clicking right half (21.5, 20.0) hits opaque texels on `front` -> returns lossless 96-bit `key_front`!
+        let hit_right =
+            pick_top_art_quad_2d([21.5, 20.0], &quads, Some(&lookup), 1).expect("right hit");
+        assert_eq!(hit_right.key, key_front);
+
+        // Selection gizmos: default disabled emits 0 shapes; selecting `key_front` emits 1 rotated UI shape.
+        let mut shapes = Vec::new();
+        assert_eq!(
+            emit_art_quad_selection_gizmos_2d(
+                &quads,
+                &PieceSelection2dSettings::default(),
+                100,
+                &mut shapes
+            ),
+            0
+        );
+        assert!(shapes.is_empty());
+
+        let sel = PieceSelection2dSettings::piece_keys(vec![key_front]);
+        assert_eq!(
+            emit_art_quad_selection_gizmos_2d(&quads, &sel, 100, &mut shapes),
+            1
+        );
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].layer, Layer2d::UI);
+
+        // Untextured fallback DrawBody2d rotated picking + selection gizmo emission (Gone skipped, sag honored).
+        let bodies = [
+            DrawBody2d {
+                id: "b0".to_owned(),
+                state: PieceState2d::Intact,
+                piece: Some(3),
+                position: [50.0, 40.0],
+                rotation: std::f32::consts::FRAC_PI_4,
+                boxes: vec![DrawBox2d {
+                    piece: 3,
+                    half: [6.0, 2.0],
+                    offset: [0.0, 0.0],
+                }],
+                stress: 0.8,
+                sag_px: 4.0,
+            },
+            DrawBody2d {
+                id: "gone".to_owned(),
+                state: PieceState2d::Gone,
+                piece: Some(4),
+                position: [50.0, 44.0],
+                rotation: 0.0,
+                boxes: vec![DrawBox2d {
+                    piece: 4,
+                    half: [10.0, 10.0],
+                    offset: [0.0, 0.0],
+                }],
+                stress: 0.0,
+                sag_px: 0.0,
+            },
+        ];
+        // With apply_cues=true, body 0 sags by +4.0 px to (50, 44); Gone body 1 is ignored!
+        let b_hit = pick_top_draw_body_2d([50.0, 44.0], struct_hi_a, &bodies, true)
+            .expect("sagged rotated fallback body hit");
+        assert_eq!(b_hit.key, PieceKey::new(struct_hi_a, 3));
+        let mut fb_shapes = Vec::new();
+        assert_eq!(
+            emit_draw_body_selection_gizmos_2d(
+                struct_hi_a,
+                &bodies,
+                true,
+                &PieceSelection2dSettings::structures(vec![struct_hi_a]),
+                200,
+                &mut fb_shapes,
+            ),
+            1
+        );
+        assert!((fb_shapes[0].center_px[1] - 44.0).abs() < 1e-5);
     }
 }

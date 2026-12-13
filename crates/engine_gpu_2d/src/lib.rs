@@ -55,10 +55,13 @@ pub use atlas::{
 };
 pub use camera::{Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d};
 pub use destruction2d::{
-    Art, ArtError2d, ArtFallbackReason2d, ArtQuad, CollapsePhase2d, DestructionArtCache2d,
-    DestructionBatch2d, DestructionPrepareReport2d, DrawBody2d, DrawBox2d, MAX_ART_SIDE, PieceKey,
-    PieceState2d, SAG_DRAW_M, art_quads_for_bodies, crop, generate_brick_wall_210_fixture,
-    generate_dollhouse_27_fixture, rasterize, stress_tint,
+    Art, ArtError2d, ArtFallbackReason2d, ArtQuad, ArtQuadPickHit2d, CollapsePhase2d,
+    DestructionArtCache2d, DestructionBatch2d, DestructionPrepareReport2d, DrawBody2d,
+    DrawBodyPickHit2d, DrawBox2d, MAX_ART_SIDE, PieceKey, PieceSelection2dSettings, PieceState2d,
+    SAG_DRAW_M, art_quads_for_bodies, crop, emit_art_quad_selection_gizmos_2d,
+    emit_draw_body_selection_gizmos_2d, generate_brick_wall_210_fixture,
+    generate_dollhouse_27_fixture, pick_art_quads_2d, pick_draw_bodies_2d, pick_top_art_quad_2d,
+    pick_top_draw_body_2d, rasterize, stress_tint,
 };
 pub use distortion::{
     DISTORTION_2D_WGSL, Distortion2d, DistortionShape2d, GpuDistortion2d, MAX_DISTORTIONS_2D,
