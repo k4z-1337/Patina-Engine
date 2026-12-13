@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), and a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), and a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -2254,9 +2254,89 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Run:** `cargo fmt --all --check`; `cargo test` for `engine_destruction`, `engine_destruction_2d` and `engine_destruction_3d` (57), `engine_script` (53), `engine_scene` (27, `project-files` 39, all features 49), `engine_mcp` (205), `engine_editor` (163), `engine_sprite` (`scene` 23, `destruction` 31), `engine` `area_streaming` (5) and `destruction2d` (6), `engine_playtest` (4); clippy `-D warnings` on those, and for `wasm32-unknown-unknown` `engine_destruction`, `engine_destruction_2d`, `engine_script`, `engine_scene`, `engine_editor` and the authored scene example; `cargo check --workspace --all-targets`; the browser gates (painted, starter, lit, material, meadowbrook, wall, cooked, scripthit, cues, native and authored), 10 on WebGPU and 10 on WebGL2, each asserting the backend wgpu selected. All green. The new rule reads only piece roles and whether a shape is present, with no widths, casts or offsets; its index is an in-memory `usize` and appears only in the finding's text path. The tests ran on 64-bit native Linux, and the destruction crates were also checked by clippy for `wasm32`.
     - **Remains:**
       - **Newly named, still Play-only:** a side view's other refusals:
-        - gravity not along -y (`destruction.not_side_view`, 2D only, as a 3D view stands any gravity);
+        - gravity not along -y (`destruction.not_side_view`, 2D only, as a 3D view stands any gravity); taken in item 95;
         - a piece beyond 1,000,000 px of the origin (`destruction.out_of_range_2d`, which turns on the entity's position and the world's pixels per metre);
         - the 2D solver refusing a body (`destruction.solver_refused`).
+      - **From item 93:** torn reads under the limit, and write by path.
+      - **From item 92:**
+        - ordinary map open and load unbounded, and Studio saving and autosaving at any size;
+        - Recover Crash Autosave offered for a copy that will be refused;
+        - no MCP map recovery verb.
+      - **From item 91:**
+        - the open-time FIFO race and its `libc` dependency decision;
+        - no device/inode check off Unix.
+      - **Still named:**
+        - the aggregate export limits;
+        - browser Studio not reporting destructibles;
+        - export's `component_files` wording differing from Play's and validation's;
+        - the `destruction` tool's warning for an uncooked destructible;
+        - the over-limit script held-copy difference;
+        - the registry difference;
+        - the non-UTF-8 wording;
+        - held-copy differences;
+        - held drafts unsaved;
+        - number spelling;
+        - the general `UnknownField` decision;
+        - no Studio dry-run UI;
+        - MCP loop preview and no held draft over MCP;
+        - decoding bounded only by the file limit.
+
+95. **A structure whose gravity is not along -y is judged once, in shared 2D code, before Play (hub #2705, queue item 3).**
+    - **Reproduced at `b54d9e6`** on item 77's fixture, with the signpost (#4) destructible from `structures/wall.structure.json` holding the dollhouse with its gravity changed:
+      - **Where it is refused:** only inside `SideView2d::build` (`engine_destruction_2d`). After `StructureDef::check` it refused gravity not exactly `[0, <0, 0]`, before shapes. The 2D view had no test of it.
+      - **Play and `debug_session`:** `Destruction2d::build` skipped the structure. Play logged, for example, "Destructible 4 does not stand in Play: destruction.not_side_view at gravity (expected gravity along -y, as recipes cook it, got [0.0, 0.0, -9.81]). A side view stands structures cooked with y up."
+      - **Everything else accepted it:**
+        - the shared check (`check_full`, behind `cooked`), and so the `destruction` tool and inspector (`ok: true`, no findings);
+        - Studio's Problems list and MCP's `scene_validate` (silent);
+        - preflight and the real export (accepted).
+        - Cases: tilted `[0, -9.81, 0.5]`, upside down `[0, 9.81, 0]`, z-down `[0, 0, -9.81]`, and z-down as a cover.
+      - **An order mismatch from item 94:** four pillars cooked z-down, as a cover, were reported by validation as `shapeless_piece` while Play said `not_side_view`.
+      - **What is 2D-specific, from code:**
+        - The scene's `engine.destructible` is stood only by the 2D side view: `engine_destruction_2d::runtime::Destruction2d`, used by Studio's Play, MCP's `debug_session` and the exported destruction player (`engine::destruction2d`).
+        - `engine_destruction_3d::StructureView3d` has no user outside its crate. It never reads a structure's gravity, so it stands any.
+        - The view-neutral checks are `StructureDef::check` and `validate` in `engine_destruction`, and the 3D view relies on `check`. The scene check's analysis and its 2D and 3D budget tables are also view-neutral.
+      - **Neighbours that stand honestly:**
+        - gravity along -y at any strength (moon `[0, -1.62, 0]`), including `-0.0` components;
+        - recipes (always cooked `[0, -9.81, 0]`);
+        - the same structure in a 3D view.
+        - Zero gravity was already the data checks' `destruction.bad_gravity`, reported alike everywhere.
+    - **Fix:**
+      - **The rule, in shared 2D code:** `StructureDef::not_side_view()` in `engine_destruction` holds the view's exact test and words. It is built only with the crate's existing `side-view-2d` feature, the one `engine_destruction_2d` and `engine_scene`'s `destruction` feature enable. It is no part of `check` or `validate`, and `engine_destruction_3d`, which enables only `structure-3d`, cannot call it. `SideView2d::build` now builds its refusal from it.
+      - **Judged in the scene-destructible check:** `check_full` reports it as an error at `<file>#gravity`. A scene destructible is stood by the 2D side view and nothing else, so judging it there is honest for every path that stands one.
+      - **Order, from code:** only when nothing else is wrong (after the data, load, source and file findings), then gravity, then shapes, as `SideView2d::build` judges them after `check`. At most one side-view finding, so no double reporting with items 77-80 or 94: it is one more first finding of item 77's single problem.
+      - **What each path does now:**
+        - the `destruction` tool and inspector report it for the scene destructible they judge, the 2D side view's structure; its analysis and both budget tables are still reported;
+        - Play and `debug_session` skip it, through `cooked_from`, as for any refused structure;
+        - both hosts report `scene.structure_unusable` word for word;
+        - preflight and the real export refuse with it.
+    - **Unchanged:**
+      - What stands in Play.
+      - The author's gravity: never rewritten or normalised.
+      - The refusal's code and words.
+      - The 3D view.
+      - Every other validation, Play, preflight, export and destruction refusal and its wording.
+    - **Named changes:**
+      - **Play's log:** the path gains the file prefix (`structures/wall.structure.json#gravity`, was `gravity`), as in item 94.
+      - **The `destruction` tool:** it now reports this finding (`ok: false`).
+      - **The order:** a structure both off -y and shapeless is now reported for its gravity, as Play always said; it was `shapeless_piece` since item 94.
+      - **Future 3D scene runtime:** if one stands scene destructibles, the side-view findings must be chosen per view. That is not needed today.
+    - **Tests:**
+      - **`engine_mcp` `structure_files` (5, new):**
+        - **The off -y cases:** tilted, upside down, z-down, and z-down as a cover. Each gives the exact finding from the `destruction` tool, the exact problem in both hosts, the preflight and real-export refusal built from that finding, and Play's exact log line.
+        - **Gravity before shapes:** four pillars z-down as a cover are reported once, for their gravity, as Play says.
+        - **Along -y stands:** -9.81, moon and `-0.0` are clean, export and stand. Zero gravity keeps its single `bad_gravity`.
+        - **Prefab and instance:** a prefab's z-down structure is reported on #12, refused by export, and an instance override naming the dollhouse is clean.
+        - **Recooking with y up** clears both hosts; export accepts and Play stands it.
+      - **`engine_destruction_2d` `dollhouse`:** the view's refusal, word for word, equals `not_side_view()`, and moon gravity passes.
+      - **`engine_destruction_3d` `view` (new):** a column turned z-down stands in a 3D view, one fixed body per structural piece.
+      - **Failed on the old code:** with `b54d9e6`'s check, the four off -y tests fail (no finding; validation silent; export accepted; the order mismatch). The along -y test passes on both.
+      - **Mutations:**
+        - Dropping the gravity judgement fails those 4.
+        - Judging shapes before gravity fails the order test.
+      - **Existing tests pass:** `structure_files`, `destruction`, the 2D and 3D view tests, `validate`, export and editor tests.
+    - **Run:** `cargo fmt --all --check`; `cargo test` for `engine_destruction`, `engine_destruction_2d` and `engine_destruction_3d` (58), `engine_script` (53), `engine_scene` (27, `project-files` 39, all features 49), `engine_mcp` (210), `engine_editor` (163), `engine_sprite` (`scene` 23, `destruction` 31), `engine` `area_streaming` (5) and `destruction2d` (6), `engine_playtest` (4); clippy `-D warnings` on those (the destruction crates with and without `side-view-2d`), and for `wasm32-unknown-unknown` `engine_destruction`, `engine_destruction_2d`, `engine_script`, `engine_scene`, `engine_editor` and the authored scene example; `cargo check --workspace --all-targets`; the browser gates (painted, starter, lit, material, meadowbrook, wall, cooked, scripthit, cues, native and authored), 10 on WebGPU and 10 on WebGL2, each asserting the backend wgpu selected. All green. The rule compares the cooked `f64` gravity as the view always did, with no widths, casts or offsets, and its words carry the author's gravity unchanged. The tests ran on 64-bit native Linux, and the destruction crates were also checked by clippy for `wasm32`.
+    - **Remains:**
+      - **Still Play-only:** a piece beyond 1,000,000 px of the origin (`destruction.out_of_range_2d`), and the 2D solver refusing a body (`destruction.solver_refused`).
       - **From item 93:** torn reads under the limit, and write by path.
       - **From item 92:**
         - ordinary map open and load unbounded, and Studio saving and autosaving at any size;
@@ -2285,7 +2365,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-94).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-95).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
