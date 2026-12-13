@@ -40,6 +40,7 @@ pub mod culling;
 pub mod debris3d;
 pub mod debug_lines;
 pub mod decals;
+pub mod destruction_fx3d;
 pub mod dof_fxaa;
 pub mod foliage3d;
 pub mod geometry;
@@ -94,6 +95,11 @@ pub use debug_lines::{
 pub use decals::{
     DECAL_3D_WGSL, Decal3d, DecalBatch3d, DecalBlend3d, DecalGpu3d, DecalPassUniform3d,
     DecalShape3d, DecalTable3d, MAX_DECALS_3D, decal_unit_cube_geometry,
+};
+pub use destruction_fx3d::{
+    COSMETIC_FX_TICK_SECONDS, CosmeticFxBudget3d, CosmeticFxPool3d, DamageKind3d,
+    EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D, FxEventContext3d, FxIngestReport3d, FxJournalEvent3d,
+    MaterialPreset3d, cosmetic_fx_golden_digest,
 };
 pub use dof_fxaa::{
     DOF_BOKEH_3D_WGSL, DepthOfField3dSettings, DofUniform3d, FXAA_3D_WGSL, Fxaa3dSettings,

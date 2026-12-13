@@ -8808,3 +8808,298 @@ fn live_3d_destruction_chunk3_cues_preset_budgets_and_piece_key_picking() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU proofs"
+)]
+fn live_3d_cosmetic_destruction_fx_shards_dust_sparks_scorch_reset_and_100km() {
+    use engine_gpu_3d::{
+        BillboardBatch3d, CosmeticFxBudget3d, CosmeticFxPool3d, DamageKind3d, DebrisBatchPool3d,
+        DebrisBudget3d, DebrisChunkInput3d, DebrisMaterialEntry3d, DecalBatch3d,
+        DestructionPreset3d, FxEventContext3d, FxJournalEvent3d, MaterialPreset3d,
+        generate_fractured_chunk_lod0, generate_fractured_chunk_lod1,
+    };
+
+    if !gpu_tests_enabled() {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let (w, h) = (320u32, 180u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let floor = renderer
+        .upload_mesh(&mut gpu, "fx_floor", &generate_ground_plane(24.0, 4.0))
+        .unwrap();
+    let wall = renderer
+        .upload_mesh(&mut gpu, "fx_wall", &generate_box([1.6, 1.2, 0.25]))
+        .unwrap();
+    let lod0 = renderer
+        .upload_mesh(
+            &mut gpu,
+            "fx_lod0",
+            &generate_fractured_chunk_lod0([1.0, 1.0, 1.0]),
+        )
+        .unwrap();
+    let lod1 = renderer
+        .upload_mesh(
+            &mut gpu,
+            "fx_lod1",
+            &generate_fractured_chunk_lod1([1.0, 1.0, 1.0]),
+        )
+        .unwrap();
+    let materials = [
+        DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.78, 0.76, 0.72], 0.0, 0.85),
+            lod0_mesh: lod0,
+            lod1_mesh: lod1,
+        },
+        DebrisMaterialEntry3d {
+            material: Material3d::pbr([0.62, 0.64, 0.68], 0.9, 0.35),
+            lod0_mesh: lod0,
+            lod1_mesh: lod1,
+        },
+    ];
+    let budget = DebrisBudget3d::for_preset_3d(DestructionPreset3d::Cosmetic, false);
+    let wall_structure: u64 = 0x0001_0000_0000_0042;
+    let rail_structure: u64 = 0x0002_0000_0000_0007;
+
+    let script = |origin: [f64; 3]| -> Vec<(FxJournalEvent3d, FxEventContext3d)> {
+        vec![
+            (
+                FxJournalEvent3d::Damage {
+                    tick: 1,
+                    structure: wall_structure,
+                    piece: 4,
+                    kind: DamageKind3d::Explosive,
+                    amount: 900.0,
+                    position: [0.0, 1.2, 0.25],
+                    direction: [0.0, 0.0, -1.0],
+                    source: 7,
+                },
+                FxEventContext3d {
+                    origin_world: origin,
+                    material: MaterialPreset3d::Concrete,
+                    material_slot: 0,
+                    anchor_local: None,
+                },
+            ),
+            (
+                FxJournalEvent3d::Damage {
+                    tick: 2,
+                    structure: rail_structure,
+                    piece: 1,
+                    kind: DamageKind3d::Bullet,
+                    amount: 40.0,
+                    position: [1.2, 0.9, 0.3],
+                    direction: [-0.3, 0.0, -1.0],
+                    source: 8,
+                },
+                FxEventContext3d {
+                    origin_world: origin,
+                    material: MaterialPreset3d::Metal,
+                    material_slot: 1,
+                    anchor_local: None,
+                },
+            ),
+        ]
+    };
+
+    let build = |off: [f64; 3], pool: &CosmeticFxPool3d| -> (Scene3d, Vec<DebrisChunkInput3d>) {
+        let p = |l: [f64; 3]| [off[0] + l[0], off[1] + l[1], off[2] + l[2]];
+        let mut billboards = BillboardBatch3d::default();
+        let mut decals = DecalBatch3d::default();
+        let mut chunks = Vec::new();
+        pool.emit_billboards(&mut billboards);
+        pool.emit_decals(&mut decals);
+        pool.emit_debris_chunks(&mut chunks);
+        let scene = Scene3d {
+            camera: Camera3d {
+                position_world: p([0.0, 1.6, 5.5]),
+                target_world: p([0.0, 1.1, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 50.0_f32.to_radians(),
+                near: 0.1,
+                far: 80.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.4, 0.85, 0.5],
+                intensity: 2.6,
+                shadow_focus_world: p([0.0, 1.0, 0.0]),
+                stabilize_texels: false,
+                ..DirectionalLight3d::default()
+            },
+            items: vec![
+                DrawItem3d {
+                    mesh: floor,
+                    position_world: p([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.45, 0.47, 0.5], 0.0, 0.9),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: wall,
+                    position_world: p([0.0, 1.2, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.72, 0.70, 0.66], 0.0, 0.85),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+            ],
+            billboards,
+            decals,
+            ..Scene3d::default()
+        };
+        (scene, chunks)
+    };
+
+    let mut debris_pool = DebrisBatchPool3d::with_capacity(512);
+    let mut frame = |renderer: &mut Renderer3d,
+                     gpu: &mut GpuDevice,
+                     scene: &Scene3d,
+                     chunks: &[DebrisChunkInput3d]| {
+        let (stats, _) = renderer
+            .render_frame_with_debris(
+                gpu,
+                scene,
+                None,
+                &mut debris_pool,
+                &materials,
+                chunks,
+                &budget,
+            )
+            .unwrap();
+        (
+            stats,
+            gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap(),
+        )
+    };
+
+    // 1. Baseline: no effects at all.
+    let empty = CosmeticFxPool3d::default();
+    let (base_scene, _) = build([0.0; 3], &empty);
+    let (_, base_rgba) = frame(&mut renderer, &mut gpu, &base_scene, &[]);
+
+    // 2. Disabled pool ignores the same events: zero cost, bit-identical frame.
+    let mut disabled = CosmeticFxPool3d::default();
+    for (ev, ctx) in script([0.0; 3]) {
+        let _ = disabled.ingest(&ev, &ctx);
+    }
+    disabled.step_tick();
+    let (dis_scene, dis_chunks) = build([0.0; 3], &disabled);
+    assert!(dis_chunks.is_empty());
+    let (dis_stats, dis_rgba) = frame(&mut renderer, &mut gpu, &dis_scene, &dis_chunks);
+    assert_eq!(disabled.reserved_bytes(), 0);
+    assert!(!renderer.has_debris_gpu_resources());
+    assert_eq!(dis_stats.decals_drawn, 0);
+    assert_eq!(dis_stats.billboard_quads_drawn, 0);
+    assert_eq!(
+        dis_rgba, base_rgba,
+        "disabled cosmetic FX must not change one pixel"
+    );
+
+    // 3. Enabled pool: shards, dust, sparks and a scorch mark all reach the existing passes.
+    let run = |origin: [f64; 3]| {
+        let mut pool = CosmeticFxPool3d::new(CosmeticFxBudget3d::desktop_webgpu());
+        for (ev, ctx) in script(origin) {
+            let _ = pool.ingest(&ev, &ctx);
+        }
+        for _ in 0..8 {
+            pool.step_tick();
+        }
+        pool
+    };
+    let pool = run([0.0; 3]);
+    let [shards, dust, sparks, scorch] = pool.live_counts();
+    assert!(shards > 0 && dust > 0 && sparks > 0 && scorch == 1);
+    let (fx_scene, fx_chunks) = build([0.0; 3], &pool);
+    let (fx_stats, fx_rgba) = frame(&mut renderer, &mut gpu, &fx_scene, &fx_chunks);
+    assert!(fx_stats.debris_cosmetic_drawn > 0);
+    assert_eq!(fx_stats.debris_structural_drawn, 0);
+    assert!(fx_stats.billboard_quads_drawn > 0);
+    assert_eq!(fx_stats.decals_drawn, 1);
+    let fx_px = base_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(fx_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0])
+                .max(a[1].abs_diff(b[1]))
+                .max(a[2].abs_diff(b[2]))
+                > 6
+        })
+        .count();
+    assert!(
+        fx_px > 300,
+        "cosmetic FX must visibly change the frame, fx_px={fx_px}"
+    );
+
+    // 4. +100 km: same events at a shifted origin render bit-identically.
+    let far = [100_000.0, -5_000.0, 100_000.0];
+    let far_pool = run(far);
+    assert_eq!(far_pool.state_digest_u64(), pool.state_digest_u64());
+    let (far_scene, far_chunks) = build(far, &far_pool);
+    let (_, far_rgba) = frame(&mut renderer, &mut gpu, &far_scene, &far_chunks);
+    let max_far = fx_rgba
+        .iter()
+        .zip(far_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_far, 0, "cosmetic FX must be bit-identical at +100 km");
+
+    // 5. Reset clears its structure; after both resets the frame is back to the baseline.
+    let mut reset_pool = run([0.0; 3]);
+    for s in [wall_structure, rail_structure] {
+        let rep = reset_pool.ingest(
+            &FxJournalEvent3d::Reset {
+                tick: 20,
+                structure: s,
+            },
+            &script([0.0; 3])[0].1,
+        );
+        assert!(rep.reset_removed > 0);
+    }
+    assert_eq!(reset_pool.live_counts(), [0, 0, 0, 0]);
+    let (reset_scene, reset_chunks) = build([0.0; 3], &reset_pool);
+    let (_, reset_rgba) = frame(&mut renderer, &mut gpu, &reset_scene, &reset_chunks);
+    assert_eq!(
+        reset_rgba, base_rgba,
+        "reset must remove every cosmetic effect"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_cosmetic_fx_ok: backend={:?} tier={:?} shards={shards} dust={dust} sparks={sparks} \
+         scorch={scorch} drawn=(cosm={} bb={} decals={}) fx_px={fx_px} zero_cost_exact=true 100km_exact=true reset_exact=true",
+        gpu.capabilities().backend,
+        gpu.capabilities().tier,
+        fx_stats.debris_cosmetic_drawn,
+        fx_stats.billboard_quads_drawn,
+        fx_stats.decals_drawn,
+    );
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+}

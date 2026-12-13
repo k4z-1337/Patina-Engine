@@ -36,6 +36,8 @@ struct DebrisProofSummary {
     steady_state_reallocations: u64,
     zero_cost_disabled_exact: bool,
     piece_key_contract_exact: bool,
+    fx_digest: String,
+    fx_golden_exact: bool,
     ptr_bits: u32,
 }
 
@@ -361,6 +363,9 @@ fn main() {
         steady_state_reallocations: pool.steady_state_reallocations(),
         zero_cost_disabled_exact,
         piece_key_contract_exact: verify_piece_key_contract(&scene, &assets.materials, &chunks),
+        fx_digest: format!("{:016x}", engine_gpu_3d::cosmetic_fx_golden_digest()),
+        fx_golden_exact: engine_gpu_3d::cosmetic_fx_golden_digest()
+            == engine_gpu_3d::EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D,
         ptr_bits: usize::BITS,
     };
     println!(
@@ -517,6 +522,9 @@ mod wasm_entry {
             steady_state_reallocations: pool.steady_state_reallocations(),
             zero_cost_disabled_exact,
             piece_key_contract_exact: verify_piece_key_contract(&scene, &assets.materials, &chunks),
+            fx_digest: format!("{:016x}", engine_gpu_3d::cosmetic_fx_golden_digest()),
+            fx_golden_exact: engine_gpu_3d::cosmetic_fx_golden_digest()
+                == engine_gpu_3d::EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D,
             ptr_bits: usize::BITS,
         };
 
