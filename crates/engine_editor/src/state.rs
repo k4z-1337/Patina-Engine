@@ -36,6 +36,9 @@ use crate::script_workspace::{
     SetEntityBehaviorCommand, WorkspaceSurface,
 };
 
+/// The prefab Place has selected in a fresh session, and again after opening another project.
+const FRESH_PLACE_PREFAB: &str = "npc.villager";
+
 /// Active viewport authoring tool (`EDITOR_DESIGN.md` Sec 2.2–2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudioTool {
@@ -1191,7 +1194,7 @@ impl StudioState {
             layer_locked,
             brush_footprint: 1,
             selected_tile_id: 3, // Dirt Path ready to paint out of the box
-            selected_prefab_id: "npc.villager".to_owned(),
+            selected_prefab_id: FRESH_PLACE_PREFAB.to_owned(),
             snap_to_grid: true,
             ui_mode: UiMode::Simple, // Simple Mode by default; Advanced Dock opt-in (`#190`/`#195`)
             simple_tab: SimpleTab::Tiles,
@@ -3423,11 +3426,13 @@ impl StudioState {
                 ));
             }
             self.clear_project_documents();
-            // The other project's prefabs start from the built-in pack alone, as a fresh
-            // session's do; none of this project's stay registered.
+            // The other project's prefabs start from the built-in pack alone, and Place from its
+            // first selection, as a fresh session's do; none of this project's stay registered
+            // or selected.
             let mut prefabs = PrefabRegistry::new();
             register_studio_sample_pack(&mut self.registry, &mut prefabs);
             self.prefabs = prefabs;
+            FRESH_PLACE_PREFAB.clone_into(&mut self.selected_prefab_id);
             self.files = ProjectExplorerState::new_with_sample();
             self.files.open_tabs.clear();
             self.files.entries.retain(|_, entry| {
@@ -6044,7 +6049,8 @@ end
         // built-in library and prefabs. Files start from the built-in folders, and a sample
         // project's from the built-in entries, and its prefabs from the built-in pack, as a fresh
         // session's do: no entry, folder, filter, request to focus the filter box or the tree,
-        // pending Rename/Move/Trash dialog or prefab of the project opened before is kept.
+        // pending Rename/Move/Trash dialog, prefab or Place selection of the project opened
+        // before is kept.
         let built_in = ProjectExplorerState::new_with_sample();
         self.files.folders = built_in.folders;
         self.files.expanded_folders = built_in.expanded_folders;
@@ -6052,6 +6058,7 @@ end
         self.files.request_filter_focus = false;
         self.files.request_tree_focus = false;
         self.files.pending_file_dialog = None;
+        FRESH_PLACE_PREFAB.clone_into(&mut self.selected_prefab_id);
         if !engine_scene::project::include_sample_assets(project_dir) {
             self.files.entries.clear();
             self.prefabs = PrefabRegistry::new();

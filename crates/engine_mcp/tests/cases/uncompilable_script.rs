@@ -4523,6 +4523,222 @@ fn the_close_prompt_acts_only_on_the_tab_it_was_raised_for() {
     let _ = a;
 }
 
+/// Opening a different project leaves Place's selected prefab as a fresh session opening it has
+/// it (`npc.villager`, the selection Studio starts with). Studio used to keep the prefab chosen
+/// in the Place browser of the previous project, so Enter on an empty cell at the map's cell
+/// cursor with Select or Move (or a Shift+click) in the new project placed that prefab: a built-in prefab, or the new project's
+/// own prefab with the same id, that nobody selected there, where a fresh session places the
+/// villager (or refuses it, unregistered in a project of its own); and a prefab the new project
+/// does not register got the existing unknown-prefab refusal naming it, where a fresh session's
+/// names the villager. Opening a scene of another project kept it too. Now the selection equals
+/// a fresh open's, and placing from it ends as in a fresh session. The rest of the open is as
+/// before (item 131's compared state), as are MCP's problems for a sample-assets project; MCP has
+/// no Place selection. The result does not depend on reading the previous project (unreadable
+/// for that open), and none of its bytes change.
+/// The neighbours keep their results: a selection within one project places that prefab and
+/// stays after opening a file or another scene of the project; an open refused for unsaved
+/// edits, one that fails to load a map, and reopening the current project keep it. Unix only:
+/// the unreadable previous project.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_second_keeps_no_place_selection_from_the_previous_one() {
+    use super::meadowbrook::meadowbrook_copy;
+    use engine_editor::StudioTool;
+    use std::os::unix::fs::PermissionsExt;
+    const NORTH: &str = "scenes/north.scene.json";
+    let own = |root: &Path| {
+        std::fs::write(
+            root.join("patina.project.json"),
+            json!({"name": "Own", "include_sample_assets": false}).to_string(),
+        )
+        .unwrap();
+    };
+    // The first project registers `npc.guide_kit` and `npc.held_kit` of its own.
+    let first = |kind: &str| {
+        let (q, a) = with_prefabs();
+        std::fs::copy(a.join(MAIN), a.join(NORTH)).unwrap();
+        if kind == "its own" {
+            own(&a);
+        }
+        (q, a)
+    };
+    // The second project has its own `npc.guide_kit` and no `npc.held_kit`.
+    let second = |kind: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        std::fs::create_dir_all(b.join("prefabs")).unwrap();
+        std::fs::write(
+            b.join("prefabs/b_kit.prefab.json"),
+            prefab_using("npc.guide_kit", "B's Kit", GUIDE),
+        )
+        .unwrap();
+        if kind == "its own" {
+            own(&b);
+        }
+        (q, b)
+    };
+    // Enter with Select on an empty cell at the cell cursor: what it placed (the prefab and its
+    // name) or refused.
+    let place = |t: &mut StudioState| {
+        t.active_tool = StudioTool::Select;
+        t.cursor_tile = glam::IVec2::new(0, -40);
+        let r = t.apply_keyboard_map_action().map_err(|e| e.to_string());
+        let placed = t
+            .selected_entity
+            .filter(|_| r.is_ok())
+            .and_then(|id| t.doc.entities.get(&id))
+            .map(|e| {
+                let name = e
+                    .resolve_components(&t.registry, &t.prefabs)
+                    .ok()
+                    .and_then(|c| {
+                        c.get("engine.name")?
+                            .get("value")?
+                            .as_str()
+                            .map(str::to_owned)
+                    });
+                (e.prefab.clone(), name)
+            });
+        (r, placed, t.doc.entities.len(), t.last_error_banner.clone())
+    };
+
+    for (selected, first_kind, second_kind) in [
+        ("npc.ranger", "sample assets", "sample assets"),
+        ("npc.ranger", "sample assets", "its own"),
+        ("npc.guide_kit", "sample assets", "sample assets"),
+        ("npc.guide_kit", "its own", "its own"),
+        ("npc.held_kit", "sample assets", "sample assets"),
+        ("npc.held_kit", "its own", "its own"),
+    ] {
+        let case =
+            format!("{selected} chosen in a project of {first_kind}, then one of {second_kind}");
+        let (_qa, a) = first(first_kind);
+        let (_qb, b) = second(second_kind);
+        let mut f = StudioState::new_with_sample();
+        let expected = after_open(&mut f, &b).unwrap();
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        assert!(s.prefabs.get(selected).is_some(), "{case}: listed in Place");
+        s.selected_prefab_id = selected.to_owned();
+        let a_files = files(&a);
+        struct Readable<'a>(&'a Path);
+        impl Drop for Readable<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let guard = Readable(&a);
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&a).is_err();
+        let end = after_open(&mut s, &b);
+        drop(guard);
+        eprintln!("{case}: the first project unreadable for the open: {unreadable}");
+        assert_eq!(end.unwrap(), expected, "{case}: as a fresh open");
+        assert_eq!(
+            s.selected_prefab_id, f.selected_prefab_id,
+            "{case}: the selection"
+        );
+        assert_eq!(
+            f.selected_prefab_id, "npc.villager",
+            "{case}: a fresh session's"
+        );
+        if second_kind == "sample assets" {
+            let mut c = open(&b, false);
+            assert_eq!(
+                studio_problems(&s),
+                mcp_problems(&mut c),
+                "{case}: as MCP's"
+            );
+        }
+        let placed = place(&mut s);
+        eprintln!("{case}: placed {placed:?}");
+        assert_eq!(placed, place(&mut f), "{case}: placing as a fresh session");
+        assert_eq!(
+            files(&a),
+            a_files,
+            "{case}: nothing of the first project changed"
+        );
+    }
+
+    // Opening a scene of another project ends with a fresh session's selection and placing.
+    for selected in ["npc.ranger", "npc.guide_kit"] {
+        let case = format!("{selected}, then a scene of another project");
+        let (_qa, a) = first("sample assets");
+        let (_qb, b) = second("sample assets");
+        let mut f = StudioState::new_with_sample();
+        f.open_scene_from(&b.join(MAIN)).unwrap();
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        s.selected_prefab_id = selected.to_owned();
+        s.open_scene_from(&b.join(MAIN)).unwrap();
+        assert_eq!(s.selected_prefab_id, f.selected_prefab_id, "{case}");
+        assert_eq!(place(&mut s), place(&mut f), "{case}: placing");
+    }
+
+    // The neighbours keep their results.
+    // Within one project the selection places that prefab, and stays after opening a file or
+    // another scene of the project.
+    let (_qa, a) = first("sample assets");
+    let (_qb, b) = second("sample assets");
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    s.selected_prefab_id = "npc.guide_kit".to_owned();
+    let placed = place(&mut s);
+    assert_eq!(
+        placed.1.clone().and_then(|p| p.0).as_deref(),
+        Some("npc.guide_kit"),
+        "within one project: {placed:?}"
+    );
+    s.undo().unwrap();
+    s.open_project_file(GUIDE);
+    s.open_scene_from(&a.join(NORTH)).unwrap();
+    assert_eq!(
+        s.selected_prefab_id, "npc.guide_kit",
+        "another scene of the project"
+    );
+    // An open refused for unsaved edits keeps it, with the project it was made in.
+    s.set_entity_property(
+        SceneEntityId(2),
+        "engine.name",
+        "value",
+        json!("Edited"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        s.open_project_directory(&b).is_err(),
+        "refused for unsaved edits"
+    );
+    assert_eq!(
+        s.selected_prefab_id, "npc.guide_kit",
+        "refused for unsaved edits"
+    );
+    assert_eq!(
+        s.files.project_root.as_deref(),
+        Some(a.as_path()),
+        "still the first"
+    );
+    s.undo().unwrap();
+    assert!(!s.has_any_unsaved_changes(), "the edit undone");
+    // An open that fails to load a map keeps it too.
+    let empty = tempfile::tempdir().unwrap();
+    let failed = s
+        .open_project_directory(empty.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !failed.contains("Save or discard"),
+        "a load failure, not the refusal: {failed}"
+    );
+    assert_eq!(s.selected_prefab_id, "npc.guide_kit", "no map to open");
+    // Reopening the current project keeps it.
+    s.open_project_directory(&a).unwrap();
+    assert_eq!(
+        s.selected_prefab_id, "npc.guide_kit",
+        "reopening the current project"
+    );
+}
+
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
 /// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
 /// script, selection and every held script (text and dirty state) unchanged, and the split left
