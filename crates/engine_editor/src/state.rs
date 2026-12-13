@@ -6073,11 +6073,12 @@ end
         // built-in library and prefabs. Files start from the built-in folders, and a sample
         // project's from the built-in entries, and its prefabs from the built-in pack, as a fresh
         // session's do: no entry, folder, filter, request to focus the filter box or the tree,
-        // pending Rename/Move/Trash dialog, prefab, Place selection or Place category of the
-        // project opened before is kept.
+        // pending Rename/Move/Trash dialog, prefab, Place selection, Place category or split
+        // beside the map of the project opened before is kept.
         let built_in = ProjectExplorerState::new_with_sample();
         self.files.folders = built_in.folders;
         self.files.expanded_folders = built_in.expanded_folders;
+        self.files.split_script_beside_map = built_in.split_script_beside_map;
         self.files.reset_filter();
         self.files.request_filter_focus = false;
         self.files.request_tree_focus = false;

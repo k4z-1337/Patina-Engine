@@ -4924,6 +4924,197 @@ fn a_project_opened_second_lists_place_from_a_fresh_category() {
     );
 }
 
+/// Opening a different project leaves the split beside the map as a fresh session opening it
+/// has it: off. The split used to stay on, so the new project showed a script pane beside its
+/// map with no Script tab open: its map's first script (a fresh session shows none), or, when
+/// its map names no script, a pane titled with the built-in `guide.pscript` and no script in
+/// it. Nothing of the previous project was shown: its scripts are dropped on opening. Opening a
+/// scene of another project already turned the split off (Files starts afresh there), and still
+/// does. Now the split, the script it would show, the surface and the tabs equal a fresh
+/// open's, as does the rest of the open; MCP has no split, and its problems equal Studio's for
+/// a sample-assets project. None of the previous project's bytes change. The neighbours keep
+/// their results: within one project the split stays on across switching scripts and opening
+/// another scene of the project; an open refused for unsaved edits, one that fails to load a
+/// map, and reopening the current project keep it.
+#[test]
+fn a_project_opened_second_starts_with_the_split_off() {
+    use super::meadowbrook::meadowbrook_copy;
+    const NORTH: &str = "scenes/north.scene.json";
+    const A_ONLY: &str = "behaviors/a_only.pscript";
+    let own = |root: &Path| {
+        std::fs::write(
+            root.join("patina.project.json"),
+            json!({"name": "Own", "include_sample_assets": false}).to_string(),
+        )
+        .unwrap();
+    };
+    // The first project has a script of its own, shown beside its map.
+    let first = |kind: &str| {
+        let q = meadowbrook_copy();
+        let a = q.path().canonicalize().unwrap();
+        std::fs::copy(a.join(MAIN), a.join(NORTH)).unwrap();
+        std::fs::copy(a.join(GUIDE), a.join(A_ONLY)).unwrap();
+        if kind == "its own" {
+            own(&a);
+        }
+        (q, a)
+    };
+    let second = |kind: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        if kind != "sample assets" {
+            own(&b);
+        }
+        if kind == "its own, its map naming no script" {
+            let mut map: Value =
+                serde_json::from_str(&std::fs::read_to_string(b.join(MAIN)).unwrap()).unwrap();
+            for entity in map["entities"].as_object_mut().unwrap().values_mut() {
+                entity["components"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("patina.behavior");
+            }
+            std::fs::write(b.join(MAIN), map.to_string()).unwrap();
+        }
+        (q, b)
+    };
+    let split = |s: &StudioState| {
+        (
+            s.files.split_script_beside_map,
+            s.scripts.active_script.clone(),
+            s.scripts.active_doc().map(|d| d.source.clone()),
+            s.scripts.surface,
+            s.files.open_tabs.clone(),
+            s.files.active_tab,
+        )
+    };
+
+    for first_kind in ["sample assets", "its own"] {
+        for second_kind in [
+            "sample assets",
+            "its own",
+            "its own, its map naming no script",
+        ] {
+            let case =
+                format!("a script beside the map in a project of {first_kind}, then {second_kind}");
+            let (_qa, a) = first(first_kind);
+            let (_qb, b) = second(second_kind);
+            let mut f = StudioState::new_with_sample();
+            let expected = after_open(&mut f, &b).unwrap();
+            let mut s = StudioState::new_with_sample();
+            after_open(&mut s, &a).unwrap();
+            s.open_project_file_beside_map(A_ONLY);
+            assert!(s.files.split_script_beside_map, "{case}: on before");
+            assert_eq!(
+                s.scripts.active_script.as_deref(),
+                Some(A_ONLY),
+                "{case}: before"
+            );
+            let a_files = files(&a);
+            assert_eq!(
+                after_open(&mut s, &b).unwrap(),
+                expected,
+                "{case}: as a fresh open"
+            );
+            assert_eq!(split(&s), split(&f), "{case}: the split as a fresh open's");
+            assert!(
+                !f.files.split_script_beside_map,
+                "{case}: a fresh session's"
+            );
+            assert!(
+                !s.scripts.documents.contains_key(A_ONLY),
+                "{case}: nothing of the first project held"
+            );
+            if second_kind == "sample assets" {
+                let mut c = open(&b, false);
+                assert_eq!(
+                    studio_problems(&s),
+                    mcp_problems(&mut c),
+                    "{case}: as MCP's"
+                );
+            }
+            assert_eq!(
+                files(&a),
+                a_files,
+                "{case}: nothing of the first project changed"
+            );
+        }
+    }
+
+    // Opening a scene of another project ends with a fresh session's split, as it did.
+    let (_qa, a) = first("sample assets");
+    let (_qb, b) = second("sample assets");
+    let mut f = StudioState::new_with_sample();
+    f.open_scene_from(&b.join(MAIN)).unwrap();
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    s.open_project_file_beside_map(A_ONLY);
+    s.open_scene_from(&b.join(MAIN)).unwrap();
+    assert_eq!(split(&s), split(&f), "a scene of another project");
+    assert!(
+        !s.files.split_script_beside_map,
+        "a scene of another project"
+    );
+
+    // The neighbours keep their results.
+    // Within one project the split stays on across switching scripts and opening another scene
+    // of the project.
+    let (_qa, a) = first("sample assets");
+    let (_qb, b) = second("sample assets");
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    s.open_project_file_beside_map(A_ONLY);
+    s.open_project_file(GUIDE);
+    assert!(
+        s.files.split_script_beside_map,
+        "another script of the project"
+    );
+    s.open_scene_from(&a.join(NORTH)).unwrap();
+    assert!(
+        s.files.split_script_beside_map,
+        "another scene of the project"
+    );
+    // An open refused for unsaved edits keeps it, with the project it was made in.
+    s.set_entity_property(
+        SceneEntityId(2),
+        "engine.name",
+        "value",
+        json!("Edited"),
+        None,
+    )
+    .unwrap();
+    let refused = s.open_project_directory(&b).unwrap_err().to_string();
+    assert!(
+        refused.contains("Save or discard the current project's edits"),
+        "refused for unsaved edits: {refused}"
+    );
+    assert!(s.files.split_script_beside_map, "refused for unsaved edits");
+    assert_eq!(
+        s.files.project_root.as_deref(),
+        Some(a.as_path()),
+        "still the first"
+    );
+    s.undo().unwrap();
+    assert!(!s.has_any_unsaved_changes(), "the edit undone");
+    // An open that fails to load a map keeps it too.
+    let empty = tempfile::tempdir().unwrap();
+    let failed = s
+        .open_project_directory(empty.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !failed.contains("Save or discard"),
+        "a load failure, not the refusal: {failed}"
+    );
+    assert!(s.files.split_script_beside_map, "no map to open");
+    // Reopening the current project keeps it.
+    s.open_project_directory(&a).unwrap();
+    assert!(
+        s.files.split_script_beside_map,
+        "reopening the current project"
+    );
+}
+
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
 /// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
 /// script, selection and every held script (text and dirty state) unchanged, and the split left

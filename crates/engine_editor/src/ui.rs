@@ -6369,4 +6369,66 @@ mod place_browser_tests {
         assert_eq!(drawn(&mut studio), drawn(&mut fresh), "as a fresh open");
         assert_eq!(drawn(&mut studio), all, "every prefab, as before Props");
     }
+
+    /// Draws the whole Studio window once, headless at 1600 by 900 (wide enough not to be
+    /// compact), and returns every accessible name it shows.
+    fn window_labels(studio: &mut StudioState) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut ui_state = StudioUiInteraction::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            draw_studio_ui(
+                ui,
+                studio,
+                &mut ui_state,
+                egui::TextureId::default(),
+                egui::TextureId::default(),
+                0.0,
+            );
+        });
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .map(|update| {
+                update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.label())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Opening a different project draws no split beside the map, as a fresh session opening
+    /// it draws none, even when the previous project showed a script beside its map. The split
+    /// used to stay on, so the new project's window drew the script pane (its "Full view" and
+    /// close buttons) beside the map with no Script tab open. Within one project, "Open beside
+    /// Map" still draws the pane.
+    #[test]
+    fn the_split_beside_the_map_is_off_for_a_project_opened_second_as_for_a_fresh_session() {
+        let pane = |labels: &[String]| labels.iter().any(|l| l == "Full view");
+        let a = meadowbrook();
+        let b = meadowbrook();
+        let mut fresh = StudioState::new_with_sample();
+        fresh.open_project_directory(b.path()).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(a.path()).unwrap();
+        assert!(!pane(&window_labels(&mut studio)), "no split before");
+        studio.open_project_file_beside_map("behaviors/guide.pscript");
+        assert!(
+            pane(&window_labels(&mut studio)),
+            "beside the map within one project"
+        );
+        studio.open_project_directory(b.path()).unwrap();
+        assert!(!pane(&window_labels(&mut fresh)), "a fresh open draws none");
+        assert!(!pane(&window_labels(&mut studio)), "as a fresh open");
+    }
 }
