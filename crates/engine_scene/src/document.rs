@@ -996,7 +996,12 @@ mod disk_tests {
             })
         };
         let mut offered = 0u32;
-        for _ in 0..20_000 {
+        // At least 20_000 tries, and on until the checked copy is read once, so the check above
+        // has run however the threads are scheduled (bounded at a minute).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut tries = 0u32;
+        while tries < 20_000 || (offered == 0 && std::time::Instant::now() < deadline) {
+            tries = tries.saturating_add(1);
             if let Some(text) = read_draft_recovery(&file, &file) {
                 assert_eq!(text, "draft", "only the checked copy is read");
                 offered += 1;
@@ -1212,7 +1217,12 @@ mod disk_tests {
             })
         };
         let mut read = 0u32;
-        for _ in 0..20_000 {
+        // At least 20_000 tries, and on until the checked copy is read once, so the check above
+        // has run however the threads are scheduled (bounded at a minute).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut tries = 0u32;
+        while tries < 20_000 || (read == 0 && std::time::Instant::now() < deadline) {
+            tries = tries.saturating_add(1);
             if let Ok(Some(text)) = read_map_recovery(&scene) {
                 assert_eq!(text, "{}", "only the checked copy is read");
                 read += 1;

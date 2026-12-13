@@ -2000,7 +2000,14 @@ mod tests {
                 change();
             }
         });
-        let texts: Vec<String> = (0..tries).filter_map(|_| read()).collect();
+        // At least `tries` reads, and on until one is read, so the caller's check of what was
+        // read has run however the threads are scheduled (bounded at a minute).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (mut texts, mut n) = (Vec::new(), 0u32);
+        while n < tries || (texts.is_empty() && std::time::Instant::now() < deadline) {
+            texts.extend(read());
+            n = n.saturating_add(1);
+        }
         stop.store(true, Ordering::Relaxed);
         changer.join().unwrap();
         texts

@@ -128,7 +128,12 @@ mod tests {
         let checked = r#"{"loop_start_samples":1,"loop_end_samples":2}"#;
         let swap = swap_after_check(&path_for(&sidecar), checked, &big);
         let mut offered = 0u32;
-        for _ in 0..5_000 {
+        // At least 5_000 tries, and on until the checked copy is read once, so the check above
+        // has run however the threads are scheduled (bounded at a minute).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut tries = 0u32;
+        while tries < 5_000 || (offered == 0 && std::time::Instant::now() < deadline) {
+            tries = tries.saturating_add(1);
             let mut draft = crate::loop_draft::LoopDraft::new([0, 4], 4, None, dir.path(), sound);
             if draft.recover() {
                 assert_eq!(draft.range, [1, 2], "only the checked copy is recovered");
