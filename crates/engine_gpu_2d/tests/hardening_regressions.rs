@@ -3062,3 +3062,298 @@ fn repro_s33_bug6_destruction2d_drop_all_leak_free_and_fx2d_canonical_nan_and_fi
         "DestructionArtCache2d::drop_all must still destroy all remaining valid owned textures on partial error"
     );
 }
+
+#[test]
+fn repro_s34_bug3_autotile_incremental_chunk_ignores_out_of_bounds_high_tiles_and_digest_covers_terrain_set()
+ {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        AutotileLayer2d, BLOB47_CANONICAL_MASKS, TerrainDef2d, TerrainEntry2d, TerrainGround2d,
+        TerrainLayout2d, TerrainVariant2d, TilemapChunk2d, apply_terrain_changes_to_chunk_2d,
+    };
+    use std::collections::BTreeMap;
+
+    let build_set = |solid: bool| {
+        let mut blob_masks = BTreeMap::new();
+        for m in BLOB47_CANONICAL_MASKS {
+            blob_masks.insert(m, vec![TerrainVariant2d { tile: 1, weight: 1 }]);
+        }
+        let mut wang_masks = BTreeMap::new();
+        for m in 1..=15_u8 {
+            wang_masks.insert(
+                m,
+                vec![TerrainVariant2d {
+                    tile: 51,
+                    weight: 1,
+                }],
+            );
+        }
+        let mut terrains = BTreeMap::new();
+        terrains.insert(
+            1,
+            TerrainEntry2d {
+                name: "wall".to_owned(),
+                priority: 2,
+                layout: TerrainLayout2d::Blob47,
+                ground: TerrainGround2d {
+                    solid,
+                    nav_cost: if solid { 0 } else { 1 },
+                    surface: "stone".to_owned(),
+                    footstep: None,
+                    flammable: false,
+                },
+                masks: blob_masks,
+            },
+        );
+        terrains.insert(
+            2,
+            TerrainEntry2d {
+                name: "far_gravel".to_owned(),
+                priority: 1,
+                layout: TerrainLayout2d::WangCorners,
+                ground: TerrainGround2d::default(),
+                masks: wang_masks,
+            },
+        );
+        TerrainDef2d { terrains }.compile().unwrap()
+    };
+
+    // 1. Painting tile 1 inside a 4x4-atlas chunk (`max_tile = 16`) AND tile 51 far outside `[0..4, 0..4]`
+    //    must succeed incrementally just like `populate_tilemap_chunk`!
+    let mut layer = AutotileLayer2d::new(build_set(true), 42);
+    let changes = layer.paint([([1, 1], 1), ([100, 100], 2)]).unwrap();
+    let mut chunk_full = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [16.0, 16.0],
+        4,
+        4,
+        4,
+        4,
+        TextureSlotHandle::invalid(),
+    );
+    let mut chunk_inc = chunk_full.clone();
+    assert_eq!(layer.populate_tilemap_chunk(&mut chunk_full, [0, 0]), Ok(1));
+    assert_eq!(
+        apply_terrain_changes_to_chunk_2d(&mut chunk_inc, [0, 0], &changes),
+        Ok(1),
+        "apply_terrain_changes_to_chunk_2d must filter out-of-chunk coordinates before local max_tile validation"
+    );
+    assert_eq!(chunk_inc.get_tile(1, 1), chunk_full.get_tile(1, 1));
+
+    // 2. `AutotileLayer2d::state_digest_u64` must include `TerrainSet2d` rules and `TerrainGround2d` properties!
+    let mut layer_passable = AutotileLayer2d::new(build_set(false), 42);
+    layer_passable
+        .paint([([1, 1], 1), ([100, 100], 2)])
+        .unwrap();
+    assert_ne!(
+        layer.state_digest_u64(),
+        layer_passable.state_digest_u64(),
+        "AutotileLayer2d::state_digest_u64 must reflect TerrainSet2d ground collision/rule changes"
+    );
+}
+
+#[test]
+fn repro_s34_bug4_post_resolve_inf_gain_fog_wrap_seam_and_post_lights_inf_bands() {
+    use bytemuck::Zeroable;
+    use engine_gpu_2d::{
+        FOG_NOISE_2D, LightInstance2d, PostResolveUniform2d, PostViewUniform2d, post_lights_cpu_2d,
+        post_resolve_cpu_2d,
+    };
+
+    let view = PostViewUniform2d {
+        surface_size: [1.0, 1.0],
+        px_per_logical: [1.0, 1.0],
+        dst_origin: [0, 0],
+        dst_size: [1, 1],
+        shift: [0, 0],
+        texel_upscale: 1,
+        zoom: 1.0,
+        scene_origin: [0.0, 0.0],
+        sub_texel_frac: [0.0, 0.0],
+        scene_size: [1.0, 1.0],
+        _pad: [0.0, 0.0],
+        globals: [0.0; 4],
+    };
+
+    // 1. Unbloomed pixel (`g = [0, 0, 0]`) with `+Inf` bloom gain must NOT suffer `0.0 * Inf = NaN -> 255` white blow-out!
+    let mut resolve = PostResolveUniform2d::zeroed();
+    resolve.flags = [0, 1, 0, 0];
+    resolve.bloom_params = [1.0, f32::INFINITY, 0.0, 0.0];
+    let out = post_resolve_cpu_2d(
+        &[40, 50, 60, 255],
+        [1, 1],
+        &view,
+        &resolve,
+        Some((&[[0.0, 0.0, 0.0]], [1, 1])),
+        None,
+    );
+    assert_eq!(
+        out,
+        vec![40, 50, 60, 255],
+        "post_resolve_cpu_2d must not blow out unbloomed pixels to white under non-finite bloom gain"
+    );
+
+    // 2. Tileable fog noise in `post_resolve_cpu_2d` must not jump from texel 0 to texel 63 across `drift_x = 1e-7`!
+    let mut noise_rgba = vec![255_u8; 64 * 4];
+    noise_rgba[0..4].copy_from_slice(&[0, 0, 0, 255]);
+    let mut fog_res0 = PostResolveUniform2d::zeroed();
+    fog_res0.flags = [0, 0, FOG_NOISE_2D, 0];
+    fog_res0.fog_color_opacity = [1.0, 1.0, 1.0, 1.0];
+    fog_res0.fog_params = [0.0, 0.0, 1.0, 0.0];
+    let mut fog_res_eps = fog_res0;
+    fog_res_eps.fog_params = [1.0e-7, 0.0, 1.0, 0.0];
+    let out_fog0 = post_resolve_cpu_2d(
+        &[0, 0, 0, 255],
+        [1, 1],
+        &view,
+        &fog_res0,
+        None,
+        Some((&noise_rgba, [64, 1])),
+    );
+    let out_fog_eps = post_resolve_cpu_2d(
+        &[0, 0, 0, 255],
+        [1, 1],
+        &view,
+        &fog_res_eps,
+        None,
+        Some((&noise_rgba, [64, 1])),
+    );
+    assert!(
+        out_fog0[0].abs_diff(out_fog_eps[0]) <= 1,
+        "tileable fog noise wrap must stay continuous across drift_x = 1e-7 (got fog0={out_fog0:?}, fog_eps={out_fog_eps:?})"
+    );
+
+    // 3. `post_lights_cpu_2d` must sanitize non-finite `bands` instead of corrupting lit bytes to 0!
+    let mut lit_px = [100_u8, 120, 140, 255];
+    let bad_light = LightInstance2d {
+        center: [0.5, 0.5],
+        radius: 10.0,
+        bands: f32::INFINITY,
+        color: [0.0, 0.0, 0.0, 1.0],
+    };
+    post_lights_cpu_2d(&mut lit_px, [1, 1], &view, &[bad_light]);
+    assert_eq!(lit_px, [100, 120, 140, 255]);
+}
+
+#[test]
+fn repro_s34_bug5_sdf_font_sanitizes_non_finite_metrics_wrap_width_pack_and_bake_spread() {
+    use engine_gpu_2d::{
+        Layer2d, SdfFont2d, SdfFontHandle2d, SdfGlyphQuad2d, SdfTextStyle2d,
+        bake_sdf_from_alpha_mask, pack_gpu_sdf_glyph,
+    };
+
+    // 1. Single-line `measure_text_px` with `+Inf` `extra_line_spacing_px` must NOT evaluate `0.0 * Inf = NaN`!
+    let dims = SdfFont2d::measure_text_px(
+        "HI",
+        &SdfTextStyle2d {
+            extra_line_spacing_px: f32::INFINITY,
+            ..SdfTextStyle2d::default()
+        },
+    );
+    assert!(
+        dims[0].is_finite() && dims[1].is_finite(),
+        "measure_text_px must be finite even when extra_line_spacing_px is non-finite: {dims:?}"
+    );
+
+    // 2. `wrap_lines` with `max_width_px: Some(NaN)` must treat non-finite width as unwrapped instead of 1-char lines!
+    let wrapped = SdfFont2d::wrap_lines(
+        "HELLO",
+        &SdfTextStyle2d {
+            max_width_px: Some(f32::NAN),
+            ..SdfTextStyle2d::default()
+        },
+    );
+    assert_eq!(wrapped, vec!["HELLO".to_owned()]);
+
+    // 3. `pack_gpu_sdf_glyph` must sanitize `NaN` `outline_width_sdf` and `softness`!
+    let dummy_font: SdfFontHandle2d = serde_json::from_str("0").unwrap();
+    let packed = pack_gpu_sdf_glyph(&SdfGlyphQuad2d {
+        font: dummy_font,
+        pos_px: [f32::NAN, 10.0],
+        size_px: [f32::INFINITY, 12.0],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        fill_rgba: [1.0, 1.0, 1.0, 1.0],
+        outline_rgba: [0.0; 4],
+        shadow_rgba: [0.0; 4],
+        outline_width_sdf: f32::NAN,
+        shadow_offset_uv: [f32::NAN, 0.0],
+        softness: f32::NAN,
+        layer: Layer2d::UI,
+        sort_y: 0.0,
+        clip_rect_px: None,
+        stable_id: 1,
+    });
+    assert!(packed.pos_size.iter().all(|v| v.is_finite()));
+    assert!(packed.params.iter().all(|v| v.is_finite()));
+
+    // 4. `bake_sdf_from_alpha_mask` with `+Inf` `spread_px` must preserve interior > 128 vs exterior < 128!
+    let mask = [
+        0, 0, 0, 0, //
+        0, 255, 255, 0, //
+        0, 255, 255, 0, //
+        0, 0, 0, 0,
+    ];
+    let baked = bake_sdf_from_alpha_mask(4, 4, &mask, f32::INFINITY);
+    let outside_r = baked[0];
+    let inside_r = baked[(4 + 1) * 4];
+    assert!(
+        inside_r > 128 && outside_r < 128,
+        "bake_sdf_from_alpha_mask must sanitize non-finite spread_px (got inside={inside_r}, outside={outside_r})"
+    );
+}
+
+#[test]
+fn repro_s34_bug6_bloom_post_cpu_contact_radius_floor_dof_round_ties_even_and_bloom_size_caps() {
+    use engine_gpu_2d::{
+        GroundFocus2d, PostContact2d, bloom_blur_cpu_2d, bloom_bright_cpu_2d,
+        post_contact_shadows_cpu_2d, post_ground_focus_dof_cpu_2d,
+    };
+
+    // 1. Sub-`1e-6` valid contact radius must apply the WGSL `1e-6` divisor floor (darkening to ~65 instead of 255)!
+    let mut px = [255_u8, 255, 255, 255];
+    let c = PostContact2d {
+        center: [0.5 - 0.5e-6, 0.5],
+        radius: [1.0e-9, 1.0e-9],
+    };
+    let dx_expected = (0.5_f32 - c.center[0]) / 1.0e-6_f32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let expected_byte = ((dx_expected * dx_expected) * 255.0 + 0.5) as u8;
+    post_contact_shadows_cpu_2d(&mut px, [1, 1], [0, 0, 1, 1], &[c], [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        px,
+        [expected_byte, expected_byte, expected_byte, 255],
+        "post_contact_shadows_cpu_2d must match WGSL max(e.zw, 1e-6) radius floor"
+    );
+
+    // 2. `post_ground_focus_dof_cpu_2d` must use WGSL `round_ties_even()` (`0.5 -> 0`, untouched)!
+    let mut dof_img = vec![255_u8, 0, 0, 255, 0, 0, 255, 255];
+    post_ground_focus_dof_cpu_2d(
+        &mut dof_img,
+        [1, 2],
+        [0, 0, 1, 2],
+        GroundFocus2d {
+            center_y: 0.75,
+            half_width: 0.25,
+            max_radius_px: 2.0,
+        },
+    );
+    assert_eq!(
+        &dof_img[0..4],
+        &[255, 0, 0, 255],
+        "post_ground_focus_dof_cpu_2d must use round_ties_even() matching WGSL round(0.5) == 0"
+    );
+
+    // 3. Zero-dimension and oversized (`65536x65536`) CPU bloom pyramids must reject cleanly without OOM!
+    assert!(
+        bloom_blur_cpu_2d(&[[1.0; 3]], &[[1, 1], [0, 4]], 2.0, 0.5625, false).is_empty(),
+        "bloom_blur_cpu_2d must reject zero-dimension pyramid levels"
+    );
+    assert!(
+        bloom_bright_cpu_2d([65_536, 65_536], 1, [0, 0], 0.8, |_| None).is_empty(),
+        "bloom_bright_cpu_2d must enforce a safe policy cap instead of allocating 51.5 GiB"
+    );
+    assert!(
+        bloom_blur_cpu_2d(&[[0.0; 3]], &[[1, 1], [65_536, 65_536]], 2.0, 0.5625, false).is_empty(),
+        "bloom_blur_cpu_2d must enforce a safe policy cap instead of allocating 51.5 GiB"
+    );
+}

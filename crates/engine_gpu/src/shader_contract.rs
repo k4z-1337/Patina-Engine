@@ -316,6 +316,7 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
                     detail: "ShaderTier::WebGl2Compat forbids storage textures; use render attachments/sampled textures or tag as WebGpuCore with fallback_shader".to_owned(),
                 });
             }
+            check_webgl2_naga_ir(&contract.name, &module, &info)?;
         }
         ShaderTier::WebGpuCore | ShaderTier::NativeModern => {
             let needs_fallback = uses_compute
@@ -472,6 +473,68 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
     })
 }
 
+#[cfg(feature = "naga-validate")]
+fn check_webgl2_naga_ir(
+    shader_name: &str,
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+) -> Result<(), GpuError> {
+    let check_fn = |fn_label: &str,
+                    func: &naga::Function,
+                    fn_info: &naga::valid::FunctionInfo|
+     -> Result<(), GpuError> {
+        for (expr_handle, expr) in func.expressions.iter() {
+            match *expr {
+                naga::Expression::Select {
+                    condition, accept, ..
+                } => {
+                    let cond_inner = fn_info[condition].ty.inner_with(&module.types);
+                    let acc_inner = fn_info[accept].ty.inner_with(&module.types);
+                    if matches!(cond_inner, naga::TypeInner::Vector { .. })
+                        && let naga::TypeInner::Vector { scalar, .. } = acc_inner
+                        && matches!(
+                            scalar.kind,
+                            naga::ScalarKind::Sint
+                                | naga::ScalarKind::Uint
+                                | naga::ScalarKind::Bool
+                        )
+                    {
+                        return Err(GpuError::ShaderValidation {
+                            name: shader_name.to_owned(),
+                            detail: format!(
+                                "{fn_label}: WebGL2 GLSL ES 3.00 forbids component-wise vector `select(...)` on {:?} vectors (expr {:?}); use scalar/component `select` or `if`",
+                                scalar.kind, expr_handle
+                            ),
+                        });
+                    }
+                }
+                naga::Expression::Math {
+                    fun: naga::MathFunction::ReverseBits,
+                    ..
+                } => {
+                    return Err(GpuError::ShaderValidation {
+                        name: shader_name.to_owned(),
+                        detail: format!(
+                            "{fn_label}: WebGL2 GLSL ES 3.00 forbids `reverseBits(...)` (`bitfieldReverse` requires GLSL ES 3.10+)"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+
+    for (fn_handle, func) in module.functions.iter() {
+        let label = func.name.as_deref().unwrap_or("<fn>");
+        check_fn(label, func, &info[fn_handle])?;
+    }
+    for (ep_idx, ep) in module.entry_points.iter().enumerate() {
+        check_fn(&ep.name, &ep.function, info.get_entry_point(ep_idx))?;
+    }
+    Ok(())
+}
+
 fn check_webgl2_glsl_denylist(
     shader_name: &str,
     entry_point: &str,
@@ -487,11 +550,14 @@ fn check_webgl2_glsl_denylist(
         let line_no = idx.saturating_add(1);
         for rest in line.split("mix(").skip(1) {
             let trimmed = rest.trim_start();
-            if trimmed.starts_with("ivec") || trimmed.starts_with("uvec") {
+            if trimmed.starts_with("ivec")
+                || trimmed.starts_with("uvec")
+                || trimmed.starts_with("bvec")
+            {
                 return Err(GpuError::ShaderValidation {
                     name: shader_name.to_owned(),
                     detail: format!(
-                        "{entry_point}: invalid WebGL2 integer vector mix() on GLSL line {line_no}: {line}"
+                        "{entry_point}: invalid WebGL2 integer/bool vector mix() on GLSL line {line_no}: {line}"
                     ),
                 });
             }
@@ -502,6 +568,7 @@ fn check_webgl2_glsl_denylist(
             "bitCount(",
             "bitfieldExtract(",
             "bitfieldInsert(",
+            "bitfieldReverse(",
         ] {
             if line.contains(forbidden) {
                 return Err(GpuError::ShaderValidation {

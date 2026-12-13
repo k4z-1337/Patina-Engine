@@ -3702,3 +3702,189 @@ fn repro_s33_bug10_spot_shadow_f64_dir_dof_cpu_gpu_clamp_parity_and_ibl_sky_sani
         "PrefilteredEnvMap3d::from_sky with 0.0 red channel and +Inf intensity_scale must not produce 0.0 * Inf = NaN -> 255 red blow-out"
     );
 }
+
+#[test]
+fn repro_s34_bug7_point_light_gpu3d_finiteness_f64_spot_dir_and_cluster_far_overflow() {
+    let bad_pt = PointLightGpu3d::point(
+        [f32::NAN, 1.0, 0.0],
+        f32::INFINITY,
+        [f32::NAN, -1.0, f32::INFINITY],
+        f32::INFINITY,
+    );
+    assert!(
+        bad_pt.rel_pos_radius.iter().all(|v| v.is_finite())
+            && bad_pt
+                .color_intensity
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0),
+        "PointLightGpu3d::point must sanitize non-finite position/radius/color/intensity: {bad_pt:?}"
+    );
+
+    let scaled_spot =
+        PointLightGpu3d::spot([0.0; 3], [1.0e20, 0.0, 0.0], 10.0, [1.0; 3], 2.0, 0.2, 0.5);
+    assert!(
+        (scaled_spot.spot_dir_cos_outer[0] - 1.0).abs() < 1e-5
+            && scaled_spot.spot_dir_cos_outer[1].abs() < 1e-5,
+        "PointLightGpu3d::spot must normalize direction in f64 instead of overflowing 1e20 to -Y: {:?}",
+        scaled_spot.spot_dir_cos_outer
+    );
+
+    let far_light = PointLightGpu3d::point([3.0e20, 0.0, -10.0], 1.0e20, [1.0; 3], 1.0);
+    let masks = assign_clusters_cpu(glam::Mat4::IDENTITY, 0.1, 100.0, 1.0, 1.0, &[far_light]);
+    assert_eq!(
+        masks.non_empty_clusters(),
+        0,
+        "assign_clusters_cpu must not mark all 256 clusters lit via Inf <= Inf overflow on a distant light"
+    );
+}
+
+#[test]
+fn repro_s34_bug8_world_bounding_sphere_from_model_f64_column_norms_and_zero_scale_inf_guard() {
+    use engine_gpu_3d::{Camera3d, FrustumPlanes3d, world_bounding_sphere_from_model};
+
+    let cam = Camera3d::default();
+    let frustum = FrustumPlanes3d::from_view_proj(cam.view_proj_camera_relative(1.0));
+    let model_wide = glam::Mat4::from_scale_rotation_translation(
+        glam::Vec3::splat(1.0e20),
+        glam::Quat::IDENTITY,
+        glam::Vec3::new(0.0, 0.0, -10.0),
+    );
+    let sphere_wide = world_bounding_sphere_from_model([0.0, 0.0, 0.0], 1.0, model_wide, false);
+    assert!(
+        sphere_wide[3].is_finite()
+            && frustum.sphere_visible(
+                [sphere_wide[0], sphere_wide[1], sphere_wide[2]],
+                sphere_wide[3]
+            ),
+        "world_bounding_sphere_from_model must compute column norms in f64 without overflowing 1e20 to +Inf false cull: {sphere_wide:?}"
+    );
+
+    let sphere_zero_inf = world_bounding_sphere_from_model(
+        [0.0, 0.0, 0.0],
+        f32::INFINITY,
+        glam::Mat4::from_scale(glam::Vec3::ZERO),
+        false,
+    );
+    assert!(
+        sphere_zero_inf.iter().all(|v| v.is_finite()),
+        "world_bounding_sphere_from_model must not produce 0.0 * Inf = NaN: {sphere_zero_inf:?}"
+    );
+}
+
+#[test]
+fn repro_s34_bug9_project_world_to_screen_rejects_non_finite_and_pick_scene_accepts_boundary_and_inf_max_distance()
+ {
+    use engine_gpu_3d::{
+        Camera3d, DrawItem3d, MeshCollider3d, MeshHandle3d, ProjectionMode3d, Ray3d, Scene3d,
+        pick_scene_3d, pick_scene_all_3d,
+    };
+
+    let cam = Camera3d::default();
+    assert_eq!(
+        cam.project_world_to_screen_with_projection(
+            [f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+            640,
+            360,
+            ProjectionMode3d::Oblique2p5d {
+                vertical_size: 10.0,
+                height_range_meters: 128.0,
+            },
+        ),
+        None,
+        "project_world_to_screen_with_projection must return None on non-finite world_pos"
+    );
+    assert_eq!(
+        cam.project_world_to_screen([f64::NAN, 0.85, 0.0], 640, 360),
+        None
+    );
+
+    let box_mesh = generate_box([0.5, 0.5, 0.5]);
+    let box_col = MeshCollider3d::from_mesh(&box_mesh);
+    let h0: MeshHandle3d = serde_json::from_str("0").unwrap();
+    let scene = Scene3d {
+        items: vec![DrawItem3d {
+            mesh: h0,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.5),
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    // Front +Z face of unit box (`half = 0.5`) is at `z = +0.5`; ray from `z = +5.5` along `-Z` hits at exact `t = 5.0`!
+    let ray = Ray3d::new([0.0, 0.0, 5.5], [0.0, 0.0, -1.0]);
+    let hit_exact = pick_scene_3d(&ray, &scene, |_| Some(&box_col), 5.0);
+    assert!(
+        hit_exact.is_some(),
+        "pick_scene_3d must accept a hit at exact boundary distance == max_distance (5.0)"
+    );
+    let hit_inf = pick_scene_3d(&ray, &scene, |_| Some(&box_col), f32::INFINITY);
+    assert!(
+        hit_inf.is_some(),
+        "pick_scene_3d must accept unbounded max_distance = f32::INFINITY"
+    );
+    assert_eq!(
+        pick_scene_all_3d(&ray, &scene, |_| Some(&box_col), f32::INFINITY).len(),
+        1
+    );
+}
+
+#[test]
+fn repro_s34_bug10_particle_pool3d_wide_range_overflow_f64_cone_axis_and_nan_billboard_skip() {
+    use engine_gpu_3d::{
+        Billboard3d, BillboardBatch3d, BillboardBlend3d, Camera3d, ParticleEmitter3dConfig,
+        ParticlePool3d, RibbonTrail3d, TrailPoint3d,
+    };
+
+    let mut pool = ParticlePool3d::new(
+        ParticleEmitter3dConfig {
+            direction: [1.0e20, 0.0, 0.0],
+            cone_half_angle_rad: 0.0,
+            speed_range: [-2.0e38, 2.0e38],
+            lifetime_range_s: [-2.0e38, 2.0e38],
+            ..ParticleEmitter3dConfig::default()
+        },
+        8,
+        1,
+    );
+    pool.step_tick(1.0 / 60.0, 1);
+    let p0 = pool.particles()[0];
+    assert!(
+        p0.velocity.iter().all(|v| v.is_finite())
+            && p0.lifetime_s.is_finite()
+            && p0.velocity[1].abs() < 1e-5,
+        "ParticlePool3d::step_tick must interpolate wide ranges and normalize cone direction in f64 without NaN/Inf or +Y fallback: {p0:?}"
+    );
+    let roundtrip: ParticlePool3d =
+        serde_json::from_slice(&serde_json::to_vec(&pool).unwrap()).unwrap();
+    assert_eq!(pool.state_digest_u64(), roundtrip.state_digest_u64());
+
+    let mut batch = BillboardBatch3d::default();
+    batch.push_billboard(Billboard3d {
+        position_world: [f64::NAN, 0.0, 0.0],
+        ..Billboard3d::default()
+    });
+    batch.push_trail(RibbonTrail3d {
+        points: vec![
+            TrailPoint3d {
+                position_world: [f64::NAN, 0.0, 0.0],
+                width: 0.2,
+                color_hdr: [1.0; 4],
+            },
+            TrailPoint3d {
+                position_world: [1.0, 0.0, -3.0],
+                width: 0.2,
+                color_hdr: [1.0; 4],
+            },
+        ],
+        blend: BillboardBlend3d::Alpha,
+        soft_edges: false,
+    });
+    let (alpha_v, add_v) = batch.build_vertices(&Camera3d::default(), 16);
+    assert!(
+        alpha_v.is_empty() && add_v.is_empty(),
+        "BillboardBatch3d::build_vertices must skip billboards/trail points with non-finite world positions instead of snapping them onto the camera lens"
+    );
+}

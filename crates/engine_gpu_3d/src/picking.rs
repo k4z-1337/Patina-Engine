@@ -414,6 +414,9 @@ impl Camera3d {
         viewport_height: u32,
         mode: ProjectionMode3d,
     ) -> Option<[f32; 3]> {
+        if !world_pos.iter().all(|c| c.is_finite()) {
+            return None;
+        }
         #[allow(clippy::cast_possible_truncation)]
         let w = (f64::from(viewport_width.max(1)) as f32).max(1.0);
         #[allow(clippy::cast_possible_truncation)]
@@ -428,7 +431,7 @@ impl Camera3d {
         let ndc_x = clip.x * inv_w;
         let ndc_y = clip.y * inv_w;
         let ndc_z = clip.z * inv_w;
-        if !ndc_z.is_finite() {
+        if !ndc_z.is_finite() || !ndc_x.is_finite() || !ndc_y.is_finite() {
             return None;
         }
         if !matches!(mode, ProjectionMode3d::Perspective) && ndc_z < -1e-5 {
@@ -436,6 +439,9 @@ impl Camera3d {
         }
         let pixel_x = (ndc_x * 0.5 + 0.5) * w;
         let pixel_y = (0.5 - ndc_y * 0.5) * h;
+        if !pixel_x.is_finite() || !pixel_y.is_finite() {
+            return None;
+        }
         Some([pixel_x, pixel_y, ndc_z])
     }
 }
@@ -734,6 +740,17 @@ pub fn ray_intersect_mesh_quat(
     )
 }
 
+#[inline]
+fn sanitize_pick_max_distance_3d(max_distance: f32) -> Option<f32> {
+    if max_distance.is_nan() || max_distance <= 0.0 {
+        None
+    } else if max_distance == f32::INFINITY {
+        Some(f32::MAX)
+    } else {
+        Some(max_distance)
+    }
+}
+
 /// Exact ray-vs-linear-3x3-transformed-mesh intersection using `f64` relative translation
 /// (`+100 km` bit-identical), arbitrary `3x3` orientation/non-uniform-scale/shear/mirrored basis
 /// (`upper3x3(rot_scale)`), local AABB broad-phase culling, and Möller–Trumbore narrow-phase
@@ -752,9 +769,8 @@ pub fn ray_intersect_mesh_rot_scale(
     double_sided: bool,
     max_distance: f32,
 ) -> Option<RayHit3d> {
-    if !max_distance.is_finite()
-        || max_distance <= 0.0
-        || collider.indices.len() < 3
+    let eff_max_distance = sanitize_pick_max_distance_3d(max_distance)?;
+    if collider.indices.len() < 3
         || !position_world.iter().all(|v| v.is_finite())
         || !ray.origin_world.iter().all(|v| v.is_finite())
         || !rot_scale.is_finite()
@@ -781,8 +797,10 @@ pub fn ray_intersect_mesh_rot_scale(
         return None;
     }
     let local_dir = local_dir_raw / local_dir_len;
-    // Distance conversion: world_t = local_t / local_dir_len, so max_local_t = max_distance * local_dir_len.
-    let mut best_local_t = max_distance * local_dir_len;
+    // Distance conversion: world_t = local_t / local_dir_len, so max_local_t = eff_max_distance * local_dir_len.
+    #[allow(clippy::cast_possible_truncation)]
+    let mut best_local_t =
+        (f64::from(eff_max_distance) * f64::from(local_dir_len)).min(f64::from(f32::MAX)) as f32;
     if !best_local_t.is_finite() {
         return None;
     }
@@ -828,8 +846,11 @@ pub fn ray_intersect_mesh_rot_scale(
             v2,
             double_sided,
             best_local_t,
-        ) && t_local < best_local_t
-        {
+        ) && if best.is_none() {
+            t_local <= best_local_t
+        } else {
+            t_local < best_local_t
+        } {
             best_local_t = t_local;
             let tri_u32 = u32::try_from(tri_i).unwrap_or(u32::MAX);
             best = Some((t_local, bary, local_n, tri_u32, back_face));
@@ -838,7 +859,7 @@ pub fn ray_intersect_mesh_rot_scale(
 
     let (t_local, barycentric, local_n, triangle_index, back_face) = best?;
     let world_t = t_local / local_dir_len;
-    if !(0.0..=max_distance).contains(&world_t) {
+    if !(0.0..=eff_max_distance).contains(&world_t) {
         return None;
     }
     let nmat_cols = normal_matrix_from_model(rot_scale);
@@ -890,7 +911,7 @@ pub fn pick_scene_with_debris_3d<'a>(
     max_distance: f32,
 ) -> Option<ScenePickHit3d> {
     let mut best: Option<ScenePickHit3d> = None;
-    let mut best_dist = max_distance.max(0.0);
+    let mut best_dist = sanitize_pick_max_distance_3d(max_distance)?;
 
     for (item_i, item) in scene.items.iter().enumerate() {
         let Some(collider) = colliders(item.mesh) else {
@@ -904,8 +925,11 @@ pub fn pick_scene_with_debris_3d<'a>(
             rot_scale,
             item.material.double_sided,
             best_dist,
-        ) && hit.distance < best_dist
-        {
+        ) && if best.is_none() {
+            hit.distance <= best_dist
+        } else {
+            hit.distance < best_dist
+        } {
             best_dist = hit.distance;
             best = Some(ScenePickHit3d {
                 target: PickTarget3d::Item {
@@ -931,8 +955,11 @@ pub fn pick_scene_with_debris_3d<'a>(
                 rot_scale,
                 batch.material.double_sided,
                 best_dist,
-            ) && hit.distance < best_dist
-            {
+            ) && if best.is_none() {
+                hit.distance <= best_dist
+            } else {
+                hit.distance < best_dist
+            } {
                 best_dist = hit.distance;
                 best = Some(ScenePickHit3d {
                     target: PickTarget3d::Instance {
@@ -999,8 +1026,11 @@ pub fn pick_scene_with_debris_3d<'a>(
                 scale,
                 entry.material.double_sided,
                 best_dist,
-            ) && hit.distance < best_dist
-            {
+            ) && if best.is_none() {
+                hit.distance <= best_dist
+            } else {
+                hit.distance < best_dist
+            } {
                 best_dist = hit.distance;
                 best = Some(ScenePickHit3d {
                     target: PickTarget3d::Debris {
@@ -1046,7 +1076,9 @@ pub fn pick_scene_all_with_debris_3d<'a>(
     colliders: impl Fn(MeshHandle3d) -> Option<&'a MeshCollider3d>,
     max_distance: f32,
 ) -> Vec<ScenePickHit3d> {
-    let limit = max_distance.max(0.0);
+    let Some(limit) = sanitize_pick_max_distance_3d(max_distance) else {
+        return Vec::new();
+    };
     let mut hits = Vec::new();
 
     for (item_i, item) in scene.items.iter().enumerate() {

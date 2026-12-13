@@ -437,8 +437,8 @@ impl AutotileLayer2d {
         Ok(non_empty)
     }
 
-    /// Pointer-width-clean 64-bit FNV-1a digest over `seed`, sparse logical `source` cells, and
-    /// sparse resolved `tiles`.
+    /// Pointer-width-clean 64-bit FNV-1a digest over `seed`, compiled `TerrainSet2d` rules and
+    /// gameplay ground metadata, sparse logical `source` cells, and sparse resolved `tiles`.
     #[must_use]
     pub fn state_digest_u64(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -449,6 +449,55 @@ impl AutotileLayer2d {
             }
         };
         mix(&mut h, &self.seed.to_le_bytes());
+        let terrains = &self.set.definition().terrains;
+        let t_count = u64::try_from(terrains.len()).unwrap_or(u64::MAX);
+        mix(&mut h, &t_count.to_le_bytes());
+        for (&tid, entry) in terrains {
+            mix(&mut h, &tid.to_le_bytes());
+            let name_b = entry.name.as_bytes();
+            let name_len = u64::try_from(name_b.len()).unwrap_or(u64::MAX);
+            mix(&mut h, &name_len.to_le_bytes());
+            mix(&mut h, name_b);
+            mix(&mut h, &entry.priority.to_le_bytes());
+            let layout_tag: u8 = match entry.layout {
+                TerrainLayout2d::Blob47 => 0,
+                TerrainLayout2d::WangCorners => 1,
+            };
+            mix(
+                &mut h,
+                &[
+                    layout_tag,
+                    u8::from(entry.ground.solid),
+                    u8::from(entry.ground.flammable),
+                ],
+            );
+            mix(&mut h, &entry.ground.nav_cost.to_le_bytes());
+            let surf_b = entry.ground.surface.as_bytes();
+            let surf_len = u64::try_from(surf_b.len()).unwrap_or(u64::MAX);
+            mix(&mut h, &surf_len.to_le_bytes());
+            mix(&mut h, surf_b);
+            match &entry.ground.footstep {
+                None => mix(&mut h, &[0]),
+                Some(fs) => {
+                    mix(&mut h, &[1]);
+                    let fs_b = fs.as_bytes();
+                    let fs_len = u64::try_from(fs_b.len()).unwrap_or(u64::MAX);
+                    mix(&mut h, &fs_len.to_le_bytes());
+                    mix(&mut h, fs_b);
+                }
+            }
+            let mask_count = u64::try_from(entry.masks.len()).unwrap_or(u64::MAX);
+            mix(&mut h, &mask_count.to_le_bytes());
+            for (&mask_key, variants) in &entry.masks {
+                mix(&mut h, &[mask_key]);
+                let v_count = u64::try_from(variants.len()).unwrap_or(u64::MAX);
+                mix(&mut h, &v_count.to_le_bytes());
+                for v in variants {
+                    mix(&mut h, &v.tile.to_le_bytes());
+                    mix(&mut h, &v.weight.to_le_bytes());
+                }
+            }
+        }
         let src_len = u64::try_from(self.source.len()).unwrap_or(u64::MAX);
         mix(&mut h, &src_len.to_le_bytes());
         for (&[x, y], &id) in &self.source {
@@ -486,7 +535,6 @@ pub fn apply_terrain_changes_to_chunk_2d(
         .min(u64::from(TILE_ID_MASK));
     let mut staged = Vec::new();
     for (&[x, y], &tile_i32) in &changes.tiles {
-        let tile_u16 = validate_chunk_atlas_tile_2d(tile_i32, max_tile)?;
         let Some(dx) = i64::from(x).checked_sub(i64::from(chunk_cell_origin[0])) else {
             continue;
         };
@@ -497,6 +545,7 @@ pub fn apply_terrain_changes_to_chunk_2d(
             && col < chunk.cols
             && row < chunk.rows
         {
+            let tile_u16 = validate_chunk_atlas_tile_2d(tile_i32, max_tile)?;
             staged.push((col, row, tile_u16));
         }
     }

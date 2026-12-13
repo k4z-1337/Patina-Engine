@@ -27,6 +27,7 @@ pub mod distortion;
 pub mod light_proxy2d;
 pub mod lighting;
 pub mod lighting_25d;
+pub mod lit_pass2d;
 pub mod look2d;
 pub mod material2d;
 pub mod mesh2d;
@@ -73,12 +74,13 @@ pub use autotile_terrain2d::{
     apply_terrain_changes_to_chunk_2d, terrain_variant_hash_2d,
 };
 pub use bloom_post2d::{
-    BloomSettings2d, BloomUniform2d, GroundFocus2d, MAX_BLOOM_DENSITY_2D, MAX_BLOOM_LEVELS_2D,
-    MAX_POST_CONTACTS_2D, PostContact2d, PostEffects2d, PostScreenEffects2dPass,
-    SCREEN_EFFECTS_2D_WGSL, ScreenEffectUniform2d, WORLD_BLOOM_BRIGHT_2D_WGSL,
-    WORLD_BLOOM_KAWASE_2D_WGSL, WORLD_BLOOM_RESOLVE_2D_WGSL, WorldBloom2dPass, bloom_anchor_2d,
-    bloom_blur_cpu_2d, bloom_bright_cpu_2d, bloom_level_sizes_2d, bloom_resolve_cpu_2d,
-    bloom_sample_cpu_2d, post_contact_shadows_cpu_2d, post_ground_focus_dof_cpu_2d,
+    BloomSettings2d, BloomUniform2d, GroundFocus2d, MAX_BLOOM_CPU_DIM_2D, MAX_BLOOM_DENSITY_2D,
+    MAX_BLOOM_LEVELS_2D, MAX_POST_CONTACTS_2D, PostContact2d, PostEffects2d,
+    PostScreenEffects2dPass, SCREEN_EFFECTS_2D_WGSL, ScreenEffectUniform2d,
+    WORLD_BLOOM_BRIGHT_2D_WGSL, WORLD_BLOOM_KAWASE_2D_WGSL, WORLD_BLOOM_RESOLVE_2D_WGSL,
+    WorldBloom2dPass, bloom_anchor_2d, bloom_blur_cpu_2d, bloom_bright_cpu_2d,
+    bloom_level_sizes_2d, bloom_resolve_cpu_2d, bloom_sample_cpu_2d, post_contact_shadows_cpu_2d,
+    post_ground_focus_dof_cpu_2d,
 };
 pub use camera::{
     BoundsConfig, BoundsExtents, BoundsTransition, Camera2d, Camera2dRig, Camera2dUniform,
@@ -153,6 +155,12 @@ pub use lighting_25d::{
     light_ground_cpu_2d, light_sprite_cpu_2d, occlusion_map_rect_2d, part_cover_raw_2d,
     part_cutoff_2d, part_shadow_bbox_2d, proxy_mask_cpu_2d, quantise_zmax_2d,
     reconstruction_tie_2d, round_margin_2d, shade_painted_art_with_margins_2d, touches_ground_2d,
+};
+pub use lit_pass2d::{
+    ExtractedLighting2d, ExtractedLitPointLight2d, ExtractedSpotLight2d, LIT_WORLD_PALETTE_2D_WGSL,
+    LIT_WORLD_RGBA_2D_WGSL, LightReference2d, Lit2dPass, LitFrame2d, LitMaterialInstance2d,
+    LitPassStats2d, LitQuadInstance2d, LitSpriteInput2d, LitViewUniform2d, MAX_LIT_INSTANCES_2D,
+    MAX_LIT_MATERIAL_WORDS_2D, RigUniform2d, SkyLight2d,
 };
 pub use look2d::{
     FLASH_MIN_ONSET_INTERVAL_NS_2D, FOG_VIGNETTE_2D_WGSL, FlashLimiter2d, FogCpuInput2d,

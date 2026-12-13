@@ -50,12 +50,29 @@ impl Default for PointLightGpu3d {
 }
 
 impl PointLightGpu3d {
-    /// Packs an omnidirectional point light entry.
+    /// Packs an omnidirectional point light entry, sanitizing non-finite or negative parameters.
     #[must_use]
     pub fn point(rel_pos: [f32; 3], radius: f32, color: [f32; 3], intensity: f32) -> Self {
+        let f_pos = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let f_col = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let clean_r = if radius.is_finite() {
+            radius.max(0.05)
+        } else {
+            0.05
+        };
+        let clean_i = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            0.0
+        };
         Self {
-            rel_pos_radius: [rel_pos[0], rel_pos[1], rel_pos[2], radius.max(0.05)],
-            color_intensity: [color[0], color[1], color[2], intensity.max(0.0)],
+            rel_pos_radius: [
+                f_pos(rel_pos[0]),
+                f_pos(rel_pos[1]),
+                f_pos(rel_pos[2]),
+                clean_r,
+            ],
+            color_intensity: [f_col(color[0]), f_col(color[1]), f_col(color[2]), clean_i],
             spot_dir_cos_outer: [0.0, -1.0, 0.0, -2.0],
             spot_params: [0.0, -2.0, 0.0, 0.0],
         }
@@ -72,9 +89,22 @@ impl PointLightGpu3d {
         inner_angle_rad: f32,
         outer_angle_rad: f32,
     ) -> Self {
-        let dir_raw = Vec3::from_array(direction);
-        let dir = if dir_raw.is_finite() {
-            dir_raw.normalize_or(Vec3::NEG_Y)
+        let f_pos = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let f_col = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let dir = if direction.iter().all(|c| c.is_finite()) {
+            let dv = glam::DVec3::new(
+                f64::from(direction[0]),
+                f64::from(direction[1]),
+                f64::from(direction[2]),
+            );
+            let len = dv.length();
+            if len.is_finite() && len > 1e-12 {
+                let dn = dv / len;
+                #[allow(clippy::cast_possible_truncation)]
+                Vec3::new(dn.x as f32, dn.y as f32, dn.z as f32)
+            } else {
+                Vec3::NEG_Y
+            }
         } else {
             Vec3::NEG_Y
         };
@@ -102,8 +132,18 @@ impl PointLightGpu3d {
         let cos_inner = inner.cos();
         let inv_span = 1.0 / (cos_inner - cos_outer).max(1e-4);
         Self {
-            rel_pos_radius: [rel_pos[0], rel_pos[1], rel_pos[2], clean_range],
-            color_intensity: [color[0], color[1], color[2], clean_intensity],
+            rel_pos_radius: [
+                f_pos(rel_pos[0]),
+                f_pos(rel_pos[1]),
+                f_pos(rel_pos[2]),
+                clean_range,
+            ],
+            color_intensity: [
+                f_col(color[0]),
+                f_col(color[1]),
+                f_col(color[2]),
+                clean_intensity,
+            ],
             spot_dir_cos_outer: [dir.x, dir.y, dir.z, cos_outer],
             spot_params: [inv_span, cos_inner, 0.0, 0.0],
         }
@@ -342,7 +382,7 @@ fn assign_clusters_cpu_raw(
             view_spheres.push((Vec3::ZERO, 0.0));
             continue;
         }
-        view_spheres.push((view_pos, radius * radius));
+        view_spheres.push((view_pos, radius));
     }
 
     for cz in 0..CLUSTER_Z {
@@ -355,13 +395,16 @@ fn assign_clusters_cpu_raw(
                     continue;
                 }
                 let mut mask = 0u32;
-                for (i, &(center, radius_sq)) in view_spheres.iter().enumerate() {
-                    if radius_sq <= 0.0 || !center.is_finite() {
+                for (i, &(center, radius)) in view_spheres.iter().enumerate() {
+                    if radius <= 0.0 || !center.is_finite() {
                         continue;
                     }
                     let closest = center.clamp(aabb_min, aabb_max);
-                    let delta = center - closest;
-                    if delta.length_squared() <= radius_sq {
+                    let dx = f64::from(center.x) - f64::from(closest.x);
+                    let dy = f64::from(center.y) - f64::from(closest.y);
+                    let dz = f64::from(center.z) - f64::from(closest.z);
+                    let r_d = f64::from(radius);
+                    if dx * dx + dy * dy + dz * dz <= r_d * r_d {
                         let bit = u32::try_from(i).unwrap_or(0);
                         mask |= 1u32 << bit;
                     }

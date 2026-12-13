@@ -1945,3 +1945,90 @@ fn repro_s31_bug2_pass_plan_rejects_duplicate_output_targets_and_disabled_requir
         "disabling an `optional: false` primary pass must fail PassPlan::resolve"
     );
 }
+
+#[cfg(feature = "naga-validate")]
+#[test]
+fn repro_s34_bug1_webgl2_validator_rejects_variable_integer_or_bool_vector_select_and_reverse_bits()
+{
+    use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract};
+
+    // 1. Variable/expression integer vector `select(a, b, cond)` compiles to `mix(a, b, ...)` in
+    //    Naga GLSL (not starting with literal `"ivec"`/`"uvec"`), which is illegal in WebGL2 GLSL ES 3.00!
+    let var_int_select = ShaderContract {
+        name: "webgl2_var_int_select".to_owned(),
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: r#"
+            @vertex
+            fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+            }
+            @fragment
+            fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+                var a = vec2<i32>(1, 2);
+                var b = vec2<i32>(3, 4);
+                let s = select(a, b, vec2<bool>(pos.x > 0.0, pos.y > 0.0));
+                return vec4<f32>(f32(s.x), f32(s.y), 0.0, 1.0);
+            }
+        "#
+        .to_owned(),
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+            EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+        ],
+        ..ShaderContract::default()
+    };
+    assert!(
+        validate_contract(&var_int_select).is_err(),
+        "WebGl2Compat validate_contract must reject variable/expression integer vector select(...)"
+    );
+
+    // 2. Boolean vector `select(bvecA, bvecB, cond)` and `reverseBits(x)` (`bitfieldReverse`)
+    //    are GLSL ES 3.10+ builtins absent in WebGL2 GLSL ES 3.00!
+    let rev_bits = ShaderContract {
+        name: "webgl2_reverse_bits".to_owned(),
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: r#"
+            @vertex
+            fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+            }
+            @fragment
+            fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+                let r = reverseBits(u32(pos.x));
+                return vec4<f32>(f32(r & 255u) / 255.0, 0.0, 0.0, 1.0);
+            }
+        "#
+        .to_owned(),
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+            EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+        ],
+        ..ShaderContract::default()
+    };
+    assert!(
+        validate_contract(&rev_bits).is_err(),
+        "WebGl2Compat validate_contract must reject reverseBits / bitfieldReverse"
+    );
+}
+
+#[test]
+fn repro_s34_bug2_ring_allocator_enforces_4byte_copy_alignment_across_all_frame_slots() {
+    use engine_gpu::RingAllocator;
+
+    // Requesting `alignment = 2` (e.g. `align_of::<u16>()`) with `bytes_per_frame = 10` previously
+    // produced `bytes_per_frame = 10`, so `frame_slot = 1` started at `global_offset = 10` (`10 % 4 != 0`),
+    // violating WebGPU `COPY_BUFFER_ALIGNMENT = 4`!
+    let mut ring = RingAllocator::new(10, 2, 2).unwrap();
+    assert_eq!(ring.bytes_per_frame() % 4, 0);
+    let (off0, len0) = ring.allocate("u16_slot0", 6).unwrap();
+    assert_eq!(off0 % 4, 0);
+    assert_eq!(len0 % 4, 0);
+    ring.begin_frame();
+    let (off1, len1) = ring.allocate("u16_slot1", 6).unwrap();
+    assert_eq!(
+        off1 % 4,
+        0,
+        "RingAllocator frame_slot >= 1 global_offset ({off1}) must satisfy 4-byte COPY_BUFFER_ALIGNMENT"
+    );
+    assert_eq!(len1 % 4, 0);
+}

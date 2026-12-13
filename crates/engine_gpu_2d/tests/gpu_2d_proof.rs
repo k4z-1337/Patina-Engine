@@ -13254,3 +13254,855 @@ fn live_2d_gpu_proxy_mask_and_occlusion_map_0lsb_cpu_parity_palette_tie_and_100k
     assert_eq!(leaked.bind_groups, 0, "leaked bind_groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_gpu_lit_pass_adr0007_cpu_oracle_parity_dual_target_lamp_share_and_100km() {
+    use engine_gpu::{ClearColor, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        CasterGroupKey2d, ContactGeometry2d, ContactMaskCpu2d, CpuCaster2d, CpuEmissive2d,
+        DirectionalRigLight2d, EmissiveRect2d, ExitGroup2d, ExitSets2d,
+        ExtractedDirectionalLight2d, ExtractedLighting2d, ExtractedLitPointLight2d,
+        ExtractedSpotLight2d, GableAxis2d, IRect2d, LightProxy2d, LightReference2d,
+        LightingSettings2d, Lit2dPass, LitFrame2d, LitFrameCpu2d, LitMode2d, LitSpriteInput2d,
+        LitSurface2d, LookQuality2d, MapBuild2d, OcclusionFrame2d, OcclusionMap2dPass,
+        OcclusionMapCpu2d, OpaqueBounds2d, PaintedLightingRig2d, PartShape2d, PointLampRig2d,
+        ProxyCasterInput2d, ProxyMask2dPass, ProxyMaskFrame2d, ProxyPart2d, ProxySpriteSource2d,
+        ReceiverMask2d, ReceiverMaskCpu2d, ReceiverMode2d, ReferenceRig2d, RenderLayer2d,
+        ShadowSettings2d, SkyLight2d, SkyRig2d, SpotLampRig2d, SpriteAlpha2d, SpriteEmissive2d,
+        SpriteReceiver2d, contact_from_footprint_2d, footprint_x_2d, implicit_proxy_parts_2d,
+        light_direction_2d, light_ground_cpu_2d, light_sprite_cpu_2d, select_shadow_lights_2d,
+    };
+
+    const W: u32 = 48;
+    const H: u32 = 48;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut proxy_pass = ProxyMask2dPass::new(&mut gpu, W, H).unwrap();
+    let mut occ_pass = OcclusionMap2dPass::new(&mut gpu).unwrap();
+    let mut lit_pass = Lit2dPass::new(&mut gpu).unwrap();
+
+    // 1. Varied 48x48 sRGB ground stone/grass texture.
+    let mut ground_rgba = Vec::with_capacity((W * H * 4) as usize);
+    let mut ground_rgb = Vec::with_capacity((W * H) as usize);
+    for y in 0..H {
+        for x in 0..W {
+            let checker = ((x / 4) + (y / 4)) & 1;
+            let r = 82_u8.saturating_add(((x * 3 + y) % 28) as u8) + (checker as u8) * 14;
+            let g = 104_u8.saturating_add(((x + y * 5) % 32) as u8) + (checker as u8) * 16;
+            let b = 74_u8.saturating_add(((x * 2 + y * 3) % 24) as u8) + (checker as u8) * 10;
+            ground_rgba.extend_from_slice(&[r, g, b, 255]);
+            ground_rgb.push([r, g, b]);
+        }
+    }
+    let ground_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "lit_proof_ground".to_owned(),
+            width: W,
+            height: H,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(ground_tex, &ground_rgba).unwrap();
+
+    // 2. 16x20 Multi-part Gable House + Receiver-Masked Alcove + Tinted Emissive Window (`Proxy`).
+    const HW: u32 = 16;
+    const HH: u32 = 20;
+    let mut house_rgba = vec![0_u8; (HW * HH * 4) as usize];
+    let mut house_alpha = vec![0_u8; (HW * HH) as usize];
+    let mut house_mask_r8 = vec![0_u8; (HW * HH) as usize];
+    let mut house_mask_bool = vec![false; (HW * HH) as usize];
+    for row in 0..HH {
+        for col in 0..HW {
+            // Silhouette: roof narrows on top 5 rows, solid walls below (leaving 1-px transparent margin).
+            let half_w = if row < 5 { 3 + row } else { 7 };
+            let cx_dist = (col as i32 - 8).unsigned_abs();
+            if (1..=18).contains(&row) && cx_dist <= half_w {
+                let idx = (row * HW + col) as usize;
+                let warm_wall = row >= 7;
+                let rgb = if warm_wall {
+                    [188_u8, 156, 122]
+                } else {
+                    [136_u8, 72, 58]
+                };
+                house_rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                house_alpha[idx] = 255;
+                // Alcove receiver mask (`ExitGroup2d(1)`) on rows 12..16, cols 6..10:
+                if (12..16).contains(&row) && (6..10).contains(&col) {
+                    house_mask_r8[idx] = 255;
+                    house_mask_bool[idx] = true;
+                }
+            }
+        }
+    }
+    let house_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "lit_proof_house".to_owned(),
+            width: HW,
+            height: HH,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(house_tex, &house_rgba).unwrap();
+    let house_mask_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "lit_proof_house_mask".to_owned(),
+            width: HW,
+            height: HH,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(house_mask_tex, &house_mask_r8)
+        .unwrap();
+
+    let house_parts = vec![
+        ProxyPart2d::new(PartShape2d::Box {
+            min: [-6.0, -5.0, 0.0],
+            max: [6.0, 0.0, 10.0],
+        }),
+        ProxyPart2d::new(PartShape2d::Gable {
+            min: [-7.0, -6.0],
+            max: [7.0, 1.0],
+            eave: 10.0,
+            ridge: 16.0,
+            axis: GableAxis2d::X,
+        }),
+        ProxyPart2d {
+            shape: PartShape2d::Box {
+                min: [-2.0, -2.0, 0.0],
+                max: [2.0, 0.0, 6.0],
+            },
+            exit_group: Some(ExitGroup2d(1)),
+            carve: false,
+            casts: false,
+        },
+    ];
+    let mut house_proxy = LightProxy2d::new(house_parts.clone())
+        .with_normal_strength(0.65)
+        .with_wrap(0.45);
+    house_proxy.receiver_mask = Some(ReceiverMask2d {
+        texture: serde_json::from_str(r#"{"index":1,"generation":1}"#).unwrap(),
+        group: ExitGroup2d(1),
+    });
+    assert!(house_proxy.validate().is_ok());
+    let house_emissive = SpriteEmissive2d::new(vec![EmissiveRect2d::new([-2, -10], [2, -7])])
+        .with_strength(1.6)
+        .with_tint_srgb([255, 195, 110]);
+
+    // 3. 8x12 Indexed-Palette `Card` Actor (`R8Unorm` indices + `256x2` `Rgba8Unorm` palette row 1).
+    const CW: u32 = 8;
+    const CH: u32 = 12;
+    let mut card_indices = vec![0_u8; (CW * CH) as usize];
+    let mut card_pal = vec![0_u8; 256 * 2 * 4];
+    // Row 0 is transparent; row 1 has index 1 = tunic blue, index 2 = cloak gold!
+    let row1 = 256 * 4;
+    card_pal[row1 + 4..row1 + 8].copy_from_slice(&[76, 132, 214, 255]);
+    card_pal[row1 + 8..row1 + 12].copy_from_slice(&[224, 178, 68, 255]);
+    let mut card_rgba_cpu = vec![0_u8; (CW * CH * 4) as usize];
+    let mut card_alpha_cpu = vec![0_u8; (CW * CH) as usize];
+    for row in 1..11_u32 {
+        for col in 1..7_u32 {
+            let idx = (row * CW + col) as usize;
+            let pidx = if row < 6 { 1_u8 } else { 2_u8 };
+            card_indices[idx] = pidx;
+            let src = &card_pal[row1 + (pidx as usize) * 4..row1 + (pidx as usize) * 4 + 4];
+            card_rgba_cpu[idx * 4..idx * 4 + 4].copy_from_slice(src);
+            card_alpha_cpu[idx] = 255;
+        }
+    }
+    let card_idx_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "lit_proof_card_idx".to_owned(),
+            width: CW,
+            height: CH,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(card_idx_tex, &card_indices).unwrap();
+    let card_pal_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "lit_proof_card_pal".to_owned(),
+            width: 256,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(card_pal_tex, &card_pal).unwrap();
+    let card_bounds = OpaqueBounds2d {
+        min_px: [1, 1],
+        max_px: [7, 11],
+    };
+    let card_implicit = (card_bounds, 0.05_f32);
+
+    // 4. 4x4 Unlit VFX Badge (`RenderLayer2d::VFX`, `LitMode2d::Auto -> Unlit`).
+    const VW: u32 = 4;
+    const VH: u32 = 4;
+    let vfx_pixel = [42_u8, 238, 224, 255];
+    let vfx_rgba: Vec<u8> = vfx_pixel.repeat((VW * VH) as usize);
+    let vfx_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "lit_proof_vfx".to_owned(),
+            width: VW,
+            height: VH,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(vfx_tex, &vfx_rgba).unwrap();
+
+    // Dual-target offscreen render attachments (`Rgba8Unorm` scene color + `R8Unorm` `lamp_share`).
+    let color_target = gpu
+        .create_texture(&TextureDesc {
+            label: "lit_proof_color_out".to_owned(),
+            width: W,
+            height: H,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let share_target = gpu
+        .create_texture(&TextureDesc {
+            label: "lit_proof_share_out".to_owned(),
+            width: W,
+            height: H,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let ref_sun_dir = light_direction_2d(130.0, 58.0);
+    let reference = LightReference2d {
+        sun_direction: ref_sun_dir,
+        sun_color: [1.0, 0.98, 0.94],
+        sun_intensity: 1.1,
+        sky: SkyLight2d::new([0.22, 0.28, 0.38], [0.08, 0.07, 0.05]).with_intensity(1.0),
+    };
+    let dusk_sun_dir = light_direction_2d(220.0, 54.0);
+    let fill_dir = light_direction_2d(35.0, 62.0);
+    let dusk_settings = LightingSettings2d {
+        exposure: 0.95,
+        ..LightingSettings2d::default()
+    };
+    let ref_settings = LightingSettings2d {
+        exposure: 1.0,
+        ..LightingSettings2d::default()
+    };
+    let shadow_settings = ShadowSettings2d::default();
+
+    let run_pipeline = |gpu: &mut GpuDevice,
+                        proxy_pass: &mut ProxyMask2dPass,
+                        occ_pass: &mut OcclusionMap2dPass,
+                        lit_pass: &mut Lit2dPass,
+                        shift: [i32; 2],
+                        use_reference_hour: bool|
+     -> (Vec<u8>, Vec<u8>, bool) {
+        let sx = f64::from(shift[0]);
+        let sy = f64::from(shift[1]);
+        let view_rect = IRect2d::new(shift[0], shift[1], shift[0] + W as i32, shift[1] + H as i32);
+        let settings = if use_reference_hour {
+            &ref_settings
+        } else {
+            &dusk_settings
+        };
+
+        let rig = if use_reference_hour {
+            ExtractedLighting2d {
+                directionals: vec![ExtractedDirectionalLight2d {
+                    stable_id: 1,
+                    direction: reference.sun_direction,
+                    color: reference.sun_color,
+                    intensity: reference.sun_intensity,
+                    shadows: true,
+                }],
+                sky: reference.sky,
+                reference: Some(reference),
+                rig_is_reference_override: None,
+                point_lights: Vec::new(),
+                spot_lights: Vec::new(),
+            }
+        } else {
+            ExtractedLighting2d {
+                directionals: vec![
+                    ExtractedDirectionalLight2d {
+                        stable_id: 1,
+                        direction: dusk_sun_dir,
+                        color: [1.0, 0.62, 0.36],
+                        intensity: 0.85,
+                        shadows: true,
+                    },
+                    ExtractedDirectionalLight2d {
+                        stable_id: 2,
+                        direction: fill_dir,
+                        color: [0.25, 0.35, 0.55],
+                        intensity: 0.25,
+                        shadows: false,
+                    },
+                ],
+                sky: SkyLight2d::new([0.10, 0.14, 0.26], [0.04, 0.03, 0.04]).with_intensity(1.0),
+                reference: Some(reference),
+                rig_is_reference_override: None,
+                point_lights: vec![ExtractedLitPointLight2d::from_srgb8(
+                    100,
+                    [sx + 25.0, sy + 32.0, 6.0],
+                    [255, 190, 115],
+                    1.35,
+                    22.0,
+                    4,
+                )],
+                spot_lights: vec![ExtractedSpotLight2d::from_srgb8(
+                    200,
+                    [sx + 36.0, sy + 38.0, 14.0],
+                    [0.0, -0.45, -0.893_028_56],
+                    [170, 225, 255],
+                    1.25,
+                    24.0,
+                    [14.0, 34.0],
+                    4,
+                )],
+            }
+        };
+
+        let shadow_lights = select_shadow_lights_2d(&rig.directionals, settings);
+        let casters = [
+            ProxyCasterInput2d {
+                stable_id: 10,
+                group_key: None,
+                source: ProxySpriteSource2d::Rgba { texture: house_tex },
+                source_rect: [0, 0, HW, HH],
+                translation_world: [sx + 20.0, sy + 26.0],
+                scale_xy: [1.0, 1.0],
+                rotation_x_y: 0.0,
+                pivot_px: [8.0, 18.0],
+                flip_x: false,
+                flip_y: false,
+                tint_alpha: 1.0,
+                proxy: Some(house_proxy.clone()),
+                implicit_caster: None,
+                surface: LitSurface2d::default(),
+                layer: RenderLayer2d::ACTORS,
+                contact: true,
+            },
+            ProxyCasterInput2d {
+                stable_id: 20,
+                group_key: None,
+                source: ProxySpriteSource2d::IndexedPalette {
+                    index_texture: card_idx_tex,
+                    palette_texture: card_pal_tex,
+                    palette_row: 1,
+                },
+                source_rect: [0, 0, CW, CH],
+                translation_world: [sx + 36.0, sy + 36.0],
+                scale_xy: [1.0, 1.0],
+                rotation_x_y: 0.0,
+                pivot_px: [4.0, 11.0],
+                flip_x: false,
+                flip_y: false,
+                tint_alpha: 1.0,
+                proxy: None,
+                implicit_caster: Some(card_implicit),
+                surface: LitSurface2d {
+                    mode: LitMode2d::Card,
+                    ..LitSurface2d::default()
+                },
+                layer: RenderLayer2d::ACTORS,
+                contact: true,
+            },
+        ];
+
+        let mut enc = gpu.create_encoder("lit_2d_proof_frame");
+        occ_pass
+            .prepare_and_encode(
+                gpu,
+                &mut enc,
+                &OcclusionFrame2d {
+                    view_rect,
+                    art_zoom: 1,
+                    quality: LookQuality2d::Medium,
+                    lights: shadow_lights,
+                    extra_receiver_and_caster_height: 0.0,
+                    lighting_settings: settings,
+                    shadow_settings: &shadow_settings,
+                    sprites: &casters,
+                },
+            )
+            .unwrap();
+        proxy_pass
+            .encode(
+                gpu,
+                &mut enc,
+                &ProxyMaskFrame2d {
+                    target_size: [W, H],
+                    target_origin_texels: [i64::from(shift[0]), i64::from(shift[1])],
+                    art_zoom: 1,
+                    density: 1,
+                    direction: None, // Contacts-only sky-AO mode for `LightingTier2d::Lit`!
+                    contact_strength: 1.0,
+                    shadow_bias_px: settings.shadow_bias_px,
+                    shadow_settings: &shadow_settings,
+                    casters: &casters,
+                },
+            )
+            .unwrap();
+
+        let mut house_sp = LitSpriteInput2d::actor_rgba(
+            10,
+            house_tex,
+            [HW, HH],
+            [8.0, 18.0],
+            [sx + 20.0, sy + 26.0],
+            Some(house_proxy.clone()),
+        );
+        house_sp.receiver_mask_texture = Some((house_mask_tex, [HW, HH]));
+        house_sp.emissive = Some(house_emissive.clone());
+
+        let card_sp = LitSpriteInput2d {
+            stable_id: 20,
+            group_key: None,
+            source: ProxySpriteSource2d::IndexedPalette {
+                index_texture: card_idx_tex,
+                palette_texture: card_pal_tex,
+                palette_row: 1,
+            },
+            texture_size: [CW, CH],
+            source_rect: [0, 0, CW, CH],
+            translation_world: [sx + 36.0, sy + 36.0],
+            scale_xy: [1.0, 1.0],
+            rotation_x_y: 0.0,
+            axes_override: None,
+            pivot_px: [4.0, 11.0],
+            flip_x: false,
+            flip_y: false,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            depth_z: 0.0,
+            layer: RenderLayer2d::ACTORS,
+            surface: LitSurface2d {
+                mode: LitMode2d::Card,
+                ..LitSurface2d::default()
+            },
+            proxy: None,
+            receiver_mask_texture: None,
+            emissive: None,
+            stencil_mask: Default::default(),
+        };
+
+        let mut vfx_sp = LitSpriteInput2d::ground_rgba(30, vfx_tex, [VW, VH], [sx + 3.0, sy + 3.0]);
+        vfx_sp.layer = RenderLayer2d::VFX; // `LitMode2d::Auto` on VFX resolves to `Unlit`!
+
+        let sprites = [
+            LitSpriteInput2d::ground_rgba(1, ground_tex, [W, H], [sx, sy]),
+            house_sp,
+            card_sp,
+            vfx_sp,
+        ];
+
+        let lit_stats = lit_pass
+            .prepare_and_encode(
+                gpu,
+                &mut enc,
+                &LitFrame2d {
+                    color_target,
+                    clear_color: Some(ClearColor::BLACK),
+                    lamp_share_target: Some(share_target),
+                    depth_stencil_target: None,
+                    target_size: [W, H],
+                    target_origin_texels: [i64::from(shift[0]), i64::from(shift[1])],
+                    art_zoom: 1,
+                    density: 1,
+                    lamp_intensity_scale: if use_reference_hour { 0.0 } else { 1.0 },
+                    settings,
+                    rig: &rig,
+                    occlusion_maps: Some(occ_pass),
+                    contacts_texture: Some(proxy_pass.mask_texture()),
+                    sprites: &sprites,
+                },
+            )
+            .unwrap();
+        assert_eq!(lit_stats.instances, 4);
+        assert!(lit_stats.graded_mrt);
+        assert_eq!(lit_stats.invalid_proxies, 0);
+        gpu.try_submit(enc).unwrap();
+
+        let out_rgba = gpu.readback_rgba8(color_target).unwrap();
+        let out_share = gpu.readback_texture_bytes(share_target).unwrap();
+
+        // Compare dusk frame against CPU `light_ground_cpu_2d` + `light_sprite_cpu_2d` oracle at `shift == [0, 0]`:
+        if shift == [0, 0] && !use_reference_hour {
+            let map_entry = *occ_pass.map_entry(0).unwrap();
+            let card_imp_parts = implicit_proxy_parts_2d(card_bounds, [4.0, 11.0], 0.05);
+            let cpu_casters = [
+                CpuCaster2d {
+                    foot: [20, 26],
+                    group: occ_pass.group_id_of(CasterGroupKey2d::Entity(10)).unwrap(),
+                    parts: &house_parts,
+                    alpha: SpriteAlpha2d {
+                        alpha: &house_alpha,
+                        width: HW,
+                        height: HH,
+                        pivot: [8, 18],
+                    },
+                    alpha_cutoff: 0.05,
+                },
+                CpuCaster2d {
+                    foot: [36, 36],
+                    group: occ_pass.group_id_of(CasterGroupKey2d::Entity(20)).unwrap(),
+                    parts: &card_imp_parts,
+                    alpha: SpriteAlpha2d {
+                        alpha: &card_alpha_cpu,
+                        width: CW,
+                        height: CH,
+                        pivot: [4, 11],
+                    },
+                    alpha_cutoff: 0.05,
+                },
+            ];
+            let cpu_occ = OcclusionMapCpu2d::build(
+                &cpu_casters,
+                map_entry.offset,
+                map_entry.rect,
+                &MapBuild2d::default(),
+            );
+            let mut contact_specs = Vec::new();
+            for (foot_i, parts_s) in [
+                ([20, 26], house_parts.as_slice()),
+                ([36, 36], card_imp_parts.as_slice()),
+            ] {
+                if let Some(fp) = footprint_x_2d(parts_s) {
+                    contact_specs.push(contact_from_footprint_2d(
+                        fp,
+                        foot_i,
+                        &ContactGeometry2d::REFERENCE,
+                    ));
+                }
+            }
+            let cpu_contacts = ContactMaskCpu2d::new(&contact_specs, view_rect);
+
+            let norm_dir = |v: [f32; 3]| -> [f32; 3] {
+                let len =
+                    (f64::from(v[0]).powi(2) + f64::from(v[1]).powi(2) + f64::from(v[2]).powi(2))
+                        .sqrt();
+                [
+                    (f64::from(v[0]) / len) as f32,
+                    (f64::from(v[1]) / len) as f32,
+                    (f64::from(v[2]) / len) as f32,
+                ]
+            };
+            let ref_l = norm_dir(reference.sun_direction);
+            let sun_l = norm_dir(dusk_sun_dir);
+            let fill_l = norm_dir(fill_dir);
+            let cpu_rig = PaintedLightingRig2d {
+                lights: vec![
+                    DirectionalRigLight2d {
+                        l: sun_l,
+                        d: map_entry.offset,
+                        ci: [1.0 * 0.85, 0.62 * 0.85, 0.36 * 0.85],
+                    },
+                    DirectionalRigLight2d {
+                        l: fill_l,
+                        d: [0.0, 0.0],
+                        ci: [0.25 * 0.25, 0.35 * 0.25, 0.55 * 0.25],
+                    },
+                ],
+                sky: SkyRig2d {
+                    sky: [0.10, 0.14, 0.26],
+                    bounce: [0.04, 0.03, 0.04],
+                },
+                lamp_scale: 1.0,
+                exposure: dusk_settings.exposure,
+                is_reference: false,
+                reference: ReferenceRig2d {
+                    lights: vec![DirectionalRigLight2d {
+                        l: ref_l,
+                        d: [0.0, 0.0],
+                        ci: [
+                            reference.sun_color[0] * reference.sun_intensity,
+                            reference.sun_color[1] * reference.sun_intensity,
+                            reference.sun_color[2] * reference.sun_intensity,
+                        ],
+                    }],
+                    sky: SkyRig2d {
+                        sky: reference.sky.sky,
+                        bounce: reference.sky.ground_bounce,
+                    },
+                },
+            };
+            let pt_lamp = PointLampRig2d {
+                pos: [25.0, 32.0, 6.0],
+                color: rig.point_lights[0].color_linear,
+                intensity: 1.35,
+                radius: 22.0,
+                bands: 4,
+            };
+            let spot_axis = norm_dir([0.0, -0.45, -0.893_028_56]);
+            let spot_lamp = SpotLampRig2d::from_degrees(
+                [36.0, 38.0, 14.0],
+                spot_axis,
+                rig.spot_lights[0].color_linear,
+                1.25,
+                24.0,
+                4,
+                [14.0, 34.0],
+            );
+            let maps_slice = [Some(&cpu_occ), None];
+            let cpu_frame = LitFrameCpu2d {
+                rig: &cpu_rig,
+                maps: &maps_slice,
+                perturbed: &[],
+                contact: &cpu_contacts,
+                lamps: &[pt_lamp],
+                spot_lamps: &[spot_lamp],
+                settings: &dusk_settings,
+            };
+
+            // Composite CPU oracle buffer in exact painter's order (ground -> house -> card -> unlit vfx):
+            let mut oracle_rgb = vec![[0_u8; 3]; (W * H) as usize];
+            let mut oracle_share = vec![0_u8; (W * H) as usize];
+            let mut oracle_tie = vec![false; (W * H) as usize];
+
+            let ground_lit = light_ground_cpu_2d(&ground_rgb, view_rect, &cpu_frame);
+            for t in &ground_lit {
+                let idx = (t.row * W + t.col) as usize;
+                oracle_rgb[idx] = t.shade.out;
+                oracle_share[idx] = t.shade.share;
+                oracle_tie[idx] = t.margins.is_tie();
+            }
+
+            let house_exits = ExitSets2d::new(&house_parts);
+            let house_lit = light_sprite_cpu_2d(
+                &SpriteReceiver2d {
+                    foot: [20, 26],
+                    pivot: [8, 18],
+                    width: HW,
+                    height: HH,
+                    group: occ_pass.group_id_of(CasterGroupKey2d::Entity(10)).unwrap(),
+                    mode: ReceiverMode2d::Proxy,
+                    parts: &house_parts,
+                    exits: &house_exits,
+                    mask: Some(ReceiverMaskCpu2d {
+                        inside: &house_mask_bool,
+                        group: ExitGroup2d(1),
+                    }),
+                    normal_strength: house_proxy.normal_strength,
+                    wrap: house_proxy.wrap,
+                    readability_floor: 0.0,
+                    emissive: Some(CpuEmissive2d::from_emissive(&house_emissive)),
+                },
+                &house_rgba,
+                &cpu_frame,
+            );
+            for t in &house_lit {
+                // Top-left of house is `(20 - 8, 26 - 18) = (12, 8)`.
+                let gx = 12 + t.col;
+                let gy = 8 + t.row;
+                let idx = (gy * W + gx) as usize;
+                oracle_rgb[idx] = t.shade.out;
+                oracle_share[idx] = t.shade.share;
+                oracle_tie[idx] = t.margins.is_tie();
+            }
+
+            let empty_exits = ExitSets2d::new(&[]);
+            let card_lit = light_sprite_cpu_2d(
+                &SpriteReceiver2d {
+                    foot: [36, 36],
+                    pivot: [4, 11],
+                    width: CW,
+                    height: CH,
+                    group: occ_pass.group_id_of(CasterGroupKey2d::Entity(20)).unwrap(),
+                    mode: ReceiverMode2d::Proxy, // `&[]` parts -> pure Card receiver!
+                    parts: &[],
+                    exits: &empty_exits,
+                    mask: None,
+                    normal_strength: 0.0,
+                    wrap: dusk_settings.wrap,
+                    readability_floor: 0.0,
+                    emissive: None,
+                },
+                &card_rgba_cpu,
+                &cpu_frame,
+            );
+            for t in &card_lit {
+                // Top-left of card is `(36 - 4, 36 - 11) = (32, 25)`.
+                let gx = 32 + t.col;
+                let gy = 25 + t.row;
+                let idx = (gy * W + gx) as usize;
+                oracle_rgb[idx] = t.shade.out;
+                oracle_share[idx] = t.shade.share;
+                oracle_tie[idx] = t.margins.is_tie();
+            }
+
+            // Unlit VFX badge at `[3..7, 3..7]`:
+            for gy in 3..7_u32 {
+                for gx in 3..7_u32 {
+                    let idx = (gy * W + gx) as usize;
+                    oracle_rgb[idx] = [vfx_pixel[0], vfx_pixel[1], vfx_pixel[2]];
+                    oracle_share[idx] = 0;
+                    oracle_tie[idx] = false;
+                }
+            }
+
+            let mut max_non_tie_diff = 0_u8;
+            let mut max_tie_diff = 0_u8;
+            let mut max_share_diff = 0_u8;
+            let mut tie_count = 0_usize;
+            for py in 0..H {
+                for px in 0..W {
+                    let idx = (py * W + px) as usize;
+                    let gpu_px = &out_rgba[idx * 4..idx * 4 + 4];
+                    let cpu_px = oracle_rgb[idx];
+                    let diff = gpu_px[0]
+                        .abs_diff(cpu_px[0])
+                        .max(gpu_px[1].abs_diff(cpu_px[1]))
+                        .max(gpu_px[2].abs_diff(cpu_px[2]));
+                    if oracle_tie[idx] {
+                        tie_count += 1;
+                        max_tie_diff = max_tie_diff.max(diff);
+                    } else {
+                        assert_eq!(
+                            diff, 0,
+                            "non-tie pixel ({px}, {py}) drifted: gpu={gpu_px:?} vs cpu={cpu_px:?}"
+                        );
+                        max_non_tie_diff = max_non_tie_diff.max(diff);
+                    }
+                    let sdiff = out_share[idx].abs_diff(oracle_share[idx]);
+                    max_share_diff = max_share_diff.max(sdiff);
+                }
+            }
+            assert_eq!(max_non_tie_diff, 0);
+            assert!(
+                max_tie_diff <= 1,
+                "tie pixels must stay within <= 1 LSB (got {max_tie_diff})"
+            );
+            assert!(
+                max_share_diff <= 1,
+                "R8Unorm lamp_share MRT must match CPU lamp_share within <= 1 LSB (got {max_share_diff})"
+            );
+            assert!(
+                tie_count <= 24,
+                "tie rate must remain tiny (< 1.1% of 2,304 px, got {tie_count})"
+            );
+            // Verify emissive window texel `(20 - 1, 26 - 9) = (19, 17)` and lantern area have strong `lamp_share`:
+            assert!(out_share[(17 * W + 19) as usize] >= 90);
+            assert!(out_share[(30 * W + 24) as usize] >= 40);
+            // Verify Unlit VFX badge at `(4, 4)` kept exact source RGB bytes and `lamp_share == 0`:
+            let vfx_idx = (4 * W + 4) as usize;
+            assert_eq!(
+                &out_rgba[vfx_idx * 4..vfx_idx * 4 + 4],
+                &vfx_pixel,
+                "Unlit VFX receiver must pass art bytes untouched"
+            );
+            assert_eq!(out_share[vfx_idx], 0);
+        }
+
+        (out_rgba, out_share, lit_stats.rig_is_reference)
+    };
+
+    // A. Dusk rig CPU oracle parity + `+100 km` invariance:
+    let (dusk_0, share_0, is_ref_dusk) = run_pipeline(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        [0, 0],
+        false,
+    );
+    assert!(!is_ref_dusk);
+
+    let (dusk_far, share_far, _) = run_pipeline(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        [100_000, -50_000],
+        false,
+    );
+    assert_eq!(
+        dusk_0, dusk_far,
+        "GPU Lit2dPass Rgba8Unorm output must be 100% bit-identical at (+100,000, -50,000) world px"
+    );
+    assert_eq!(
+        share_0, share_far,
+        "GPU Lit2dPass R8Unorm lamp_share output must be 100% bit-identical at (+100,000, -50,000) world px"
+    );
+
+    // B. Structural reference-hour `0-LSB` art byte passthrough (`rig_is_reference == true`, `lamp_share == 0`):
+    let (ref_rgba, ref_share, is_ref_noon) = run_pipeline(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        [0, 0],
+        true,
+    );
+    assert!(
+        is_ref_noon,
+        "noon rig matching LightReference2d at exposure=1.0 must set rig_is_reference=true"
+    );
+    // Check painted ground tile `(1, 1)`, house roof `(20, 11)`, and indexed-palette card `(36, 27)`
+    // (above its `[30..40]` foot contact-AO ellipse) pass through 0-LSB untouched, while foot `(36, 30)`
+    // inside the contact ellipse still receives contact sky-AO darkening:
+    let g_idx = (W + 1) as usize;
+    assert_eq!(
+        &ref_rgba[g_idx * 4..g_idx * 4 + 3],
+        &ground_rgb[g_idx],
+        "reference-hour ground pixel must preserve painted art bytes with 0-LSB drift"
+    );
+    let roof_idx = (11 * W + 20) as usize;
+    assert_eq!(
+        &ref_rgba[roof_idx * 4..roof_idx * 4 + 3],
+        &[136, 72, 58],
+        "reference-hour proxy house roof must preserve painted art bytes with 0-LSB drift"
+    );
+    let pal_idx = (27 * W + 36) as usize;
+    assert_eq!(
+        &ref_rgba[pal_idx * 4..pal_idx * 4 + 3],
+        &[76, 132, 214],
+        "reference-hour indexed-palette card outside contact AO must preserve palette RGB bytes with 0-LSB drift"
+    );
+    let pal_ao_idx = (30 * W + 36) as usize;
+    assert!(
+        ref_rgba[pal_ao_idx * 4 + 2] < 214,
+        "reference-hour indexed-palette card foot inside contact ellipse must still receive contact sky-AO"
+    );
+    assert!(
+        ref_share.iter().all(|&b| b == 0),
+        "reference-hour with lamp_intensity_scale=0.0 must emit lamp_share == 0 everywhere"
+    );
+
+    lit_pass.destroy(&mut gpu);
+    occ_pass.destroy(&mut gpu);
+    proxy_pass.destroy(&mut gpu);
+    for tex in [
+        ground_tex,
+        house_tex,
+        house_mask_tex,
+        card_idx_tex,
+        card_pal_tex,
+        vfx_tex,
+        color_target,
+        share_target,
+    ] {
+        gpu.destroy_texture(tex).unwrap();
+    }
+
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked pipelines: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind_groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

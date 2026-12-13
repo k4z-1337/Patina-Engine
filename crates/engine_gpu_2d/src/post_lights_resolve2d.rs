@@ -426,6 +426,13 @@ pub fn post_lights_cpu_2d(
             )
             .unwrap_or(0);
             for inst in instances {
+                if !inst.center[0].is_finite()
+                    || !inst.center[1].is_finite()
+                    || !inst.radius.is_finite()
+                    || inst.radius <= 0.0
+                {
+                    continue;
+                }
                 // Match quad rasterization bounds `center ± (radius + 1 / zoom)` in pixel space.
                 let reach = inst.radius + 1.0 / z;
                 let p_min = post_texel_to_pixel_2d(
@@ -447,15 +454,24 @@ pub fn post_lights_cpu_2d(
                 let dy = art_world[1] - inst.center[1];
                 let dist = (dx * dx + dy * dy).sqrt();
                 let t = (1.0 - dist / inst.radius.max(1e-4)).clamp(0.0, 1.0);
-                let b = inst.bands.max(1.0);
+                let b = if inst.bands.is_finite() {
+                    inst.bands.max(1.0)
+                } else {
+                    1.0
+                };
                 let q = (t * b).ceil() / b;
-                if q <= 0.0 {
+                if !q.is_finite() || q <= 0.0 {
                     continue;
                 }
                 // `BlendMode::Additive` on `Rgba8Unorm` (`One + One`) quantizes each pass draw onto `u8`.
                 for k in 0..3 {
                     let cur = f32::from(rgba8[idx + k]) / 255.0;
-                    let add = (inst.color[k] * q).clamp(0.0, 1.0);
+                    let col_k = if inst.color[k].is_finite() {
+                        inst.color[k].max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let add = (col_k * q).clamp(0.0, 1.0);
                     let sum = (cur + add).clamp(0.0, 1.0);
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let byte = (sum * 255.0 + 0.5) as u8;
@@ -839,27 +855,36 @@ fn sample_tileable_fog_noise_cpu_2d(
     if noise_r8_or_rgba8.len() < req || req == 0 {
         return 1.0;
     }
+    if !world_xy[0].is_finite() || !world_xy[1].is_finite() {
+        return 1.0;
+    }
     let scale = if noise_world_px.is_finite() && noise_world_px > 1e-4 {
-        noise_world_px
+        f64::from(noise_world_px)
     } else {
         1.0
     };
-    #[allow(clippy::cast_precision_loss)]
-    let sw = nw as f32;
-    #[allow(clippy::cast_precision_loss)]
-    let sh = nh as f32;
-    let nx = world_xy[0] / scale - 0.5;
-    let ny = world_xy[1] / scale - 0.5;
-    let wx = (nx - sw * (nx / sw).floor()).max(0.0);
-    let wy = (ny - sh * (ny / sh).floor()).max(0.0);
+    let sw = f64::from(nw);
+    let sh = f64::from(nh);
+    let nx = f64::from(world_xy[0]) / scale - 0.5;
+    let ny = f64::from(world_xy[1]) / scale - 0.5;
+    let mut wx = nx.rem_euclid(sw);
+    if wx >= sw || !wx.is_finite() {
+        wx = 0.0;
+    }
+    let mut wy = ny.rem_euclid(sh);
+    if wy >= sh || !wy.is_finite() {
+        wy = 0.0;
+    }
     let bx = wx.floor();
     let by = wy.floor();
-    let fx = (wx - bx).clamp(0.0, 1.0);
-    let fy = (wy - by).clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let fx = ((wx - bx) as f32).clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let fy = ((wy - by) as f32).clamp(0.0, 1.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let i0x = (bx as u32).min(nw - 1);
+    let i0x = (bx as u32) % nw;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let i0y = (by as u32).min(nh - 1);
+    let i0y = (by as u32) % nh;
     let i1x = (i0x + 1) % nw;
     let i1y = (i0y + 1) % nh;
     let at = |x: u32, y: u32| -> f32 {
@@ -918,30 +943,62 @@ pub fn post_resolve_cpu_2d(
                 i32::try_from(py).unwrap_or(i32::MAX),
             ];
             if post_is_visible_2d(view, p_i) {
+                let clamp01_finite = |v: f32| {
+                    if v.is_finite() {
+                        v.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                };
                 let s = post_scene_texel_2d(view, p_i);
                 if resolve.flags[1] != 0
                     && let Some((glow, l0_sz)) = bloom_glow_l0
                 {
-                    let dens = resolve.bloom_params[0].max(1.0);
-                    let lx = (s[0] + resolve.bloom_l0[2]) / dens;
-                    let ly = (s[1] + resolve.bloom_l0[3]) / dens;
+                    let dens = if resolve.bloom_params[0].is_finite() {
+                        resolve.bloom_params[0].max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let b_off_x = if resolve.bloom_l0[2].is_finite() {
+                        resolve.bloom_l0[2]
+                    } else {
+                        0.0
+                    };
+                    let b_off_y = if resolve.bloom_l0[3].is_finite() {
+                        resolve.bloom_l0[3]
+                    } else {
+                        0.0
+                    };
+                    let lx = (s[0] + b_off_x) / dens;
+                    let ly = (s[1] + b_off_y) / dens;
                     let g = bloom_sample_cpu_2d(glow, l0_sz, [lx, ly]);
-                    let gain = resolve.bloom_params[1].max(0.0);
+                    let gain = if resolve.bloom_params[1].is_finite() {
+                        resolve.bloom_params[1].max(0.0)
+                    } else {
+                        0.0
+                    };
                     for k in 0..3 {
                         c[k] = (c[k] + g[k] * gain).min(1.0);
                     }
                 }
                 if resolve.flags[2] != 0 {
-                    let mut af = resolve.fog_color_opacity[3].clamp(0.0, 1.0);
+                    let mut af = clamp01_finite(resolve.fog_color_opacity[3]);
                     if resolve.flags[2] == FOG_NOISE_2D
                         && let Some((noise_bytes, noise_sz)) = fog_noise_rgba8
                     {
                         let w_xy =
                             post_texel_to_world_2d(view, [s[0].floor() + 0.5, s[1].floor() + 0.5]);
-                        let drifted = [
-                            w_xy[0] - resolve.fog_params[0],
-                            w_xy[1] - resolve.fog_params[1],
-                        ];
+                        let drift_x = if resolve.fog_params[0].is_finite() {
+                            resolve.fog_params[0]
+                        } else {
+                            0.0
+                        };
+                        let drift_y = if resolve.fog_params[1].is_finite() {
+                            resolve.fog_params[1]
+                        } else {
+                            0.0
+                        };
+                        let drifted = [w_xy[0] - drift_x, w_xy[1] - drift_y];
                         af *= sample_tileable_fog_noise_cpu_2d(
                             noise_bytes,
                             noise_sz,
@@ -951,17 +1008,21 @@ pub fn post_resolve_cpu_2d(
                         );
                     }
                     for (k, ch) in c.iter_mut().enumerate() {
-                        let fc = resolve.fog_color_opacity[k].clamp(0.0, 1.0);
+                        let fc = clamp01_finite(resolve.fog_color_opacity[k]);
                         *ch += (fc - *ch) * af;
                     }
                 }
                 if resolve.flags[3] != 0 {
                     let edge = post_logical_px_from_edge_2d(view, p_i);
-                    let vw = resolve.vignette_params[0].max(1.0);
-                    let av = resolve.vignette_color_opacity[3].clamp(0.0, 1.0)
+                    let vw = if resolve.vignette_params[0].is_finite() {
+                        resolve.vignette_params[0].max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let av = clamp01_finite(resolve.vignette_color_opacity[3])
                         * (1.0 - edge / vw).max(0.0);
                     for (k, ch) in c.iter_mut().enumerate() {
-                        let vc = resolve.vignette_color_opacity[k].clamp(0.0, 1.0);
+                        let vc = clamp01_finite(resolve.vignette_color_opacity[k]);
                         *ch += (vc - *ch) * av;
                     }
                 }

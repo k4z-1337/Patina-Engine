@@ -84,7 +84,8 @@ impl RingAllocator {
                 detail: format!("ring alignment must be a power of two, got {alignment}"),
             });
         }
-        let aligned_per_frame = align_up_u64(bytes_per_frame, alignment)?;
+        let eff_alignment = alignment.max(wgpu::COPY_BUFFER_ALIGNMENT);
+        let aligned_per_frame = align_up_u64(bytes_per_frame, eff_alignment)?;
         let _total = aligned_per_frame
             .checked_mul(u64::from(frames_in_flight))
             .ok_or(GpuError::ArithmeticOverflow {
@@ -93,7 +94,7 @@ impl RingAllocator {
         Ok(Self {
             bytes_per_frame: aligned_per_frame,
             frames_in_flight,
-            alignment,
+            alignment: eff_alignment,
             frame_slot: 0,
             cursor_in_frame: 0,
         })

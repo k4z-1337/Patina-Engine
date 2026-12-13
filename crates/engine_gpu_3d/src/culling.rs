@@ -465,23 +465,38 @@ pub fn world_bounding_sphere_from_model(
     model: Mat4,
     is_skinned: bool,
 ) -> [f32; 4] {
-    let world_center = model.transform_point3(Vec3::from_array(local_center));
-    let c0 = model.x_axis.truncate();
-    let c1 = model.y_axis.truncate();
-    let c2 = model.z_axis.truncate();
+    let f0 = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let clean_local_center = Vec3::new(
+        f0(local_center[0]),
+        f0(local_center[1]),
+        f0(local_center[2]),
+    );
+    let clean_radius = if local_radius.is_finite() {
+        local_radius.clamp(0.01, 1.0e30)
+    } else {
+        0.01
+    };
+    let raw_wc = model.transform_point3(clean_local_center);
+    let world_center = [f0(raw_wc.x), f0(raw_wc.y), f0(raw_wc.z)];
+
+    let to_dvec3 =
+        |v: Vec3| glam::DVec3::new(f64::from(f0(v.x)), f64::from(f0(v.y)), f64::from(f0(v.z)));
+    let c0 = to_dvec3(model.x_axis.truncate());
+    let c1 = to_dvec3(model.y_axis.truncate());
+    let c2 = to_dvec3(model.z_axis.truncate());
     let c0_sq = c0.length_squared();
     let c1_sq = c1.length_squared();
     let c2_sq = c2.length_squared();
-    let sx = c0.length();
-    let sy = c1.length();
-    let sz = c2.length();
+    let sx = c0_sq.sqrt();
+    let sy = c1_sq.sqrt();
+    let sz = c2_sq.sqrt();
     let d01 = c0.dot(c1).abs();
     let d02 = c0.dot(c2).abs();
     let d12 = c1.dot(c2).abs();
     let max_sq = c0_sq.max(c1_sq).max(c2_sq);
-    // Preserve exact 0-ULP `sx.max(sy).max(sz)` on orthogonal TRS transforms while strictly
+    // Preserve exact `sx.max(sy).max(sz)` on orthogonal TRS transforms while strictly
     // upper-bounding `||M||_2 = sqrt(lambda_max(M^T M))` on sheared `Linear3x3` transforms via
-    // Gershgorin's circle bound on the symmetric Gram matrix `M^T M`.
+    // Gershgorin's circle bound on the symmetric Gram matrix `M^T M` in `f64`.
     let max_scale = if d01 + d02 + d12 <= 1e-6 * max_sq {
         sx.max(sy).max(sz)
     } else {
@@ -491,9 +506,20 @@ pub fn world_bounding_sphere_from_model(
         r0.max(r1).max(r2).sqrt()
     };
     // Skinned meshes can sway/bend around their joints; add a conservative 1.35x radius safety margin.
-    let margin = if is_skinned { 1.35 } else { 1.02 };
-    let world_radius = local_radius.max(0.01) * max_scale * margin;
-    [world_center.x, world_center.y, world_center.z, world_radius]
+    let margin = if is_skinned { 1.35_f64 } else { 1.02_f64 };
+    let r_d = f64::from(clean_radius) * max_scale * margin;
+    #[allow(clippy::cast_possible_truncation)]
+    let world_radius = if r_d.is_finite() {
+        r_d.clamp(0.0, f64::from(f32::MAX)) as f32
+    } else {
+        0.0
+    };
+    [
+        world_center[0],
+        world_center[1],
+        world_center[2],
+        world_radius,
+    ]
 }
 
 /// Bit-exact CPU reference frustum culling matching [`FRUSTUM_CULL_COMPUTE_WGSL`] with Hi-Z disabled.

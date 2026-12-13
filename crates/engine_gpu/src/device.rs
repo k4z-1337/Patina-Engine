@@ -1788,6 +1788,12 @@ impl GpuDevice {
         Ok((entry.desc.width, entry.desc.height))
     }
 
+    /// Queries the [`TextureFormat`] of a live [`TextureHandle`].
+    pub fn texture_format(&self, handle: TextureHandle) -> Result<TextureFormat, GpuError> {
+        let entry = self.textures.get(handle.index(), handle.generation())?;
+        Ok(entry.desc.format)
+    }
+
     /// Creates a GPU sampler.
     pub fn create_sampler(&mut self, desc: &SamplerDesc) -> Result<SamplerHandle, GpuError> {
         let raw = self.device.create_sampler(&wgpu::SamplerDescriptor {

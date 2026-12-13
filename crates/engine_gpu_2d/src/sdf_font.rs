@@ -143,20 +143,47 @@ const _: () = {
     assert!(std::mem::size_of::<GpuSdfGlyph2d>() == 96);
 };
 
-/// Packs an [`SdfGlyphQuad2d`] into its `96`-byte GPU instance struct.
+/// Packs an [`SdfGlyphQuad2d`] into its `96`-byte GPU instance struct, sanitizing any non-finite
+/// float lanes.
 #[must_use]
 pub fn pack_gpu_sdf_glyph(g: &SdfGlyphQuad2d) -> GpuSdfGlyph2d {
+    let f = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    let clamp_f = |v: f32, lo: f32, hi: f32, fallback: f32| {
+        if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            fallback
+        }
+    };
+    let clean_rgba = |c: [f32; 4]| {
+        [
+            clamp_f(c[0], 0.0, 1.0, 0.0),
+            clamp_f(c[1], 0.0, 1.0, 0.0),
+            clamp_f(c[2], 0.0, 1.0, 0.0),
+            clamp_f(c[3], 0.0, 1.0, 0.0),
+        ]
+    };
     GpuSdfGlyph2d {
-        pos_size: [g.pos_px[0], g.pos_px[1], g.size_px[0], g.size_px[1]],
-        uv_rect: g.uv_rect,
-        fill_rgba: g.fill_rgba,
-        outline_rgba: g.outline_rgba,
-        shadow_rgba: g.shadow_rgba,
+        pos_size: [
+            f(g.pos_px[0], 0.0),
+            f(g.pos_px[1], 0.0),
+            clamp_f(g.size_px[0], 0.0, 16_384.0, 0.0),
+            clamp_f(g.size_px[1], 0.0, 16_384.0, 0.0),
+        ],
+        uv_rect: [
+            clamp_f(g.uv_rect[0], 0.0, 1.0, 0.0),
+            clamp_f(g.uv_rect[1], 0.0, 1.0, 0.0),
+            clamp_f(g.uv_rect[2], 0.0, 1.0, 0.0),
+            clamp_f(g.uv_rect[3], 0.0, 1.0, 0.0),
+        ],
+        fill_rgba: clean_rgba(g.fill_rgba),
+        outline_rgba: clean_rgba(g.outline_rgba),
+        shadow_rgba: clean_rgba(g.shadow_rgba),
         params: [
-            g.outline_width_sdf.clamp(0.0, 0.35),
-            g.shadow_offset_uv[0],
-            g.shadow_offset_uv[1],
-            g.softness.clamp(0.0, 0.25),
+            clamp_f(g.outline_width_sdf, 0.0, 0.35, 0.0),
+            f(g.shadow_offset_uv[0], 0.0),
+            f(g.shadow_offset_uv[1], 0.0),
+            clamp_f(g.softness, 0.0, 0.25, 0.0),
         ],
     }
 }
@@ -280,7 +307,17 @@ fn dist_point_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 #[inline]
 fn quantize_sdf_byte(signed_dist: f32, spread: f32) -> u8 {
     // Negative signed_dist = inside -> > 0.5; positive = outside -> < 0.5.
-    let norm = (0.5 - signed_dist / (2.0 * spread.max(0.5))).clamp(0.0, 1.0);
+    let eff_spread = if spread.is_finite() {
+        spread.clamp(0.5, 4096.0)
+    } else {
+        4.0
+    };
+    let sd = if signed_dist.is_finite() {
+        signed_dist
+    } else {
+        0.0
+    };
+    let norm = (0.5 - sd / (2.0 * eff_spread)).clamp(0.0, 1.0);
     let scaled = (norm * 255.0 + 0.5).floor();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     {
@@ -543,12 +580,26 @@ impl SdfFont2d {
     }
 
     #[inline]
+    fn clean_font_size_px(style: &SdfTextStyle2d) -> f32 {
+        if style.font_size_px.is_finite() {
+            style.font_size_px.clamp(4.0, 16_384.0)
+        } else {
+            16.0
+        }
+    }
+
+    #[inline]
     fn metrics(style: &SdfTextStyle2d) -> (f32, f32, f32) {
-        let size = style.font_size_px.max(4.0);
+        let size = Self::clean_font_size_px(style);
+        let extra = if style.extra_line_spacing_px.is_finite() {
+            style.extra_line_spacing_px.clamp(-16_384.0, 16_384.0)
+        } else {
+            0.0
+        };
         // Glyph body spans 7/11 of cell height, so quad_dim scales by 11/7 to hit `font_size_px` cap height.
         let quad_dim = size * (11.0 / 7.0);
         let adv_x = size * (6.2 / 7.0);
-        let line_h = size * 1.25 + style.extra_line_spacing_px;
+        let line_h = (size * 1.25 + extra).max(0.0);
         (quad_dim, adv_x, line_h)
     }
 
@@ -556,10 +607,14 @@ impl SdfFont2d {
     #[must_use]
     pub fn wrap_lines(text: &str, style: &SdfTextStyle2d) -> Vec<String> {
         let (_, adv_x, _) = Self::metrics(style);
-        let max_chars = style.max_width_px.map(|mw| {
+        let max_chars = style.max_width_px.filter(|mw| mw.is_finite()).map(|mw| {
+            let ratio = (f64::from(mw.max(adv_x)) / f64::from(adv_x.max(1e-4)))
+                .floor()
+                .clamp(1.0, 1_048_576.0);
+            // Bound proven: ratio in [1.0, 1_048_576.0] fits losslessly in u32 and usize.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let c = (mw.max(adv_x) / adv_x).floor() as usize;
-            c.max(1)
+            let c_u32 = ratio as u32;
+            usize::try_from(c_u32).unwrap_or(1).max(1)
         });
         let mut lines = Vec::new();
         for para in text.split('\n') {
@@ -610,16 +665,17 @@ impl SdfFont2d {
     /// Measures `(width_px, height_px)` of wrapped SDF text without allocating GPU quads.
     #[must_use]
     pub fn measure_text_px(text: &str, style: &SdfTextStyle2d) -> [f32; 2] {
+        let size = Self::clean_font_size_px(style);
         let (_, adv_x, line_h) = Self::metrics(style);
         let lines = Self::wrap_lines(text, style);
         let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
         #[allow(clippy::cast_precision_loss)]
         let width = max_chars as f32 * adv_x;
         #[allow(clippy::cast_precision_loss)]
-        let height = if lines.is_empty() {
-            0.0
-        } else {
-            (lines.len() - 1) as f32 * line_h + style.font_size_px.max(4.0)
+        let height = match lines.len() {
+            0 => 0.0,
+            1 => size,
+            n => (n - 1) as f32 * line_h + size,
         };
         [width, height]
     }
@@ -633,6 +689,31 @@ impl SdfFont2d {
         stable_id_base: u64,
         out: &mut Vec<SdfGlyphQuad2d>,
     ) -> u32 {
+        let base_pos = [
+            if pos_px[0].is_finite() {
+                pos_px[0]
+            } else {
+                0.0
+            },
+            if pos_px[1].is_finite() {
+                pos_px[1]
+            } else {
+                0.0
+            },
+        ];
+        let sh_off_px = [
+            if style.shadow_offset_px[0].is_finite() {
+                style.shadow_offset_px[0]
+            } else {
+                0.0
+            },
+            if style.shadow_offset_px[1].is_finite() {
+                style.shadow_offset_px[1]
+            } else {
+                0.0
+            },
+        ];
+        let clean_mw = style.max_width_px.filter(|mw| mw.is_finite());
         let (quad_dim, adv_x, line_h) = Self::metrics(style);
         let lines = Self::wrap_lines(text, style);
         let inv_cols = 1.0 / f32::from(u16::try_from(SDF_FONT_ATLAS_COLS).unwrap_or(16));
@@ -640,8 +721,8 @@ impl SdfFont2d {
         let pad_x = quad_dim * (3.0 / 11.0);
         let pad_y = quad_dim * (2.0 / 11.0);
         let shadow_off_uv = [
-            (style.shadow_offset_px[0] / quad_dim) * inv_cols,
-            (style.shadow_offset_px[1] / quad_dim) * inv_rows,
+            (sh_off_px[0] / quad_dim) * inv_cols,
+            (sh_off_px[1] / quad_dim) * inv_rows,
         ];
 
         let mut emitted: u32 = 0;
@@ -649,24 +730,24 @@ impl SdfFont2d {
             #[allow(clippy::cast_precision_loss)]
             let line_w = line.chars().count() as f32 * adv_x;
             let start_x = match style.align {
-                TextAlign2d::Left => pos_px[0],
+                TextAlign2d::Left => base_pos[0],
                 TextAlign2d::Center => {
-                    if let Some(mw) = style.max_width_px {
-                        pos_px[0] + (mw - line_w) * 0.5
+                    if let Some(mw) = clean_mw {
+                        base_pos[0] + (mw - line_w) * 0.5
                     } else {
-                        pos_px[0] - line_w * 0.5
+                        base_pos[0] - line_w * 0.5
                     }
                 }
                 TextAlign2d::Right => {
-                    if let Some(mw) = style.max_width_px {
-                        pos_px[0] + (mw - line_w)
+                    if let Some(mw) = clean_mw {
+                        base_pos[0] + (mw - line_w)
                     } else {
-                        pos_px[0] - line_w
+                        base_pos[0] - line_w
                     }
                 }
             };
             #[allow(clippy::cast_precision_loss)]
-            let base_y = pos_px[1] + line_idx as f32 * line_h;
+            let base_y = base_pos[1] + line_idx as f32 * line_h;
 
             for (ch_idx, ch) in line.chars().enumerate() {
                 if ch == ' ' {

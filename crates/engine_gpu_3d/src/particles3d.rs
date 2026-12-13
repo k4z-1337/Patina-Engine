@@ -169,6 +169,9 @@ impl BillboardBatch3d {
         let mut alpha_order: Vec<(usize, f32)> = Vec::new();
         let mut additive_indices: Vec<usize> = Vec::new();
         for (i, bb) in self.quads.iter().enumerate() {
+            if !bb.position_world.iter().all(|c| c.is_finite()) {
+                continue;
+            }
             match bb.blend {
                 BillboardBlend3d::Alpha => {
                     let rel = camera.relative_position(bb.position_world);
@@ -300,17 +303,24 @@ impl BillboardBatch3d {
             if trail.points.len() < 2 || emitted_quads >= max_quads {
                 continue;
             }
+            let valid_points: Vec<&TrailPoint3d> = trail
+                .points
+                .iter()
+                .filter(|p| p.position_world.iter().all(|c| c.is_finite()))
+                .collect();
+            if valid_points.len() < 2 {
+                continue;
+            }
             let out = match trail.blend {
                 BillboardBlend3d::Alpha => &mut alpha_verts,
                 BillboardBlend3d::Additive => &mut additive_verts,
             };
             let shape = if trail.soft_edges { 4.0 } else { 0.0 };
-            let rel_pts: Vec<Vec3> = trail
-                .points
+            let rel_pts: Vec<Vec3> = valid_points
                 .iter()
                 .map(|p| camera.relative_position(p.position_world))
                 .collect();
-            let seg_total = trail.points.len() - 1;
+            let seg_total = valid_points.len() - 1;
             #[allow(clippy::cast_precision_loss)]
             let inv_segs = 1.0 / (seg_total.max(1) as f64);
             let mut side_offsets = Vec::with_capacity(rel_pts.len());
@@ -328,8 +338,8 @@ impl BillboardBatch3d {
                     .cross(to_cam)
                     .try_normalize()
                     .unwrap_or_else(|| t_dir.cross(cam_up).normalize_or(cam_right));
-                let pw = if trail.points[i].width.is_finite() {
-                    trail.points[i].width.clamp(0.002, 1.0e5)
+                let pw = if valid_points[i].width.is_finite() {
+                    valid_points[i].width.clamp(0.002, 1.0e5)
                 } else {
                     0.05
                 };
@@ -348,8 +358,8 @@ impl BillboardBatch3d {
                 let p0_r = rel_pts[i] + side_offsets[i];
                 let p1_l = rel_pts[i + 1] - side_offsets[i + 1];
                 let p1_r = rel_pts[i + 1] + side_offsets[i + 1];
-                let c0 = sanitize_color_hdr(trail.points[i].color_hdr);
-                let c1 = sanitize_color_hdr(trail.points[i + 1].color_hdr);
+                let c0 = sanitize_color_hdr(valid_points[i].color_hdr);
+                let c1 = sanitize_color_hdr(valid_points[i + 1].color_hdr);
 
                 let v0l = BillboardVertex3d {
                     position: p0_l.to_array(),
@@ -612,9 +622,14 @@ impl ParticlePool3d {
     fn next_range(&mut self, lo: f32, hi: f32) -> f32 {
         let lo_f = finite_or_3d(lo, 0.0);
         let hi_f = finite_or_3d(hi, lo_f);
-        let a = lo_f.min(hi_f);
-        let b = lo_f.max(hi_f);
-        a + (b - a) * self.next_unit_f32()
+        let a = f64::from(lo_f.min(hi_f));
+        let b = f64::from(lo_f.max(hi_f));
+        let u = f64::from(self.next_unit_f32());
+        let val = (a + (b - a) * u).clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            val as f32
+        }
     }
 
     /// Advances all live particles by `dt_s` seconds and spawns up to `emit_count` new particles.
@@ -666,12 +681,19 @@ impl ParticlePool3d {
 
         let cap =
             usize::try_from(self.max_particles.clamp(1, MAX_BILLBOARD_QUADS_3D)).unwrap_or(64);
-        let raw_dir = [
-            finite_or_3d(self.config.direction[0], 0.0),
-            finite_or_3d(self.config.direction[1], 1.0),
-            finite_or_3d(self.config.direction[2], 0.0),
-        ];
-        let axis = Vec3::from_array(raw_dir).normalize_or(Vec3::Y);
+        let raw_dir = glam::DVec3::new(
+            f64::from(finite_or_3d(self.config.direction[0], 0.0)),
+            f64::from(finite_or_3d(self.config.direction[1], 1.0)),
+            f64::from(finite_or_3d(self.config.direction[2], 0.0)),
+        );
+        let raw_len = raw_dir.length();
+        let axis = if raw_len.is_finite() && raw_len > 1e-12 {
+            let dn = raw_dir / raw_len;
+            #[allow(clippy::cast_possible_truncation)]
+            Vec3::new(dn.x as f32, dn.y as f32, dn.z as f32)
+        } else {
+            Vec3::Y
+        };
         let helper = if axis.y.abs() < 0.99 {
             Vec3::Y
         } else {
@@ -716,7 +738,9 @@ impl ParticlePool3d {
             let (st, ct) = tilt.sin_cos();
             let (sa, ca) = az.sin_cos();
             let dir = (axis * ct + (tangent * ca + bitangent * sa) * st).normalize_or(axis);
-            let speed = self.next_range(self.config.speed_range[0], self.config.speed_range[1]);
+            let speed = self
+                .next_range(self.config.speed_range[0], self.config.speed_range[1])
+                .clamp(-1.0e6, 1.0e6);
             let r_off = self.next_unit_f32() * spawn_r;
             let off_az = self.next_unit_f32() * std::f32::consts::TAU;
             let (os, oc) = off_az.sin_cos();
@@ -726,7 +750,7 @@ impl ParticlePool3d {
                     self.config.lifetime_range_s[0],
                     self.config.lifetime_range_s[1],
                 )
-                .max(0.05);
+                .clamp(0.05, 1.0e6);
             let rot = self.next_unit_f32() * std::f32::consts::TAU;
             let spin = self.next_range(-2.5, 2.5);
             self.particles.push(Particle3d {

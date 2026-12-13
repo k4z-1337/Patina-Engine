@@ -25,6 +25,10 @@ pub const MAX_BLOOM_LEVELS_2D: u32 = 6;
 /// Maximum scene density factor accepted by [`bloom_anchor_2d`] and [`bloom_level_sizes_2d`].
 pub const MAX_BLOOM_DENSITY_2D: u32 = 64;
 
+/// Policy cap on width or height (`4096` texels) for CPU bloom reference mirrors (`bloom_bright_cpu_2d`
+/// and `bloom_blur_cpu_2d`).
+pub const MAX_BLOOM_CPU_DIM_2D: u32 = 4096;
+
 /// `PostBloom`: world-anchored multi-level Dual-Filter Kawase 2D bloom settings
 /// (`ADR-0006` §2, D10 / `engine_render::look::BloomSettings` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -153,6 +157,13 @@ pub fn bloom_bright_cpu_2d(
     threshold: f32,
     scene: impl Fn([i32; 2]) -> Option<[f32; 3]>,
 ) -> Vec<[f32; 3]> {
+    if l0_size[0] == 0
+        || l0_size[1] == 0
+        || l0_size[0] > MAX_BLOOM_CPU_DIM_2D
+        || l0_size[1] > MAX_BLOOM_CPU_DIM_2D
+    {
+        return Vec::new();
+    }
     let d_u32 = density.clamp(1, MAX_BLOOM_DENSITY_2D);
     let d = i64::from(d_u32);
     #[allow(clippy::cast_precision_loss)]
@@ -249,7 +260,11 @@ pub fn bloom_blur_cpu_2d(
     up_offset: f32,
     quantize: bool,
 ) -> Vec<[f32; 3]> {
-    if sizes.is_empty() {
+    if sizes.is_empty()
+        || sizes
+            .iter()
+            .any(|&[w, h]| w == 0 || h == 0 || w > MAX_BLOOM_CPU_DIM_2D || h > MAX_BLOOM_CPU_DIM_2D)
+    {
         return Vec::new();
     }
     let exp0 = usize::try_from(u64::from(sizes[0][0]) * u64::from(sizes[0][1])).unwrap_or(0);
@@ -1391,8 +1406,8 @@ pub fn post_contact_shadows_cpu_2d(
             let uvx = (px as f32 + 0.5 - rx_f) / rw_f;
             let mut shadow = 0.0_f32;
             for e in &valid {
-                let dx = (uvx - e.center[0]) / e.radius[0];
-                let dy = (uvy - e.center[1]) / e.radius[1];
+                let dx = (uvx - e.center[0]) / e.radius[0].max(1e-6);
+                let dy = (uvy - e.center[1]) / e.radius[1].max(1e-6);
                 let d2 = dx * dx + dy * dy;
                 if d2.is_finite() {
                     shadow = shadow.max((1.0 - d2).max(0.0));
@@ -1454,7 +1469,7 @@ pub fn post_ground_focus_dof_cpu_2d(
         let uvy = (py as f32 + 0.5 - ry_f) / rh_f;
         let band_dist = ((uvy - cy).abs() - hw).clamp(0.0, 1.0);
         #[allow(clippy::cast_possible_truncation)]
-        let radius = i64::from((max_r * band_dist).round() as i32);
+        let radius = i64::from((max_r * band_dist).round_ties_even() as i32);
         if radius <= 0 {
             continue;
         }
