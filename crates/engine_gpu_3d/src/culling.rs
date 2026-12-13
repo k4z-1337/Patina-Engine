@@ -424,10 +424,30 @@ pub fn world_bounding_sphere_from_model(
     is_skinned: bool,
 ) -> [f32; 4] {
     let world_center = model.transform_point3(Vec3::from_array(local_center));
-    let sx = model.x_axis.truncate().length();
-    let sy = model.y_axis.truncate().length();
-    let sz = model.z_axis.truncate().length();
-    let max_scale = sx.max(sy).max(sz);
+    let c0 = model.x_axis.truncate();
+    let c1 = model.y_axis.truncate();
+    let c2 = model.z_axis.truncate();
+    let c0_sq = c0.length_squared();
+    let c1_sq = c1.length_squared();
+    let c2_sq = c2.length_squared();
+    let sx = c0.length();
+    let sy = c1.length();
+    let sz = c2.length();
+    let d01 = c0.dot(c1).abs();
+    let d02 = c0.dot(c2).abs();
+    let d12 = c1.dot(c2).abs();
+    let max_sq = c0_sq.max(c1_sq).max(c2_sq);
+    // Preserve exact 0-ULP `sx.max(sy).max(sz)` on orthogonal TRS transforms while strictly
+    // upper-bounding `||M||_2 = sqrt(lambda_max(M^T M))` on sheared `Linear3x3` transforms via
+    // Gershgorin's circle bound on the symmetric Gram matrix `M^T M`.
+    let max_scale = if d01 + d02 + d12 <= 1e-6 * max_sq {
+        sx.max(sy).max(sz)
+    } else {
+        let r0 = c0_sq + d01 + d02;
+        let r1 = c1_sq + d01 + d12;
+        let r2 = c2_sq + d02 + d12;
+        r0.max(r1).max(r2).sqrt()
+    };
     // Skinned meshes can sway/bend around their joints; add a conservative 1.35x radius safety margin.
     let margin = if is_skinned { 1.35 } else { 1.02 };
     let world_radius = local_radius.max(0.01) * max_scale * margin;
@@ -899,5 +919,47 @@ mod tests {
             "near-plane sphere must never be culled"
         );
         assert_eq!(batch.visible_forward_count(4), 3);
+    }
+
+    #[test]
+    fn sheared_linear3x3_bounding_sphere_upper_bounds_operator_norm_without_altering_orthogonal_trs()
+     {
+        // Orthogonal TRS matrix must preserve exact 0-ULP bounding sphere radius.
+        let ortho = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 3.5, 1.25),
+            glam::Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 0.25),
+            Vec3::new(4.0, -2.0, 9.0),
+        );
+        let ortho_sphere = world_bounding_sphere_from_model([0.0, 0.0, 0.0], 1.0, ortho, false);
+        let expected_ortho_max = ortho
+            .x_axis
+            .truncate()
+            .length()
+            .max(ortho.y_axis.truncate().length())
+            .max(ortho.z_axis.truncate().length());
+        assert_eq!(
+            ortho_sphere[3].to_bits(),
+            (expected_ortho_max * 1.02_f32).to_bits()
+        );
+
+        // Sheared 3x3 basis whose column lengths are all 1.0 (`1.0`, `hypot(0.8,0.6)=1.0`, `hypot(0.8,0.6)=1.0`),
+        // yet maps unit local vector `(1, 1, 1) / sqrt(3)` to `[2.6, 0.6, 0.6] / sqrt(3)` of length `1.57903`!
+        let sheared = Mat4::from_cols(
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.8, 0.6, 0.0, 0.0),
+            Vec4::new(0.8, 0.0, 0.6, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0),
+        );
+        let local_pt = Vec3::splat(1.0 / 3.0_f32.sqrt());
+        assert!((local_pt.length() - 1.0).abs() < 1e-6);
+        let world_pt = sheared.transform_point3(local_pt);
+        let true_dist = world_pt.length();
+        let sh_sphere = world_bounding_sphere_from_model([0.0, 0.0, 0.0], 1.0, sheared, false);
+        assert!(
+            sh_sphere[3] >= true_dist,
+            "sheared Linear3x3 bounding sphere radius {} underestimated true transformed corner distance {}",
+            sh_sphere[3],
+            true_dist
+        );
     }
 }

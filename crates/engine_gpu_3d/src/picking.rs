@@ -480,10 +480,16 @@ pub fn ray_intersect_sphere(
     radius: f32,
     max_distance: f32,
 ) -> Option<RayHit3d> {
-    let r = radius.max(0.0);
-    if r <= 0.0 || max_distance <= 0.0 {
+    if !radius.is_finite()
+        || radius <= 0.0
+        || !max_distance.is_finite()
+        || max_distance <= 0.0
+        || !center_world.iter().all(|v| v.is_finite())
+        || !ray.origin_world.iter().all(|v| v.is_finite())
+    {
         return None;
     }
+    let r = radius;
     let dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
     // Subtract in f64 before narrowing to f32 for bit-exact +100 km invariance.
     let oc = Vec3::new(
@@ -535,7 +541,12 @@ pub fn ray_intersect_plane(
     double_sided: bool,
     max_distance: f32,
 ) -> Option<RayHit3d> {
-    if max_distance <= 0.0 {
+    if !max_distance.is_finite()
+        || max_distance <= 0.0
+        || !plane_point_world.iter().all(|v| v.is_finite())
+        || !ray.origin_world.iter().all(|v| v.is_finite())
+        || !plane_normal.iter().all(|v| v.is_finite())
+    {
         return None;
     }
     let dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
@@ -632,6 +643,9 @@ pub fn ray_intersect_mesh(
     double_sided: bool,
     max_distance: f32,
 ) -> Option<RayHit3d> {
+    if !rotation_y_radians.is_finite() || !scale.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let rot_scale =
         Mat4::from_rotation_y(rotation_y_radians) * Mat4::from_scale(Vec3::from_array(scale));
     ray_intersect_mesh_rot_scale(
@@ -657,6 +671,9 @@ pub fn ray_intersect_mesh_quat(
     double_sided: bool,
     max_distance: f32,
 ) -> Option<RayHit3d> {
+    if !scale.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let q = Quat::from_array(rotation_quat);
     let q_norm = if q.length_squared() > 1e-8 && q.is_finite() {
         q.normalize()
@@ -692,7 +709,13 @@ pub fn ray_intersect_mesh_rot_scale(
     double_sided: bool,
     max_distance: f32,
 ) -> Option<RayHit3d> {
-    if max_distance <= 0.0 || collider.indices.len() < 3 {
+    if !max_distance.is_finite()
+        || max_distance <= 0.0
+        || collider.indices.len() < 3
+        || !position_world.iter().all(|v| v.is_finite())
+        || !ray.origin_world.iter().all(|v| v.is_finite())
+        || !rot_scale.is_finite()
+    {
         return None;
     }
     let world_dir = Vec3::from_array(ray.direction).normalize_or(Vec3::NEG_Z);
@@ -704,19 +727,22 @@ pub fn ray_intersect_mesh_rot_scale(
     );
     let upper = Mat3::from_mat4(rot_scale);
     let det = upper.determinant();
-    if det.abs() < 1e-9 {
+    if !det.is_finite() || det.abs() < 1e-9 {
         return None;
     }
     let inv_upper = upper.inverse();
     let local_origin = inv_upper * rel_origin;
     let local_dir_raw = inv_upper * world_dir;
     let local_dir_len = local_dir_raw.length();
-    if local_dir_len < 1e-9 {
+    if !local_dir_len.is_finite() || local_dir_len < 1e-9 {
         return None;
     }
     let local_dir = local_dir_raw / local_dir_len;
     // Distance conversion: world_t = local_t / local_dir_len, so max_local_t = max_distance * local_dir_len.
     let mut best_local_t = max_distance * local_dir_len;
+    if !best_local_t.is_finite() {
+        return None;
+    }
 
     // Fast broad-phase local AABB rejection.
     let (aabb_enter, _) =
@@ -1610,5 +1636,48 @@ mod tests {
         .expect("double-sided mirrored back face must hit");
         assert!(ds_back_hit.back_face);
         assert!((ds_back_hit.normal_world[2] + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn non_finite_max_distance_and_inf_transforms_reject_cleanly() {
+        let ray = Ray3d::new([0.0, 0.0, 5.0], [0.0, 0.0, -1.0]);
+        assert!(
+            ray_intersect_sphere(&ray, [0.0, 0.0, 0.0], 1.0, f32::NAN).is_none(),
+            "ray_intersect_sphere must reject NaN max_distance"
+        );
+        assert!(
+            ray_intersect_sphere(&ray, [0.0, 0.0, 0.0], f32::INFINITY, f32::INFINITY).is_none(),
+            "ray_intersect_sphere must reject infinite radius"
+        );
+        assert!(
+            ray_intersect_plane(&ray, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], true, f32::NAN).is_none(),
+            "ray_intersect_plane must reject NaN max_distance"
+        );
+
+        let box_mesh = crate::geometry::generate_box([1.0, 1.0, 1.0]);
+        let col = MeshCollider3d::from_mesh(&box_mesh);
+        assert!(
+            ray_intersect_mesh_quat(
+                &ray,
+                &col,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [f32::NAN, 1.0, 1.0],
+                true,
+                20.0,
+            )
+            .is_none()
+        );
+        assert!(
+            ray_intersect_mesh_rot_scale(
+                &ray,
+                &col,
+                [0.0, 0.0, 0.0],
+                Mat4::from_scale(Vec3::splat(f32::INFINITY)),
+                true,
+                f32::NAN,
+            )
+            .is_none()
+        );
     }
 }

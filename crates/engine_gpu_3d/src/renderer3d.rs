@@ -71,7 +71,8 @@ use crate::particles3d::{
     BILLBOARD_3D_WGSL, BillboardBatch3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D,
 };
 use crate::point_shadows::{
-    MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_DEPTH_WGSL, POINT_SHADOW_TILE_DIM_3D,
+    MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_CUTOUT_BINDING_ARRAY_WGSL,
+    POINT_SHADOW_CUTOUT_BOUNDED_WGSL, POINT_SHADOW_DEPTH_WGSL, POINT_SHADOW_TILE_DIM_3D,
     POINT_SHADOW_TOTAL_TILES_3D, PointShadowFaceUniform3d, PointShadowTable3d,
     point_light_cube_face_view_projs, point_light_shadow_clip_planes,
 };
@@ -84,7 +85,8 @@ use crate::selection3d::{
 use crate::skinning::SkinPalette3d;
 use crate::sky3d::SkyAtmosphere3d;
 use crate::spot_shadows::{
-    MAX_SHADOW_SPOT_LIGHTS_3D, SPOT_SHADOW_DEPTH_WGSL, SPOT_SHADOW_TILE_DIM_3D,
+    MAX_SHADOW_SPOT_LIGHTS_3D, SPOT_SHADOW_CUTOUT_BINDING_ARRAY_WGSL,
+    SPOT_SHADOW_CUTOUT_BOUNDED_WGSL, SPOT_SHADOW_DEPTH_WGSL, SPOT_SHADOW_TILE_DIM_3D,
     SpotShadowSlotUniform3d, SpotShadowTable3d, spot_light_view_proj_camera_relative,
 };
 use crate::ssao::{
@@ -377,6 +379,8 @@ pub enum ShadingStyle3d {
     Pbr,
     /// Stylized 3-band Cel shading (cast shadows enter BEFORE banding + stepped spec + rim).
     Cel,
+    /// Unlit shading (`KHR_materials_unlit`: `albedo + emissive`, bypassing direct/IBL/SSAO lighting).
+    Unlit,
 }
 
 /// Tonemapping operator applied by the declared `TonemapPass`.
@@ -462,8 +466,13 @@ pub struct Material3d {
     pub outline_color: [f32; 3],
     /// Uploaded Albedo/Normal/ORM texture set (default [`MaterialTexturesHandle3d::DEFAULT`]).
     pub textures: MaterialTexturesHandle3d,
-    /// UV tiling multiplier applied when sampling `textures` (default `1.0`).
+    /// UV tiling multiplier applied when sampling `textures` unless overridden by `uv_scale_xy` (default `1.0`).
     pub uv_scale: f32,
+    /// Optional anisotropic/signed 2D UV scale `[scale_u, scale_v]` (`KHR_texture_transform` `scale`);
+    /// when `None`, uses uniform `[uv_scale, uv_scale]`.
+    pub uv_scale_xy: Option<[f32; 2]>,
+    /// 2D UV translation offset `[offset_u, offset_v]` (`KHR_texture_transform` `offset`, default `[0.0, 0.0]`).
+    pub uv_offset: [f32; 2],
     /// Tangent-space normal map perturbation strength (`0.0` = geometric normal, `1.0` = full map).
     pub normal_strength: f32,
     /// Whether the ORM texture's Occlusion (R), Roughness (G), Metallic (B) channels modulate the material.
@@ -503,6 +512,8 @@ impl Material3d {
             outline_color: [0.0, 0.0, 0.0],
             textures: MaterialTexturesHandle3d::DEFAULT,
             uv_scale: 1.0,
+            uv_scale_xy: None,
+            uv_offset: [0.0, 0.0],
             normal_strength: 0.0,
             use_orm_maps: false,
             double_sided: false,
@@ -547,6 +558,8 @@ impl Material3d {
             outline_color: [0.04, 0.06, 0.14],
             textures: MaterialTexturesHandle3d::DEFAULT,
             uv_scale: 1.0,
+            uv_scale_xy: None,
+            uv_offset: [0.0, 0.0],
             normal_strength: 0.0,
             use_orm_maps: false,
             double_sided: false,
@@ -556,6 +569,14 @@ impl Material3d {
             triplanar_sharpness: 4.0,
             subsurface: 0.0,
         }
+    }
+
+    /// Unlit material preset (`KHR_materials_unlit`: `albedo + emissive`, unaffected by scene lights/IBL/SSAO).
+    #[must_use]
+    pub const fn unlit(base_color: [f32; 3]) -> Self {
+        let mut mat = Self::pbr(base_color, 0.0, 1.0);
+        mat.style = ShadingStyle3d::Unlit;
+        mat
     }
 
     /// Enables or disables two-sided rendering (`CullMode::None` + back-face normal flip).
@@ -605,12 +626,58 @@ impl Material3d {
         self
     }
 
-    /// Sets the linear RGB emissive multiplier (for `ShadingStyle3d::Pbr`) or Fresnel rim tint
-    /// (for `ShadingStyle3d::Cel`).
+    /// Sets the linear RGB emissive multiplier (for `ShadingStyle3d::Pbr` / `ShadingStyle3d::Unlit`)
+    /// or Fresnel rim tint (for `ShadingStyle3d::Cel`).
     #[must_use]
     pub const fn with_emissive(mut self, emissive_linear_rgb: [f32; 3]) -> Self {
         self.emissive_or_rim = emissive_linear_rgb;
         self
+    }
+
+    /// Sets an anisotropic/signed 2D UV transform `uv' = uv * scale_xy + offset_xy`
+    /// (`KHR_texture_transform` parity, supporting negative flip scales such as `[1.0, -1.0]`).
+    #[must_use]
+    pub const fn with_uv_transform(mut self, scale_xy: [f32; 2], offset_xy: [f32; 2]) -> Self {
+        self.uv_scale = if scale_xy[0] < 0.0 {
+            -scale_xy[0]
+        } else {
+            scale_xy[0]
+        };
+        self.uv_scale_xy = Some(scale_xy);
+        self.uv_offset = offset_xy;
+        self
+    }
+
+    /// Resolves sanitized finite `(scale_xy, offset_xy)` UV transform parameters.
+    #[must_use]
+    pub fn resolved_uv_scale_offset(&self) -> ([f32; 2], [f32; 2]) {
+        let scale_xy = match self.uv_scale_xy {
+            Some([sx, sy]) => [
+                if sx.is_finite() { sx } else { 1.0 },
+                if sy.is_finite() { sy } else { 1.0 },
+            ],
+            None => {
+                let s = if self.uv_scale.is_finite() {
+                    self.uv_scale.max(0.01)
+                } else {
+                    1.0
+                };
+                [s, s]
+            }
+        };
+        let offset_xy = [
+            if self.uv_offset[0].is_finite() {
+                self.uv_offset[0]
+            } else {
+                0.0
+            },
+            if self.uv_offset[1].is_finite() {
+                self.uv_offset[1]
+            } else {
+                0.0
+            },
+        ];
+        (scale_xy, offset_xy)
     }
 }
 
@@ -1649,19 +1716,231 @@ fn vs_shadow(
     }
     let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
     let c = shadow_cascade.cascade_index;
+    var clip_pos: vec4<f32>;
     if (c > 2.5) {
-        return frame.light_view_projs[3] * rel_world;
+        clip_pos = frame.light_view_projs[3] * rel_world;
     } else if (c > 1.5) {
-        return frame.light_view_projs[2] * rel_world;
+        clip_pos = frame.light_view_projs[2] * rel_world;
     } else if (c > 0.5) {
-        return frame.light_view_projs[1] * rel_world;
+        clip_pos = frame.light_view_projs[1] * rel_world;
+    } else {
+        clip_pos = frame.light_view_projs[0] * rel_world;
     }
-    return frame.light_view_projs[0] * rel_world;
+    // Directional CSM orthographic upstream pancaking (ADR-0010 M4 parity):
+    // clamp vertices upstream of the orthographic near plane (`clip_pos.z < 0.0`, `w == 1.0`)
+    // onto `z_ndc = 0.0` so tall off-frustum occluders cast shadows without near-plane clipping.
+    clip_pos.z = max(clip_pos.z, 0.0);
+    return clip_pos;
 }
 
 @fragment
 fn fs_shadow() {}
 "#;
+
+macro_rules! shadow_cutout_wgsl {
+    ($enable_header:expr, $mat_bindings:expr, $mat_sampler:expr) => {
+        concat!(
+            $enable_header,
+            r#"
+struct FrameUniform3d {
+    view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    light_view_projs: array<mat4x4<f32>, 4>,
+    sun_dir_intensity: vec4<f32>,
+    sun_color_shadow: vec4<f32>,
+    sky_horizon_near: vec4<f32>,
+    sky_zenith_far: vec4<f32>,
+    ground_ambient_hdr_scale: vec4<f32>,
+    viewport_cluster: vec4<f32>,
+    counts: vec4<u32>,
+    debug_params: vec4<f32>,
+    csm_params: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_sun_scatter: vec4<f32>,
+};
+
+struct ShadowCascadeUniform3d {
+    cascade_index: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+struct ObjectUniform3d {
+    model: mat4x4<f32>,
+    normal_c0_metallic: vec4<f32>,
+    normal_c1_roughness: vec4<f32>,
+    normal_c2_checker: vec4<f32>,
+    base_color_tonemap: vec4<f32>,
+    emissive_style: vec4<f32>,
+    cel_params: vec4<f32>,
+    outline_color_pad: vec4<f32>,
+    texture_slots: vec4<u32>,
+    uv_normal_params: vec4<f32>,
+    pbr_ext: vec4<f32>,
+    triplanar_phase_sharp: vec4<f32>,
+};
+
+struct ObjectTable3d {
+    items: array<ObjectUniform3d, 64>,
+};
+
+struct SkinPalette3d {
+    joints: array<mat4x4<f32>, 64>,
+};
+
+@group(0) @binding(0) var<uniform> frame: FrameUniform3d;
+@group(0) @binding(1) var<uniform> shadow_cascade: ShadowCascadeUniform3d;
+@group(1) @binding(0) var<uniform> objects: ObjectTable3d;
+@group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
+"#,
+            $mat_bindings,
+            r#"
+
+struct ShadowCutoutVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) rel_world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) @interpolate(flat) object_index: u32,
+};
+
+fn eval_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
+    if (skin_flag < 0.5) {
+        return mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
+    }
+    let base = u32(floor(skin_flag + 0.5)) - 1u;
+    let w_sum = max(weights.x + weights.y + weights.z + weights.w, 1e-4);
+    let wn = weights / w_sum;
+    let j0 = min(base + (joints_packed & 255u), 63u);
+    let j1 = min(base + ((joints_packed >> 8u) & 255u), 63u);
+    let j2 = min(base + ((joints_packed >> 16u) & 255u), 63u);
+    let j3 = min(base + ((joints_packed >> 24u) & 255u), 63u);
+    return skin_palette.joints[j0] * wn.x
+         + skin_palette.joints[j1] * wn.y
+         + skin_palette.joints[j2] * wn.z
+         + skin_palette.joints[j3] * wn.w;
+}
+
+@vertex
+fn vs_shadow_cutout(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) object_index: u32,
+    @location(5) joints_packed: u32,
+    @location(6) weights: vec4<f32>,
+    @location(7) inst_c0: vec4<f32>,
+    @location(8) inst_c1: vec4<f32>,
+    @location(9) inst_c2: vec4<f32>,
+    @location(10) inst_c3: vec4<f32>,
+    @location(11) inst_tint: vec4<f32>,
+) -> ShadowCutoutVsOut {
+    let idx = min(object_index, 63u);
+    let obj = objects.items[idx];
+    let skin_mat = eval_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
+    let skin_rot = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
+    var active_model = obj.model;
+    var nmat = mat3x3<f32>(
+        obj.normal_c0_metallic.xyz,
+        obj.normal_c1_roughness.xyz,
+        obj.normal_c2_checker.xyz,
+    );
+    if (inst_tint.w > 0.5) {
+        active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
+        let c0 = inst_c0.xyz;
+        let c1 = inst_c1.xyz;
+        let c2 = inst_c2.xyz;
+        let cof0 = cross(c1, c2);
+        let cof1 = cross(c2, c0);
+        let cof2 = cross(c0, c1);
+        let det_inst = dot(c0, cof0);
+        let inv_det = select(1.0, 1.0 / det_inst, abs(det_inst) > 1e-8);
+        nmat = mat3x3<f32>(cof0 * inv_det, cof1 * inv_det, cof2 * inv_det);
+    }
+    let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
+    let c = shadow_cascade.cascade_index;
+    var clip_pos: vec4<f32>;
+    if (c > 2.5) {
+        clip_pos = frame.light_view_projs[3] * rel_world;
+    } else if (c > 1.5) {
+        clip_pos = frame.light_view_projs[2] * rel_world;
+    } else if (c > 0.5) {
+        clip_pos = frame.light_view_projs[1] * rel_world;
+    } else {
+        clip_pos = frame.light_view_projs[0] * rel_world;
+    }
+    clip_pos.z = max(clip_pos.z, 0.0);
+    var out: ShadowCutoutVsOut;
+    out.clip_pos = clip_pos;
+    out.rel_world_pos = rel_world.xyz;
+    out.world_normal = normalize(nmat * normalize(skin_rot * normal));
+    out.uv = uv;
+    out.object_index = idx;
+    return out;
+}
+"#,
+            $mat_sampler,
+            r#"
+@fragment
+fn fs_shadow_cutout(in: ShadowCutoutVsOut) {
+    let obj = objects.items[in.object_index];
+    let cutoff_milli = obj.texture_slots.w & 0xFFFFu;
+    if (cutoff_milli == 0u) {
+        return;
+    }
+    let uv_scale_xy = vec2<f32>(obj.uv_normal_params.x, obj.uv_normal_params.z);
+    let tex_uv = in.uv * uv_scale_xy + obj.cel_params.yz;
+    var raw_a = sample_cutout_albedo_lod0(tex_uv, obj.texture_slots.x);
+    let tri_scale = obj.pbr_ext.z;
+    if (tri_scale > 0.0001) {
+        let n_geom = normalize(in.world_normal);
+        let tri_p = in.rel_world_pos * tri_scale + obj.triplanar_phase_sharp.xyz;
+        let sharpness = clamp(obj.triplanar_phase_sharp.w, 1.0, 16.0);
+        let bw_raw = pow(max(abs(n_geom), vec3<f32>(1e-4)), vec3<f32>(sharpness));
+        let bw = bw_raw / max(bw_raw.x + bw_raw.y + bw_raw.z, 1e-4);
+        raw_a = sample_cutout_albedo_lod0(tri_p.zy, obj.texture_slots.x) * bw.x
+            + sample_cutout_albedo_lod0(tri_p.xz, obj.texture_slots.x) * bw.y
+            + sample_cutout_albedo_lod0(tri_p.xy, obj.texture_slots.x) * bw.z;
+    }
+    let base_alpha = clamp(raw_a * obj.outline_color_pad.w, 0.0, 1.0);
+    if (base_alpha < f32(cutoff_milli) * 0.001) {
+        discard;
+    }
+}
+"#
+        )
+    };
+}
+
+/// Alpha-cutout (`AlphaMode3d::Mask`) directional CSM shadow shader using native `binding_array` (`Tier3NativeModern`).
+pub const SHADOW_CUTOUT_BINDING_ARRAY_WGSL: &str = shadow_cutout_wgsl!(
+    "enable wgpu_binding_array;\n",
+    "@group(2) @binding(0) var mat_textures: binding_array<texture_2d<f32>, 32>;\n@group(2) @binding(1) var mat_sampler: sampler;",
+    r#"
+fn sample_cutout_albedo_lod0(uv: vec2<f32>, slot: u32) -> f32 {
+    return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0).a;
+}
+"#
+);
+
+/// Alpha-cutout (`AlphaMode3d::Mask`) directional CSM shadow shader using bounded `@group(2)` maps (`ShaderTier::WebGl2Compat`).
+pub const SHADOW_CUTOUT_BOUNDED_WGSL: &str = shadow_cutout_wgsl!(
+    "",
+    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;\n@group(2) @binding(4) var emissive_tex: texture_2d<f32>;",
+    r#"
+fn sample_cutout_albedo_lod0(uv: vec2<f32>, _slot: u32) -> f32 {
+    return textureSampleLevel(albedo_tex, mat_sampler, uv, 0.0).a;
+}
+"#
+);
 
 /// Procedural skybox shader (`ShaderTier::WebGl2Compat`).
 ///
@@ -2452,17 +2731,20 @@ fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
 
 fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool) -> vec4<f32> {
     let obj = objects.items[in.object_index];
-    let tex_uv = in.uv * max(obj.uv_normal_params.x, 0.001);
+    let uv_scale_xy = vec2<f32>(obj.uv_normal_params.x, obj.uv_normal_params.z);
+    let tex_uv = in.uv * uv_scale_xy + obj.cel_params.yz;
     let face_sign = select(-1.0, 1.0, front_facing);
     let n_geom = normalize(in.world_normal) * face_sign;
     let n_strength = max(obj.uv_normal_params.y, 0.0);
 
+    let orm_slot = obj.texture_slots.z & 0xFFFFu;
+    let use_orm = (obj.texture_slots.z & 0x10000u) != 0u;
     let emissive_slot = (obj.texture_slots.w >> 16u) & 0xFFFFu;
     let cutoff_milli = obj.texture_slots.w & 0xFFFFu;
 
     var raw_albedo_rgba = sample_mat_albedo(tex_uv, obj.texture_slots.x);
     let raw_normal_uv = sample_mat_normal(tex_uv, obj.texture_slots.y);
-    var raw_orm_tex = sample_mat_orm(tex_uv, obj.texture_slots.z);
+    var raw_orm_tex = sample_mat_orm(tex_uv, orm_slot);
     var raw_emissive_tex = sample_mat_emissive(tex_uv, emissive_slot);
 
     // Gram-Schmidt tangent-space normal mapping (identity when normal_strength == 0.0 or flat map),
@@ -2490,9 +2772,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         raw_albedo_rgba = sample_mat_albedo_lod0(uv_x, obj.texture_slots.x) * bw.x
             + sample_mat_albedo_lod0(uv_y, obj.texture_slots.x) * bw.y
             + sample_mat_albedo_lod0(uv_z, obj.texture_slots.x) * bw.z;
-        raw_orm_tex = sample_mat_orm_lod0(uv_x, obj.texture_slots.z) * bw.x
-            + sample_mat_orm_lod0(uv_y, obj.texture_slots.z) * bw.y
-            + sample_mat_orm_lod0(uv_z, obj.texture_slots.z) * bw.z;
+        raw_orm_tex = sample_mat_orm_lod0(uv_x, orm_slot) * bw.x
+            + sample_mat_orm_lod0(uv_y, orm_slot) * bw.y
+            + sample_mat_orm_lod0(uv_z, orm_slot) * bw.z;
         raw_emissive_tex = sample_mat_emissive_lod0(uv_x, emissive_slot) * bw.x
             + sample_mat_emissive_lod0(uv_y, emissive_slot) * bw.y
             + sample_mat_emissive_lod0(uv_z, emissive_slot) * bw.z;
@@ -2537,7 +2819,6 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         albedo = albedo * tint;
     }
 
-    let use_orm = obj.uv_normal_params.z > 0.5;
     let ao = select(1.0, clamp(raw_orm_tex.r, 0.05, 1.0), use_orm);
     let screen_uv = clamp(
         in.clip_pos.xy / max(frame.viewport_cluster.xy, vec2<f32>(1.0)),
@@ -2559,7 +2840,8 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         0.0,
         1.0,
     );
-    let is_cel = obj.emissive_style.w > 0.5;
+    let is_unlit = obj.emissive_style.w > 1.5;
+    let is_cel = !is_unlit && obj.emissive_style.w > 0.5;
     let csm_eval = sample_csm_shadow_pcf(in.rel_world_pos, in.view_pos);
     let shadow = csm_eval.x;
     let cascade_t = csm_eval.y;
@@ -2572,7 +2854,11 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
 
     var color = vec3<f32>(0.0);
     var env_spec_dbg = vec3<f32>(0.0);
-    if (!is_cel) {
+    if (is_unlit) {
+        let emissive_tex_lin = pow(max(raw_emissive_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
+        let emissive_hdr = obj.emissive_style.xyz * emissive_tex_lin;
+        color = max(albedo + emissive_hdr, vec3<f32>(0.0));
+    } else if (!is_cel) {
         // --- Clean Metallic-Roughness PBR (Cook-Torrance GGX + SH Diffuse + Split-Sum Specular IBL) ---
         let irradiance = eval_sh_irradiance(n);
         let f0_amb = mix(vec3<f32>(0.04), albedo, metallic);
@@ -2676,7 +2962,7 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
         }
     } else {
         // --- Stylized Cel-Banded Shading (shadows enter BEFORE banding!) ---
-        let shadow_floor = obj.cel_params.y;
+        let shadow_floor = 0.20;
         let sun_ndotl = max(dot(n, sun_l), 0.0) * shadow;
         let band = cel_band(sun_ndotl, shadow_floor);
         // Cool-shifted shadow tint avoids muddy grey shadows on stylized characters.
@@ -2685,7 +2971,8 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
 
         // Stepped crisp specular highlight (masked by directional shadow).
         let h_sun = normalize(v + sun_l);
-        let spec_step = smoothstep(obj.cel_params.z, obj.cel_params.z + 0.03, max(dot(n, h_sun), 0.0)) * shadow;
+        let spec_thresh = 0.86;
+        let spec_step = smoothstep(spec_thresh, spec_thresh + 0.03, max(dot(n, h_sun), 0.0)) * shadow;
         color = color + frame.sun_color_shadow.xyz * spec_step * 0.55;
 
         // Crisp stylized Fresnel rim.
@@ -2800,8 +3087,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
     }
 
     if (is_transparent) {
-        // Grazing Fresnel specular opacity boost gives realistic glass/crystal rim reflection.
-        let rim_f = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.0);
+        // Grazing Fresnel specular opacity boost gives realistic glass/crystal rim reflection on lit surfaces;
+        // unlit transparent materials (`KHR_materials_unlit`) preserve exact authored `base_alpha`.
+        let rim_f = select(pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.0), 0.0, is_unlit);
         let eff_alpha = clamp(base_alpha + (1.0 - base_alpha) * rim_f * 0.55, 0.0, 1.0);
         return vec4<f32>(color * hdr_scale, eff_alpha);
     }
@@ -3396,6 +3684,39 @@ struct MaterialTextureSetEntry {
     bounded_bg: Option<BindGroupHandle>,
 }
 
+struct CutoutShadowPipelines3d {
+    csm_shader: ShaderHandle,
+    csm_pipeline: RenderPipelineHandle,
+    csm_double_sided_pipeline: RenderPipelineHandle,
+    csm_cw_pipeline: RenderPipelineHandle,
+    spot_shader: ShaderHandle,
+    spot_pipeline: RenderPipelineHandle,
+    spot_double_sided_pipeline: RenderPipelineHandle,
+    spot_cw_pipeline: RenderPipelineHandle,
+    point_shader: ShaderHandle,
+    point_pipeline: RenderPipelineHandle,
+    point_double_sided_pipeline: RenderPipelineHandle,
+    point_cw_pipeline: RenderPipelineHandle,
+}
+
+impl CutoutShadowPipelines3d {
+    fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        gpu.destroy_render_pipeline(self.point_cw_pipeline)?;
+        gpu.destroy_render_pipeline(self.point_double_sided_pipeline)?;
+        gpu.destroy_render_pipeline(self.point_pipeline)?;
+        gpu.destroy_shader(self.point_shader)?;
+        gpu.destroy_render_pipeline(self.spot_cw_pipeline)?;
+        gpu.destroy_render_pipeline(self.spot_double_sided_pipeline)?;
+        gpu.destroy_render_pipeline(self.spot_pipeline)?;
+        gpu.destroy_shader(self.spot_shader)?;
+        gpu.destroy_render_pipeline(self.csm_cw_pipeline)?;
+        gpu.destroy_render_pipeline(self.csm_double_sided_pipeline)?;
+        gpu.destroy_render_pipeline(self.csm_pipeline)?;
+        gpu.destroy_shader(self.csm_shader)?;
+        Ok(())
+    }
+}
+
 #[inline]
 fn create_cw_pipeline(
     gpu: &mut GpuDevice,
@@ -3856,6 +4177,7 @@ pub struct Renderer3d {
     compute_clusters: Option<ComputeClusterResources>,
     compute_frustum_cull: Option<ComputeFrustumCullResources>,
     hiz_build: Option<HiZBuildResources>,
+    cutout_shadows: Option<CutoutShadowPipelines3d>,
     decals: Option<DecalResources>,
     water3d: Option<Water3dResources>,
     volumetric: Option<Volumetric3dResources>,
@@ -7106,6 +7428,7 @@ impl Renderer3d {
             compute_clusters,
             compute_frustum_cull,
             hiz_build,
+            cutout_shadows: None,
             decals: None,
             water3d: None,
             volumetric: None,
@@ -11684,6 +12007,7 @@ impl Renderer3d {
         let style_f = match mat.style {
             ShadingStyle3d::Pbr => 0.0,
             ShadingStyle3d::Cel => 1.0,
+            ShadingStyle3d::Unlit => 2.0,
         };
         let mat_set = self
             .material_sets
@@ -11707,15 +12031,24 @@ impl Renderer3d {
             .shader_index;
         let cutoff_u32 = match mat.alpha_mode {
             AlphaMode3d::Mask { cutoff } => {
+                let clean = if cutoff.is_finite() {
+                    cutoff.clamp(0.001, 1.0)
+                } else {
+                    0.5
+                };
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let q = (cutoff.clamp(0.001, 1.0) * 1000.0 + 0.5) as u32;
+                let q = (clean * 1000.0 + 0.5) as u32;
                 q.clamp(1, 1000)
             }
             _ => 0,
         };
         let packed_cutoff_emissive = (cutoff_u32 & 0xFFFF) | ((emi_idx & 0xFFFF) << 16);
-        let tri_scale = mat.triplanar_scale.max(0.0);
-        let tri_phase = if tri_scale > 0.0 {
+        let tri_scale = if mat.triplanar_scale.is_finite() {
+            mat.triplanar_scale.max(0.0)
+        } else {
+            0.0
+        };
+        let tri_phase = if tri_scale > 0.0 && cam_world.iter().all(|v| v.is_finite()) {
             let s64 = f64::from(tri_scale);
             [
                 f64_to_f32_camera_rel((cam_world[0] * s64).rem_euclid(1.0)),
@@ -11725,6 +12058,9 @@ impl Renderer3d {
         } else {
             [0.0, 0.0, 0.0]
         };
+        let (uv_scale_xy, uv_offset_xy) = mat.resolved_uv_scale_offset();
+        let packed_orm_slot_flag =
+            (orm_idx & 0xFFFF) | (if mat.use_orm_maps { 0x1_0000 } else { 0 });
         ObjectUniform3d {
             model: model.to_cols_array_2d(),
             normal_c0_metallic: [nmat[0][0], nmat[0][1], nmat[0][2], mat.metallic],
@@ -11742,18 +12078,28 @@ impl Renderer3d {
                 mat.emissive_or_rim[2],
                 style_f,
             ],
-            cel_params: [mat.rim_strength, 0.20, 0.86, mat.outline_width.max(0.0)],
+            cel_params: [
+                mat.rim_strength,
+                uv_offset_xy[0],
+                uv_offset_xy[1],
+                mat.outline_width.max(0.0),
+            ],
             outline_color_pad: [
                 mat.outline_color[0],
                 mat.outline_color[1],
                 mat.outline_color[2],
                 mat.opacity.clamp(0.0, 1.0),
             ],
-            texture_slots: [alb_idx, nrm_idx, orm_idx, packed_cutoff_emissive],
+            texture_slots: [
+                alb_idx,
+                nrm_idx,
+                packed_orm_slot_flag,
+                packed_cutoff_emissive,
+            ],
             uv_normal_params: [
-                mat.uv_scale.max(0.01),
+                uv_scale_xy[0],
                 mat.normal_strength.max(0.0),
-                if mat.use_orm_maps { 1.0 } else { 0.0 },
+                uv_scale_xy[1],
                 skin_joint_base.map_or(0.0, |base| {
                     f32::from(u16::try_from(base.min(63)).unwrap_or(0)) + 1.0
                 }),
@@ -11771,6 +12117,259 @@ impl Renderer3d {
                 mat.triplanar_sharpness.clamp(1.0, 16.0),
             ],
         }
+    }
+
+    #[inline]
+    fn resolve_material_bind_group(&self, textures: MaterialTexturesHandle3d) -> BindGroupHandle {
+        if self.use_binding_array_materials {
+            self.texture_table.error_binding().bind_group
+        } else {
+            self.material_sets
+                .get(usize::try_from(textures.0).unwrap_or(0))
+                .unwrap_or(&self.material_sets[0])
+                .bounded_bg
+                .expect("bounded material bind group present")
+        }
+    }
+
+    fn ensure_cutout_shadow_pipelines(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.cutout_shadows.is_some() {
+            return Ok(());
+        }
+        let mat_bgl = if self.use_binding_array_materials {
+            self.texture_table.bind_group_layout()
+        } else {
+            self.material_bounded_bgl
+                .expect("bounded material bgl present when not binding-array")
+        };
+        let cutout_vtx_layout = VertexBufferLayout {
+            array_stride: 56,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: VertexFormat::Float32x2,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 6,
+                    format: VertexFormat::Unorm8x4,
+                },
+            ],
+        };
+        let instance_idx_layout = VertexBufferLayout {
+            array_stride: INSTANCE_GPU_3D_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 11,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let shadow_depth = Some(DepthState {
+            format: TextureFormat::Depth24Plus,
+            depth_write: true,
+            depth_compare: CompareOp::LessEqual,
+            bias: DepthBias::shadow_default(),
+        });
+
+        let csm_wgsl = if self.use_binding_array_materials {
+            SHADOW_CUTOUT_BINDING_ARRAY_WGSL
+        } else {
+            SHADOW_CUTOUT_BOUNDED_WGSL
+        };
+        let spot_wgsl = if self.use_binding_array_materials {
+            SPOT_SHADOW_CUTOUT_BINDING_ARRAY_WGSL
+        } else {
+            SPOT_SHADOW_CUTOUT_BOUNDED_WGSL
+        };
+        let point_wgsl = if self.use_binding_array_materials {
+            POINT_SHADOW_CUTOUT_BINDING_ARRAY_WGSL
+        } else {
+            POINT_SHADOW_CUTOUT_BOUNDED_WGSL
+        };
+
+        let mut shaders: Vec<ShaderHandle> = Vec::with_capacity(3);
+        let mut pipes: Vec<RenderPipelineHandle> = Vec::with_capacity(9);
+        let rollback =
+            |gpu: &mut GpuDevice, pipes: &[RenderPipelineHandle], shaders: &[ShaderHandle]| {
+                for &p in pipes.iter().rev() {
+                    let _ = gpu.destroy_render_pipeline(p);
+                }
+                for &s in shaders.iter().rev() {
+                    let _ = gpu.destroy_shader(s);
+                }
+            };
+
+        let mut build_triple = |gpu: &mut GpuDevice,
+                                prefix: &str,
+                                wgsl: &str,
+                                vs_entry: &str,
+                                fs_entry: &str,
+                                frame_bgl: engine_gpu::BindGroupLayoutHandle|
+         -> Result<
+            (
+                ShaderHandle,
+                RenderPipelineHandle,
+                RenderPipelineHandle,
+                RenderPipelineHandle,
+            ),
+            GpuError,
+        > {
+            let sh = match gpu.create_shader(&ShaderDesc {
+                label: format!("{prefix}_shader_3d"),
+                wgsl: wgsl.to_owned(),
+            }) {
+                Ok(s) => {
+                    shaders.push(s);
+                    s
+                }
+                Err(e) => {
+                    rollback(gpu, &pipes, &shaders);
+                    return Err(e);
+                }
+            };
+            let back_desc = RenderPipelineDesc {
+                label: format!("{prefix}_pipeline_3d"),
+                shader: sh,
+                vertex_entry: vs_entry.to_owned(),
+                fragment_entry: Some(fs_entry.to_owned()),
+                bind_group_layouts: vec![frame_bgl, self.object_bgl, mat_bgl],
+                vertex_buffers: vec![cutout_vtx_layout.clone(), instance_idx_layout.clone()],
+                color_targets: Vec::new(),
+                depth: shadow_depth,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::Back,
+                sample_count: 1,
+            };
+            let p_back = match gpu.create_render_pipeline(&back_desc) {
+                Ok(p) => {
+                    pipes.push(p);
+                    p
+                }
+                Err(e) => {
+                    rollback(gpu, &pipes, &shaders);
+                    return Err(e);
+                }
+            };
+            let p_cw = match create_cw_pipeline(
+                gpu,
+                &RenderPipelineDesc {
+                    label: format!("{prefix}_cw_pipeline_3d"),
+                    ..back_desc.clone()
+                },
+            ) {
+                Ok(p) => {
+                    pipes.push(p);
+                    p
+                }
+                Err(e) => {
+                    rollback(gpu, &pipes, &shaders);
+                    return Err(e);
+                }
+            };
+            let p_ds = match gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: format!("{prefix}_double_sided_pipeline_3d"),
+                cull_mode: CullMode::None,
+                ..back_desc
+            }) {
+                Ok(p) => {
+                    pipes.push(p);
+                    p
+                }
+                Err(e) => {
+                    rollback(gpu, &pipes, &shaders);
+                    return Err(e);
+                }
+            };
+            Ok((sh, p_back, p_ds, p_cw))
+        };
+
+        let (csm_shader, csm_pipeline, csm_double_sided_pipeline, csm_cw_pipeline) = build_triple(
+            gpu,
+            "shadow_cutout",
+            csm_wgsl,
+            "vs_shadow_cutout",
+            "fs_shadow_cutout",
+            self.shadow_bgl_frame,
+        )?;
+        let (spot_shader, spot_pipeline, spot_double_sided_pipeline, spot_cw_pipeline) =
+            build_triple(
+                gpu,
+                "spot_shadow_cutout",
+                spot_wgsl,
+                "vs_spot_shadow_cutout",
+                "fs_spot_shadow_cutout",
+                self.shadow_bgl_frame,
+            )?;
+        let (point_shader, point_pipeline, point_double_sided_pipeline, point_cw_pipeline) =
+            build_triple(
+                gpu,
+                "point_shadow_cutout",
+                point_wgsl,
+                "vs_point_shadow_cutout",
+                "fs_point_shadow_cutout",
+                self.point_shadow_bgl,
+            )?;
+
+        self.cutout_shadows = Some(CutoutShadowPipelines3d {
+            csm_shader,
+            csm_pipeline,
+            csm_double_sided_pipeline,
+            csm_cw_pipeline,
+            spot_shader,
+            spot_pipeline,
+            spot_double_sided_pipeline,
+            spot_cw_pipeline,
+            point_shader,
+            point_pipeline,
+            point_double_sided_pipeline,
+            point_cw_pipeline,
+        });
+        Ok(())
     }
 
     /// Renders `scene` into the offscreen LDR texture and optionally presents to `surface`.
@@ -12857,6 +13456,30 @@ impl Renderer3d {
             .collect();
         transparent_order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+        let any_shadow_pass_active =
+            shadows_enabled || spot_shadow_lights_active > 0 || point_shadow_lights_active > 0;
+        let has_cutout_shadow_caster = any_shadow_pass_active
+            && (scene.items[..active_item_count].iter().any(|it| {
+                it.casts_shadow && matches!(it.material.alpha_mode, AlphaMode3d::Mask { .. })
+            }) || prepared_batches.iter().any(|b| {
+                b.casts_shadow
+                    && b.shadow_count > 0
+                    && matches!(b.material.alpha_mode, AlphaMode3d::Mask { .. })
+            }) || debris_plan.as_ref().is_some_and(|dp| {
+                shadows_enabled
+                    && dp.buckets[..dp.bucket_count].iter().any(|bk| {
+                        bk.shadow_count > 0
+                            && usize::from(bk.material_slot) < dp.mat_count
+                            && matches!(
+                                dp.mat_materials[usize::from(bk.material_slot)].alpha_mode,
+                                AlphaMode3d::Mask { .. }
+                            )
+                    })
+            }));
+        if has_cutout_shadow_caster {
+            self.ensure_cutout_shadow_pipelines(gpu)?;
+        }
+
         // Pass A: Removable 4-cascade CSM directional shadow-map pass (2x2 atlas: C0=TL, C1=TR, C2=BL, C3=BR)
         if shadows_enabled {
             let tile_u = self.shadow_tile_dim;
@@ -12868,6 +13491,7 @@ impl Renderer3d {
             };
             enc.render_pass(gpu, None, &shadow_desc, |pass| {
                 let mut active_pipe = self.shadow_pipeline;
+                let mut bound_cutout_mat_bg: Option<BindGroupHandle> = None;
                 pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 for (cascade_idx, cascade_bg) in self.shadow_bgs.into_iter().enumerate() {
@@ -12882,19 +13506,48 @@ impl Renderer3d {
                     pass.set_bind_group(0, cascade_bg)?;
                     if let Some(ring_slice) = instance_slice {
                         for (i, item) in scene.items[..active_item_count].iter().enumerate() {
-                            if !item.casts_shadow {
+                            if !item.casts_shadow
+                                || matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                            {
                                 continue;
                             }
-                            let target_pipe = select_3way_cull_pipeline(
-                                self.shadow_pipeline,
-                                self.shadow_double_sided_pipeline,
-                                self.shadow_cw_pipeline,
-                                item.material.double_sided,
-                                item_mirrored[i],
-                            );
+                            let is_mask =
+                                matches!(item.material.alpha_mode, AlphaMode3d::Mask { .. });
+                            let target_pipe = if is_mask {
+                                let cpipes = self
+                                    .cutout_shadows
+                                    .as_ref()
+                                    .expect("cutout shadow pipelines initialized");
+                                select_3way_cull_pipeline(
+                                    cpipes.csm_pipeline,
+                                    cpipes.csm_double_sided_pipeline,
+                                    cpipes.csm_cw_pipeline,
+                                    item.material.double_sided,
+                                    item_mirrored[i],
+                                )
+                            } else {
+                                select_3way_cull_pipeline(
+                                    self.shadow_pipeline,
+                                    self.shadow_double_sided_pipeline,
+                                    self.shadow_cw_pipeline,
+                                    item.material.double_sided,
+                                    item_mirrored[i],
+                                )
+                            };
                             if target_pipe != active_pipe {
                                 active_pipe = target_pipe;
                                 pass.set_pipeline(target_pipe)?;
+                                if !is_mask {
+                                    bound_cutout_mat_bg = None;
+                                }
+                            }
+                            if is_mask {
+                                let target_bg =
+                                    self.resolve_material_bind_group(item.material.textures);
+                                if bound_cutout_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_cutout_mat_bg = Some(target_bg);
+                                }
                             }
                             let mesh = self
                                 .meshes
@@ -12926,20 +13579,50 @@ impl Renderer3d {
                         }
                     }
                     for batch in &prepared_batches {
-                        if !batch.casts_shadow || batch.shadow_count == 0 {
+                        if !batch.casts_shadow
+                            || batch.shadow_count == 0
+                            || matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                        {
                             continue;
                         }
                         if let Some(slice) = batch.shadow_slice {
-                            let target_pipe = select_3way_cull_pipeline(
-                                self.shadow_pipeline,
-                                self.shadow_double_sided_pipeline,
-                                self.shadow_cw_pipeline,
-                                batch.material.double_sided,
-                                batch.mirrored,
-                            );
+                            let is_mask =
+                                matches!(batch.material.alpha_mode, AlphaMode3d::Mask { .. });
+                            let target_pipe = if is_mask {
+                                let cpipes = self
+                                    .cutout_shadows
+                                    .as_ref()
+                                    .expect("cutout shadow pipelines initialized");
+                                select_3way_cull_pipeline(
+                                    cpipes.csm_pipeline,
+                                    cpipes.csm_double_sided_pipeline,
+                                    cpipes.csm_cw_pipeline,
+                                    batch.material.double_sided,
+                                    batch.mirrored,
+                                )
+                            } else {
+                                select_3way_cull_pipeline(
+                                    self.shadow_pipeline,
+                                    self.shadow_double_sided_pipeline,
+                                    self.shadow_cw_pipeline,
+                                    batch.material.double_sided,
+                                    batch.mirrored,
+                                )
+                            };
                             if target_pipe != active_pipe {
                                 active_pipe = target_pipe;
                                 pass.set_pipeline(target_pipe)?;
+                                if !is_mask {
+                                    bound_cutout_mat_bg = None;
+                                }
+                            }
+                            if is_mask {
+                                let target_bg =
+                                    self.resolve_material_bind_group(batch.material.textures);
+                                if bound_cutout_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_cutout_mat_bg = Some(target_bg);
+                                }
                             }
                             let mesh = &self.meshes[batch.mesh_index];
                             pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -12966,7 +13649,21 @@ impl Renderer3d {
                                 continue;
                             }
                             let mat = dplan.mat_materials[m_idx];
-                            let target_pipe = if mat.double_sided {
+                            if matches!(mat.alpha_mode, AlphaMode3d::Blend) {
+                                continue;
+                            }
+                            let is_mask = matches!(mat.alpha_mode, AlphaMode3d::Mask { .. });
+                            let target_pipe = if is_mask {
+                                let cpipes = self
+                                    .cutout_shadows
+                                    .as_ref()
+                                    .expect("cutout shadow pipelines initialized");
+                                if mat.double_sided {
+                                    cpipes.csm_double_sided_pipeline
+                                } else {
+                                    cpipes.csm_pipeline
+                                }
+                            } else if mat.double_sided {
                                 self.shadow_double_sided_pipeline
                             } else {
                                 self.shadow_pipeline
@@ -12974,6 +13671,16 @@ impl Renderer3d {
                             if target_pipe != active_pipe {
                                 active_pipe = target_pipe;
                                 pass.set_pipeline(target_pipe)?;
+                                if !is_mask {
+                                    bound_cutout_mat_bg = None;
+                                }
+                            }
+                            if is_mask {
+                                let target_bg = self.resolve_material_bind_group(mat.textures);
+                                if bound_cutout_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_cutout_mat_bg = Some(target_bg);
+                                }
                             }
                             let mesh_idx = if bucket.lod == 0 {
                                 dplan.mat_lod0_mesh[m_idx]
@@ -13021,6 +13728,7 @@ impl Renderer3d {
             };
             enc.render_pass(gpu, None, &spot_shadow_desc, |pass| {
                 let mut active_pipe = self.spot_shadow_pipeline;
+                let mut bound_cutout_mat_bg: Option<BindGroupHandle> = None;
                 pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 for (slot_idx, &slot_bg) in self.spot_shadow_bgs[..active_slots].iter().enumerate()
@@ -13041,16 +13749,43 @@ impl Renderer3d {
                             {
                                 continue;
                             }
-                            let target_pipe = select_3way_cull_pipeline(
-                                self.spot_shadow_pipeline,
-                                self.spot_shadow_double_sided_pipeline,
-                                self.spot_shadow_cw_pipeline,
-                                item.material.double_sided,
-                                item_mirrored[i],
-                            );
+                            let is_mask =
+                                matches!(item.material.alpha_mode, AlphaMode3d::Mask { .. });
+                            let target_pipe = if is_mask {
+                                let cpipes = self
+                                    .cutout_shadows
+                                    .as_ref()
+                                    .expect("cutout shadow pipelines initialized");
+                                select_3way_cull_pipeline(
+                                    cpipes.spot_pipeline,
+                                    cpipes.spot_double_sided_pipeline,
+                                    cpipes.spot_cw_pipeline,
+                                    item.material.double_sided,
+                                    item_mirrored[i],
+                                )
+                            } else {
+                                select_3way_cull_pipeline(
+                                    self.spot_shadow_pipeline,
+                                    self.spot_shadow_double_sided_pipeline,
+                                    self.spot_shadow_cw_pipeline,
+                                    item.material.double_sided,
+                                    item_mirrored[i],
+                                )
+                            };
                             if target_pipe != active_pipe {
                                 active_pipe = target_pipe;
                                 pass.set_pipeline(target_pipe)?;
+                                if !is_mask {
+                                    bound_cutout_mat_bg = None;
+                                }
+                            }
+                            if is_mask {
+                                let target_bg =
+                                    self.resolve_material_bind_group(item.material.textures);
+                                if bound_cutout_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_cutout_mat_bg = Some(target_bg);
+                                }
                             }
                             let mesh = self
                                 .meshes
@@ -13088,16 +13823,43 @@ impl Renderer3d {
                             continue;
                         }
                         if let Some(slice) = batch.shadow_slice {
-                            let target_pipe = select_3way_cull_pipeline(
-                                self.spot_shadow_pipeline,
-                                self.spot_shadow_double_sided_pipeline,
-                                self.spot_shadow_cw_pipeline,
-                                batch.material.double_sided,
-                                batch.mirrored,
-                            );
+                            let is_mask =
+                                matches!(batch.material.alpha_mode, AlphaMode3d::Mask { .. });
+                            let target_pipe = if is_mask {
+                                let cpipes = self
+                                    .cutout_shadows
+                                    .as_ref()
+                                    .expect("cutout shadow pipelines initialized");
+                                select_3way_cull_pipeline(
+                                    cpipes.spot_pipeline,
+                                    cpipes.spot_double_sided_pipeline,
+                                    cpipes.spot_cw_pipeline,
+                                    batch.material.double_sided,
+                                    batch.mirrored,
+                                )
+                            } else {
+                                select_3way_cull_pipeline(
+                                    self.spot_shadow_pipeline,
+                                    self.spot_shadow_double_sided_pipeline,
+                                    self.spot_shadow_cw_pipeline,
+                                    batch.material.double_sided,
+                                    batch.mirrored,
+                                )
+                            };
                             if target_pipe != active_pipe {
                                 active_pipe = target_pipe;
                                 pass.set_pipeline(target_pipe)?;
+                                if !is_mask {
+                                    bound_cutout_mat_bg = None;
+                                }
+                            }
+                            if is_mask {
+                                let target_bg =
+                                    self.resolve_material_bind_group(batch.material.textures);
+                                if bound_cutout_mat_bg != Some(target_bg) {
+                                    pass.set_bind_group(2, target_bg)?;
+                                    bound_cutout_mat_bg = Some(target_bg);
+                                }
                             }
                             let mesh = &self.meshes[batch.mesh_index];
                             pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -13130,6 +13892,7 @@ impl Renderer3d {
             };
             enc.render_pass(gpu, None, &point_shadow_desc, |pass| {
                 let mut active_pipe = self.point_shadow_pipeline;
+                let mut bound_cutout_mat_bg: Option<BindGroupHandle> = None;
                 pass.set_pipeline(active_pipe)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 for slot_idx in 0..active_slots {
@@ -13151,16 +13914,43 @@ impl Renderer3d {
                                 {
                                     continue;
                                 }
-                                let target_pipe = select_3way_cull_pipeline(
-                                    self.point_shadow_pipeline,
-                                    self.point_shadow_double_sided_pipeline,
-                                    self.point_shadow_cw_pipeline,
-                                    item.material.double_sided,
-                                    item_mirrored[i],
-                                );
+                                let is_mask =
+                                    matches!(item.material.alpha_mode, AlphaMode3d::Mask { .. });
+                                let target_pipe = if is_mask {
+                                    let cpipes = self
+                                        .cutout_shadows
+                                        .as_ref()
+                                        .expect("cutout shadow pipelines initialized");
+                                    select_3way_cull_pipeline(
+                                        cpipes.point_pipeline,
+                                        cpipes.point_double_sided_pipeline,
+                                        cpipes.point_cw_pipeline,
+                                        item.material.double_sided,
+                                        item_mirrored[i],
+                                    )
+                                } else {
+                                    select_3way_cull_pipeline(
+                                        self.point_shadow_pipeline,
+                                        self.point_shadow_double_sided_pipeline,
+                                        self.point_shadow_cw_pipeline,
+                                        item.material.double_sided,
+                                        item_mirrored[i],
+                                    )
+                                };
                                 if target_pipe != active_pipe {
                                     active_pipe = target_pipe;
                                     pass.set_pipeline(target_pipe)?;
+                                    if !is_mask {
+                                        bound_cutout_mat_bg = None;
+                                    }
+                                }
+                                if is_mask {
+                                    let target_bg =
+                                        self.resolve_material_bind_group(item.material.textures);
+                                    if bound_cutout_mat_bg != Some(target_bg) {
+                                        pass.set_bind_group(2, target_bg)?;
+                                        bound_cutout_mat_bg = Some(target_bg);
+                                    }
                                 }
                                 let mesh = self
                                     .meshes
@@ -13198,16 +13988,43 @@ impl Renderer3d {
                                 continue;
                             }
                             if let Some(slice) = batch.shadow_slice {
-                                let target_pipe = select_3way_cull_pipeline(
-                                    self.point_shadow_pipeline,
-                                    self.point_shadow_double_sided_pipeline,
-                                    self.point_shadow_cw_pipeline,
-                                    batch.material.double_sided,
-                                    batch.mirrored,
-                                );
+                                let is_mask =
+                                    matches!(batch.material.alpha_mode, AlphaMode3d::Mask { .. });
+                                let target_pipe = if is_mask {
+                                    let cpipes = self
+                                        .cutout_shadows
+                                        .as_ref()
+                                        .expect("cutout shadow pipelines initialized");
+                                    select_3way_cull_pipeline(
+                                        cpipes.point_pipeline,
+                                        cpipes.point_double_sided_pipeline,
+                                        cpipes.point_cw_pipeline,
+                                        batch.material.double_sided,
+                                        batch.mirrored,
+                                    )
+                                } else {
+                                    select_3way_cull_pipeline(
+                                        self.point_shadow_pipeline,
+                                        self.point_shadow_double_sided_pipeline,
+                                        self.point_shadow_cw_pipeline,
+                                        batch.material.double_sided,
+                                        batch.mirrored,
+                                    )
+                                };
                                 if target_pipe != active_pipe {
                                     active_pipe = target_pipe;
                                     pass.set_pipeline(target_pipe)?;
+                                    if !is_mask {
+                                        bound_cutout_mat_bg = None;
+                                    }
+                                }
+                                if is_mask {
+                                    let target_bg =
+                                        self.resolve_material_bind_group(batch.material.textures);
+                                    if bound_cutout_mat_bg != Some(target_bg) {
+                                        pass.set_bind_group(2, target_bg)?;
+                                        bound_cutout_mat_bg = Some(target_bg);
+                                    }
                                 }
                                 let mesh = &self.meshes[batch.mesh_index];
                                 pass.set_vertex_buffer(0, mesh.vertex_buf)?;
@@ -15423,6 +16240,9 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.sky_bg)?;
         gpu.destroy_bind_group_layout(self.sky_bgl)?;
 
+        if let Some(c) = self.cutout_shadows.take() {
+            c.destroy(gpu)?;
+        }
         gpu.destroy_render_pipeline(self.point_shadow_cw_pipeline)?;
         gpu.destroy_render_pipeline(self.point_shadow_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.point_shadow_pipeline)?;
@@ -15660,6 +16480,42 @@ mod shader_contract_tests {
                 &[("joints", offset_of!(SkinPalette3d, joints))],
             )
             .unwrap();
+
+        let _shadow_cutout_val = validate_contract(&ShaderContract {
+            name: "shadow_cutout_bounded_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SHADOW_CUTOUT_BOUNDED_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_shadow_cutout"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_shadow_cutout"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("shadow_cutout_bounded_3d must validate for GLSL ES 3.00");
+
+        let _spot_cutout_val = validate_contract(&ShaderContract {
+            name: "spot_shadow_cutout_bounded_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SPOT_SHADOW_CUTOUT_BOUNDED_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_spot_shadow_cutout"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_spot_shadow_cutout"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("spot_shadow_cutout_bounded_3d must validate for GLSL ES 3.00");
+
+        let _point_cutout_val = validate_contract(&ShaderContract {
+            name: "point_shadow_cutout_bounded_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: POINT_SHADOW_CUTOUT_BOUNDED_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_point_shadow_cutout"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_point_shadow_cutout"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("point_shadow_cutout_bounded_3d must validate for GLSL ES 3.00");
 
         let sky_val = validate_contract(&ShaderContract {
             name: "sky_3d".to_owned(),

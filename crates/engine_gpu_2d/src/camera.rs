@@ -94,14 +94,30 @@ impl Camera2d {
     /// in `[0.0, 1.0)^2`.
     #[must_use]
     pub fn to_uniform_sub_texel_margin(&self) -> (Camera2dUniform, [f32; 2]) {
+        self.to_uniform_sub_texel_margin_with_density(1)
+    }
+
+    /// Packs the camera for a `(W * D + 2) × (H * D + 2)` sub-texel margin scene target at internal
+    /// `scene_density = D >= 1` (`1`-texel margin on all four sides around `W * D × H * D`),
+    /// snapping in scene-target texel units and returning `(Camera2dUniform, sub_texel_frac)` with
+    /// `sub_texel_frac` strictly in `[0.0, 1.0)^2` (`engine_render::SceneView` parity).
+    #[must_use]
+    pub fn to_uniform_sub_texel_margin_with_density(
+        &self,
+        scene_density: u32,
+    ) -> (Camera2dUniform, [f32; 2]) {
+        let d = scene_density.max(1);
         let w = self.viewport_px[0].max(1);
         let h = self.viewport_px[1].max(1);
+        let sw = w.saturating_mul(d);
+        let sh = h.saturating_mul(d);
         #[allow(clippy::cast_precision_loss)]
-        let (logical_w, logical_h, target_w, target_h) = (
+        let (d_f, logical_w, logical_h, target_w, target_h) = (
+            d as f32,
             w as f32,
             h as f32,
-            w.saturating_add(2) as f32,
-            h.saturating_add(2) as f32,
+            sw.saturating_add(2) as f32,
+            sh.saturating_add(2) as f32,
         );
         let cx = if self.center[0].is_finite() {
             self.center[0]
@@ -113,8 +129,8 @@ impl Camera2d {
         } else {
             0.0
         };
-        let raw_x = cx - logical_w * 0.5;
-        let raw_y = cy - logical_h * 0.5;
+        let raw_x = (cx - logical_w * 0.5) * d_f;
+        let raw_y = (cy - logical_h * 0.5) * d_f;
 
         let split_axis = |raw: f32| -> (f32, f32) {
             let mut origin = raw.floor();
@@ -137,10 +153,10 @@ impl Camera2d {
         (
             Camera2dUniform {
                 origin_inv_size: [
-                    origin[0] - 1.0,
-                    origin[1] - 1.0,
-                    1.0 / target_w,
-                    1.0 / target_h,
+                    (origin[0] - 1.0) / d_f,
+                    (origin[1] - 1.0) / d_f,
+                    d_f / target_w,
+                    d_f / target_h,
                 ],
             },
             sub_texel_frac,
@@ -731,5 +747,22 @@ mod tests {
         let (_u_neg, frac_neg) = tiny_neg.to_uniform_sub_texel_margin();
         assert!(frac_neg[0] >= 0.0 && frac_neg[0] < 1.0);
         assert!(frac_neg[1] >= 0.0 && frac_neg[1] < 1.0);
+
+        // Density 1 is bit-identical to `to_uniform_sub_texel_margin()`.
+        assert_eq!(cam.to_uniform_sub_texel_margin_with_density(1), (u, frac));
+        // Density 2 on 64x36 logical at center (32.25, 18.375) -> scene target 130x74,
+        // texel origin (0, 0) -> world margin origin (-0.5, -0.5), sub_texel_frac = (0.5, 0.75).
+        let cam_d2 = Camera2d {
+            center: [32.25, 18.375],
+            viewport_px: [64, 36],
+            snap_to_texels: true,
+        };
+        let (u_d2, frac_d2) = cam_d2.to_uniform_sub_texel_margin_with_density(2);
+        assert_eq!(u_d2.origin_inv_size[0], -0.5);
+        assert_eq!(u_d2.origin_inv_size[1], -0.5);
+        assert!((u_d2.origin_inv_size[2] - (2.0 / 130.0)).abs() < 1e-6);
+        assert!((u_d2.origin_inv_size[3] - (2.0 / 74.0)).abs() < 1e-6);
+        assert!((frac_d2[0] - 0.5).abs() < 1e-6);
+        assert!((frac_d2[1] - 0.75).abs() < 1e-6);
     }
 }

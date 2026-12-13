@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::{MeshData3d, Vertex3d};
 use crate::morph::{MAX_MORPH_TARGETS_3D, MorphMesh3d, MorphTarget3d};
-use crate::renderer3d::{AlphaMode3d, Material3d};
+use crate::renderer3d::{AlphaMode3d, Material3d, ShadingStyle3d};
 use crate::skinning::{
     AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,
     pack_joint_indices, pack_joint_weights,
@@ -502,6 +502,12 @@ impl GlbAsset3d {
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct GltfRoot {
     asset: GltfAssetMeta,
+    #[serde(
+        default,
+        rename = "extensionsUsed",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    extensions_used: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scene: Option<u32>,
     #[serde(default)]
@@ -552,9 +558,29 @@ struct GltfTexture {
     source: Option<u32>,
 }
 
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize)]
+struct GltfKhrTextureTransform {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offset: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scale: Option<[f32; 2]>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize)]
+struct GltfTextureInfoExtensions {
+    #[serde(
+        default,
+        rename = "KHR_texture_transform",
+        skip_serializing_if = "Option::is_none"
+    )]
+    khr_texture_transform: Option<GltfKhrTextureTransform>,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct GltfTextureInfo {
     index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extensions: Option<GltfTextureInfoExtensions>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -562,6 +588,21 @@ struct GltfNormalTextureInfo {
     index: u32,
     #[serde(default)]
     scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extensions: Option<GltfTextureInfoExtensions>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize)]
+struct GltfKhrMaterialsUnlit {}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize)]
+struct GltfMaterialExtensions {
+    #[serde(
+        default,
+        rename = "KHR_materials_unlit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    khr_materials_unlit: Option<GltfKhrMaterialsUnlit>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -628,6 +669,8 @@ struct GltfMaterial {
     alpha_cutoff: Option<f32>,
     #[serde(default, rename = "doubleSided")]
     double_sided: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extensions: Option<GltfMaterialExtensions>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -1764,6 +1807,74 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 if metallic_roughness_image.is_some() || occlusion_image.is_some() {
                     mat.use_orm_maps = true;
                 }
+                if gm
+                    .extensions
+                    .as_ref()
+                    .and_then(|ext| ext.khr_materials_unlit)
+                    .is_some()
+                {
+                    mat.style = ShadingStyle3d::Unlit;
+                }
+                let uv_xf = pbr
+                    .and_then(|p| p.base_color_texture.as_ref())
+                    .and_then(|t| t.extensions.as_ref())
+                    .and_then(|e| e.khr_texture_transform)
+                    .or_else(|| {
+                        gm.emissive_texture
+                            .as_ref()
+                            .and_then(|t| t.extensions.as_ref())
+                            .and_then(|e| e.khr_texture_transform)
+                    })
+                    .or_else(|| {
+                        gm.normal_texture
+                            .as_ref()
+                            .and_then(|t| t.extensions.as_ref())
+                            .and_then(|e| e.khr_texture_transform)
+                    })
+                    .or_else(|| {
+                        pbr.and_then(|p| p.metallic_roughness_texture.as_ref())
+                            .and_then(|t| t.extensions.as_ref())
+                            .and_then(|e| e.khr_texture_transform)
+                    })
+                    .or_else(|| {
+                        gm.occlusion_texture
+                            .as_ref()
+                            .and_then(|t| t.extensions.as_ref())
+                            .and_then(|e| e.khr_texture_transform)
+                    });
+                if let Some(xf) = uv_xf {
+                    let raw_off = xf.offset.unwrap_or([0.0, 0.0]);
+                    let clean_off = [
+                        if raw_off[0].is_finite() {
+                            raw_off[0]
+                        } else {
+                            0.0
+                        },
+                        if raw_off[1].is_finite() {
+                            raw_off[1]
+                        } else {
+                            0.0
+                        },
+                    ];
+                    let raw_sc = xf.scale.unwrap_or([1.0, 1.0]);
+                    let clean_sc = [
+                        if raw_sc[0].is_finite() {
+                            raw_sc[0]
+                        } else {
+                            1.0
+                        },
+                        if raw_sc[1].is_finite() {
+                            raw_sc[1]
+                        } else {
+                            1.0
+                        },
+                    ];
+                    mat.uv_offset = clean_off;
+                    if (clean_sc[0] - 1.0).abs() > 1e-6 || (clean_sc[1] - 1.0).abs() > 1e-6 {
+                        mat.uv_scale = clean_sc[0].abs().max(0.01);
+                        mat.uv_scale_xy = Some(clean_sc);
+                    }
+                }
                 let ds = gm.double_sided.unwrap_or(false);
                 mat.double_sided = ds;
                 (
@@ -2529,6 +2640,20 @@ fn encode_glb_internal(
         tex_idx
     };
 
+    let (eff_uv_scale, eff_uv_offset) = material.resolved_uv_scale_offset();
+    let has_uv_xf = (eff_uv_scale[0] - 1.0).abs() > 1e-6
+        || (eff_uv_scale[1] - 1.0).abs() > 1e-6
+        || eff_uv_offset[0].abs() > 1e-6
+        || eff_uv_offset[1].abs() > 1e-6;
+    let tex_info_ext = has_uv_xf.then(|| GltfTextureInfoExtensions {
+        khr_texture_transform: Some(GltfKhrTextureTransform {
+            offset: (eff_uv_offset[0].abs() > 1e-6 || eff_uv_offset[1].abs() > 1e-6)
+                .then_some(eff_uv_offset),
+            scale: ((eff_uv_scale[0] - 1.0).abs() > 1e-6 || (eff_uv_scale[1] - 1.0).abs() > 1e-6)
+                .then_some(eff_uv_scale),
+        }),
+    });
+
     if let Some(tex_set) = pbr_textures
         && let (Some(alb_png), Some(nrm_png), Some(orm_png)) = (
             try_encode_rgba8_to_png(tex_set.width, tex_set.height, &tex_set.albedo_rgba8),
@@ -2539,13 +2664,23 @@ fn encode_glb_internal(
         let alb_tex = push_png_bytes(format!("{name}_albedo"), &alb_png);
         let nrm_tex = push_png_bytes(format!("{name}_normal"), &nrm_png);
         let orm_tex = push_png_bytes(format!("{name}_orm"), &orm_png);
-        base_color_texture = Some(GltfTextureInfo { index: alb_tex });
+        base_color_texture = Some(GltfTextureInfo {
+            index: alb_tex,
+            extensions: tex_info_ext,
+        });
         normal_texture = Some(GltfNormalTextureInfo {
             index: nrm_tex,
             scale: Some(material.normal_strength.max(0.0)),
+            extensions: tex_info_ext,
         });
-        metallic_roughness_texture = Some(GltfTextureInfo { index: orm_tex });
-        occlusion_texture = Some(GltfTextureInfo { index: orm_tex });
+        metallic_roughness_texture = Some(GltfTextureInfo {
+            index: orm_tex,
+            extensions: tex_info_ext,
+        });
+        occlusion_texture = Some(GltfTextureInfo {
+            index: orm_tex,
+            extensions: tex_info_ext,
+        });
     }
 
     if let Some(em_img) = emissive_image
@@ -2557,7 +2692,10 @@ fn encode_glb_internal(
             em_img.name.clone()
         };
         let em_tex = push_png_bytes(em_label, &em_png);
-        emissive_texture = Some(GltfTextureInfo { index: em_tex });
+        emissive_texture = Some(GltfTextureInfo {
+            index: em_tex,
+            extensions: tex_info_ext,
+        });
     }
 
     while !bin.len().is_multiple_of(4) {
@@ -2662,10 +2800,25 @@ fn encode_glb_internal(
         })
     };
 
+    let is_unlit = matches!(material.style, ShadingStyle3d::Unlit);
+    let any_tex_emitted = base_color_texture.is_some()
+        || normal_texture.is_some()
+        || metallic_roughness_texture.is_some()
+        || occlusion_texture.is_some()
+        || emissive_texture.is_some();
+    let mut extensions_used = Vec::new();
+    if is_unlit {
+        extensions_used.push("KHR_materials_unlit".to_owned());
+    }
+    if has_uv_xf && any_tex_emitted {
+        extensions_used.push("KHR_texture_transform".to_owned());
+    }
+
     let root = GltfRoot {
         asset: GltfAssetMeta {
             version: "2.0".to_owned(),
         },
+        extensions_used,
         scene: Some(0),
         scenes: vec![GltfScene {
             name: Some(format!("{name}_scene")),
@@ -2706,6 +2859,9 @@ fn encode_glb_internal(
                 _ => None,
             },
             double_sided: material.double_sided.then_some(true),
+            extensions: is_unlit.then_some(GltfMaterialExtensions {
+                khr_materials_unlit: Some(GltfKhrMaterialsUnlit {}),
+            }),
         }],
         meshes: vec![GltfMesh {
             name: Some(name.to_owned()),
@@ -2917,6 +3073,11 @@ pub fn encode_glb_scene(
                 _ => None,
             },
             double_sided: mat.double_sided.then_some(true),
+            extensions: matches!(mat.style, ShadingStyle3d::Unlit).then_some(
+                GltfMaterialExtensions {
+                    khr_materials_unlit: Some(GltfKhrMaterialsUnlit {}),
+                },
+            ),
         });
         meshes.push(GltfMesh {
             name: Some(entry.name.to_owned()),
@@ -2962,9 +3123,15 @@ pub fn encode_glb_scene(
         bin.push(0);
     }
 
+    let has_any_unlit = materials.iter().any(|m| m.extensions.is_some());
     let root = GltfRoot {
         asset: GltfAssetMeta {
             version: "2.0".to_owned(),
+        },
+        extensions_used: if has_any_unlit {
+            vec!["KHR_materials_unlit".to_owned()]
+        } else {
+            Vec::new()
         },
         scene: Some(0),
         scenes: vec![GltfScene {
@@ -3397,5 +3564,29 @@ mod tests {
             !instances[2].is_mirrored_winding,
             "two negative axes restore positive determinant (+3.0)"
         );
+    }
+
+    #[test]
+    fn glb_khr_materials_unlit_and_khr_texture_transform_round_trip_cleanly() {
+        let box_mesh = crate::geometry::generate_box([0.5, 0.5, 0.5]);
+        let tex_set = PbrTextureSet {
+            width: 2,
+            height: 2,
+            albedo_rgba8: [255, 255, 255, 255].repeat(4),
+            normal_rgba8: [128, 128, 255, 255].repeat(4),
+            orm_rgba8: [255, 128, 0, 255].repeat(4),
+        };
+        let mat = Material3d::unlit([0.2, 0.9, 0.6])
+            .with_emissive([1.5, 0.25, 0.0])
+            .with_uv_transform([2.0, -1.0], [0.25, 1.0]);
+        let glb =
+            encode_glb_with_textures("unlit_uv_xf", &box_mesh, &mat, Some(&tex_set), None, None);
+        let parsed = parse_glb(&glb).expect("unlit + KHR_texture_transform GLB must parse");
+        assert_eq!(parsed.primitives.len(), 1);
+        let pmat = parsed.primitives[0].material;
+        assert_eq!(pmat.style, ShadingStyle3d::Unlit);
+        assert_eq!(pmat.uv_scale_xy, Some([2.0, -1.0]));
+        assert_eq!(pmat.uv_offset, [0.25, 1.0]);
+        assert_eq!(pmat.resolved_uv_scale_offset(), ([2.0, -1.0], [0.25, 1.0]));
     }
 }

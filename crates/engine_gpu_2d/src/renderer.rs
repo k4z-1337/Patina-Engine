@@ -478,6 +478,21 @@ impl Sprite2d {
         ]
     }
 
+    /// Returns `true` when `size_px > 0.0` and `pos_px`, `size_px`, `rotation_rad`, and `pivot_uv`
+    /// are all finite (matching the CPU rasterizer validity contract).
+    #[must_use]
+    pub fn has_valid_draw_transform(&self) -> bool {
+        self.size_px[0].is_finite()
+            && self.size_px[1].is_finite()
+            && self.size_px[0] > 0.0
+            && self.size_px[1] > 0.0
+            && self.pos_px[0].is_finite()
+            && self.pos_px[1].is_finite()
+            && self.rotation_rad.is_finite()
+            && self.pivot_uv[0].is_finite()
+            && self.pivot_uv[1].is_finite()
+    }
+
     /// Effective `pos_size.xy` uploaded to `SpriteInstanceGpu` so the center-pivot WGSL shader
     /// rotates around `pos_px + effective_pivot_uv() * size_px` with 0-ULP drift on default sprites.
     #[must_use]
@@ -1027,6 +1042,21 @@ impl IndexedSprite2d {
             if self.flip_x { 1.0 - u } else { u },
             if self.flip_y { 1.0 - v } else { v },
         ]
+    }
+
+    /// Returns `true` when `size_px > 0.0` and `pos_px`, `size_px`, `rotation_rad`, and `pivot_uv`
+    /// are all finite (matching the CPU rasterizer validity contract).
+    #[must_use]
+    pub fn has_valid_draw_transform(&self) -> bool {
+        self.size_px[0].is_finite()
+            && self.size_px[1].is_finite()
+            && self.size_px[0] > 0.0
+            && self.size_px[1] > 0.0
+            && self.pos_px[0].is_finite()
+            && self.pos_px[1].is_finite()
+            && self.rotation_rad.is_finite()
+            && self.pivot_uv[0].is_finite()
+            && self.pivot_uv[1].is_finite()
     }
 
     /// Effective `pos_size.xy` uploaded to `SpriteInstanceGpu` for arbitrary pivot rotation.
@@ -4399,7 +4429,7 @@ impl IndexedSpriteGpuResources {
                 usage: BufferUsage::VERTEX,
             },
         )?;
-        let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+        let bgl = match gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "renderer2d_indexed_bgl".to_owned(),
             entries: vec![
                 BindGroupLayoutEntry {
@@ -4421,11 +4451,24 @@ impl IndexedSpriteGpuResources {
                     array_count: None,
                 },
             ],
-        })?;
-        let shader = gpu.create_shader(&ShaderDesc {
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = ring.destroy(gpu);
+                return Err(e);
+            }
+        };
+        let shader = match gpu.create_shader(&ShaderDesc {
             label: "renderer2d_indexed_sprites_wgsl".to_owned(),
             wgsl: INDEXED_SPRITE_2D_WGSL.to_owned(),
-        })?;
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = gpu.destroy_bind_group_layout(bgl);
+                let _ = ring.destroy(gpu);
+                return Err(e);
+            }
+        };
         let layout = sprite_instance_layout();
         let make = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
             gpu.create_render_pipeline(&RenderPipelineDesc {
@@ -4445,11 +4488,37 @@ impl IndexedSpriteGpuResources {
                 sample_count: 1,
             })
         };
-        let pipes = [
-            make(gpu, "renderer2d_indexed_opaque", BlendMode::Opaque)?,
-            make(gpu, "renderer2d_indexed_alpha", BlendMode::AlphaBlend)?,
-            make(gpu, "renderer2d_indexed_additive", BlendMode::Additive)?,
-        ];
+        let p0 = match make(gpu, "renderer2d_indexed_opaque", BlendMode::Opaque) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = gpu.destroy_shader(shader);
+                let _ = gpu.destroy_bind_group_layout(bgl);
+                let _ = ring.destroy(gpu);
+                return Err(e);
+            }
+        };
+        let p1 = match make(gpu, "renderer2d_indexed_alpha", BlendMode::AlphaBlend) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = gpu.destroy_render_pipeline(p0);
+                let _ = gpu.destroy_shader(shader);
+                let _ = gpu.destroy_bind_group_layout(bgl);
+                let _ = ring.destroy(gpu);
+                return Err(e);
+            }
+        };
+        let p2 = match make(gpu, "renderer2d_indexed_additive", BlendMode::Additive) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = gpu.destroy_render_pipeline(p1);
+                let _ = gpu.destroy_render_pipeline(p0);
+                let _ = gpu.destroy_shader(shader);
+                let _ = gpu.destroy_bind_group_layout(bgl);
+                let _ = ring.destroy(gpu);
+                return Err(e);
+            }
+        };
+        let pipes = [p0, p1, p2];
         Ok(Self {
             ring,
             bgl,
@@ -4600,19 +4669,31 @@ impl IndexedSpriteGpuResources {
                 sample_count: 1,
             })
         };
-        let triple = [
-            make(gpu, "renderer2d_indexed_stencil_opaque", BlendMode::Opaque)?,
-            make(
-                gpu,
-                "renderer2d_indexed_stencil_alpha",
-                BlendMode::AlphaBlend,
-            )?,
-            make(
-                gpu,
-                "renderer2d_indexed_stencil_additive",
-                BlendMode::Additive,
-            )?,
-        ];
+        let p0 = make(gpu, "renderer2d_indexed_stencil_opaque", BlendMode::Opaque)?;
+        let p1 = match make(
+            gpu,
+            "renderer2d_indexed_stencil_alpha",
+            BlendMode::AlphaBlend,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = gpu.destroy_render_pipeline(p0);
+                return Err(e);
+            }
+        };
+        let p2 = match make(
+            gpu,
+            "renderer2d_indexed_stencil_additive",
+            BlendMode::Additive,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = gpu.destroy_render_pipeline(p1);
+                let _ = gpu.destroy_render_pipeline(p0);
+                return Err(e);
+            }
+        };
+        let triple = [p0, p1, p2];
         self.stencil_passthrough_pipes = Some(triple);
         Ok(triple)
     }
@@ -6325,7 +6406,35 @@ impl Renderer2d {
         lighting_settings: Option<&Lighting2dSettings>,
         post_fx: Option<&PostFx2dSettings>,
     ) -> Result<(TextureHandle, [f32; 2], FrameStats2d), GpuError> {
-        let (cam_ubo, sub_texel_frac) = camera.to_uniform_sub_texel_margin();
+        self.render_sub_texel_margin_with_density(
+            gpu,
+            camera,
+            1,
+            masks,
+            sprites,
+            indexed_sprites,
+            lighting_settings,
+            post_fx,
+        )
+    }
+
+    /// Renders a 2D scene into this renderer's `(W * D + 2) × (H * D + 2)` sub-texel margin target
+    /// at internal `scene_density = D >= 1` using [`Camera2d::to_uniform_sub_texel_margin_with_density`],
+    /// returning `(scene_margin_tex, sub_texel_frac, stats)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sub_texel_margin_with_density(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        scene_density: u32,
+        masks: &[SpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, [f32; 2], FrameStats2d), GpuError> {
+        let (cam_ubo, sub_texel_frac) =
+            camera.to_uniform_sub_texel_margin_with_density(scene_density);
         let (tex, stats) = self.render_internal_ex(
             gpu,
             cam_ubo,
@@ -6608,12 +6717,7 @@ impl Renderer2d {
         let mut active_channel_bits: u8 = 0;
         let mut raw_masks: Vec<QueuedMask2d<'_>> = Vec::new();
         for (m_seq, m) in masks.iter().enumerate() {
-            if !m.mask.enabled
-                || !m.sprite.size_px[0].is_finite()
-                || !m.sprite.size_px[1].is_finite()
-                || m.sprite.size_px[0] <= 0.0
-                || m.sprite.size_px[1] <= 0.0
-            {
+            if !m.mask.enabled || !m.sprite.has_valid_draw_transform() {
                 continue;
             }
             let Some(scissor) = clamp_scissor(m.sprite.clip_rect_px) else {
@@ -6700,12 +6804,7 @@ impl Renderer2d {
         }
         let mut raw_indexed_masks: Vec<QueuedIndexedMask2d<'_>> = Vec::new();
         for (im_seq, im) in indexed_masks.iter().enumerate() {
-            if !im.mask.enabled
-                || !im.sprite.size_px[0].is_finite()
-                || !im.sprite.size_px[1].is_finite()
-                || im.sprite.size_px[0] <= 0.0
-                || im.sprite.size_px[1] <= 0.0
-            {
+            if !im.mask.enabled || !im.sprite.has_valid_draw_transform() {
                 continue;
             }
             let Some(scissor) = clamp_scissor(im.sprite.clip_rect_px) else {
@@ -6977,6 +7076,9 @@ impl Renderer2d {
         for (item_sort_key, _, item) in &keyed {
             match item {
                 DrawItem::IndexedSprite(isprite) => {
+                    if !isprite.has_valid_draw_transform() {
+                        continue;
+                    }
                     let Some(scissor) = clamp_scissor(isprite.clip_rect_px) else {
                         continue;
                     };
@@ -7106,6 +7208,9 @@ impl Renderer2d {
                     }
                 }
                 DrawItem::Sprite(sprite) => {
+                    if !sprite.has_valid_draw_transform() {
+                        continue;
+                    }
                     let Some(scissor) = clamp_scissor(sprite.clip_rect_px) else {
                         continue;
                     };
@@ -8807,7 +8912,7 @@ pub fn rasterize_masked_sprites_2d<'a>(
             clippy::cast_sign_loss
         )]
         let ty = ((v * (tex_h as f32)).floor().max(0.0) as u32).min(tex_h - 1);
-        let ti = usize::try_from((ty * tex_w + tx) * 4).ok()?;
+        let ti = usize::try_from((u64::from(ty) * u64::from(tex_w) + u64::from(tx)) * 4).ok()?;
         Some([
             tex_bytes[ti],
             tex_bytes[ti + 1],
@@ -8819,10 +8924,7 @@ pub fn rasterize_masked_sprites_2d<'a>(
     let mut active_channel_bits: u8 = 0;
     for m in masks {
         if m.mask.enabled
-            && m.sprite.size_px[0].is_finite()
-            && m.sprite.size_px[1].is_finite()
-            && m.sprite.size_px[0] > 0.0
-            && m.sprite.size_px[1] > 0.0
+            && m.sprite.has_valid_draw_transform()
             && clamp_scissor(m.sprite.clip_rect_px).is_some()
         {
             active_channel_bits |= 1u8 << m.mask.clamped_channel();
@@ -8850,7 +8952,8 @@ pub fn rasterize_masked_sprites_2d<'a>(
                     let world_x = ox + (((px as f32) + 0.5) / wf) / inv_w;
                     if let Some(texel) = sample_sprite_texel(&m.sprite, world_x, world_y)
                         && (f32::from(texel[3]) / 255.0) > cutoff
-                        && let Ok(idx) = usize::try_from(py * width + px)
+                        && let Ok(idx) =
+                            usize::try_from(u64::from(py) * u64::from(width) + u64::from(px))
                     {
                         st[idx] |= bit;
                     }
@@ -8917,7 +9020,8 @@ pub fn rasterize_masked_sprites_2d<'a>(
             #[allow(clippy::cast_precision_loss)]
             let world_y = oy + (((py as f32) + 0.5) / hf) / inv_h;
             for px in sx..sx.saturating_add(sw) {
-                let Ok(pidx) = usize::try_from(py * width + px) else {
+                let Ok(pidx) = usize::try_from(u64::from(py) * u64::from(width) + u64::from(px))
+                else {
                     continue;
                 };
                 let st_bits = stencil_opt.as_ref().map_or(0u8, |st| st[pidx]);
@@ -9085,7 +9189,7 @@ pub fn rasterize_indexed_sprites_2d<'a>(
                 clippy::cast_sign_loss
             )]
             let ty = ((v * (img.height as f32)).floor().max(0.0) as u32).min(img.height - 1);
-            let ti = usize::try_from(ty * img.width + tx).ok()?;
+            let ti = usize::try_from(u64::from(ty) * u64::from(img.width) + u64::from(tx)).ok()?;
             let slot = img.indices[ti];
             strip.lookup(u32::from(sp.palette_row), slot)
         };
@@ -9093,10 +9197,7 @@ pub fn rasterize_indexed_sprites_2d<'a>(
     let mut active_channel_bits: u8 = 0;
     for im in indexed_masks {
         if im.mask.enabled
-            && im.sprite.size_px[0].is_finite()
-            && im.sprite.size_px[1].is_finite()
-            && im.sprite.size_px[0] > 0.0
-            && im.sprite.size_px[1] > 0.0
+            && im.sprite.has_valid_draw_transform()
             && clamp_scissor(im.sprite.clip_rect_px).is_some()
             && index_lookup(im.sprite.index_texture).is_some()
             && palette_lookup(im.sprite.palette).is_some()
@@ -9126,7 +9227,8 @@ pub fn rasterize_indexed_sprites_2d<'a>(
                     let world_x = ox + (((px as f32) + 0.5) / wf) / inv_w;
                     if let Some(texel) = sample_indexed_texel(&im.sprite, world_x, world_y)
                         && (f32::from(texel[3]) / 255.0) > cutoff
-                        && let Ok(idx) = usize::try_from(py * width + px)
+                        && let Ok(idx) =
+                            usize::try_from(u64::from(py) * u64::from(width) + u64::from(px))
                     {
                         st[idx] |= bit;
                     }
@@ -9237,7 +9339,8 @@ pub fn rasterize_indexed_sprites_2d<'a>(
             #[allow(clippy::cast_precision_loss)]
             let world_y = oy + (((py as f32) + 0.5) / hf) / inv_h;
             for px in sx..sx.saturating_add(sw) {
-                let Ok(pidx) = usize::try_from(py * width + px) else {
+                let Ok(pidx) = usize::try_from(u64::from(py) * u64::from(width) + u64::from(px))
+                else {
                     continue;
                 };
                 let st_bits = stencil_opt.as_ref().map_or(0u8, |st| st[pidx]);

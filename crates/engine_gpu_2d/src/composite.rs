@@ -412,21 +412,22 @@ pub fn composite_source_texel_2d(
     shift: [i32; 2],
     pixel: [i32; 2],
 ) -> Option<[i32; 2]> {
-    let dx = pixel[0] - layout.dst_origin_px[0];
-    let dy = pixel[1] - layout.dst_origin_px[1];
-    let dw = i32::try_from(layout.dst_size_px[0]).unwrap_or(i32::MAX);
-    let dh = i32::try_from(layout.dst_size_px[1]).unwrap_or(i32::MAX);
+    let dx = i64::from(pixel[0]) - i64::from(layout.dst_origin_px[0]);
+    let dy = i64::from(pixel[1]) - i64::from(layout.dst_origin_px[1]);
+    let dw = i64::from(layout.dst_size_px[0]);
+    let dh = i64::from(layout.dst_size_px[1]);
     if dx < 0 || dy < 0 || dx >= dw || dy >= dh {
         return None;
     }
-    let scale =
-        i32::try_from(layout.texel_upscale().unwrap_or(layout.scale.max(1)).max(1)).unwrap_or(1);
+    let scale = i64::from(layout.texel_upscale().unwrap_or(layout.scale.max(1)).max(1));
     let [tw, th] = layout.scene_target_size_px();
-    let max_x = i32::try_from(tw.saturating_sub(1)).unwrap_or(0);
-    let max_y = i32::try_from(th.saturating_sub(1)).unwrap_or(0);
+    let max_x = i64::from(tw.saturating_sub(1));
+    let max_y = i64::from(th.saturating_sub(1));
+    let tx = ((dx + i64::from(shift[0])) / scale + 1).clamp(0, max_x);
+    let ty = ((dy + i64::from(shift[1])) / scale + 1).clamp(0, max_y);
     Some([
-        ((dx + shift[0]) / scale + 1).clamp(0, max_x),
-        ((dy + shift[1]) / scale + 1).clamp(0, max_y),
+        i32::try_from(tx).unwrap_or(i32::MAX),
+        i32::try_from(ty).unwrap_or(i32::MAX),
     ])
 }
 
@@ -455,19 +456,21 @@ fn composite_sharp_bilinear_for_logical_2d(
     sub_texel_frac: [f32; 2],
     pixel: [i32; 2],
 ) -> Option<([i32; 2], [i32; 2], [f32; 2])> {
-    let dx = pixel[0] - dst_origin_px[0];
-    let dy = pixel[1] - dst_origin_px[1];
-    let dw = i32::try_from(dst_size_px[0]).unwrap_or(i32::MAX);
-    let dh = i32::try_from(dst_size_px[1]).unwrap_or(i32::MAX);
+    let dx = i64::from(pixel[0]) - i64::from(dst_origin_px[0]);
+    let dy = i64::from(pixel[1]) - i64::from(dst_origin_px[1]);
+    let dw = i64::from(dst_size_px[0]);
+    let dh = i64::from(dst_size_px[1]);
     if dx < 0 || dy < 0 || dx >= dw || dy >= dh {
         return None;
     }
-    let lw = i32::try_from(logical_size_px[0].max(1)).unwrap_or(1);
-    let lh = i32::try_from(logical_size_px[1].max(1)).unwrap_or(1);
+    let lw_u32 = logical_size_px[0].max(1);
+    let lh_u32 = logical_size_px[1].max(1);
+    let lw = i64::from(lw_u32);
+    let lh = i64::from(lh_u32);
     #[allow(clippy::cast_precision_loss)]
-    let raw_sx = ((dw as f32) / (lw as f32)).max(0.0001);
+    let raw_sx = ((dw as f32) / (lw_u32 as f32)).max(0.0001);
     #[allow(clippy::cast_precision_loss)]
-    let raw_sy = ((dh as f32) / (lh as f32)).max(0.0001);
+    let raw_sy = ((dh as f32) / (lh_u32 as f32)).max(0.0001);
     let sharp_x = raw_sx.max(1.0);
     let sharp_y = raw_sy.max(1.0);
     let fx = if sub_texel_frac[0].is_finite() {
@@ -491,13 +494,19 @@ fn composite_sharp_bilinear_for_logical_2d(
     let frac_x = ((cx - bx_f - 0.5) * sharp_x + 0.5).clamp(0.0, 1.0);
     let frac_y = ((cy - by_f - 0.5) * sharp_y + 0.5).clamp(0.0, 1.0);
     #[allow(clippy::cast_possible_truncation)]
-    let bx = f64::from(bx_f).clamp(-1.0e8, 1.0e8) as i32;
+    let bx = f64::from(bx_f).clamp(-1.0e12, 1.0e12) as i64;
     #[allow(clippy::cast_possible_truncation)]
-    let by = f64::from(by_f).clamp(-1.0e8, 1.0e8) as i32;
-    let max_tx = if fx > 0.0 { lw + 1 } else { lw };
-    let max_ty = if fy > 0.0 { lh + 1 } else { lh };
-    let t0 = [(bx + 1).clamp(1, max_tx), (by + 1).clamp(1, max_ty)];
-    let t1 = [(bx + 2).clamp(1, max_tx), (by + 2).clamp(1, max_ty)];
+    let by = f64::from(by_f).clamp(-1.0e12, 1.0e12) as i64;
+    let max_tx = (if fx > 0.0 { lw + 1 } else { lw }).min(i64::from(i32::MAX));
+    let max_ty = (if fy > 0.0 { lh + 1 } else { lh }).min(i64::from(i32::MAX));
+    let t0 = [
+        i32::try_from((bx + 1).clamp(1, max_tx)).unwrap_or(i32::MAX),
+        i32::try_from((by + 1).clamp(1, max_ty)).unwrap_or(i32::MAX),
+    ];
+    let t1 = [
+        i32::try_from((bx + 2).clamp(1, max_tx)).unwrap_or(i32::MAX),
+        i32::try_from((by + 2).clamp(1, max_ty)).unwrap_or(i32::MAX),
+    ];
     Some((t0, t1, [frac_x, frac_y]))
 }
 
@@ -552,8 +561,9 @@ impl CompositeUniform2d {
                 0.0
             },
         ];
-        let texel_scale_u32 = layout.texel_upscale().unwrap_or(0);
-        let shift = sub_pixel_shift_2d(clean_frac, texel_scale_u32.max(layout.scale.max(1)));
+        let texel_scale_opt = layout.texel_upscale();
+        let texel_scale_u32 = texel_scale_opt.unwrap_or(0);
+        let shift = texel_scale_opt.map_or([0, 0], |ts| sub_pixel_shift_2d(clean_frac, ts));
         Self {
             surface_size,
             sub_texel_frac: clean_frac,
@@ -1006,16 +1016,17 @@ pub fn composite_upscale_cpu_2d(
 
     let logical_w = scene_w.saturating_sub(2).max(1);
     let logical_h = scene_h.saturating_sub(2).max(1);
-    let texel_scale_u32 = layout.texel_upscale().unwrap_or(0);
-    let scale_i32 = i32::try_from(texel_scale_u32).unwrap_or(0);
-    let dst_w_i32 = i32::try_from(layout.dst_size_px[0]).unwrap_or(i32::MAX);
-    let dst_h_i32 = i32::try_from(layout.dst_size_px[1]).unwrap_or(i32::MAX);
-    let log_w_i32 = i32::try_from(logical_w).unwrap_or(1);
-    let log_h_i32 = i32::try_from(logical_h).unwrap_or(1);
-    let is_integer = scale_i32 > 0
-        && dst_w_i32 == log_w_i32.saturating_mul(scale_i32)
-        && dst_h_i32 == log_h_i32.saturating_mul(scale_i32);
-    let shift = sub_pixel_shift_2d(sub_texel_frac, texel_scale_u32.max(layout.scale.max(1)));
+    let texel_scale_opt = layout.texel_upscale();
+    let texel_scale_u32 = texel_scale_opt.unwrap_or(0);
+    let scale_i64 = i64::from(texel_scale_u32);
+    let dst_w_i64 = i64::from(layout.dst_size_px[0]);
+    let dst_h_i64 = i64::from(layout.dst_size_px[1]);
+    let log_w_i64 = i64::from(logical_w);
+    let log_h_i64 = i64::from(logical_h);
+    let is_integer = scale_i64 > 0
+        && dst_w_i64 == log_w_i64.saturating_mul(scale_i64)
+        && dst_h_i64 == log_h_i64.saturating_mul(scale_i64);
+    let shift = texel_scale_opt.map_or([0, 0], |ts| sub_pixel_shift_2d(sub_texel_frac, ts));
     let max_tx = i32::try_from(scene_w - 1).unwrap_or(0);
     let max_ty = i32::try_from(scene_h - 1).unwrap_or(0);
 
@@ -1036,15 +1047,21 @@ pub fn composite_upscale_cpu_2d(
         let py_usize = usize::try_from(py).unwrap_or(0);
         for px in sx..x_end {
             let px_i32 = i32::try_from(px).unwrap_or(0);
-            let dx = px_i32 - layout.dst_origin_px[0];
-            let dy = py_i32 - layout.dst_origin_px[1];
-            if dx < 0 || dy < 0 || dx >= dst_w_i32 || dy >= dst_h_i32 {
+            let dx = i64::from(px) - i64::from(layout.dst_origin_px[0]);
+            let dy = i64::from(py) - i64::from(layout.dst_origin_px[1]);
+            if dx < 0 || dy < 0 || dx >= dst_w_i64 || dy >= dst_h_i64 {
                 continue;
             }
             let out_idx = (py_usize * out_w_usize + usize::try_from(px).unwrap_or(0)) * 4;
             if is_integer {
-                let tx = ((dx + shift[0]) / scale_i32 + 1).clamp(0, max_tx);
-                let ty = ((dy + shift[1]) / scale_i32 + 1).clamp(0, max_ty);
+                let tx = i32::try_from(
+                    ((dx + i64::from(shift[0])) / scale_i64 + 1).clamp(0, i64::from(max_tx)),
+                )
+                .unwrap_or(0);
+                let ty = i32::try_from(
+                    ((dy + i64::from(shift[1])) / scale_i64 + 1).clamp(0, i64::from(max_ty)),
+                )
+                .unwrap_or(0);
                 let [r, g, b] = fetch_rgb(tx, ty);
                 out_rgba8[out_idx..out_idx + 4].copy_from_slice(&[r, g, b, 255]);
             } else if let Some((t0, t1, f_sharp)) = composite_sharp_bilinear_for_logical_2d(
@@ -1142,5 +1159,84 @@ mod tests {
         assert_eq!(frac_layout.texel_upscale(), None);
         assert_eq!(frac_layout.dst_size_px, [480, 270]);
         assert_eq!(frac_layout.dst_origin_px, [0, 15]);
+    }
+
+    #[test]
+    fn composite_uniform_and_cpu_upscaler_respect_scene_density_shift() {
+        // 64x36 logical @ scene_density = 2 -> 128x72 interior SceneTarget (130x74 with margin),
+        // upscaled to 256x144 physical (`scale = 4`, `texel_upscale = Some(2)`).
+        // With `sub_texel_frac = [0.5, 0.75]`, shift MUST be `round([0.5, 0.75] * 2) = [1, 2]`
+        // (matching `composite_source_texel_2d`), NEVER `round([0.5, 0.75] * 4) = [2, 3]`!
+        let cfg = ViewportConfig2d {
+            internal_size_px: [64, 36],
+            scene_density: 2,
+            ..ViewportConfig2d::default()
+        };
+        let layout = ViewportLayout2d::compute(&cfg, [256, 144]);
+        assert_eq!(layout.scale, 4);
+        assert_eq!(layout.texel_upscale(), Some(2));
+
+        let frac = [0.5, 0.75];
+        let u = CompositeUniform2d::from_layout(&layout, frac, false);
+        assert_eq!(u.scale, 2);
+        assert_eq!(
+            u.shift,
+            [1, 2],
+            "CompositeUniform2d::from_layout must scale shift by texel_upscale (2), not layout.scale (4)"
+        );
+
+        let [tw, th] = layout.scene_target_size_px();
+        assert_eq!([tw, th], [130, 74]);
+        let mut scene = vec![0u8; (tw * th * 4) as usize];
+        // Paint margin+interior row `ty = 2` bright green and `ty = 3` bright red.
+        for x in 0..tw {
+            let i2 = ((2 * tw + x) * 4) as usize;
+            scene[i2..i2 + 4].copy_from_slice(&[20, 220, 60, 255]);
+            let i3 = ((3 * tw + x) * 4) as usize;
+            scene[i3..i3 + 4].copy_from_slice(&[230, 30, 40, 255]);
+        }
+        let mut out = vec![0u8; 256 * 144 * 4];
+        composite_upscale_cpu_2d(&scene, [tw, th], &layout, frac, &mut out);
+        // At physical `dy = 1`: `(dy + shift.y) / texel_upscale + 1 = (1 + 2) / 2 + 1 = 2` (green),
+        // whereas buggy `shift.y = 3` sampled `(1 + 3) / 2 + 1 = 3` (red)!
+        let src_tx = composite_source_texel_2d(&layout, u.shift, [0, 1]).unwrap();
+        assert_eq!(src_tx[1], 2);
+        let row1_px0 = &out[(256 * 4)..(256 * 4 + 4)];
+        assert_eq!(
+            row1_px0,
+            &[20, 220, 60, 255],
+            "composite_upscale_cpu_2d must sample ty=2 at dy=1 under scene_density=2"
+        );
+    }
+
+    #[test]
+    fn composite_sample_helpers_never_overflow_extreme_i32_coordinates() {
+        let cfg = ViewportConfig2d {
+            internal_size_px: [64, 36],
+            ..ViewportConfig2d::default()
+        };
+        let mut layout = ViewportLayout2d::compute(&cfg, [256, 144]);
+        layout.dst_origin_px = [100, 100];
+        assert_eq!(
+            composite_source_texel_2d(&layout, [0, 0], [i32::MIN, 0]),
+            None
+        );
+        assert!(composite_source_texel_2d(&layout, [i32::MAX, i32::MAX], [110, 110]).is_some());
+        assert_eq!(
+            composite_sharp_bilinear_sample_2d(&layout, [0.5, 0.5], [i32::MIN, i32::MIN]),
+            None
+        );
+        #[allow(clippy::cast_sign_loss)]
+        let huge_logical = [i32::MAX as u32, 1];
+        assert!(
+            composite_sharp_bilinear_for_logical_2d(
+                huge_logical,
+                [0, 0],
+                [100, 100],
+                [0.5, 0.0],
+                [0, 0],
+            )
+            .is_some()
+        );
     }
 }

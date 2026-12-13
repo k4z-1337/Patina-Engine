@@ -247,9 +247,10 @@ fn fs_ssr_prepass(
 
     var out: SsrGbufOut;
     out.normal_depth = vec4<f32>(enc_n.x, enc_n.y, d_hi, d_lo);
+    let is_unlit = obj.emissive_style.w > 1.5;
     out.mat_props = vec4<f32>(
-        clamp(obj.normal_c1_roughness.w, 0.0, 1.0),
-        clamp(obj.normal_c0_metallic.w, 0.0, 1.0),
+        select(clamp(obj.normal_c1_roughness.w, 0.0, 1.0), 1.0, is_unlit),
+        select(clamp(obj.normal_c0_metallic.w, 0.0, 1.0), 0.0, is_unlit),
         clamp(obj.emissive_style.w, 0.0, 1.0),
         1.0,
     );

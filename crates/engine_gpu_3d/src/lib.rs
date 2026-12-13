@@ -156,6 +156,7 @@ pub use picking::{
 };
 pub use point_shadows::{
     MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_ATLAS_HEIGHT_3D, POINT_SHADOW_ATLAS_WIDTH_3D,
+    POINT_SHADOW_CUTOUT_BINDING_ARRAY_WGSL, POINT_SHADOW_CUTOUT_BOUNDED_WGSL,
     POINT_SHADOW_DEPTH_WGSL, POINT_SHADOW_TILE_DIM_3D, POINT_SHADOW_TOTAL_TILES_3D,
     PointShadowFaceUniform3d, PointShadowTable3d, point_light_cube_face_view_projs,
     point_light_shadow_clip_planes, point_shadow_analytic_face_uv_depth,
@@ -167,9 +168,10 @@ pub use renderer3d::{
     FORWARD_PLUS_STORAGE_WGSL, FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d,
     HdrBloom3dFeature, InstanceGpu3d, InstancedBatch3d, MAX_OBJECTS_3D, Material3d,
     MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d, ObjectTable3d, ObjectUniform3d,
-    PostFx3dSettings, Renderer3d, Renderer3dConfig, SKY_WGSL, Scene3d, ShadingStyle3d,
-    ShadowCascadeUniform3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
-    Transform3dOverride, cross_width_golden_digest, is_model_mirrored_3d,
+    PostFx3dSettings, Renderer3d, Renderer3dConfig, SHADOW_CUTOUT_BINDING_ARRAY_WGSL,
+    SHADOW_CUTOUT_BOUNDED_WGSL, SKY_WGSL, Scene3d, ShadingStyle3d, ShadowCascadeUniform3d,
+    SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d, Transform3dOverride,
+    cross_width_golden_digest, is_model_mirrored_3d,
 };
 pub use selection3d::{
     GpuObjectPick3d, OBJECT_ID_3D_WGSL, ObjectIdPassUniform3d, SELECTION_OUTLINE_3D_WGSL,
@@ -186,7 +188,8 @@ pub use skinning::{
 };
 pub use sky3d::SkyAtmosphere3d;
 pub use spot_shadows::{
-    MAX_SHADOW_SPOT_LIGHTS_3D, SPOT_SHADOW_DEPTH_WGSL, SPOT_SHADOW_TILE_DIM_3D,
+    MAX_SHADOW_SPOT_LIGHTS_3D, SPOT_SHADOW_CUTOUT_BINDING_ARRAY_WGSL,
+    SPOT_SHADOW_CUTOUT_BOUNDED_WGSL, SPOT_SHADOW_DEPTH_WGSL, SPOT_SHADOW_TILE_DIM_3D,
     SpotShadowSlotUniform3d, SpotShadowTable3d, spot_light_view_proj_camera_relative,
 };
 pub use ssao::{

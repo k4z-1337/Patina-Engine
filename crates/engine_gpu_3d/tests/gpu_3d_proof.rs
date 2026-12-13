@@ -10001,3 +10001,479 @@ fn live_3d_mirrored_negative_scale_frontface_cw_normal_maps_shadows_picking_and_
     assert_eq!(leaked.render_pipelines, 0);
     assert_eq!(leaked.bind_groups, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
+fn live_3d_infinite_triplanar_scale_falls_back_cleanly_to_uv_sampling() {
+    const W: u32 = 32;
+    const H: u32 = 32;
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: W,
+            height: H,
+            msaa_samples: 1,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let box_mesh = renderer
+        .upload_mesh(
+            &mut gpu,
+            "inf_tri_box",
+            &engine_gpu_3d::generate_box([1.0, 1.0, 0.2]),
+        )
+        .unwrap();
+    let tex_set = engine_gpu_3d::PbrTextureSet {
+        width: 2,
+        height: 2,
+        albedo_rgba8: vec![
+            240, 30, 30, 255, 20, 220, 240, 255, //
+            20, 220, 240, 255, 240, 30, 30, 255,
+        ],
+        normal_rgba8: [128, 128, 255, 255].repeat(4),
+        orm_rgba8: [255, 128, 0, 255].repeat(4),
+    };
+    let tex_h = renderer
+        .upload_pbr_texture_set(&mut gpu, "inf_tri_checker", &tex_set)
+        .unwrap();
+
+    // Non-finite `triplanar_scale = f32::INFINITY` must fall back to `0.0` (standard UV sampling)
+    // rather than packing `INFINITY` / `NaN` phase into `ObjectUniform3d`!
+    let mut scene_uv = Scene3d::default();
+    scene_uv.camera.position_world = [12.5, 3.25, 4.0];
+    scene_uv.camera.target_world = [12.5, 3.25, 0.0];
+    scene_uv.items.push(DrawItem3d {
+        mesh: box_mesh,
+        position_world: [12.5, 3.25, 0.0],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.5).with_textures(tex_h, 1.0, 0.0, false),
+        casts_shadow: false,
+        skin_joint_base: None,
+    });
+    let _ = renderer.render_frame(&mut gpu, &scene_uv, None).unwrap();
+    let expected_uv_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut scene_inf = scene_uv.clone();
+    scene_inf.items[0].material = scene_uv.items[0]
+        .material
+        .with_triplanar(f32::INFINITY, 4.0);
+    let _ = renderer.render_frame(&mut gpu, &scene_inf, None).unwrap();
+    let inf_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        inf_rgba, expected_uv_rgba,
+        "non-finite triplanar_scale = INFINITY must fall back cleanly to 0.0 (standard UV sampling)"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
+fn live_3d_cutout_mask_shadows_upstream_pancaking_unlit_and_uv_transform_parity() {
+    use engine_gpu_3d::{
+        AlphaMode3d, PbrTextureSet, PointLight3d, ShadingStyle3d, SpotLight3d,
+        encode_glb_with_textures, generate_box, parse_glb,
+    };
+
+    const W: u32 = 96;
+    const H: u32 = 96;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: W,
+            height: H,
+            shadow_map_size: 512,
+            msaa_samples: 1,
+            enable_ssao: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "cutout_floor", &generate_box([4.0, 0.15, 4.0]))
+        .unwrap();
+    let panel_mesh = renderer
+        .upload_mesh(&mut gpu, "cutout_panel", &generate_box([1.2, 1.2, 0.04]))
+        .unwrap();
+    let tower_mesh = renderer
+        .upload_mesh(&mut gpu, "upstream_tower", &generate_box([1.1, 1.1, 1.1]))
+        .unwrap();
+
+    // 4x4 window-frame cutout texture: outer 1-texel ring has alpha=255, center 2x2 hole has alpha=0!
+    let mut window_albedo = vec![0u8; 4 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let is_hole = (1..=2).contains(&x) && (1..=2).contains(&y);
+            let i = (y * 4 + x) * 4;
+            window_albedo[i..i + 4].copy_from_slice(&[220, 180, 90, if is_hole { 0 } else { 255 }]);
+        }
+    }
+    let window_tex_set = PbrTextureSet {
+        width: 4,
+        height: 4,
+        albedo_rgba8: window_albedo,
+        normal_rgba8: [128, 128, 255, 255].repeat(16),
+        orm_rgba8: [255, 180, 0, 255].repeat(16),
+    };
+    let window_tex = renderer
+        .upload_pbr_texture_set(&mut gpu, "window_cutout_4x4", &window_tex_set)
+        .unwrap();
+
+    let px_at_world = |cam: &Camera3d, pt: [f64; 3]| -> (u32, u32) {
+        let [sx, sy, _] = cam.project_world_to_screen(pt, W, H).unwrap();
+        (
+            (sx.floor() as u32).min(W - 1),
+            (sy.floor() as u32).min(H - 1),
+        )
+    };
+    let luma_at = |rgba: &[u8], x: u32, y: u32| -> u32 {
+        let i = ((y * W + x) * 4) as usize;
+        u32::from(rgba[i]) + u32::from(rgba[i + 1]) + u32::from(rgba[i + 2])
+    };
+
+    // --- 1. Directional CSM Orthographic Upstream Pancaking (`clip_pos.z = max(clip_pos.z, 0.0)`) ---
+    // Default Cascade 0 `shadow_extent = 4.5` places the orthographic light eye at `dist = 13.5` m.
+    // A tall occluder placed 42 m upstream along `+Y` (straight overhead sun `[0, 1, 0]`) has
+    // `clip_pos.z < 0.0` and would be near-plane clipped without vertex pancaking!
+    let mut base_csm_scene = Scene3d::default();
+    base_csm_scene.camera.position_world = [0.0, 4.5, 5.5];
+    base_csm_scene.camera.target_world = [0.0, 0.0, 0.0];
+    base_csm_scene.sun.direction_to_light = [0.02, 1.0, 0.02];
+    base_csm_scene.sun.intensity = 4.0;
+    base_csm_scene.sun.stabilize_texels = false;
+    base_csm_scene.sky_horizon = [0.04, 0.04, 0.05];
+    base_csm_scene.sky_zenith = [0.04, 0.04, 0.05];
+    base_csm_scene.ground_ambient = [0.02, 0.02, 0.03];
+    base_csm_scene.items.push(DrawItem3d {
+        mesh: floor_mesh,
+        position_world: [0.0, -0.15, 0.0],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: Material3d::pbr([0.85, 0.85, 0.85], 0.0, 0.85),
+        casts_shadow: false,
+        skin_joint_base: None,
+    });
+
+    let _ = renderer
+        .render_frame(&mut gpu, &base_csm_scene, None)
+        .unwrap();
+    let unoccluded_floor = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let (cx, cy) = px_at_world(&base_csm_scene.camera, [0.0, 0.0, 0.0]);
+    let unoccluded_center_luma = luma_at(&unoccluded_floor, cx, cy);
+
+    let mut pancaked_scene = base_csm_scene.clone();
+    pancaked_scene.items.push(DrawItem3d {
+        mesh: tower_mesh,
+        // 42 m upstream along sun direction [0.02, 1.0, 0.02] (normalized ~ [0.01999, 0.9996, 0.01999]):
+        position_world: [0.84, 42.0, 0.84],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: Material3d::pbr([0.5, 0.5, 0.5], 0.0, 0.8),
+        casts_shadow: true,
+        skin_joint_base: None,
+    });
+    let _ = renderer
+        .render_frame(&mut gpu, &pancaked_scene, None)
+        .unwrap();
+    let pancaked_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let pancaked_center_luma = luma_at(&pancaked_rgba, cx, cy);
+    assert!(
+        pancaked_center_luma + 120 < unoccluded_center_luma,
+        "42m upstream directional occluder must cast pancaked CSM shadow onto floor: shadowed={pancaked_center_luma} vs unoccluded={unoccluded_center_luma}"
+    );
+
+    // --- 2. Perforated `AlphaMode3d::Mask` Cutout Shadows (Directional CSM + SpotLight + PointLight) ---
+    // 2a. Directional CSM: horizontal cutout window (`90 deg` X pitch via `Transform3dOverride::Quat`)
+    //     suspended at `y = 1.6` above the floor (`[-1.2..1.2, -1.2..1.2]`):
+    //     center `[0, 0, 0]` lies under the `alpha = 0` 2x2 hole (SUNLIT!), while `[0.9, 0, 0]` lies
+    //     under the `alpha = 255` outer frame (SHADOWED!).
+    let mut mask_mat =
+        Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.7).with_textures(window_tex, 1.0, 0.0, false);
+    mask_mat.alpha_mode = AlphaMode3d::Mask { cutoff: 0.5 };
+    mask_mat.double_sided = false;
+
+    let build_csm_cutout_scene = |offset: [f64; 3], mirrored_x: bool, uv_off_x: f32| -> Scene3d {
+        let mut sc = base_csm_scene.clone();
+        sc.camera.position_world = [offset[0], 3.2 + offset[1], 5.6 + offset[2]];
+        sc.camera.target_world = [offset[0], offset[1], offset[2]];
+        sc.sun.shadow_focus_world = offset;
+        sc.items[0].position_world = [offset[0], -0.15 + offset[1], offset[2]];
+        let mut m = mask_mat;
+        if uv_off_x != 0.0 {
+            m = m.with_uv_transform([1.0, 1.0], [uv_off_x, 0.0]);
+        }
+        sc.items.push(DrawItem3d {
+            mesh: panel_mesh,
+            position_world: [offset[0], 1.6 + offset[1], offset[2]],
+            rotation_y_radians: 0.0,
+            scale: [if mirrored_x { -1.0 } else { 1.0 }, 1.0, 1.0],
+            material: m,
+            casts_shadow: true,
+            skin_joint_base: None,
+        });
+        // Rotate `-90 deg` around X so the `+Z` front face of `panel_mesh` points `+Y` toward the overhead sun!
+        let q = glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        sc.item_transforms = vec![
+            None,
+            Some(engine_gpu_3d::Transform3dOverride::Quat(q.to_array())),
+        ];
+        sc
+    };
+
+    let csm_cut0 = build_csm_cutout_scene([0.0; 3], false, 0.0);
+    let _ = renderer.render_frame(&mut gpu, &csm_cut0, None).unwrap();
+    let csm_cut_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let (hx, hy) = px_at_world(&csm_cut0.camera, [0.0, 0.0, 0.0]);
+    let (fx, fy) = px_at_world(&csm_cut0.camera, [0.90, 0.0, 0.0]);
+    let hole_luma = luma_at(&csm_cut_rgba, hx, hy);
+    let frame_luma = luma_at(&csm_cut_rgba, fx, fy);
+    assert!(
+        hole_luma > frame_luma + 120,
+        "directional CSM cutout hole must stay sunlit while frame casts shadow: hole={hole_luma} vs frame={frame_luma}"
+    );
+
+    // Mirrored negative-scale `[-1, 1, 1]` (`FrontFace::Cw`) cutout shadow caster must preserve identical symmetric shadow!
+    let csm_cut_cw = build_csm_cutout_scene([0.0; 3], true, 0.0);
+    let _ = renderer.render_frame(&mut gpu, &csm_cut_cw, None).unwrap();
+    let csm_cw_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert!(
+        luma_at(&csm_cw_rgba, hx, hy) > luma_at(&csm_cw_rgba, fx, fy) + 120,
+        "FrontFace::Cw negative-scale AlphaMode3d::Mask caster must cast perforated directional shadow"
+    );
+
+    // Shifting `uv_offset.x = 0.5` wraps the `alpha = 255` vertical frame bar directly over `[0, 0, 0]`!
+    let csm_shifted_uv = build_csm_cutout_scene([0.0; 3], false, 0.5);
+    let _ = renderer
+        .render_frame(&mut gpu, &csm_shifted_uv, None)
+        .unwrap();
+    let csm_uv_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let shifted_center_luma = luma_at(&csm_uv_rgba, hx, hy);
+    assert!(
+        shifted_center_luma + 100 < hole_luma,
+        "uv_offset=[0.5, 0.0] must shift opaque cutout frame over floor center: shifted={shifted_center_luma} vs hole={hole_luma}"
+    );
+
+    // `+100 km` bit-identity on directional cutout shadow casting:
+    let csm_cut_100km = build_csm_cutout_scene([100_000.0, -5_000.0, 100_000.0], false, 0.0);
+    let _ = renderer
+        .render_frame(&mut gpu, &csm_cut_100km, None)
+        .unwrap();
+    let csm_100km_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        csm_cut_rgba, csm_100km_rgba,
+        "AlphaMode3d::Mask cutout shadow casting must render bit-identically at +100 km"
+    );
+
+    // 2b. Perspective `SpotLight3d` perforated cutout shadow onto the floor under the `y = 1.6` canopy!
+    // Camera sits at `y = 1.0 < 1.6` looking slightly down at `y = 0.0`, so `panel_mesh` at `y = 1.6`
+    // never blocks any camera ray to the floor while the overhead spotlight at `y = 3.8` shines
+    // straight down (`3.8 / 2.2 = 1.727x` magnification: hole `[-1.03..1.03]`, frame `[1.03..2.07]`)!
+    let mut spot_scene = Scene3d::default();
+    spot_scene.camera.position_world = [0.0, 1.0, 4.4];
+    spot_scene.camera.target_world = [0.0, 0.0, 0.0];
+    spot_scene.sun.intensity = 0.0;
+    spot_scene.sky_horizon = [0.0, 0.0, 0.0];
+    spot_scene.sky_zenith = [0.0, 0.0, 0.0];
+    spot_scene.ground_ambient = [0.0, 0.0, 0.0];
+    spot_scene.items.push(DrawItem3d {
+        mesh: floor_mesh,
+        position_world: [0.0, -0.15, 0.0],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: Material3d::pbr([0.9, 0.9, 0.9], 0.0, 0.9),
+        casts_shadow: false,
+        skin_joint_base: None,
+    });
+    spot_scene.items.push(DrawItem3d {
+        mesh: panel_mesh,
+        position_world: [0.0, 1.6, 0.0],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: mask_mat.with_double_sided(true),
+        casts_shadow: true,
+        skin_joint_base: None,
+    });
+    let canopy_q = glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    spot_scene.item_transforms = vec![
+        None,
+        Some(engine_gpu_3d::Transform3dOverride::Quat(
+            canopy_q.to_array(),
+        )),
+    ];
+    spot_scene.spot_lights.push(SpotLight3d {
+        position_world: [0.0, 3.8, 0.0],
+        direction: [0.0, -1.0, 0.0],
+        color: [1.0, 0.95, 0.85],
+        intensity: 48.0,
+        range: 14.0,
+        inner_angle_rad: 0.65,
+        outer_angle_rad: 0.92,
+        casts_shadow: true,
+        shadow_bias: 0.0025,
+    });
+    let _ = renderer.render_frame(&mut gpu, &spot_scene, None).unwrap();
+    let spot_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let (shx, shy) = px_at_world(&spot_scene.camera, [0.0, 0.0, 0.0]);
+    let (sfx, sfy) = px_at_world(&spot_scene.camera, [1.55, 0.0, 0.0]);
+    assert!(
+        luma_at(&spot_rgba, shx, shy) > luma_at(&spot_rgba, sfx, sfy) + 80,
+        "SpotLight3d cutout shadow must pass light through center hole and block behind frame: hole={} vs frame={}",
+        luma_at(&spot_rgba, shx, shy),
+        luma_at(&spot_rgba, sfx, sfy)
+    );
+
+    // 2c. Omnidirectional 360-degree `PointLight3d` perforated cutout shadow onto the same floor!
+    let mut point_scene = spot_scene.clone();
+    point_scene.spot_lights.clear();
+    point_scene.point_lights.push(PointLight3d {
+        position_world: [0.0, 3.8, 0.0],
+        color: [0.85, 0.95, 1.0],
+        intensity: 48.0,
+        radius: 14.0,
+        casts_shadow: true,
+        shadow_bias: 0.0025,
+    });
+    let _ = renderer.render_frame(&mut gpu, &point_scene, None).unwrap();
+    let point_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert!(
+        luma_at(&point_rgba, shx, shy) > luma_at(&point_rgba, sfx, sfy) + 80,
+        "PointLight3d 360-deg cutout shadow must pass light through center hole and block behind frame: hole={} vs frame={}",
+        luma_at(&point_rgba, shx, shy),
+        luma_at(&point_rgba, sfx, sfy)
+    );
+
+    // --- 3. `ShadingStyle3d::Unlit` (`KHR_materials_unlit`) + `KHR_texture_transform` Vertical Flip ---
+    // Top row red [235, 35, 45], bottom row cyan [30, 225, 235] -> vertical flip `scale=[1, -1], offset=[0, 1]`
+    // puts CYAN on top and RED on bottom, completely invariant to pitch-black vs blazing scene lighting!
+    let split_tex_set = PbrTextureSet {
+        width: 2,
+        height: 2,
+        albedo_rgba8: vec![
+            235, 35, 45, 255, 235, 35, 45, 255, // v in [0.0, 0.5): red
+            30, 225, 235, 255, 30, 225, 235, 255, // v in [0.5, 1.0]: cyan
+        ],
+        normal_rgba8: [128, 128, 255, 255].repeat(4),
+        orm_rgba8: [255, 255, 0, 255].repeat(4),
+    };
+    let unlit_src_mat =
+        Material3d::unlit([1.0, 1.0, 1.0]).with_uv_transform([1.0, -1.0], [0.0, 1.0]);
+    let glb_bytes = encode_glb_with_textures(
+        "unlit_flipped_card",
+        &generate_box([1.0, 1.0, 0.05]),
+        &unlit_src_mat,
+        Some(&split_tex_set),
+        None,
+        None,
+    );
+    let parsed_unlit = parse_glb(&glb_bytes).unwrap();
+    assert_eq!(
+        parsed_unlit.primitives[0].material.style,
+        ShadingStyle3d::Unlit
+    );
+    let unlit_tex_h = renderer
+        .upload_glb_primitive_textures(&mut gpu, "unlit_flipped_glb", &parsed_unlit, 0)
+        .unwrap()
+        .unwrap();
+    let unlit_mesh_h = renderer
+        .upload_mesh(
+            &mut gpu,
+            "unlit_flipped_mesh",
+            &parsed_unlit.primitives[0].mesh,
+        )
+        .unwrap();
+    let mut imported_unlit_mat = parsed_unlit.primitives[0].material;
+    imported_unlit_mat.textures = unlit_tex_h;
+
+    let mut unlit_dark_scene = Scene3d::default();
+    unlit_dark_scene.camera.position_world = [0.0, 0.0, 3.2];
+    unlit_dark_scene.camera.target_world = [0.0, 0.0, 0.0];
+    unlit_dark_scene.sun.intensity = 0.0;
+    unlit_dark_scene.sky_horizon = [0.0, 0.0, 0.0];
+    unlit_dark_scene.sky_zenith = [0.0, 0.0, 0.0];
+    unlit_dark_scene.ground_ambient = [0.0, 0.0, 0.0];
+    unlit_dark_scene.items.push(DrawItem3d {
+        mesh: unlit_mesh_h,
+        position_world: [0.0, 0.0, 0.0],
+        rotation_y_radians: 0.0,
+        scale: [1.0, 1.0, 1.0],
+        material: imported_unlit_mat,
+        casts_shadow: false,
+        skin_joint_base: None,
+    });
+    let _ = renderer
+        .render_frame(&mut gpu, &unlit_dark_scene, None)
+        .unwrap();
+    let unlit_dark_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut unlit_blazing_scene = unlit_dark_scene.clone();
+    unlit_blazing_scene.sun.intensity = 8.0;
+    unlit_blazing_scene.point_lights.push(PointLight3d {
+        position_world: [0.0, 0.0, 1.5],
+        color: [1.0, 0.8, 0.4],
+        intensity: 40.0,
+        radius: 10.0,
+        casts_shadow: false,
+        shadow_bias: 0.0025,
+    });
+    let _ = renderer
+        .render_frame(&mut gpu, &unlit_blazing_scene, None)
+        .unwrap();
+    let unlit_blazing_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let (top_x, top_y) = px_at_world(&unlit_dark_scene.camera, [0.0, 0.55, 0.05]);
+    let (bot_x, bot_y) = px_at_world(&unlit_dark_scene.camera, [0.0, -0.55, 0.05]);
+    let top_dark_i = ((top_y * W + top_x) * 4) as usize;
+    let bot_dark_i = ((bot_y * W + bot_x) * 4) as usize;
+    assert_eq!(
+        &unlit_dark_rgba[top_dark_i..top_dark_i + 4],
+        &unlit_blazing_rgba[top_dark_i..top_dark_i + 4],
+        "ShadingStyle3d::Unlit must be 100% invariant to direct sun + point lights"
+    );
+    assert_eq!(
+        &unlit_dark_rgba[bot_dark_i..bot_dark_i + 4],
+        &unlit_blazing_rgba[bot_dark_i..bot_dark_i + 4],
+        "ShadingStyle3d::Unlit bottom half must be 100% invariant to direct sun + point lights"
+    );
+    // Because `scale=[1.0, -1.0], offset=[0.0, 1.0]` flipped V, top (`v=0 -> v'=1`) is CYAN (`B > R`)
+    // and bottom (`v=1 -> v'=0`) is RED (`R > B`)!
+    assert!(
+        unlit_dark_rgba[top_dark_i + 2] > unlit_dark_rgba[top_dark_i].saturating_mul(2),
+        "KHR_texture_transform V-flip must place cyan row at top of quad: {:?}",
+        &unlit_dark_rgba[top_dark_i..top_dark_i + 4]
+    );
+    assert!(
+        unlit_dark_rgba[bot_dark_i] > unlit_dark_rgba[bot_dark_i + 2].saturating_mul(2),
+        "KHR_texture_transform V-flip must place red row at bottom of quad: {:?}",
+        &unlit_dark_rgba[bot_dark_i..bot_dark_i + 4]
+    );
+
+    // Device-loss recovery (`recreate_device_blocking`) must preserve cutout shadow pipelines & textures!
+    gpu.recreate_device_blocking().unwrap();
+    let _ = renderer.render_frame(&mut gpu, &csm_cut0, None).unwrap();
+    let csm_recovered_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        csm_cut_rgba, csm_recovered_rgba,
+        "cutout shadow pipelines must survive device-loss recovery bit-identically"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+}

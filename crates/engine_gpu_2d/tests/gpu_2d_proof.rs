@@ -7551,3 +7551,90 @@ fn live_2d_sub_texel_margin_composite_upscaler_integer_shift_srgb_zoom_and_sharp
     assert_eq!(leaked.render_pipelines, 0);
     assert_eq!(leaked.bind_groups, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_indexed_sprites_skip_non_positive_and_non_finite_transforms_matching_cpu() {
+    use engine_gpu_2d::{
+        IndexedImage2d, IndexedSprite2d, IndexedSpriteMask2d, Palette2d, PaletteStrip2d,
+        SpriteMask, rasterize_indexed_sprites_2d,
+    };
+
+    const W: u32 = 16;
+    const H: u32 = 16;
+    const CLEAR: [u8; 4] = [18, 22, 30, 255];
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: CLEAR,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let img = IndexedImage2d {
+        width: 2,
+        height: 2,
+        indices: vec![1, 1, 1, 1],
+    };
+    let pal = Palette2d {
+        entries: vec![[0, 0, 0, 0], [240, 40, 70, 255]],
+    };
+    let strip = PaletteStrip2d::from_rows(&[pal]).unwrap();
+    let idx_h = renderer
+        .register_index_texture(&mut gpu, "deg_idx", &img)
+        .unwrap();
+    let pal_h = renderer
+        .register_palette_strip(&mut gpu, "deg_pal", &strip)
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [8.0, 8.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    // Degenerate negative-size and NaN-position indexed sprites + NaN-position mask:
+    // CPU `rasterize_indexed_sprites_2d` skips all three, so GPU `render_indexed_with_masks` MUST also skip them!
+    let neg_size =
+        IndexedSprite2d::new(idx_h, pal_h, 0, [8.0, 8.0], [-6.0, 6.0]).with_pivot_uv([0.0, 0.0]);
+    let nan_pos = IndexedSprite2d::new(idx_h, pal_h, 0, [f32::NAN, 4.0], [6.0, 6.0]);
+    let nan_mask = IndexedSpriteMask2d::from_sprite(
+        IndexedSprite2d::new(idx_h, pal_h, 0, [f32::NAN, 0.0], [8.0, 8.0]),
+        SpriteMask::new(0),
+    );
+    let sprites = [neg_size, nan_pos];
+    let masks = [nan_mask];
+
+    let (tex, _) = renderer
+        .render_indexed_with_masks(&mut gpu, &cam, &[], &masks, &[], &sprites, None, None)
+        .unwrap();
+    let gpu_rgba = gpu.readback_rgba8(tex).unwrap();
+    let mut cpu_rgba = vec![0u8; (W * H * 4) as usize];
+    rasterize_indexed_sprites_2d(
+        &cam,
+        CLEAR,
+        &masks,
+        &sprites,
+        |h| (h == idx_h).then_some(&img),
+        |h| (h == pal_h).then_some(&strip),
+        &mut cpu_rgba,
+        W,
+        H,
+    );
+    assert_eq!(
+        gpu_rgba, cpu_rgba,
+        "GPU render_indexed must skip non-positive size_px and non-finite transforms matching CPU rasterize_indexed_sprites_2d"
+    );
+
+    renderer.unregister_index_texture(&mut gpu, idx_h).unwrap();
+    renderer.unregister_palette_strip(&mut gpu, pal_h).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+}

@@ -228,6 +228,176 @@ fn vs_point_shadow(
 fn fs_point_shadow() {}
 "#;
 
+macro_rules! point_shadow_cutout_wgsl {
+    ($enable_header:expr, $mat_bindings:expr, $mat_sampler:expr) => {
+        concat!(
+            $enable_header,
+            r#"
+struct PointShadowFaceUniform3d {
+    view_proj: mat4x4<f32>,
+};
+
+struct ObjectUniform3d {
+    model: mat4x4<f32>,
+    normal_c0_metallic: vec4<f32>,
+    normal_c1_roughness: vec4<f32>,
+    normal_c2_checker: vec4<f32>,
+    base_color_tonemap: vec4<f32>,
+    emissive_style: vec4<f32>,
+    cel_params: vec4<f32>,
+    outline_color_pad: vec4<f32>,
+    texture_slots: vec4<u32>,
+    uv_normal_params: vec4<f32>,
+    pbr_ext: vec4<f32>,
+    triplanar_phase_sharp: vec4<f32>,
+};
+
+struct ObjectTable3d {
+    items: array<ObjectUniform3d, 64>,
+};
+
+struct SkinPalette3d {
+    joints: array<mat4x4<f32>, 64>,
+};
+
+@group(0) @binding(0) var<uniform> point_face: PointShadowFaceUniform3d;
+@group(1) @binding(0) var<uniform> objects: ObjectTable3d;
+@group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
+"#,
+            $mat_bindings,
+            r#"
+
+struct PointCutoutVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) rel_world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) @interpolate(flat) object_index: u32,
+};
+
+fn eval_point_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
+    if (skin_flag < 0.5) {
+        return mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
+    }
+    let base = u32(floor(skin_flag + 0.5)) - 1u;
+    let w_sum = max(weights.x + weights.y + weights.z + weights.w, 1e-4);
+    let wn = weights / w_sum;
+    let j0 = min(base + (joints_packed & 255u), 63u);
+    let j1 = min(base + ((joints_packed >> 8u) & 255u), 63u);
+    let j2 = min(base + ((joints_packed >> 16u) & 255u), 63u);
+    let j3 = min(base + ((joints_packed >> 24u) & 255u), 63u);
+    return skin_palette.joints[j0] * wn.x
+         + skin_palette.joints[j1] * wn.y
+         + skin_palette.joints[j2] * wn.z
+         + skin_palette.joints[j3] * wn.w;
+}
+
+@vertex
+fn vs_point_shadow_cutout(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) object_index: u32,
+    @location(5) joints_packed: u32,
+    @location(6) weights: vec4<f32>,
+    @location(7) inst_c0: vec4<f32>,
+    @location(8) inst_c1: vec4<f32>,
+    @location(9) inst_c2: vec4<f32>,
+    @location(10) inst_c3: vec4<f32>,
+    @location(11) inst_tint: vec4<f32>,
+) -> PointCutoutVsOut {
+    let idx = min(object_index, 63u);
+    let obj = objects.items[idx];
+    let skin_mat = eval_point_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
+    let skin_rot = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
+    var active_model = obj.model;
+    var nmat = mat3x3<f32>(
+        obj.normal_c0_metallic.xyz,
+        obj.normal_c1_roughness.xyz,
+        obj.normal_c2_checker.xyz,
+    );
+    if (inst_tint.w > 0.5) {
+        active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
+        let c0 = inst_c0.xyz;
+        let c1 = inst_c1.xyz;
+        let c2 = inst_c2.xyz;
+        let cof0 = cross(c1, c2);
+        let cof1 = cross(c2, c0);
+        let cof2 = cross(c0, c1);
+        let det_inst = dot(c0, cof0);
+        let inv_det = select(1.0, 1.0 / det_inst, abs(det_inst) > 1e-8);
+        nmat = mat3x3<f32>(cof0 * inv_det, cof1 * inv_det, cof2 * inv_det);
+    }
+    let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
+    var out: PointCutoutVsOut;
+    out.clip_pos = point_face.view_proj * rel_world;
+    out.rel_world_pos = rel_world.xyz;
+    out.world_normal = normalize(nmat * normalize(skin_rot * normal));
+    out.uv = uv;
+    out.object_index = idx;
+    return out;
+}
+"#,
+            $mat_sampler,
+            r#"
+@fragment
+fn fs_point_shadow_cutout(in: PointCutoutVsOut) {
+    let obj = objects.items[in.object_index];
+    let cutoff_milli = obj.texture_slots.w & 0xFFFFu;
+    if (cutoff_milli == 0u) {
+        return;
+    }
+    let uv_scale_xy = vec2<f32>(obj.uv_normal_params.x, obj.uv_normal_params.z);
+    let tex_uv = in.uv * uv_scale_xy + obj.cel_params.yz;
+    var raw_a = sample_cutout_albedo_lod0(tex_uv, obj.texture_slots.x);
+    let tri_scale = obj.pbr_ext.z;
+    if (tri_scale > 0.0001) {
+        let n_geom = normalize(in.world_normal);
+        let tri_p = in.rel_world_pos * tri_scale + obj.triplanar_phase_sharp.xyz;
+        let sharpness = clamp(obj.triplanar_phase_sharp.w, 1.0, 16.0);
+        let bw_raw = pow(max(abs(n_geom), vec3<f32>(1e-4)), vec3<f32>(sharpness));
+        let bw = bw_raw / max(bw_raw.x + bw_raw.y + bw_raw.z, 1e-4);
+        raw_a = sample_cutout_albedo_lod0(tri_p.zy, obj.texture_slots.x) * bw.x
+            + sample_cutout_albedo_lod0(tri_p.xz, obj.texture_slots.x) * bw.y
+            + sample_cutout_albedo_lod0(tri_p.xy, obj.texture_slots.x) * bw.z;
+    }
+    let base_alpha = clamp(raw_a * obj.outline_color_pad.w, 0.0, 1.0);
+    if (base_alpha < f32(cutoff_milli) * 0.001) {
+        discard;
+    }
+}
+"#
+        )
+    };
+}
+
+/// Alpha-cutout (`AlphaMode3d::Mask`) point-light cube-face shadow-atlas shader using native `binding_array` (`Tier3NativeModern`).
+pub const POINT_SHADOW_CUTOUT_BINDING_ARRAY_WGSL: &str = point_shadow_cutout_wgsl!(
+    "enable wgpu_binding_array;\n",
+    "@group(2) @binding(0) var mat_textures: binding_array<texture_2d<f32>, 32>;\n@group(2) @binding(1) var mat_sampler: sampler;",
+    r#"
+fn sample_cutout_albedo_lod0(uv: vec2<f32>, slot: u32) -> f32 {
+    return textureSampleLevel(mat_textures[min(slot, 31u)], mat_sampler, uv, 0.0).a;
+}
+"#
+);
+
+/// Alpha-cutout (`AlphaMode3d::Mask`) point-light cube-face shadow-atlas shader using bounded `@group(2)` maps (`ShaderTier::WebGl2Compat`).
+pub const POINT_SHADOW_CUTOUT_BOUNDED_WGSL: &str = point_shadow_cutout_wgsl!(
+    "",
+    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;\n@group(2) @binding(4) var emissive_tex: texture_2d<f32>;",
+    r#"
+fn sample_cutout_albedo_lod0(uv: vec2<f32>, _slot: u32) -> f32 {
+    return textureSampleLevel(albedo_tex, mat_sampler, uv, 0.0).a;
+}
+"#
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
