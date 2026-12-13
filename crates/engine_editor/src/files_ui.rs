@@ -11,7 +11,7 @@ use egui::{
 use crate::project_files::{
     LeftRailMode, OpenTabKind, PendingFileDialog, ProjectItemKind, VisibleTreeRow,
 };
-use crate::script_workspace::{BehaviorTemplateKind, WorkspaceSurface};
+use crate::script_workspace::WorkspaceSurface;
 use crate::state::{StudioModal, StudioState};
 use crate::theme::{
     StudioIcon, draw_studio_icon, paint_focus_ring, paint_studio_icon_in, palette_for, semibold,
@@ -1440,15 +1440,7 @@ pub fn draw_asset_preview_tab_canvas(
                             );
                             ui.add_space(8.0);
                             if ui.button("Make an editable copy in Scripts").clicked() {
-                                let copy_rel = "behaviors/dialogue_kit_local.pscript".to_owned();
-                                let doc = engine_editor_new_script_doc(
-                                    &copy_rel,
-                                    &studio.scripts.behavior_registry,
-                                );
-                                studio.scripts.documents.insert(copy_rel.clone(), doc);
-                                studio.scripts.recompile_all_package();
-                                studio.files.register_script_entry(&copy_rel, false);
-                                studio.open_project_file(&copy_rel);
+                                studio.make_editable_library_copy();
                             }
                         }
                     }
@@ -1459,16 +1451,4 @@ pub fn draw_asset_preview_tab_canvas(
                     }
                 });
         });
-}
-
-fn engine_editor_new_script_doc(
-    rel_path: &str,
-    registry: &engine_script::BehaviorRegistry,
-) -> crate::script_workspace::ScriptDocument {
-    crate::script_workspace::ScriptDocument::new(
-        rel_path.to_owned(),
-        BehaviorTemplateKind::TalkingCharacter.template_source(),
-        false,
-        registry,
-    )
 }

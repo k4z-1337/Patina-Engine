@@ -1131,6 +1131,10 @@ impl Default for StudioState {
     }
 }
 
+/// Where Files' "Make an editable copy in Scripts" puts the project's editable copy of the
+/// installed dialogue kit ([`StudioState::make_editable_library_copy`]).
+pub const EDITABLE_LIBRARY_COPY: &str = "behaviors/dialogue_kit_local.pscript";
+
 impl StudioState {
     /// Creates a new `StudioState` initialized with engine defaults, the Studio sample pack,
     /// and the `"Meadowbrook Sample"` starter scene.
@@ -1345,8 +1349,9 @@ impl StudioState {
     /// give validation's reason ([`engine_sprite::project_checks::project_script`]), and no draft
     /// is made up in its place, so Play never runs one and Save never writes one over the file.
     /// A copy Studio holds, and a script with no file (which opening creates), are not refused.
-    /// The Files panel, the Inspector's Edit script and its starter templates, and switching to
-    /// a Script tab all go through this. Returns the reason when refused.
+    /// The Files panel and its "Make an editable copy in Scripts", the Inspector's Edit script
+    /// and its starter templates, and switching to a Script tab all go through this. Returns the
+    /// reason when refused.
     #[cfg(not(target_family = "wasm"))]
     fn refuse_unloadable_script(&mut self, rel: &str) -> Result<(), String> {
         if self.scripts.documents.contains_key(rel) {
@@ -1365,9 +1370,10 @@ impl StudioState {
     /// Loads script `rel` from the project as opening the project and installing a map do
     /// ([`ScriptWorkspaceState::load_missing_drafts_from`]) when Studio holds no copy and the
     /// file reads as text (one it could not load when the project opened, since fixed outside
-    /// Studio), so opening it from Files, switching to its Script tab, or adding a starter
-    /// template at its path, uses the file's own text, clean, rather than a made-up draft that
-    /// Play would run and Save would write over it, and Problems judge that copy. A copy Studio
+    /// Studio), so opening it from Files, making Files' editable library copy there, switching to
+    /// its Script tab, or adding a starter template at its path, uses the file's own text, clean,
+    /// rather than a made-up draft that Play would run and Save would write over it, and Problems
+    /// judge that copy. A copy Studio
     /// holds is kept; a script with no file loads nothing.
     #[cfg(not(target_family = "wasm"))]
     fn load_unheld_script(&mut self, rel: &str) {
@@ -4650,6 +4656,36 @@ impl StudioState {
     }
 
     // ---------------- Patina Script Authoring API (`T-21` S1) ----------------
+
+    /// Files' "Make an editable copy in Scripts" for the installed dialogue kit: opens the
+    /// project's editable copy at [`EDITABLE_LIBRARY_COPY`], made from the starter template only
+    /// when there is no script there. A copy Studio holds opens as held; a file it can read but
+    /// holds no copy of is loaded with its own text, as a Files open loads it; one it cannot load
+    /// is refused in validation's words, covering nothing, as opening it from Files is.
+    pub fn make_editable_library_copy(&mut self) {
+        let rel = EDITABLE_LIBRARY_COPY;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.refuse_unloadable_script(rel).is_err() {
+                return;
+            }
+            self.load_unheld_script(rel);
+        }
+        // Browser Studio keeps making the copy over whatever it holds there, as before.
+        let make = cfg!(target_family = "wasm") || !self.scripts.documents.contains_key(rel);
+        if make {
+            let doc = ScriptDocument::new(
+                rel.to_owned(),
+                BehaviorTemplateKind::TalkingCharacter.template_source(),
+                false,
+                &self.scripts.behavior_registry,
+            );
+            self.scripts.documents.insert(rel.to_owned(), doc);
+            self.scripts.recompile_all_package();
+        }
+        self.files.register_script_entry(rel, false);
+        self.open_project_file(rel);
+    }
 
     /// Attaches a starter `.pscript` template (`Talking character`, `Toggle a marker`, or `Empty script`)
     /// to `entity_id` as an undoable scene command and returns the attached `asset_path`.

@@ -8,7 +8,8 @@
 //! adding a starter template over it, or switching to a Script tab for it that Studio holds no
 //! copy of, refuses in validation's words and makes up no draft. Once fixed outside Studio, it
 //! opens from Files, shows on its Script tab, and a starter template at its path attaches it,
-//! with the file's own text.
+//! with the file's own text. Files' "Make an editable copy in Scripts" does the same for its
+//! copy's path, and opens a copy Studio holds as held.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1068,6 +1069,210 @@ fn a_script_tab_over_a_script_fixed_outside_studio_shows_its_file() {
     s.activate_open_tab(tab);
     assert_eq!(s.scripts.documents[GUIDE].source, held, "the held copy");
     assert_eq!(s.files.active_tab, tab);
+}
+
+/// Files' "Make an editable copy in Scripts" never covers a script already at the copy's path.
+/// A file Studio could not load when the project opened (not UTF-8 text, unreadable, over the cap
+/// and not text), since fixed outside Studio, opens with its own text, clean, loaded as a Files
+/// open loads it. A copy Studio holds opens as held: a clean copy of the file, an uncompilable
+/// one, one with unsaved edits, and a never-saved copy edited since the first press. It used to
+/// put a dirty template over each, which Play ran and Save All wrote over the file. Nothing is
+/// written by pressing it, and saving keeps the file's text or the held edits. MCP has no
+/// library-copy verb; it lists the file as present and reports the same problems.
+#[test]
+fn the_editable_copy_never_covers_a_script_already_there() {
+    use engine_editor::EDITABLE_LIBRARY_COPY as COPY;
+    let template = BehaviorTemplateKind::TalkingCharacter.template_source();
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        let (_p, root) = with_prefabs();
+        let fixed = std::fs::read_to_string(root.join(GUIDE))
+            .unwrap()
+            .replace("Greets", "Welcomes");
+        std::fs::write(root.join(COPY), &bytes).unwrap();
+        if unreadable && !make_unreadable(&root.join(COPY)) {
+            eprintln!("skipped {case}: this user can read a file with no permissions");
+            continue;
+        }
+        let mut s = studio(&root);
+        assert!(
+            !s.scripts.documents.contains_key(COPY),
+            "{case}: not loaded"
+        );
+        if unreadable {
+            restore_permissions(&root.join(COPY));
+        }
+        std::fs::write(root.join(COPY), &fixed).unwrap();
+        let before = files(&root);
+
+        s.last_error_banner = None;
+        s.make_editable_library_copy();
+        assert_eq!(s.last_error_banner, None, "{case}");
+        let doc = &s.scripts.documents[COPY];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (fixed.as_str(), false),
+            "{case}: the file's own text, clean"
+        );
+        assert_eq!(s.scripts.active_script.as_deref(), Some(COPY), "{case}");
+        assert!(script_tab_open(&s, COPY), "{case}");
+        assert_eq!(files(&root), before, "{case}: nothing written");
+        let mut c = open(&root, true);
+        assert_eq!(mcp_listed(&mut c, COPY), Some(false), "{case}");
+        assert_eq!(studio_problems(&s), mcp_problems(&mut c), "{case}");
+        drop(c);
+        s.start_play().unwrap();
+        s.stop_play();
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(
+            std::fs::read_to_string(root.join(COPY)).unwrap(),
+            fixed,
+            "{case}: saving keeps the file's text"
+        );
+    }
+
+    // Copies Studio holds: (case, file at open, unsaved edit).
+    let held: [(&str, Option<&str>, bool); 4] = [
+        ("a clean copy", Some("object Kit\nend\n"), false),
+        ("an uncompilable copy", Some(BROKEN), false),
+        ("a copy with unsaved edits", Some("object Kit\nend\n"), true),
+        ("a never-saved copy with edits", None, true),
+    ];
+    for (case, file, edit) in held {
+        let (_q, root) = with_prefabs();
+        if let Some(text) = file {
+            std::fs::write(root.join(COPY), text).unwrap();
+        }
+        let mut s = studio(&root);
+        if file.is_none() {
+            s.make_editable_library_copy();
+        }
+        if edit {
+            let registry = s.scripts.behavior_registry.clone();
+            let doc = s.scripts.documents.get_mut(COPY).unwrap();
+            let edited = format!("{}# my edit\n", doc.source);
+            doc.set_source(edited, &registry);
+        }
+        let copy = s.scripts.documents[COPY].source.clone();
+        let dirty = s.scripts.documents[COPY].is_dirty();
+        assert_eq!(dirty, edit || file.is_none(), "{case}");
+        let problems = studio_problems(&s);
+        let before = files(&root);
+
+        s.last_error_banner = None;
+        s.make_editable_library_copy();
+        assert_eq!(s.last_error_banner, None, "{case}");
+        let doc = &s.scripts.documents[COPY];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (copy.as_str(), dirty),
+            "{case}: the held copy"
+        );
+        assert_ne!(doc.source, template, "{case}");
+        assert_eq!(s.scripts.active_script.as_deref(), Some(COPY), "{case}");
+        assert!(script_tab_open(&s, COPY), "{case}");
+        assert_eq!(studio_problems(&s), problems, "{case}: Problems unchanged");
+        assert_eq!(files(&root), before, "{case}: nothing written");
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(
+            std::fs::read_to_string(root.join(COPY)).unwrap(),
+            copy,
+            "{case}: saving keeps the held copy"
+        );
+    }
+}
+
+/// Files' "Make an editable copy in Scripts" over a file Studio could not load (not UTF-8 text,
+/// over the cap and not text, unreadable) is refused in validation's words, as opening it from
+/// Files is: the banner is validation's reason for the file (which MCP lists as present), no draft, no Script tab, Studio where it was, and
+/// nothing written. Where there is no script, it still makes the editable copy from the starter
+/// template, as before: a never-saved draft listed in Files, opened in a Script tab, which Save
+/// All writes.
+#[test]
+fn the_editable_copy_refuses_a_script_studio_could_not_load() {
+    use engine_editor::EDITABLE_LIBRARY_COPY as COPY;
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        let (_p, root) = with_prefabs();
+        std::fs::write(root.join(COPY), &bytes).unwrap();
+        if unreadable && !make_unreadable(&root.join(COPY)) {
+            eprintln!("skipped {case}: this user can read a file with no permissions");
+            continue;
+        }
+        let mut s = studio(&root);
+        // Validation's shared judgement of a project script, which Files' refusal uses.
+        let reason = engine_sprite::project_checks::project_script(Some(&root), COPY)
+            .expect_err("validation refuses the file");
+        let mut c = open(&root, true);
+        assert_eq!(
+            mcp_listed(&mut c, COPY),
+            Some(false),
+            "{case}: MCP lists it present"
+        );
+        drop(c);
+        let before = files_metadata(&root);
+        let bytes_before = (!unreadable).then(|| files(&root));
+        let shown = (
+            s.files.active_tab,
+            s.files.open_tabs.len(),
+            s.scripts.active_script.clone(),
+        );
+
+        s.last_error_banner = None;
+        s.make_editable_library_copy();
+        assert_eq!(
+            s.last_error_banner.as_deref(),
+            Some(reason.as_str()),
+            "{case}"
+        );
+        assert!(!s.scripts.documents.contains_key(COPY), "{case}: no draft");
+        assert!(!script_tab_open(&s, COPY), "{case}: no Script tab");
+        assert_eq!(
+            (
+                s.files.active_tab,
+                s.files.open_tabs.len(),
+                s.scripts.active_script.clone()
+            ),
+            shown,
+            "{case}: Studio stays where it was"
+        );
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(files_metadata(&root), before, "{case}: nothing written");
+        if unreadable {
+            restore_permissions(&root.join(COPY));
+        }
+        if let Some(bytes_before) = bytes_before {
+            assert_eq!(files(&root), bytes_before, "{case}: nothing written");
+        }
+    }
+
+    let (_q, root) = with_prefabs();
+    let mut s = studio(&root);
+    let before = files(&root);
+    s.last_error_banner = None;
+    s.make_editable_library_copy();
+    assert_eq!(s.last_error_banner, None);
+    assert_eq!(s.scripts.active_script.as_deref(), Some(COPY));
+    assert_eq!(files(&root), before, "nothing written before Save");
+    let doc = &s.scripts.documents[COPY];
+    let template = BehaviorTemplateKind::TalkingCharacter.template_source();
+    assert_eq!((doc.source.as_str(), doc.is_dirty()), (template, true));
+    assert!(script_tab_open(&s, COPY));
+    assert_eq!(s.files.entries.get(COPY).map(|e| e.is_missing), Some(false));
+    s.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert_eq!(std::fs::read_to_string(root.join(COPY)).unwrap(), template);
 }
 
 /// Switching to a Script tab keeps its results for other scripts: with no file it makes a new
