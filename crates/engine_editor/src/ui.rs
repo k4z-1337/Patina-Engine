@@ -65,8 +65,6 @@ pub struct StudioUiInteraction {
     crash_inspector: super::crash_inspector::Panel,
     /// Physical pixel size `(width, height)` of the central Viewport image widget on the latest frame.
     pub viewport_pixel_size: [u32; 2],
-    /// Category filter in the Prefab Browser (`"All"`, `"Characters"`, etc.).
-    pub prefab_category_filter: String,
     /// Category filter in the Tile Palette (`"All"`, `"Ground"`, `"Decor"`, `"Collision"`).
     pub tile_category_filter: String,
     /// Optional `icons@2x.png` v2 icon sheet texture handle (`T-25`).
@@ -115,7 +113,6 @@ impl StudioUiInteraction {
     pub fn new() -> Self {
         Self {
             viewport_pixel_size: [960, 560],
-            prefab_category_filter: "All".to_owned(),
             tile_category_filter: "All".to_owned(),
             ..Self::default()
         }
@@ -2446,7 +2443,7 @@ fn draw_prefab_browser(
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt("prefab_cat_filter")
-                .selected_text(&ui_state.prefab_category_filter)
+                .selected_text(studio.place_category_filter.clone())
                 .width(102.0)
                 .show_ui(ui, |ui| {
                     for cat in [
@@ -2457,11 +2454,7 @@ fn draw_prefab_browser(
                         "Props",
                         "Triggers",
                     ] {
-                        ui.selectable_value(
-                            &mut ui_state.prefab_category_filter,
-                            cat.to_owned(),
-                            cat,
-                        );
+                        ui.selectable_value(&mut studio.place_category_filter, cat.to_owned(), cat);
                     }
                 });
         });
@@ -2473,21 +2466,7 @@ fn draw_prefab_browser(
     );
     ui.add_space(4.0);
 
-    let prefabs: Vec<(String, String, String)> = studio
-        .prefabs
-        .iter()
-        .filter(|pr| {
-            ui_state.prefab_category_filter == "All"
-                || pr.category == ui_state.prefab_category_filter
-        })
-        .map(|pr| {
-            (
-                pr.prefab_id.clone(),
-                pr.display_name.clone(),
-                pr.category.clone(),
-            )
-        })
-        .collect();
+    let prefabs = studio.place_listed_prefabs();
 
     for (pid, dname, cat) in prefabs {
         let is_sel = studio.selected_prefab_id == pid;
@@ -6310,3 +6289,84 @@ fn draw_reconnect_digest_game_frame_preview(
 
 #[cfg(test)]
 mod reflected_json_tests;
+
+#[cfg(test)]
+mod place_browser_tests {
+    use super::*;
+
+    /// A copy of the bundled Meadowbrook template.
+    fn meadowbrook() -> tempfile::TempDir {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        let project = tempfile::tempdir().unwrap();
+        copy(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tools/distribution/templates/Meadowbrook"),
+            project.path(),
+        );
+        project
+    }
+
+    /// Draws the Place browser once, headless, and returns the prefabs it lists, by their
+    /// accessible names.
+    fn drawn(studio: &mut StudioState) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut ui_state = StudioUiInteraction::new();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            draw_prefab_browser(ui, studio, &mut ui_state, egui::TextureId::default());
+        });
+        out.textures_delta.clear();
+        let mut names: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .map(|update| {
+                update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.label())
+                    .filter(|label| label.starts_with("Prefab "))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// Opening a different project draws the Place browser as a fresh session opening it does,
+    /// even after a category was chosen in the previous project. It used to keep the category,
+    /// so the new project's browser listed only that category's prefabs (two of the
+    /// sample-assets project's eight for Props). Within one project, the chosen category still
+    /// draws only its prefabs.
+    #[test]
+    fn the_place_browser_lists_a_project_opened_second_as_a_fresh_session_does() {
+        let a = meadowbrook();
+        let b = meadowbrook();
+        let mut fresh = StudioState::new_with_sample();
+        fresh.open_project_directory(b.path()).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(a.path()).unwrap();
+        let all = drawn(&mut studio);
+        studio.place_category_filter = "Props".to_owned();
+        let props = drawn(&mut studio);
+        assert!(
+            !props.is_empty() && props.len() < all.len(),
+            "within one project: {props:?} of {all:?}"
+        );
+        assert!(props.iter().all(|p| p.ends_with("(Props)")), "{props:?}");
+        studio.open_project_directory(b.path()).unwrap();
+        assert_eq!(drawn(&mut studio), drawn(&mut fresh), "as a fresh open");
+        assert_eq!(drawn(&mut studio), all, "every prefab, as before Props");
+    }
+}

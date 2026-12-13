@@ -4739,6 +4739,191 @@ fn a_project_opened_second_keeps_no_place_selection_from_the_previous_one() {
     );
 }
 
+/// Opening a different project leaves the Place browser's category as a fresh session opening
+/// it has it (`All`). The category used to live only in the window's interaction state, which
+/// no project open touched, so after choosing one in the previous project (Props, say) the new
+/// project's Place list showed only that category: a sample-assets project listed two of its
+/// eight prefabs where a fresh session lists them all (seen drawing the Place browser headless
+/// on the old code; these tests cannot build there, as the category now lives in Studio's shared
+/// state), and by the same filter a project of its own would hide its own Characters prefab. Opening a scene of another
+/// project kept it too. Now the category and the listed prefabs equal a fresh open's, as do
+/// Place's selection (item 139) and the rest of the open; MCP has no Place list or category,
+/// and its problems equal Studio's for a sample-assets project. The result does not depend on
+/// reading the previous project (set unreadable for that open), and none of its bytes change.
+/// The neighbours keep their results: within one project a category lists only its prefabs and
+/// stays after opening a file or another scene of the project; an open refused for unsaved
+/// edits, one that fails to load a map, and reopening the current project keep it. Unix only:
+/// the unreadable previous project.
+#[cfg(unix)]
+#[test]
+fn a_project_opened_second_lists_place_from_a_fresh_category() {
+    use super::meadowbrook::meadowbrook_copy;
+    use std::os::unix::fs::PermissionsExt;
+    const NORTH: &str = "scenes/north.scene.json";
+    let own = |root: &Path| {
+        std::fs::write(
+            root.join("patina.project.json"),
+            json!({"name": "Own", "include_sample_assets": false}).to_string(),
+        )
+        .unwrap();
+    };
+    let first = |kind: &str| {
+        let (q, a) = with_prefabs();
+        std::fs::copy(a.join(MAIN), a.join(NORTH)).unwrap();
+        if kind == "its own" {
+            own(&a);
+        }
+        (q, a)
+    };
+    // The second project has a Characters prefab of its own.
+    let second = |kind: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        std::fs::create_dir_all(b.join("prefabs")).unwrap();
+        std::fs::write(
+            b.join("prefabs/b_kit.prefab.json"),
+            prefab_using("npc.b_kit", "B's Kit", GUIDE),
+        )
+        .unwrap();
+        if kind == "its own" {
+            own(&b);
+        }
+        (q, b)
+    };
+    let place = |s: &StudioState| {
+        (
+            s.place_category_filter.clone(),
+            s.place_listed_prefabs(),
+            s.selected_prefab_id.clone(),
+        )
+    };
+
+    for (first_kind, second_kind) in [
+        ("sample assets", "sample assets"),
+        ("sample assets", "its own"),
+        ("its own", "sample assets"),
+        ("its own", "its own"),
+    ] {
+        let case = format!("Props chosen in a project of {first_kind}, then one of {second_kind}");
+        let (_qa, a) = first(first_kind);
+        let (_qb, b) = second(second_kind);
+        let mut f = StudioState::new_with_sample();
+        let expected = after_open(&mut f, &b).unwrap();
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        s.place_category_filter = "Props".to_owned();
+        let a_files = files(&a);
+        struct Readable<'a>(&'a Path);
+        impl Drop for Readable<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let guard = Readable(&a);
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&a).is_err();
+        let end = after_open(&mut s, &b);
+        drop(guard);
+        eprintln!("{case}: the first project unreadable for the open: {unreadable}");
+        assert_eq!(end.unwrap(), expected, "{case}: as a fresh open");
+        assert_eq!(place(&s), place(&f), "{case}: Place as a fresh open's");
+        assert_eq!(f.place_category_filter, "All", "{case}: a fresh session's");
+        let names: Vec<_> = s.place_listed_prefabs().into_iter().map(|p| p.1).collect();
+        assert!(names.iter().any(|n| n == "B's Kit"), "{case}: {names:?}");
+        assert_eq!(
+            names.len() > 2,
+            second_kind == "sample assets",
+            "{case}: {names:?}"
+        );
+        if second_kind == "sample assets" {
+            let mut c = open(&b, false);
+            assert_eq!(
+                studio_problems(&s),
+                mcp_problems(&mut c),
+                "{case}: as MCP's"
+            );
+        }
+        assert_eq!(
+            files(&a),
+            a_files,
+            "{case}: nothing of the first project changed"
+        );
+    }
+
+    // Opening a scene of another project ends with a fresh session's category and list.
+    let (_qa, a) = first("sample assets");
+    let (_qb, b) = second("sample assets");
+    let mut f = StudioState::new_with_sample();
+    f.open_scene_from(&b.join(MAIN)).unwrap();
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    s.place_category_filter = "Props".to_owned();
+    s.open_scene_from(&b.join(MAIN)).unwrap();
+    assert_eq!(place(&s), place(&f), "a scene of another project");
+
+    // The neighbours keep their results.
+    // Within one project a category lists only its prefabs, and stays after opening a file or
+    // another scene of the project.
+    let (_qa, a) = first("sample assets");
+    let (_qb, b) = second("sample assets");
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    s.place_category_filter = "Props".to_owned();
+    let listed = s.place_listed_prefabs();
+    assert!(!listed.is_empty(), "within one project");
+    assert!(
+        listed.iter().all(|p| p.2 == "Props"),
+        "within one project: {listed:?}"
+    );
+    s.open_project_file(GUIDE);
+    s.open_scene_from(&a.join(NORTH)).unwrap();
+    assert_eq!(
+        s.place_category_filter, "Props",
+        "another scene of the project"
+    );
+    // An open refused for unsaved edits keeps it, with the project it was made in.
+    s.set_entity_property(
+        SceneEntityId(2),
+        "engine.name",
+        "value",
+        json!("Edited"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        s.open_project_directory(&b).is_err(),
+        "refused for unsaved edits"
+    );
+    assert_eq!(
+        s.place_category_filter, "Props",
+        "refused for unsaved edits"
+    );
+    assert_eq!(
+        s.files.project_root.as_deref(),
+        Some(a.as_path()),
+        "still the first"
+    );
+    s.undo().unwrap();
+    assert!(!s.has_any_unsaved_changes(), "the edit undone");
+    // An open that fails to load a map keeps it too.
+    let empty = tempfile::tempdir().unwrap();
+    let failed = s
+        .open_project_directory(empty.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !failed.contains("Save or discard"),
+        "a load failure, not the refusal: {failed}"
+    );
+    assert_eq!(s.place_category_filter, "Props", "no map to open");
+    // Reopening the current project keeps it.
+    s.open_project_directory(&a).unwrap();
+    assert_eq!(
+        s.place_category_filter, "Props",
+        "reopening the current project"
+    );
+}
+
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
 /// does: its Missing preview, active, on the map surface, with no draft, no banner, the active
 /// script, selection and every held script (text and dirty state) unchanged, and the split left
