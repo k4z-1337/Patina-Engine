@@ -203,6 +203,13 @@ impl RenderFeatureRegistry {
         for entry in &self.features {
             let manifest = entry.feature.manifest();
             if !entry.enabled {
+                if !manifest.optional {
+                    return Err(FeaturePlanError::UnsupportedRequiredFeature {
+                        feature: manifest.name,
+                        reason: "required feature is disabled".to_owned(),
+                        active_tier: caps.tier,
+                    });
+                }
                 feature_statuses.insert(manifest.name, FeatureStatus::Disabled);
                 continue;
             }

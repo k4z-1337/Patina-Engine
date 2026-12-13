@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
-    BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
-    BindGroupLayoutHandle, BindingKind, BindingResource, BlendComponent, BlendFactor, BlendMode,
-    BlendOperation, BlendState, BufferDesc, BufferHandle, BufferUsage, ClearColor, ColorAttachment,
-    ColorTargetState, CompareOp, CullMode, DepthAttachment, DepthBias, DepthState, FrameEncoder,
-    GpuDevice, GpuError, GpuTier, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc,
-    RenderPipelineHandle, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, TextureDesc,
-    TextureFormat, TextureHandle, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat,
-    VertexStepMode,
+    AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
+    BindGroupLayoutEntry, BindGroupLayoutHandle, BindingKind, BindingResource, BlendComponent,
+    BlendFactor, BlendMode, BlendOperation, BlendState, BufferDesc, BufferHandle, BufferUsage,
+    ClearColor, ColorAttachment, ColorTargetState, CompareOp, CullMode, DepthAttachment, DepthBias,
+    DepthState, FilterMode, FrameEncoder, GpuDevice, GpuError, GpuTier, LoadOp, PrimitiveTopology,
+    RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, SamplerDesc, SamplerHandle,
+    ShaderDesc, ShaderHandle, ShaderStages, StoreOp, TextureDesc, TextureFormat, TextureHandle,
+    TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,10 @@ use crate::lighting_25d::{
     footprint_x_2d, occlusion_map_rect_2d, part_cutoff_2d,
 };
 use crate::look2d::LookQuality2d;
+use crate::oblique::{
+    ExpandedObliqueMeshBatch2d, GpuObliqueVertex2d, ObliqueMeshInput2d,
+    expand_oblique_mesh_inputs_2d,
+};
 use crate::shadow2d::{OpaqueBounds2d, ShadowSettings2d, pillow_ellipse_rows_2d};
 use crate::sort_key::RenderLayer2d;
 use crate::world_space::shadow_offset_per_height_2d;
@@ -182,15 +186,16 @@ pub fn fit_occlusion_map_2d(
     offset: [f32; 2],
     max_texture_dim: u32,
 ) -> Option<(IRect2d, [f32; 2], bool)> {
-    if max_texture_dim == 0 {
+    if max_texture_dim == 0
+        || !receiver_height.is_finite()
+        || !offset[0].is_finite()
+        || !offset[1].is_finite()
+    {
         return None;
     }
+    let clean_height = receiver_height.max(0.0);
     let at = |scale: f32| {
-        occlusion_map_rect_2d(
-            [offset[0] * scale, offset[1] * scale],
-            receiver_height,
-            view,
-        )
+        occlusion_map_rect_2d([offset[0] * scale, offset[1] * scale], clean_height, view)
     };
     let fits = |r: IRect2d| {
         let w = i64::from(r.x1) - i64::from(r.x0);
@@ -1282,6 +1287,9 @@ fn append_caster_instances_2d(
         if instances.len() >= MAX_PROXY_INSTANCES_2D {
             break;
         }
+        if crate::light_proxy2d::validate_part_shape_2d(&part.shape, 0).is_err() {
+            continue;
+        }
         let (a_box, b_box) = part_aabb_2d(&part.shape);
         let lx0 = a_box[0] * f64::from(scale_x);
         let lx1 = b_box[0] * f64::from(scale_x);
@@ -1682,9 +1690,13 @@ impl ProxyMask2dPass {
             15.0 / 32.0
         };
 
+        let clean_dir = frame
+            .direction
+            .filter(|d| d[0].is_finite() && d[1].is_finite());
+
         for caster in frame.casters {
             if let Some(proxy) = &caster.proxy {
-                let eff_dir = if proxy.casts { frame.direction } else { None };
+                let eff_dir = if proxy.casts { clean_dir } else { None };
                 append_caster_instances_2d(
                     caster,
                     &proxy.parts,
@@ -1913,8 +1925,75 @@ pub struct OcclusionPassStats2d {
     pub oversized_maps: u32,
     /// Total `ProxyInstance2d` records rendered across active maps.
     pub part_instances: u32,
+    /// Total `GpuObliqueVertex2d` vertices rendered across active maps (`0xffff` group ID).
+    pub oblique_mesh_vertices: u32,
     /// Total GPU draw calls issued across active maps.
     pub draw_calls: u32,
+}
+
+/// WGSL shader casting `56`-byte [`GpuObliqueVertex2d`] 2.5D triangles into [`OcclusionMap2dPass`]
+/// (`Rgba8Unorm` `1/16`-px height + `0xffff` [`OBLIQUE_MESH_CASTER_GROUP_2D`], `Depth16Unorm`
+/// `CompareOp::Greater`, `ShaderTier::WebGl2Compat` GLSL ES 3.00 clean).
+pub const OBLIQUE_MESH_SHADOW_CASTER_2D_WGSL: &str = r#"
+struct ObliqueShadowCam2d {
+    mesh_camera: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_cam: ObliqueShadowCam2d;
+@group(1) @binding(0) var mesh_tex: texture_2d<f32>;
+@group(1) @binding(1) var mesh_samp: sampler;
+
+struct ObliqueCasterVsIn {
+    @location(0) xyh: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) cutoff: f32,
+    @location(4) normal: vec3<f32>,
+    @location(5) mesh_index: u32,
+};
+
+struct ObliqueCasterVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec4<f32>,
+    @location(2) @interpolate(flat) cutoff: f32,
+    @location(3) xyh: vec3<f32>,
+};
+
+@vertex
+fn vs_oblique_mesh_caster(in: ObliqueCasterVsIn) -> ObliqueCasterVsOut {
+    var out: ObliqueCasterVsOut;
+    out.clip_pos = shadow_cam.mesh_camera * vec4<f32>(in.xyh, 1.0);
+    out.uv = in.uv;
+    out.tint = in.tint;
+    out.cutoff = in.cutoff;
+    out.xyh = in.xyh;
+    return out;
+}
+
+struct ObliqueCasterFsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_oblique_mesh_caster(in: ObliqueCasterVsOut) -> ObliqueCasterFsOut {
+    let rgba = textureSample(mesh_tex, mesh_samp, in.uv) * in.tint;
+    if (rgba.a <= in.cutoff) {
+        discard;
+    }
+    let h_q = u32(clamp(floor(in.xyh.z * 16.0 + 0.5), 0.0, 65535.0));
+    let r = f32(h_q & 255u) / 255.0;
+    let g = f32((h_q >> 8u) & 255u) / 255.0;
+    let depth = max(clamp(in.clip_pos.z, 0.0, 1.0), 1.0 / 65535.0);
+    return ObliqueCasterFsOut(vec4<f32>(r, g, 1.0, 1.0), depth);
+}
+"#;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct ObliqueShadowCamUniform2d {
+    mesh_camera: [[f32; 4]; 4],
 }
 
 /// Frame parameters for [`OcclusionMap2dPass::prepare_and_encode`].
@@ -1936,6 +2015,8 @@ pub struct OcclusionFrame2d<'a> {
     pub shadow_settings: &'a ShadowSettings2d,
     /// Input 2.5D sprite casters & receivers.
     pub sprites: &'a [ProxyCasterInput2d],
+    /// Optional 2.5D oblique mesh shadow casters (`0xffff` [`OBLIQUE_MESH_CASTER_GROUP_2D`]).
+    pub oblique_meshes: &'a [ObliqueMeshInput2d],
 }
 
 #[derive(Debug)]
@@ -1948,6 +2029,12 @@ struct OcclusionMapSlot2d {
     vbo_cap: usize,
     instances: Vec<ProxyInstance2d>,
     batches: Vec<ProxyBatchRun2d>,
+    mesh_cam_ubo: BufferHandle,
+    mesh_cam_bg: BindGroupHandle,
+    mesh_vbo: BufferHandle,
+    mesh_vbo_cap: usize,
+    mesh_verts: Vec<GpuObliqueVertex2d>,
+    mesh_batches: Vec<ExpandedObliqueMeshBatch2d>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1963,10 +2050,17 @@ pub struct OcclusionMap2dPass {
     view_bgl: BindGroupLayoutHandle,
     rgba_bgl: BindGroupLayoutHandle,
     palette_bgl: BindGroupLayoutHandle,
+    mesh_cam_bgl: BindGroupLayoutHandle,
+    mesh_tex_bgl: BindGroupLayoutHandle,
+    nearest_sampler: SamplerHandle,
+    white_1x1_tex: TextureHandle,
+    white_1x1_bg: BindGroupHandle,
     rgba_shader: ShaderHandle,
     palette_shader: ShaderHandle,
+    mesh_caster_shader: ShaderHandle,
     rgba_pipe: RenderPipelineHandle,
     palette_pipe: RenderPipelineHandle,
+    mesh_caster_pipe: RenderPipelineHandle,
     maps: Vec<OcclusionMapSlot2d>,
     depth_pool: Vec<DepthPoolEntry2d>,
     active: usize,
@@ -2056,9 +2150,85 @@ impl OcclusionMap2dPass {
             fragment_entry: Some("fs_occlusion_palette".to_owned()),
             bind_group_layouts: vec![view_bgl, palette_bgl],
             vertex_buffers: vec![ProxyInstance2d::vertex_layout()],
-            color_targets,
+            color_targets: color_targets.clone(),
             depth,
             topology: PrimitiveTopology::TriangleStrip,
+            cull_mode: CullMode::None,
+            ..RenderPipelineDesc::default()
+        })?;
+        let mesh_cam_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "occlusion_map_2d_mesh_cam_bgl".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let mesh_tex_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "occlusion_map_2d_mesh_tex_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "occlusion_map_2d_nearest_sampler".to_owned(),
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            address_w: AddressMode::ClampToEdge,
+            compare: None,
+        })?;
+        let white_1x1_tex = gpu.create_texture(&TextureDesc {
+            label: "occlusion_map_2d_white_1x1".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(white_1x1_tex, &[255, 255, 255, 255])?;
+        let white_1x1_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "occlusion_map_2d_white_bg".to_owned(),
+            layout: mesh_tex_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(white_1x1_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(nearest_sampler),
+                },
+            ],
+        })?;
+        let mesh_caster_shader = gpu.create_shader(&ShaderDesc {
+            label: "oblique_mesh_shadow_caster_2d".to_owned(),
+            wgsl: OBLIQUE_MESH_SHADOW_CASTER_2D_WGSL.to_owned(),
+        })?;
+        let mesh_caster_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "occlusion_map_2d_mesh_caster_pipe".to_owned(),
+            shader: mesh_caster_shader,
+            vertex_entry: "vs_oblique_mesh_caster".to_owned(),
+            fragment_entry: Some("fs_oblique_mesh_caster".to_owned()),
+            bind_group_layouts: vec![mesh_cam_bgl, mesh_tex_bgl],
+            vertex_buffers: vec![GpuObliqueVertex2d::vertex_layout()],
+            color_targets,
+            depth,
+            topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,
             ..RenderPipelineDesc::default()
         })?;
@@ -2067,10 +2237,17 @@ impl OcclusionMap2dPass {
             view_bgl,
             rgba_bgl,
             palette_bgl,
+            mesh_cam_bgl,
+            mesh_tex_bgl,
+            nearest_sampler,
+            white_1x1_tex,
+            white_1x1_bg,
             rgba_shader,
             palette_shader,
+            mesh_caster_shader,
             rgba_pipe,
             palette_pipe,
+            mesh_caster_pipe,
             maps: Vec::new(),
             depth_pool: Vec::new(),
             active: 0,
@@ -2146,6 +2323,22 @@ impl OcclusionMap2dPass {
         };
         let mut receiver_height = f64::from(extra_h);
         let mut depth_range = 1.0_f32.max(extra_h);
+        let mut has_valid_oblique_mesh = false;
+        for m in frame.oblique_meshes {
+            let Some((lo, hi)) = m.world_bounds_f64() else {
+                continue;
+            };
+            has_valid_oblique_mesh = true;
+            let top_h = hi[2].max(0.0);
+            let screen_min = [lo[0], lo[1] - hi[2]];
+            let screen_max = [hi[0], hi[1] - lo[2]];
+            if overlaps_f64(screen_min, screen_max, vmin_f64, vmax_f64) {
+                receiver_height = receiver_height.max(top_h);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let top_f32 = top_h.min(f64::from(f32::MAX)) as f32;
+            depth_range = depth_range.max(top_f32);
+        }
 
         struct ResolvedCaster<'a> {
             input: &'a ProxyCasterInput2d,
@@ -2247,7 +2440,7 @@ impl OcclusionMap2dPass {
             });
         }
 
-        if casters.is_empty() && extra_h <= 0.0 {
+        if casters.is_empty() && !has_valid_oblique_mesh && extra_h <= 0.0 {
             return Ok(OcclusionPassStats2d::default());
         }
 
@@ -2368,6 +2561,50 @@ impl OcclusionMap2dPass {
             if !slot.instances.is_empty() {
                 gpu.write_buffer(slot.vbo, 0, bytemuck::cast_slice(&slot.instances))?;
             }
+
+            // Light-space orthographic shear `mesh_camera` for `0xffff` oblique 2.5D mesh shadow casters,
+            // origin-shifted by `(rect.x0, rect.y0)` in `f64` for `+100 km` `0-LSB` invariance:
+            slot.mesh_verts.clear();
+            slot.mesh_batches.clear();
+            if has_valid_oblique_mesh {
+                #[allow(clippy::cast_precision_loss)]
+                let sx = 2.0 / (w as f32);
+                #[allow(clippy::cast_precision_loss)]
+                let sy = -2.0 / (h as f32);
+                let inv_depth = 1.0 / depth_range.max(1.0);
+                let shadow_cam = ObliqueShadowCamUniform2d {
+                    mesh_camera: [
+                        [sx, 0.0, 0.0, 0.0],
+                        [0.0, sy, 0.0, 0.0],
+                        [eff_offset[0] * sx, eff_offset[1] * sy, inv_depth, 0.0],
+                        [-1.0, 1.0, 0.0, 1.0],
+                    ],
+                };
+                gpu.write_buffer(slot.mesh_cam_ubo, 0, bytemuck::bytes_of(&shadow_cam))?;
+                let mut dummy_infos = Vec::new();
+                expand_oblique_mesh_inputs_2d(
+                    world_origin_f64,
+                    frame.oblique_meshes,
+                    true,
+                    &mut slot.mesh_verts,
+                    &mut slot.mesh_batches,
+                    &mut dummy_infos,
+                );
+                if slot.mesh_verts.len() > slot.mesh_vbo_cap {
+                    let new_cap = slot.mesh_verts.len().next_power_of_two();
+                    let new_buf = gpu.create_buffer(&BufferDesc {
+                        label: "occlusion_map_2d_mesh_vbo".to_owned(),
+                        size_bytes: (new_cap * std::mem::size_of::<GpuObliqueVertex2d>()) as u64,
+                        usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+                    })?;
+                    let old = std::mem::replace(&mut slot.mesh_vbo, new_buf);
+                    let _ = gpu.destroy_buffer(old);
+                    slot.mesh_vbo_cap = new_cap;
+                }
+                if !slot.mesh_verts.is_empty() {
+                    gpu.write_buffer(slot.mesh_vbo, 0, bytemuck::cast_slice(&slot.mesh_verts))?;
+                }
+            }
             self.active += 1;
         }
 
@@ -2403,15 +2640,20 @@ impl OcclusionMap2dPass {
         }
 
         let mut total_instances = 0_u32;
+        let mut total_mesh_verts = 0_u32;
         let mut total_draws = 0_u32;
         let rgba_pipe = self.rgba_pipe;
         let palette_pipe = self.palette_pipe;
+        let mesh_caster_pipe = self.mesh_caster_pipe;
+        let white_1x1_bg = self.white_1x1_bg;
 
         for map_idx in 0..self.active {
             let slot_size = self.maps[map_idx].size;
             let color_tex = self.maps[map_idx].entry.texture;
             let view_bg = self.maps[map_idx].view_bg;
             let vbo = self.maps[map_idx].vbo;
+            let mesh_cam_bg = self.maps[map_idx].mesh_cam_bg;
+            let mesh_vbo = self.maps[map_idx].mesh_vbo;
             let depth_tex = self
                 .depth_pool
                 .iter()
@@ -2424,9 +2666,46 @@ impl OcclusionMap2dPass {
 
             total_instances = total_instances
                 .saturating_add(u32::try_from(self.maps[map_idx].instances.len()).unwrap_or(0));
+            total_mesh_verts = total_mesh_verts
+                .saturating_add(u32::try_from(self.maps[map_idx].mesh_verts.len()).unwrap_or(0));
 
-            let mut temp_bgs: Vec<BindGroupHandle> =
-                Vec::with_capacity(self.maps[map_idx].batches.len());
+            let mut temp_bgs: Vec<BindGroupHandle> = Vec::with_capacity(
+                self.maps[map_idx].batches.len() + self.maps[map_idx].mesh_batches.len(),
+            );
+            let mut prepared_meshes: Vec<(BindGroupHandle, std::ops::Range<u32>)> =
+                Vec::with_capacity(self.maps[map_idx].mesh_batches.len());
+            for mb in &self.maps[map_idx].mesh_batches {
+                let bg = if let Some(tex) = mb.texture {
+                    match gpu.create_bind_group(&BindGroupDesc {
+                        label: "occlusion_map_2d_mesh_tex_bg".to_owned(),
+                        layout: self.mesh_tex_bgl,
+                        entries: vec![
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::Texture(tex),
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::Sampler(self.nearest_sampler),
+                            },
+                        ],
+                    }) {
+                        Ok(bg) => {
+                            temp_bgs.push(bg);
+                            bg
+                        }
+                        Err(err) => {
+                            for b in temp_bgs {
+                                let _ = gpu.destroy_bind_group(b);
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    white_1x1_bg
+                };
+                prepared_meshes.push((bg, mb.range.clone()));
+            }
             let mut prepared: Vec<(bool, BindGroupHandle, u32, u32)> =
                 Vec::with_capacity(self.maps[map_idx].batches.len());
             for run in &self.maps[map_idx].batches {
@@ -2495,6 +2774,18 @@ impl OcclusionMap2dPass {
                     }),
                 },
                 |rp| {
+                    // Draw oblique 2.5D mesh shadow casters FIRST (`0xffff` group ID), so equal-height
+                    // ties under strict `CompareOp::Greater` retain `0xffff` (`origin/main` parity):
+                    if !prepared_meshes.is_empty() {
+                        rp.set_pipeline(mesh_caster_pipe)?;
+                        rp.set_bind_group(0, mesh_cam_bg)?;
+                        rp.set_vertex_buffer(0, mesh_vbo)?;
+                        for (tex_bg, range) in &prepared_meshes {
+                            rp.set_bind_group(1, *tex_bg)?;
+                            rp.draw(range.clone(), 0..1);
+                            total_draws = total_draws.saturating_add(1);
+                        }
+                    }
                     for &(is_pal, tex_bg, start, count) in &prepared {
                         rp.set_pipeline(if is_pal { palette_pipe } else { rgba_pipe })?;
                         rp.set_bind_group(0, view_bg)?;
@@ -2517,6 +2808,7 @@ impl OcclusionMap2dPass {
             elevation_adjustments: self.elevation_adjustments,
             oversized_maps: self.oversized_maps,
             part_instances: total_instances,
+            oblique_mesh_vertices: total_mesh_verts,
             draw_calls: total_draws,
         })
     }
@@ -2532,6 +2824,7 @@ impl OcclusionMap2dPass {
         let w = rect.width().max(1);
         let h = rect.height().max(1);
         let view_bgl = self.view_bgl;
+        let mesh_cam_bgl = self.mesh_cam_bgl;
         gpu.run_transactional(|gpu| {
             let texture = gpu.create_texture(&TextureDesc {
                 label: "proxy_height_group_map_2d".to_owned(),
@@ -2566,6 +2859,29 @@ impl OcclusionMap2dPass {
                 size_bytes: (init_cap * std::mem::size_of::<ProxyInstance2d>()) as u64,
                 usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
             })?;
+            let mesh_cam_ubo = gpu.create_buffer(&BufferDesc {
+                label: "occlusion_map_2d_mesh_cam_ubo".to_owned(),
+                size_bytes: std::mem::size_of::<ObliqueShadowCamUniform2d>() as u64,
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            })?;
+            let mesh_cam_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "occlusion_map_2d_mesh_cam_bg".to_owned(),
+                layout: mesh_cam_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: mesh_cam_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })?;
+            let init_mesh_cap = 32_usize;
+            let mesh_vbo = gpu.create_buffer(&BufferDesc {
+                label: "occlusion_map_2d_mesh_vbo".to_owned(),
+                size_bytes: (init_mesh_cap * std::mem::size_of::<GpuObliqueVertex2d>()) as u64,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            })?;
             Ok(OcclusionMapSlot2d {
                 entry: GpuOcclusionMapEntry2d {
                     rect,
@@ -2581,6 +2897,12 @@ impl OcclusionMap2dPass {
                 vbo_cap: init_cap,
                 instances: Vec::with_capacity(init_cap),
                 batches: Vec::new(),
+                mesh_cam_ubo,
+                mesh_cam_bg,
+                mesh_vbo,
+                mesh_vbo_cap: init_mesh_cap,
+                mesh_verts: Vec::with_capacity(init_mesh_cap),
+                mesh_batches: Vec::new(),
             })
         })
     }
@@ -2591,6 +2913,9 @@ impl OcclusionMap2dPass {
             let _ = gpu.destroy_bind_group(m.view_bg);
             let _ = gpu.destroy_buffer(m.view_ubo);
             let _ = gpu.destroy_buffer(m.vbo);
+            let _ = gpu.destroy_bind_group(m.mesh_cam_bg);
+            let _ = gpu.destroy_buffer(m.mesh_cam_ubo);
+            let _ = gpu.destroy_buffer(m.mesh_vbo);
             let _ = gpu.destroy_texture(m.entry.texture);
         }
         for d in self.depth_pool {
@@ -2598,11 +2923,18 @@ impl OcclusionMap2dPass {
         }
         let _ = gpu.destroy_render_pipeline(self.rgba_pipe);
         let _ = gpu.destroy_render_pipeline(self.palette_pipe);
+        let _ = gpu.destroy_render_pipeline(self.mesh_caster_pipe);
         let _ = gpu.destroy_shader(self.rgba_shader);
         let _ = gpu.destroy_shader(self.palette_shader);
+        let _ = gpu.destroy_shader(self.mesh_caster_shader);
+        let _ = gpu.destroy_bind_group(self.white_1x1_bg);
+        let _ = gpu.destroy_texture(self.white_1x1_tex);
+        let _ = gpu.destroy_sampler(self.nearest_sampler);
         let _ = gpu.destroy_bind_group_layout(self.view_bgl);
         let _ = gpu.destroy_bind_group_layout(self.rgba_bgl);
         let _ = gpu.destroy_bind_group_layout(self.palette_bgl);
+        let _ = gpu.destroy_bind_group_layout(self.mesh_cam_bgl);
+        let _ = gpu.destroy_bind_group_layout(self.mesh_tex_bgl);
     }
 }
 
@@ -2662,6 +2994,18 @@ mod tests {
             ..ShaderContract::default()
         };
         validate_contract(&pal_contract).unwrap();
+
+        let mesh_caster_contract = ShaderContract {
+            name: "oblique_mesh_shadow_caster_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: OBLIQUE_MESH_SHADOW_CASTER_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_oblique_mesh_caster"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_oblique_mesh_caster"),
+            ],
+            ..ShaderContract::default()
+        };
+        validate_contract(&mesh_caster_contract).unwrap();
     }
 
     #[test]

@@ -76,6 +76,7 @@ struct CompiledMaterial2d {
     aux_bgl: Option<BindGroupLayoutHandle>,
     aux_bg: Option<BindGroupHandle>,
     revision: u64,
+    content_hash: u64,
 }
 
 impl CompiledMaterial2d {
@@ -321,6 +322,7 @@ impl MaterialLibrary2d {
             mix(&mut h, &len_u64.to_le_bytes());
             mix(&mut h, id.as_bytes());
             mix(&mut h, &prog.revision.to_le_bytes());
+            mix(&mut h, &prog.content_hash.to_le_bytes());
         }
         h
     }
@@ -495,6 +497,34 @@ impl MaterialLibrary2d {
                 sample_count: 1,
             })?);
 
+            let content_hash = {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                let mix = |state: &mut u64, bytes: &[u8]| {
+                    for &b in bytes {
+                        *state ^= u64::from(b);
+                        *state = state.wrapping_mul(0x0100_0000_01b3);
+                    }
+                };
+                if let Ok(def_json) = serde_json::to_vec(&def) {
+                    let jl = u64::try_from(def_json.len()).unwrap_or(0);
+                    mix(&mut h, &jl.to_le_bytes());
+                    mix(&mut h, &def_json);
+                }
+                let sl = u64::try_from(shader_source.len()).unwrap_or(0);
+                mix(&mut h, &sl.to_le_bytes());
+                mix(&mut h, shader_source.as_bytes());
+                let il = u64::try_from(images.len()).unwrap_or(0);
+                mix(&mut h, &il.to_le_bytes());
+                for img in images {
+                    mix(&mut h, &img.width.to_le_bytes());
+                    mix(&mut h, &img.height.to_le_bytes());
+                    let bl = u64::try_from(img.rgba8.len()).unwrap_or(0);
+                    mix(&mut h, &bl.to_le_bytes());
+                    mix(&mut h, &img.rgba8);
+                }
+                h
+            };
+
             Ok(CompiledMaterial2d {
                 def,
                 shader,
@@ -503,6 +533,7 @@ impl MaterialLibrary2d {
                 aux_bgl,
                 aux_bg,
                 revision,
+                content_hash,
             })
         })();
 
@@ -572,7 +603,6 @@ impl MaterialLibrary2d {
         rect_px: Option<[u32; 4]>,
     ) -> Result<Stage, GpuError> {
         let (target_w, target_h) = gpu.texture_dimensions(target_tex)?;
-        let scratch = self.ensure_scratch(gpu, target_w, target_h)?;
         let prog = self
             .materials
             .get(id)
@@ -595,16 +625,20 @@ impl MaterialLibrary2d {
                     field: "MaterialInstance2d.overrides",
                     detail,
                 })?;
+        let pipeline = prog.pipeline;
+        let aux_bg = prog.aux_bg;
+        let stage = prog.def.stage;
 
         let [rx, ry, rw, rh] = rect_px.unwrap_or([0, 0, target_w, target_h]);
         if rx >= target_w || ry >= target_h || rw == 0 || rh == 0 {
-            return Ok(prog.def.stage);
+            return Ok(stage);
         }
         let cw = rx.saturating_add(rw).min(target_w).saturating_sub(rx);
         let ch = ry.saturating_add(rh).min(target_h).saturating_sub(ry);
         if cw == 0 || ch == 0 {
-            return Ok(prog.def.stage);
+            return Ok(stage);
         }
+        let scratch = self.ensure_scratch(gpu, target_w, target_h)?;
 
         let uniform = MaterialEffectUniform2d {
             color,
@@ -618,10 +652,6 @@ impl MaterialLibrary2d {
             extra: [[0.0; 4]; 32],
         };
         gpu.write_buffer(self.effect_ubo, 0, bytemuck::bytes_of(&uniform))?;
-
-        let pipeline = prog.pipeline;
-        let aux_bg = prog.aux_bg;
-        let stage = prog.def.stage;
 
         let bg0 = gpu.create_bind_group(&BindGroupDesc {
             label: "material2d_post_bg0".to_owned(),
@@ -706,6 +736,17 @@ impl MaterialLibrary2d {
             return Err(GpuError::InvalidDescriptor {
                 field: "source_rect_px",
                 detail: "Stage::Surface frame width and height must be non-zero".to_owned(),
+            });
+        }
+        let (src_w, src_h) = gpu.texture_dimensions(source_tex)?;
+        if sx.checked_add(fw).is_none_or(|ex| ex > src_w)
+            || sy.checked_add(fh).is_none_or(|ey| ey > src_h)
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "source_rect_px",
+                detail: format!(
+                    "Stage::Surface source_rect_px [{sx}, {sy}, {fw}, {fh}] exceeds source {src_w}x{src_h}"
+                ),
             });
         }
         let (out_w, out_h) = gpu.texture_dimensions(out_tex)?;

@@ -466,6 +466,363 @@ const _: () = {
     assert!(std::mem::size_of::<GpuObliqueVertex2d>() == 56);
 };
 
+impl GpuObliqueVertex2d {
+    /// `56`-byte vertex buffer layout (`@location(0)` `xyh`, `@location(1)` `uv`, `@location(2)`
+    /// `tint`, `@location(3)` `cutoff`, `@location(4)` `normal`, `@location(5)` `mesh_index`).
+    #[must_use]
+    pub fn vertex_layout() -> VertexBufferLayout {
+        VertexBufferLayout {
+            array_stride: 56,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    format: VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                VertexAttribute {
+                    format: VertexFormat::Float32x2,
+                    offset: 12,
+                    shader_location: 1,
+                },
+                VertexAttribute {
+                    format: VertexFormat::Float32x4,
+                    offset: 20,
+                    shader_location: 2,
+                },
+                VertexAttribute {
+                    format: VertexFormat::Float32,
+                    offset: 36,
+                    shader_location: 3,
+                },
+                VertexAttribute {
+                    format: VertexFormat::Float32x3,
+                    offset: 40,
+                    shader_location: 4,
+                },
+                VertexAttribute {
+                    format: VertexFormat::Uint32,
+                    offset: 52,
+                    shader_location: 5,
+                },
+            ],
+        }
+    }
+}
+
+/// `+100 km`-safe `f64` 2.5D oblique mesh submission for [`crate::OcclusionMap2dPass`] (`0xffff`
+/// directional shadow casting) and [`crate::Lit2dPass`] (`Absolute`-mode lit mesh shading &
+/// `(Y + H)` Z-buffered sprite crossing).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObliqueMeshInput2d {
+    /// Deterministic entity/mesh ID (breaks draw-order ties and determines `mesh_index`).
+    pub stable_id: u64,
+    /// Validated `(X, Y, H)` triangle geometry.
+    pub geometry: Arc<ObliqueGeometry2d>,
+    /// Optional `Rgba8Unorm` GPU texture handle (`None` binds a `1×1` opaque white texture).
+    pub texture: Option<TextureHandle>,
+    /// `f64` world-space ground-plane translation `[tx, ty]` in world pixels (`+100 km`-safe).
+    pub translation_world: [f64; 2],
+    /// Ground-plane rotation in radians around `+H`.
+    pub rotation_rad: f32,
+    /// Ground-plane `[sx, sy]` scale (`[1.0, 1.0]` default).
+    pub scale: [f32; 2],
+    /// Constant world-pixel height added to scaled vertex `H` (`0.0` default).
+    pub base_height: f32,
+    /// Multiplier on local vertex `position[2]` (`1.0` default).
+    pub height_scale: f32,
+    /// Cutout threshold (`rgba.a <= alpha_cutoff` discards; `0.5` default).
+    pub alpha_cutoff: f32,
+    /// Optional directional wrap override (`None` uses [`crate::LightingSettings2d::wrap`]).
+    pub wrap_override: Option<f32>,
+    /// Hardware face culling for forward lit drawing (`CullMode::None` default; shadow casting
+    /// always uses `CullMode::None` per `origin/main`).
+    pub cull_mode: CullMode,
+}
+
+impl ObliqueMeshInput2d {
+    /// Creates an [`ObliqueMeshInput2d`] with identity transform, `alpha_cutoff = 0.5`, and `CullMode::None`.
+    #[must_use]
+    pub fn new(
+        stable_id: u64,
+        geometry: Arc<ObliqueGeometry2d>,
+        texture: Option<TextureHandle>,
+    ) -> Self {
+        Self {
+            stable_id,
+            geometry,
+            texture,
+            translation_world: [0.0, 0.0],
+            rotation_rad: 0.0,
+            scale: [1.0, 1.0],
+            base_height: 0.0,
+            height_scale: 1.0,
+            alpha_cutoff: 0.5,
+            wrap_override: None,
+            cull_mode: CullMode::None,
+        }
+    }
+
+    /// Sets `f64` world-space `translation_world` (`[tx, ty]` in world pixels).
+    #[must_use]
+    pub const fn with_translation_world(mut self, translation_world: [f64; 2]) -> Self {
+        self.translation_world = translation_world;
+        self
+    }
+
+    /// Sets ground-plane `rotation_rad`.
+    #[must_use]
+    pub const fn with_rotation_rad(mut self, rotation_rad: f32) -> Self {
+        self.rotation_rad = rotation_rad;
+        self
+    }
+
+    /// Sets ground-plane `scale`.
+    #[must_use]
+    pub const fn with_scale(mut self, scale: [f32; 2]) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Sets `base_height` added to vertex `H`.
+    #[must_use]
+    pub const fn with_base_height(mut self, base_height: f32) -> Self {
+        self.base_height = base_height;
+        self
+    }
+
+    /// Sets `height_scale` multiplying local vertex `H`.
+    #[must_use]
+    pub const fn with_height_scale(mut self, height_scale: f32) -> Self {
+        self.height_scale = height_scale;
+        self
+    }
+
+    /// Sets cutout threshold (`rgba.a <= alpha_cutoff` discards).
+    #[must_use]
+    pub const fn with_alpha_cutoff(mut self, alpha_cutoff: f32) -> Self {
+        self.alpha_cutoff = alpha_cutoff;
+        self
+    }
+
+    /// Overrides directional wrap `w` for this mesh.
+    #[must_use]
+    pub const fn with_wrap(mut self, wrap: f32) -> Self {
+        self.wrap_override = Some(wrap);
+        self
+    }
+
+    /// Sets forward-pass hardware `CullMode`.
+    #[must_use]
+    pub const fn with_cull_mode(mut self, cull_mode: CullMode) -> Self {
+        self.cull_mode = cull_mode;
+        self
+    }
+
+    /// Transforms a local `(X, Y, H)` vertex into world `(X, Y, H)` in `f64`.
+    #[must_use]
+    pub fn transform_vertex_world_f64(&self, local_xyh: [f32; 3]) -> Option<[f64; 3]> {
+        if !self.translation_world[0].is_finite()
+            || !self.translation_world[1].is_finite()
+            || !self.rotation_rad.is_finite()
+            || !self.scale[0].is_finite()
+            || !self.scale[1].is_finite()
+            || !self.base_height.is_finite()
+            || !self.height_scale.is_finite()
+            || !self.alpha_cutoff.is_finite()
+        {
+            return None;
+        }
+        let sx = f64::from(local_xyh[0]) * f64::from(self.scale[0]);
+        let sy = f64::from(local_xyh[1]) * f64::from(self.scale[1]);
+        let (sin_r, cos_r) = f64::from(self.rotation_rad).sin_cos();
+        let wx = self.translation_world[0] + (sx * cos_r - sy * sin_r);
+        let wy = self.translation_world[1] + (sx * sin_r + sy * cos_r);
+        let wh =
+            f64::from(self.base_height) + f64::from(local_xyh[2]) * f64::from(self.height_scale);
+        (wx.is_finite() && wy.is_finite() && wh.is_finite()).then_some([wx, wy, wh])
+    }
+
+    /// Computes world `(X, Y, H)` AABB `(min, max)` in `f64` (`+100 km`-safe).
+    #[must_use]
+    pub fn world_bounds_f64(&self) -> Option<([f64; 3], [f64; 3])> {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &x in &[self.geometry.min[0], self.geometry.max[0]] {
+            for &y in &[self.geometry.min[1], self.geometry.max[1]] {
+                for &h in &[self.geometry.min[2], self.geometry.max[2]] {
+                    let p = self.transform_vertex_world_f64([x, y, h])?;
+                    for ax in 0..3 {
+                        lo[ax] = lo[ax].min(p[ax]);
+                        hi[ax] = hi[ax].max(p[ax]);
+                    }
+                }
+            }
+        }
+        (lo.iter().all(|v| v.is_finite()) && hi.iter().all(|v| v.is_finite())).then_some((lo, hi))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExpandedObliqueMeshBatch2d {
+    pub texture: Option<TextureHandle>,
+    pub cull_mode: CullMode,
+    pub range: Range<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpandedObliqueMeshInfo2d {
+    pub rel_bounds: ([f32; 3], [f32; 3]),
+    pub wrap_override: Option<f32>,
+}
+
+pub(crate) fn expand_oblique_mesh_inputs_2d(
+    world_origin_f64: [f64; 2],
+    meshes: &[ObliqueMeshInput2d],
+    force_double_sided: bool,
+    out_verts: &mut Vec<GpuObliqueVertex2d>,
+    out_batches: &mut Vec<ExpandedObliqueMeshBatch2d>,
+    out_infos: &mut Vec<ExpandedObliqueMeshInfo2d>,
+) -> u32 {
+    out_verts.clear();
+    out_batches.clear();
+    out_infos.clear();
+    if meshes.is_empty() {
+        return 0;
+    }
+    let mut order: Vec<(u64, usize)> = meshes
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.stable_id, i))
+        .collect();
+    order.sort_by_key(|&(id, i)| (id, i));
+
+    let max_verts = usize::try_from(MAX_OBLIQUE_VERTICES_2D).unwrap_or(32_768);
+    let mut drawn_meshes = 0_u32;
+    for (_, idx) in order {
+        let m = &meshes[idx];
+        let Some((lo_f64, hi_f64)) = m.world_bounds_f64() else {
+            continue;
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let rel_lo = [
+            (lo_f64[0] - world_origin_f64[0]) as f32,
+            (lo_f64[1] - world_origin_f64[1]) as f32,
+            lo_f64[2] as f32,
+        ];
+        #[allow(clippy::cast_possible_truncation)]
+        let rel_hi = [
+            (hi_f64[0] - world_origin_f64[0]) as f32,
+            (hi_f64[1] - world_origin_f64[1]) as f32,
+            hi_f64[2] as f32,
+        ];
+        if !rel_lo.iter().all(|v| v.is_finite()) || !rel_hi.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let tri_indices = m.geometry.indices();
+        if out_verts.len().saturating_add(tri_indices.len()) > max_verts {
+            break;
+        }
+        let Ok(start_u32) = u32::try_from(out_verts.len()) else {
+            break;
+        };
+        let verts = m.geometry.vertices();
+        let cutoff = if m.alpha_cutoff.is_finite() {
+            m.alpha_cutoff.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mut valid_mesh = true;
+        for tri in tri_indices.as_chunks::<3>().0 {
+            let (Some(v0), Some(v1), Some(v2)) = (
+                verts.get(usize::try_from(tri[0]).unwrap_or(usize::MAX)),
+                verts.get(usize::try_from(tri[1]).unwrap_or(usize::MAX)),
+                verts.get(usize::try_from(tri[2]).unwrap_or(usize::MAX)),
+            ) else {
+                valid_mesh = false;
+                break;
+            };
+            let (Some(w0), Some(w1), Some(w2)) = (
+                m.transform_vertex_world_f64(v0.position),
+                m.transform_vertex_world_f64(v1.position),
+                m.transform_vertex_world_f64(v2.position),
+            ) else {
+                valid_mesh = false;
+                break;
+            };
+            let e1 = [w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2]];
+            let e2 = [w2[0] - w0[0], w2[1] - w0[1], w2[2] - w0[2]];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            let nlen = (cx * cx + cy * cy + cz * cz).sqrt();
+            #[allow(clippy::cast_possible_truncation)]
+            let mut n = if nlen.is_finite() && nlen > 1e-12 {
+                [(cx / nlen) as f32, (cy / nlen) as f32, (cz / nlen) as f32]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            if n[1] + n[2] < 0.0 {
+                n = [-n[0], -n[1], -n[2]];
+            }
+            for (sv, w) in [(v0, w0), (v1, w1), (v2, w2)] {
+                #[allow(clippy::cast_possible_truncation)]
+                let xyh_rel = [
+                    (w[0] - world_origin_f64[0]) as f32,
+                    (w[1] - world_origin_f64[1]) as f32,
+                    w[2] as f32,
+                ];
+                if !xyh_rel.iter().all(|v| v.is_finite()) {
+                    valid_mesh = false;
+                    break;
+                }
+                out_verts.push(GpuObliqueVertex2d {
+                    xyh: xyh_rel,
+                    uv: sv.uv,
+                    tint: sv.tint,
+                    cutoff,
+                    normal: n,
+                    mesh_index: drawn_meshes,
+                });
+            }
+            if !valid_mesh {
+                break;
+            }
+        }
+        let Ok(end_u32) = u32::try_from(out_verts.len()) else {
+            break;
+        };
+        if !valid_mesh || end_u32 <= start_u32 {
+            out_verts.truncate(usize::try_from(start_u32).unwrap_or(0));
+            continue;
+        }
+        out_infos.push(ExpandedObliqueMeshInfo2d {
+            rel_bounds: (rel_lo, rel_hi),
+            wrap_override: m.wrap_override,
+        });
+        drawn_meshes = drawn_meshes.saturating_add(1);
+        let eff_cull = if force_double_sided {
+            CullMode::None
+        } else {
+            m.cull_mode
+        };
+        if let Some(last) = out_batches.last_mut()
+            && last.texture == m.texture
+            && last.cull_mode == eff_cull
+            && last.range.end == start_u32
+        {
+            last.range.end = end_u32;
+        } else {
+            out_batches.push(ExpandedObliqueMeshBatch2d {
+                texture: m.texture,
+                cull_mode: eff_cull,
+                range: start_u32..end_u32,
+            });
+        }
+    }
+    drawn_meshes
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ObliqueMeshCamUniformGpu {
@@ -1161,42 +1518,7 @@ impl Oblique2dResources {
             }
         };
 
-        let mesh_vbl = VertexBufferLayout {
-            array_stride: 56,
-            step_mode: VertexStepMode::Vertex,
-            attributes: vec![
-                VertexAttribute {
-                    format: VertexFormat::Float32x3,
-                    offset: 0,
-                    shader_location: 0,
-                },
-                VertexAttribute {
-                    format: VertexFormat::Float32x2,
-                    offset: 12,
-                    shader_location: 1,
-                },
-                VertexAttribute {
-                    format: VertexFormat::Float32x4,
-                    offset: 20,
-                    shader_location: 2,
-                },
-                VertexAttribute {
-                    format: VertexFormat::Float32,
-                    offset: 36,
-                    shader_location: 3,
-                },
-                VertexAttribute {
-                    format: VertexFormat::Float32x3,
-                    offset: 40,
-                    shader_location: 4,
-                },
-                VertexAttribute {
-                    format: VertexFormat::Uint32,
-                    offset: 52,
-                    shader_location: 5,
-                },
-            ],
-        };
+        let mesh_vbl = GpuObliqueVertex2d::vertex_layout();
 
         let mesh_pipe = match gpu.create_render_pipeline(&RenderPipelineDesc {
             label: "renderer2d_oblique_mesh_pipe".to_owned(),

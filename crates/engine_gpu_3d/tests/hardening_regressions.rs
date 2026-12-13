@@ -3888,3 +3888,256 @@ fn repro_s34_bug10_particle_pool3d_wide_range_overflow_f64_cone_axis_and_nan_bil
         "BillboardBatch3d::build_vertices must skip billboards/trail points with non-finite world positions instead of snapping them onto the camera lens"
     );
 }
+
+#[test]
+fn repro_s35_bug7_height_fog_evaluates_extreme_altitude_falloff_in_f64_and_apply_exposed_guards_nan()
+ {
+    use engine_gpu_3d::{
+        Fog3dSettings, HeightFogEvalParams3d, HeightFogSample3d, HeightFogSettings3d,
+        evaluate_exponential_height_fog_cpu,
+    };
+    use glam::Vec3;
+
+    // 1. Horizontal ray at deep finite altitude (`y = -1.0e37`, `falloff = 50.0`) previously overflowed
+    //    `a0 = a1 = -Inf`, mapped `a_min -> +80.0`, and computed `abs_u = (-Inf - -Inf).abs() = NaN -> tau = 0.0`!
+    let deep = evaluate_exponential_height_fog_cpu(&HeightFogEvalParams3d {
+        camera_pos_yup: Vec3::new(0.0, -1.0e37, 0.0),
+        fragment_pos_yup: Vec3::new(0.0, -1.0e37, -100.0),
+        settings: HeightFogSettings3d::default().with_height_falloff_per_m(50.0),
+        env_fog_density: Some(1.0),
+        sky_zenith_linear: Vec3::splat(0.5),
+        sky_ground_bounce_linear: Vec3::splat(0.2),
+        sky_intensity: 1.0,
+        primary_sun_dir_yup: None,
+        primary_sun_color_linear: Vec3::ZERO,
+    });
+    assert!(
+        (deep.optical_depth_tau - 80.0).abs() < 1e-4 && (deep.fog_factor - 0.95).abs() < 1e-4,
+        "deep low-altitude fog must saturate to max optical depth instead of collapsing to 0: {deep:?}"
+    );
+
+    let (_, world_fog_f) = Fog3dSettings {
+        enabled: true,
+        density: 1.0,
+        height_falloff: 50.0,
+        height_base_world: 1.0e18,
+        max_opacity: 0.9,
+        ..Fog3dSettings::default()
+    }
+    .evaluate_world_cpu([0.0, -1.0e18, 0.0], [0.0, -1.0e18, -100.0], [0.0, 1.0, 0.0]);
+    assert!((world_fog_f - 0.9).abs() < 1e-4);
+
+    // 2. `HeightFogSample3d::apply_exposed_linear` must sanitize `NaN` `fog_factor` / `inscatter_linear` / `exposure`!
+    let nan_sample = HeightFogSample3d {
+        effective_fog_density: 0.1,
+        optical_depth_tau: 1.0,
+        fog_factor: f32::NAN,
+        inscatter_linear: Vec3::splat(f32::NAN),
+    };
+    let blended = nan_sample.apply_exposed_linear(Vec3::new(0.4, 0.5, 0.6), 1.0);
+    assert!(
+        blended.is_finite(),
+        "HeightFogSample3d::apply_exposed_linear must never emit NaN: {blended:?}"
+    );
+}
+
+#[test]
+fn repro_s35_bug8_point_and_spot_shadow_view_matrices_avoid_ulp_cancellation_at_2e7m_and_f64_sun_dir()
+ {
+    use engine_gpu_3d::{
+        Camera3d, DirectionalLight3d, PointLight3d, SpotLight3d, point_light_cube_face_view_projs,
+        spot_light_view_proj_camera_relative,
+    };
+    use glam::Vec4;
+
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        ..Camera3d::default()
+    };
+    // 1. At `2.0e7` m (`> 2^24`), `eye_rel + Vec3::X == eye_rel` in `f32`, which previously collapsed
+    //    both `+X` (`faces[0]`) and `-X` (`faces[1]`) cube faces to duplicates of `-Z` (`faces[5]`)!
+    let pt = PointLight3d {
+        position_world: [2.0e7, 0.0, 0.0],
+        radius: 20.0,
+        casts_shadow: true,
+        ..PointLight3d::default()
+    };
+    let faces = point_light_cube_face_view_projs(&pt, &cam);
+    assert_ne!(
+        faces[0], faces[1],
+        "+X and -X point-shadow cube faces must not collapse to identical matrices at 2e7 m"
+    );
+    assert_ne!(
+        faces[0], faces[5],
+        "+X point-shadow cube face must point along +X rather than falling back to -Z at 2e7 m"
+    );
+    // Spot light pointing `+X` at `2.0e7` m must project a point 4 m ahead (`[2.0e7 + 4.0, 0, 0]`) to NDC center `(0, 0)` with `w = 4.0`!
+    let spot = SpotLight3d {
+        position_world: [2.0e7, 0.0, 0.0],
+        direction: [1.0, 0.0, 0.0],
+        range: 20.0,
+        casts_shadow: true,
+        ..SpotLight3d::default()
+    };
+    let spot_vp = spot_light_view_proj_camera_relative(&spot, &cam);
+    let target_rel = cam.relative_position([2.0e7 + 4.0, 0.0, 0.0]);
+    let clip = spot_vp * Vec4::new(target_rel.x, target_rel.y, target_rel.z, 1.0);
+    assert!(
+        (clip.w - 4.0).abs() < 4.0
+            && (clip.x / clip.w).abs() < 1e-3
+            && (clip.y / clip.w).abs() < 1e-3,
+        "spot_light_view_proj_camera_relative at 2e7 m must aim along +X instead of -Z fallback: clip={clip:?}"
+    );
+
+    // 2. `DirectionalLight3d::normalized_direction` must normalize `[1.0e20, 0.0, 0.0]` in `f64` -> `+X` (not `+Y` fallback)!
+    let sun_dir = DirectionalLight3d {
+        direction_to_light: [1.0e20, 0.0, 0.0],
+        ..DirectionalLight3d::default()
+    }
+    .normalized_direction();
+    assert!(
+        (sun_dir.x - 1.0).abs() < 1e-6 && sun_dir.y.abs() < 1e-6,
+        "DirectionalLight3d::normalized_direction must not overflow [1e20, 0, 0] to +Y: {sun_dir:?}"
+    );
+}
+
+#[test]
+fn repro_s35_bug9_morph_clip_handles_inf_duration_unsorted_nan_keyframes_and_wide_mesh_deltas() {
+    use engine_gpu_3d::{MeshData3d, MorphClip3d, MorphTarget3d, MorphWeightKeyframe3d, Vertex3d};
+
+    // 1. `duration_s = +Inf` on `sample_at_tick(..., looping=true)` must not compute `rem_euclid(Inf) = NaN -> t = 0.0`!
+    let clip_inf = MorphClip3d {
+        name: "inf_dur".to_owned(),
+        duration_s: f32::INFINITY,
+        target_count: 1,
+        keyframes: vec![
+            MorphWeightKeyframe3d {
+                time_s: 0.0,
+                weights: vec![0.0],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 1.0,
+                weights: vec![1.0],
+            },
+        ],
+    };
+    let w_inf = clip_inf.sample_at_tick(30, 60, true);
+    assert!(
+        (w_inf[0] - 0.5).abs() < 1e-5,
+        "sample_at_tick at 30/60s with non-finite duration_s must sample t=0.5 -> 0.5, got {w_inf:?}"
+    );
+
+    // 2. Unsorted keyframes + `NaN`-timestamped keyframe must sort finite keyframes monotonically and drop `NaN` timestamps!
+    let clip_unsorted = MorphClip3d {
+        name: "unsorted".to_owned(),
+        duration_s: 2.0,
+        target_count: 1,
+        keyframes: vec![
+            MorphWeightKeyframe3d {
+                time_s: f32::NAN,
+                weights: vec![99.0],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 0.0,
+                weights: vec![0.0],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 2.0,
+                weights: vec![1.0],
+            },
+            MorphWeightKeyframe3d {
+                time_s: 1.0,
+                weights: vec![0.2],
+            },
+        ],
+    };
+    let w_mid = clip_unsorted.sample_weights(1.5, false);
+    assert!(
+        (w_mid[0] - 0.6).abs() < 1e-5,
+        "unsorted keyframes [0->0, 1->0.2, 2->1.0] at t=1.5 must interpolate 0.6, got {w_mid:?}"
+    );
+
+    // 3. `MorphTarget3d::from_mesh_delta` must subtract in `f64` and clamp to finite `f32` instead of overflowing to `±Inf`!
+    let base = MeshData3d {
+        vertices: vec![Vertex3d {
+            position: [-2.0e38, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            joints_packed: 0,
+            weights: [255, 0, 0, 0],
+        }],
+        indices: vec![0],
+    };
+    let deformed = MeshData3d {
+        vertices: vec![Vertex3d {
+            position: [2.0e38, f32::NAN, 0.0],
+            ..base.vertices[0]
+        }],
+        indices: vec![0],
+    };
+    let delta = MorphTarget3d::from_mesh_delta("wide", &base, &deformed).unwrap();
+    assert!(
+        delta.position_deltas[0].iter().all(|v| v.is_finite()),
+        "MorphTarget3d::from_mesh_delta must produce finite f32 deltas without ±Inf/NaN: {:?}",
+        delta.position_deltas[0]
+    );
+}
+
+#[test]
+fn repro_s35_bug10_model_matrix_sanitizes_yaw_scale_mirrored_det_uses_f64_and_instance_gpu_sanitizes_tint()
+ {
+    use engine_gpu_3d::{Camera3d, InstanceGpu3d, Transform3dOverride, is_model_mirrored_3d};
+    use glam::{Mat4, Vec3};
+
+    // 1. `Camera3d::model_matrix_camera_relative` must sanitize non-finite yaw and scale axes instead of producing `NaN`!
+    let m = Camera3d::default().model_matrix_camera_relative(
+        [1.0, 2.0, -3.0],
+        f32::NAN,
+        [f32::INFINITY, 1.0, 1.0],
+    );
+    assert!(
+        m.is_finite(),
+        "Camera3d::model_matrix_camera_relative must sanitize non-finite rotation_y/scale: {m:?}"
+    );
+
+    // 2. `is_model_mirrored_3d` must evaluate the 3x3 determinant sign in `f64` so mirrored large (`1e14`)
+    //    and miniature (`1e-15`) scales still detect winding reversal!
+    assert!(
+        is_model_mirrored_3d(Mat4::from_scale(Vec3::new(-1.0e14, 1.0e14, 1.0e14))),
+        "is_model_mirrored_3d must detect negative determinant on 1e14 scale without f32 -Inf rejection"
+    );
+    assert!(
+        is_model_mirrored_3d(Mat4::from_scale(Vec3::new(-1.0e-15, 1.0e-15, 1.0e-15))),
+        "is_model_mirrored_3d must detect negative determinant on 1e-15 scale without f32 -0.0 underflow"
+    );
+
+    // 3. `Transform3dOverride::Quat` with tiny valid `f32` magnitude (`1e-15`) must normalize via pre-scaled `f64`!
+    let rot_tiny = Transform3dOverride::resolve_rot_scale_mat4(
+        Some(Transform3dOverride::Quat([0.0, 1.0e-15, 0.0, 0.0])), // 180° Y rotation!
+        0.0,
+        [1.0, 1.0, 1.0],
+    );
+    assert!(
+        (rot_tiny.x_axis.x - (-1.0)).abs() < 1e-5,
+        "Transform3dOverride::Quat([0, 1e-15, 0, 0]) must normalize to 180° Y rotation instead of identity: {rot_tiny:?}"
+    );
+
+    // 4. `InstanceGpu3d` must sanitize `NaN`, `±Inf`, and negative RGB tints!
+    let inst = InstanceGpu3d::batched_with_pick_id_and_selection(
+        0,
+        0,
+        0,
+        Mat4::IDENTITY,
+        [f32::NAN, -2.0, f32::INFINITY],
+        false,
+    );
+    assert!(
+        inst.tint_flag[0].is_finite()
+            && inst.tint_flag[0] >= 0.0
+            && inst.tint_flag[1] == 0.0
+            && inst.tint_flag[2].is_finite(),
+        "InstanceGpu3d must sanitize non-finite and negative tint channels: {:?}",
+        inst.tint_flag
+    );
+}

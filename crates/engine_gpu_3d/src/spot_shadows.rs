@@ -14,7 +14,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
-use crate::camera3d::{Camera3d, SpotLight3d, look_at_rh, perspective_rh_zo};
+use crate::camera3d::{Camera3d, SpotLight3d, look_to_rh, perspective_rh_zo};
 
 /// Maximum simultaneous perspective shadow-casting spotlights packed in the `2×2` atlas.
 pub const MAX_SHADOW_SPOT_LIGHTS_3D: u32 = 4;
@@ -79,7 +79,7 @@ pub fn spot_light_view_proj_camera_relative(spot: &SpotLight3d, camera: &Camera3
         }
     };
     let up = if dir.y.abs() > 0.97 { Vec3::Z } else { Vec3::Y };
-    let view = look_at_rh(eye_rel, eye_rel + dir, up);
+    let view = look_to_rh(eye_rel, dir, up);
     let outer = if spot.outer_angle_rad.is_finite() {
         spot.outer_angle_rad.clamp(0.05, 1.48)
     } else {

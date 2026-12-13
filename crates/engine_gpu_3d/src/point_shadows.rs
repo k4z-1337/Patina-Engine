@@ -16,7 +16,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
-use crate::camera3d::{Camera3d, PointLight3d, look_at_rh, perspective_rh_zo};
+use crate::camera3d::{Camera3d, PointLight3d, look_to_rh, perspective_rh_zo};
 
 /// Maximum simultaneous omnidirectional 360° shadow-casting point lights (`2 × 6 = 12` faces).
 pub const MAX_SHADOW_POINT_LIGHTS_3D: u32 = 2;
@@ -105,7 +105,7 @@ pub fn point_light_cube_face_view_projs(light: &PointLight3d, camera: &Camera3d)
 
     let mut mats = [Mat4::IDENTITY; 6];
     for (i, &(dir, up)) in FACE_DIRS.iter().enumerate() {
-        let view = look_at_rh(eye_rel, eye_rel + dir, up);
+        let view = look_to_rh(eye_rel, dir, up);
         mats[i] = proj * view;
     }
     mats

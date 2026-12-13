@@ -50,6 +50,13 @@ pub struct DeclaredPass {
     pub requires_compute: bool,
     /// Whether this pass specifically requires storage buffers (`capabilities.has_storage_buffers`).
     pub requires_storage_buffers: bool,
+    /// Whether this pass specifically requires indirect draw/dispatch (`capabilities.has_indirect_draw`).
+    #[serde(default)]
+    pub requires_indirect_draw: bool,
+    /// Whether this pass specifically requires float16 HDR render targets (`capabilities.has_hdr_render_targets`),
+    /// as opposed to logical HDR targets that transparently fall back to scaled SDR on Tier0.
+    #[serde(default)]
+    pub requires_hdr: bool,
     /// Logical target names read by this pass.
     pub inputs: Vec<String>,
     /// Logical target names written by this pass.
@@ -70,6 +77,8 @@ impl Default for DeclaredPass {
             required_tier: GpuTier::Tier0WebGl2Compat,
             requires_compute: false,
             requires_storage_buffers: false,
+            requires_indirect_draw: false,
+            requires_hdr: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             enabled: true,
@@ -391,16 +400,28 @@ impl PassPlan {
             }
         }
 
-        // Verify deterministic read-after-write ordering across active passes.
+        // Verify deterministic read-after-write ordering across active passes, substituting any
+        // activated fallback pass into the execution slot of the primary pass that triggered it.
         let mut produced: BTreeSet<&str> = target_external
             .iter()
             .filter_map(|(&name, &external)| external.then_some(name))
             .collect();
+        let mut emitted: BTreeSet<usize> = BTreeSet::new();
         let mut active_passes = Vec::new();
-        for (idx, pass) in self.passes.iter().enumerate() {
-            if !will_run[idx] {
+        for (root_idx, root_pass) in self.passes.iter().enumerate() {
+            if fallback_targets.contains(root_pass.name.as_str()) {
                 continue;
             }
+            let mut cur_idx = root_idx;
+            while let Some(ResolvedPassStatus::SubstitutedByFallback { fallback, .. }) =
+                statuses.get(&self.passes[cur_idx].name)
+            {
+                cur_idx = pass_index[fallback.as_str()];
+            }
+            if !will_run[cur_idx] || !emitted.insert(cur_idx) {
+                continue;
+            }
+            let pass = &self.passes[cur_idx];
             for input in &pass.inputs {
                 if !produced.contains(input.as_str()) {
                     return Err(PassValidationError::UninitializedRead {
@@ -431,6 +452,12 @@ fn missing_requirement(pass: &DeclaredPass, caps: &GpuCapabilities) -> Option<St
     }
     if pass.requires_storage_buffers && !caps.has_storage_buffers {
         return Some("storage buffers".to_owned());
+    }
+    if pass.requires_indirect_draw && !caps.has_indirect_draw {
+        return Some("indirect draw".to_owned());
+    }
+    if pass.requires_hdr && !caps.has_hdr_render_targets {
+        return Some("hdr_render_targets".to_owned());
     }
     None
 }

@@ -2742,6 +2742,22 @@ impl GpuDevice {
             }
         }
         for (i, ct) in desc.color_targets.iter().enumerate() {
+            if ct.format.is_depth() {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "ColorTargetState.format",
+                    detail: format!(
+                        "render pipeline `{}` target {i}: depth/stencil format {:?} cannot be used as a color target",
+                        desc.label, ct.format
+                    ),
+                });
+            }
+            if ct.format == TextureFormat::Rgba16Float && !capabilities.has_hdr_render_targets {
+                return Err(GpuError::UnsupportedCapability {
+                    capability: "hdr_render_targets",
+                    active_tier: capabilities.tier,
+                    fix_hint: "use TextureFormat::Rgba8Unorm when capabilities.has_hdr_render_targets is false",
+                });
+            }
             if let BlendMode::Custom(state) = ct.blend
                 && !state.is_valid()
             {
@@ -2771,6 +2787,17 @@ impl GpuDevice {
                     });
                 }
             }
+        }
+        if let Some(d) = desc.depth
+            && !d.format.is_depth()
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "DepthState.format",
+                detail: format!(
+                    "render pipeline `{}` depth format {:?} is not a depth/stencil format",
+                    desc.label, d.format
+                ),
+            });
         }
         if ext.stencil.is_enabled() && !desc.depth.is_some_and(|d| d.format.has_stencil()) {
             return Err(GpuError::InvalidDescriptor {
@@ -3686,9 +3713,21 @@ impl FrameEncoder {
         }
 
         let mut pass_extent: Option<(u32, u32, u32)> = None;
+        let mut seen_color_targets: Vec<ColorTarget> =
+            Vec::with_capacity(desc.color_attachments.len() * 2);
         let mut color_attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> =
             Vec::with_capacity(desc.color_attachments.len());
         for attachment in &desc.color_attachments {
+            if seen_color_targets.contains(&attachment.target) {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "ColorAttachment.target",
+                    detail: format!(
+                        "render pass `{}` binds duplicate/aliased color target {:?}",
+                        desc.label, attachment.target
+                    ),
+                });
+            }
+            seen_color_targets.push(attachment.target);
             let resolve_view = |target: ColorTarget,
                                 field: &'static str|
              -> Result<
@@ -3698,6 +3737,15 @@ impl FrameEncoder {
                 match target {
                     ColorTarget::Texture(tex) => {
                         let entry = gpu.textures.get(tex.index(), tex.generation())?;
+                        if entry.desc.format.is_depth() {
+                            return Err(GpuError::InvalidDescriptor {
+                                field,
+                                detail: format!(
+                                    "texture `{}` has depth format {:?} and cannot be bound as a color attachment",
+                                    entry.desc.label, entry.desc.format
+                                ),
+                            });
+                        }
                         if !entry.desc.usage.contains(TextureUsage::RENDER_ATTACHMENT) {
                             return Err(GpuError::InvalidDescriptor {
                                 field,
@@ -3749,6 +3797,16 @@ impl FrameEncoder {
             }
             let resolve_target = match attachment.resolve_target {
                 Some(rt) => {
+                    if seen_color_targets.contains(&rt) {
+                        return Err(GpuError::InvalidDescriptor {
+                            field: "ColorAttachment.resolve_target",
+                            detail: format!(
+                                "render pass `{}` binds duplicate/aliased resolve_target {rt:?}",
+                                desc.label
+                            ),
+                        });
+                    }
+                    seen_color_targets.push(rt);
                     let (rview, rw, rh, rs, rfmt) =
                         resolve_view(rt, "ColorAttachment.resolve_target")?;
                     if ts <= 1 {

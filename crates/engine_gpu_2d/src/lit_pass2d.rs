@@ -36,12 +36,17 @@ use crate::light_proxy2d::{
     LightProxy2d, LightingSettings2d, part_aabb_2d, srgb_decode_2d, srgb_tables_2d, unit_tint_2d,
 };
 use crate::lighting_25d::{LightGroup2d, LitMode2d, LitSurface2d, SpriteEmissive2d};
+use crate::oblique::{
+    ExpandedObliqueMeshBatch2d, ExpandedObliqueMeshInfo2d, GpuObliqueVertex2d, ObliqueMeshInput2d,
+    expand_oblique_mesh_inputs_2d,
+};
 use crate::proxy_occlusion2d::{
     CasterGroupKey2d, ExtractedDirectionalLight2d, OcclusionMap2dPass, ProxyInstance2d,
     ProxySpriteSource2d,
 };
 use crate::renderer::{MaskInteraction, SpriteMaskInteraction};
 use crate::sort_key::RenderLayer2d;
+use crate::world_space::OBLIQUE_HEIGHT_RANGE_2D;
 
 /// Maximum `f32x4` words addressable in `material_table` (`2^24 = 16,777,216` exact integer `f32` addresses).
 pub const MAX_LIT_MATERIAL_WORDS_2D: usize = 1 << 24;
@@ -624,6 +629,10 @@ pub struct LitPassStats2d {
     pub rig_is_reference: bool,
     /// Whether dual-target `lamp_share` MRT (`@location(1)` `R8Unorm`) was rendered.
     pub graded_mrt: bool,
+    /// Number of 2.5D [`ObliqueMeshInput2d`] meshes rendered in the middle Z-buffered phase.
+    pub oblique_meshes_drawn: u32,
+    /// Total [`GpuObliqueVertex2d`] vertices rendered across oblique meshes.
+    pub oblique_mesh_vertices: u32,
     /// GPU draw calls issued.
     pub draw_calls: u32,
 }
@@ -638,8 +647,8 @@ pub struct LitFrame2d<'a> {
     /// Optional `R8Unorm` `lamp_share` second color target (`graded == true` dual-target MRT for
     /// downstream `GRADE_2D_WGSL` `light_grade_bypass`; cleared to `TRANSPARENT` when `clear_color` is `Some`).
     pub lamp_share_target: Option<TextureHandle>,
-    /// Optional stencil/depth attachment (required only when sprites use non-`None` `stencil_mask`
-    /// or depth testing).
+    /// Optional stencil/depth attachment (when `None` and `!oblique_meshes.is_empty()`, [`Lit2dPass`]
+    /// lazily manages an internal `Depth24PlusStencil8` Z-buffer cleared to `1.0`).
     pub depth_stencil_target: Option<DepthAttachment>,
     /// Target attachment dimensions `[width, height]` in pixels (`>= 1`).
     pub target_size: [u32; 2],
@@ -651,6 +660,9 @@ pub struct LitFrame2d<'a> {
     pub density: u32,
     /// Global local-lamp & emissive intensity multiplier `g` (`look.lights.intensity.max(0.0)`, `1.0` default).
     pub lamp_intensity_scale: f32,
+    /// Whether `LightingTier2d::Lit` shading is active (`true` default; `false` runs unlit oblique
+    /// `(Y + H)` depth-crossing mode matching `origin/main` when `oblique_meshes` are present on an unlit frame).
+    pub lighting_enabled: bool,
     /// Active 2.5D lighting settings.
     pub settings: &'a LightingSettings2d,
     /// Active 2.5D directional, sky, reference, point, and spot light rig.
@@ -661,6 +673,9 @@ pub struct LitFrame2d<'a> {
     pub contacts_texture: Option<TextureHandle>,
     /// Ordered 2D ground & sprite receivers to shade.
     pub sprites: &'a [LitSpriteInput2d],
+    /// Optional 2.5D `(X, Y, H)` oblique meshes shaded in `Absolute` mode and Z-buffered (`Y + H`)
+    /// between ground (`< RenderLayer2d::ACTORS`) and crossing actor/foreground sprites.
+    pub oblique_meshes: &'a [ObliqueMeshInput2d],
 }
 
 /// Shared WGSL shader body for RGBA (`fs_lit`, `fs_graded_sprite`) forward 2.5D lighting
@@ -1214,6 +1229,82 @@ fn fs_graded_sprite(p: LitVertex) -> GradedSprite {
     let raw = textureSample(sprite_texture, sprite_sampler, p.uv);
     let out = shade_world(p, raw);
     return GradedSprite(out.color, vec4<f32>(out.share, 0.0, 0.0, out.color.a));
+}
+
+struct ObliqueSpriteEval {
+    color: vec4<f32>,
+    share: f32,
+    depth: f32,
+};
+
+fn evaluate_oblique_sprite(p: LitVertex, raw: vec4<f32>) -> ObliqueSpriteEval {
+    var color = raw * p.color;
+    if (color.a <= 0.0) {
+        discard;
+    }
+    var share: f32 = 0.0;
+    if (rig.oblique.z > 0.5) {
+        let lit = shade_world(p, raw);
+        color = lit.color;
+        share = lit.share;
+    }
+    var depth: f32 = 0.0;
+    if (p.metadata.y != 0u) {
+        let zoom_prod = max(rig.grid.z * rig.grid.w, 1.0);
+        let plane = (rig.grid.xy + p.pos.xy) / zoom_prod;
+        let mat = p.metadata.x;
+        let surface = word(mat);
+        var h = surface.w;
+        if (p.metadata.y == 2u) {
+            h = surface.w + max(0.0, p.foot_scale.y - plane.y);
+        } else if (p.metadata.y >= 3u) {
+            h = surface.w + max(0.0, p.foot_scale.y - plane.y);
+            let geom = word(mat + 1u);
+            let count = u32(max(geom.x, 0.0));
+            if (count > 0u) {
+                var inside = false;
+                if (geom.y >= 0.0) {
+                    let sz = vec2<i32>(textureDimensions(receiver_mask));
+                    let max_c = max(sz - vec2<i32>(1, 1), vec2<i32>(0, 0));
+                    let tc = clamp(vec2<i32>(floor(p.uv * vec2<f32>(sz))), vec2<i32>(0, 0), max_c);
+                    inside = textureLoad(receiver_mask, tc, 0).r > (127.0 / 255.0);
+                }
+                let local = (plane - p.foot_scale.xy) / p.foot_scale.zw;
+                let o = vec3<f32>(local, 0.0);
+                let hit = reconstruct(mat, o, count, geom.y, inside);
+                if (hit.index >= 0) {
+                    h = surface.w + hit.h * p.foot_scale.w;
+                }
+            }
+        }
+        depth = clamp((plane.y + 2.0 * h) * rig.oblique.x + rig.oblique.y, 0.0, 1.0);
+    }
+    return ObliqueSpriteEval(color, share, depth);
+}
+
+struct ObliqueCardOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_oblique_card(p: LitVertex) -> ObliqueCardOut {
+    let raw = textureSample(sprite_texture, sprite_sampler, p.uv);
+    let ev = evaluate_oblique_sprite(p, raw);
+    return ObliqueCardOut(ev.color, ev.depth);
+}
+
+struct GradedObliqueCardOut {
+    @location(0) color: vec4<f32>,
+    @location(1) share: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_graded_oblique_card(p: LitVertex) -> GradedObliqueCardOut {
+    let raw = textureSample(sprite_texture, sprite_sampler, p.uv);
+    let ev = evaluate_oblique_sprite(p, raw);
+    return GradedObliqueCardOut(ev.color, vec4<f32>(ev.share, 0.0, 0.0, ev.color.a), ev.depth);
 }
 "#;
 
@@ -1780,7 +1871,321 @@ fn fs_graded_palette(p: LitVertex) -> GradedSprite {
     let out = shade_world(p, raw);
     return GradedSprite(out.color, vec4<f32>(out.share, 0.0, 0.0, out.color.a));
 }
+
+struct ObliqueSpriteEval {
+    color: vec4<f32>,
+    share: f32,
+    depth: f32,
+};
+
+fn evaluate_oblique_sprite(p: LitVertex, raw: vec4<f32>) -> ObliqueSpriteEval {
+    var color = raw * p.color;
+    if (color.a <= 0.0) {
+        discard;
+    }
+    var share: f32 = 0.0;
+    if (rig.oblique.z > 0.5) {
+        let lit = shade_world(p, raw);
+        color = lit.color;
+        share = lit.share;
+    }
+    var depth: f32 = 0.0;
+    if (p.metadata.y != 0u) {
+        let zoom_prod = max(rig.grid.z * rig.grid.w, 1.0);
+        let plane = (rig.grid.xy + p.pos.xy) / zoom_prod;
+        let mat = p.metadata.x;
+        let surface = word(mat);
+        var h = surface.w;
+        if (p.metadata.y == 2u) {
+            h = surface.w + max(0.0, p.foot_scale.y - plane.y);
+        } else if (p.metadata.y >= 3u) {
+            h = surface.w + max(0.0, p.foot_scale.y - plane.y);
+            let geom = word(mat + 1u);
+            let count = u32(max(geom.x, 0.0));
+            if (count > 0u) {
+                var inside = false;
+                if (geom.y >= 0.0) {
+                    let sz = vec2<i32>(textureDimensions(receiver_mask));
+                    let max_c = max(sz - vec2<i32>(1, 1), vec2<i32>(0, 0));
+                    let tc = clamp(vec2<i32>(floor(p.uv * vec2<f32>(sz))), vec2<i32>(0, 0), max_c);
+                    inside = textureLoad(receiver_mask, tc, 0).r > (127.0 / 255.0);
+                }
+                let local = (plane - p.foot_scale.xy) / p.foot_scale.zw;
+                let o = vec3<f32>(local, 0.0);
+                let hit = reconstruct(mat, o, count, geom.y, inside);
+                if (hit.index >= 0) {
+                    h = surface.w + hit.h * p.foot_scale.w;
+                }
+            }
+        }
+        depth = clamp((plane.y + 2.0 * h) * rig.oblique.x + rig.oblique.y, 0.0, 1.0);
+    }
+    return ObliqueSpriteEval(color, share, depth);
+}
+
+struct ObliqueCardOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_oblique_palette(p: LitVertex) -> ObliqueCardOut {
+    let raw = sample_palette_raw(p);
+    let ev = evaluate_oblique_sprite(p, raw);
+    return ObliqueCardOut(ev.color, ev.depth);
+}
+
+struct GradedObliqueCardOut {
+    @location(0) color: vec4<f32>,
+    @location(1) share: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_graded_oblique_palette(p: LitVertex) -> GradedObliqueCardOut {
+    let raw = sample_palette_raw(p);
+    let ev = evaluate_oblique_sprite(p, raw);
+    return GradedObliqueCardOut(ev.color, vec4<f32>(ev.share, 0.0, 0.0, ev.color.a), ev.depth);
+}
 "#;
+
+/// Forward 2.5D `Absolute`-mode lit oblique mesh WGSL shader (`vs_oblique_mesh`, `fs_lit_mesh`,
+/// `fs_graded_mesh`; `ADR-0007` + `ADR-0008` & `origin/main:oblique/lit_mesh.wgsl` parity,
+/// `ShaderTier::WebGl2Compat` GLSL ES 3.00 clean).
+pub const LIT_OBLIQUE_MESH_2D_WGSL: &str = r#"
+struct ObliqueMeshCamera2d {
+    view_proj_oblique: mat4x4<f32>,
+};
+
+struct RigUniform2d {
+    sky: vec4<f32>,
+    bounce: vec4<f32>,
+    ref_sky: vec4<f32>,
+    ref_bounce: vec4<f32>,
+    ref_sun: vec4<f32>,
+    ref_ci: vec4<f32>,
+    params: vec4<f32>,
+    ao: vec4<f32>,
+    lights: vec4<f32>,
+    grid: vec4<f32>,
+    map0: vec4<f32>,
+    map1: vec4<f32>,
+    oblique: vec4<f32>,
+    srgb: array<vec4<f32>, 256>,
+};
+
+@group(0) @binding(0) var<uniform> oblique_cam: ObliqueMeshCamera2d;
+@group(1) @binding(0) var sprite_texture: texture_2d<f32>;
+@group(1) @binding(1) var sprite_sampler: sampler;
+@group(2) @binding(0) var<uniform> rig: RigUniform2d;
+@group(2) @binding(1) var material_table: texture_2d<f32>;
+@group(2) @binding(2) var occlusion0: texture_2d<f32>;
+@group(2) @binding(3) var occlusion1: texture_2d<f32>;
+@group(2) @binding(4) var contacts: texture_2d<f32>;
+
+struct ObliqueMeshVsIn {
+    @location(0) xyh: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) cutoff: f32,
+    @location(4) normal: vec3<f32>,
+    @location(5) mesh_index: u32,
+};
+
+struct ObliqueMeshVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec4<f32>,
+    @location(2) @interpolate(flat) cutoff: f32,
+    @location(3) xyh: vec3<f32>,
+    @location(4) @interpolate(flat) normal: vec3<f32>,
+    @location(5) @interpolate(flat) mesh_index: u32,
+};
+
+@vertex
+fn vs_oblique_mesh(in: ObliqueMeshVsIn) -> ObliqueMeshVsOut {
+    var out: ObliqueMeshVsOut;
+    out.clip_pos = oblique_cam.view_proj_oblique * vec4<f32>(in.xyh, 1.0);
+    out.uv = in.uv;
+    out.tint = in.tint;
+    out.cutoff = in.cutoff;
+    out.xyh = in.xyh;
+    out.normal = in.normal;
+    out.mesh_index = in.mesh_index;
+    return out;
+}
+
+fn word(i: u32) -> vec4<f32> {
+    let dims = vec2<u32>(textureDimensions(material_table));
+    let w = max(dims.x, 1u);
+    let coord = vec2<i32>(i32(i % w), i32(i / w));
+    return textureLoad(material_table, coord, 0);
+}
+
+fn band_light(value: f32, bands: f32) -> f32 {
+    let count = max(bands, 1.0);
+    return ceil(clamp(value, 0.0, 1.0) * count) / count;
+}
+
+fn wrapped_band(n: vec3<f32>, l: vec3<f32>, wrap_w: f32) -> f32 {
+    let ndl = (n.x * l.x + n.y * l.y) + n.z * l.z;
+    return band_light((ndl + wrap_w) / (1.0 + wrap_w), rig.params.z);
+}
+
+fn hemisphere(bounce: vec3<f32>, sky: vec3<f32>, height_normal: f32) -> vec3<f32> {
+    let weight = 0.5 + 0.5 * height_normal;
+    return bounce * (1.0 - weight) + sky * weight;
+}
+
+fn encode_byte(value: f32) -> f32 {
+    var result: u32 = 0u;
+    for (var step: u32 = 128u; step != 0u; step = step >> 1u) {
+        let trial = result + step;
+        if (!(value < rig.srgb[trial - 1u].y)) {
+            result = trial;
+        }
+    }
+    return f32(result) / 255.0;
+}
+
+fn luma709(value: vec3<f32>) -> f32 {
+    return (value.r * 0.2126 + value.g * 0.7152) + value.b * 0.0722;
+}
+
+fn mesh_visibility(info: vec4<f32>, map: texture_2d<f32>, p: vec3<f32>) -> f32 {
+    let coord = vec2<i32>(floor(p.xy + p.z * info.zw) - info.xy);
+    let dims = vec2<i32>(textureDimensions(map));
+    if (coord.x < 0 || coord.y < 0 || coord.x >= dims.x || coord.y >= dims.y) {
+        return 1.0;
+    }
+    let texel = textureLoad(map, coord, 0);
+    let z_lo = floor(texel.r * 255.0 + 0.5);
+    let z_hi = floor(texel.g * 255.0 + 0.5);
+    let h = (z_lo + 256.0 * z_hi) / 16.0;
+    return select(1.0, 0.0, h > p.z + rig.lights.z);
+}
+
+struct ShadeMeshOut {
+    color: vec4<f32>,
+    share: f32,
+};
+
+fn shade_oblique_mesh(v: ObliqueMeshVsOut) -> ShadeMeshOut {
+    let rgba = textureSample(sprite_texture, sprite_sampler, v.uv) * v.tint;
+    if (rgba.a <= v.cutoff) {
+        discard;
+    }
+    if (rig.oblique.z <= 0.5) {
+        return ShadeMeshOut(vec4<f32>(rgba.rgb, 1.0), 0.0);
+    }
+    let p = v.xyh;
+    var vis = vec2<f32>(1.0, 1.0);
+    if (rig.lights.w >= 1.0) {
+        vis.x = mesh_visibility(rig.map0, occlusion0, p);
+    }
+    if (rig.lights.w >= 2.0) {
+        vis.y = mesh_visibility(rig.map1, occlusion1, p);
+    }
+    let ao_coord = vec2<i32>(floor(p.xy * rig.grid.z * rig.grid.w) - rig.grid.xy);
+    let contact_dims = vec2<i32>(textureDimensions(contacts));
+    let contact = ao_coord.x >= 0 && ao_coord.y >= 0 && ao_coord.x < contact_dims.x && ao_coord.y < contact_dims.y
+                  && textureLoad(contacts, ao_coord, 0).r > 0.5;
+    let mat = word(u32(max(rig.oblique.w, 0.0)) + v.mesh_index);
+    let lamp_list = u32(max(mat.x, 0.0));
+    let lamp_count = u32(max(mat.y, 0.0));
+    let wrap_w = mat.z;
+    let normal = normalize(v.normal);
+
+    var direct = vec3<f32>(0.0);
+    let dir_count = u32(max(rig.lights.x, 0.0));
+    for (var i: u32 = 0u; i < dir_count; i = i + 1u) {
+        let light = word(2u * i);
+        let ci = word(2u * i + 1u).xyz;
+        var dir_vis: f32 = 1.0;
+        if (light.w == 0.0) {
+            dir_vis = vis.x;
+        }
+        if (light.w == 1.0) {
+            dir_vis = vis.y;
+        }
+        direct = direct + ci * (dir_vis * wrapped_band(normal, light.xyz, wrap_w));
+    }
+
+    var ao: f32 = 0.0;
+    if (contact) {
+        ao = rig.ao.y * band_light(1.0 - p.z / max(rig.ao.x, 0.0001), rig.ao.z);
+    }
+    let env = direct + hemisphere(rig.bounce.xyz, rig.sky.xyz, normal.z) * (1.0 - ao);
+
+    var local = vec3<f32>(0.0);
+    if (rig.lights.y > 0.0) {
+        for (var i: u32 = 0u; i < lamp_count; i = i + 1u) {
+            let address = u32(word(lamp_list + i).x);
+            let sphere = word(address);
+            let delta = sphere.xyz - p;
+            let dist = sqrt((delta.x * delta.x + delta.y * delta.y) + delta.z * delta.z);
+            let axis = word(address + 2u);
+            let lb = band_light(1.0 - dist / max(sphere.w, 0.0001), axis.w);
+            if (lb <= 0.0) {
+                continue;
+            }
+            let l = delta / max(dist, 0.000001);
+            let spot = word(address + 3u);
+            var cone: f32 = 1.0;
+            if (spot.z != 0.0) {
+                let cosine = dot(-l, axis.xyz);
+                if (cosine <= spot.y) {
+                    cone = 0.0;
+                } else if (cosine < spot.x) {
+                    let t = (cosine - spot.y) / max(spot.x - spot.y, 0.000001);
+                    cone = t * t * (3.0 - 2.0 * t);
+                }
+            }
+            if (cone > 0.0) {
+                let lcol = word(address + 1u);
+                local = local + ((rig.lights.y * lcol.xyz) * lcol.w) * ((lb * cone) * wrapped_band(normal, l, wrap_w));
+            }
+        }
+    }
+
+    // Absolute 3D mode (`relative == false`): divides by `E_ref(UP)` so face normals retain full 3D contrast!
+    let up_n = vec3<f32>(0.0, 0.0, 1.0);
+    let reference = hemisphere(rig.ref_bounce.xyz, rig.ref_sky.xyz, up_n.z)
+                  + rig.ref_ci.xyz * wrapped_band(up_n, rig.ref_sun.xyz, wrap_w);
+    let denom = max(reference * rig.params.x, vec3<f32>(1.0e-6));
+    let ratio = min((env + local) / denom, vec3<f32>(rig.params.y));
+    let bytes = vec3<u32>(floor(clamp(rgba.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.5));
+    let art = vec3<f32>(rig.srgb[bytes.x].x, rig.srgb[bytes.y].x, rig.srgb[bytes.z].x);
+    let linear = art * ratio;
+    let env_ratio = min(env / denom, vec3<f32>(rig.params.y));
+    let share = 1.0 - luma709(env_ratio) / max(luma709(ratio), 1.0e-6);
+    let q_share = floor(clamp(share, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+    let encoded = vec3<f32>(encode_byte(linear.r), encode_byte(linear.g), encode_byte(linear.b));
+    return ShadeMeshOut(vec4<f32>(encoded, 1.0), q_share);
+}
+
+@fragment
+fn fs_lit_mesh(v: ObliqueMeshVsOut) -> @location(0) vec4<f32> {
+    return shade_oblique_mesh(v).color;
+}
+
+struct GradedMeshOut {
+    @location(0) color: vec4<f32>,
+    @location(1) share: vec4<f32>,
+};
+
+@fragment
+fn fs_graded_mesh(v: ObliqueMeshVsOut) -> GradedMeshOut {
+    let out = shade_oblique_mesh(v);
+    return GradedMeshOut(out.color, vec4<f32>(out.share, 0.0, 0.0, 1.0));
+}
+"#;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct ObliqueMeshCameraUniform2d {
+    view_proj_oblique: [[f32; 4]; 4],
+}
 
 #[derive(Debug, Clone, Copy)]
 struct UploadedLamp2d {
@@ -1795,6 +2200,7 @@ struct LitBatchRun2d {
     source: ProxySpriteSource2d,
     receiver_mask: Option<TextureHandle>,
     stencil_mask: SpriteMaskInteraction,
+    above_ground: bool,
     range: Range<u32>,
 }
 
@@ -1802,9 +2208,17 @@ struct LitBatchRun2d {
 struct PipelineKey2d {
     is_palette: bool,
     graded: bool,
+    oblique: bool,
     depth_format: Option<TextureFormat>,
     stencil_mode: u8, // 0 = None, 1 = VisibleInside(ch), 2 = VisibleOutside(ch)
     stencil_channel: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MeshPipelineKey2d {
+    graded: bool,
+    depth_format: TextureFormat,
+    cull_mode: CullMode,
 }
 
 fn stencil_state_for_mask_2d(mask: SpriteMaskInteraction) -> (u8, u8, StencilState) {
@@ -1843,10 +2257,23 @@ pub struct Lit2dPass {
     table_size: [u32; 2],
     zero_r8_tex: TextureHandle,
     zero_rgba_tex: TextureHandle,
+    white_rgba_tex: TextureHandle,
+    white_rgba_bg: BindGroupHandle,
     default_mask_bg: BindGroupHandle,
     quad_vbo: BufferHandle,
     mat_vbo: BufferHandle,
     vbo_cap: usize,
+    mesh_cam_ubo: BufferHandle,
+    mesh_cam_bgl: BindGroupLayoutHandle,
+    mesh_cam_bg: BindGroupHandle,
+    mesh_shader: ShaderHandle,
+    mesh_vbo: BufferHandle,
+    mesh_vbo_cap: usize,
+    mesh_verts: Vec<GpuObliqueVertex2d>,
+    mesh_batches: Vec<ExpandedObliqueMeshBatch2d>,
+    mesh_infos: Vec<ExpandedObliqueMeshInfo2d>,
+    mesh_pipelines: HashMap<MeshPipelineKey2d, RenderPipelineHandle>,
+    auto_depth: Option<(TextureHandle, [u32; 2])>,
     pipelines: HashMap<PipelineKey2d, RenderPipelineHandle>,
     words: Vec<[f32; 4]>,
     lamps: Vec<UploadedLamp2d>,
@@ -2029,6 +2456,29 @@ impl Lit2dPass {
             ..TextureDesc::default()
         })?;
         gpu.write_texture_2d(zero_rgba_tex, &[0, 0, 0, 0])?;
+        let white_rgba_tex = gpu.create_texture(&TextureDesc {
+            label: "lit_2d_white_rgba8".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(white_rgba_tex, &[255, 255, 255, 255])?;
+        let white_rgba_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "lit_2d_white_rgba_bg".to_owned(),
+            layout: rgba_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(white_rgba_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(nearest_sampler),
+                },
+            ],
+        })?;
 
         let default_mask_bg = gpu.create_bind_group(&BindGroupDesc {
             label: "lit_2d_empty_mask_bg".to_owned(),
@@ -2051,6 +2501,43 @@ impl Lit2dPass {
             usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
         })?;
 
+        let mesh_cam_ubo = gpu.create_buffer(&BufferDesc {
+            label: "lit_2d_oblique_mesh_cam_ubo".to_owned(),
+            size_bytes: std::mem::size_of::<ObliqueMeshCameraUniform2d>() as u64,
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        })?;
+        let mesh_cam_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "lit_2d_oblique_mesh_cam_bgl".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let mesh_cam_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "lit_2d_oblique_mesh_cam_bg".to_owned(),
+            layout: mesh_cam_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: mesh_cam_ubo,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let mesh_shader = gpu.create_shader(&ShaderDesc {
+            label: "lit_oblique_mesh_2d".to_owned(),
+            wgsl: LIT_OBLIQUE_MESH_2D_WGSL.to_owned(),
+        })?;
+        let init_mesh_cap = 32_usize;
+        let mesh_vbo = gpu.create_buffer(&BufferDesc {
+            label: "lit_2d_oblique_mesh_vbo".to_owned(),
+            size_bytes: (init_mesh_cap * std::mem::size_of::<GpuObliqueVertex2d>()) as u64,
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+
         let mut pass = Self {
             view_ubo,
             view_bgl,
@@ -2068,10 +2555,23 @@ impl Lit2dPass {
             table_size: [table_w, 1],
             zero_r8_tex,
             zero_rgba_tex,
+            white_rgba_tex,
+            white_rgba_bg,
             default_mask_bg,
             quad_vbo,
             mat_vbo,
             vbo_cap: init_cap,
+            mesh_cam_ubo,
+            mesh_cam_bgl,
+            mesh_cam_bg,
+            mesh_shader,
+            mesh_vbo,
+            mesh_vbo_cap: init_mesh_cap,
+            mesh_verts: Vec::with_capacity(init_mesh_cap),
+            mesh_batches: Vec::new(),
+            mesh_infos: Vec::new(),
+            mesh_pipelines: HashMap::new(),
+            auto_depth: None,
             pipelines: HashMap::new(),
             words: Vec::new(),
             lamps: Vec::new(),
@@ -2087,6 +2587,7 @@ impl Lit2dPass {
             PipelineKey2d {
                 is_palette: false,
                 graded: false,
+                oblique: false,
                 depth_format: None,
                 stencil_mode: 0,
                 stencil_channel: 0,
@@ -2097,6 +2598,7 @@ impl Lit2dPass {
             PipelineKey2d {
                 is_palette: true,
                 graded: false,
+                oblique: false,
                 depth_format: None,
                 stencil_mode: 0,
                 stencil_channel: 0,
@@ -2114,11 +2616,19 @@ impl Lit2dPass {
         if let Some(&h) = self.pipelines.get(&key) {
             return Ok(h);
         }
-        let (shader, tex_bgl, fs_entry) = match (key.is_palette, key.graded) {
-            (false, false) => (self.rgba_shader, self.rgba_bgl, "fs_lit"),
-            (true, false) => (self.palette_shader, self.palette_bgl, "fs_lit_palette"),
-            (false, true) => (self.rgba_shader, self.rgba_bgl, "fs_graded_sprite"),
-            (true, true) => (self.palette_shader, self.palette_bgl, "fs_graded_palette"),
+        let (shader, tex_bgl, fs_entry) = match (key.is_palette, key.graded, key.oblique) {
+            (false, false, false) => (self.rgba_shader, self.rgba_bgl, "fs_lit"),
+            (true, false, false) => (self.palette_shader, self.palette_bgl, "fs_lit_palette"),
+            (false, true, false) => (self.rgba_shader, self.rgba_bgl, "fs_graded_sprite"),
+            (true, true, false) => (self.palette_shader, self.palette_bgl, "fs_graded_palette"),
+            (false, false, true) => (self.rgba_shader, self.rgba_bgl, "fs_oblique_card"),
+            (true, false, true) => (self.palette_shader, self.palette_bgl, "fs_oblique_palette"),
+            (false, true, true) => (self.rgba_shader, self.rgba_bgl, "fs_graded_oblique_card"),
+            (true, true, true) => (
+                self.palette_shader,
+                self.palette_bgl,
+                "fs_graded_oblique_palette",
+            ),
         };
         let mut color_targets = vec![ColorTargetState {
             format: TextureFormat::Rgba8Unorm,
@@ -2133,7 +2643,11 @@ impl Lit2dPass {
         let depth = key.depth_format.map(|format| DepthState {
             format,
             depth_write: false,
-            depth_compare: CompareOp::Always,
+            depth_compare: if key.oblique {
+                CompareOp::LessEqual
+            } else {
+                CompareOp::Always
+            },
             bias: Default::default(),
         });
         let stencil = match key.stencil_mode {
@@ -2142,9 +2656,10 @@ impl Lit2dPass {
         };
         let desc = RenderPipelineDesc {
             label: format!(
-                "lit_2d_pipe_pal{}_gr{}_st{}_{}",
+                "lit_2d_pipe_pal{}_gr{}_ob{}_st{}_{}",
                 u8::from(key.is_palette),
                 u8::from(key.graded),
+                u8::from(key.oblique),
                 key.stencil_mode,
                 key.stencil_channel
             ),
@@ -2174,6 +2689,51 @@ impl Lit2dPass {
             gpu.create_render_pipeline(&desc)?
         };
         self.pipelines.insert(key, handle);
+        Ok(handle)
+    }
+
+    fn ensure_mesh_pipeline(
+        &mut self,
+        gpu: &mut GpuDevice,
+        key: MeshPipelineKey2d,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        if let Some(&h) = self.mesh_pipelines.get(&key) {
+            return Ok(h);
+        }
+        let mut color_targets = vec![ColorTargetState {
+            format: TextureFormat::Rgba8Unorm,
+            blend: BlendMode::Opaque,
+        }];
+        if key.graded {
+            color_targets.push(ColorTargetState {
+                format: TextureFormat::R8Unorm,
+                blend: BlendMode::Opaque,
+            });
+        }
+        let fs_entry = if key.graded {
+            "fs_graded_mesh"
+        } else {
+            "fs_lit_mesh"
+        };
+        let handle = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: format!("lit_2d_oblique_mesh_pipe_gr{}", u8::from(key.graded)),
+            shader: self.mesh_shader,
+            vertex_entry: "vs_oblique_mesh".to_owned(),
+            fragment_entry: Some(fs_entry.to_owned()),
+            bind_group_layouts: vec![self.mesh_cam_bgl, self.rgba_bgl, self.globals_bgl],
+            vertex_buffers: vec![GpuObliqueVertex2d::vertex_layout()],
+            color_targets,
+            depth: Some(DepthState {
+                format: key.depth_format,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: Default::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: key.cull_mode,
+            sample_count: 1,
+        })?;
+        self.mesh_pipelines.insert(key, handle);
         Ok(handle)
     }
 
@@ -2480,6 +3040,7 @@ impl Lit2dPass {
         let mut invalid_proxies = 0_u32;
         let mut ordinary_ground: Option<u32> = None;
         let art_zoom_f64 = f64::from(art_zoom);
+        let oblique_active = !frame.oblique_meshes.is_empty();
 
         for sp in frame.sprites {
             if self.quads.len() >= MAX_LIT_INSTANCES_2D {
@@ -2789,11 +3350,13 @@ impl Lit2dPass {
             ));
 
             let mask_handle = valid_mask_tex.map(|(t, _)| t);
+            let above_ground = sp.layer >= RenderLayer2d::ACTORS;
             match self.batches.last_mut() {
                 Some(b)
                     if b.source == sp.source
                         && b.receiver_mask == mask_handle
-                        && b.stencil_mask == sp.stencil_mask =>
+                        && b.stencil_mask == sp.stencil_mask
+                        && (!oblique_active || b.above_ground == above_ground) =>
                 {
                     b.range.end = slot_u32 + 1;
                 }
@@ -2801,8 +3364,114 @@ impl Lit2dPass {
                     source: sp.source,
                     receiver_mask: mask_handle,
                     stencil_mask: sp.stencil_mask,
+                    above_ground,
                     range: slot_u32..slot_u32 + 1,
                 }),
+            }
+        }
+
+        // Expand optional 2.5D `(X, Y, H)` oblique meshes and append per-mesh `[lamp_start, lamp_count, wrap, 0]`
+        // material rows (`origin/main:lit_pass.rs:601-609` parity):
+        self.mesh_verts.clear();
+        self.mesh_batches.clear();
+        self.mesh_infos.clear();
+        let mut drawn_oblique_meshes = 0_u32;
+        if oblique_active {
+            drawn_oblique_meshes = expand_oblique_mesh_inputs_2d(
+                world_origin_f64,
+                frame.oblique_meshes,
+                false,
+                &mut self.mesh_verts,
+                &mut self.mesh_batches,
+                &mut self.mesh_infos,
+            );
+        }
+        let use_oblique_depth = drawn_oblique_meshes > 0;
+        if use_oblique_depth {
+            #[allow(clippy::cast_precision_loss)]
+            let top_rel = (rem_y as f64) / scene_zoom_f64;
+            let view_h_world = f64::from(target_h) / scene_zoom_f64;
+            let bottom_rel = top_rel + view_h_world;
+            let reach = 2.0 * f64::from(OBLIQUE_HEIGHT_RANGE_2D);
+            let near_rel = bottom_rel + reach;
+            let span = view_h_world + 2.0 * reach;
+            #[allow(clippy::cast_possible_truncation)]
+            let dz = (-1.0 / span) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let wz_rel = (near_rel / span) as f32;
+
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let sx = (2.0 * scene_zoom_f64 / f64::from(target_w)) as f32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let sy = (-2.0 * scene_zoom_f64 / f64::from(target_h)) as f32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let tx = (-2.0 * (rem_x as f64) / f64::from(target_w) - 1.0) as f32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let ty = (2.0 * (rem_y as f64) / f64::from(target_h) + 1.0) as f32;
+            let mesh_cam = ObliqueMeshCameraUniform2d {
+                view_proj_oblique: [
+                    [sx, 0.0, 0.0, 0.0],
+                    [0.0, sy, dz, 0.0],
+                    [0.0, -sy, dz, 0.0],
+                    [tx, ty, wz_rel, 1.0],
+                ],
+            };
+            gpu.write_buffer(self.mesh_cam_ubo, 0, bytemuck::bytes_of(&mesh_cam))?;
+
+            let mesh_base_usize = self.words.len();
+            let mesh_count_usize = self.mesh_infos.len();
+            self.words
+                .resize(mesh_base_usize + mesh_count_usize, [0.0; 4]);
+            let default_wrap = if frame.settings.wrap.is_finite() {
+                frame.settings.wrap
+            } else {
+                0.5
+            };
+            let max_lights = frame.settings.max_lights_clamped();
+            let mesh_infos_snapshot = self.mesh_infos.clone();
+            for (mi, info) in mesh_infos_snapshot.iter().enumerate() {
+                let list_start = self.words.len();
+                let cnt =
+                    self.append_culled_lamps(info.rel_bounds.0, info.rel_bounds.1, max_lights);
+                let w_val = info
+                    .wrap_override
+                    .filter(|w| w.is_finite())
+                    .unwrap_or(default_wrap);
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    self.words[mesh_base_usize + mi] = [list_start as f32, cnt as f32, w_val, 0.0];
+                }
+            }
+            if self.words.len() > MAX_LIT_MATERIAL_WORDS_2D {
+                return Err(GpuError::SizeOutOfBounds {
+                    label: "lit_2d_material_words".to_owned(),
+                    requested: self.words.len() as u64,
+                    limit: MAX_LIT_MATERIAL_WORDS_2D as u64,
+                });
+            }
+            #[allow(clippy::cast_precision_loss)]
+            {
+                self.rig_data.oblique = [
+                    dz,
+                    wz_rel,
+                    if frame.lighting_enabled { 1.0 } else { 0.0 },
+                    mesh_base_usize as f32,
+                ];
+            }
+
+            if self.mesh_verts.len() > self.mesh_vbo_cap {
+                let new_cap = self.mesh_verts.len().next_power_of_two();
+                let new_buf = gpu.create_buffer(&BufferDesc {
+                    label: "lit_2d_oblique_mesh_vbo".to_owned(),
+                    size_bytes: (new_cap * std::mem::size_of::<GpuObliqueVertex2d>()) as u64,
+                    usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+                })?;
+                let old = std::mem::replace(&mut self.mesh_vbo, new_buf);
+                let _ = gpu.destroy_buffer(old);
+                self.mesh_vbo_cap = new_cap;
+            }
+            if !self.mesh_verts.is_empty() {
+                gpu.write_buffer(self.mesh_vbo, 0, bytemuck::cast_slice(&self.mesh_verts))?;
             }
         }
 
@@ -2914,15 +3583,55 @@ impl Lit2dPass {
         })?;
 
         let graded = frame.lamp_share_target.is_some();
-        let depth_format = frame
-            .depth_stencil_target
-            .and_then(|d| gpu.texture_format(d.texture).ok());
+        let effective_depth_attachment = if let Some(explicit_depth) = frame.depth_stencil_target {
+            Some(explicit_depth)
+        } else if use_oblique_depth {
+            let need_realloc = self
+                .auto_depth
+                .is_none_or(|(_, sz)| sz != [target_w, target_h]);
+            if need_realloc {
+                let new_d = match gpu.create_texture(&TextureDesc {
+                    label: "lit_2d_auto_oblique_depth".to_owned(),
+                    width: target_w,
+                    height: target_h,
+                    format: TextureFormat::Depth24PlusStencil8,
+                    usage: TextureUsage::RENDER_ATTACHMENT,
+                    ..TextureDesc::default()
+                }) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let _ = gpu.destroy_bind_group(globals_bg);
+                        return Err(err);
+                    }
+                };
+                if let Some((old_d, _)) = self.auto_depth.replace((new_d, [target_w, target_h])) {
+                    let _ = gpu.destroy_texture(old_d);
+                }
+            }
+            self.auto_depth.map(|(tex, _)| DepthAttachment {
+                texture: tex,
+                load: LoadOp::Clear(1.0),
+                store: StoreOp::Discard,
+                stencil: None,
+            })
+        } else {
+            None
+        };
+        let depth_format =
+            effective_depth_attachment.and_then(|d| gpu.texture_format(d.texture).ok());
 
         struct PreparedRun2d {
             pipe: RenderPipelineHandle,
             tex_bg: BindGroupHandle,
             mask_bg: BindGroupHandle,
             stencil_ref: Option<u32>,
+            above_ground: bool,
+            range: Range<u32>,
+        }
+
+        struct PreparedMeshRun2d {
+            pipe: RenderPipelineHandle,
+            tex_bg: BindGroupHandle,
             range: Range<u32>,
         }
 
@@ -2940,6 +3649,7 @@ impl Lit2dPass {
                 PipelineKey2d {
                     is_palette,
                     graded,
+                    oblique: use_oblique_depth,
                     depth_format,
                     stencil_mode: st_mode,
                     stencil_channel: st_ch,
@@ -3036,8 +3746,67 @@ impl Lit2dPass {
                 tex_bg,
                 mask_bg,
                 stencil_ref,
+                above_ground: run.above_ground,
                 range: run.range.clone(),
             });
+        }
+
+        let mut prepared_meshes = Vec::with_capacity(self.mesh_batches.len());
+        if use_oblique_depth && let Some(dfmt) = depth_format {
+            let mesh_batches_snapshot = self.mesh_batches.clone();
+            let white_bg = self.white_rgba_bg;
+            for mb in &mesh_batches_snapshot {
+                let pipe = match self.ensure_mesh_pipeline(
+                    gpu,
+                    MeshPipelineKey2d {
+                        graded,
+                        depth_format: dfmt,
+                        cull_mode: mb.cull_mode,
+                    },
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        for bg in temp_bgs {
+                            let _ = gpu.destroy_bind_group(bg);
+                        }
+                        return Err(err);
+                    }
+                };
+                let tex_bg = if let Some(tex) = mb.texture {
+                    match gpu.create_bind_group(&BindGroupDesc {
+                        label: "lit_2d_oblique_mesh_tex_bg".to_owned(),
+                        layout: self.rgba_bgl,
+                        entries: vec![
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::Texture(tex),
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::Sampler(self.nearest_sampler),
+                            },
+                        ],
+                    }) {
+                        Ok(bg) => {
+                            temp_bgs.push(bg);
+                            bg
+                        }
+                        Err(err) => {
+                            for bg in temp_bgs {
+                                let _ = gpu.destroy_bind_group(bg);
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    white_bg
+                };
+                prepared_meshes.push(PreparedMeshRun2d {
+                    pipe,
+                    tex_bg,
+                    range: mb.range.clone(),
+                });
+            }
         }
 
         let load_color = frame.clear_color.map_or(LoadOp::Load, LoadOp::Clear);
@@ -3064,6 +3833,8 @@ impl Lit2dPass {
         let view_bg = self.view_bg;
         let quad_vbo = self.quad_vbo;
         let mat_vbo = self.mat_vbo;
+        let mesh_cam_bg = self.mesh_cam_bg;
+        let mesh_vbo = self.mesh_vbo;
         let mut draw_calls = 0_u32;
 
         let pass_res = encoder.render_pass(
@@ -3072,24 +3843,78 @@ impl Lit2dPass {
             &RenderPassDesc {
                 label: "world2d_lit_pass".to_owned(),
                 color_attachments,
-                depth_attachment: frame.depth_stencil_target,
+                depth_attachment: effective_depth_attachment,
             },
             |rp| {
-                if !prepared.is_empty() {
-                    rp.set_vertex_buffer(0, quad_vbo)?;
-                    rp.set_vertex_buffer(1, mat_vbo)?;
-                }
-                for run in &prepared {
-                    rp.set_pipeline(run.pipe)?;
-                    if let Some(sref) = run.stencil_ref {
-                        rp.set_stencil_reference(sref);
+                if !use_oblique_depth {
+                    if !prepared.is_empty() {
+                        rp.set_vertex_buffer(0, quad_vbo)?;
+                        rp.set_vertex_buffer(1, mat_vbo)?;
                     }
-                    rp.set_bind_group(0, view_bg)?;
-                    rp.set_bind_group(1, run.tex_bg)?;
-                    rp.set_bind_group(2, globals_bg)?;
-                    rp.set_bind_group(3, run.mask_bg)?;
-                    rp.draw(0..4, run.range.clone());
-                    draw_calls = draw_calls.saturating_add(1);
+                    for run in &prepared {
+                        rp.set_pipeline(run.pipe)?;
+                        if let Some(sref) = run.stencil_ref {
+                            rp.set_stencil_reference(sref);
+                        }
+                        rp.set_bind_group(0, view_bg)?;
+                        rp.set_bind_group(1, run.tex_bg)?;
+                        rp.set_bind_group(2, globals_bg)?;
+                        rp.set_bind_group(3, run.mask_bg)?;
+                        rp.draw(0..4, run.range.clone());
+                        draw_calls = draw_calls.saturating_add(1);
+                    }
+                } else {
+                    // Phase 1: Ground sprites (`layer < RenderLayer2d::ACTORS`) drawn before oblique meshes:
+                    let mut bound_sprite_vbos = false;
+                    for run in prepared.iter().filter(|r| !r.above_ground) {
+                        if !bound_sprite_vbos {
+                            rp.set_vertex_buffer(0, quad_vbo)?;
+                            rp.set_vertex_buffer(1, mat_vbo)?;
+                            bound_sprite_vbos = true;
+                        }
+                        rp.set_pipeline(run.pipe)?;
+                        if let Some(sref) = run.stencil_ref {
+                            rp.set_stencil_reference(sref);
+                        }
+                        rp.set_bind_group(0, view_bg)?;
+                        rp.set_bind_group(1, run.tex_bg)?;
+                        rp.set_bind_group(2, globals_bg)?;
+                        rp.set_bind_group(3, run.mask_bg)?;
+                        rp.draw(0..4, run.range.clone());
+                        draw_calls = draw_calls.saturating_add(1);
+                    }
+                    // Phase 2: Oblique 2.5D lit meshes (`depth_write: true`, `(Y + H)` Z-buffer):
+                    if !prepared_meshes.is_empty() {
+                        rp.set_vertex_buffer(0, mesh_vbo)?;
+                        for mrun in &prepared_meshes {
+                            rp.set_pipeline(mrun.pipe)?;
+                            rp.set_bind_group(0, mesh_cam_bg)?;
+                            rp.set_bind_group(1, mrun.tex_bg)?;
+                            rp.set_bind_group(2, globals_bg)?;
+                            rp.draw(mrun.range.clone(), 0..1);
+                            draw_calls = draw_calls.saturating_add(1);
+                        }
+                        bound_sprite_vbos = false;
+                    }
+                    // Phase 3: Crossing actor/foreground sprites (`layer >= RenderLayer2d::ACTORS`,
+                    // testing per-pixel reconstructed `(Y + H)` `@builtin(frag_depth) <= mesh_depth`):
+                    for run in prepared.iter().filter(|r| r.above_ground) {
+                        if !bound_sprite_vbos {
+                            rp.set_vertex_buffer(0, quad_vbo)?;
+                            rp.set_vertex_buffer(1, mat_vbo)?;
+                            bound_sprite_vbos = true;
+                        }
+                        rp.set_pipeline(run.pipe)?;
+                        if let Some(sref) = run.stencil_ref {
+                            rp.set_stencil_reference(sref);
+                        }
+                        rp.set_bind_group(0, view_bg)?;
+                        rp.set_bind_group(1, run.tex_bg)?;
+                        rp.set_bind_group(2, globals_bg)?;
+                        rp.set_bind_group(3, run.mask_bg)?;
+                        rp.draw(0..4, run.range.clone());
+                        draw_calls = draw_calls.saturating_add(1);
+                    }
                 }
                 Ok(())
             },
@@ -3106,8 +3931,10 @@ impl Lit2dPass {
             material_table_size: self.table_size,
             uploaded_lamps: u32::try_from(self.lamps.len()).unwrap_or(0),
             invalid_proxies,
-            rig_is_reference: rig_is_ref,
+            rig_is_reference: rig_is_ref && frame.lighting_enabled,
             graded_mrt: graded,
+            oblique_meshes_drawn: drawn_oblique_meshes,
+            oblique_mesh_vertices: u32::try_from(self.mesh_verts.len()).unwrap_or(0),
             draw_calls,
         })
     }
@@ -3117,23 +3944,36 @@ impl Lit2dPass {
         for (_, pipe) in self.pipelines {
             let _ = gpu.destroy_render_pipeline(pipe);
         }
+        for (_, pipe) in self.mesh_pipelines {
+            let _ = gpu.destroy_render_pipeline(pipe);
+        }
+        if let Some((dtex, _)) = self.auto_depth {
+            let _ = gpu.destroy_texture(dtex);
+        }
         let _ = gpu.destroy_shader(self.rgba_shader);
         let _ = gpu.destroy_shader(self.palette_shader);
+        let _ = gpu.destroy_shader(self.mesh_shader);
         let _ = gpu.destroy_bind_group(self.view_bg);
+        let _ = gpu.destroy_bind_group(self.white_rgba_bg);
         let _ = gpu.destroy_bind_group(self.default_mask_bg);
+        let _ = gpu.destroy_bind_group(self.mesh_cam_bg);
         let _ = gpu.destroy_bind_group_layout(self.view_bgl);
         let _ = gpu.destroy_bind_group_layout(self.rgba_bgl);
         let _ = gpu.destroy_bind_group_layout(self.palette_bgl);
         let _ = gpu.destroy_bind_group_layout(self.globals_bgl);
         let _ = gpu.destroy_bind_group_layout(self.mask_bgl);
+        let _ = gpu.destroy_bind_group_layout(self.mesh_cam_bgl);
         let _ = gpu.destroy_sampler(self.nearest_sampler);
         let _ = gpu.destroy_buffer(self.view_ubo);
         let _ = gpu.destroy_buffer(self.rig_ubo);
         let _ = gpu.destroy_buffer(self.quad_vbo);
         let _ = gpu.destroy_buffer(self.mat_vbo);
+        let _ = gpu.destroy_buffer(self.mesh_cam_ubo);
+        let _ = gpu.destroy_buffer(self.mesh_vbo);
         let _ = gpu.destroy_texture(self.table_tex);
         let _ = gpu.destroy_texture(self.zero_r8_tex);
         let _ = gpu.destroy_texture(self.zero_rgba_tex);
+        let _ = gpu.destroy_texture(self.white_rgba_tex);
     }
 }
 
@@ -3156,6 +3996,8 @@ mod tests {
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_lit"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_lit"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_sprite"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_oblique_card"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_oblique_card"),
             ],
             ..ShaderContract::default()
         };
@@ -3183,10 +4025,25 @@ mod tests {
                 EntryPointSpec::new(ShaderStage::Vertex, "vs_lit"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_lit_palette"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_palette"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_oblique_palette"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_oblique_palette"),
             ],
             ..ShaderContract::default()
         };
         validate_contract(&pal_contract).unwrap();
+
+        let mesh_contract = ShaderContract {
+            name: "lit_oblique_mesh_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: LIT_OBLIQUE_MESH_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_oblique_mesh"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_lit_mesh"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_mesh"),
+            ],
+            ..ShaderContract::default()
+        };
+        validate_contract(&mesh_contract).unwrap();
     }
 
     #[test]

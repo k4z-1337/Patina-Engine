@@ -13055,6 +13055,7 @@ fn live_2d_gpu_proxy_mask_and_occlusion_map_0lsb_cpu_parity_palette_tie_and_100k
                     lighting_settings: &lighting_settings,
                     shadow_settings: &shadow_settings,
                     sprites: &casters,
+                    oblique_meshes: &[],
                 },
             )
             .unwrap();
@@ -13639,6 +13640,7 @@ fn live_2d_gpu_lit_pass_adr0007_cpu_oracle_parity_dual_target_lamp_share_and_100
                     lighting_settings: settings,
                     shadow_settings: &shadow_settings,
                     sprites: &casters,
+                    oblique_meshes: &[],
                 },
             )
             .unwrap();
@@ -13725,11 +13727,13 @@ fn live_2d_gpu_lit_pass_adr0007_cpu_oracle_parity_dual_target_lamp_share_and_100
                     art_zoom: 1,
                     density: 1,
                     lamp_intensity_scale: if use_reference_hour { 0.0 } else { 1.0 },
+                    lighting_enabled: true,
                     settings,
                     rig: &rig,
                     occlusion_maps: Some(occ_pass),
                     contacts_texture: Some(proxy_pass.mask_texture()),
                     sprites: &sprites,
+                    oblique_meshes: &[],
                 },
             )
             .unwrap();
@@ -14093,6 +14097,680 @@ fn live_2d_gpu_lit_pass_adr0007_cpu_oracle_parity_dual_target_lamp_share_and_100
         card_idx_tex,
         card_pal_tex,
         vfx_tex,
+        color_target,
+        share_target,
+    ] {
+        gpu.destroy_texture(tex).unwrap();
+    }
+
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked pipelines: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind_groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_gpu_oblique_lit_mesh_0xffff_shadow_casting_absolute_shading_sprite_crossing_and_100km() {
+    use std::sync::Arc;
+
+    use engine_gpu::{ClearColor, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        DirectionalRigLight2d, ExtractedDirectionalLight2d, ExtractedLighting2d,
+        ExtractedLitPointLight2d, IRect2d, LightProxy2d, LightReference2d, LightingSettings2d,
+        Lit2dPass, LitFrame2d, LitMode2d, LitSpriteInput2d, LitSurface2d, LookQuality2d,
+        OBLIQUE_MESH_CASTER_GROUP_2D, ObliqueGeometry2d, ObliqueMeshInput2d, OcclusionFrame2d,
+        OcclusionMap2dPass, PaintedLightingRig2d, PartShape2d, ProxyCasterInput2d, ProxyMask2dPass,
+        ProxyMaskFrame2d, ProxyPart2d, ProxySpriteSource2d, ReferenceRig2d, RenderLayer2d,
+        ShadeIn2d, ShadowSettings2d, SkyLight2d, SkyRig2d, select_shadow_lights_2d,
+        shade_painted_art_2d, unpack_occlusion_texel_rgba8_2d,
+    };
+
+    const W: u32 = 48;
+    const H: u32 = 48;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut proxy_pass = ProxyMask2dPass::new(&mut gpu, W, H).unwrap();
+    let mut occ_pass = OcclusionMap2dPass::new(&mut gpu).unwrap();
+    let mut lit_pass = Lit2dPass::new(&mut gpu).unwrap();
+
+    // Textures:
+    let ground_rgb = [110_u8, 134, 96];
+    let ground_rgba = [ground_rgb[0], ground_rgb[1], ground_rgb[2], 255].repeat((W * H) as usize);
+    let ground_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "oblique_lit_ground".to_owned(),
+            width: W,
+            height: H,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(ground_tex, &ground_rgba).unwrap();
+
+    let wall_rgb = [176_u8, 162, 144];
+    let wall_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "oblique_lit_wall".to_owned(),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(
+        wall_tex,
+        &[wall_rgb[0], wall_rgb[1], wall_rgb[2], 255].repeat(4),
+    )
+    .unwrap();
+
+    let roof_rgb = [148_u8, 86, 68];
+    let roof_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "oblique_lit_roof".to_owned(),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(
+        roof_tex,
+        &[roof_rgb[0], roof_rgb[1], roof_rgb[2], 255].repeat(4),
+    )
+    .unwrap();
+
+    // Behind-wall indexed-palette crimson actor (`6x14`, palette row 0 slot 1 = `[220, 44, 58, 255]`):
+    const AW: u32 = 6;
+    const AH: u32 = 14;
+    let behind_indices = vec![1_u8; (AW * AH) as usize];
+    let mut behind_pal = vec![0_u8; 256 * 4];
+    let behind_rgb = [220_u8, 44, 58];
+    behind_pal[4..8].copy_from_slice(&[behind_rgb[0], behind_rgb[1], behind_rgb[2], 255]);
+    let behind_idx_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "oblique_lit_behind_idx".to_owned(),
+            width: AW,
+            height: AH,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(behind_idx_tex, &behind_indices)
+        .unwrap();
+    let behind_pal_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "oblique_lit_behind_pal".to_owned(),
+            width: 256,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(behind_pal_tex, &behind_pal).unwrap();
+
+    // In-front proxy emerald actor (`6x14`, `[44, 212, 118, 255]`):
+    let front_rgb = [44_u8, 212, 118];
+    let front_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "oblique_lit_front".to_owned(),
+            width: AW,
+            height: AH,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(
+        front_tex,
+        &[front_rgb[0], front_rgb[1], front_rgb[2], 255].repeat((AW * AH) as usize),
+    )
+    .unwrap();
+    let front_proxy = LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
+        min: [-3.0, -3.0, 0.0],
+        max: [3.0, 0.0, 14.0],
+    })]);
+
+    let color_target = gpu
+        .create_texture(&TextureDesc {
+            label: "oblique_lit_color_out".to_owned(),
+            width: W,
+            height: H,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let share_target = gpu
+        .create_texture(&TextureDesc {
+            label: "oblique_lit_share_out".to_owned(),
+            width: W,
+            height: H,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    // 2.5D Oblique geometry:
+    // - Vertical `+Y` stone wall at local `Y = 0`, `X in [-12, 12]`, `H in [0, 12]` (screen `Y - H in [-12, 0]`).
+    let wall_geom = Arc::new(
+        ObliqueGeometry2d::quad(
+            [
+                [-12.0, 0.0, 0.0],
+                [12.0, 0.0, 0.0],
+                [12.0, 0.0, 12.0],
+                [-12.0, 0.0, 12.0],
+            ],
+            [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+            [1.0; 4],
+        )
+        .unwrap(),
+    );
+    // - Horizontal `+H` roof deck behind the wall (`Y in [-6, 0]`, `X in [-12, 12]`, `H = 12`).
+    //   With sun from `-Y` (`direction = [0.0, -0.5, 0.866_025_4]`, `d = [0.0, +0.57735]`),
+    //   the roof casts a shadow onto `+Y` ground (`Y in [24..31]`) AND self-shadows the upper wall!
+    let roof_geom = Arc::new(
+        ObliqueGeometry2d::quad(
+            [
+                [-12.0, -6.0, 12.0],
+                [12.0, -6.0, 12.0],
+                [12.0, 0.0, 12.0],
+                [-12.0, 0.0, 12.0],
+            ],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            [1.0; 4],
+        )
+        .unwrap(),
+    );
+
+    // Sun shining from `-Y` (`l = [0.0, -0.5, 0.866_025_4]`, `d = [0.0, +0.577_350_26]`):
+    // - `+H` roof (`n = [0, 0, 1]`): `dot(n, l) = 0.866` (bright!)
+    // - `+Y` front wall (`n = [0, 1, 0]`): `dot(n, l) = -0.5` (shaded dark side in `Absolute` mode!)
+    let sun_dir = [0.0_f32, -0.5, 0.866_025_4];
+    let sky = SkyLight2d::new([0.24, 0.28, 0.36], [0.08, 0.07, 0.06]).with_intensity(1.0);
+    let reference = LightReference2d {
+        sun_direction: sun_dir,
+        sun_color: [1.0, 0.96, 0.90],
+        sun_intensity: 1.1,
+        sky,
+    };
+    let settings = LightingSettings2d {
+        exposure: 1.0,
+        ..LightingSettings2d::default()
+    };
+    let shadow_settings = ShadowSettings2d::default();
+
+    let run_scene = |gpu: &mut GpuDevice,
+                     proxy_pass: &mut ProxyMask2dPass,
+                     occ_pass: &mut OcclusionMap2dPass,
+                     lit_pass: &mut Lit2dPass,
+                     shift: [i32; 2],
+                     lighting_enabled: bool,
+                     with_point_lamp: bool|
+     -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let sx = f64::from(shift[0]);
+        let sy = f64::from(shift[1]);
+        let view_rect = IRect2d::new(shift[0], shift[1], shift[0] + W as i32, shift[1] + H as i32);
+
+        let mut rig = ExtractedLighting2d {
+            directionals: vec![ExtractedDirectionalLight2d {
+                stable_id: 1,
+                direction: sun_dir,
+                color: reference.sun_color,
+                intensity: reference.sun_intensity,
+                shadows: true,
+            }],
+            sky,
+            reference: Some(reference),
+            rig_is_reference_override: None,
+            point_lights: Vec::new(),
+            spot_lights: Vec::new(),
+        };
+        if with_point_lamp {
+            // Warm point lamp right in front of the `+Y` stone wall at `(24, 27, H=5)`:
+            rig.point_lights.push(ExtractedLitPointLight2d::from_srgb8(
+                100,
+                [sx + 24.0, sy + 27.0, 5.0],
+                [255, 195, 115],
+                1.8,
+                16.0,
+                4,
+            ));
+        }
+
+        let oblique_meshes = [
+            ObliqueMeshInput2d::new(10, wall_geom.clone(), Some(wall_tex))
+                .with_translation_world([sx + 24.0, sy + 24.0]),
+            ObliqueMeshInput2d::new(11, roof_geom.clone(), Some(roof_tex))
+                .with_translation_world([sx + 24.0, sy + 24.0]),
+        ];
+
+        // Tie-test sprite caster at `(15, 22)` with height `12.0` (exact tie with `H=12` roof -> `0xffff` wins!)
+        // and taller sprite caster at `(33, 22)` with height `15.0` (`> 12` -> dense sprite group `2` wins!):
+        let tie_caster = ProxyCasterInput2d::rgba_proxy(
+            50,
+            front_tex,
+            [1, 1],
+            [0.0, 0.0],
+            [sx + 15.0, sy + 22.0],
+            LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
+                min: [-1.0, -1.0, 0.0],
+                max: [1.0, 1.0, 12.0],
+            })]),
+        );
+        let tall_caster = ProxyCasterInput2d::rgba_proxy(
+            60,
+            front_tex,
+            [1, 1],
+            [0.0, 0.0],
+            [sx + 33.0, sy + 22.0],
+            LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
+                min: [-2.0, -2.0, 0.0],
+                max: [2.0, 2.0, 15.0],
+            })]),
+        );
+        let casters = [tie_caster, tall_caster];
+        let shadow_lights = select_shadow_lights_2d(&rig.directionals, &settings);
+
+        let mut enc = gpu.create_encoder("oblique_lit_2d_proof");
+        let occ_stats = occ_pass
+            .prepare_and_encode(
+                gpu,
+                &mut enc,
+                &OcclusionFrame2d {
+                    view_rect,
+                    art_zoom: 1,
+                    quality: LookQuality2d::Medium,
+                    lights: shadow_lights,
+                    extra_receiver_and_caster_height: 0.0,
+                    lighting_settings: &settings,
+                    shadow_settings: &shadow_settings,
+                    sprites: &casters,
+                    oblique_meshes: &oblique_meshes,
+                },
+            )
+            .unwrap();
+        assert_eq!(occ_stats.active_maps, 1);
+        assert_eq!(occ_stats.oblique_mesh_vertices, 12);
+
+        proxy_pass
+            .encode(
+                gpu,
+                &mut enc,
+                &ProxyMaskFrame2d {
+                    target_size: [W, H],
+                    target_origin_texels: [i64::from(shift[0]), i64::from(shift[1])],
+                    art_zoom: 1,
+                    density: 1,
+                    direction: None,
+                    contact_strength: 0.0,
+                    shadow_bias_px: settings.shadow_bias_px,
+                    shadow_settings: &shadow_settings,
+                    casters: &[],
+                },
+            )
+            .unwrap();
+
+        // Behind actor at `foot = (18, 21)` (`Y = 21 < Y_wall = 24`, screen top = `21 - 14 = 7`, bottom = `21`):
+        // - Screen rows `7..12` are ABOVE the roof (`roof screen Y - H = [18..24] - 12 = [6..12]`), Wait:
+        //   roof `Y in [18..24], H = 12` projects to screen `y in [6..12]` with `Y + H in [30..36]`, while
+        //   behind actor at `foot = (18, 17)` (`top = 3, bottom = 17`) has `plane.y = 4` above roof (`y < 6`, visible!)
+        //   and `plane.y = 15` overlapping wall (`wall screen y in [12..24]` with `Y + H = 24 + (24 - 15) = 33`,
+        //   while behind actor has `Y + H = 15 + 2*(17 - 15) = 19 < 33` -> occluded by wall!).
+        let behind_sp = LitSpriteInput2d {
+            stable_id: 20,
+            group_key: None,
+            source: ProxySpriteSource2d::IndexedPalette {
+                index_texture: behind_idx_tex,
+                palette_texture: behind_pal_tex,
+                palette_row: 0,
+            },
+            texture_size: [AW, AH],
+            source_rect: [0, 0, AW, AH],
+            translation_world: [sx + 18.0, sy + 17.0],
+            scale_xy: [1.0, 1.0],
+            rotation_x_y: 0.0,
+            axes_override: None,
+            pivot_px: [3.0, 14.0],
+            flip_x: false,
+            flip_y: false,
+            tint: [1.0; 4],
+            depth_z: 0.0,
+            layer: RenderLayer2d::ACTORS,
+            surface: LitSurface2d {
+                mode: LitMode2d::Card,
+                ..LitSurface2d::default()
+            },
+            proxy: None,
+            receiver_mask_texture: None,
+            emissive: None,
+            stencil_mask: Default::default(),
+        };
+
+        // In-front proxy actor at `foot = (30, 29)` (`Y = 29 > Y_wall = 24`, screen `y in [15..29]`):
+        // At `plane.y = 19` (overlapping the stone wall `screen y in [12..24]`), actor's `Y + H` (`>= 29`)
+        // exceeds the wall's `Y + H = 24 + (24 - 19) = 29` (`h_actor = 14 -> plane.y + 2*14 = 47 > 29`),
+        // so the actor draws IN FRONT of the oblique stone wall!
+        let front_sp = LitSpriteInput2d::actor_rgba(
+            21,
+            front_tex,
+            [AW, AH],
+            [3.0, 14.0],
+            [sx + 30.0, sy + 29.0],
+            Some(front_proxy.clone()),
+        );
+
+        let sprites = [
+            LitSpriteInput2d::ground_rgba(1, ground_tex, [W, H], [sx, sy]),
+            behind_sp,
+            front_sp,
+        ];
+
+        let lit_stats = lit_pass
+            .prepare_and_encode(
+                gpu,
+                &mut enc,
+                &LitFrame2d {
+                    color_target,
+                    clear_color: Some(ClearColor::BLACK),
+                    lamp_share_target: Some(share_target),
+                    depth_stencil_target: None,
+                    target_size: [W, H],
+                    target_origin_texels: [i64::from(shift[0]), i64::from(shift[1])],
+                    art_zoom: 1,
+                    density: 1,
+                    lamp_intensity_scale: if with_point_lamp { 1.0 } else { 0.0 },
+                    lighting_enabled,
+                    settings: &settings,
+                    rig: &rig,
+                    occlusion_maps: Some(occ_pass),
+                    contacts_texture: Some(proxy_pass.mask_texture()),
+                    sprites: &sprites,
+                    oblique_meshes: &oblique_meshes,
+                },
+            )
+            .unwrap();
+        assert_eq!(lit_stats.oblique_meshes_drawn, 2);
+        assert_eq!(lit_stats.oblique_mesh_vertices, 12);
+        gpu.try_submit(enc).unwrap();
+
+        let map_entry = *occ_pass.map_entry(0).unwrap();
+        let occ_rgba = gpu.readback_rgba8(map_entry.texture).unwrap();
+        let out_rgba = gpu.readback_rgba8(color_target).unwrap();
+        let out_share = gpu.readback_texture_bytes(share_target).unwrap();
+
+        if shift == [0, 0] && lighting_enabled && !with_point_lamp {
+            // 1. Verify `OcclusionMap2dPass` `0xffff` (`OBLIQUE_MESH_CASTER_GROUP_2D`) height & tie-breaking:
+            let mw = map_entry.rect.width();
+            let occ_at = |wx: i32, wy: i32| -> (f32, u16) {
+                let lx = (wx - map_entry.rect.x0) as u32;
+                let ly = (wy - map_entry.rect.y0) as u32;
+                let idx = ((ly * mw + lx) * 4) as usize;
+                unpack_occlusion_texel_rgba8_2d([
+                    occ_rgba[idx],
+                    occ_rgba[idx + 1],
+                    occ_rgba[idx + 2],
+                    occ_rgba[idx + 3],
+                ])
+            };
+            // Pure oblique roof shadow at `(24, 28)` (`Y=21 + 12*0.577 = 27.9` -> `(24, 27)`):
+            let (zq_mesh, id_mesh) = occ_at(24, 27);
+            assert_eq!(zq_mesh, 12.0);
+            assert_eq!(
+                id_mesh, OBLIQUE_MESH_CASTER_GROUP_2D,
+                "oblique mesh shadow caster must write reserved 0xffff group ID"
+            );
+            // Equal-height `H = 12` tie between oblique roof and `tie_caster` (`stable_id = 50`, `H = 12`):
+            // Oblique meshes draw FIRST under strict `CompareOp::Greater`, so `0xffff` MUST win the tie!
+            let tie_wy = (22.0 + 12.0 * map_entry.offset[1]) as i32;
+            let (zq_tie, id_tie) = occ_at(15, tie_wy);
+            assert_eq!(zq_tie, 12.0);
+            assert_eq!(
+                id_tie, OBLIQUE_MESH_CASTER_GROUP_2D,
+                "equal-height tie must retain oblique mesh 0xffff caster ID under strict Greater"
+            );
+            // Taller `H = 15` `tall_caster` (`stable_id = 60`, dense group `2`) beats `H = 12` oblique roof!
+            let tall_wy = (22.0 + 13.0 * map_entry.offset[1]) as i32;
+            let (zq_tall, id_tall) = occ_at(33, tall_wy);
+            assert_eq!(zq_tall, 15.0);
+            assert!(
+                (1..OBLIQUE_MESH_CASTER_GROUP_2D).contains(&id_tall),
+                "taller sprite proxy caster must beat lower oblique mesh and write dense group ID (got {id_tall})"
+            );
+
+            // 2. Verify Ground `0-LSB` reference passthrough vs `0xffff` mesh shadow on ground:
+            let px_rgb = |x: u32, y: u32| -> [u8; 3] {
+                let i = ((y * W + x) * 4) as usize;
+                [out_rgba[i], out_rgba[i + 1], out_rgba[i + 2]]
+            };
+            assert_eq!(
+                px_rgb(4, 40),
+                ground_rgb,
+                "unshadowed ground at reference hour must preserve art bytes with 0-LSB drift"
+            );
+            let shadowed_ground = px_rgb(24, 28);
+            assert!(
+                shadowed_ground[1] < ground_rgb[1] - 25,
+                "ground behind oblique wall (24, 28) must be shadowed by 0xffff oblique mesh: got {shadowed_ground:?} vs unshadowed {ground_rgb:?}"
+            );
+
+            // 3. Verify `Absolute`-mode (`relative: false`) 3D shading on `+H` roof vs `+Y` front wall vs CPU oracle!
+            let norm_dir = |v: [f32; 3]| -> [f32; 3] {
+                let len =
+                    (f64::from(v[0]).powi(2) + f64::from(v[1]).powi(2) + f64::from(v[2]).powi(2))
+                        .sqrt();
+                [
+                    (f64::from(v[0]) / len) as f32,
+                    (f64::from(v[1]) / len) as f32,
+                    (f64::from(v[2]) / len) as f32,
+                ]
+            };
+            let sun_l = norm_dir(sun_dir);
+            let cpu_sun = DirectionalRigLight2d {
+                l: sun_l,
+                d: map_entry.offset,
+                ci: [
+                    reference.sun_color[0] * reference.sun_intensity,
+                    reference.sun_color[1] * reference.sun_intensity,
+                    reference.sun_color[2] * reference.sun_intensity,
+                ],
+            };
+            let cpu_sky = SkyRig2d {
+                sky: sky.sky,
+                bounce: sky.ground_bounce,
+            };
+            let cpu_rig = PaintedLightingRig2d {
+                lights: vec![cpu_sun],
+                sky: cpu_sky,
+                lamp_scale: 0.0,
+                exposure: 1.0,
+                is_reference: true,
+                reference: ReferenceRig2d {
+                    lights: vec![cpu_sun],
+                    sky: cpu_sky,
+                },
+            };
+            // Roof pixel `(24, 9)` (`Y = 21, H = 12 -> screen y = 9`, `normal = [0, 0, 1]`, `vis = 1.0`):
+            let cpu_roof = shade_painted_art_2d(
+                &ShadeIn2d {
+                    albedo: roof_rgb,
+                    n: [0.0, 0.0, 1.0],
+                    p: [24.5, 21.5, 12.0],
+                    h: 12.0,
+                    vis: &[1.0],
+                    ao_contact: false,
+                    wrap: settings.wrap,
+                    emissive: 0.0,
+                    floor: 0.0,
+                    relative: false,
+                    tint_unit: None,
+                },
+                &cpu_rig,
+                &[],
+                &settings,
+            );
+            assert_eq!(
+                px_rgb(24, 9),
+                cpu_roof.out,
+                "GPU fs_lit_mesh +H roof must match CPU Absolute-mode shade_painted_art_2d with 0-LSB drift"
+            );
+            // Front `+Y` wall pixel `(24, 18)` (`Y = 24, H = 6 -> screen y = 18`, `normal = [0, 1, 0]`, self-shadowed `vis = 0.0`!):
+            let cpu_wall_shadowed = shade_painted_art_2d(
+                &ShadeIn2d {
+                    albedo: wall_rgb,
+                    n: [0.0, 1.0, 0.0],
+                    p: [24.5, 24.0, 5.5],
+                    h: 5.5,
+                    vis: &[0.0],
+                    ao_contact: false,
+                    wrap: settings.wrap,
+                    emissive: 0.0,
+                    floor: 0.0,
+                    relative: false,
+                    tint_unit: None,
+                },
+                &cpu_rig,
+                &[],
+                &settings,
+            );
+            let gpu_wall_px = px_rgb(24, 18);
+            let wall_diff = gpu_wall_px[0]
+                .abs_diff(cpu_wall_shadowed.out[0])
+                .max(gpu_wall_px[1].abs_diff(cpu_wall_shadowed.out[1]))
+                .max(gpu_wall_px[2].abs_diff(cpu_wall_shadowed.out[2]));
+            assert_eq!(
+                wall_diff, 0,
+                "GPU fs_lit_mesh +Y self-shadowed front wall must match CPU Absolute-mode shade_painted_art_2d with 0-LSB drift (gpu={gpu_wall_px:?} vs cpu={:?})",
+                cpu_wall_shadowed.out
+            );
+            assert!(
+                gpu_wall_px[0] < wall_rgb[0] - 50,
+                "Absolute-mode +Y wall facing away from -Y sun & self-shadowed must be strongly shaded even at reference hour"
+            );
+
+            // 4. Verify per-pixel `(Y + H)` `@builtin(frag_depth)` sprite crossing against the oblique mesh!
+            // - Behind actor (`foot = (18, 17)`):
+            //   - Head peeking above the roof at `(18, 4)` (`y = 4 < 6`) is VISIBLE crimson!
+            //   - Body overlapping the wall at `(18, 15)` (`y = 15 in [12..24]`) is OCCLUDED by the stone wall!
+            assert_eq!(
+                px_rgb(18, 4),
+                behind_rgb,
+                "behind-actor head above oblique roof (18, 4) must remain visible"
+            );
+            assert_eq!(
+                px_rgb(18, 15),
+                gpu_wall_px,
+                "behind-actor body at (18, 15) must be occluded per-pixel by the oblique stone wall"
+            );
+            // - In-front proxy actor (`foot = (30, 29)`):
+            //   - Torso overlapping the stone wall at `(30, 19)` (`y = 19 in [12..24]`) draws IN FRONT of the wall (emerald green >> stone grey)!
+            let front_on_wall = px_rgb(30, 19);
+            assert!(
+                front_on_wall[1] > front_on_wall[0] + 60,
+                "in-front actor at (30, 19) must pass Y+H depth test in front of oblique wall: {front_on_wall:?}"
+            );
+        }
+
+        if shift == [0, 0] && lighting_enabled && with_point_lamp {
+            // Verify per-mesh 3D AABB-culled local lamp illuminates the `+Y` stone wall AND writes `R8Unorm` `lamp_share`!
+            let wall_idx = (20 * W + 24) as usize;
+            assert!(
+                out_share[wall_idx] >= 80,
+                "fs_graded_mesh must emit non-zero R8Unorm lamp_share on point-lit oblique wall (got {})",
+                out_share[wall_idx]
+            );
+        }
+
+        if shift == [0, 0] && !lighting_enabled {
+            // Unlit oblique depth-crossing mode (`lighting_enabled: false`): exact raw RGB + `(Y + H)` Z-crossing!
+            let px_rgb = |x: u32, y: u32| -> [u8; 3] {
+                let i = ((y * W + x) * 4) as usize;
+                [out_rgba[i], out_rgba[i + 1], out_rgba[i + 2]]
+            };
+            assert_eq!(px_rgb(18, 4), behind_rgb);
+            assert_eq!(px_rgb(18, 15), wall_rgb);
+            assert_eq!(px_rgb(30, 19), front_rgb);
+            assert!(out_share.iter().all(|&b| b == 0));
+        }
+
+        (occ_rgba, out_rgba, out_share)
+    };
+
+    // A. Lit reference-hour + Absolute mesh shading + 0xffff shadow tie-breaking:
+    let _ = run_scene(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        [0, 0],
+        true,
+        false,
+    );
+
+    // B. Lit + point lamp MRT `lamp_share` + `(+100,000, -50,000)` `0-LSB` world-shift invariance:
+    let (occ_0, col_0, share_0) = run_scene(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        [0, 0],
+        true,
+        true,
+    );
+    let (occ_far, col_far, share_far) = run_scene(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        [100_000, -50_000],
+        true,
+        true,
+    );
+    assert_eq!(
+        occ_0, occ_far,
+        "OcclusionMap2dPass with 0xffff oblique mesh casters must be 100% bit-identical at (+100,000, -50,000)"
+    );
+    assert_eq!(
+        col_0, col_far,
+        "Lit2dPass with oblique lit meshes and crossing sprites must be 100% bit-identical at (+100,000, -50,000)"
+    );
+    assert_eq!(
+        share_0, share_far,
+        "Lit2dPass oblique R8Unorm lamp_share MRT must be 100% bit-identical at (+100,000, -50,000)"
+    );
+
+    // C. Unlit oblique depth-crossing mode (`lighting_enabled: false`):
+    let _ = run_scene(
+        &mut gpu,
+        &mut proxy_pass,
+        &mut occ_pass,
+        &mut lit_pass,
+        [0, 0],
+        false,
+        false,
+    );
+
+    lit_pass.destroy(&mut gpu);
+    occ_pass.destroy(&mut gpu);
+    proxy_pass.destroy(&mut gpu);
+    for tex in [
+        ground_tex,
+        wall_tex,
+        roof_tex,
+        behind_idx_tex,
+        behind_pal_tex,
+        front_tex,
         color_target,
         share_target,
     ] {

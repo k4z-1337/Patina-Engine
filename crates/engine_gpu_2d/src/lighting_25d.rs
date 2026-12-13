@@ -570,6 +570,11 @@ pub fn shade_painted_art_with_margins_2d(
     settings: &LightingSettings2d,
 ) -> ShadeMargins2d {
     let sb = settings.sun_bands.max(1);
+    let wrap_denom = if i.wrap.is_finite() {
+        (1.0 + i.wrap).max(1e-6)
+    } else {
+        1.0
+    };
     let mut e_dir = [0.0_f32; 3];
     let mut bmarg = f32::INFINITY;
     for (k, l) in rig.lights.iter().enumerate() {
@@ -584,14 +589,26 @@ pub fn shade_painted_art_with_margins_2d(
         for (ec, ci) in e_dir.iter_mut().zip(l.ci) {
             *ec += ci * vb;
         }
-        bmarg = np_min_2d(bmarg, band_margin_2d((ndl + i.wrap) / (1.0 + i.wrap), sb));
+        bmarg = np_min_2d(bmarg, band_margin_2d((ndl + i.wrap) / wrap_denom, sb));
     }
 
     let ao = settings.ao;
-    let hu = 1.0 - i.h / ao.reach;
-    let hf = np_max_2d(0.0, hu);
-    let aog = if i.ao_contact { 1.0 } else { 0.0 };
-    let ao_t = (ao.strength * aog) * band_2d(hf, ao.bands);
+    let reach_safe = if ao.reach.is_finite() {
+        ao.reach.max(1e-4)
+    } else {
+        7.75
+    };
+    let ao_str = if ao.strength.is_finite() {
+        ao.strength.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let hu = 1.0 - i.h / reach_safe;
+    let ao_t = if i.ao_contact && ao_str > 0.0 {
+        ao_str * band_2d(np_max_2d(0.0, hu), ao.bands)
+    } else {
+        0.0
+    };
     let ao_margin = if i.ao_contact {
         band_margin_2d(hu, ao.bands)
     } else {
@@ -621,10 +638,7 @@ pub fn shade_painted_art_with_margins_2d(
             let dm = np_max_2d(dist, 1e-6);
             let l = [dv[0] / dm, dv[1] / dm, dv[2] / dm];
             let ndl = dot3_2d(i.n, l);
-            lamp_margin = np_min_2d(
-                lamp_margin,
-                band_margin_2d((ndl + i.wrap) / (1.0 + i.wrap), sb),
-            );
+            lamp_margin = np_min_2d(lamp_margin, band_margin_2d((ndl + i.wrap) / wrap_denom, sb));
             let lbb = lb * band_2d(wrap_2d(ndl, i.wrap), sb);
             for (ec, col) in e_l.iter_mut().zip(lt.color) {
                 *ec += ((g * col) * lt.intensity) * lbb;
@@ -646,10 +660,7 @@ pub fn shade_painted_art_with_margins_2d(
                 continue;
             }
             let ndl = dot3_2d(i.n, l);
-            lamp_margin = np_min_2d(
-                lamp_margin,
-                band_margin_2d((ndl + i.wrap) / (1.0 + i.wrap), sb),
-            );
+            lamp_margin = np_min_2d(lamp_margin, band_margin_2d((ndl + i.wrap) / wrap_denom, sb));
             let lbb = (lb * cone) * band_2d(wrap_2d(ndl, i.wrap), sb);
             for (ec, col) in e_l.iter_mut().zip(sp.color) {
                 *ec += ((g * col) * sp.intensity) * lbb;
@@ -670,10 +681,24 @@ pub fn shade_painted_art_with_margins_2d(
         er[1] * rig.exposure,
         er[2] * rig.exposure,
     ];
+    let max_gain = if settings.max_gain.is_finite() {
+        settings.max_gain.max(0.0)
+    } else {
+        4.0
+    };
+    let safe_ratio = |num: f32, d: f32| -> f32 {
+        if !num.is_finite() || num <= 0.0 {
+            0.0
+        } else if d.is_finite() && d > 0.0 {
+            np_min_2d(num / d, max_gain)
+        } else {
+            max_gain
+        }
+    };
     let r0 = [
-        np_min_2d(e[0] / den[0], settings.max_gain),
-        np_min_2d(e[1] / den[1], settings.max_gain),
-        np_min_2d(e[2] / den[2], settings.max_gain),
+        safe_ratio(e[0], den[0]),
+        safe_ratio(e[1], den[1]),
+        safe_ratio(e[2], den[2]),
     ];
     let a = [
         srgb_decode_2d(i.albedo[0]),
@@ -711,9 +736,9 @@ pub fn shade_painted_art_with_margins_2d(
     ];
     let out = if passthrough { i.albedo } else { enc };
     let env_r = [
-        np_min_2d(e_env[0] / den[0], settings.max_gain),
-        np_min_2d(e_env[1] / den[1], settings.max_gain),
-        np_min_2d(e_env[2] / den[2], settings.max_gain),
+        safe_ratio(e_env[0], den[0]),
+        safe_ratio(e_env[1], den[1]),
+        safe_ratio(e_env[2], den[2]),
     ];
     let mut share = np_clip_2d(
         1.0 - luma709_2d(env_r) / np_max_2d(luma709_2d(ratio), 1e-6),

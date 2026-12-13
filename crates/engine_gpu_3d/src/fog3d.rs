@@ -349,15 +349,48 @@ impl HeightFogSample3d {
     #[inline]
     #[must_use]
     pub fn apply_exposed_linear(&self, shaded_exposed_linear: Vec3, camera_exposure: f32) -> Vec3 {
-        if self.fog_factor <= 0.0 {
-            return shaded_exposed_linear;
+        let base = Vec3::new(
+            if shaded_exposed_linear.x.is_finite() {
+                shaded_exposed_linear.x.max(0.0)
+            } else {
+                0.0
+            },
+            if shaded_exposed_linear.y.is_finite() {
+                shaded_exposed_linear.y.max(0.0)
+            } else {
+                0.0
+            },
+            if shaded_exposed_linear.z.is_finite() {
+                shaded_exposed_linear.z.max(0.0)
+            } else {
+                0.0
+            },
+        );
+        if !self.fog_factor.is_finite() || self.fog_factor <= 0.0 {
+            return base;
         }
+        let f = self.fog_factor.min(1.0);
         let exp = if camera_exposure.is_finite() && camera_exposure > 1e-4 {
-            camera_exposure
+            f64::from(camera_exposure)
         } else {
-            1e-4
+            1e-4_f64
         };
-        shaded_exposed_linear.lerp(self.inscatter_linear * exp, self.fog_factor)
+        let scale_ch = |c: f32| -> f32 {
+            if !c.is_finite() || c <= 0.0 {
+                0.0
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (f64::from(c) * exp).min(f64::from(f32::MAX)) as f32
+                }
+            }
+        };
+        let insc_exp = Vec3::new(
+            scale_ch(self.inscatter_linear.x),
+            scale_ch(self.inscatter_linear.y),
+            scale_ch(self.inscatter_linear.z),
+        );
+        base.lerp(insc_exp, f)
     }
 }
 
@@ -471,17 +504,38 @@ pub fn evaluate_exponential_height_fog_cpu(params: &HeightFogEvalParams3d) -> He
         };
     }
 
-    let dt = dist - cfg.start_distance_m;
-    let y0 = params.camera_pos_yup.y + cfg.start_distance_m * ray_dir.y;
-    let y1 = params.fragment_pos_yup.y;
-    let a0 = cfg.height_falloff_per_m * (y0 - cfg.base_height_m);
-    let a1 = cfg.height_falloff_per_m * (y1 - cfg.base_height_m);
-    let a_min = sanitize_range_3d(a0.min(a1), -40.0, 80.0, 80.0);
+    let dt = f64::from(dist) - f64::from(cfg.start_distance_m);
+    let y0 =
+        f64::from(params.camera_pos_yup.y) + f64::from(cfg.start_distance_m) * f64::from(ray_dir.y);
+    let y1 = f64::from(params.fragment_pos_yup.y);
+    let kh = f64::from(cfg.height_falloff_per_m);
+    let base_h = f64::from(cfg.base_height_m);
+    let a0 = kh * (y0 - base_h);
+    let a1 = kh * (y1 - base_h);
+    let a_min = if a0.is_finite() && a1.is_finite() {
+        a0.min(a1).clamp(-40.0, 80.0)
+    } else {
+        80.0
+    };
     let abs_u = (a1 - a0).abs();
+    let integral_f64 = if !abs_u.is_finite() {
+        0.0
+    } else if abs_u <= 1.0e-5 {
+        1.0 - 0.5 * abs_u + (abs_u * abs_u) * (1.0 / 6.0)
+    } else if abs_u >= 80.0 {
+        1.0 / abs_u
+    } else {
+        (1.0 - (-abs_u).exp()) / abs_u
+    };
+    let raw_tau_f64 = f64::from(sigma_0) * dt * (-a_min).exp() * integral_f64;
     #[allow(clippy::cast_possible_truncation)]
-    let exp_neg_a_min = (-f64::from(a_min)).exp() as f32;
-    let raw_tau = sigma_0 * dt * exp_neg_a_min * expm1_neg_abs_over_abs_3d(abs_u);
-    let tau = sanitize_range_3d(raw_tau, 0.0, 80.0, 80.0);
+    let tau = if raw_tau_f64.is_finite() {
+        raw_tau_f64.clamp(0.0, 80.0) as f32
+    } else if raw_tau_f64 > 0.0 {
+        80.0
+    } else {
+        0.0
+    };
     #[allow(clippy::cast_possible_truncation)]
     let one_minus_exp_tau = (1.0 - (-f64::from(tau)).exp()) as f32;
     let f_fog = sanitize_range_3d(one_minus_exp_tau, 0.0, cfg.max_opacity, 0.0);
@@ -550,20 +604,35 @@ impl Fog3dSettings {
         let k_h = sanitize_range_3d(self.height_falloff, 0.0, 64.0, 0.0);
         let max_op = sanitize_range_3d(self.max_opacity, 0.0, 1.0, 1.0);
 
-        let y0 = fog_start * ray_dir.y - height_base_rel;
-        let y1 = rel_v.y - height_base_rel;
-        let a0 = k_h * y0;
-        let a1 = k_h * y1;
-        let a_min = sanitize_range_3d(a0.min(a1), -40.0, 80.0, 80.0);
+        let y0 = f64::from(fog_start) * f64::from(ray_dir.y) - f64::from(height_base_rel);
+        let y1 = f64::from(rel_v.y) - f64::from(height_base_rel);
+        let kh_f64 = f64::from(k_h);
+        let a0 = kh_f64 * y0;
+        let a1 = kh_f64 * y1;
+        let a_min = if a0.is_finite() && a1.is_finite() {
+            a0.min(a1).clamp(-40.0, 80.0)
+        } else {
+            80.0
+        };
         let abs_u = (a1 - a0).abs();
+        let integral_f64 = if !abs_u.is_finite() {
+            0.0
+        } else if abs_u <= 1.0e-5 {
+            1.0 - 0.5 * abs_u + (abs_u * abs_u) * (1.0 / 6.0)
+        } else if abs_u >= 80.0 {
+            1.0 / abs_u
+        } else {
+            (1.0 - (-abs_u).exp()) / abs_u
+        };
+        let raw_tau_f64 = f64::from(sigma_0) * f64::from(eff_dist) * (-a_min).exp() * integral_f64;
         #[allow(clippy::cast_possible_truncation)]
-        let exp_neg_a_min = (-f64::from(a_min)).exp() as f32;
-        let tau = sanitize_range_3d(
-            sigma_0 * eff_dist * exp_neg_a_min * expm1_neg_abs_over_abs_3d(abs_u),
-            0.0,
-            80.0,
-            80.0,
-        );
+        let tau = if raw_tau_f64.is_finite() {
+            raw_tau_f64.clamp(0.0, 80.0) as f32
+        } else if raw_tau_f64 > 0.0 {
+            80.0
+        } else {
+            0.0
+        };
         #[allow(clippy::cast_possible_truncation)]
         let fog_f = sanitize_range_3d((1.0 - (-f64::from(tau)).exp()) as f32, 0.0, max_op, 0.0);
 

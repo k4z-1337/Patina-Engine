@@ -8,8 +8,8 @@
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
-pub(crate) fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
-    let f = (center - eye).normalize_or(Vec3::NEG_Z);
+pub(crate) fn look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
+    let f = dir.normalize_or(Vec3::NEG_Z);
     let s = f.cross(up).normalize_or(Vec3::X);
     let u = s.cross(f);
     Mat4::from_cols(
@@ -18,6 +18,27 @@ pub(crate) fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
         Vec4::new(s.z, u.z, -f.z, 0.0),
         Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
     )
+}
+
+pub(crate) fn normalize_vec3_f64_or(raw: [f32; 3], fallback: Vec3) -> Vec3 {
+    if !raw.iter().all(|v| v.is_finite()) {
+        return fallback;
+    }
+    let max_abs = raw[0].abs().max(raw[1].abs()).max(raw[2].abs());
+    if max_abs <= 0.0 {
+        return fallback;
+    }
+    let inv_max = 1.0 / f64::from(max_abs);
+    let dx = f64::from(raw[0]) * inv_max;
+    let dy = f64::from(raw[1]) * inv_max;
+    let dz = f64::from(raw[2]) * inv_max;
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if len.is_finite() && len > 1e-12 {
+        #[allow(clippy::cast_possible_truncation)]
+        Vec3::new((dx / len) as f32, (dy / len) as f32, (dz / len) as f32)
+    } else {
+        fallback
+    }
 }
 
 pub(crate) fn perspective_rh_zo(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
@@ -277,8 +298,8 @@ impl Camera3d {
         } else {
             rel_target
         };
-        let up = Vec3::from_array(self.up).normalize_or(Vec3::Y);
-        look_at_rh(Vec3::ZERO, target, up)
+        let up = normalize_vec3_f64_or(self.up, Vec3::Y);
+        look_to_rh(Vec3::ZERO, target, up)
     }
 
     /// Right-handed perspective projection matrix using WebGPU `[0, 1]` NDC depth.
@@ -389,9 +410,19 @@ impl Camera3d {
         scale: [f32; 3],
     ) -> Mat4 {
         let rel = self.relative_position(world_pos);
+        let clean_ry = if rotation_y_radians.is_finite() {
+            rotation_y_radians
+        } else {
+            0.0
+        };
+        let clean_scale = Vec3::new(
+            if scale[0].is_finite() { scale[0] } else { 1.0 },
+            if scale[1].is_finite() { scale[1] } else { 1.0 },
+            if scale[2].is_finite() { scale[2] } else { 1.0 },
+        );
         Mat4::from_translation(rel)
-            * Mat4::from_rotation_y(rotation_y_radians)
-            * Mat4::from_scale(Vec3::from_array(scale))
+            * Mat4::from_rotation_y(clean_ry)
+            * Mat4::from_scale(clean_scale)
     }
 
     /// Returns orthonormal camera basis `(right, up, forward)` in world/camera-relative axes.
@@ -400,7 +431,7 @@ impl Camera3d {
         let forward = self
             .relative_position(self.target_world)
             .normalize_or(Vec3::NEG_Z);
-        let up_hint = Vec3::from_array(self.up).normalize_or(Vec3::Y);
+        let up_hint = normalize_vec3_f64_or(self.up, Vec3::Y);
         let right = forward.cross(up_hint).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
         (right, up, forward)
@@ -610,7 +641,7 @@ impl DirectionalLight3d {
     /// Normalized direction pointing toward the light.
     #[must_use]
     pub fn normalized_direction(&self) -> Vec3 {
-        Vec3::from_array(self.direction_to_light).normalize_or(Vec3::Y)
+        normalize_vec3_f64_or(self.direction_to_light, Vec3::Y)
     }
 
     /// Computes a single camera-relative orthographic cascade `proj * view` matrix (`[0, 1]` Z)
@@ -658,7 +689,7 @@ impl DirectionalLight3d {
         }
 
         let eye = focus_rel + dir * dist;
-        let view = look_at_rh(eye, focus_rel, up_hint);
+        let view = look_to_rh(eye, -dir, up_hint);
         let proj = orthographic_rh_zo(-extent, extent, -extent, extent, 0.1, dist * 2.5);
         proj * view
     }

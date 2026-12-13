@@ -759,23 +759,32 @@ impl Transform3dOverride {
         match opt {
             None => Mat4::from_rotation_y(clean_ry) * Mat4::from_scale(clean_scale),
             Some(Self::Quat(q)) => {
-                let dq = DVec4::new(
-                    f64::from(q[0]),
-                    f64::from(q[1]),
-                    f64::from(q[2]),
-                    f64::from(q[3]),
-                );
-                let len_sq = dq.length_squared();
-                let unit_q = if len_sq.is_finite() && len_sq > 1e-24 {
-                    let inv = 1.0 / len_sq.sqrt();
-                    #[allow(clippy::cast_possible_truncation)]
-                    let qf = Quat::from_xyzw(
-                        (dq.x * inv) as f32,
-                        (dq.y * inv) as f32,
-                        (dq.z * inv) as f32,
-                        (dq.w * inv) as f32,
-                    );
-                    if qf.is_finite() { qf } else { Quat::IDENTITY }
+                let unit_q = if q.iter().all(|v| v.is_finite()) {
+                    let max_abs = q[0].abs().max(q[1].abs()).max(q[2].abs()).max(q[3].abs());
+                    if max_abs > 0.0 {
+                        let inv_max = 1.0 / f64::from(max_abs);
+                        let dq = DVec4::new(
+                            f64::from(q[0]) * inv_max,
+                            f64::from(q[1]) * inv_max,
+                            f64::from(q[2]) * inv_max,
+                            f64::from(q[3]) * inv_max,
+                        );
+                        let len = dq.length();
+                        if len.is_finite() && len > 1e-12 {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let qf = Quat::from_xyzw(
+                                (dq.x / len) as f32,
+                                (dq.y / len) as f32,
+                                (dq.z / len) as f32,
+                                (dq.w / len) as f32,
+                            );
+                            if qf.is_finite() { qf } else { Quat::IDENTITY }
+                        } else {
+                            Quat::IDENTITY
+                        }
+                    } else {
+                        Quat::IDENTITY
+                    }
                 } else {
                     Quat::IDENTITY
                 };
@@ -800,7 +809,29 @@ impl Transform3dOverride {
 #[must_use]
 #[inline]
 pub fn is_model_mirrored_3d(model: Mat4) -> bool {
-    let det = Mat3::from_mat4(model).determinant();
+    let m3 = Mat3::from_mat4(model);
+    let cols = m3.to_cols_array_2d();
+    let scale_col = |c: [f32; 3]| -> Option<glam::DVec3> {
+        if !c[0].is_finite() || !c[1].is_finite() || !c[2].is_finite() {
+            return None;
+        }
+        let m = c[0].abs().max(c[1].abs()).max(c[2].abs());
+        if m <= 0.0 {
+            return None;
+        }
+        let inv = 1.0 / f64::from(m);
+        Some(glam::DVec3::new(
+            f64::from(c[0]) * inv,
+            f64::from(c[1]) * inv,
+            f64::from(c[2]) * inv,
+        ))
+    };
+    let (Some(c0), Some(c1), Some(c2)) =
+        (scale_col(cols[0]), scale_col(cols[1]), scale_col(cols[2]))
+    else {
+        return false;
+    };
+    let det = glam::DMat3::from_cols(c0, c1, c2).determinant();
     det.is_finite() && det < 0.0
 }
 
@@ -1422,6 +1453,13 @@ impl InstanceGpu3d {
         tint: [f32; 3],
         selected: bool,
     ) -> Self {
+        let clean_c = |c: f32| -> f32 {
+            if c.is_finite() {
+                c.clamp(0.0, 65_504.0)
+            } else {
+                1.0
+            }
+        };
         let cols = model.to_cols_array_2d();
         Self {
             object_index,
@@ -1432,7 +1470,12 @@ impl InstanceGpu3d {
             model_c1: cols[1],
             model_c2: cols[2],
             model_c3: cols[3],
-            tint_flag: [tint[0], tint[1], tint[2], if selected { 2.0 } else { 1.0 }],
+            tint_flag: [
+                clean_c(tint[0]),
+                clean_c(tint[1]),
+                clean_c(tint[2]),
+                if selected { 2.0 } else { 1.0 },
+            ],
         }
     }
 }

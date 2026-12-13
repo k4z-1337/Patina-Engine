@@ -413,7 +413,7 @@ impl LightProxy2d {
     }
 }
 
-fn validate_part_shape_2d(shape: &PartShape2d, part: u8) -> Result<(), ProxyError2d> {
+pub(crate) fn validate_part_shape_2d(shape: &PartShape2d, part: u8) -> Result<(), ProxyError2d> {
     let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
     let (ok_finite, ok_interval) = match *shape {
         PartShape2d::Box { min, max } => (
@@ -1118,7 +1118,7 @@ pub fn srgb_decode_2d(b: u8) -> f32 {
 #[must_use]
 pub fn srgb_encode_2d(v: f32) -> u8 {
     if v.is_nan() {
-        return 255;
+        return 0;
     }
     let idx = srgb_tables_2d().thresholds.partition_point(|&t| t <= v);
     u8::try_from(idx.min(255)).unwrap_or(255)
@@ -1147,6 +1147,12 @@ pub fn unit_tint_2d(rgb8: [u8; 3]) -> [f32; 3] {
 #[inline]
 #[must_use]
 pub fn wrap_2d(x: f32, w: f32) -> f32 {
+    if !x.is_finite() || !w.is_finite() {
+        return 0.0;
+    }
+    if w <= -1.0 {
+        return if x >= 1.0 { 1.0 } else { 0.0 };
+    }
     np_clip_2d((x + w) / (1.0 + w), 0.0, 1.0)
 }
 
@@ -1404,10 +1410,23 @@ pub fn shade_painted_art_2d(
         }
     }
     let ao = settings.ao;
-    let hu = 1.0 - i.h / ao.reach;
-    let hf = np_max_2d(0.0, hu);
-    let aog = if i.ao_contact { 1.0 } else { 0.0 };
-    let ao_t = (ao.strength * aog) * band_2d(hf, ao.bands);
+    let reach_safe = if ao.reach.is_finite() {
+        ao.reach.max(1e-4)
+    } else {
+        7.75
+    };
+    let ao_str = if ao.strength.is_finite() {
+        ao.strength.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let ao_t = if i.ao_contact && ao_str > 0.0 {
+        let hu = 1.0 - i.h / reach_safe;
+        let hf = np_max_2d(0.0, hu);
+        ao_str * band_2d(hf, ao.bands)
+    } else {
+        0.0
+    };
     let sky = sky_term_2d(&rig.sky, i.n);
     let one_minus_ao = 1.0 - ao_t;
     let e_env = [
@@ -1449,10 +1468,24 @@ pub fn shade_painted_art_2d(
         er[1] * rig.exposure,
         er[2] * rig.exposure,
     ];
+    let max_gain = if settings.max_gain.is_finite() {
+        settings.max_gain.max(0.0)
+    } else {
+        4.0
+    };
+    let safe_ratio = |num: f32, d: f32| -> f32 {
+        if !num.is_finite() || num <= 0.0 {
+            0.0
+        } else if d.is_finite() && d > 0.0 {
+            np_min_2d(num / d, max_gain)
+        } else {
+            max_gain
+        }
+    };
     let r0 = [
-        np_min_2d(e[0] / den[0], settings.max_gain),
-        np_min_2d(e[1] / den[1], settings.max_gain),
-        np_min_2d(e[2] / den[2], settings.max_gain),
+        safe_ratio(e[0], den[0]),
+        safe_ratio(e[1], den[1]),
+        safe_ratio(e[2], den[2]),
     ];
     let a = [
         srgb_decode_2d(i.albedo[0]),
@@ -1490,9 +1523,9 @@ pub fn shade_painted_art_2d(
     ];
     let out = if passthrough { i.albedo } else { enc };
     let env_r = [
-        np_min_2d(e_env[0] / den[0], settings.max_gain),
-        np_min_2d(e_env[1] / den[1], settings.max_gain),
-        np_min_2d(e_env[2] / den[2], settings.max_gain),
+        safe_ratio(e_env[0], den[0]),
+        safe_ratio(e_env[1], den[1]),
+        safe_ratio(e_env[2], den[2]),
     ];
     let mut share = np_clip_2d(
         1.0 - luma709_2d(env_r) / np_max_2d(luma709_2d(ratio), 1e-6),

@@ -3357,3 +3357,441 @@ fn repro_s34_bug6_bloom_post_cpu_contact_radius_floor_dof_round_ties_even_and_bl
         "bloom_blur_cpu_2d must enforce a safe policy cap instead of allocating 51.5 GiB"
     );
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D hardening regressions"
+)]
+fn repro_s35_bug3_fit_occlusion_map_rejects_non_finite_clamps_neg_height_and_skips_nan_caster_parts()
+ {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        IRect2d, LightProxy2d, LightingSettings2d, LookQuality2d, OcclusionFrame2d,
+        OcclusionMap2dPass, PartShape2d, ProxyCasterInput2d, ProxyMask2dPass, ProxyMaskFrame2d,
+        ProxyPart2d, ShadowSettings2d, fit_occlusion_map_2d,
+    };
+
+    let view = IRect2d::new(0, 0, 64, 64);
+    // 1. `+Inf` / `NaN` offset or `NaN` receiver_height must return `None` instead of `Some((view, [NaN, 0.0], true))`!
+    assert_eq!(
+        fit_occlusion_map_2d(view, 16.0, [f32::INFINITY, 0.0], 128),
+        None
+    );
+    assert_eq!(fit_occlusion_map_2d(view, f64::NAN, [0.5, 0.5], 128), None);
+    // 2. Negative `receiver_height` must clamp to `>= 0.0` so the fitted rect never shrinks smaller than `view`!
+    let (shrunk_rect, _, _) = fit_occlusion_map_2d(view, -40.0, [0.0, 1.0], 128).unwrap();
+    assert!(
+        shrunk_rect.x0 <= view.x0
+            && shrunk_rect.y0 <= view.y0
+            && shrunk_rect.x1 >= view.x1
+            && shrunk_rect.y1 >= view.y1,
+        "fitted occlusion rect {shrunk_rect:?} must always enclose view {view:?}"
+    );
+
+    // 3. `OcclusionMap2dPass` & `ProxyMask2dPass` must skip non-finite/invalid `PartShape2d` parts and sanitize `NaN` direction!
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s35_occ_1x1".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(tex, &[255, 255, 255, 255]).unwrap();
+    let mut occ_pass = OcclusionMap2dPass::new(&mut gpu).unwrap();
+    let mut pm_pass = ProxyMask2dPass::new(&mut gpu, 16, 16).unwrap();
+
+    let bad_proxy = LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
+        min: [-4.0, -4.0, f32::NAN],
+        max: [4.0, 4.0, 8.0],
+    })]);
+    let casters = [ProxyCasterInput2d::rgba_proxy(
+        1,
+        tex,
+        [1, 1],
+        [0.0, 0.0],
+        [8.0, 8.0],
+        bad_proxy,
+    )];
+    let mut enc = gpu.create_encoder("s35_occ_enc");
+    let occ_stats = occ_pass
+        .prepare_and_encode(
+            &mut gpu,
+            &mut enc,
+            &OcclusionFrame2d {
+                view_rect: IRect2d::new(0, 0, 16, 16),
+                art_zoom: 1,
+                quality: LookQuality2d::Medium,
+                lights: [Some((1, [0.25, 0.25])), None],
+                extra_receiver_and_caster_height: 0.0,
+                lighting_settings: &LightingSettings2d::default(),
+                shadow_settings: &ShadowSettings2d::default(),
+                sprites: &casters,
+                oblique_meshes: &[],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        occ_stats.part_instances, 0,
+        "invalid/NaN PartShape2d must be skipped before uploading ProxyInstance2d"
+    );
+    let pm_stats = pm_pass
+        .encode(
+            &mut gpu,
+            &mut enc,
+            &ProxyMaskFrame2d {
+                target_size: [16, 16],
+                target_origin_texels: [0, 0],
+                art_zoom: 1,
+                density: 1,
+                direction: Some([f32::NAN, 0.0]),
+                contact_strength: 1.0,
+                shadow_bias_px: 0.5,
+                shadow_settings: &ShadowSettings2d::default(),
+                casters: &casters,
+            },
+        )
+        .unwrap();
+    assert_eq!(pm_stats.part_instances, 0);
+    gpu.try_submit(enc).unwrap();
+
+    pm_pass.destroy(&mut gpu);
+    occ_pass.destroy(&mut gpu);
+    gpu.destroy_texture(tex).unwrap();
+}
+
+#[test]
+fn repro_s35_bug4_shade_painted_art_never_blows_out_to_white_on_zero_ao_reach_zero_den_or_neg1_wrap()
+ {
+    use engine_gpu_2d::{
+        DirectionalRigLight2d, LightingSettings2d, PaintedLightingRig2d, ReferenceRig2d, ShadeIn2d,
+        SkyRig2d, shade_painted_art_2d, shade_painted_art_with_margins_2d, srgb_encode_2d,
+    };
+
+    assert_eq!(
+        srgb_encode_2d(f32::NAN),
+        0,
+        "srgb_encode_2d(NaN) must return 0 rather than 255 white blow-out"
+    );
+
+    let sun = DirectionalRigLight2d {
+        l: [0.0, 0.0, 1.0],
+        d: [0.0, 0.0],
+        ci: [0.8, 0.8, 0.8],
+    };
+    let sky = SkyRig2d {
+        sky: [0.2, 0.2, 0.2],
+        bounce: [0.05, 0.05, 0.05],
+    };
+    let rig = PaintedLightingRig2d {
+        lights: vec![sun],
+        sky,
+        lamp_scale: 0.0,
+        exposure: 1.0,
+        is_reference: true,
+        reference: ReferenceRig2d {
+            lights: vec![sun],
+            sky,
+        },
+    };
+    let mut settings = LightingSettings2d::default();
+    settings.ao.reach = 0.0;
+    settings.ao.strength = 0.0;
+
+    let inp = ShadeIn2d {
+        albedo: [40, 60, 80],
+        n: [0.0, 0.0, 1.0],
+        p: [0.0, 0.0, 0.0],
+        h: 0.0,
+        vis: &[1.0],
+        ao_contact: false,
+        wrap: 0.0,
+        emissive: 0.0,
+        floor: 0.0,
+        relative: true,
+        tint_unit: None,
+    };
+    let out = shade_painted_art_2d(&inp, &rig, &[], &settings);
+    assert!(
+        out.passthrough
+            && out.out == [40, 60, 80]
+            && out.ao_t == 0.0
+            && out.lin.iter().all(|v| v.is_finite()),
+        "ao.reach == 0.0 at h == 0.0 must preserve painted art passthrough instead of 0/0=NaN->[255,255,255]: {out:?}"
+    );
+    let marg = shade_painted_art_with_margins_2d(&inp, &rig, &[], &[], &settings);
+    assert_eq!(marg.shade.out, [40, 60, 80]);
+
+    // Zero reference channel (`er[2] == 0.0` with `e[2] == 0.0`) and `wrap = -1.0` must also stay finite!
+    let mono_sun = DirectionalRigLight2d {
+        ci: [1.0, 0.5, 0.0],
+        ..sun
+    };
+    let mono_sky = SkyRig2d {
+        sky: [0.0; 3],
+        bounce: [0.0; 3],
+    };
+    let mono_rig = PaintedLightingRig2d {
+        lights: vec![mono_sun],
+        sky: mono_sky,
+        lamp_scale: 0.0,
+        exposure: 1.0,
+        is_reference: false,
+        reference: ReferenceRig2d {
+            lights: vec![mono_sun],
+            sky: mono_sky,
+        },
+    };
+    let inp_wrap = ShadeIn2d { wrap: -1.0, ..inp };
+    let mono_out = shade_painted_art_2d(&inp_wrap, &mono_rig, &[], &settings);
+    assert!(
+        mono_out.lin.iter().all(|v| v.is_finite()) && mono_out.out[2] == 0,
+        "zero blue reference channel and wrap=-1.0 must produce finite 0 blue instead of NaN->255: {mono_out:?}"
+    );
+    let mono_marg = shade_painted_art_with_margins_2d(&inp_wrap, &mono_rig, &[], &[], &settings);
+    assert!(mono_marg.shade.lin.iter().all(|v| v.is_finite()) && mono_marg.shade.out[2] == 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D hardening regressions"
+)]
+fn repro_s35_bug5_material_library2d_complete_digest_source_rect_bounds_and_no_scratch_alloc_on_err()
+ {
+    use std::collections::BTreeMap;
+
+    use engine_gpu::{
+        GpuDevice, GpuError, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_2d::{MaterialBlend2d, MaterialDef, MaterialLibrary2d, MaterialStage2d};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut lib_a = MaterialLibrary2d::new(&mut gpu).unwrap();
+    let mut lib_b = MaterialLibrary2d::new(&mut gpu).unwrap();
+
+    // 1. Calling `apply_post_material` with an unregistered ID must NOT allocate a GPU `scratch_tex`!
+    let target_16 = gpu
+        .create_texture(&TextureDesc {
+            label: "s35_mat_target".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let tex_count_before = gpu.resource_stats().textures;
+    assert!(
+        lib_a
+            .apply_post_material(&mut gpu, "missing_mat", &BTreeMap::new(), target_16, None)
+            .is_err()
+    );
+    assert_eq!(
+        gpu.resource_stats().textures,
+        tex_count_before,
+        "rejected apply_post_material call must not allocate scratch_tex before validation"
+    );
+
+    // 2. `state_digest_u64` must differentiate `Stage`, `Blend`, and WGSL shader source even at the same ID & revision!
+    let wgsl_post = r#"
+        fn material_fragment(_px: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
+            return base;
+        }
+    "#;
+    let wgsl_post_alt = r#"
+        fn material_fragment(_px: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
+            return vec4<f32>(1.0 - base.rgb, base.a);
+        }
+    "#;
+    lib_a
+        .register(
+            &mut gpu,
+            MaterialDef {
+                id: "fx".to_owned(),
+                shader: "fx.wgsl".to_owned(),
+                stage: MaterialStage2d::PostFog,
+                blend: MaterialBlend2d::Replace,
+                vertex_hook: false,
+                uniforms: Vec::new(),
+                textures: Vec::new(),
+            },
+            wgsl_post,
+            &[],
+        )
+        .unwrap();
+    lib_b
+        .register(
+            &mut gpu,
+            MaterialDef {
+                id: "fx".to_owned(),
+                shader: "fx.wgsl".to_owned(),
+                stage: MaterialStage2d::PostBloom,
+                blend: MaterialBlend2d::Add,
+                vertex_hook: false,
+                uniforms: Vec::new(),
+                textures: Vec::new(),
+            },
+            wgsl_post_alt,
+            &[],
+        )
+        .unwrap();
+    assert_ne!(
+        lib_a.state_digest_u64(),
+        lib_b.state_digest_u64(),
+        "MaterialLibrary2d::state_digest_u64 must hash Stage, Blend, schema, and WGSL source"
+    );
+
+    // 3. `shade_surface_frame` must reject `source_rect_px` exceeding `source_tex` dimensions!
+    lib_a
+        .register(
+            &mut gpu,
+            MaterialDef {
+                id: "surf".to_owned(),
+                shader: "surf.wgsl".to_owned(),
+                stage: MaterialStage2d::Surface,
+                blend: MaterialBlend2d::Replace,
+                vertex_hook: false,
+                uniforms: Vec::new(),
+                textures: Vec::new(),
+            },
+            wgsl_post,
+            &[],
+        )
+        .unwrap();
+    let src_8 = gpu
+        .create_texture(&TextureDesc {
+            label: "s35_mat_src8".to_owned(),
+            width: 8,
+            height: 8,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let res_oob = lib_a.shade_surface_frame(
+        &mut gpu,
+        "surf",
+        &BTreeMap::new(),
+        src_8,
+        None,
+        None,
+        [6, 6, 4, 4], // 6 + 4 = 10 > 8!
+        [0, 0],
+        target_16,
+    );
+    assert!(
+        matches!(
+            res_oob,
+            Err(GpuError::InvalidDescriptor {
+                field: "source_rect_px",
+                ..
+            })
+        ),
+        "shade_surface_frame must reject source_rect_px exceeding source_tex bounds, got {res_oob:?}"
+    );
+
+    lib_a.destroy(&mut gpu).unwrap();
+    lib_b.destroy(&mut gpu).unwrap();
+    gpu.destroy_texture(src_8).unwrap();
+    gpu.destroy_texture(target_16).unwrap();
+}
+
+#[test]
+fn repro_s35_bug6_nine_slice_preserves_borders_at_1e8_sanitizes_tint_and_png_enforces_chunk_rules()
+{
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        IndexedImage2d, NineSlice2d, Palette2d, decode_indexed_png_2d, encode_indexed_png_2d,
+    };
+
+    // 1. `NineSlice2d::emit_sprites` at `pos_px = [1.0e8, 20.0]` must emit all 9 cells without ULP cancellation
+    //    AND sanitize non-finite `tint`!
+    let tex_slot: TextureSlotHandle =
+        serde_json::from_str(r#"{"index":1,"generation":1}"#).unwrap();
+    let mut ns = NineSlice2d::new(tex_slot, [16, 16], [3, 3, 3, 3]);
+    ns.tint = [f32::NAN, 1.0, f32::INFINITY, 1.0];
+    let mut out = Vec::new();
+    let count = ns.emit_sprites([1.0e8, 20.0], [100.0, 40.0], 1, &mut out);
+    assert_eq!(
+        count, 9,
+        "NineSlice2d::emit_sprites must preserve all 9 corner/edge/center quads at large coordinates"
+    );
+    assert!(
+        out.iter().all(|sp| sp.tint.iter().all(|c| c.is_finite())
+            && sp.size_px[0] > 0.0
+            && sp.size_px[1] > 0.0),
+        "NineSlice2d::emit_sprites must sanitize non-finite tint channels"
+    );
+
+    // 2. `decode_indexed_png_2d` must reject unknown critical chunks (uppercase first letter, e.g. `FOOB`),
+    //    `PLTE` on `color_type == 0` greyscale PNGs, `tRNS` before `PLTE`, and non-consecutive split `IDAT`s!
+    let crc32 = |chunk_type: &[u8; 4], payload: &[u8]| -> u32 {
+        let mut c: u32 = 0xffff_ffff;
+        for &b in chunk_type.iter().chain(payload.iter()) {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    };
+    let make_chunk = |ctype: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(12 + payload.len());
+        v.extend_from_slice(&(u32::try_from(payload.len()).unwrap()).to_be_bytes());
+        v.extend_from_slice(ctype);
+        v.extend_from_slice(payload);
+        v.extend_from_slice(&crc32(ctype, payload).to_be_bytes());
+        v
+    };
+
+    let gray_img = IndexedImage2d {
+        width: 2,
+        height: 2,
+        indices: vec![0, 1, 2, 3],
+    };
+    let base_gray = encode_indexed_png_2d(&gray_img, 8, None).unwrap();
+    // Insert unknown critical chunk `FOOB` right before the trailing 12-byte `IEND`:
+    let mut with_foob = base_gray[..base_gray.len() - 12].to_vec();
+    with_foob.extend_from_slice(&make_chunk(b"FOOB", &[1, 2, 3, 4]));
+    with_foob.extend_from_slice(&base_gray[base_gray.len() - 12..]);
+    assert!(
+        decode_indexed_png_2d(&with_foob).is_err(),
+        "PNG decoder must reject unknown critical chunk `FOOB`"
+    );
+
+    // Insert `PLTE` right after `IHDR` (offset `8 + 25 = 33`) on a `color_type == 0` greyscale PNG:
+    let mut gray_with_plte = base_gray[..33].to_vec();
+    gray_with_plte.extend_from_slice(&make_chunk(b"PLTE", &[0, 0, 0, 255, 255, 255]));
+    gray_with_plte.extend_from_slice(&base_gray[33..]);
+    assert!(
+        decode_indexed_png_2d(&gray_with_plte).is_err(),
+        "PNG decoder must reject PLTE chunk on color_type == 0 greyscale image"
+    );
+
+    // Insert `tRNS` BEFORE `PLTE` on `color_type == 3` indexed PNG:
+    let pal = Palette2d {
+        entries: vec![[0, 0, 0, 255], [255, 0, 0, 255]],
+    };
+    let idx_img = IndexedImage2d {
+        width: 2,
+        height: 1,
+        indices: vec![0, 1],
+    };
+    let base_idx = encode_indexed_png_2d(&idx_img, 8, Some(&pal)).unwrap();
+    let mut trns_before_plte = base_idx[..33].to_vec();
+    trns_before_plte.extend_from_slice(&make_chunk(b"tRNS", &[128]));
+    trns_before_plte.extend_from_slice(&base_idx[33..]);
+    assert!(
+        decode_indexed_png_2d(&trns_before_plte).is_err(),
+        "PNG decoder must reject tRNS chunk appearing before PLTE on color_type == 3"
+    );
+}

@@ -57,21 +57,32 @@ impl MorphTarget3d {
         let mut position_deltas = Vec::with_capacity(base.vertices.len());
         let mut normal_deltas = Vec::with_capacity(base.vertices.len());
         let mut tangent_deltas = Vec::with_capacity(base.vertices.len());
+        let diff_f32 = |a: f32, b: f32| -> f32 {
+            if !a.is_finite() || !b.is_finite() {
+                0.0
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (f64::from(a) - f64::from(b)).clamp(f64::from(f32::MIN), f64::from(f32::MAX))
+                        as f32
+                }
+            }
+        };
         for (b, d) in base.vertices.iter().zip(deformed.vertices.iter()) {
             position_deltas.push([
-                d.position[0] - b.position[0],
-                d.position[1] - b.position[1],
-                d.position[2] - b.position[2],
+                diff_f32(d.position[0], b.position[0]),
+                diff_f32(d.position[1], b.position[1]),
+                diff_f32(d.position[2], b.position[2]),
             ]);
             normal_deltas.push([
-                d.normal[0] - b.normal[0],
-                d.normal[1] - b.normal[1],
-                d.normal[2] - b.normal[2],
+                diff_f32(d.normal[0], b.normal[0]),
+                diff_f32(d.normal[1], b.normal[1]),
+                diff_f32(d.normal[2], b.normal[2]),
             ]);
             tangent_deltas.push([
-                d.tangent[0] - b.tangent[0],
-                d.tangent[1] - b.tangent[1],
-                d.tangent[2] - b.tangent[2],
+                diff_f32(d.tangent[0], b.tangent[0]),
+                diff_f32(d.tangent[1], b.tangent[1]),
+                diff_f32(d.tangent[2], b.tangent[2]),
             ]);
         }
         Some(Self {
@@ -344,12 +355,22 @@ impl MorphClip3d {
         if count == 0 || self.keyframes.is_empty() {
             return vec![0.0; count];
         }
+        let mut sorted_kfs: Vec<&MorphWeightKeyframe3d> = self
+            .keyframes
+            .iter()
+            .filter(|kf| kf.time_s.is_finite())
+            .collect();
+        if sorted_kfs.is_empty() {
+            return vec![0.0; count];
+        }
+        sorted_kfs.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+
         let clean_w = |w: f32| if w.is_finite() { w } else { 0.0 };
-        let kf_time = |t_kf: f32| if t_kf.is_finite() { t_kf } else { 0.0 };
+        let max_kf_time = sorted_kfs.last().map_or(0.0, |kf| kf.time_s.max(0.0));
         let duration = if self.duration_s.is_finite() {
             self.duration_s.max(0.0)
         } else {
-            0.0
+            max_kf_time
         };
         let t = if !time_s.is_finite() {
             0.0
@@ -361,28 +382,28 @@ impl MorphClip3d {
         } else {
             0.0
         };
-        if self.keyframes.len() == 1 || t <= kf_time(self.keyframes[0].time_s) {
+        if sorted_kfs.len() == 1 || t <= sorted_kfs[0].time_s {
             return (0..count)
-                .map(|i| clean_w(self.keyframes[0].weights.get(i).copied().unwrap_or(0.0)))
+                .map(|i| clean_w(sorted_kfs[0].weights.get(i).copied().unwrap_or(0.0)))
                 .collect();
         }
-        let last = &self.keyframes[self.keyframes.len() - 1];
-        if t >= kf_time(last.time_s) {
+        let last = sorted_kfs[sorted_kfs.len() - 1];
+        if t >= last.time_s {
             return (0..count)
                 .map(|i| clean_w(last.weights.get(i).copied().unwrap_or(0.0)))
                 .collect();
         }
         let mut idx = 0usize;
-        for w in self.keyframes.windows(2) {
-            if t >= kf_time(w[0].time_s) && t <= kf_time(w[1].time_s) {
+        for w in sorted_kfs.windows(2) {
+            if t >= w[0].time_s && t <= w[1].time_s {
                 break;
             }
             idx += 1;
         }
-        let k0 = &self.keyframes[idx.min(self.keyframes.len() - 1)];
-        let k1 = &self.keyframes[(idx + 1).min(self.keyframes.len() - 1)];
-        let t0 = kf_time(k0.time_s);
-        let t1 = kf_time(k1.time_s);
+        let k0 = sorted_kfs[idx.min(sorted_kfs.len() - 1)];
+        let k1 = sorted_kfs[(idx + 1).min(sorted_kfs.len() - 1)];
+        let t0 = k0.time_s;
+        let t1 = k1.time_s;
         let span = (t1 - t0).max(1e-6);
         let raw_alpha = (t - t0) / span;
         let alpha = if raw_alpha.is_finite() {
@@ -404,18 +425,29 @@ impl MorphClip3d {
     #[must_use]
     pub fn sample_at_tick(&self, tick: u64, tick_rate_hz: u32, looping: bool) -> Vec<f32> {
         let hz = u64::from(tick_rate_hz.max(1));
-        let duration_ms = f64::from(self.duration_s.max(0.0));
-        let time_f64 = if looping && duration_ms > 1e-6 {
+        let whole_ticks = tick / hz;
+        let rem_ticks = tick % hz;
+        #[allow(clippy::cast_precision_loss)]
+        let sub_s = (rem_ticks as f64) / (hz as f64);
+        let eff_dur = if self.duration_s.is_finite() {
+            f64::from(self.duration_s.max(0.0))
+        } else {
+            self.keyframes
+                .iter()
+                .filter(|kf| kf.time_s.is_finite())
+                .fold(0.0_f64, |acc, kf| acc.max(f64::from(kf.time_s.max(0.0))))
+        };
+        let time_f64 = if looping && eff_dur > 1e-6 {
             #[allow(clippy::cast_precision_loss)]
-            let raw = (tick as f64) / (hz as f64);
-            raw.rem_euclid(duration_ms)
+            let w_mod = (whole_ticks as f64).rem_euclid(eff_dur);
+            (w_mod + sub_s).rem_euclid(eff_dur)
         } else {
             #[allow(clippy::cast_precision_loss)]
-            let raw = (tick as f64) / (hz as f64);
+            let raw = (whole_ticks as f64) + sub_s;
             raw
         };
         #[allow(clippy::cast_possible_truncation)]
-        let time_s = time_f64 as f32;
+        let time_s = time_f64.clamp(0.0, f64::from(f32::MAX)) as f32;
         self.sample_weights(time_s, looping)
     }
 }

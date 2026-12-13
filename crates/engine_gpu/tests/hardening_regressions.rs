@@ -2032,3 +2032,344 @@ fn repro_s34_bug2_ring_allocator_enforces_4byte_copy_alignment_across_all_frame_
     );
     assert_eq!(len1 % 4, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening regressions"
+)]
+fn repro_s35_bug1_render_pass_and_pipeline_reject_depth_color_swaps_duplicate_mrt_and_tier0_hdr() {
+    use engine_gpu::{
+        BlendMode, ClearColor, ColorAttachment, ColorTargetState, CompareOp, CullMode, DepthState,
+        GpuDevice, GpuError, NegotiationPolicy, PrimitiveTopology, RenderPassDesc,
+        RenderPipelineDesc, ShaderDesc, TextureDesc, TextureFormat, TextureUsage,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let color_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s35_color".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let depth_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s35_depth".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let shader = gpu
+        .create_shader(&ShaderDesc {
+            label: "s35_shader".to_owned(),
+            wgsl: r#"
+                @vertex
+                fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+                }
+                @fragment
+                fn fs_main() -> @location(0) vec4<f32> {
+                    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+                }
+            "#
+            .to_owned(),
+        })
+        .unwrap();
+
+    // 1. `render_pass` must reject a depth texture passed as a `ColorAttachment` with a structured
+    //    `GpuError::InvalidDescriptor` instead of panicking inside `wgpu`!
+    let mut enc = gpu.create_encoder("s35_enc");
+    let res_depth_as_color = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        enc.render_pass(
+            &gpu,
+            None,
+            &RenderPassDesc {
+                label: "s35_depth_in_color".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    depth_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            },
+            |_| Ok(()),
+        )
+    }));
+    assert!(
+        matches!(
+            res_depth_as_color,
+            Ok(Err(GpuError::InvalidDescriptor { .. }))
+        ),
+        "depth texture in ColorAttachment must return structured Err(InvalidDescriptor), got {res_depth_as_color:?}"
+    );
+
+    // 2. `render_pass` must reject duplicate/aliased MRT color attachments instead of panicking!
+    let mut enc_dup = gpu.create_encoder("s35_enc_dup");
+    let res_dup_mrt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        enc_dup.render_pass(
+            &gpu,
+            None,
+            &RenderPassDesc {
+                label: "s35_dup_mrt".to_owned(),
+                color_attachments: vec![
+                    ColorAttachment::clear_texture(color_tex, ClearColor::BLACK),
+                    ColorAttachment::clear_texture(color_tex, ClearColor::BLACK),
+                ],
+                depth_attachment: None,
+            },
+            |_| Ok(()),
+        )
+    }));
+    assert!(
+        matches!(res_dup_mrt, Ok(Err(GpuError::InvalidDescriptor { .. }))),
+        "duplicate MRT color target must return structured Err(InvalidDescriptor), got {res_dup_mrt:?}"
+    );
+
+    // 3. `create_render_pipeline` must reject depth format in `color_targets` and non-depth format in `depth`!
+    let res_pipe_depth_color = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s35_pipe_depth_color".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Depth24Plus,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+    }));
+    assert!(
+        matches!(
+            res_pipe_depth_color,
+            Ok(Err(GpuError::InvalidDescriptor { .. }))
+        ),
+        "depth format in ColorTargetState must return structured Err(InvalidDescriptor), got {res_pipe_depth_color:?}"
+    );
+
+    let res_pipe_color_depth = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "s35_pipe_color_depth".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Rgba8Unorm,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+    }));
+    assert!(
+        matches!(
+            res_pipe_color_depth,
+            Ok(Err(GpuError::InvalidDescriptor { .. }))
+        ),
+        "color format in DepthState must return structured Err(InvalidDescriptor), got {res_pipe_color_depth:?}"
+    );
+
+    gpu.destroy_shader(shader).unwrap();
+    gpu.destroy_texture(color_tex).unwrap();
+    gpu.destroy_texture(depth_tex).unwrap();
+
+    // 4. `force_tier0_compat: true` (`has_hdr_render_targets == false`) must reject `Rgba16Float` render pipelines!
+    let mut tier0_gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
+        force_tier0_compat: true,
+        ..NegotiationPolicy::default()
+    })
+    .unwrap();
+    let t0_shader = tier0_gpu
+        .create_shader(&ShaderDesc {
+            label: "s35_t0_shader".to_owned(),
+            wgsl: r#"
+                @vertex
+                fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+                }
+                @fragment
+                fn fs_main() -> @location(0) vec4<f32> {
+                    return vec4<f32>(1.0, 0.5, 0.25, 1.0);
+                }
+            "#
+            .to_owned(),
+        })
+        .unwrap();
+    let res_t0_hdr = tier0_gpu.create_render_pipeline(&RenderPipelineDesc {
+        label: "s35_t0_hdr_pipe".to_owned(),
+        shader: t0_shader,
+        vertex_entry: "vs_main".to_owned(),
+        fragment_entry: Some("fs_main".to_owned()),
+        bind_group_layouts: Vec::new(),
+        vertex_buffers: Vec::new(),
+        color_targets: vec![ColorTargetState {
+            format: TextureFormat::Rgba16Float,
+            blend: BlendMode::Opaque,
+        }],
+        depth: None,
+        topology: PrimitiveTopology::TriangleList,
+        cull_mode: CullMode::None,
+        sample_count: 1,
+    });
+    assert!(
+        matches!(
+            res_t0_hdr,
+            Err(GpuError::UnsupportedCapability {
+                capability: "hdr_render_targets",
+                ..
+            })
+        ),
+        "Tier0 (!has_hdr_render_targets) must reject Rgba16Float render pipeline, got {res_t0_hdr:?}"
+    );
+    tier0_gpu.destroy_shader(t0_shader).unwrap();
+}
+
+#[test]
+fn repro_s35_bug2_feature_registry_rejects_disabled_required_feature_and_pass_plan_checks_hdr_and_fallback_slot()
+ {
+    use engine_gpu::{
+        BackendKind, DeclaredPass, DeclaredTarget, DeviceKind, FeatureManifest, FeaturePlanError,
+        GpuCapabilities, GpuTier, PassKind, PassPlan, RenderFeature, RenderFeatureRegistry,
+        ResolvedPassStatus, ResourceTableMode, TextureFormat,
+    };
+
+    struct RequiredCoreFeature;
+    impl RenderFeature for RequiredCoreFeature {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "core_required".to_owned(),
+                optional: false,
+                declared_targets: vec![DeclaredTarget {
+                    name: "scene".to_owned(),
+                    format: TextureFormat::Rgba8Unorm,
+                    external: false,
+                }],
+                declared_passes: vec![DeclaredPass {
+                    name: "scene_main".to_owned(),
+                    outputs: vec!["scene".to_owned()],
+                    optional: false,
+                    ..DeclaredPass::default()
+                }],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+
+    let tier1_no_hdr = GpuCapabilities {
+        tier: GpuTier::Tier1WebGpuCore,
+        backend: BackendKind::BrowserWebGpu,
+        device_kind: DeviceKind::IntegratedGpu,
+        adapter_name: "test_tier1_no_hdr".to_owned(),
+        has_compute: true,
+        has_storage_buffers: true,
+        has_indirect_draw: false,
+        has_timestamps: false,
+        has_hdr_render_targets: false,
+        has_texture_binding_arrays: false,
+        has_subgroups: false,
+        resource_table_mode: ResourceTableMode::WebGpuBounded,
+        max_texture_dimension_2d: 4096,
+        max_texture_array_layers: 256,
+        max_bind_groups: 4,
+        max_sampled_textures_per_stage: 16,
+        max_storage_buffers_per_stage: 8,
+        max_binding_array_elements: 0,
+        max_uniform_buffer_binding_bytes: 65_536,
+        max_storage_buffer_binding_bytes: 134_217_728,
+        max_buffer_size_bytes: 256 * 1024 * 1024,
+        max_compute_workgroups_per_dim: 65_535,
+        max_compute_invocations_per_workgroup: 256,
+        max_msaa_samples_rgba8: 4,
+        max_msaa_samples_hdr: 1,
+        min_uniform_buffer_offset_alignment: 256,
+        min_storage_buffer_offset_alignment: 256,
+        fallback_reason: None,
+    };
+
+    // 1. Disabling a required (`optional: false`) feature must fail `compile_plan` instead of compiling an empty plan!
+    let mut reg = RenderFeatureRegistry::new();
+    reg.register(Box::new(RequiredCoreFeature)).unwrap();
+    reg.set_enabled("core_required", false);
+    assert!(
+        matches!(
+            reg.compile_plan(&tier1_no_hdr),
+            Err(FeaturePlanError::UnsupportedRequiredFeature { ref feature, .. }) if feature == "core_required"
+        ),
+        "disabling an optional:false feature must return UnsupportedRequiredFeature"
+    );
+
+    // 2. `PassPlan::resolve` must check `!caps.has_hdr_render_targets` on `TextureFormat::Rgba16Float` targets
+    //    AND execute an earlier-declared `fallback_pass` in the slot of the primary pass it substitutes!
+    let mut plan = PassPlan::new();
+    plan.add_target(DeclaredTarget {
+        name: "scene_ldr".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    });
+    plan.add_target(DeclaredTarget {
+        name: "bloom_hdr".to_owned(),
+        format: TextureFormat::Rgba16Float,
+        external: false,
+    });
+    plan.add_target(DeclaredTarget {
+        name: "final_out".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    });
+    // Declare `sdr_fallback` BEFORE `scene_producer` to prove fallback substitution runs in `hdr_bloom`'s slot!
+    plan.add_pass(DeclaredPass {
+        name: "sdr_fallback".to_owned(),
+        kind: PassKind::Render,
+        inputs: vec!["scene_ldr".to_owned()],
+        outputs: vec!["final_out".to_owned()],
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "scene_producer".to_owned(),
+        kind: PassKind::Render,
+        outputs: vec!["scene_ldr".to_owned()],
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "hdr_bloom".to_owned(),
+        kind: PassKind::Render,
+        requires_hdr: true,
+        inputs: vec!["scene_ldr".to_owned()],
+        outputs: vec!["bloom_hdr".to_owned(), "final_out".to_owned()],
+        fallback_pass: Some("sdr_fallback".to_owned()),
+        ..DeclaredPass::default()
+    });
+
+    let resolved = plan.resolve(&tier1_no_hdr).expect(
+        "hdr_bloom on !has_hdr_render_targets must substitute sdr_fallback in hdr_bloom's slot",
+    );
+    assert_eq!(
+        resolved.active_passes,
+        vec!["scene_producer".to_owned(), "sdr_fallback".to_owned()],
+        "substituted fallback pass must execute in the slot of the primary pass that triggered it"
+    );
+    assert!(matches!(
+        resolved.statuses.get("hdr_bloom"),
+        Some(ResolvedPassStatus::SubstitutedByFallback { fallback, .. }) if fallback == "sdr_fallback"
+    ));
+}

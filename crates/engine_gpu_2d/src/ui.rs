@@ -197,8 +197,13 @@ impl NineSlice2d {
         let dt = b_t * scale_y;
         let db = b_b * scale_y;
 
-        let xs = [pos_px[0], pos_px[0] + dl, pos_px[0] + w - dr, pos_px[0] + w];
-        let ys = [pos_px[1], pos_px[1] + dt, pos_px[1] + h - db, pos_px[1] + h];
+        let cell_ox = [0.0, dl, (w - dr).max(dl)];
+        let cell_oy = [0.0, dt, (h - db).max(dt)];
+        let cell_ws = [dl, (w - dl - dr).max(0.0), dr];
+        let cell_hs = [dt, (h - dt - db).max(0.0), db];
+        let clean_tint = self
+            .tint
+            .map(|c| if c.is_finite() { c.max(0.0) } else { 1.0 });
         // When borders shrink to fit a smaller destination (`dl < b_l`), crop corners 1:1 from
         // the outer texture edges (`engine_ui::nine_slice` parity); when `dl == b_l`, preserve
         // exact 0-ULP `[0.0, b_l/tw, 1.0 - b_r/tw, 1.0]` UV endpoints.
@@ -217,18 +222,20 @@ impl NineSlice2d {
 
         let mut emitted = 0u32;
         for row in 0..3 {
-            let qh = ys[row + 1] - ys[row];
+            let qh = cell_hs[row];
             if !qh.is_finite() || qh <= 0.0 {
                 continue;
             }
+            let base_y = pos_px[1] + cell_oy[row];
             for col in 0..3 {
                 if emitted >= MAX_NINE_SLICE_QUADS_2D {
                     return emitted;
                 }
-                let qw = xs[col + 1] - xs[col];
+                let qw = cell_ws[col];
                 if !qw.is_finite() || qw <= 0.0 {
                     continue;
                 }
+                let base_x = pos_px[0] + cell_ox[col];
                 let cell_mode = match (row == 1, col == 1) {
                     (false, false) => SliceMode2d::Stretch,
                     (true, true) => self.center_mode,
@@ -260,9 +267,9 @@ impl NineSlice2d {
                         if (col == 1 && mid_tw <= 0.0) || (row == 1 && mid_th <= 0.0) {
                             continue;
                         }
-                        let mut sp = Sprite2d::new(self.texture, [xs[col], ys[row]], [qw, qh]);
+                        let mut sp = Sprite2d::new(self.texture, [base_x, base_y], [qw, qh]);
                         sp.uv_rect = [u0, v0, u1, v1];
-                        sp.tint = self.tint;
+                        sp.tint = clean_tint;
                         sp.layer = self.layer;
                         sp.blend = self.blend;
                         sp.sort_y = pos_px[1];
@@ -328,11 +335,11 @@ impl NineSlice2d {
                                 };
                                 let mut sp = Sprite2d::new(
                                     self.texture,
-                                    [xs[col] + ox, ys[row] + oy],
+                                    [base_x + ox, base_y + oy],
                                     [sub_w, sub_h],
                                 );
                                 sp.uv_rect = [base_u0, base_v0, u1, v1];
-                                sp.tint = self.tint;
+                                sp.tint = clean_tint;
                                 sp.layer = self.layer;
                                 sp.blend = self.blend;
                                 sp.sort_y = pos_px[1];
@@ -678,6 +685,7 @@ pub fn decode_indexed_png_2d(
     let mut idat_compressed = Vec::<u8>::new();
     let mut saw_idat = false;
     let mut saw_iend = false;
+    let mut prev_chunk = [0_u8; 4];
 
     while cursor < png_bytes.len() {
         chunk_count = chunk_count.saturating_add(1);
@@ -797,6 +805,16 @@ pub fn decode_indexed_png_2d(
                 ihdr = Some((width, height, bit_depth, color_type, interlace));
             }
             b"PLTE" => {
+                let Some((_, _, _, color_type, _)) = ihdr else {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: "PLTE chunk appeared before IHDR".to_owned(),
+                    });
+                };
+                if color_type == 0 || color_type == 4 {
+                    return Err(IndexedPngError2d::InvalidPalette {
+                        detail: format!("PLTE chunk forbidden for PNG color_type {color_type}"),
+                    });
+                }
                 if saw_idat || plte_rgb.is_some() {
                     return Err(IndexedPngError2d::InvalidPalette {
                         detail: "duplicate or post-IDAT PLTE chunk".to_owned(),
@@ -816,6 +834,16 @@ pub fn decode_indexed_png_2d(
                 plte_rgb = Some(entries);
             }
             b"tRNS" => {
+                let Some((_, _, _, color_type, _)) = ihdr else {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: "tRNS chunk appeared before IHDR".to_owned(),
+                    });
+                };
+                if color_type == 3 && plte_rgb.is_none() {
+                    return Err(IndexedPngError2d::InvalidPalette {
+                        detail: "tRNS chunk must appear after PLTE for indexed PNG".to_owned(),
+                    });
+                }
                 if saw_idat || trns_alpha.is_some() {
                     return Err(IndexedPngError2d::InvalidPalette {
                         detail: "duplicate or post-IDAT tRNS chunk".to_owned(),
@@ -824,6 +852,16 @@ pub fn decode_indexed_png_2d(
                 trns_alpha = Some(data.to_vec());
             }
             b"IDAT" => {
+                if ihdr.is_none() {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: "IDAT chunk appeared before IHDR".to_owned(),
+                    });
+                }
+                if saw_idat && prev_chunk != *b"IDAT" {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: "non-consecutive IDAT chunks are invalid".to_owned(),
+                    });
+                }
                 saw_idat = true;
                 idat_compressed.extend_from_slice(data);
             }
@@ -836,8 +874,23 @@ pub fn decode_indexed_png_2d(
                 saw_iend = true;
                 break;
             }
-            _ => {}
+            _ => {
+                if ihdr.is_none() {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: "ancillary/unknown chunk appeared before IHDR".to_owned(),
+                    });
+                }
+                if (chunk_type[0] & 0x20) == 0 {
+                    return Err(IndexedPngError2d::InvalidChunk {
+                        detail: format!(
+                            "unknown critical PNG chunk {:?}",
+                            std::str::from_utf8(&chunk_type).unwrap_or("????")
+                        ),
+                    });
+                }
+            }
         }
+        prev_chunk = chunk_type;
     }
 
     if !saw_iend {

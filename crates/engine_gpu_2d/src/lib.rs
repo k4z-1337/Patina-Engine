@@ -157,10 +157,10 @@ pub use lighting_25d::{
     reconstruction_tie_2d, round_margin_2d, shade_painted_art_with_margins_2d, touches_ground_2d,
 };
 pub use lit_pass2d::{
-    ExtractedLighting2d, ExtractedLitPointLight2d, ExtractedSpotLight2d, LIT_WORLD_PALETTE_2D_WGSL,
-    LIT_WORLD_RGBA_2D_WGSL, LightReference2d, Lit2dPass, LitFrame2d, LitMaterialInstance2d,
-    LitPassStats2d, LitQuadInstance2d, LitSpriteInput2d, LitViewUniform2d, MAX_LIT_INSTANCES_2D,
-    MAX_LIT_MATERIAL_WORDS_2D, RigUniform2d, SkyLight2d,
+    ExtractedLighting2d, ExtractedLitPointLight2d, ExtractedSpotLight2d, LIT_OBLIQUE_MESH_2D_WGSL,
+    LIT_WORLD_PALETTE_2D_WGSL, LIT_WORLD_RGBA_2D_WGSL, LightReference2d, Lit2dPass, LitFrame2d,
+    LitMaterialInstance2d, LitPassStats2d, LitQuadInstance2d, LitSpriteInput2d, LitViewUniform2d,
+    MAX_LIT_INSTANCES_2D, MAX_LIT_MATERIAL_WORDS_2D, RigUniform2d, SkyLight2d,
 };
 pub use look2d::{
     FLASH_MIN_ONSET_INTERVAL_NS_2D, FOG_VIGNETTE_2D_WGSL, FlashLimiter2d, FogCpuInput2d,
@@ -185,7 +185,7 @@ pub use mesh2d::{
 pub use oblique::{
     GpuObliqueVertex2d, MAX_OBLIQUE_PROXIES_2D, MAX_OBLIQUE_VERTICES_2D, OBLIQUE_MESH_2D_WGSL,
     OBLIQUE_SPRITE_2D_WGSL, ObliqueGeometry2d, ObliqueGeometryError2d, ObliqueMesh2d,
-    ObliqueSprite2d, ObliqueVertex2d, rasterize_oblique_scene_cpu_2d,
+    ObliqueMeshInput2d, ObliqueSprite2d, ObliqueVertex2d, rasterize_oblique_scene_cpu_2d,
 };
 pub use particles::{MAX_PARTICLES_2D, Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
 pub use post_lights_resolve2d::{
@@ -205,11 +205,12 @@ pub use postfx::{
 pub use proxy_occlusion2d::{
     CasterGroupKey2d, ExtractedDirectionalLight2d, GpuOcclusionMapEntry2d,
     MAX_PROXY_CONTACT_QUADS_2D, MAX_PROXY_INSTANCES_2D, OBLIQUE_MESH_CASTER_GROUP_2D,
-    OcclusionFrame2d, OcclusionMap2dPass, OcclusionPassStats2d, PROXY_OCCLUSION_PALETTE_2D_WGSL,
-    PROXY_OCCLUSION_RGBA_2D_WGSL, ProxyCasterInput2d, ProxyContactInstance2d, ProxyInstance2d,
-    ProxyMask2dPass, ProxyMaskFrame2d, ProxyMaskStats2d, ProxySpriteSource2d, ProxyViewUniform2d,
-    ShadowDirections2d, ShadowLights2d, assign_dense_caster_groups_2d, fit_occlusion_map_2d,
-    implicit_proxy_parts_2d, select_shadow_lights_2d, unpack_occlusion_texel_rgba8_2d,
+    OBLIQUE_MESH_SHADOW_CASTER_2D_WGSL, OcclusionFrame2d, OcclusionMap2dPass, OcclusionPassStats2d,
+    PROXY_OCCLUSION_PALETTE_2D_WGSL, PROXY_OCCLUSION_RGBA_2D_WGSL, ProxyCasterInput2d,
+    ProxyContactInstance2d, ProxyInstance2d, ProxyMask2dPass, ProxyMaskFrame2d, ProxyMaskStats2d,
+    ProxySpriteSource2d, ProxyViewUniform2d, ShadowDirections2d, ShadowLights2d,
+    assign_dense_caster_groups_2d, fit_occlusion_map_2d, implicit_proxy_parts_2d,
+    select_shadow_lights_2d, unpack_occlusion_texel_rgba8_2d,
 };
 pub use psd::{
     MAX_PSD_BYTES, MAX_PSD_DIM, MAX_PSD_LAYERS, MAX_PSD_TOTAL_PIXELS, PsdBlendMode, PsdCompression,
