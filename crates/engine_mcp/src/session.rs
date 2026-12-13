@@ -128,6 +128,26 @@ struct Revision {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Recover {
+    expected_revision: String,
+    dry_run: bool,
+}
+/// Refuses a map whose tile chunks are not `TILE_CHUNK_SIDE` squared: the session never holds
+/// one, whether opened or recovered.
+fn check_tile_chunks(doc: &SceneDocument) -> Result<(), String> {
+    let side = usize::try_from(TILE_CHUNK_SIDE).map_err(|e| e.to_string())?;
+    match doc.tile_layers.iter().find(|layer| {
+        layer
+            .chunks
+            .values()
+            .any(|chunk| chunk.len() != side * side)
+    }) {
+        Some(layer) => Err(format!("invalid tile chunk length in {}", layer.name)),
+        None => Ok(()),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Transaction {
     expected_revision: String,
     label: String,
@@ -211,16 +231,7 @@ impl Session {
         };
         let baseline = read_scene(&path)?;
         let doc = SceneDocument::from_json(&baseline)?;
-        let side = usize::try_from(TILE_CHUNK_SIDE)?;
-        for layer in &doc.tile_layers {
-            if layer
-                .chunks
-                .values()
-                .any(|chunk| chunk.len() != side * side)
-            {
-                return Err(format!("invalid tile chunk length in {}", layer.name).into());
-            }
-        }
+        check_tile_chunks(&doc)?;
         let mut prefabs = PrefabRegistry::new();
         // Studio's starter components, prefabs and script behaviors, so starter scenes such as
         // Meadowbrook resolve here exactly as they do in Studio.
@@ -263,18 +274,23 @@ impl Session {
     pub fn writable(&self) -> bool {
         self.writer.is_some()
     }
-    /// The open map's crash-recovery copy as Studio offers it
-    /// ([`engine_scene::document::map_recovery_offer`]): `null` when there is none, else its
-    /// project path, whether Studio offers it and, when it does not, the refusal recovering it
-    /// gives. Read only: nothing is recovered, written or removed.
+    /// The open map's crash-recovery copy as `scene_recover` would judge it: `null` when there is
+    /// none, else its project path, whether it is offered and, when it is not, the refusal
+    /// recovering it gives. That is Studio's judgement (the read and parse of
+    /// [`engine_scene::document::load_map_recovery`]) plus the tile-chunk check MCP opens and
+    /// recovers maps with, so the offer and the recovery agree. Read only: nothing is
+    /// recovered, written or removed.
     fn recovery(&self) -> Value {
         let copy = engine_scene::document::autosave_path_for(&self.relative)
             .to_string_lossy()
             .replace('\\', "/");
-        match engine_scene::document::map_recovery_offer(&self.path) {
-            None => Value::Null,
-            Some(Ok(())) => json!({"copy": copy, "offered": true}),
-            Some(Err(err)) => json!({"copy": copy, "offered": false, "reason": err.to_string()}),
+        let judged = engine_scene::document::load_map_recovery(&self.path)
+            .map_err(|err| err.to_string())
+            .and_then(|doc| doc.as_ref().map(check_tile_chunks).transpose());
+        match judged {
+            Ok(None) => Value::Null,
+            Ok(Some(())) => json!({"copy": copy, "offered": true}),
+            Err(reason) => json!({"copy": copy, "offered": false, "reason": reason}),
         }
     }
     pub fn set_actor(&mut self, name: &str) {
@@ -801,6 +817,7 @@ impl Session {
                 self.require_revision(&a.expected_revision)?;
                 self.save()
             }
+            "scene_recover" => self.recover(args),
             _ => Err(failure("unknown_tool", name, "name", "Use tools/list.")),
         }
     }
@@ -898,6 +915,50 @@ impl Session {
             });
         }
         Ok(result)
+    }
+    /// Studio's Recover Crash Autosave: the open map's recovery copy, read again now with the
+    /// read Studio's recovery uses (`engine_scene::document::recover_map`), installed as one
+    /// undoable entry (`RecoverMapCommand`). A refusal is recovering's own words and changes
+    /// nothing; the copy and the map file are never written.
+    fn recover(&mut self, args: Value) -> ToolResult {
+        let a: Recover = arguments(args)?;
+        if !a.dry_run {
+            self.require_writer()?;
+        }
+        self.require_revision(&a.expected_revision)?;
+        let copy = engine_scene::document::autosave_path_for(&self.relative)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let refused = |reason: String| {
+            let mut v = failure(
+                "recovery_refused",
+                reason,
+                "scene",
+                "Read session_info's recovery; replace or remove the copy on disk, then try again.",
+            );
+            v["copy"] = json!(copy);
+            v
+        };
+        let recovered =
+            engine_scene::document::recover_map(&self.path).map_err(|e| refused(e.to_string()))?;
+        check_tile_chunks(&recovered).map_err(refused)?;
+        if a.dry_run {
+            return Ok(
+                json!({"dry_run":true,"revision":self.history.revision().to_string(),"copy":copy}),
+            );
+        }
+        self.history
+            .execute(
+                &mut self.doc,
+                &self.registry,
+                &self.prefabs,
+                engine_scene::RecoverMapCommand::new(recovered),
+            )
+            .map_err(scene_error)?;
+        self.record("scene_recover", engine_scene::RecoverMapCommand::LABEL);
+        Ok(
+            json!({"dry_run":false,"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"copy":copy}),
+        )
     }
     fn save(&mut self) -> ToolResult {
         let disk_error = |e: std::io::Error| {

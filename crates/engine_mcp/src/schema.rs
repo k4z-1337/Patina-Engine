@@ -148,7 +148,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export",
-            description: "Export the current authored scene and validated project assets as a standalone build for web, linux, windows or macos. dry_run checks the export and returns its plan without writing; it works in read-only sessions.",
+            description: "Export the authored scene and validated project assets as a standalone web, linux, windows or macos build. dry_run returns its plan without writing, also in read-only sessions.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({
@@ -167,7 +167,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "session_info",
-            description: "Inspect session scope, permission, revision and the map's recovery copy.",
+            description: "Inspect session scope, permission, revision and recovery copy.",
             access: Access::Read,
             input: none.clone(),
         },
@@ -179,7 +179,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_files",
-            description: "List the project's files as Studio's Files panel does (path, kind, folder, missing), the scan notes for what the project scan skipped and the next Undo File Action. Paged by path.",
+            description: "List the project's files as Studio's Files panel does, notes on what the scan skipped and the next Undo File Action. Paged by path.",
             access: Access::Read,
             input: object(
                 json!({"after":string(),"limit":{"type":"integer","minimum":1,"maximum":512}}),
@@ -197,7 +197,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_validate",
-            description: "List the scene's problems exactly as Studio's Problems panel does: built-in, starter and project asset checks. Validates the open scene including unsaved edits.",
+            description: "List the open scene's problems, unsaved edits included, as Studio's Problems panel does (built-in, starter and project asset checks).",
             access: Access::Read,
             input: none.clone(),
         },
@@ -254,7 +254,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "transaction_apply",
-            description: "Preview or commit a labeled, atomic group of Studio edits (entity.spawn, entity.delete, component.set, component.remove, tile/terrain paint, scene properties, sprite/tilemap placement). An optional idempotency key retries the original commit within this session.",
+            description: "Preview or commit a labeled, atomic group of Studio edits. An idempotency key retries the original commit within this session.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
@@ -296,6 +296,15 @@ pub fn tools() -> Vec<Tool> {
             description: "Reapply the last undone history entry.",
             access: Access::Write,
             input: revision.clone(),
+        },
+        Tool {
+            name: "scene_recover",
+            description: "Studio's Recover Crash Autosave, as one undoable entry. Supports dry_run.",
+            access: Access::PreviewOrWrite,
+            input: object(
+                json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"}}),
+                &["expected_revision", "dry_run"],
+            ),
         },
         Tool {
             name: "scene_save",
