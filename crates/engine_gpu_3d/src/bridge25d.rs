@@ -17,6 +17,29 @@ use serde::{Deserialize, Serialize};
 use crate::camera3d::{
     Camera3d, DirectionalLight3d, OBLIQUE_HEIGHT_RANGE_3D, PointLight3d, ProjectionMode3d,
 };
+use crate::capture3d::PinSample3d;
+use crate::selection3d::GpuObjectPick3d;
+
+/// `ADR-0010` Route A1 + `ADR-0011` `S4` bridge converting a 3D [`PinSample3d`] into
+/// `+100 km`-exact `f64` 2.5D `(plane_px, world_xyh_px)` world-pixel coordinates for unified
+/// 2D + 3D shared-depth pin resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HybridPin2p5d {
+    /// Sampled viewport pixel `[x, y]` (`(0, 0)` = top-left).
+    pub pixel_px: [u32; 2],
+    /// `true` when 3D geometry wrote depth at `[x, y]`.
+    pub hit_geometry: bool,
+    /// Decoded 3D object, instanced-batch instance, or destruction debris chunk at `[x, y]`.
+    pub picked_object: Option<GpuObjectPick3d>,
+    /// WebGPU `[0.0, 1.0]` NDC depth (`1.0` on sky/background).
+    pub ndc_depth: f64,
+    /// `+100 km`-exact `f64` 3D right-handed `Y`-up world position `[x_m, y_m, z_m]`.
+    pub world_yup_m: [f64; 3],
+    /// `+100 km`-exact `f64` 2.5D left-handed `(X, Y, H)` world-pixel position.
+    pub world_xyh_px: [f64; 3],
+    /// `+100 km`-exact `f64` projected 2D oblique plane pixel `[X, Y - H]`.
+    pub plane_px: [f64; 2],
+}
 
 /// Symmetric axis-swap reflection matrix `P` (column-major `[[f32; 3]; 3]`) between 2D `(X, Y, H)`
 /// and 3D right-handed `Y`-up `(x_east, y_up, z_south)`: `det(P) == -1`, `P⁻¹ = Pᵀ = P`.
@@ -263,6 +286,28 @@ impl PixelsPerMeter3d {
         #[allow(clippy::cast_possible_truncation)]
         let z = ((near_rel - (y_rel + h_px)) / span) as f32;
         canon_f32(z.clamp(0.0, 1.0))
+    }
+
+    /// Converts a 3D [`PinSample3d`] (`ADR-0011` §3.4 `S4`) into `+100 km`-exact `f64` 2.5D
+    /// `(plane_px, world_xyh_px)` world-pixel coordinates (`plane_px = [X, Y - H]`) so hybrid
+    /// `ADR-0010` Route A1 2D + 3D views share one exact pin coordinate space.
+    #[must_use]
+    pub fn pin_sample_to_2p5d_px(self, sample: &PinSample3d) -> HybridPin2p5d {
+        let world_yup_m = sample.world_pos_m.map(canon_f64);
+        let world_xyh_px = self.yup_meters_to_xyh_px(world_yup_m);
+        let plane_px = [
+            canon_f64(world_xyh_px[0]),
+            canon_f64(world_xyh_px[1] - world_xyh_px[2]),
+        ];
+        HybridPin2p5d {
+            pixel_px: sample.pixel_px,
+            hit_geometry: sample.hit_geometry,
+            picked_object: sample.picked_object,
+            ndc_depth: canon_f64(sample.ndc_depth),
+            world_yup_m,
+            world_xyh_px,
+            plane_px,
+        }
     }
 }
 

@@ -208,6 +208,7 @@ pub struct TextureTable {
     retired_queue: VecDeque<RetiredSlot>,
     retired_bind_groups: VecDeque<(BindGroupHandle, u64)>,
     live_user_slots: u32,
+    recovery_epoch: u32,
 }
 
 /// Deterministic 2×2 magenta/black error checkerboard texels (`Rgba8Unorm`).
@@ -269,7 +270,7 @@ impl TextureTable {
             width: 2,
             height: 2,
             format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
         if let Err(err) = gpu.write_texture_2d(error_texture, &ERROR_TEXTURE_RGBA8) {
@@ -358,6 +359,7 @@ impl TextureTable {
             retired_queue: VecDeque::new(),
             retired_bind_groups: VecDeque::new(),
             live_user_slots: 0,
+            recovery_epoch: gpu.recovery_epoch(),
         };
         if let Err(err) = table.flush(gpu) {
             let _ = table.destroy(gpu);
@@ -646,6 +648,15 @@ impl TextureTable {
     }
 
     fn flush(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        let cur_epoch = gpu.recovery_epoch();
+        if cur_epoch != self.recovery_epoch {
+            gpu.write_texture_2d(self.error_texture, &ERROR_TEXTURE_RGBA8)?;
+            self.recovery_epoch = cur_epoch;
+            if let Some(slot0) = self.slots.first_mut() {
+                slot0.dirty = true;
+            }
+            self.array_dirty = true;
+        }
         self.retired_bind_groups
             .retain(|&(bg, _)| gpu.is_bind_group_alive(bg));
         let mut superseded_bgs: Vec<BindGroupHandle> = Vec::new();

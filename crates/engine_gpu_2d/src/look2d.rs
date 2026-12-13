@@ -10,10 +10,10 @@ use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferDesc, BufferHandle,
-    BufferUsage, ClearColor, ColorAttachment, ColorTargetState, CullMode, FrameEncoder, GpuDevice,
-    GpuError, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle,
-    ShaderDesc, ShaderHandle, ShaderStages, TextureDesc, TextureFormat, TextureHandle,
-    TextureSlotHandle, TextureUsage,
+    BufferRingDesc, BufferUsage, ClearColor, ColorAttachment, ColorTargetState, CullMode,
+    DynamicBufferRing, FrameEncoder, GpuDevice, GpuError, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, RenderPipelineHandle, RingSlice, ShaderDesc, ShaderHandle, ShaderStages,
+    TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle, TextureUsage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2153,14 +2153,17 @@ type GradeBgCacheKey2d = (TextureHandle, TextureHandle, TextureHandle, TextureHa
 ///   [`Self::release_lamp_share_target`]).
 pub struct Grade2dPass {
     ubo: BufferHandle,
+    ubo_ring: DynamicBufferRing,
+    in_flight_rings: [Vec<DynamicBufferRing>; 3],
     bgl: BindGroupLayoutHandle,
     shader: ShaderHandle,
     pipeline: RenderPipelineHandle,
     zero_lamp_share_tex: TextureHandle,
     scratch_tex: Option<(TextureHandle, u32, u32)>,
     lamp_share_tex: Option<(TextureHandle, u32, u32)>,
-    active_bg: Option<(GradeBgCacheKey2d, BindGroupHandle)>,
-    retired_bgs: Vec<BindGroupHandle>,
+    in_flight_bgs: [Vec<BindGroupHandle>; 3],
+    in_flight_textures: [Vec<TextureHandle>; 3],
+    frame_slot: usize,
 }
 
 impl Grade2dPass {
@@ -2277,16 +2280,29 @@ impl Grade2dPass {
             })?;
             pipelines.push(pipeline);
 
+            let ubo_ring = DynamicBufferRing::new(
+                gpu,
+                &BufferRingDesc {
+                    label: "grade_2d_ubo_ring".to_owned(),
+                    bytes_per_frame: 4096,
+                    frames_in_flight: 3,
+                    usage: BufferUsage::UNIFORM,
+                },
+            )?;
+
             Ok(Self {
                 ubo,
+                ubo_ring,
+                in_flight_rings: [Vec::new(), Vec::new(), Vec::new()],
                 bgl,
                 shader,
                 pipeline,
                 zero_lamp_share_tex,
                 scratch_tex: None,
                 lamp_share_tex: None,
-                active_bg: None,
-                retired_bgs: Vec::new(),
+                in_flight_bgs: [Vec::new(), Vec::new(), Vec::new()],
+                in_flight_textures: [Vec::new(), Vec::new(), Vec::new()],
+                frame_slot: 0,
             })
         })();
 
@@ -2377,8 +2393,7 @@ impl Grade2dPass {
             ..TextureDesc::default()
         })?;
         if let Some((old_tex, _, _)) = self.lamp_share_tex.replace((new_tex, width, height)) {
-            self.invalidate_cached_bg_referencing(old_tex);
-            let _ = gpu.destroy_texture(old_tex);
+            self.in_flight_textures[self.frame_slot].push(old_tex);
         }
         Ok(new_tex)
     }
@@ -2390,11 +2405,9 @@ impl Grade2dPass {
     }
 
     /// Releases the managed `R8Unorm` `lamp_share` target (e.g. when leaving [`crate::LightingTier2d::Lit`]).
-    pub fn release_lamp_share_target(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+    pub fn release_lamp_share_target(&mut self, _gpu: &mut GpuDevice) -> Result<(), GpuError> {
         if let Some((old_tex, _, _)) = self.lamp_share_tex.take() {
-            self.invalidate_cached_bg_referencing(old_tex);
-            self.flush_retired_bgs(gpu);
-            gpu.destroy_texture(old_tex)?;
+            self.in_flight_textures[self.frame_slot].push(old_tex);
         }
         Ok(())
     }
@@ -2406,33 +2419,59 @@ impl Grade2dPass {
     }
 
     /// Releases the internal `Rgba8Unorm` grade copy scratch texture when grading is turned off.
-    pub fn release_scratch_target(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+    pub fn release_scratch_target(&mut self, _gpu: &mut GpuDevice) -> Result<(), GpuError> {
         if let Some((old_tex, _, _)) = self.scratch_tex.take() {
-            self.invalidate_cached_bg_referencing(old_tex);
-            self.flush_retired_bgs(gpu);
-            gpu.destroy_texture(old_tex)?;
+            self.in_flight_textures[self.frame_slot].push(old_tex);
         }
         Ok(())
     }
 
-    /// Flushes any retired bind groups from prior completed frame submissions.
+    /// Advances the 3-frame retirement ring for transient uniform bind groups and resized scratch targets.
     pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
-        self.flush_retired_bgs(gpu);
-    }
-
-    fn flush_retired_bgs(&mut self, gpu: &mut GpuDevice) {
-        for bg in self.retired_bgs.drain(..) {
+        self.frame_slot = (self.frame_slot + 1) % 3;
+        for bg in self.in_flight_bgs[self.frame_slot].drain(..) {
             let _ = gpu.destroy_bind_group(bg);
         }
+        for tex in self.in_flight_textures[self.frame_slot].drain(..) {
+            let _ = gpu.destroy_texture(tex);
+        }
+        for ring in self.in_flight_rings[self.frame_slot].drain(..) {
+            let _ = ring.destroy(gpu);
+        }
+        self.ubo_ring.begin_frame();
     }
 
-    fn invalidate_cached_bg_referencing(&mut self, tex: TextureHandle) {
-        if let Some(((t1, t2, t3, t4), bg)) = self.active_bg
-            && (t1 == tex || t2 == tex || t3 == tex || t4 == tex)
-        {
-            self.active_bg = None;
-            self.retired_bgs.push(bg);
+    fn alloc_uniform_slice(
+        &mut self,
+        gpu: &mut GpuDevice,
+        uniform: &GradeUniform2d,
+    ) -> Result<RingSlice, GpuError> {
+        let bytes = bytemuck::bytes_of(uniform);
+        let align = u64::from(
+            gpu.capabilities()
+                .min_uniform_buffer_offset_alignment
+                .max(256),
+        );
+        let step = 16_u64.div_ceil(align).saturating_mul(align).max(256);
+        if self.ubo_ring.used_in_frame().saturating_add(step) > self.ubo_ring.bytes_per_frame() {
+            let next_bpf = self
+                .ubo_ring
+                .bytes_per_frame()
+                .saturating_mul(2)
+                .max(step.saturating_mul(16));
+            let new_ring = DynamicBufferRing::new(
+                gpu,
+                &BufferRingDesc {
+                    label: "grade_2d_ubo_ring_grown".to_owned(),
+                    bytes_per_frame: next_bpf,
+                    frames_in_flight: 3,
+                    usage: BufferUsage::UNIFORM,
+                },
+            )?;
+            let old_ring = std::mem::replace(&mut self.ubo_ring, new_ring);
+            self.in_flight_rings[self.frame_slot].push(old_ring);
         }
+        self.ubo_ring.write_bytes(gpu, bytes)
     }
 
     fn ensure_scratch_target(
@@ -2456,22 +2495,17 @@ impl Grade2dPass {
             ..TextureDesc::default()
         })?;
         if let Some((old_tex, _, _)) = self.scratch_tex.replace((new_tex, width, height)) {
-            self.invalidate_cached_bg_referencing(old_tex);
-            let _ = gpu.destroy_texture(old_tex);
+            self.in_flight_textures[self.frame_slot].push(old_tex);
         }
         Ok(new_tex)
     }
 
-    fn ensure_bind_group(
+    fn build_transient_bg(
         &mut self,
         gpu: &mut GpuDevice,
+        ubo_slice: RingSlice,
         key: GradeBgCacheKey2d,
     ) -> Result<BindGroupHandle, GpuError> {
-        if let Some((cached_key, bg)) = self.active_bg
-            && cached_key == key
-        {
-            return Ok(bg);
-        }
         let bg = gpu.create_bind_group(&BindGroupDesc {
             label: "grade_2d_bg".to_owned(),
             layout: self.bgl,
@@ -2479,9 +2513,9 @@ impl Grade2dPass {
                 BindGroupEntry {
                     binding: 0,
                     resource: BindingResource::Buffer {
-                        buffer: self.ubo,
-                        offset: 0,
-                        size: None,
+                        buffer: ubo_slice.buffer,
+                        offset: ubo_slice.offset,
+                        size: Some(16),
                     },
                 },
                 BindGroupEntry {
@@ -2502,9 +2536,7 @@ impl Grade2dPass {
                 },
             ],
         })?;
-        if let Some((_, old_bg)) = self.active_bg.replace((key, bg)) {
-            self.retired_bgs.push(old_bg);
-        }
+        self.in_flight_bgs[self.frame_slot].push(bg);
         Ok(bg)
     }
 
@@ -2616,9 +2648,12 @@ impl Grade2dPass {
             lut_size: frame.lut_a_size,
             bypass: bypass_c,
         };
-        gpu.write_buffer(self.ubo, 0, bytemuck::bytes_of(&uniform))?;
-        let bg =
-            self.ensure_bind_group(gpu, (scratch, frame.lut_a_texture, lut_b_tex, share_tex))?;
+        let ubo_slice = self.alloc_uniform_slice(gpu, &uniform)?;
+        let bg = self.build_transient_bg(
+            gpu,
+            ubo_slice,
+            (scratch, frame.lut_a_texture, lut_b_tex, share_tex),
+        )?;
         let pipe = self.pipeline;
 
         encoder.copy_texture_to_texture_mip(gpu, frame.scene_target, 0, scratch, 0, w, h)?;
@@ -2662,16 +2697,27 @@ impl Grade2dPass {
         if stats.executed {
             gpu.try_submit(enc)?;
         }
-        self.flush_retired_bgs(gpu);
         Ok(stats)
     }
 
     /// Releases all GPU resources owned by this pass cleanly (zero leaked handles).
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        self.flush_retired_bgs(gpu);
-        if let Some((_, bg)) = self.active_bg.take() {
-            gpu.destroy_bind_group(bg)?;
+        for slot in &mut self.in_flight_bgs {
+            for bg in slot.drain(..) {
+                gpu.destroy_bind_group(bg)?;
+            }
         }
+        for slot in &mut self.in_flight_textures {
+            for tex in slot.drain(..) {
+                gpu.destroy_texture(tex)?;
+            }
+        }
+        for slot in &mut self.in_flight_rings {
+            for ring in slot.drain(..) {
+                ring.destroy(gpu)?;
+            }
+        }
+        self.ubo_ring.destroy(gpu)?;
         if let Some((tex, _, _)) = self.scratch_tex.take() {
             gpu.destroy_texture(tex)?;
         }

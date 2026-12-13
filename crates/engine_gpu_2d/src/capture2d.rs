@@ -5,15 +5,17 @@
 #[cfg(not(target_family = "wasm"))]
 use engine_gpu::CapturedImageRgba8;
 use engine_gpu::{
-    CaptureFrameTag, CaptureRing, GpuDevice, GpuError, TextureDesc, TextureFormat, TextureHandle,
-    TextureUsage,
+    CaptureFrameTag, CaptureRing, CullMode, GpuDevice, GpuError, TextureDesc, TextureFormat,
+    TextureHandle, TextureUsage,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::composite::{ViewportLayout2d, intersect_scissor_2d, sub_pixel_shift_2d};
+use crate::light_proxy2d::{CAMERA_RAY_DIR_2D, LightProxy2d, part_interval_2d};
 use crate::look_passes2d::{
     LookFrame2d, LookFrameMaterials2d, LookFramePhases2d, LookFrameStats2d, LookPasses2d,
 };
+use crate::oblique::ObliqueMeshInput2d;
 use crate::ui_pass::{
     ExtractedUi2d, MAX_UI_QUADS_PER_FRAME_2D, UiTarget2d, clip_ui_quad_2d, ui_source_pixel_2d,
 };
@@ -43,6 +45,8 @@ pub enum CaptureMode2d {
 pub enum PinSpace2d {
     /// Hit inside the active `World2d` game aperture (not covered by an opaque/visible UI quad).
     World2d,
+    /// Hit on elevated 2.5D `(X, Y, H)` [`ObliqueMeshInput2d`] or [`LightProxy2d`] geometry (`ADR-0011` §3.4.3).
+    World25dOblique,
     /// Hit on a visible retained [`crate::UiQuad2d`] in `RenderPhase2d::Ui`.
     Ui,
 }
@@ -57,6 +61,8 @@ pub enum HAssumptionSource2d {
     GroundZero,
     /// Explicit finite `H` supplied by the caller / pin describer (e.g. picked entity's elevation).
     PinDescriber,
+    /// Exact `45°` oblique ray intersection against an elevated [`ObliqueMeshInput2d`] or [`LightProxy2d`].
+    ObliqueGeometryHit,
 }
 
 /// Structured 2D/2.5D pin unprojection result (`ADR-0011` §3.4 `S4`, `+100 km`-exact `f64`).
@@ -411,6 +417,140 @@ pub fn unproject_window_pin_2d(
         world_xyh,
         h_source,
     })
+}
+
+/// `ADR-0011` §3.4.3 `S4` `+100 km`-exact `f64` 2.5D oblique pin resolver:
+///
+/// Unprojects `window_px` onto the 2D ground plane (honoring `PinSpace2d::Ui` front-most HUD priority)
+/// AND raycasts active [`ObliqueMeshInput2d`] triangles plus `(exact_origin_xy_px, base_h_px, &LightProxy2d)`
+/// sprite volumes along the exact `45°` oblique camera ray [`CAMERA_RAY_DIR_2D`], returning the
+/// front-most elevated `[X, Y, H]` hit (`PinSpace2d::World25dOblique`, `HAssumptionSource2d::ObliqueGeometryHit`),
+/// or falling back cleanly to [`unproject_window_pin_2d`] when no elevated geometry is hit.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn unproject_window_pin_oblique_2d(
+    window_px: [f64; 2],
+    layout: &ViewportLayout2d,
+    target_origin_texels: [i64; 2],
+    sub_texel_frac: [f32; 2],
+    art_zoom: u32,
+    ui: Option<(&UiTarget2d, &ExtractedUi2d)>,
+    oblique_meshes: &[ObliqueMeshInput2d],
+    proxy_casters: &[([f64; 2], f64, &LightProxy2d)],
+    fallback_h_override_px: Option<f64>,
+) -> Option<ResolvedPin2d> {
+    let mut resolved = unproject_window_pin_2d(
+        window_px,
+        layout,
+        target_origin_texels,
+        sub_texel_frac,
+        art_zoom,
+        fallback_h_override_px,
+        ui,
+    )?;
+    if resolved.space == PinSpace2d::Ui {
+        return Some(resolved);
+    }
+
+    let [px, py] = resolved.plane_px;
+    let mut best_h: Option<f64> = None;
+
+    for mesh in oblique_meshes {
+        if !mesh.translation_world[0].is_finite()
+            || !mesh.translation_world[1].is_finite()
+            || !mesh.rotation_rad.is_finite()
+            || !mesh.scale[0].is_finite()
+            || !mesh.scale[1].is_finite()
+            || !mesh.base_height.is_finite()
+            || !mesh.height_scale.is_finite()
+        {
+            continue;
+        }
+        let tx_rel = mesh.translation_world[0] - px;
+        let ty_rel = mesh.translation_world[1] - py;
+        let (sin_r, cos_r) = f64::from(mesh.rotation_rad).sin_cos();
+        let sx_m = f64::from(mesh.scale[0]);
+        let sy_m = f64::from(mesh.scale[1]);
+        let bh_m = f64::from(mesh.base_height);
+        let hs_m = f64::from(mesh.height_scale);
+        let verts = mesh.geometry.vertices();
+
+        let project_rel = |local: [f32; 3]| -> Option<([f64; 2], f64)> {
+            let lx = f64::from(local[0]) * sx_m;
+            let ly = f64::from(local[1]) * sy_m;
+            let rx = tx_rel + (lx * cos_r - ly * sin_r);
+            let ry = ty_rel + (lx * sin_r + ly * cos_r);
+            let wh = bh_m + f64::from(local[2]) * hs_m;
+            (rx.is_finite() && ry.is_finite() && wh.is_finite()).then_some(([rx, ry - wh], wh))
+        };
+
+        for tri in mesh.geometry.indices().as_chunks::<3>().0 {
+            let (Some(v0), Some(v1), Some(v2)) = (
+                usize::try_from(tri[0]).ok().and_then(|i| verts.get(i)),
+                usize::try_from(tri[1]).ok().and_then(|i| verts.get(i)),
+                usize::try_from(tri[2]).ok().and_then(|i| verts.get(i)),
+            ) else {
+                continue;
+            };
+            let (Some((uv0, h0)), Some((uv1, h1)), Some((uv2, h2))) = (
+                project_rel(v0.position),
+                project_rel(v1.position),
+                project_rel(v2.position),
+            ) else {
+                continue;
+            };
+            let det = (uv1[0] - uv0[0]) * (uv2[1] - uv0[1]) - (uv1[1] - uv0[1]) * (uv2[0] - uv0[0]);
+            if !det.is_finite() || det.abs() <= 1.0e-12 {
+                continue;
+            }
+            match mesh.cull_mode {
+                CullMode::Back if det >= 0.0 => continue,
+                CullMode::Front if det <= 0.0 => continue,
+                _ => {}
+            }
+            let inv_det = 1.0 / det;
+            let w0 = (uv1[0] * uv2[1] - uv1[1] * uv2[0]) * inv_det;
+            let w1 = (uv2[0] * uv0[1] - uv2[1] * uv0[0]) * inv_det;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -1.0e-7 && w1 >= -1.0e-7 && w2 >= -1.0e-7 {
+                let h_hit = w0 * h0 + w1 * h1 + w2 * h2;
+                if h_hit.is_finite() && best_h.is_none_or(|prev| h_hit > prev) {
+                    best_h = Some(h_hit);
+                }
+            }
+        }
+    }
+
+    for &(origin_xy, base_h, proxy) in proxy_casters {
+        if !origin_xy[0].is_finite() || !origin_xy[1].is_finite() || !base_h.is_finite() {
+            continue;
+        }
+        let dx = px - origin_xy[0];
+        let dy_base = (py + base_h) - origin_xy[1];
+        if !dx.is_finite() || !dy_base.is_finite() || dx.abs() > 1.0e6 || dy_base.abs() > 1.0e6 {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let o_local = [dx as f32, dy_base as f32, 0.0];
+        for part in proxy.parts.iter() {
+            let iv = part_interval_2d(&part.shape, o_local, CAMERA_RAY_DIR_2D);
+            if iv.hit && iv.t1.is_finite() {
+                // `CAMERA_RAY_DIR_2D = [0.0, 1.0, 1.0]` is unnormalized (`d_h == 1.0`),
+                // so `iv.t1` is already directly in world height pixels `H`.
+                let h_hit = base_h + f64::from(iv.t1);
+                if h_hit.is_finite() && best_h.is_none_or(|prev| h_hit > prev) {
+                    best_h = Some(h_hit);
+                }
+            }
+        }
+    }
+
+    if let Some(h_hit) = best_h {
+        resolved.space = PinSpace2d::World25dOblique;
+        resolved.h_source = HAssumptionSource2d::ObliqueGeometryHit;
+        resolved.world_xyh = [px, py + h_hit, h_hit];
+    }
+    Some(resolved)
 }
 
 /// Projects a `+100 km`-safe `f64` 2D/2.5D `(X, Y, H)` world coordinate into physical output-window

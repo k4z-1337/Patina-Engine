@@ -361,7 +361,9 @@ fn vs_point_shadow_cutout(
     var out: PointCutoutVsOut;
     out.clip_pos = point_face.view_proj * rel_world;
     out.rel_world_pos = rel_world.xyz;
-    out.world_normal = normalize(nmat * normalize(skin_rot * normal));
+    let raw_wn = nmat * (skin_rot * normal);
+    let wn_l2 = dot(raw_wn, raw_wn);
+    out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), raw_wn * inverseSqrt(max(wn_l2, 1e-12)), wn_l2 > 1e-12);
     out.uv = uv;
     out.object_index = idx;
     return out;
@@ -381,7 +383,8 @@ fn fs_point_shadow_cutout(in: PointCutoutVsOut) {
     var raw_a = sample_cutout_albedo_lod0(tex_uv, obj.texture_slots.x);
     let tri_scale = obj.pbr_ext.z;
     if (tri_scale > 0.0001) {
-        let n_geom = normalize(in.world_normal);
+        let ng_l2 = dot(in.world_normal, in.world_normal);
+        let n_geom = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal * inverseSqrt(max(ng_l2, 1e-12)), ng_l2 > 1e-12);
         let tri_p = in.rel_world_pos * tri_scale + obj.triplanar_phase_sharp.xyz;
         let sharpness = clamp(obj.triplanar_phase_sharp.w, 1.0, 16.0);
         let bw_raw = pow(max(abs(n_geom), vec3<f32>(1e-4)), vec3<f32>(sharpness));

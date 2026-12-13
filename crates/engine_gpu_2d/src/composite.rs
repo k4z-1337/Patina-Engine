@@ -9,9 +9,10 @@ use engine_camera::{ViewCrop, ViewInfo, zoomed_scale};
 use engine_gpu::{
     BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferDesc, BufferHandle,
-    BufferUsage, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, CullMode, GpuDevice,
-    GpuError, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle,
-    ShaderDesc, ShaderHandle, ShaderStages, StoreOp, SurfaceFrame, TextureFormat, TextureHandle,
+    BufferRingDesc, BufferUsage, ClearColor, ColorAttachment, ColorTarget, ColorTargetState,
+    CullMode, DynamicBufferRing, GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, RenderPipelineHandle, RingSlice, ShaderDesc, ShaderHandle, ShaderStages,
+    StoreOp, SurfaceFrame, TextureFormat, TextureHandle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -286,7 +287,7 @@ impl ViewportLayout2d {
         // Apply integer composite zoom steps (keeping `scissor_rect_px` pinned to the unzoomed
         // visible aperture so any sub-block overflow stays masked to `bar_rgba8`).
         if config.zoom_steps != 0 && !base_layout.is_fractional_upscale() {
-            let base_steps = i64::from((scale / density).max(1));
+            let base_steps = i64::from(scale / density);
             let new_steps = (base_steps + i64::from(config.zoom_steps)).max(1);
             if let Some(s2_i64) = new_steps.checked_mul(i64::from(density))
                 && let Ok(s2) = u32::try_from(s2_i64)
@@ -1021,12 +1022,14 @@ pub fn composite_clear_color_2d(bar_rgba8: [u8; 4], srgb_output: bool) -> ClearC
 /// output [`TextureFormat`] across frames, `resize()`, and `recreate_device_blocking()`.
 pub struct CompositeUpscaler2d {
     ubo: BufferHandle,
+    ubo_ring: DynamicBufferRing,
+    in_flight_rings: [Vec<DynamicBufferRing>; 3],
+    in_flight_bgs: [Vec<BindGroupHandle>; 3],
+    frame_slot: usize,
     bgl: BindGroupLayoutHandle,
     shader: ShaderHandle,
     pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
     overlay_pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
-    active_bg: Option<(TextureHandle, BindGroupHandle)>,
-    retired_bgs: Vec<BindGroupHandle>,
 }
 
 impl CompositeUpscaler2d {
@@ -1071,44 +1074,99 @@ impl CompositeUpscaler2d {
                 return Err(err);
             }
         };
+        let ubo_ring = match DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "composite_upscale_2d_ubo_ring".to_owned(),
+                bytes_per_frame: 4096,
+                frames_in_flight: 3,
+                usage: BufferUsage::UNIFORM,
+            },
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = gpu.destroy_shader(shader);
+                let _ = gpu.destroy_bind_group_layout(bgl);
+                let _ = gpu.destroy_buffer(ubo);
+                return Err(err);
+            }
+        };
         Ok(Self {
             ubo,
+            ubo_ring,
+            in_flight_rings: [Vec::new(), Vec::new(), Vec::new()],
+            in_flight_bgs: [Vec::new(), Vec::new(), Vec::new()],
+            frame_slot: 0,
             bgl,
             shader,
             pipelines: Vec::new(),
             overlay_pipelines: Vec::new(),
-            active_bg: None,
-            retired_bgs: Vec::new(),
         })
     }
 
-    /// Flushes retired bind groups from prior completed frame submissions.
+    /// Advances the per-frame dynamic uniform ring and reclaims 3-frame-retired bind groups/rings.
     pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
-        for bg in self.retired_bgs.drain(..) {
+        self.frame_slot = (self.frame_slot + 1) % 3;
+        for bg in self.in_flight_bgs[self.frame_slot].drain(..) {
             let _ = gpu.destroy_bind_group(bg);
         }
+        for ring in self.in_flight_rings[self.frame_slot].drain(..) {
+            let _ = ring.destroy(gpu);
+        }
+        self.ubo_ring.begin_frame();
     }
 
-    fn ensure_scene_bg(
+    fn alloc_uniform_slice(
         &mut self,
         gpu: &mut GpuDevice,
+        uniform: &CompositeUniform2d,
+    ) -> Result<RingSlice, GpuError> {
+        let bytes = bytemuck::bytes_of(uniform);
+        let needed = u64::try_from(bytes.len()).unwrap_or(64);
+        let align = u64::from(
+            gpu.capabilities()
+                .min_uniform_buffer_offset_alignment
+                .max(256),
+        );
+        let step = needed.div_ceil(align).saturating_mul(align).max(256);
+        if self.ubo_ring.used_in_frame().saturating_add(step) > self.ubo_ring.bytes_per_frame() {
+            let next_bpf = self
+                .ubo_ring
+                .bytes_per_frame()
+                .saturating_mul(2)
+                .max(step.saturating_mul(16));
+            let new_ring = DynamicBufferRing::new(
+                gpu,
+                &BufferRingDesc {
+                    label: "composite_upscale_2d_ubo_ring_grown".to_owned(),
+                    bytes_per_frame: next_bpf,
+                    frames_in_flight: 3,
+                    usage: BufferUsage::UNIFORM,
+                },
+            )?;
+            let old_ring = std::mem::replace(&mut self.ubo_ring, new_ring);
+            self.in_flight_rings[self.frame_slot].push(old_ring);
+        }
+        self.ubo_ring.write_bytes(gpu, bytes)
+    }
+
+    fn build_transient_scene_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        ubo_slice: RingSlice,
         scene_margin_tex: TextureHandle,
     ) -> Result<BindGroupHandle, GpuError> {
-        if let Some((cached_tex, bg)) = self.active_bg
-            && cached_tex == scene_margin_tex
-        {
-            return Ok(bg);
-        }
+        let ubo_sz = u64::try_from(std::mem::size_of::<CompositeUniform2d>()).unwrap_or(64);
         let bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "composite_upscale_2d_cached_bg".to_owned(),
+            label: "composite_upscale_2d_transient_bg".to_owned(),
             layout: self.bgl,
             entries: vec![
                 BindGroupEntry {
                     binding: 0,
                     resource: BindingResource::Buffer {
-                        buffer: self.ubo,
-                        offset: 0,
-                        size: None,
+                        buffer: ubo_slice.buffer,
+                        offset: ubo_slice.offset,
+                        size: Some(ubo_sz),
                     },
                 },
                 BindGroupEntry {
@@ -1117,9 +1175,7 @@ impl CompositeUpscaler2d {
                 },
             ],
         })?;
-        if let Some((_, old_bg)) = self.active_bg.replace((scene_margin_tex, bg)) {
-            self.retired_bgs.push(old_bg);
-        }
+        self.in_flight_bgs[self.frame_slot].push(bg);
         Ok(bg)
     }
 
@@ -1139,8 +1195,8 @@ impl CompositeUpscaler2d {
         let srgb_output = dst_format.is_srgb();
         let pipe = self.ensure_pipeline(gpu, dst_format)?;
         let uniform = CompositeUniform2d::from_layout(layout, sub_texel_frac, srgb_output);
-        gpu.write_buffer(self.ubo, 0, bytemuck::bytes_of(&uniform))?;
-        let bg = self.ensure_scene_bg(gpu, scene_margin_tex)?;
+        let slice = self.alloc_uniform_slice(gpu, &uniform)?;
+        let bg = self.build_transient_scene_bg(gpu, slice, scene_margin_tex)?;
         let clear = composite_clear_color_2d(layout.bar_rgba8, srgb_output);
         let (dst_w, dst_h) = gpu.texture_dimensions(dst_tex)?;
         let scissor = clip_composite_scissor_2d(layout.scissor_rect_px, dst_w, dst_h);
@@ -1209,8 +1265,8 @@ impl CompositeUpscaler2d {
         let srgb_output = dst_format.is_srgb();
         let pipe = self.ensure_overlay_pipeline(gpu, dst_format)?;
         let uniform = CompositeUniform2d::from_layout(layout, sub_texel_frac, srgb_output);
-        gpu.write_buffer(self.ubo, 0, bytemuck::bytes_of(&uniform))?;
-        let bg = self.ensure_scene_bg(gpu, scene_margin_tex)?;
+        let slice = self.alloc_uniform_slice(gpu, &uniform)?;
+        let bg = self.build_transient_scene_bg(gpu, slice, scene_margin_tex)?;
         let (dst_w, dst_h) = gpu.texture_dimensions(dst_tex)?;
         let scissor = clip_composite_scissor_2d(layout.scissor_rect_px, dst_w, dst_h);
         enc.render_pass(
@@ -1396,10 +1452,17 @@ impl CompositeUpscaler2d {
 
     /// Destroys all GPU handles owned by this [`CompositeUpscaler2d`].
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        self.begin_frame(gpu);
-        if let Some((_, bg)) = self.active_bg.take() {
-            gpu.destroy_bind_group(bg)?;
+        for slot in &mut self.in_flight_bgs {
+            for bg in slot.drain(..) {
+                gpu.destroy_bind_group(bg)?;
+            }
         }
+        for slot in &mut self.in_flight_rings {
+            for ring in slot.drain(..) {
+                ring.destroy(gpu)?;
+            }
+        }
+        self.ubo_ring.destroy(gpu)?;
         for (_, pipe) in self.pipelines.drain(..) {
             gpu.destroy_render_pipeline(pipe)?;
         }

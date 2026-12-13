@@ -67,7 +67,7 @@ pub mod volumetric;
 pub mod water3d;
 
 pub use bridge25d::{
-    PixelsPerMeter3d, XYH_YUP_REFLECTION_MATRIX_3D, directional_light_from_2d_az_el,
+    HybridPin2p5d, PixelsPerMeter3d, XYH_YUP_REFLECTION_MATRIX_3D, directional_light_from_2d_az_el,
     quat_xyh_to_yup, quat_yup_to_xyh,
 };
 pub use camera3d::{
@@ -91,7 +91,7 @@ pub use culling::{
     FrustumCullUniform3d, FrustumPlanes3d, HIZ_BASE_DIM, HIZ_BUFFER_SIZE_BYTES,
     HIZ_BUILD_COMPUTE_WGSL, HIZ_LEVEL_COUNT, HIZ_LEVEL_DIMS, HIZ_LEVEL_OFFSETS, HIZ_TOTAL_TEXELS,
     HiZBuildUniform3d, HiZPyramid3d, IndirectBatch3d, MAX_CULL_OBJECTS_3D, cull_objects_cpu,
-    cull_objects_with_hiz_cpu, world_bounding_sphere_from_model,
+    cull_objects_with_hiz_cpu, world_bounding_sphere_from_model, world_bounding_sphere_skinned,
 };
 pub use debris3d::{
     BlastPush3d, Chunk3Input3d, DEBRIS_PICK_BATCH_BASE_3D, DEFAULT_ANALYSIS_UNITS_PER_TICK_3D,

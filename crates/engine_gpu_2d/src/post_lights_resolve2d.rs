@@ -8,11 +8,12 @@ use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode,
-    BufferDesc, BufferHandle, BufferUsage, ClearColor, ColorAttachment, ColorTarget,
-    ColorTargetState, CullMode, FilterMode, FrameEncoder, GpuDevice, GpuError, LoadOp,
-    PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, SamplerDesc,
-    SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, TextureDesc, TextureFormat,
-    TextureHandle, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    BufferDesc, BufferHandle, BufferRingDesc, BufferUsage, ClearColor, ColorAttachment,
+    ColorTarget, ColorTargetState, CullMode, DynamicBufferRing, FilterMode, FrameEncoder,
+    GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc,
+    RenderPipelineHandle, RingSlice, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
+    ShaderStages, StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1340,6 +1341,10 @@ fn fs_post_resolve(in: VsOut) -> @location(0) vec4<f32> {
 pub struct PostResolve2dPass {
     view_ubo: BufferHandle,
     resolve_ubo: BufferHandle,
+    ubo_ring: DynamicBufferRing,
+    in_flight_rings: [Vec<DynamicBufferRing>; 3],
+    in_flight_bgs: [Vec<BindGroupHandle>; 3],
+    frame_slot: usize,
     linear_sampler: SamplerHandle,
     dummy_black_tex: TextureHandle,
     dummy_white_tex: TextureHandle,
@@ -1347,11 +1352,8 @@ pub struct PostResolve2dPass {
     shader: ShaderHandle,
     pipe_rgba8: RenderPipelineHandle,
     pipe_srgb: Option<RenderPipelineHandle>,
-    active_bg: Option<(
-        (TextureHandle, TextureHandle, TextureHandle),
-        BindGroupHandle,
-    )>,
-    retired_bgs: Vec<BindGroupHandle>,
+    pipe_bgra8: Option<RenderPipelineHandle>,
+    pipe_bgra8_srgb: Option<RenderPipelineHandle>,
 }
 
 impl PostResolve2dPass {
@@ -1480,9 +1482,23 @@ impl PostResolve2dPass {
             })?;
             pipes.push(pipe_rgba8);
 
+            let ubo_ring = DynamicBufferRing::new(
+                gpu,
+                &BufferRingDesc {
+                    label: "post_resolve_2d_ubo_ring".to_owned(),
+                    bytes_per_frame: 16_384,
+                    frames_in_flight: 3,
+                    usage: BufferUsage::UNIFORM,
+                },
+            )?;
+
             Ok(Self {
                 view_ubo,
                 resolve_ubo,
+                ubo_ring,
+                in_flight_rings: [Vec::new(), Vec::new(), Vec::new()],
+                in_flight_bgs: [Vec::new(), Vec::new(), Vec::new()],
+                frame_slot: 0,
                 linear_sampler,
                 dummy_black_tex,
                 dummy_white_tex,
@@ -1490,8 +1506,8 @@ impl PostResolve2dPass {
                 shader,
                 pipe_rgba8,
                 pipe_srgb: None,
-                active_bg: None,
-                retired_bgs: Vec::new(),
+                pipe_bgra8: None,
+                pipe_bgra8_srgb: None,
             })
         })();
 
@@ -1523,29 +1539,71 @@ impl PostResolve2dPass {
         gpu: &mut GpuDevice,
         dst_format: TextureFormat,
     ) -> Result<RenderPipelineHandle, GpuError> {
+        let compile_for = |gpu: &mut GpuDevice,
+                           shader: ShaderHandle,
+                           bgl: BindGroupLayoutHandle,
+                           fmt: TextureFormat,
+                           label: &str|
+         -> Result<RenderPipelineHandle, GpuError> {
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: label.to_owned(),
+                shader,
+                vertex_entry: "vs_post_resolve".to_owned(),
+                fragment_entry: Some("fs_post_resolve".to_owned()),
+                bind_group_layouts: vec![bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: fmt,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })
+        };
         match dst_format {
             TextureFormat::Rgba8Unorm => Ok(self.pipe_rgba8),
             TextureFormat::Rgba8UnormSrgb => {
                 if let Some(p) = self.pipe_srgb {
                     return Ok(p);
                 }
-                let p = gpu.create_render_pipeline(&RenderPipelineDesc {
-                    label: "post_resolve_2d_pipe_srgb".to_owned(),
-                    shader: self.shader,
-                    vertex_entry: "vs_post_resolve".to_owned(),
-                    fragment_entry: Some("fs_post_resolve".to_owned()),
-                    bind_group_layouts: vec![self.bgl],
-                    vertex_buffers: Vec::new(),
-                    color_targets: vec![ColorTargetState {
-                        format: TextureFormat::Rgba8UnormSrgb,
-                        blend: BlendMode::Opaque,
-                    }],
-                    depth: None,
-                    topology: PrimitiveTopology::TriangleList,
-                    cull_mode: CullMode::None,
-                    sample_count: 1,
-                })?;
+                let p = compile_for(
+                    gpu,
+                    self.shader,
+                    self.bgl,
+                    TextureFormat::Rgba8UnormSrgb,
+                    "post_resolve_2d_pipe_srgb",
+                )?;
                 self.pipe_srgb = Some(p);
+                Ok(p)
+            }
+            TextureFormat::Bgra8Unorm => {
+                if let Some(p) = self.pipe_bgra8 {
+                    return Ok(p);
+                }
+                let p = compile_for(
+                    gpu,
+                    self.shader,
+                    self.bgl,
+                    TextureFormat::Bgra8Unorm,
+                    "post_resolve_2d_pipe_bgra8",
+                )?;
+                self.pipe_bgra8 = Some(p);
+                Ok(p)
+            }
+            TextureFormat::Bgra8UnormSrgb => {
+                if let Some(p) = self.pipe_bgra8_srgb {
+                    return Ok(p);
+                }
+                let p = compile_for(
+                    gpu,
+                    self.shader,
+                    self.bgl,
+                    TextureFormat::Bgra8UnormSrgb,
+                    "post_resolve_2d_pipe_bgra8_srgb",
+                )?;
+                self.pipe_bgra8_srgb = Some(p);
                 Ok(p)
             }
             other => Err(GpuError::InvalidDescriptor {
@@ -1555,44 +1613,80 @@ impl PostResolve2dPass {
         }
     }
 
-    /// Flushes retired bind groups from prior completed frame submissions.
+    /// Advances the per-frame dynamic uniform ring and reclaims 3-frame-retired bind groups/rings.
     pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
-        for bg in self.retired_bgs.drain(..) {
+        self.frame_slot = (self.frame_slot + 1) % 3;
+        for bg in self.in_flight_bgs[self.frame_slot].drain(..) {
             let _ = gpu.destroy_bind_group(bg);
         }
+        for ring in self.in_flight_rings[self.frame_slot].drain(..) {
+            let _ = ring.destroy(gpu);
+        }
+        self.ubo_ring.begin_frame();
     }
 
-    fn ensure_cached_bg(
+    fn alloc_uniform_slice(
         &mut self,
         gpu: &mut GpuDevice,
+        bytes: &[u8],
+    ) -> Result<RingSlice, GpuError> {
+        let needed = u64::try_from(bytes.len()).unwrap_or(112);
+        let align = u64::from(
+            gpu.capabilities()
+                .min_uniform_buffer_offset_alignment
+                .max(256),
+        );
+        let step = needed.div_ceil(align).saturating_mul(align).max(256);
+        if self.ubo_ring.used_in_frame().saturating_add(step) > self.ubo_ring.bytes_per_frame() {
+            let next_bpf = self
+                .ubo_ring
+                .bytes_per_frame()
+                .saturating_mul(2)
+                .max(step.saturating_mul(16));
+            let new_ring = DynamicBufferRing::new(
+                gpu,
+                &BufferRingDesc {
+                    label: "post_resolve_2d_ubo_ring_grown".to_owned(),
+                    bytes_per_frame: next_bpf,
+                    frames_in_flight: 3,
+                    usage: BufferUsage::UNIFORM,
+                },
+            )?;
+            let old_ring = std::mem::replace(&mut self.ubo_ring, new_ring);
+            self.in_flight_rings[self.frame_slot].push(old_ring);
+        }
+        self.ubo_ring.write_bytes(gpu, bytes)
+    }
+
+    fn build_transient_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        view_slice: RingSlice,
+        resolve_slice: RingSlice,
         post_target_tex: TextureHandle,
         bloom_tex: TextureHandle,
         fog_tex: TextureHandle,
     ) -> Result<BindGroupHandle, GpuError> {
-        let key = (post_target_tex, bloom_tex, fog_tex);
-        if let Some((cached_key, bg)) = self.active_bg
-            && cached_key == key
-        {
-            return Ok(bg);
-        }
+        let view_sz = u64::try_from(std::mem::size_of::<PostViewUniform2d>()).unwrap_or(96);
+        let res_sz = u64::try_from(std::mem::size_of::<PostResolveUniform2d>()).unwrap_or(112);
         let bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "post_resolve_2d_cached_bg".to_owned(),
+            label: "post_resolve_2d_transient_bg".to_owned(),
             layout: self.bgl,
             entries: vec![
                 BindGroupEntry {
                     binding: 0,
                     resource: BindingResource::Buffer {
-                        buffer: self.view_ubo,
-                        offset: 0,
-                        size: None,
+                        buffer: view_slice.buffer,
+                        offset: view_slice.offset,
+                        size: Some(view_sz),
                     },
                 },
                 BindGroupEntry {
                     binding: 1,
                     resource: BindingResource::Buffer {
-                        buffer: self.resolve_ubo,
-                        offset: 0,
-                        size: None,
+                        buffer: resolve_slice.buffer,
+                        offset: resolve_slice.offset,
+                        size: Some(res_sz),
                     },
                 },
                 BindGroupEntry {
@@ -1613,9 +1707,7 @@ impl PostResolve2dPass {
                 },
             ],
         })?;
-        if let Some((_, old_bg)) = self.active_bg.replace((key, bg)) {
-            self.retired_bgs.push(old_bg);
-        }
+        self.in_flight_bgs[self.frame_slot].push(bg);
         Ok(bg)
     }
 
@@ -1668,11 +1760,18 @@ impl PostResolve2dPass {
         scissor_rect_px: Option<[u32; 4]>,
     ) -> Result<(), GpuError> {
         let pipe = self.ensure_pipeline(gpu, dst_format)?;
-        gpu.write_buffer(self.view_ubo, 0, bytemuck::bytes_of(view))?;
-        gpu.write_buffer(self.resolve_ubo, 0, bytemuck::bytes_of(resolve))?;
+        let view_slice = self.alloc_uniform_slice(gpu, bytemuck::bytes_of(view))?;
+        let resolve_slice = self.alloc_uniform_slice(gpu, bytemuck::bytes_of(resolve))?;
         let bloom_tex = bloom_glow_tex.unwrap_or(self.dummy_black_tex);
         let fog_tex = fog_noise_tex.unwrap_or(self.dummy_white_tex);
-        let bg = self.ensure_cached_bg(gpu, post_target_tex, bloom_tex, fog_tex)?;
+        let bg = self.build_transient_bg(
+            gpu,
+            view_slice,
+            resolve_slice,
+            post_target_tex,
+            bloom_tex,
+            fog_tex,
+        )?;
         let (out_w, out_h) = gpu.texture_dimensions(output_tex)?;
         let clipped_scissor = scissor_rect_px.map(|sc| {
             crate::composite::intersect_scissor_2d(sc, [0, 0, out_w, out_h], [out_w, out_h])
@@ -1796,11 +1895,25 @@ impl PostResolve2dPass {
 
     /// Releases all GPU resources owned by this pass.
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        self.begin_frame(gpu);
-        if let Some((_, bg)) = self.active_bg.take() {
-            let _ = gpu.destroy_bind_group(bg);
+        for slot in &mut self.in_flight_bgs {
+            for bg in slot.drain(..) {
+                let _ = gpu.destroy_bind_group(bg);
+            }
         }
-        if let Some(p) = self.pipe_srgb.take() {
+        for slot in &mut self.in_flight_rings {
+            for ring in slot.drain(..) {
+                let _ = ring.destroy(gpu);
+            }
+        }
+        let _ = self.ubo_ring.destroy(gpu);
+        for p in [
+            self.pipe_srgb.take(),
+            self.pipe_bgra8.take(),
+            self.pipe_bgra8_srgb.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let _ = gpu.destroy_render_pipeline(p);
         }
         let _ = gpu.destroy_render_pipeline(self.pipe_rgba8);

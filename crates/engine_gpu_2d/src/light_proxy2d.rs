@@ -433,7 +433,7 @@ pub(crate) fn validate_part_shape_2d(shape: &PartShape2d, part: u8) -> Result<()
             };
             (
                 finite(&[min[0], min[1], max[0], max[1], eave, ridge]),
-                min[0] <= max[0] && min[1] <= max[1] && span && eave <= ridge,
+                min[0] <= max[0] && min[1] <= max[1] && span && eave >= 0.0 && eave <= ridge,
             )
         }
         PartShape2d::Cylinder { center, radii, h } => (
@@ -689,14 +689,20 @@ fn capsule_interval_2d(
     let dh = d[2];
     let u = (lo - o[2]) / dh;
     let t0s = if dh > 0.0 { np_max_2d(s.t0, u) } else { s.t0 };
-    let t1s = if dh < 0.0 { np_min_2d(s.t1, u) } else { s.t1 };
+    let sole_clamped_exit = dh < 0.0 && u < s.t1;
+    let t1s = if sole_clamped_exit { u } else { s.t1 };
+    let n1s = if sole_clamped_exit {
+        [0.0, 0.0, -1.0]
+    } else {
+        s.n1
+    };
     let oks = s.hit && t0s <= t1s && !(dh == 0.0 && o[2] < lo);
     let Some(cy) = cyl else {
         return PartInterval2d {
             hit: oks,
             t0: t0s,
             t1: t1s,
-            n1: s.n1,
+            n1: n1s,
         };
     };
     let okc = cy.hit;
@@ -712,7 +718,7 @@ fn capsule_interval_2d(
         hit: okc || oks,
         t0,
         t1,
-        n1: if use_s { s.n1 } else { cy.n1 },
+        n1: if use_s { n1s } else { cy.n1 },
     }
 }
 
@@ -1394,17 +1400,43 @@ pub fn shade_painted_art_2d(
     lamps: &[PointLampRig2d],
     settings: &LightingSettings2d,
 ) -> ShadeOut2d {
+    let clean_n = if i.n.iter().all(|v| v.is_finite()) {
+        i.n
+    } else {
+        UP_NORMAL_2D
+    };
+    let clean_p = i.p.map(|v| if v.is_finite() { v } else { 0.0 });
+    let clean_h = if i.h.is_finite() { i.h } else { 0.0 };
+    let clean_wrap = if i.wrap.is_finite() { i.wrap } else { 0.5 };
+    let clean_emissive = if i.emissive.is_finite() {
+        i.emissive.max(0.0)
+    } else {
+        0.0
+    };
+    let clean_floor = if i.floor.is_finite() {
+        i.floor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let clean_tint = i
+        .tint_unit
+        .map(|t| t.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
     let sb = settings.sun_bands.max(1);
     let mut e_dir = [0.0_f32; 3];
     for (k, l) in rig.lights.iter().enumerate() {
-        let v = i.vis.get(k).copied().unwrap_or(1.0);
-        let ve = if i.floor > 0.0 {
-            np_max_2d(v, i.floor)
+        let raw_v = i.vis.get(k).copied().unwrap_or(1.0);
+        let v = if raw_v.is_finite() {
+            raw_v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let ve = if clean_floor > 0.0 {
+            np_max_2d(v, clean_floor)
         } else {
             v
         };
-        let ndl = dot3_2d(i.n, l.l);
-        let vb = ve * band_2d(wrap_2d(ndl, i.wrap), sb);
+        let ndl = dot3_2d(clean_n, l.l);
+        let vb = ve * band_2d(wrap_2d(ndl, clean_wrap), sb);
         for (ec, ci) in e_dir.iter_mut().zip(l.ci) {
             *ec += ci * vb;
         }
@@ -1421,13 +1453,13 @@ pub fn shade_painted_art_2d(
         0.5
     };
     let ao_t = if i.ao_contact && ao_str > 0.0 {
-        let hu = 1.0 - i.h / reach_safe;
+        let hu = 1.0 - clean_h / reach_safe;
         let hf = np_max_2d(0.0, hu);
         ao_str * band_2d(hf, ao.bands)
     } else {
         0.0
     };
-    let sky = sky_term_2d(&rig.sky, i.n);
+    let sky = sky_term_2d(&rig.sky, clean_n);
     let one_minus_ao = 1.0 - ao_t;
     let e_env = [
         e_dir[0] + sky[0] * one_minus_ao,
@@ -1437,10 +1469,18 @@ pub fn shade_painted_art_2d(
 
     let mut e_l = [0.0_f32; 3];
     let mut reach = false;
-    let g = rig.lamp_scale;
+    let g = if rig.lamp_scale.is_finite() {
+        rig.lamp_scale.max(0.0)
+    } else {
+        0.0
+    };
     if g > 0.0 {
         for lt in lamps {
-            let dv = [lt.pos[0] - i.p[0], lt.pos[1] - i.p[1], lt.pos[2] - i.p[2]];
+            let dv = [
+                lt.pos[0] - clean_p[0],
+                lt.pos[1] - clean_p[1],
+                lt.pos[2] - clean_p[2],
+            ];
             let dist = dot3_2d(dv, dv).sqrt();
             let lb = light_band_2d(dist, lt.radius, lt.bands);
             if lb <= 0.0 {
@@ -1448,8 +1488,8 @@ pub fn shade_painted_art_2d(
             }
             let dm = np_max_2d(dist, 1e-6);
             let l = [dv[0] / dm, dv[1] / dm, dv[2] / dm];
-            let ndl = dot3_2d(i.n, l);
-            let lbb = lb * band_2d(wrap_2d(ndl, i.wrap), sb);
+            let ndl = dot3_2d(clean_n, l);
+            let lbb = lb * band_2d(wrap_2d(ndl, clean_wrap), sb);
             for (ec, col) in e_l.iter_mut().zip(lt.color) {
                 *ec += ((g * col) * lt.intensity) * lbb;
             }
@@ -1459,15 +1499,16 @@ pub fn shade_painted_art_2d(
     let e = [e_env[0] + e_l[0], e_env[1] + e_l[1], e_env[2] + e_l[2]];
     let er = e_ref_2d(
         &rig.reference,
-        if i.relative { i.n } else { UP_NORMAL_2D },
-        i.wrap,
+        if i.relative { clean_n } else { UP_NORMAL_2D },
+        clean_wrap,
         sb,
     );
-    let den = [
-        er[0] * rig.exposure,
-        er[1] * rig.exposure,
-        er[2] * rig.exposure,
-    ];
+    let clean_exp = if rig.exposure.is_finite() && rig.exposure > 0.0 {
+        rig.exposure
+    } else {
+        1.0
+    };
+    let den = [er[0] * clean_exp, er[1] * clean_exp, er[2] * clean_exp];
     let max_gain = if settings.max_gain.is_finite() {
         settings.max_gain.max(0.0)
     } else {
@@ -1492,29 +1533,37 @@ pub fn shade_painted_art_2d(
         srgb_decode_2d(i.albedo[1]),
         srgb_decode_2d(i.albedo[2]),
     ];
-    let (ratio, lin, e_mix, emis_ok) = match i.tint_unit {
+    let clean_tint_gain = if settings.emissive_tint_gain.is_finite() {
+        settings.emissive_tint_gain.max(0.0)
+    } else {
+        1.0
+    };
+    let (ratio, lin, e_mix, emis_ok) = match clean_tint {
         None => {
             let ratio = [
-                np_max_2d(r0[0], i.emissive),
-                np_max_2d(r0[1], i.emissive),
-                np_max_2d(r0[2], i.emissive),
+                np_max_2d(r0[0], clean_emissive),
+                np_max_2d(r0[1], clean_emissive),
+                np_max_2d(r0[2], clean_emissive),
             ];
             (
                 ratio,
                 [a[0] * ratio[0], a[1] * ratio[1], a[2] * ratio[2]],
                 0.0,
-                i.emissive <= 1.0,
+                clean_emissive <= 1.0,
             )
         }
         Some(t) => {
-            let e_mix = np_clip_2d(i.emissive, 0.0, 1.0);
-            let la = settings.emissive_tint_gain * luma709_2d(a);
+            let e_mix = np_clip_2d(clean_emissive, 0.0, 1.0);
+            let la = clean_tint_gain * luma709_2d(a);
             let keep = 1.0 - e_mix;
             let f = |c: usize| (a[c] * r0[c]) * keep + (la * t[c]) * e_mix;
-            (r0, [f(0), f(1), f(2)], e_mix, i.emissive == 0.0)
+            (r0, [f(0), f(1), f(2)], e_mix, clean_emissive == 0.0)
         }
     };
-    let all_vis = i.vis.iter().all(|&v| v == 1.0);
+    let all_vis = i
+        .vis
+        .iter()
+        .all(|&v| if v.is_finite() { v == 1.0 } else { true });
     let passthrough = rig.is_reference && i.relative && all_vis && ao_t == 0.0 && !reach && emis_ok;
     let enc = [
         srgb_encode_2d(lin[0]),
@@ -1532,7 +1581,7 @@ pub fn shade_painted_art_2d(
         0.0,
         1.0,
     );
-    if i.tint_unit.is_some() && e_mix > 0.0 {
+    if clean_tint.is_some() && e_mix > 0.0 {
         let lum_env =
             luma709_2d([a[0] * env_r[0], a[1] * env_r[1], a[2] * env_r[2]]) * (1.0 - e_mix);
         share = np_clip_2d(1.0 - lum_env / np_max_2d(luma709_2d(lin), 1e-6), 0.0, 1.0);

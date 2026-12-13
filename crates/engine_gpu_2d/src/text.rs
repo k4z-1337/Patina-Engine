@@ -244,42 +244,81 @@ impl PixelFont2d {
         });
 
         let mut lines = Vec::new();
-        for paragraph in text.split('\n') {
+        for raw_paragraph in text.split('\n') {
+            let paragraph: std::borrow::Cow<'_, str> = if raw_paragraph.contains('\r') {
+                std::borrow::Cow::Owned(raw_paragraph.chars().filter(|&c| c != '\r').collect())
+            } else {
+                std::borrow::Cow::Borrowed(raw_paragraph)
+            };
             let Some(limit) = max_chars else {
-                lines.push(paragraph.to_owned());
+                lines.push(paragraph.into_owned());
                 continue;
             };
             if paragraph.trim().is_empty() {
                 lines.push(String::new());
                 continue;
             }
+            // Tokenize into `(preceding_whitespace_chars, word_str)` pairs so interior multi-space
+            // HUD columns (e.g. `"HP   100"`) preserve exact spacing when they fit on one line,
+            // while line-breaks cleanly discard inter-word separator whitespace.
+            let mut tokens: Vec<(usize, &str)> = Vec::new();
+            let mut ws_count = 0_usize;
+            let mut word_start: Option<usize> = None;
+            for (byte_idx, ch) in paragraph.char_indices() {
+                if ch.is_whitespace() {
+                    if let Some(ws) = word_start.take() {
+                        tokens.push((ws_count, &paragraph[ws..byte_idx]));
+                        ws_count = 1;
+                    } else {
+                        ws_count += 1;
+                    }
+                } else if word_start.is_none() {
+                    word_start = Some(byte_idx);
+                }
+            }
+            if let Some(ws) = word_start {
+                tokens.push((ws_count, &paragraph[ws..]));
+            }
+
             let mut cur = String::new();
-            for word in paragraph.split_whitespace() {
+            let mut cur_len = 0_usize;
+            for (sep_spaces, word) in tokens {
                 let w_len = word.chars().count();
                 if cur.is_empty() {
                     if w_len <= limit {
                         cur.push_str(word);
+                        cur_len = w_len;
                     } else {
                         for ch in word.chars() {
-                            if cur.chars().count() >= limit {
+                            if cur_len >= limit {
                                 lines.push(std::mem::take(&mut cur));
+                                cur_len = 0;
                             }
                             cur.push(ch);
+                            cur_len += 1;
                         }
                     }
-                } else if cur.chars().count() + 1 + w_len <= limit {
-                    cur.push(' ');
+                } else if cur_len + sep_spaces.max(1) + w_len <= limit {
+                    let spaces = sep_spaces.max(1);
+                    for _ in 0..spaces {
+                        cur.push(' ');
+                    }
                     cur.push_str(word);
+                    cur_len += spaces + w_len;
                 } else {
                     lines.push(std::mem::take(&mut cur));
+                    cur_len = 0;
                     if w_len <= limit {
                         cur.push_str(word);
+                        cur_len = w_len;
                     } else {
                         for ch in word.chars() {
-                            if cur.chars().count() >= limit {
+                            if cur_len >= limit {
                                 lines.push(std::mem::take(&mut cur));
+                                cur_len = 0;
                             }
                             cur.push(ch);
+                            cur_len += 1;
                         }
                     }
                 }

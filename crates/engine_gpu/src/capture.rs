@@ -2,12 +2,16 @@
 //! encoders, and non-blocking multi-slot `MAP_READ` [`CaptureRing`] (`ADR-0011` §3.4 `S1`–`S2`,
 //! `AGENTS.md` Hard Rule #4 Read Parity; `#![forbid(unsafe_code)]`, pointer-width clean).
 
+use std::collections::VecDeque;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::device::{FrameEncoder, GpuDevice};
+use crate::device::{
+    ENCODER_STATE_ABANDONED, ENCODER_STATE_OPEN, ENCODER_STATE_SUBMITTED, FrameEncoder, GpuDevice,
+};
 use crate::error::GpuError;
 use crate::handle::TextureHandle;
 use crate::types::{TextureFormat, TextureUsage, checked_readback_layout, mip_extent_2d};
@@ -21,15 +25,27 @@ pub const MAX_CAPTURE_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 /// Default number of rolling `MAP_READ` staging slots in [`CaptureRing`] (`ADR-0011` §3.4 `S2`).
 pub const DEFAULT_CAPTURE_RING_SLOTS: u32 = 3;
 
+/// Default `ADR-0011` §2.7 rolling visual ring memory cap (`16 MiB`, strictly under the `24 MiB` budget).
+pub const DEFAULT_ROLLING_HISTORY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Hard ceiling on [`RollingCaptureHistory`] byte capacity (`64 MiB`).
+pub const MAX_ROLLING_HISTORY_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Magic header for deterministic `PRV1` (`Patina Rolling Video v1`) frame-stream segments.
+pub const PRV1_MAGIC: [u8; 4] = *b"PRV1";
+
+/// Format version for deterministic `PRV1` (`Patina Rolling Video v1`) frame-stream segments.
+pub const PRV1_VERSION: u32 = 1;
+
 const MAP_STATE_PENDING: u8 = 0;
 const MAP_STATE_READY: u8 = 1;
 const MAP_STATE_FAILED: u8 = 2;
 
-/// Computes a deterministic FIPS 180-4 SHA-256 lowercase 64-character hex digest over `data`.
+/// Pure-Rust `#![forbid(unsafe_code)]` FIPS 180-4 / RFC 6234 SHA-256 digest (`32` bytes, pointer-width clean).
 ///
 /// Available unconditionally across native and `wasm32` builds with zero external dependencies.
 #[must_use]
-pub fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,
@@ -162,13 +178,28 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    let mut digest = [0_u8; 32];
+    for (slot, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *slot = word.to_be_bytes();
+    }
+    digest
+}
+
+/// Computes a deterministic FIPS 180-4 SHA-256 lowercase 64-character hex digest over `data`.
+///
+/// Available unconditionally across native and `wasm32` builds with zero external dependencies.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    format_sha256_hex(&sha256_bytes(data))
+}
+
+#[must_use]
+fn format_sha256_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
-    for word in h {
-        for byte in word.to_be_bytes() {
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
+    for &byte in digest {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
 }
@@ -504,6 +535,7 @@ enum CaptureSlotPhase {
         padded_row: u32,
         required_bytes: u64,
         swizzle_bgra: bool,
+        encoder_state: Arc<AtomicU8>,
     },
     Mapping {
         tag: CaptureFrameTag,
@@ -721,6 +753,14 @@ impl CaptureRing {
         for slot in &mut self.slots {
             if slot.buffer.is_some() && slot.device_epoch != cur_epoch {
                 slot.reset_buffer();
+                continue;
+            }
+            if let CaptureSlotPhase::Submitted {
+                ref encoder_state, ..
+            } = slot.phase
+                && encoder_state.load(Ordering::Acquire) == ENCODER_STATE_ABANDONED
+            {
+                slot.phase = CaptureSlotPhase::Free;
             }
         }
 
@@ -763,6 +803,7 @@ impl CaptureRing {
             padded_row,
             required_bytes,
             swizzle_bgra,
+            encoder_state: encoder.submission_state_token(),
         };
         Ok(true)
     }
@@ -793,8 +834,22 @@ impl CaptureRing {
                 padded_row,
                 required_bytes,
                 swizzle_bgra,
+                ref encoder_state,
             } = slot.phase
             {
+                match encoder_state.load(Ordering::Acquire) {
+                    ENCODER_STATE_OPEN => continue,
+                    ENCODER_STATE_ABANDONED => {
+                        slot.phase = CaptureSlotPhase::Free;
+                        continue;
+                    }
+                    _ => {
+                        debug_assert_eq!(
+                            encoder_state.load(Ordering::Acquire),
+                            ENCODER_STATE_SUBMITTED
+                        );
+                    }
+                }
                 let Some(buf) = slot.buffer.as_ref() else {
                     slot.phase = CaptureSlotPhase::Free;
                     continue;
@@ -949,6 +1004,7 @@ pub const ALLOWED_CAPTURE_BUNDLE_FILENAMES: &[&str] = &[
     "session_journal.jsonl",
     "starting_save_redacted.json",
     "clip_30s.mp4",
+    "rolling_clip.prv1",
 ];
 
 /// Fixed-width `u64` maximum uncompressed payload cap (`128 MiB`) for [`encode_capture_bundle_zip`].
@@ -1850,6 +1906,975 @@ pub fn encode_capture_bundle_zip(
     })
 }
 
+/// Structured error returned by QOI frame compression, [`RollingCaptureHistory`], `PRV1`
+/// segment codecs, and [`build_allowlisted_debug_bundle_zip`] (`AGENTS.md` Hard Rule #9).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureBundleError {
+    /// Bundle entry list was empty.
+    EmptyBundle,
+    /// Filename is outside [`ALLOWED_CAPTURE_BUNDLE_FILENAMES`] or contains path separators/`..`.
+    DisallowedArtifactName {
+        /// Rejected artifact filename.
+        file_name: String,
+    },
+    /// Same filename appeared more than once in one bundle.
+    DuplicateArtifactName {
+        /// Duplicated artifact filename.
+        file_name: String,
+    },
+    /// Prefix slice (`0..expected_byte_len`) exceeded available source bytes.
+    PrefixOutOfBounds {
+        /// Artifact filename.
+        file_name: String,
+        /// Expected prefix length (`u64`).
+        expected_byte_len: u64,
+        /// Available source byte length (`u64`).
+        actual_byte_len: u64,
+    },
+    /// Computed FIPS 180-4 SHA-256 digest did not match the expected reference digest.
+    DigestMismatch {
+        /// Artifact filename.
+        file_name: String,
+        /// Expected 64-char lowercase hex SHA-256.
+        expected_sha256: String,
+        /// Computed 64-char lowercase hex SHA-256.
+        actual_sha256: String,
+    },
+    /// Zero or invalid image dimensions.
+    InvalidDimensions {
+        /// Image width.
+        width: u32,
+        /// Image height.
+        height: u32,
+    },
+    /// Byte or frame capacity exceeded an explicit `u64` policy limit.
+    SizeLimitExceeded {
+        /// Policy context identifier.
+        context: &'static str,
+        /// Requested byte or frame count.
+        requested_bytes: u64,
+        /// Configured `u64` policy cap.
+        limit_bytes: u64,
+    },
+    /// Malformed or truncated QOI / `PRV1` / ZIP binary stream.
+    CorruptFormat {
+        /// Format tag (`"QOI"`, `"PRV1"`, or `"ZIP"`).
+        format: &'static str,
+        /// Actionable diagnostic message.
+        detail: String,
+    },
+    /// Requested frame index is out of bounds for [`RollingCaptureHistory`].
+    FrameIndexOutOfRange {
+        /// Requested 0-based index.
+        index: u32,
+        /// Currently retained frame count.
+        frame_count: u32,
+    },
+}
+
+impl fmt::Display for CaptureBundleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyBundle => {
+                write!(
+                    f,
+                    "debug capture bundle requires at least one allow-listed artifact"
+                )
+            }
+            Self::DisallowedArtifactName { file_name } => write!(
+                f,
+                "artifact `{file_name}` is not in ALLOWED_CAPTURE_BUNDLE_FILENAMES"
+            ),
+            Self::DuplicateArtifactName { file_name } => {
+                write!(
+                    f,
+                    "duplicate artifact `{file_name}` in debug capture bundle"
+                )
+            }
+            Self::PrefixOutOfBounds {
+                file_name,
+                expected_byte_len,
+                actual_byte_len,
+            } => write!(
+                f,
+                "artifact `{file_name}` prefix byte_len {expected_byte_len} exceeds actual {actual_byte_len} bytes"
+            ),
+            Self::DigestMismatch {
+                file_name,
+                expected_sha256,
+                actual_sha256,
+            } => write!(
+                f,
+                "artifact `{file_name}` SHA-256 mismatch (expected {expected_sha256}, got {actual_sha256})"
+            ),
+            Self::InvalidDimensions { width, height } => {
+                write!(f, "invalid capture image dimensions {width}x{height}")
+            }
+            Self::SizeLimitExceeded {
+                context,
+                requested_bytes,
+                limit_bytes,
+            } => write!(
+                f,
+                "{context} requested {requested_bytes} bytes, exceeding cap {limit_bytes}"
+            ),
+            Self::CorruptFormat { format, detail } => {
+                write!(f, "corrupt {format} capture stream: {detail}")
+            }
+            Self::FrameIndexOutOfRange { index, frame_count } => write!(
+                f,
+                "rolling capture frame index {index} out of bounds (retained frames: {frame_count})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CaptureBundleError {}
+
+#[inline]
+const fn qoi_color_hash(px: [u8; 4]) -> usize {
+    ((px[0] as usize) * 3 + (px[1] as usize) * 5 + (px[2] as usize) * 7 + (px[3] as usize) * 11)
+        & 63
+}
+
+const QOI_MAGIC: [u8; 4] = *b"qoif";
+const QOI_END_MARKER: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1];
+
+/// Zero-dependency lossless QOI (`qoif`) `RGBA8` encoder (`O(pixels)`, `#![forbid(unsafe_code)]`,
+/// identical output bytes on 64-bit native and 32-bit `wasm32`).
+pub fn encode_qoi_rgba8(image: &CapturedImageRgba8) -> Result<Vec<u8>, CaptureBundleError> {
+    if image.width == 0 || image.height == 0 {
+        return Err(CaptureBundleError::InvalidDimensions {
+            width: image.width,
+            height: image.height,
+        });
+    }
+    if image.width > MAX_CAPTURE_IMAGE_DIM || image.height > MAX_CAPTURE_IMAGE_DIM {
+        return Err(CaptureBundleError::SizeLimitExceeded {
+            context: "encode_qoi_rgba8::dimensions",
+            requested_bytes: u64::from(image.width.max(image.height)),
+            limit_bytes: u64::from(MAX_CAPTURE_IMAGE_DIM),
+        });
+    }
+    let expected_u64 = u64::from(image.width)
+        .checked_mul(u64::from(image.height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(CaptureBundleError::SizeLimitExceeded {
+            context: "encode_qoi_rgba8::raw_bytes",
+            requested_bytes: u64::MAX,
+            limit_bytes: MAX_CAPTURE_IMAGE_BYTES,
+        })?;
+    if expected_u64 > MAX_CAPTURE_IMAGE_BYTES {
+        return Err(CaptureBundleError::SizeLimitExceeded {
+            context: "encode_qoi_rgba8::raw_bytes",
+            requested_bytes: expected_u64,
+            limit_bytes: MAX_CAPTURE_IMAGE_BYTES,
+        });
+    }
+    let actual_u64 = u64::try_from(image.rgba8.len()).unwrap_or(u64::MAX);
+    if actual_u64 != expected_u64 {
+        return Err(CaptureBundleError::CorruptFormat {
+            format: "QOI",
+            detail: format!(
+                "CapturedImageRgba8 byte length {actual_u64} != expected {expected_u64} for {}x{}",
+                image.width, image.height
+            ),
+        });
+    }
+
+    let mut out = Vec::with_capacity(image.rgba8.len() / 2 + 32);
+    out.extend_from_slice(&QOI_MAGIC);
+    out.extend_from_slice(&image.width.to_be_bytes());
+    out.extend_from_slice(&image.height.to_be_bytes());
+    out.push(4); // RGBA (4 channels)
+    out.push(0); // sRGB with linear alpha / canonical RGBA8 bytes
+
+    let mut index = [[0_u8; 4]; 64];
+    let mut prev = [0_u8, 0_u8, 0_u8, 255_u8];
+    let mut run: u8 = 0;
+
+    let pixels = image.rgba8.as_chunks::<4>().0;
+    let last_idx = pixels.len().saturating_sub(1);
+    for (i, &px) in pixels.iter().enumerate() {
+        if px == prev {
+            run = run.saturating_add(1);
+            if run == 62 || i == last_idx {
+                out.push(0xc0 | (run - 1));
+                run = 0;
+            }
+            continue;
+        }
+        if run > 0 {
+            out.push(0xc0 | (run - 1));
+            run = 0;
+        }
+        let hash = qoi_color_hash(px);
+        if index[hash] == px {
+            out.push(u8::try_from(hash).unwrap_or(0));
+        } else {
+            index[hash] = px;
+            if px[3] == prev[3] {
+                let dr = px[0].wrapping_sub(prev[0]).cast_signed();
+                let dg = px[1].wrapping_sub(prev[1]).cast_signed();
+                let db = px[2].wrapping_sub(prev[2]).cast_signed();
+                let dr_dg = dr.wrapping_sub(dg);
+                let db_dg = db.wrapping_sub(dg);
+                if (-2..=1).contains(&dr) && (-2..=1).contains(&dg) && (-2..=1).contains(&db) {
+                    let b = 0x40
+                        | (u8::try_from(i16::from(dr) + 2).unwrap_or(0) << 4)
+                        | (u8::try_from(i16::from(dg) + 2).unwrap_or(0) << 2)
+                        | u8::try_from(i16::from(db) + 2).unwrap_or(0);
+                    out.push(b);
+                } else if (-32..=31).contains(&dg)
+                    && (-8..=7).contains(&dr_dg)
+                    && (-8..=7).contains(&db_dg)
+                {
+                    let b0 = 0x80 | u8::try_from(i16::from(dg) + 32).unwrap_or(0);
+                    let b1 = (u8::try_from(i16::from(dr_dg) + 8).unwrap_or(0) << 4)
+                        | u8::try_from(i16::from(db_dg) + 8).unwrap_or(0);
+                    out.push(b0);
+                    out.push(b1);
+                } else {
+                    out.extend_from_slice(&[0xfe, px[0], px[1], px[2]]);
+                }
+            } else {
+                out.extend_from_slice(&[0xff, px[0], px[1], px[2], px[3]]);
+            }
+        }
+        prev = px;
+    }
+
+    out.extend_from_slice(&QOI_END_MARKER);
+    Ok(out)
+}
+
+/// Zero-dependency lossless QOI (`qoif`) `RGBA8` decoder with hardened `u64` dimension/byte caps
+/// and strict end-marker verification.
+pub fn decode_qoi_rgba8(bytes: &[u8]) -> Result<CapturedImageRgba8, CaptureBundleError> {
+    if bytes.len() < 14 + 8 {
+        return Err(CaptureBundleError::CorruptFormat {
+            format: "QOI",
+            detail: format!("QOI stream length {} < minimum 22 bytes", bytes.len()),
+        });
+    }
+    if bytes[0..4] != QOI_MAGIC {
+        return Err(CaptureBundleError::CorruptFormat {
+            format: "QOI",
+            detail: "missing `qoif` header magic".to_owned(),
+        });
+    }
+    let width = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let height = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let channels = bytes[12];
+    let colorspace = bytes[13];
+    if width == 0 || height == 0 {
+        return Err(CaptureBundleError::InvalidDimensions { width, height });
+    }
+    if width > MAX_CAPTURE_IMAGE_DIM || height > MAX_CAPTURE_IMAGE_DIM {
+        return Err(CaptureBundleError::SizeLimitExceeded {
+            context: "decode_qoi_rgba8::dimensions",
+            requested_bytes: u64::from(width.max(height)),
+            limit_bytes: u64::from(MAX_CAPTURE_IMAGE_DIM),
+        });
+    }
+    if (channels != 3 && channels != 4) || colorspace > 1 {
+        return Err(CaptureBundleError::CorruptFormat {
+            format: "QOI",
+            detail: format!("invalid QOI channels={channels} or colorspace={colorspace}"),
+        });
+    }
+    let out_bytes_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(CaptureBundleError::SizeLimitExceeded {
+            context: "decode_qoi_rgba8::output_bytes",
+            requested_bytes: u64::MAX,
+            limit_bytes: MAX_CAPTURE_IMAGE_BYTES,
+        })?;
+    if out_bytes_u64 > MAX_CAPTURE_IMAGE_BYTES {
+        return Err(CaptureBundleError::SizeLimitExceeded {
+            context: "decode_qoi_rgba8::output_bytes",
+            requested_bytes: out_bytes_u64,
+            limit_bytes: MAX_CAPTURE_IMAGE_BYTES,
+        });
+    }
+    let out_len =
+        usize::try_from(out_bytes_u64).map_err(|_| CaptureBundleError::SizeLimitExceeded {
+            context: "decode_qoi_rgba8::output_bytes",
+            requested_bytes: out_bytes_u64,
+            limit_bytes: MAX_CAPTURE_IMAGE_BYTES,
+        })?;
+    let end_marker_start = bytes.len() - 8;
+    if bytes[end_marker_start..] != QOI_END_MARKER {
+        return Err(CaptureBundleError::CorruptFormat {
+            format: "QOI",
+            detail: "missing 8-byte QOI end marker".to_owned(),
+        });
+    }
+
+    let mut out = vec![0_u8; out_len];
+    let mut index = [[0_u8; 4]; 64];
+    let mut px = [0_u8, 0_u8, 0_u8, 255_u8];
+    let mut run: u8 = 0;
+    let mut p = 14_usize;
+
+    for dst in out.as_chunks_mut::<4>().0 {
+        if run > 0 {
+            run -= 1;
+        } else {
+            if p >= end_marker_start {
+                return Err(CaptureBundleError::CorruptFormat {
+                    format: "QOI",
+                    detail: "truncated QOI pixel stream before image completion".to_owned(),
+                });
+            }
+            let b1 = bytes[p];
+            p += 1;
+            if b1 == 0xfe {
+                if p + 3 > end_marker_start {
+                    return Err(CaptureBundleError::CorruptFormat {
+                        format: "QOI",
+                        detail: "truncated QOI_OP_RGB".to_owned(),
+                    });
+                }
+                px[0] = bytes[p];
+                px[1] = bytes[p + 1];
+                px[2] = bytes[p + 2];
+                p += 3;
+            } else if b1 == 0xff {
+                if p + 4 > end_marker_start {
+                    return Err(CaptureBundleError::CorruptFormat {
+                        format: "QOI",
+                        detail: "truncated QOI_OP_RGBA".to_owned(),
+                    });
+                }
+                px[0] = bytes[p];
+                px[1] = bytes[p + 1];
+                px[2] = bytes[p + 2];
+                px[3] = bytes[p + 3];
+                p += 4;
+            } else {
+                match b1 & 0xc0 {
+                    0x00 => {
+                        px = index[usize::from(b1 & 0x3f)];
+                    }
+                    0x40 => {
+                        px[0] = px[0].wrapping_add(((b1 >> 4) & 0x03).wrapping_sub(2));
+                        px[1] = px[1].wrapping_add(((b1 >> 2) & 0x03).wrapping_sub(2));
+                        px[2] = px[2].wrapping_add((b1 & 0x03).wrapping_sub(2));
+                    }
+                    0x80 => {
+                        if p >= end_marker_start {
+                            return Err(CaptureBundleError::CorruptFormat {
+                                format: "QOI",
+                                detail: "truncated QOI_OP_LUMA".to_owned(),
+                            });
+                        }
+                        let b2 = bytes[p];
+                        p += 1;
+                        let vg = (b1 & 0x3f).wrapping_sub(32);
+                        px[0] =
+                            px[0].wrapping_add(vg.wrapping_sub(8).wrapping_add((b2 >> 4) & 0x0f));
+                        px[1] = px[1].wrapping_add(vg);
+                        px[2] = px[2].wrapping_add(vg.wrapping_sub(8).wrapping_add(b2 & 0x0f));
+                    }
+                    0xc0 => {
+                        let raw_run = b1 & 0x3f;
+                        if raw_run >= 62 {
+                            return Err(CaptureBundleError::CorruptFormat {
+                                format: "QOI",
+                                detail: format!("invalid QOI_OP_RUN length {}", raw_run + 1),
+                            });
+                        }
+                        run = raw_run;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            index[qoi_color_hash(px)] = px;
+        }
+        *dst = px;
+    }
+
+    if run != 0 || p != end_marker_start {
+        return Err(CaptureBundleError::CorruptFormat {
+            format: "QOI",
+            detail: format!(
+                "QOI pixel stream did not end cleanly at trailer (cursor={p}, expected={end_marker_start}, leftover_run={run})"
+            ),
+        });
+    }
+
+    CapturedImageRgba8::new(width, height, out).map_err(|e| CaptureBundleError::CorruptFormat {
+        format: "QOI",
+        detail: e.to_string(),
+    })
+}
+
+/// Deterministic `30 Hz` (or configurable `target_interval_ns: u64`) tap pacer (`ADR-0011` §3.4 `S2`).
+///
+/// Freezes immediately when [`Self::set_frozen`] is set to `true` upon `DebugPause` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollingTapPacer {
+    target_interval_ns: u64,
+    last_tap_ns: Option<u64>,
+    frozen: bool,
+    tapped_frames: u64,
+}
+
+impl RollingTapPacer {
+    /// Creates a monotonic frame-tap pacer firing at `hz` (`1..=240` Hz; `0` clamps to `1` Hz).
+    #[must_use]
+    pub const fn new_hz(hz: u32) -> Self {
+        let clamped_hz = if hz == 0 {
+            1
+        } else if hz > 240 {
+            240
+        } else {
+            hz
+        };
+        Self {
+            target_interval_ns: 1_000_000_000_u64 / (clamped_hz as u64),
+            last_tap_ns: None,
+            frozen: false,
+            tapped_frames: 0,
+        }
+    }
+
+    /// Sets or clears the `DebugPause` freeze gate (`true` blocks all subsequent taps).
+    pub fn set_frozen(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+
+    /// Whether this pacer is currently frozen (`DebugPause` active).
+    #[must_use]
+    pub const fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Fixed-width count of accepted taps so far.
+    #[must_use]
+    pub const fn tapped_frames(&self) -> u64 {
+        self.tapped_frames
+    }
+
+    /// Returns `true` and advances `last_tap_ns` iff `!frozen` and `now_monotonic_ns` is the first
+    /// tap or has advanced by at least `target_interval_ns` since the previous accepted tap.
+    pub fn should_tap(&mut self, now_monotonic_ns: u64) -> bool {
+        if self.frozen {
+            return false;
+        }
+        match self.last_tap_ns {
+            None => {
+                self.last_tap_ns = Some(now_monotonic_ns);
+                self.tapped_frames = self.tapped_frames.saturating_add(1);
+                true
+            }
+            Some(prev) if now_monotonic_ns.saturating_sub(prev) >= self.target_interval_ns => {
+                self.last_tap_ns = Some(now_monotonic_ns);
+                self.tapped_frames = self.tapped_frames.saturating_add(1);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+/// One lossless QOI-compressed frame stored inside [`RollingCaptureHistory`] (`u32`/`u64` fixed-width metadata).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressedCaptureFrame {
+    /// Monotonic engine render frame counter (`u64`).
+    pub frame_index: u64,
+    /// Fixed simulation tick counter (`u64`).
+    pub sim_tick: u64,
+    /// Monotonic capture timestamp in nanoseconds (`u64`).
+    pub timestamp_ns: u64,
+    /// Frame width in texels (`u32`).
+    pub width: u32,
+    /// Frame height in texels (`u32`).
+    pub height: u32,
+    /// FIPS 180-4 SHA-256 digest of the uncompressed canonical `RGBA8` texels.
+    pub raw_rgba8_sha256: [u8; 32],
+    /// Lossless QOI-compressed `RGBA8` payload.
+    pub qoi_bytes: Vec<u8>,
+}
+
+const COMPRESSED_FRAME_OVERHEAD_BYTES: u64 = 64;
+
+impl CompressedCaptureFrame {
+    #[inline]
+    fn accounted_bytes(&self) -> u64 {
+        u64::try_from(self.qoi_bytes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(COMPRESSED_FRAME_OVERHEAD_BYTES)
+    }
+}
+
+/// Bounded-byte (`<= max_bytes`, default `16 MiB < 24 MiB`) FIFO rolling visual history (`ADR-0011` `S2`).
+#[derive(Debug, Clone)]
+pub struct RollingCaptureHistory {
+    max_bytes: u64,
+    max_frames: u32,
+    used_bytes: u64,
+    frozen: bool,
+    frames: VecDeque<CompressedCaptureFrame>,
+    evicted_frames: u64,
+}
+
+impl Default for RollingCaptureHistory {
+    fn default() -> Self {
+        Self::new(DEFAULT_ROLLING_HISTORY_MAX_BYTES, 900)
+            .expect("default 16 MiB / 900-frame rolling history parameters are valid")
+    }
+}
+
+impl RollingCaptureHistory {
+    /// Creates a bounded FIFO visual ring capped at `max_bytes` (`64..=MAX_ROLLING_HISTORY_CAP_BYTES`)
+    /// and `max_frames` (`>= 1`).
+    pub fn new(max_bytes: u64, max_frames: u32) -> Result<Self, CaptureBundleError> {
+        if max_frames == 0 {
+            return Err(CaptureBundleError::SizeLimitExceeded {
+                context: "RollingCaptureHistory::max_frames",
+                requested_bytes: 0,
+                limit_bytes: 1,
+            });
+        }
+        if !(128..=MAX_ROLLING_HISTORY_CAP_BYTES).contains(&max_bytes) {
+            return Err(CaptureBundleError::SizeLimitExceeded {
+                context: "RollingCaptureHistory::max_bytes",
+                requested_bytes: max_bytes,
+                limit_bytes: MAX_ROLLING_HISTORY_CAP_BYTES,
+            });
+        }
+        Ok(Self {
+            max_bytes,
+            max_frames,
+            used_bytes: 0,
+            frozen: false,
+            frames: VecDeque::new(),
+            evicted_frames: 0,
+        })
+    }
+
+    /// Sets or clears the `ADR-0011` `DebugPause` freeze gate (`true` rejects post-pause appends).
+    pub fn set_frozen(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+
+    /// Whether this history is currently frozen (`DebugPause` active).
+    #[must_use]
+    pub const fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Current accounted byte footprint (`<= max_bytes`).
+    #[must_use]
+    pub const fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    /// Configured hard byte budget (`<= MAX_ROLLING_HISTORY_CAP_BYTES`).
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// Fixed-width number of retained frames currently in the ring.
+    #[must_use]
+    pub fn frame_count(&self) -> u32 {
+        u32::try_from(self.frames.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Cumulative count of oldest frames evicted to stay within `max_bytes` / `max_frames`.
+    #[must_use]
+    pub const fn evicted_frames(&self) -> u64 {
+        self.evicted_frames
+    }
+
+    /// Read-only view of the retained [`CompressedCaptureFrame`] queue (oldest to newest).
+    #[must_use]
+    pub const fn frames(&self) -> &VecDeque<CompressedCaptureFrame> {
+        &self.frames
+    }
+
+    /// Compresses `capture` via [`encode_qoi_rgba8`] and appends it if `!frozen`, evicting oldest
+    /// frames first until `used_bytes + frame_bytes <= max_bytes` and `frame_count < max_frames`.
+    pub fn push_completed(
+        &mut self,
+        capture: &CompletedCapture,
+        timestamp_ns: u64,
+    ) -> Result<bool, CaptureBundleError> {
+        if self.frozen {
+            return Ok(false);
+        }
+        let qoi_bytes = encode_qoi_rgba8(&capture.image)?;
+        let raw_rgba8_sha256 = sha256_bytes(&capture.image.rgba8);
+        let entry = CompressedCaptureFrame {
+            frame_index: capture.tag.frame_index,
+            sim_tick: capture.tag.sim_tick,
+            timestamp_ns,
+            width: capture.image.width,
+            height: capture.image.height,
+            raw_rgba8_sha256,
+            qoi_bytes,
+        };
+        let cost = entry.accounted_bytes();
+        if cost > self.max_bytes {
+            return Err(CaptureBundleError::SizeLimitExceeded {
+                context: "RollingCaptureHistory::single_frame",
+                requested_bytes: cost,
+                limit_bytes: self.max_bytes,
+            });
+        }
+        while self.frame_count() >= self.max_frames
+            || self.used_bytes.saturating_add(cost) > self.max_bytes
+        {
+            let Some(old) = self.frames.pop_front() else {
+                break;
+            };
+            self.used_bytes = self.used_bytes.saturating_sub(old.accounted_bytes());
+            self.evicted_frames = self.evicted_frames.saturating_add(1);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(cost);
+        self.frames.push_back(entry);
+        Ok(true)
+    }
+
+    /// Decompresses retained frame `index` (`0` = oldest retained frame) back to canonical `RGBA8`
+    /// and verifies its `raw_rgba8_sha256` integrity digest.
+    pub fn decode_frame(&self, index: u32) -> Result<CapturedImageRgba8, CaptureBundleError> {
+        let count = self.frame_count();
+        let idx_usize = usize::try_from(index)
+            .ok()
+            .filter(|&i| i < self.frames.len());
+        let Some(entry) = idx_usize.and_then(|i| self.frames.get(i)) else {
+            return Err(CaptureBundleError::FrameIndexOutOfRange {
+                index,
+                frame_count: count,
+            });
+        };
+        let decoded = decode_qoi_rgba8(&entry.qoi_bytes)?;
+        let actual_sha = sha256_bytes(&decoded.rgba8);
+        if actual_sha != entry.raw_rgba8_sha256 {
+            return Err(CaptureBundleError::DigestMismatch {
+                file_name: format!("rolling_frame[{}]", entry.frame_index),
+                expected_sha256: format_sha256_hex(&entry.raw_rgba8_sha256),
+                actual_sha256: format_sha256_hex(&actual_sha),
+            });
+        }
+        Ok(decoded)
+    }
+
+    /// Encodes all retained frames into a deterministic fixed-width little-endian `PRV1` byte
+    /// stream (`u32`/`u64` fields only, trailing 32-byte SHA-256 trailer, identical bytes on
+    /// 64-bit native and 32-bit `wasm32`) for external muxing or `rolling_clip.prv1` bundle export.
+    pub fn encode_prv1_segment(&self) -> Result<Vec<u8>, CaptureBundleError> {
+        let count = u32::try_from(self.frames.len()).map_err(|_| {
+            CaptureBundleError::SizeLimitExceeded {
+                context: "encode_prv1_segment::frame_count",
+                requested_bytes: u64::try_from(self.frames.len()).unwrap_or(u64::MAX),
+                limit_bytes: u64::from(u32::MAX),
+            }
+        })?;
+        let mut total_u64: u64 = 12 + 32;
+        for f in &self.frames {
+            let qlen = u64::try_from(f.qoi_bytes.len()).unwrap_or(u64::MAX);
+            total_u64 = total_u64
+                .checked_add(72)
+                .and_then(|v| v.checked_add(qlen))
+                .ok_or(CaptureBundleError::SizeLimitExceeded {
+                    context: "encode_prv1_segment::byte_len",
+                    requested_bytes: u64::MAX,
+                    limit_bytes: MAX_CAPTURE_BUNDLE_BYTES,
+                })?;
+        }
+        if total_u64 > MAX_CAPTURE_BUNDLE_BYTES {
+            return Err(CaptureBundleError::SizeLimitExceeded {
+                context: "encode_prv1_segment::byte_len",
+                requested_bytes: total_u64,
+                limit_bytes: MAX_CAPTURE_BUNDLE_BYTES,
+            });
+        }
+        let cap = usize::try_from(total_u64).unwrap_or(64);
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&PRV1_MAGIC);
+        out.extend_from_slice(&PRV1_VERSION.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for f in &self.frames {
+            let qlen = u64::try_from(f.qoi_bytes.len()).map_err(|_| {
+                CaptureBundleError::SizeLimitExceeded {
+                    context: "encode_prv1_segment::qoi_len",
+                    requested_bytes: u64::MAX,
+                    limit_bytes: MAX_ROLLING_HISTORY_CAP_BYTES,
+                }
+            })?;
+            out.extend_from_slice(&f.frame_index.to_le_bytes());
+            out.extend_from_slice(&f.sim_tick.to_le_bytes());
+            out.extend_from_slice(&f.timestamp_ns.to_le_bytes());
+            out.extend_from_slice(&f.width.to_le_bytes());
+            out.extend_from_slice(&f.height.to_le_bytes());
+            out.extend_from_slice(&f.raw_rgba8_sha256);
+            out.extend_from_slice(&qlen.to_le_bytes());
+            out.extend_from_slice(&f.qoi_bytes);
+        }
+        let trailer = sha256_bytes(&out);
+        out.extend_from_slice(&trailer);
+        Ok(out)
+    }
+
+    /// Decodes and SHA-256-verifies a fixed-width little-endian `PRV1` segment back into
+    /// [`CompressedCaptureFrame`] records, validating every QOI header and raw frame digest.
+    pub fn decode_prv1_segment(
+        bytes: &[u8],
+    ) -> Result<Vec<CompressedCaptureFrame>, CaptureBundleError> {
+        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if len_u64 > MAX_CAPTURE_BUNDLE_BYTES {
+            return Err(CaptureBundleError::SizeLimitExceeded {
+                context: "decode_prv1_segment::byte_len",
+                requested_bytes: len_u64,
+                limit_bytes: MAX_CAPTURE_BUNDLE_BYTES,
+            });
+        }
+        if bytes.len() < 12 + 32 {
+            return Err(CaptureBundleError::CorruptFormat {
+                format: "PRV1",
+                detail: format!("PRV1 stream length {} < minimum 44 bytes", bytes.len()),
+            });
+        }
+        if bytes[0..4] != PRV1_MAGIC {
+            return Err(CaptureBundleError::CorruptFormat {
+                format: "PRV1",
+                detail: "missing `PRV1` header magic".to_owned(),
+            });
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != PRV1_VERSION {
+            return Err(CaptureBundleError::CorruptFormat {
+                format: "PRV1",
+                detail: format!("unsupported PRV1 version {version} (expected {PRV1_VERSION})"),
+            });
+        }
+        let payload_end = bytes.len() - 32;
+        let mut expected_sha = [0_u8; 32];
+        expected_sha.copy_from_slice(&bytes[payload_end..]);
+        let actual_sha = sha256_bytes(&bytes[..payload_end]);
+        if actual_sha != expected_sha {
+            return Err(CaptureBundleError::DigestMismatch {
+                file_name: "rolling_clip.prv1".to_owned(),
+                expected_sha256: format_sha256_hex(&expected_sha),
+                actual_sha256: format_sha256_hex(&actual_sha),
+            });
+        }
+
+        let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if count > 36_000 {
+            return Err(CaptureBundleError::SizeLimitExceeded {
+                context: "decode_prv1_segment::frame_count",
+                requested_bytes: u64::from(count),
+                limit_bytes: 36_000,
+            });
+        }
+        let cap = usize::try_from(count).unwrap_or(0);
+        let mut frames = Vec::with_capacity(cap.min(1024));
+        let mut cursor = 12_usize;
+
+        for _ in 0..count {
+            if cursor.checked_add(72).is_none_or(|end| end > payload_end) {
+                return Err(CaptureBundleError::CorruptFormat {
+                    format: "PRV1",
+                    detail: "truncated PRV1 frame record header".to_owned(),
+                });
+            }
+            let frame_index =
+                u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+            let sim_tick =
+                u64::from_le_bytes(bytes[cursor + 8..cursor + 16].try_into().unwrap_or([0; 8]));
+            let timestamp_ns =
+                u64::from_le_bytes(bytes[cursor + 16..cursor + 24].try_into().unwrap_or([0; 8]));
+            let width =
+                u32::from_le_bytes(bytes[cursor + 24..cursor + 28].try_into().unwrap_or([0; 4]));
+            let height =
+                u32::from_le_bytes(bytes[cursor + 28..cursor + 32].try_into().unwrap_or([0; 4]));
+            let mut raw_rgba8_sha256 = [0_u8; 32];
+            raw_rgba8_sha256.copy_from_slice(&bytes[cursor + 32..cursor + 64]);
+            let qlen_u64 =
+                u64::from_le_bytes(bytes[cursor + 64..cursor + 72].try_into().unwrap_or([0; 8]));
+            cursor += 72;
+
+            if qlen_u64 > MAX_ROLLING_HISTORY_CAP_BYTES {
+                return Err(CaptureBundleError::SizeLimitExceeded {
+                    context: "decode_prv1_segment::qoi_len",
+                    requested_bytes: qlen_u64,
+                    limit_bytes: MAX_ROLLING_HISTORY_CAP_BYTES,
+                });
+            }
+            let qlen =
+                usize::try_from(qlen_u64).map_err(|_| CaptureBundleError::SizeLimitExceeded {
+                    context: "decode_prv1_segment::qoi_len",
+                    requested_bytes: qlen_u64,
+                    limit_bytes: MAX_ROLLING_HISTORY_CAP_BYTES,
+                })?;
+            let Some(qend) = cursor.checked_add(qlen).filter(|&end| end <= payload_end) else {
+                return Err(CaptureBundleError::CorruptFormat {
+                    format: "PRV1",
+                    detail: "truncated PRV1 frame QOI payload".to_owned(),
+                });
+            };
+            let qoi_bytes = bytes[cursor..qend].to_vec();
+            cursor = qend;
+
+            let decoded = decode_qoi_rgba8(&qoi_bytes)?;
+            if decoded.width != width || decoded.height != height {
+                return Err(CaptureBundleError::InvalidDimensions { width, height });
+            }
+            let got_sha = sha256_bytes(&decoded.rgba8);
+            if got_sha != raw_rgba8_sha256 {
+                return Err(CaptureBundleError::DigestMismatch {
+                    file_name: format!("rolling_clip.prv1[{frame_index}]"),
+                    expected_sha256: format_sha256_hex(&raw_rgba8_sha256),
+                    actual_sha256: format_sha256_hex(&got_sha),
+                });
+            }
+
+            frames.push(CompressedCaptureFrame {
+                frame_index,
+                sim_tick,
+                timestamp_ns,
+                width,
+                height,
+                raw_rgba8_sha256,
+                qoi_bytes,
+            });
+        }
+
+        if cursor != payload_end {
+            return Err(CaptureBundleError::CorruptFormat {
+                format: "PRV1",
+                detail: format!(
+                    "trailing bytes inside PRV1 segment before SHA-256 trailer ({cursor} != {payload_end})"
+                ),
+            });
+        }
+
+        Ok(frames)
+    }
+}
+
+/// `ADR-0011` §2.5 & §3.2.2 strict allow-listed debug bundle artifact descriptor & SHA-256 reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedArtifactRef {
+    /// Canonical allow-listed filename inside the bundle.
+    pub file_name: String,
+    /// Prefix-bounded byte length (`u64`, never `usize`).
+    pub byte_len: u64,
+    /// Lowercase 64-character hex FIPS 180-4 SHA-256 over `bytes[0..byte_len]`.
+    pub sha256_hex: String,
+}
+
+/// Rejects any filename outside [`ALLOWED_CAPTURE_BUNDLE_FILENAMES`], slices prefix-bounded
+/// journals (`0..expected.byte_len`), verifies FIPS 180-4 `SHA-256` against optional
+/// [`VerifiedArtifactRef`] expectations, and packages a deterministic `STORED` `.zip` via
+/// [`encode_capture_bundle_zip`].
+pub fn build_allowlisted_debug_bundle_zip(
+    entries: &[(&str, &[u8], Option<&VerifiedArtifactRef>)],
+) -> Result<(Vec<u8>, Vec<VerifiedArtifactRef>), CaptureBundleError> {
+    if entries.is_empty() {
+        return Err(CaptureBundleError::EmptyBundle);
+    }
+
+    let mut seen = Vec::with_capacity(entries.len());
+    let mut bundle_entries = Vec::with_capacity(entries.len());
+    let mut verified_refs = Vec::with_capacity(entries.len());
+
+    for &(file_name, raw_bytes, expected_opt) in entries {
+        if file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name.contains("..")
+            || !ALLOWED_CAPTURE_BUNDLE_FILENAMES.contains(&file_name)
+        {
+            return Err(CaptureBundleError::DisallowedArtifactName {
+                file_name: file_name.to_owned(),
+            });
+        }
+        if seen.contains(&file_name) {
+            return Err(CaptureBundleError::DuplicateArtifactName {
+                file_name: file_name.to_owned(),
+            });
+        }
+        seen.push(file_name);
+
+        let actual_len_u64 = u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX);
+        let sliced_bytes = if let Some(expected) = expected_opt {
+            if expected.file_name != file_name {
+                return Err(CaptureBundleError::DisallowedArtifactName {
+                    file_name: expected.file_name.clone(),
+                });
+            }
+            if expected.byte_len > actual_len_u64 {
+                return Err(CaptureBundleError::PrefixOutOfBounds {
+                    file_name: file_name.to_owned(),
+                    expected_byte_len: expected.byte_len,
+                    actual_byte_len: actual_len_u64,
+                });
+            }
+            let prefix_usize = usize::try_from(expected.byte_len).map_err(|_| {
+                CaptureBundleError::SizeLimitExceeded {
+                    context: "build_allowlisted_debug_bundle_zip::prefix_len",
+                    requested_bytes: expected.byte_len,
+                    limit_bytes: MAX_CAPTURE_BUNDLE_BYTES,
+                }
+            })?;
+            let slice = &raw_bytes[..prefix_usize];
+            let actual_sha = sha256_hex(slice);
+            if !actual_sha.eq_ignore_ascii_case(&expected.sha256_hex) {
+                return Err(CaptureBundleError::DigestMismatch {
+                    file_name: file_name.to_owned(),
+                    expected_sha256: expected.sha256_hex.to_ascii_lowercase(),
+                    actual_sha256: actual_sha,
+                });
+            }
+            slice
+        } else {
+            raw_bytes
+        };
+
+        let byte_len = u64::try_from(sliced_bytes.len()).unwrap_or(0);
+        let digest = sha256_hex(sliced_bytes);
+        bundle_entries.push(CaptureBundleEntry {
+            filename: file_name,
+            bytes: sliced_bytes,
+        });
+        verified_refs.push(VerifiedArtifactRef {
+            file_name: file_name.to_owned(),
+            byte_len,
+            sha256_hex: digest,
+        });
+    }
+
+    verified_refs.sort_by_key(|r| {
+        ALLOWED_CAPTURE_BUNDLE_FILENAMES
+            .iter()
+            .position(|&a| a == r.file_name)
+            .unwrap_or(usize::MAX)
+    });
+
+    let zip = encode_capture_bundle_zip(&bundle_entries).map_err(|err| match err {
+        GpuError::SizeOutOfBounds {
+            requested, limit, ..
+        } => CaptureBundleError::SizeLimitExceeded {
+            context: "encode_capture_bundle_zip",
+            requested_bytes: requested,
+            limit_bytes: limit,
+        },
+        other => CaptureBundleError::CorruptFormat {
+            format: "ZIP",
+            detail: other.to_string(),
+        },
+    })?;
+    Ok((zip.zip_bytes, verified_refs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2008,5 +3033,165 @@ mod tests {
             }])
             .is_err()
         );
+    }
+
+    #[test]
+    fn qoi_rolling_capture_history_900_frames_under_16mib_prv1_and_allowlisted_bundle_work() {
+        // 1. QOI roundtrip across runs, index hits, small diffs, luma diffs, full RGB, and alpha changes.
+        let mut pat = Vec::with_capacity(64 * 36 * 4);
+        for y in 0..36_u32 {
+            for x in 0..64_u32 {
+                let r = u8::try_from((x * 4 + y) & 0xff).unwrap_or(0);
+                let g = u8::try_from((y * 7) & 0xff).unwrap_or(0);
+                let b = if (x / 8 + y / 8) % 2 == 0 { 40 } else { 210 };
+                let a = if x == y { 128 } else { 255 };
+                pat.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        let img = CapturedImageRgba8::new(64, 36, pat).unwrap();
+        let qoi = encode_qoi_rgba8(&img).unwrap();
+        assert_eq!(&qoi[0..4], b"qoif");
+        let decoded = decode_qoi_rgba8(&qoi).unwrap();
+        assert_eq!(decoded, img);
+
+        // Corrupted end-marker must fail closed.
+        let mut bad_qoi = qoi.clone();
+        let last = bad_qoi.len() - 1;
+        bad_qoi[last] = 0;
+        assert!(decode_qoi_rgba8(&bad_qoi).is_err());
+
+        // 2. 30 Hz pacer + pause freeze gate.
+        let mut pacer = RollingTapPacer::new_hz(30);
+        assert!(pacer.should_tap(0));
+        assert!(!pacer.should_tap(16_666_667)); // 60 fps intermediate frame skipped
+        assert!(pacer.should_tap(33_333_334)); // next 30 Hz interval accepted
+        pacer.set_frozen(true);
+        assert!(!pacer.should_tap(100_000_000));
+        assert_eq!(pacer.tapped_frames(), 2);
+
+        // 3. 900 frames (30 fps * 30 s) of animated 640x360 pixel-art scene stay strictly <= 16 MiB (< 24 MiB)!
+        let mut hist = RollingCaptureHistory::default();
+        let mut frame_rgba = vec![24_u8; 640 * 360 * 4];
+        for px in frame_rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        for fi in 0..900_u64 {
+            // Animate a moving 32x32 sprite band across the 640x360 frame
+            let sx0 = usize::try_from((fi * 3) % (640 - 32)).unwrap_or(0);
+            let sy0 = usize::try_from((fi * 2) % (360 - 32)).unwrap_or(0);
+            for dy in 0..32_usize {
+                let row = (sy0 + dy) * 640;
+                for dx in 0..32_usize {
+                    let o = (row + sx0 + dx) * 4;
+                    frame_rgba[o] = u8::try_from((fi + dx as u64) & 0xff).unwrap_or(200);
+                    frame_rgba[o + 1] = 180;
+                    frame_rgba[o + 2] = 90;
+                }
+            }
+            let cap = CompletedCapture {
+                tag: CaptureFrameTag {
+                    frame_index: fi + 1,
+                    sim_tick: fi + 1,
+                    origin: [0, 0],
+                    size: [640, 360],
+                },
+                image: CapturedImageRgba8::new(640, 360, frame_rgba.clone()).unwrap(),
+            };
+            assert!(hist.push_completed(&cap, fi * 33_333_333).unwrap());
+            assert!(
+                hist.used_bytes() <= DEFAULT_ROLLING_HISTORY_MAX_BYTES,
+                "RollingCaptureHistory exceeded 16 MiB budget at frame {fi}: {}",
+                hist.used_bytes()
+            );
+        }
+        assert!(hist.frame_count() > 0);
+        assert!(hist.used_bytes() <= DEFAULT_ROLLING_HISTORY_MAX_BYTES);
+
+        // Pause freeze must preserve exact history without accepting post-pause frames.
+        let count_before_freeze = hist.frame_count();
+        let bytes_before_freeze = hist.used_bytes();
+        hist.set_frozen(true);
+        let post_pause = CompletedCapture {
+            tag: CaptureFrameTag {
+                frame_index: 9999,
+                sim_tick: 9999,
+                origin: [0, 0],
+                size: [64, 36],
+            },
+            image: img.clone(),
+        };
+        assert!(!hist.push_completed(&post_pause, 99_000_000_000).unwrap());
+        assert_eq!(hist.frame_count(), count_before_freeze);
+        assert_eq!(hist.used_bytes(), bytes_before_freeze);
+
+        // 4. Small history PRV1 segment roundtrip & allow-listed SHA-256 prefix bundle verifier.
+        let mut small_hist = RollingCaptureHistory::new(256 * 1024, 4).unwrap();
+        for fi in 0..6_u64 {
+            let cap = CompletedCapture {
+                tag: CaptureFrameTag {
+                    frame_index: fi + 10,
+                    sim_tick: fi * 2,
+                    origin: [0, 0],
+                    size: [64, 36],
+                },
+                image: img.clone(),
+            };
+            small_hist.push_completed(&cap, fi * 33_333_333).unwrap();
+        }
+        assert_eq!(small_hist.frame_count(), 4);
+        assert_eq!(small_hist.evicted_frames(), 2);
+        assert_eq!(small_hist.decode_frame(0).unwrap(), img);
+
+        let prv1 = small_hist.encode_prv1_segment().unwrap();
+        assert_eq!(&prv1[0..4], b"PRV1");
+        let decoded_frames = RollingCaptureHistory::decode_prv1_segment(&prv1).unwrap();
+        assert_eq!(decoded_frames.len(), 4);
+        assert_eq!(decoded_frames[0].frame_index, 12);
+        assert_eq!(decoded_frames[3].frame_index, 15);
+
+        // Journal prefix slicing + SHA-256 verification + privacy allow-list enforcement:
+        let full_journal = b"{\"tick\":1}\n{\"tick\":2}\n{\"tick\":3_post_pause_ignored}\n";
+        let prefix_len: u64 = 22; // exact first two lines `"{\"tick\":1}\n{\"tick\":2}\n"`
+        let expected_journal = VerifiedArtifactRef {
+            file_name: "session_journal.jsonl".to_owned(),
+            byte_len: prefix_len,
+            sha256_hex: sha256_hex(&full_journal[..22]),
+        };
+        assert!(matches!(
+            build_allowlisted_debug_bundle_zip(&[(".env", b"API_KEY=secret", None)]),
+            Err(CaptureBundleError::DisallowedArtifactName { .. })
+        ));
+        let bad_journal_ref = VerifiedArtifactRef {
+            sha256_hex: "0".repeat(64),
+            ..expected_journal.clone()
+        };
+        assert!(matches!(
+            build_allowlisted_debug_bundle_zip(&[(
+                "session_journal.jsonl",
+                full_journal,
+                Some(&bad_journal_ref),
+            )]),
+            Err(CaptureBundleError::DigestMismatch { .. })
+        ));
+
+        let clean_png = img.encode_png_rgba8().unwrap();
+        let (zip_bytes, refs) = build_allowlisted_debug_bundle_zip(&[
+            ("rolling_clip.prv1", &prv1, None),
+            (
+                "session_journal.jsonl",
+                full_journal,
+                Some(&expected_journal),
+            ),
+            ("frame_clean.png", &clean_png, None),
+            ("comment.json", br#"{"pin":"S47"}"#, None),
+        ])
+        .unwrap();
+        assert_eq!(&zip_bytes[0..4], b"PK\x03\x04");
+        assert_eq!(refs.len(), 4);
+        assert_eq!(refs[0].file_name, "comment.json");
+        assert_eq!(refs[1].file_name, "frame_clean.png");
+        assert_eq!(refs[2].file_name, "session_journal.jsonl");
+        assert_eq!(refs[2].byte_len, 22);
+        assert_eq!(refs[3].file_name, "rolling_clip.prv1");
     }
 }

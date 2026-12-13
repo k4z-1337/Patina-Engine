@@ -464,28 +464,35 @@ impl Camera2d {
         } else {
             1.0
         };
+        let zd = f64::from(z);
         let r = self.resolve();
-        let eff_w = r.size[0] / z;
-        let eff_h = r.size[1] / z;
-        let cx = if self.center[0].is_finite() {
-            self.center[0].clamp(-1.0e30, 1.0e30)
+        let eff_w_d = f64::from(r.size[0]) / zd;
+        let eff_h_d = f64::from(r.size[1]) / zd;
+        let cx_d = if self.center[0].is_finite() {
+            f64::from(self.center[0].clamp(-1.0e30, 1.0e30))
         } else {
             0.0
         };
-        let cy = if self.center[1].is_finite() {
-            self.center[1].clamp(-1.0e30, 1.0e30)
+        let cy_d = if self.center[1].is_finite() {
+            f64::from(self.center[1].clamp(-1.0e30, 1.0e30))
         } else {
             0.0
         };
-        let raw_x = cx - eff_w * 0.5;
-        let raw_y = cy - eff_h * 0.5;
-        let (ox, oy) = if self.snap_to_texels {
-            ((raw_x * z).floor() / z, (raw_y * z).floor() / z)
+        let raw_x_d = cx_d - eff_w_d * 0.5;
+        let raw_y_d = cy_d - eff_h_d * 0.5;
+        let (ox_d, oy_d) = if self.snap_to_texels {
+            ((raw_x_d * zd).floor() / zd, (raw_y_d * zd).floor() / zd)
         } else {
-            (raw_x, raw_y)
+            (raw_x_d, raw_y_d)
         };
+        #[allow(clippy::cast_possible_truncation)]
         Camera2dUniform {
-            origin_inv_size: [ox, oy, 1.0 / eff_w, 1.0 / eff_h],
+            origin_inv_size: [
+                ox_d as f32,
+                oy_d as f32,
+                (1.0 / eff_w_d) as f32,
+                (1.0 / eff_h_d) as f32,
+            ],
         }
     }
 

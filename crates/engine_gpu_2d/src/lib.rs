@@ -104,7 +104,7 @@ pub use camera::{
 };
 pub use capture2d::{
     CaptureMode2d, HAssumptionSource2d, PinSpace2d, ResolvedPin2d, project_world_aabb_to_window_2d,
-    project_world_xyh_to_window_2d, unproject_window_pin_2d,
+    project_world_xyh_to_window_2d, unproject_window_pin_2d, unproject_window_pin_oblique_2d,
 };
 pub use composite::{
     COMPOSITE_UPSCALE_2D_WGSL, CompositeUniform2d, CompositeUpscaler2d, ScalingMode2d,

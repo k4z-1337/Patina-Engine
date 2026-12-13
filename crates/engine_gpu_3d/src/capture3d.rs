@@ -10,6 +10,7 @@ use engine_gpu::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use crate::bridge25d::HybridPin2p5d;
 use crate::camera3d::{Camera3d, ProjectionMode3d};
 use crate::debris3d::{
     DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisMaterialEntry3d,

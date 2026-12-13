@@ -495,8 +495,10 @@ pub struct MaterialLibrary2d {
     surface_bgl: BindGroupLayoutHandle,
     effect_ubo: BufferHandle,
     ubo_ring: Option<DynamicBufferRing>,
-    retired_rings: Vec<DynamicBufferRing>,
+    in_flight_rings: [Vec<DynamicBufferRing>; 3],
     in_flight_bgs: [Vec<BindGroupHandle>; 3],
+    in_flight_textures: [Vec<TextureHandle>; 3],
+    in_flight_programs: [Vec<CompiledMaterial2d>; 3],
     frame_slot: usize,
     dummy_palette_tex: TextureHandle,
     scratch_tex: Option<(TextureHandle, u32, u32)>,
@@ -574,8 +576,10 @@ impl MaterialLibrary2d {
                 surface_bgl,
                 effect_ubo,
                 ubo_ring: None,
-                retired_rings: Vec::new(),
+                in_flight_rings: [Vec::new(), Vec::new(), Vec::new()],
                 in_flight_bgs: [Vec::new(), Vec::new(), Vec::new()],
+                in_flight_textures: [Vec::new(), Vec::new(), Vec::new()],
+                in_flight_programs: [Vec::new(), Vec::new(), Vec::new()],
                 frame_slot: 0,
                 dummy_palette_tex,
                 scratch_tex: None,
@@ -625,8 +629,14 @@ impl MaterialLibrary2d {
         for bg in self.in_flight_bgs[self.frame_slot].drain(..) {
             let _ = gpu.destroy_bind_group(bg);
         }
-        for ring in self.retired_rings.drain(..) {
+        for ring in self.in_flight_rings[self.frame_slot].drain(..) {
             let _ = ring.destroy(gpu);
+        }
+        for tex in self.in_flight_textures[self.frame_slot].drain(..) {
+            let _ = gpu.destroy_texture(tex);
+        }
+        for prog in self.in_flight_programs[self.frame_slot].drain(..) {
+            prog.destroy(gpu);
         }
         if let Some(ring) = &mut self.ubo_ring {
             ring.begin_frame();
@@ -676,7 +686,7 @@ impl MaterialLibrary2d {
                 },
             )?;
             let old_ring = std::mem::replace(ring, new_ring);
-            self.retired_rings.push(old_ring);
+            self.in_flight_rings[self.frame_slot].push(old_ring);
         }
         self.ubo_ring
             .as_mut()
@@ -709,7 +719,7 @@ impl MaterialLibrary2d {
                 &mut self.post_scratch_pool[idx],
                 (new_tex, width, height, true),
             );
-            let _ = gpu.destroy_texture(old.0);
+            self.in_flight_textures[self.frame_slot].push(old.0);
             return Ok(new_tex);
         }
         let idx = self.post_scratch_pool.len();
@@ -961,7 +971,7 @@ impl MaterialLibrary2d {
             Ok(prog) => {
                 let id = prog.def.id.clone();
                 if let Some(old) = self.materials.insert(id, prog) {
-                    old.destroy(gpu);
+                    self.in_flight_programs[self.frame_slot].push(old);
                 }
                 Ok(revision)
             }
@@ -972,10 +982,10 @@ impl MaterialLibrary2d {
         }
     }
 
-    /// Removes and destroys a registered material by `id`. Returns `true` if `id` existed.
-    pub fn unregister(&mut self, gpu: &mut GpuDevice, id: &str) -> bool {
+    /// Removes and retires a registered material by `id`. Returns `true` if `id` existed.
+    pub fn unregister(&mut self, _gpu: &mut GpuDevice, id: &str) -> bool {
         if let Some(old) = self.materials.remove(id) {
-            old.destroy(gpu);
+            self.in_flight_programs[self.frame_slot].push(old);
             true
         } else {
             false
@@ -1003,7 +1013,7 @@ impl MaterialLibrary2d {
             ..TextureDesc::default()
         })?;
         if let Some((old_tex, _, _)) = self.scratch_tex.replace((new_tex, width, height)) {
-            let _ = gpu.destroy_texture(old_tex);
+            self.in_flight_textures[self.frame_slot].push(old_tex);
         }
         Ok(new_tex)
     }
@@ -1626,8 +1636,20 @@ impl MaterialLibrary2d {
                 let _ = gpu.destroy_bind_group(bg);
             }
         }
-        for ring in self.retired_rings.drain(..) {
-            let _ = ring.destroy(gpu);
+        for slot in &mut self.in_flight_rings {
+            for ring in slot.drain(..) {
+                let _ = ring.destroy(gpu);
+            }
+        }
+        for slot in &mut self.in_flight_textures {
+            for tex in slot.drain(..) {
+                let _ = gpu.destroy_texture(tex);
+            }
+        }
+        for slot in &mut self.in_flight_programs {
+            for prog in slot.drain(..) {
+                prog.destroy(gpu);
+            }
         }
         if let Some(ring) = self.ubo_ring.take() {
             ring.destroy(gpu)?;

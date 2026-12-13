@@ -16,7 +16,7 @@ use engine_gpu::{VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMo
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::camera3d::Camera3d;
+use crate::camera3d::{Camera3d, ProjectionMode3d};
 
 /// Maximum billboard/trail quads emitted per frame into the per-frame `DynamicBufferRing`
 /// (`1024` quads × `6` verts × `40` bytes = `245,760` bytes `<= 256 KiB`).
@@ -155,17 +155,41 @@ impl BillboardBatch3d {
         self.trails.push(trail);
     }
 
-    /// Builds camera-relative GPU vertices `(alpha_verts, additive_verts)` up to `max_quads`.
+    /// Builds camera-relative GPU vertices `(alpha_verts, additive_verts)` up to `max_quads`
+    /// assuming [`ProjectionMode3d::Perspective`].
     ///
-    /// Alpha billboards are deterministically sorted back-to-front by camera-relative squared
-    /// distance; additive billboards preserve submission order.
+    /// Alpha billboards are deterministically sorted back-to-front by planar depth; additive
+    /// billboards preserve submission order.
     #[must_use]
     pub fn build_vertices(
         &self,
         camera: &Camera3d,
         max_quads: usize,
     ) -> (Vec<BillboardVertex3d>, Vec<BillboardVertex3d>) {
-        let (cam_right, cam_up, cam_fwd) = camera.basis_vectors();
+        self.build_vertices_with_projection(camera, ProjectionMode3d::Perspective, max_quads)
+    }
+
+    /// Projection-aware builder for camera-relative GPU vertices `(alpha_verts, additive_verts)`
+    /// up to `max_quads` across [`ProjectionMode3d::Perspective`],
+    /// [`ProjectionMode3d::Orthographic`], and [`ProjectionMode3d::Oblique2p5d`].
+    #[must_use]
+    pub fn build_vertices_with_projection(
+        &self,
+        camera: &Camera3d,
+        projection: ProjectionMode3d,
+        max_quads: usize,
+    ) -> (Vec<BillboardVertex3d>, Vec<BillboardVertex3d>) {
+        let is_perspective = matches!(projection, ProjectionMode3d::Perspective);
+        let (cam_right, cam_up, cam_fwd) = match projection {
+            ProjectionMode3d::Perspective | ProjectionMode3d::Orthographic { .. } => {
+                camera.basis_vectors()
+            }
+            ProjectionMode3d::Oblique2p5d { .. } => {
+                let (_, r_east, f_north) = camera.oblique_ground_frame();
+                let parallel_fwd = (f_north - Vec3::Y).normalize_or(Vec3::NEG_Z);
+                (r_east, Vec3::Y, parallel_fwd)
+            }
+        };
         let mut alpha_order: Vec<(usize, f64)> = Vec::new();
         let mut additive_indices: Vec<usize> = Vec::new();
         let cam_fwd_d = glam::DVec3::new(
@@ -232,16 +256,20 @@ impl BillboardBatch3d {
             let (base_r, base_u) = match bb.orientation {
                 BillboardOrientation3d::Spherical => (cam_right, cam_up),
                 BillboardOrientation3d::CylindricalY => {
-                    let dx = camera.position_world[0] - bb.position_world[0];
-                    let dz = camera.position_world[2] - bb.position_world[2];
-                    let max_xz = dx.abs().max(dz.abs());
-                    let fwd_xz = if max_xz.is_finite() && max_xz > 1e-12 {
-                        let sx = dx / max_xz;
-                        let sz = dz / max_xz;
-                        let len = sx.hypot(sz);
-                        if len.is_finite() && len > 0.0 {
-                            #[allow(clippy::cast_possible_truncation)]
-                            Vec3::new((sx / len) as f32, 0.0, (sz / len) as f32)
+                    let fwd_xz = if is_perspective {
+                        let dx = camera.position_world[0] - bb.position_world[0];
+                        let dz = camera.position_world[2] - bb.position_world[2];
+                        let max_xz = dx.abs().max(dz.abs());
+                        if max_xz.is_finite() && max_xz > 1e-12 {
+                            let sx = dx / max_xz;
+                            let sz = dz / max_xz;
+                            let len = sx.hypot(sz);
+                            if len.is_finite() && len > 0.0 {
+                                #[allow(clippy::cast_possible_truncation)]
+                                Vec3::new((sx / len) as f32, 0.0, (sz / len) as f32)
+                            } else {
+                                Vec3::new(-cam_fwd.x, 0.0, -cam_fwd.z).normalize_or(Vec3::Z)
+                            }
                         } else {
                             Vec3::new(-cam_fwd.x, 0.0, -cam_fwd.z).normalize_or(Vec3::Z)
                         }
@@ -379,8 +407,13 @@ impl BillboardBatch3d {
                         - glam::DVec3::from_array(valid_points[i - 1].position_world)
                 };
                 let t_dir = norm_dvec3_or(tangent_d, cam_right);
-                let to_cam_d = cam_pos_d - glam::DVec3::from_array(valid_points[i].position_world);
-                let to_cam = norm_dvec3_or(to_cam_d, -cam_fwd);
+                let to_cam = if is_perspective {
+                    let to_cam_d =
+                        cam_pos_d - glam::DVec3::from_array(valid_points[i].position_world);
+                    norm_dvec3_or(to_cam_d, -cam_fwd)
+                } else {
+                    (-cam_fwd).normalize_or(Vec3::Z)
+                };
                 let side = t_dir
                     .cross(to_cam)
                     .try_normalize()

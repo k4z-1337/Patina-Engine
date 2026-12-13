@@ -194,7 +194,8 @@ fn eval_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> m
 }
 
 fn oct_encode_view_n(n_in: vec3<f32>) -> vec2<f32> {
-    let n = normalize(n_in);
+    let nl2 = dot(n_in, n_in);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), n_in * inverseSqrt(max(nl2, 1e-12)), nl2 > 1e-12);
     let denom = max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
     var p = vec2<f32>(n.x / denom, n.y / denom);
     if (n.z < 0.0) {
@@ -241,9 +242,13 @@ fn vs_ssao_prepass(
         nmat = mat3x3<f32>(cof0 * inv_det, cof1 * inv_det, cof2 * inv_det);
     }
     let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
-    let world_n = normalize(nmat * (skin_mat3 * normal));
+    let raw_wn = nmat * (skin_mat3 * normal);
+    let wn_l2 = dot(raw_wn, raw_wn);
+    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), raw_wn * inverseSqrt(max(wn_l2, 1e-12)), wn_l2 > 1e-12);
     let view_pos = (frame.view * rel_world).xyz;
-    let view_n = normalize((frame.view * vec4<f32>(world_n, 0.0)).xyz);
+    let raw_vn = (frame.view * vec4<f32>(world_n, 0.0)).xyz;
+    let vn_l2 = dot(raw_vn, raw_vn);
+    let view_n = select(vec3<f32>(0.0, 0.0, 1.0), raw_vn * inverseSqrt(max(vn_l2, 1e-12)), vn_l2 > 1e-12);
 
     var out: SsaoPrepassOut;
     out.clip_pos = frame.view_proj * rel_world;

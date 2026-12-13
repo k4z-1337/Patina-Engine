@@ -577,6 +577,72 @@ pub fn world_bounding_sphere_from_model(
     ]
 }
 
+/// Computes a conservative world-space bounding sphere `[cx, cy, cz, radius]` enclosing a
+/// linear-blend-skinned mesh across all palette joints referenced by `skin_joint_mask`
+/// (`bit j` corresponds to `skin_palette_joints[min(skin_joint_base + j, 63)]`), handling
+/// arbitrary glTF root-motion translations, rotations, and bone scales accurately on both CPU and
+/// `@compute` frustum/Hi-Z culling paths.
+#[must_use]
+pub fn world_bounding_sphere_skinned(
+    local_center: [f32; 3],
+    local_radius: f32,
+    model: Mat4,
+    skin_palette_joints: &[[[f32; 4]; 4]; 64],
+    skin_joint_base: u32,
+    skin_joint_mask: u64,
+) -> [f32; 4] {
+    if skin_joint_mask == 0 {
+        return world_bounding_sphere_from_model(local_center, local_radius, model, true);
+    }
+    let mut min_p = glam::DVec3::splat(f64::INFINITY);
+    let mut max_p = glam::DVec3::splat(f64::NEG_INFINITY);
+    let mut spheres = [[0.0_f64; 4]; 64];
+    let mut count = 0usize;
+    let mut rem = skin_joint_mask;
+    while rem != 0 {
+        let local_j = rem.trailing_zeros();
+        rem &= rem - 1;
+        let pal_idx = usize::try_from(skin_joint_base.saturating_add(local_j).min(63)).unwrap_or(0);
+        let j_mat = Mat4::from_cols_array_2d(&skin_palette_joints[pal_idx]);
+        let s = world_bounding_sphere_from_model(local_center, local_radius, model * j_mat, false);
+        let c = glam::DVec3::new(f64::from(s[0]), f64::from(s[1]), f64::from(s[2]));
+        let r = f64::from(s[3]).max(0.0);
+        if c.is_finite() && r.is_finite() {
+            min_p = min_p.min(c - glam::DVec3::splat(r));
+            max_p = max_p.max(c + glam::DVec3::splat(r));
+            spheres[count] = [c.x, c.y, c.z, r];
+            count += 1;
+        }
+    }
+    if count == 0 || !min_p.is_finite() || !max_p.is_finite() {
+        return world_bounding_sphere_from_model(local_center, local_radius, model, true);
+    }
+    let center_d = 0.5 * (min_p + max_p);
+    let mut radius_d = 0.0_f64;
+    for &[cx, cy, cz, r] in &spheres[..count] {
+        let d = (glam::DVec3::new(cx, cy, cz) - center_d).length() + r;
+        if d.is_finite() && d > radius_d {
+            radius_d = d;
+        }
+    }
+    let clamp_f32 = |v: f64| -> f32 {
+        if v.is_finite() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        } else {
+            0.0
+        }
+    };
+    [
+        clamp_f32(center_d.x),
+        clamp_f32(center_d.y),
+        clamp_f32(center_d.z),
+        clamp_f32(radius_d.max(0.0)),
+    ]
+}
+
 /// Bit-exact CPU reference frustum culling matching [`FRUSTUM_CULL_COMPUTE_WGSL`] with Hi-Z disabled.
 #[must_use]
 pub fn cull_objects_cpu(

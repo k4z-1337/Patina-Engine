@@ -923,6 +923,14 @@ pub fn decode_indexed_png_2d(
             detail: "missing IEND chunk".to_owned(),
         });
     }
+    if cursor != png_bytes.len() {
+        return Err(IndexedPngError2d::InvalidChunk {
+            detail: format!(
+                "trailing {} byte(s) after IEND chunk",
+                png_bytes.len().saturating_sub(cursor)
+            ),
+        });
+    }
     let Some((width, height, bit_depth, color_type, interlace)) = ihdr else {
         return Err(IndexedPngError2d::InvalidChunk {
             detail: "missing IHDR chunk".to_owned(),

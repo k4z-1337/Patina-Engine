@@ -12217,3 +12217,193 @@ fn proof_s46_rolling_profiler_async_timestamps_budget_breach_and_3d_hud_capture(
     assert_eq!(gpu.resource_stats(), baseline);
     assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
 }
+
+#[test]
+fn proof_s47_hybrid_2p5d_pin_100km_and_rolling_prv1_capture() {
+    use engine_gpu::{
+        CaptureRing, DEFAULT_ROLLING_HISTORY_MAX_BYTES, GpuDevice, NegotiationPolicy,
+        RollingCaptureHistory, TextureDesc, TextureFormat, TextureUsage,
+        build_allowlisted_debug_bundle_zip, sha256_bytes,
+    };
+    use engine_gpu_3d::{
+        CaptureMode3d, DirectionalLight3d, DrawItem3d, GpuObjectPick3d, Material3d,
+        PixelsPerMeter3d, Renderer3d, Renderer3dConfig, Scene3d, generate_box,
+        generate_ground_plane,
+    };
+
+    if std::env::var("ENGINE_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let baseline = gpu.resource_stats();
+    assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
+
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 240,
+            height: 180,
+            msaa_samples: 1,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "s47_3d_floor", &generate_ground_plane(16.0, 16.0))
+        .unwrap();
+    // `generate_box(half_extents)`: half_extents `[1.0, 0.75, 1.0]` centered at `y = 0.75` puts
+    // the roof top face at `y_up = 1.50 m` (`H = 48.0 px` at `32.0 px/m`)!
+    let roof_box = renderer
+        .upload_mesh(&mut gpu, "s47_3d_roof_box", &generate_box([1.0, 0.75, 1.0]))
+        .unwrap();
+    let target = gpu
+        .create_texture(&TextureDesc {
+            label: "s47_3d_capture_target".to_owned(),
+            width: 240,
+            height: 180,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let ppm = PixelsPerMeter3d::DEFAULT_32;
+    let build_scene = |shift_xy_px: [f64; 2]| -> Scene3d {
+        // Aim the 2.5D oblique camera so the roof top center `(X = shift_x, Y = shift_y, H = 48 px)`
+        // (`plane_px = [shift_x, shift_y - 48.0]`) lands dead-center on viewport pixel `(120, 90)`:
+        let view_center_xy_px = [shift_xy_px[0], shift_xy_px[1] - 48.0];
+        let (camera, projection) =
+            ppm.oblique_camera_from_2d_view(view_center_xy_px, 0.0, 180, 1.0);
+        let floor_yup = ppm.xyh_px_to_yup_meters([shift_xy_px[0], shift_xy_px[1], 0.0]);
+        let box_yup = ppm.xyh_px_to_yup_meters([shift_xy_px[0], shift_xy_px[1], 24.0]); // center y=0.75m -> top y=1.5m (48 px)
+        Scene3d {
+            camera,
+            projection,
+            sun: DirectionalLight3d {
+                direction_to_light: [0.45, 0.80, 0.38],
+                shadow_focus_world: floor_yup,
+                ..DirectionalLight3d::default()
+            },
+            items: vec![
+                DrawItem3d {
+                    mesh: floor_mesh,
+                    position_world: floor_yup,
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.55, 0.62, 0.52], 0.0, 0.85),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: roof_box,
+                    position_world: box_yup,
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.86, 0.38, 0.24], 0.05, 0.45),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    let scene_origin = build_scene([0.0, 0.0]);
+    let scene_100km = build_scene([3_200_000.0, 3_200_000.0]); // +100,000 m at 32 px/m!
+
+    let sample_origin = renderer
+        .sample_pin_at_pixel(&mut gpu, &scene_origin, 120, 90)
+        .unwrap()
+        .unwrap();
+    let sample_100km = renderer
+        .sample_pin_at_pixel(&mut gpu, &scene_100km, 120, 90)
+        .unwrap()
+        .unwrap();
+
+    let pin_origin = ppm.pin_sample_to_2p5d_px(&sample_origin);
+    let pin_100km = ppm.pin_sample_to_2p5d_px(&sample_100km);
+
+    assert!(pin_origin.hit_geometry && pin_100km.hit_geometry);
+    assert_eq!(
+        pin_origin.picked_object,
+        Some(GpuObjectPick3d::Item { item_index: 1 })
+    );
+    assert_eq!(pin_100km.picked_object, pin_origin.picked_object);
+    assert!(
+        (pin_origin.world_xyh_px[2] - 48.0).abs() < 0.5,
+        "expected H ~= 48.0 px on roof top at origin, got {:?}",
+        pin_origin.world_xyh_px
+    );
+    assert!(
+        (pin_100km.world_xyh_px[2] - 48.0).abs() < 0.5,
+        "expected H ~= 48.0 px on roof top at +100 km, got {:?}",
+        pin_100km.world_xyh_px
+    );
+    assert!(
+        ((pin_100km.world_xyh_px[0] - 3_200_000.0) - pin_origin.world_xyh_px[0]).abs() < 0.05
+            && ((pin_100km.world_xyh_px[1] - 3_200_000.0) - pin_origin.world_xyh_px[1]).abs()
+                < 0.05
+            && (pin_100km.world_xyh_px[2] - pin_origin.world_xyh_px[2]).abs() < 0.05,
+        "+100 km hybrid 2.5D pin drifted from origin: origin={:?} far={:?}",
+        pin_origin.world_xyh_px,
+        pin_100km.world_xyh_px
+    );
+    assert!(
+        (pin_100km.plane_px[0] - pin_100km.world_xyh_px[0]).abs() < 1.0e-9
+            && (pin_100km.plane_px[1] - (pin_100km.world_xyh_px[1] - pin_100km.world_xyh_px[2]))
+                .abs()
+                < 1.0e-9
+    );
+
+    // Capture 3 clean 3D frames at +100 km into `CaptureRing` -> `RollingCaptureHistory` -> `PRV1` -> `.zip`:
+    let mut ring = CaptureRing::new(3);
+    let mut history = RollingCaptureHistory::new(DEFAULT_ROLLING_HISTORY_MAX_BYTES, 900).unwrap();
+    for i in 0..3_u64 {
+        let (_, queued) = renderer
+            .encode_and_enqueue_capture(
+                &mut gpu,
+                &mut ring,
+                target,
+                &scene_100km,
+                CaptureMode3d::CleanTonemapped,
+                i,
+                i,
+            )
+            .unwrap();
+        assert!(queued);
+        for cap in ring.flush_ready_blocking(&gpu).unwrap() {
+            history.push_completed(&cap, i * 33_333_333).unwrap();
+        }
+    }
+    assert_eq!(history.frame_count(), 3);
+    assert!(history.used_bytes() < 24 * 1024 * 1024);
+
+    let prv1 = history.encode_prv1_segment().unwrap();
+    let decoded = RollingCaptureHistory::decode_prv1_segment(&prv1).unwrap();
+    assert_eq!(decoded.len(), 3);
+    let clean_3d = history.decode_frame(2).unwrap();
+    assert_eq!(sha256_bytes(&clean_3d.rgba8), decoded[2].raw_rgba8_sha256);
+
+    let clean_png = clean_3d.encode_png_rgba8().unwrap();
+    let (zip_bytes, refs) = build_allowlisted_debug_bundle_zip(&[
+        (
+            "comment.json",
+            br#"{"pin_space":"world_25d_oblique"}"#,
+            None,
+        ),
+        ("frame_clean.png", &clean_png, None),
+        ("rolling_clip.prv1", &prv1, None),
+    ])
+    .unwrap();
+    assert_eq!(&zip_bytes[..4], b"PK\x03\x04");
+    assert_eq!(refs.len(), 3);
+
+    ring.destroy(&mut gpu);
+    gpu.destroy_texture(target).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline);
+    assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
+}

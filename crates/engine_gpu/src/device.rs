@@ -59,20 +59,56 @@ struct SamplerEntry {
     desc: SamplerDesc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EntryPointMeta {
+    stage: wgpu::naga::ShaderStage,
+    workgroup_size: [u32; 3],
+    workgroup_bytes: u64,
+}
+
 #[derive(Debug)]
 struct ShaderEntry {
     raw: wgpu::ShaderModule,
     desc: ShaderDesc,
-    entry_points: std::collections::BTreeMap<String, wgpu::naga::ShaderStage>,
+    entry_points: std::collections::BTreeMap<String, EntryPointMeta>,
 }
+
+pub(crate) const ENCODER_STATE_OPEN: u8 = 0;
+pub(crate) const ENCODER_STATE_SUBMITTED: u8 = 1;
+pub(crate) const ENCODER_STATE_ABANDONED: u8 = 2;
 
 fn collect_naga_entry_points(
     module: &wgpu::naga::Module,
-) -> std::collections::BTreeMap<String, wgpu::naga::ShaderStage> {
+    info: &wgpu::naga::valid::ModuleInfo,
+) -> std::collections::BTreeMap<String, EntryPointMeta> {
+    let mut layouter = wgpu::naga::proc::Layouter::default();
+    let _ = layouter.update(module.to_ctx());
     module
         .entry_points
         .iter()
-        .map(|ep| (ep.name.clone(), ep.stage))
+        .enumerate()
+        .map(|(ep_idx, ep)| {
+            let mut wg_bytes: u64 = 0;
+            if ep.stage == wgpu::naga::ShaderStage::Compute {
+                let ep_info = info.get_entry_point(ep_idx);
+                for (gv_handle, gv) in module.global_variables.iter() {
+                    if gv.space == wgpu::naga::AddressSpace::WorkGroup
+                        && !ep_info[gv_handle].is_empty()
+                    {
+                        let ty_layout = layouter[gv.ty];
+                        wg_bytes = wg_bytes.saturating_add(u64::from(ty_layout.size));
+                    }
+                }
+            }
+            (
+                ep.name.clone(),
+                EntryPointMeta {
+                    stage: ep.stage,
+                    workgroup_size: ep.workgroup_size,
+                    workgroup_bytes: wg_bytes,
+                },
+            )
+        })
         .collect()
 }
 
@@ -473,9 +509,13 @@ impl AsyncTimestampRing {
             slot.device_epoch = cur_epoch;
         }
         if let Some(staging) = slot.buffer.as_ref() {
-            encoder
-                .encoder
-                .copy_buffer_to_buffer(&pool.resolve_buffer, 0, staging, 0, byte_len);
+            encoder.raw_encoder_mut().copy_buffer_to_buffer(
+                &pool.resolve_buffer,
+                0,
+                staging,
+                0,
+                byte_len,
+            );
         }
         gpu.try_submit(encoder)?;
         slot.phase = AsyncTimestampSlotPhase::Submitted {
@@ -1007,7 +1047,7 @@ impl GpuDevice {
             u32,
             u32,
             ShaderDesc,
-            std::collections::BTreeMap<String, wgpu::naga::ShaderStage>,
+            std::collections::BTreeMap<String, EntryPointMeta>,
         )> = self
             .shaders
             .iter_live()
@@ -1367,14 +1407,26 @@ impl GpuDevice {
                 .iter()
                 .find(|(i, g, _)| *i == desc.shader.index() && *g == desc.shader.generation());
             let ephemeral_sh;
-            let (raw_sh, eff_sh_desc) = if let Some((_, _, entry)) = live_sh {
-                (&entry.raw, entry.desc.clone())
+            let (raw_sh, eff_sh_desc, ep_meta) = if let Some((_, _, entry)) = live_sh {
+                let meta = entry
+                    .entry_points
+                    .get(&desc.entry_point)
+                    .copied()
+                    .filter(|m| m.stage == wgpu::naga::ShaderStage::Compute)
+                    .ok_or_else(|| GpuError::InvalidDescriptor {
+                        field: "ComputePipelineDesc.entry_point",
+                        detail: format!(
+                            "compute pipeline `{}` missing @compute entry point `{}` during recovery",
+                            desc.label, desc.entry_point
+                        ),
+                    })?;
+                (&entry.raw, entry.desc.clone(), Some(meta))
             } else {
                 ephemeral_sh = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(&shader_desc.label),
                     source: wgpu::ShaderSource::Wgsl(shader_desc.wgsl.as_str().into()),
                 });
-                (&ephemeral_sh, shader_desc.clone())
+                (&ephemeral_sh, shader_desc.clone(), None)
             };
             let mut ephemeral_bgls = Vec::new();
             for (bi, &bgl_h) in desc.bind_group_layouts.iter().enumerate() {
@@ -1409,6 +1461,7 @@ impl GpuDevice {
                 &capabilities,
                 desc,
                 raw_sh,
+                ep_meta,
                 &bgl_refs,
                 layout_descs,
             )?;
@@ -2430,13 +2483,14 @@ impl GpuDevice {
         if self.capabilities.has_subgroups {
             naga_caps |= wgpu::naga::valid::Capabilities::SUBGROUP;
         }
-        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), naga_caps)
-            .validate(&module)
-            .map_err(|e| GpuError::ShaderValidation {
-                name: desc.label.clone(),
-                detail: format!("naga validation error: {e}"),
-            })?;
-        let entry_points = collect_naga_entry_points(&module);
+        let mod_info =
+            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), naga_caps)
+                .validate(&module)
+                .map_err(|e| GpuError::ShaderValidation {
+                    name: desc.label.clone(),
+                    detail: format!("naga validation error: {e}"),
+                })?;
+        let entry_points = collect_naga_entry_points(&module, &mod_info);
         let raw = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2492,7 +2546,7 @@ impl GpuDevice {
                 detail: other.to_string(),
             },
         })?;
-        {
+        let reloaded_entry_points = {
             let module = wgpu::naga::front::wgsl::parse_str(&contract.wgsl).map_err(|e| {
                 GpuError::HotReloadRejected {
                     name: contract.name.clone(),
@@ -2507,16 +2561,20 @@ impl GpuDevice {
             if self.capabilities.has_subgroups {
                 naga_caps |= wgpu::naga::valid::Capabilities::SUBGROUP;
             }
-            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), naga_caps)
-                .validate(&module)
-                .map_err(|e| GpuError::HotReloadRejected {
-                    name: contract.name.clone(),
-                    detail: format!(
-                        "shader requires capabilities not supported by active {:?} device: {e}",
-                        self.capabilities.tier
-                    ),
-                })?;
-        }
+            let mod_info = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                naga_caps,
+            )
+            .validate(&module)
+            .map_err(|e| GpuError::HotReloadRejected {
+                name: contract.name.clone(),
+                detail: format!(
+                    "shader requires capabilities not supported by active {:?} device: {e}",
+                    self.capabilities.tier
+                ),
+            })?;
+            collect_naga_entry_points(&module, &mod_info)
+        };
 
         // 3. Collect dependent pipelines and verify all required entry points still exist.
         let dep_render: Vec<(
@@ -2634,8 +2692,13 @@ impl GpuDevice {
 
         let mut staged_compute = Vec::with_capacity(dep_compute.len());
         for (idx, generation, desc, layout_descs) in dep_compute {
+            let ep_meta = reloaded_entry_points.get(&desc.entry_point).copied();
             let (raw, _) = self
-                .compile_compute_pipeline_raw(&desc, Some(&staged_shader), Some(&layout_descs))
+                .compile_compute_pipeline_raw(
+                    &desc,
+                    Some((&staged_shader, ep_meta)),
+                    Some(&layout_descs),
+                )
                 .map_err(|e| GpuError::HotReloadRejected {
                     name: contract.name.clone(),
                     detail: format!(
@@ -2656,18 +2719,6 @@ impl GpuDevice {
         }
 
         // 5. Commit all replacements atomically behind existing stable handles.
-        let reloaded_entry_points = validated
-            .entry_points
-            .iter()
-            .map(|(k, v)| {
-                let stage = match v {
-                    ShaderStage::Vertex => wgpu::naga::ShaderStage::Vertex,
-                    ShaderStage::Fragment => wgpu::naga::ShaderStage::Fragment,
-                    ShaderStage::Compute => wgpu::naga::ShaderStage::Compute,
-                };
-                (k.clone(), stage)
-            })
-            .collect();
         let _ = self.shaders.replace(
             handle.index(),
             handle.generation(),
@@ -2740,7 +2791,15 @@ impl GpuDevice {
         let mut storage_buf_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE]
         let mut uniform_buf_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE]
         let mut sampler_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE]
+        let max_bindings = device.limits().max_bindings_per_bind_group;
         for entry in &desc.entries {
+            if entry.binding >= max_bindings {
+                return Err(GpuError::SizeOutOfBounds {
+                    label: format!("{}.binding", desc.label),
+                    requested: u64::from(entry.binding),
+                    limit: u64::from(max_bindings.saturating_sub(1)),
+                });
+            }
             if !seen_bindings.insert(entry.binding) {
                 return Err(GpuError::InvalidDescriptor {
                     field: "BindGroupLayoutEntry.binding",
@@ -3520,26 +3579,31 @@ impl GpuDevice {
                     .shaders
                     .get(desc.shader.index(), desc.shader.generation())?;
                 match shader_entry.entry_points.get(&desc.vertex_entry) {
-                    Some(&wgpu::naga::ShaderStage::Vertex) => {}
+                    Some(m) if m.stage == wgpu::naga::ShaderStage::Vertex => {}
                     other => {
                         return Err(GpuError::InvalidDescriptor {
                             field: "RenderPipelineDesc.vertex_entry",
                             detail: format!(
-                                "render pipeline `{}` requires @vertex entry point `{}` in shader `{}` (found {other:?})",
-                                desc.label, desc.vertex_entry, shader_entry.desc.label
+                                "render pipeline `{}` requires @vertex entry point `{}` in shader `{}` (found {:?})",
+                                desc.label,
+                                desc.vertex_entry,
+                                shader_entry.desc.label,
+                                other.map(|m| m.stage)
                             ),
                         });
                     }
                 }
                 if let Some(frag) = &desc.fragment_entry {
                     match shader_entry.entry_points.get(frag) {
-                        Some(&wgpu::naga::ShaderStage::Fragment) => {}
+                        Some(m) if m.stage == wgpu::naga::ShaderStage::Fragment => {}
                         other => {
                             return Err(GpuError::InvalidDescriptor {
                                 field: "RenderPipelineDesc.fragment_entry",
                                 detail: format!(
-                                    "render pipeline `{}` requires @fragment entry point `{frag}` in shader `{}` (found {other:?})",
-                                    desc.label, shader_entry.desc.label
+                                    "render pipeline `{}` requires @fragment entry point `{frag}` in shader `{}` (found {:?})",
+                                    desc.label,
+                                    shader_entry.desc.label,
+                                    other.map(|m| m.stage)
                                 ),
                             });
                         }
@@ -3757,14 +3821,28 @@ impl GpuDevice {
                 ),
             });
         }
-        if desc.vertex_buffers.len() > 8 {
+        let max_vbs = usize::try_from(device_limits.max_vertex_buffers.min(8)).unwrap_or(8);
+        if desc.vertex_buffers.len() > max_vbs {
             return Err(GpuError::InvalidDescriptor {
                 field: "RenderPipelineDesc.vertex_buffers",
                 detail: format!(
-                    "render pipeline `{}` declares {} vertex buffers, exceeding WebGPU maximum 8",
+                    "render pipeline `{}` declares {} vertex buffers, exceeding active device limit {max_vbs}",
                     desc.label,
                     desc.vertex_buffers.len()
                 ),
+            });
+        }
+        let max_bgs_plus_vbs =
+            usize::try_from(device_limits.max_bind_groups_plus_vertex_buffers).unwrap_or(24);
+        let total_bgs_plus_vbs = desc
+            .bind_group_layouts
+            .len()
+            .saturating_add(desc.vertex_buffers.len());
+        if total_bgs_plus_vbs > max_bgs_plus_vbs {
+            return Err(GpuError::SizeOutOfBounds {
+                label: format!("{}.bind_groups_plus_vertex_buffers", desc.label),
+                requested: u64::try_from(total_bgs_plus_vbs).unwrap_or(u64::MAX),
+                limit: u64::try_from(max_bgs_plus_vbs).unwrap_or(24),
             });
         }
         let mut seen_vertex_locations: u32 = 0;
@@ -4074,7 +4152,7 @@ impl GpuDevice {
     fn compile_compute_pipeline_raw(
         &self,
         desc: &ComputePipelineDesc,
-        shader_override: Option<&wgpu::ShaderModule>,
+        shader_override: Option<(&wgpu::ShaderModule, Option<EntryPointMeta>)>,
         fallback_layouts: Option<&[BindGroupLayoutDesc]>,
     ) -> Result<(wgpu::ComputePipeline, Vec<BindGroupLayoutDesc>), GpuError> {
         if !self.capabilities.has_compute {
@@ -4084,25 +4162,28 @@ impl GpuDevice {
                 fix_hint: "run the CPU/raster fallback pass when capabilities.has_compute is false",
             });
         }
-        let shader_module = match shader_override {
-            Some(m) => m,
+        let (shader_module, ep_meta) = match shader_override {
+            Some((m, meta)) => (m, meta),
             None => {
                 let shader_entry = self
                     .shaders
                     .get(desc.shader.index(), desc.shader.generation())?;
-                match shader_entry.entry_points.get(&desc.entry_point) {
-                    Some(&wgpu::naga::ShaderStage::Compute) => {}
+                let meta = match shader_entry.entry_points.get(&desc.entry_point) {
+                    Some(&m) if m.stage == wgpu::naga::ShaderStage::Compute => m,
                     other => {
                         return Err(GpuError::InvalidDescriptor {
                             field: "ComputePipelineDesc.entry_point",
                             detail: format!(
-                                "compute pipeline `{}` requires @compute entry point `{}` in shader `{}` (found {other:?})",
-                                desc.label, desc.entry_point, shader_entry.desc.label
+                                "compute pipeline `{}` requires @compute entry point `{}` in shader `{}` (found {:?})",
+                                desc.label,
+                                desc.entry_point,
+                                shader_entry.desc.label,
+                                other.map(|m| m.stage)
                             ),
                         });
                     }
-                }
-                &shader_entry.raw
+                };
+                (&shader_entry.raw, Some(meta))
             }
         };
         let mut ephemeral_bgls = Vec::new();
@@ -4137,6 +4218,7 @@ impl GpuDevice {
             &self.capabilities,
             desc,
             shader_module,
+            ep_meta,
             &bgl_refs,
             &layout_descs,
         )?;
@@ -4148,6 +4230,7 @@ impl GpuDevice {
         capabilities: &GpuCapabilities,
         desc: &ComputePipelineDesc,
         shader_module: &wgpu::ShaderModule,
+        ep_meta: Option<EntryPointMeta>,
         bgl_refs: &[&wgpu::BindGroupLayout],
         layout_descs: &[BindGroupLayoutDesc],
     ) -> Result<wgpu::ComputePipeline, GpuError> {
@@ -4158,21 +4241,53 @@ impl GpuDevice {
                 fix_hint: "run the CPU/raster fallback pass when capabilities.has_compute is false",
             });
         }
-        if desc.bind_group_layouts.len()
-            > usize::try_from(capabilities.max_bind_groups).unwrap_or(usize::MAX)
-        {
-            return Err(GpuError::SizeOutOfBounds {
-                label: format!("{}.bind_group_layouts", desc.label),
-                requested: u64::try_from(desc.bind_group_layouts.len()).unwrap_or(u64::MAX),
-                limit: u64::from(capabilities.max_bind_groups),
-            });
+        if let Some(meta) = ep_meta {
+            let limits = device.limits();
+            let [wx, wy, wz] = meta.workgroup_size;
+            if wx == 0 || wy == 0 || wz == 0 {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "ComputePipelineDesc.entry_point",
+                    detail: format!(
+                        "compute pipeline `{}` entry point `{}` has zero workgroup dimension {:?}",
+                        desc.label, desc.entry_point, meta.workgroup_size
+                    ),
+                });
+            }
+            for (axis, dim, limit) in [
+                ("x", wx, limits.max_compute_workgroup_size_x),
+                ("y", wy, limits.max_compute_workgroup_size_y),
+                ("z", wz, limits.max_compute_workgroup_size_z),
+            ] {
+                if dim > limit {
+                    return Err(GpuError::SizeOutOfBounds {
+                        label: format!("{}.workgroup_size.{axis}", desc.label),
+                        requested: u64::from(dim),
+                        limit: u64::from(limit),
+                    });
+                }
+            }
+            let total_invocations = u64::from(wx)
+                .saturating_mul(u64::from(wy))
+                .saturating_mul(u64::from(wz));
+            let max_invocations = u64::from(limits.max_compute_invocations_per_workgroup).min(
+                u64::from(capabilities.max_compute_invocations_per_workgroup.max(1)),
+            );
+            if total_invocations > max_invocations {
+                return Err(GpuError::SizeOutOfBounds {
+                    label: format!("{}.workgroup_invocations", desc.label),
+                    requested: total_invocations,
+                    limit: max_invocations,
+                });
+            }
+            let max_wg_bytes = u64::from(limits.max_compute_workgroup_storage_size);
+            if meta.workgroup_bytes > max_wg_bytes {
+                return Err(GpuError::SizeOutOfBounds {
+                    label: format!("{}.workgroup_storage_bytes", desc.label),
+                    requested: meta.workgroup_bytes,
+                    limit: max_wg_bytes,
+                });
+            }
         }
-        Self::validate_pipeline_bind_group_layouts(
-            device,
-            capabilities,
-            &desc.label,
-            layout_descs,
-        )?;
         if desc.bind_group_layouts.len()
             > usize::try_from(capabilities.max_bind_groups).unwrap_or(usize::MAX)
         {
@@ -4227,9 +4342,10 @@ impl GpuDevice {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         FrameEncoder {
-            encoder,
+            encoder: Some(encoder),
             next_query_index: 0,
             recorded_passes: Vec::new(),
+            submission_state: Arc::new(AtomicU8::new(ENCODER_STATE_OPEN)),
         }
     }
 
@@ -4349,14 +4465,22 @@ impl GpuDevice {
 
     /// Submits a finished [`FrameEncoder`] to the GPU queue, returning [`GpuError::DeviceLost`]
     /// without submitting if the device has reported loss.
-    pub fn try_submit(&self, encoder: FrameEncoder) -> Result<(), GpuError> {
+    pub fn try_submit(&self, mut encoder: FrameEncoder) -> Result<(), GpuError> {
         if self.is_device_lost() {
+            encoder
+                .submission_state
+                .store(ENCODER_STATE_ABANDONED, Ordering::Release);
             return Err(GpuError::DeviceLost {
                 detail: "cannot submit commands while GPU device is lost; call recreate_device()"
                     .to_owned(),
             });
         }
-        self.queue.submit(std::iter::once(encoder.encoder.finish()));
+        if let Some(raw_enc) = encoder.encoder.take() {
+            self.queue.submit(std::iter::once(raw_enc.finish()));
+            encoder
+                .submission_state
+                .store(ENCODER_STATE_SUBMITTED, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -4867,12 +4991,34 @@ impl SurfaceContext {
 /// Command recorder created by [`GpuDevice::create_encoder`].
 #[derive(Debug)]
 pub struct FrameEncoder {
-    encoder: wgpu::CommandEncoder,
+    encoder: Option<wgpu::CommandEncoder>,
     next_query_index: u32,
     recorded_passes: Vec<(String, Option<(u32, u32)>)>,
+    submission_state: Arc<AtomicU8>,
+}
+
+impl Drop for FrameEncoder {
+    fn drop(&mut self) {
+        let _ = self.submission_state.compare_exchange(
+            ENCODER_STATE_OPEN,
+            ENCODER_STATE_ABANDONED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 impl FrameEncoder {
+    pub(crate) fn raw_encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
+        self.encoder
+            .as_mut()
+            .expect("FrameEncoder active prior to submission")
+    }
+
+    pub(crate) fn submission_state_token(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.submission_state)
+    }
+
     fn alloc_timestamp_slot(&mut self, gpu: &GpuDevice, label: &str) -> Option<(u32, u32)> {
         let slot = if gpu.timestamps.is_some() && self.next_query_index + 2 <= TIMESTAMP_QUERY_COUNT
         {
@@ -4893,7 +5039,7 @@ impl FrameEncoder {
         let query_count = self.next_query_index;
         if let Some(pool) = gpu.timestamps.as_ref() {
             if query_count > 0 {
-                self.encoder.resolve_query_set(
+                self.raw_encoder_mut().resolve_query_set(
                     &pool.query_set,
                     0..query_count,
                     &pool.resolve_buffer,
@@ -4942,7 +5088,7 @@ impl FrameEncoder {
                 })
         });
         let pass = self
-            .encoder
+            .raw_encoder_mut()
             .begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
                 timestamp_writes,
@@ -5240,14 +5386,16 @@ impl FrameEncoder {
                 })
         });
 
-        let pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(&desc.label),
-            color_attachments: &color_attachments,
-            depth_stencil_attachment,
-            timestamp_writes,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let pass = self
+            .raw_encoder_mut()
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(&desc.label),
+                color_attachments: &color_attachments,
+                depth_stencil_attachment,
+                timestamp_writes,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
         let mut wrapper = RenderPassEncoder {
             gpu,
             pass,
@@ -5317,7 +5465,7 @@ impl FrameEncoder {
             size_bytes,
             dst_entry.desc.size_bytes,
         )?;
-        self.encoder.copy_buffer_to_buffer(
+        self.raw_encoder_mut().copy_buffer_to_buffer(
             &src_entry.raw,
             src_offset,
             &dst_entry.raw,
@@ -5433,7 +5581,7 @@ impl FrameEncoder {
             required_bytes,
             src_entry.desc.size_bytes,
         )?;
-        self.encoder.copy_buffer_to_texture(
+        self.raw_encoder_mut().copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
                 buffer: &src_entry.raw,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -5563,7 +5711,7 @@ impl FrameEncoder {
                 ),
             });
         }
-        self.encoder.copy_texture_to_texture(
+        self.raw_encoder_mut().copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &src_entry.raw,
                 mip_level: src_mip,
@@ -5704,7 +5852,7 @@ impl FrameEncoder {
             required_bytes,
             dst_entry.desc.size_bytes,
         )?;
-        self.encoder.copy_texture_to_buffer(
+        self.raw_encoder_mut().copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &src_entry.raw,
                 mip_level,
@@ -5740,7 +5888,7 @@ impl FrameEncoder {
         padded_bytes_per_row: u32,
     ) -> Result<(), GpuError> {
         let src_entry = gpu.textures.get(src.index(), src.generation())?;
-        self.encoder.copy_texture_to_buffer(
+        self.raw_encoder_mut().copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &src_entry.raw,
                 mip_level,
@@ -5823,11 +5971,12 @@ impl RenderPassEncoder<'_> {
         offset: u64,
         size: Option<u64>,
     ) -> Result<(), GpuError> {
-        if slot >= 8 {
+        let max_vbs = self.gpu.device.limits().max_vertex_buffers.min(8);
+        if slot >= max_vbs {
             return Err(GpuError::SizeOutOfBounds {
                 label: "RenderPass.vertex_buffer_slot".to_owned(),
                 requested: u64::from(slot),
-                limit: 7,
+                limit: u64::from(max_vbs.saturating_sub(1)),
             });
         }
         if !offset.is_multiple_of(wgpu::VERTEX_ALIGNMENT) {

@@ -19757,3 +19757,327 @@ fn proof_s46_diagnostics_hud_overlay2d_and_clean_capture_parity() {
     assert_eq!(gpu.resource_stats(), baseline);
     assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
 }
+
+#[test]
+fn proof_s47_oblique_pin_25d_and_rolling_qoi_capture_bundle_parity() {
+    use std::sync::Arc;
+
+    use engine_gpu::{
+        CaptureAnnotationSpec, CaptureBundleError, CaptureFrameTag, CaptureRing, ClearColor,
+        CullMode, DEFAULT_ROLLING_HISTORY_MAX_BYTES, GpuDevice, NegotiationPolicy, PinMarkerKind,
+        RollingCaptureHistory, RollingTapPacer, TextureDesc, TextureFormat, TextureUsage,
+        VerifiedArtifactRef, build_allowlisted_debug_bundle_zip, sha256_bytes, sha256_hex,
+    };
+    use engine_gpu_2d::{
+        CaptureMode2d, ExtractedLighting2d, HAssumptionSource2d, LightProxy2d, LitSpriteInput2d,
+        LookFrame2d, LookPasses2d, LookSettings2d, ObliqueGeometry2d, ObliqueMeshInput2d,
+        ObliqueVertex2d, PartShape2d, PinSpace2d, ProxyPart2d, ScalingMode2d, SceneCache2d,
+        ViewportConfig2d, ViewportLayout2d, project_world_xyh_to_window_2d,
+        unproject_window_pin_oblique_2d,
+    };
+
+    if std::env::var("ENGINE_GPU_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let baseline = gpu.resource_stats();
+    assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
+
+    let layout = ViewportLayout2d::compute(
+        &ViewportConfig2d {
+            internal_size_px: [240, 135],
+            scaling_mode: ScalingMode2d::Letterbox {
+                bar_rgba8: [0, 0, 0, 255],
+            },
+            scene_density: 1,
+            ..ViewportConfig2d::default()
+        },
+        [240, 135],
+    );
+
+    // 1. `+100 km` (`3_200_000.0 px` at `32 px/m`) elevated `ObliqueGeometry2d` roof (`H = 48.0 px`)
+    //    AND `LightProxy2d` pillar (`H = 36.0 px`) pin resolution parity (`ADR-0011` §3.4.3 `S4`):
+    let roof_geom = Arc::new(
+        ObliqueGeometry2d::new(
+            vec![
+                ObliqueVertex2d::new([-16.0, -16.0, 48.0], [0.0, 0.0]),
+                ObliqueVertex2d::new([16.0, -16.0, 48.0], [1.0, 0.0]),
+                ObliqueVertex2d::new([16.0, 16.0, 48.0], [1.0, 1.0]),
+                ObliqueVertex2d::new([-16.0, 16.0, 48.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+        .unwrap(),
+    );
+    let pillar_proxy = LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
+        min: [-10.0, -10.0, 0.0],
+        max: [10.0, 10.0, 36.0],
+    })]);
+    pillar_proxy.validate().unwrap();
+
+    for shift in [0.0_f64, 3_200_000.0_f64] {
+        #[allow(clippy::cast_possible_truncation)]
+        let origin_texels = [(shift as i64) - 1, (shift as i64) - 1];
+        let roof_center = [shift + 80.0, shift + 100.0];
+        let mesh = ObliqueMeshInput2d {
+            stable_id: 1,
+            geometry: Arc::clone(&roof_geom),
+            texture: None,
+            translation_world: roof_center,
+            rotation_rad: 0.0,
+            scale: [1.0, 1.0],
+            base_height: 0.0,
+            height_scale: 1.0,
+            alpha_cutoff: 0.5,
+            wrap_override: None,
+            cull_mode: CullMode::None,
+        };
+        let roof_win = project_world_xyh_to_window_2d(
+            [roof_center[0], roof_center[1], 48.0],
+            &layout,
+            origin_texels,
+            [0.0, 0.0],
+            1,
+        )
+        .unwrap();
+        let pin_roof = unproject_window_pin_oblique_2d(
+            roof_win,
+            &layout,
+            origin_texels,
+            [0.0, 0.0],
+            1,
+            None,
+            std::slice::from_ref(&mesh),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(pin_roof.space, PinSpace2d::World25dOblique);
+        assert_eq!(pin_roof.h_source, HAssumptionSource2d::ObliqueGeometryHit);
+        assert!((pin_roof.world_xyh[0] - roof_center[0]).abs() < 1.0e-5);
+        assert!((pin_roof.world_xyh[1] - roof_center[1]).abs() < 1.0e-5);
+        assert!((pin_roof.world_xyh[2] - 48.0).abs() < 1.0e-5);
+
+        let pillar_origin = [shift + 170.0, shift + 96.0];
+        let pillar_top_win = project_world_xyh_to_window_2d(
+            [pillar_origin[0], pillar_origin[1], 36.0],
+            &layout,
+            origin_texels,
+            [0.0, 0.0],
+            1,
+        )
+        .unwrap();
+        let pin_pillar = unproject_window_pin_oblique_2d(
+            pillar_top_win,
+            &layout,
+            origin_texels,
+            [0.0, 0.0],
+            1,
+            None,
+            std::slice::from_ref(&mesh),
+            &[(pillar_origin, 0.0, &pillar_proxy)],
+            None,
+        )
+        .unwrap();
+        assert_eq!(pin_pillar.space, PinSpace2d::World25dOblique);
+        assert_eq!(pin_pillar.h_source, HAssumptionSource2d::ObliqueGeometryHit);
+        assert!((pin_pillar.world_xyh[2] - 36.0).abs() < 1.0e-4);
+    }
+
+    // 2. Live GPU `LookPasses2d` -> `CaptureRing` -> `RollingTapPacer` (30 Hz + pause freeze) ->
+    //    `RollingCaptureHistory` (`< 16 MiB < 24 MiB`) -> `PRV1` -> `build_allowlisted_debug_bundle_zip`:
+    let mut scene_cache = SceneCache2d::new();
+    let mut look_passes = LookPasses2d::new();
+    let st = scene_cache
+        .acquire(
+            &mut gpu,
+            layout.scene_target_size_px(),
+            layout.scene_target_size_px(),
+            false,
+            true,
+        )
+        .unwrap();
+    let out_rt =
+        LookPasses2d::create_offscreen_output_target(&mut gpu, layout.surface_size_px, false)
+            .unwrap();
+    let roof_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s47_2d_roof_tex".to_owned(),
+            width: 8,
+            height: 8,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(roof_tex, &[214, 92, 64, 255].repeat(8 * 8))
+        .unwrap();
+
+    let mut ring = CaptureRing::new(4);
+    let mut pacer = RollingTapPacer::new_hz(30);
+    let mut history = RollingCaptureHistory::new(DEFAULT_ROLLING_HISTORY_MAX_BYTES, 900).unwrap();
+    let rig = ExtractedLighting2d::default();
+    let settings = LookSettings2d::default();
+
+    for tick in 0..8_u64 {
+        let now_ns = tick * 20_000_000; // 20 ms steps (50 Hz) -> 30 Hz pacer taps select frames deterministically
+        if tick == 6 {
+            pacer.set_frozen(true);
+            history.set_frozen(true);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let sx = 40.0 + (tick as f64) * 12.0;
+        let sprite = [LitSpriteInput2d::ground_rgba(
+            1,
+            roof_tex,
+            [16, 16],
+            [sx, 72.0],
+        )];
+        let mesh = [ObliqueMeshInput2d {
+            stable_id: 2,
+            geometry: Arc::clone(&roof_geom),
+            texture: Some(roof_tex),
+            translation_world: [120.0, 96.0],
+            rotation_rad: 0.0,
+            scale: [1.0, 1.0],
+            base_height: 0.0,
+            height_scale: 1.0,
+            alpha_cutoff: 0.5,
+            wrap_override: None,
+            cull_mode: CullMode::None,
+        }];
+        let frame = LookFrame2d {
+            scene_target: st.color,
+            scene_target_size: st.size,
+            clear_scene: Some(ClearColor {
+                r: 0.10,
+                g: 0.14,
+                b: 0.22,
+                a: 1.0,
+            }),
+            output_target: out_rt,
+            output_format: TextureFormat::Rgba8Unorm,
+            layout: &layout,
+            base_viewport_scale: layout.scale,
+            target_origin_texels: [-1, -1],
+            sub_texel_frac: [0.0, 0.0],
+            art_zoom: 1,
+            settings: &settings,
+            reduced_motion_period: None,
+            grade_lut_a: None,
+            grade_lut_b: None,
+            fog_state: None,
+            fog_noise_texture: None,
+            globals_vec4: [0.0; 4],
+            lit_rig: &rig,
+            sprites: &sprite,
+            shadow_casters: &[],
+            oblique_meshes: &mesh,
+            particle_batches: &[],
+            post_lights: &[],
+            ui: None,
+        };
+        let mut enc = gpu.create_encoder("s47_2d_roll_enc");
+        look_passes
+            .encode_frame(&mut gpu, &mut enc, &frame)
+            .unwrap();
+        if pacer.should_tap(now_ns) {
+            let queued = ring
+                .enqueue_capture(
+                    &mut gpu,
+                    &mut enc,
+                    out_rt,
+                    0,
+                    CaptureFrameTag {
+                        frame_index: tick,
+                        sim_tick: tick,
+                        origin: [0, 0],
+                        size: [240, 135],
+                    },
+                )
+                .unwrap();
+            assert!(queued);
+        }
+        gpu.submit(enc);
+        for cap in ring.flush_ready_blocking(&gpu).unwrap() {
+            history.push_completed(&cap, now_ns).unwrap();
+        }
+    }
+
+    assert!(history.is_frozen());
+    assert!(
+        history.frame_count() >= 3 && history.frame_count() <= 4,
+        "30 Hz pacer over 0..100ms before freeze at tick 6 must retain 3..=4 frames, got {}",
+        history.frame_count()
+    );
+    assert!(history.used_bytes() > 0 && history.used_bytes() < 24 * 1024 * 1024);
+
+    let prv1 = history.encode_prv1_segment().unwrap();
+    assert_eq!(&prv1[..4], b"PRV1");
+    let decoded_frames = RollingCaptureHistory::decode_prv1_segment(&prv1).unwrap();
+    assert_eq!(
+        u32::try_from(decoded_frames.len()).unwrap(),
+        history.frame_count()
+    );
+    let last_img = history.decode_frame(history.frame_count() - 1).unwrap();
+    assert_eq!(
+        sha256_bytes(&last_img.rgba8),
+        decoded_frames.last().unwrap().raw_rgba8_sha256
+    );
+
+    let clean_png = last_img.encode_png_rgba8().unwrap();
+    let annotated_png = last_img
+        .annotate_pin(&CaptureAnnotationSpec {
+            kind: PinMarkerKind::Point,
+            anchor_px: [120.0, 48.0],
+            region_box_px: None,
+            hit_aabb_px: Some([104.0, 32.0, 136.0, 64.0]),
+            foot_contact_px: Some([120.0, 96.0]),
+            badge_text: "ROOF H=48".to_owned(),
+        })
+        .encode_png_rgba8()
+        .unwrap();
+
+    // Privacy gate: decoy `.env` MUST be rejected before touching ZIP encoder!
+    assert!(matches!(
+        build_allowlisted_debug_bundle_zip(&[(".env", b"SECRET=1", None)]),
+        Err(CaptureBundleError::DisallowedArtifactName { .. })
+    ));
+
+    let full_journal = b"{\"tick\":1}\n{\"tick\":2}\n{\"tick\":999_post_pause}\n";
+    let prefix_len = 22_u64; // first two lines only!
+    let journal_ref = VerifiedArtifactRef {
+        file_name: "session_journal.jsonl".to_owned(),
+        byte_len: prefix_len,
+        sha256_hex: sha256_hex(&full_journal[..22]),
+    };
+    let comment_json = br#"{"schema":1,"note":"elevated oblique roof pin"}"#;
+    let (zip_bytes, refs) = build_allowlisted_debug_bundle_zip(&[
+        ("rolling_clip.prv1", &prv1, None),
+        ("session_journal.jsonl", full_journal, Some(&journal_ref)),
+        ("frame_annotated.png", &annotated_png, None),
+        ("frame_clean.png", &clean_png, None),
+        ("comment.json", comment_json, None),
+    ])
+    .unwrap();
+    assert_eq!(&zip_bytes[..4], b"PK\x03\x04");
+    assert_eq!(refs.len(), 5);
+    assert_eq!(refs[0].file_name, "comment.json");
+    assert_eq!(
+        refs.iter()
+            .find(|r| r.file_name == "session_journal.jsonl")
+            .unwrap()
+            .byte_len,
+        22
+    );
+
+    ring.destroy(&mut gpu);
+    gpu.destroy_texture(roof_tex).unwrap();
+    gpu.destroy_texture(out_rt).unwrap();
+    scene_cache.destroy(&mut gpu).unwrap();
+    look_passes.destroy(&mut gpu).unwrap();
+    let _ = look_passes;
+    let _ = CaptureMode2d::CleanCompositeWithUi;
+    assert_eq!(gpu.resource_stats(), baseline);
+    assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
+}

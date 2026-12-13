@@ -495,6 +495,18 @@ impl PassPlan {
                                 .or_insert_with(|| st.clone());
                         }
                     }
+                    let mut unused_fb = self.passes[cur_idx].fallback_pass.as_deref();
+                    while let Some(fb_name) = unused_fb {
+                        let fb_idx = pass_index[fb_name];
+                        if !will_run[fb_idx] {
+                            for output in &self.passes[fb_idx].outputs {
+                                inactive_outputs
+                                    .entry(output.as_str())
+                                    .or_insert_with(|| st.clone());
+                            }
+                        }
+                        unused_fb = self.passes[fb_idx].fallback_pass.as_deref();
+                    }
                 }
                 continue;
             }
@@ -544,6 +556,47 @@ impl PassPlan {
             }
             for output in &pass.outputs {
                 produced.insert(output.as_str());
+            }
+            for &hop_idx in &chain_indices {
+                if hop_idx == cur_idx {
+                    continue;
+                }
+                let hop_reason = match statuses.get(self.passes[hop_idx].name.as_str()) {
+                    Some(ResolvedPassStatus::SubstitutedByFallback { reason, .. })
+                    | Some(ResolvedPassStatus::SkippedUnsupported { reason }) => reason.clone(),
+                    _ => format!(
+                        "`{}` substituted by `{}`",
+                        self.passes[hop_idx].name, pass.name
+                    ),
+                };
+                for output in &self.passes[hop_idx].outputs {
+                    if !produced.contains(output.as_str()) {
+                        inactive_outputs.entry(output.as_str()).or_insert_with(|| {
+                            ResolvedPassStatus::SkippedUnsupported {
+                                reason: hop_reason.clone(),
+                            }
+                        });
+                    }
+                }
+            }
+            let mut unused_fb = pass.fallback_pass.as_deref();
+            while let Some(fb_name) = unused_fb {
+                let fb_idx = pass_index[fb_name];
+                if !will_run[fb_idx] {
+                    for output in &self.passes[fb_idx].outputs {
+                        if !produced.contains(output.as_str()) {
+                            inactive_outputs.entry(output.as_str()).or_insert_with(|| {
+                                ResolvedPassStatus::SkippedUnsupported {
+                                    reason: format!(
+                                        "fallback pass `{fb_name}` not activated because primary pass `{}` ran",
+                                        pass.name
+                                    ),
+                                }
+                            });
+                        }
+                    }
+                }
+                unused_fb = self.passes[fb_idx].fallback_pass.as_deref();
             }
             active_passes.push(pass.name.clone());
         }

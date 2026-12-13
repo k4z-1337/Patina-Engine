@@ -506,6 +506,15 @@ fn vol_sample_csm(rel_world: vec3<f32>, view_d: f32, bias: f32, texel_half: f32)
     let c2 = vol_sample_tile(frame.light_view_projs[2] * p4, vec2<f32>(0.0, 0.5), bias * 1.9, texel_half);
     let c3 = vol_sample_tile(frame.light_view_projs[3] * p4, vec2<f32>(0.5, 0.5), bias * 2.5, texel_half);
 
+    if (vol.inv_full_wh_pad.z > 1.5) {
+        var ob_lit = 1.0;
+        ob_lit = select(ob_lit, c3.x, c3.y > 0.5);
+        ob_lit = select(ob_lit, c2.x, c2.y > 0.5);
+        ob_lit = select(ob_lit, c1.x, c1.y > 0.5);
+        ob_lit = select(ob_lit, c0.x, c0.y > 0.5);
+        return ob_lit;
+    }
+
     let s0 = max(frame.csm_params.x, 0.5);
     let s1 = max(frame.csm_params.y, s0 + 0.5);
     let s2 = max(frame.csm_params.z, s1 + 0.5);

@@ -61,6 +61,7 @@ pub struct Transition2dPass {
     ubo_ring: DynamicBufferRing,
     snapshot_tex: Option<(TextureHandle, [u32; 2])>,
     in_flight_bgs: [Vec<BindGroupHandle>; 3],
+    in_flight_textures: [Vec<TextureHandle>; 3],
     frame_slot: usize,
     flash_limiter: FlashLimiter2d,
 }
@@ -144,6 +145,7 @@ impl Transition2dPass {
             ubo_ring,
             snapshot_tex: None,
             in_flight_bgs: [Vec::new(), Vec::new(), Vec::new()],
+            in_flight_textures: [Vec::new(), Vec::new(), Vec::new()],
             frame_slot: 0,
             flash_limiter: FlashLimiter2d::new(),
         })
@@ -160,13 +162,17 @@ impl Transition2dPass {
         for bg in self.in_flight_bgs[self.frame_slot].drain(..) {
             let _ = gpu.destroy_bind_group(bg);
         }
+        for tex in self.in_flight_textures[self.frame_slot].drain(..) {
+            let _ = gpu.destroy_texture(tex);
+        }
         self.ubo_ring.begin_frame();
     }
 
-    /// Releases the lazy scene-snapshot scratch texture when transitions are inactive.
-    pub fn release_snapshot(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+    /// Releases the lazy scene-snapshot scratch texture when transitions are inactive
+    /// (retiring it safely across 3 in-flight frames so open encoders remain valid).
+    pub fn release_snapshot(&mut self, _gpu: &mut GpuDevice) -> Result<(), GpuError> {
         if let Some((tex, _)) = self.snapshot_tex.take() {
-            gpu.destroy_texture(tex)?;
+            self.in_flight_textures[self.frame_slot].push(tex);
         }
         Ok(())
     }
@@ -198,7 +204,7 @@ impl Transition2dPass {
             ..TextureDesc::default()
         })?;
         if let Some((old_tex, _)) = self.snapshot_tex.replace((tex, [w, h])) {
-            let _ = gpu.destroy_texture(old_tex);
+            self.in_flight_textures[self.frame_slot].push(old_tex);
         }
         Ok(tex)
     }
@@ -375,10 +381,17 @@ impl Transition2dPass {
 
     /// Releases all GPU resources owned by this [`Transition2dPass`].
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        self.release_snapshot(gpu)?;
+        if let Some((tex, _)) = self.snapshot_tex.take() {
+            gpu.destroy_texture(tex)?;
+        }
         for slot in &mut self.in_flight_bgs {
             for bg in slot.drain(..) {
                 let _ = gpu.destroy_bind_group(bg);
+            }
+        }
+        for slot in &mut self.in_flight_textures {
+            for tex in slot.drain(..) {
+                let _ = gpu.destroy_texture(tex);
             }
         }
         self.ubo_ring.destroy(gpu)?;

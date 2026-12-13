@@ -196,10 +196,18 @@ impl RenderFeatureRegistry {
         &self,
         caps: &GpuCapabilities,
     ) -> Result<CompiledFeaturePlan, FeaturePlanError> {
+        struct ReconcileFeatureEntry {
+            name: String,
+            optional: bool,
+            fallback_description: String,
+            pass_names: Vec<String>,
+            missing_req: Option<String>,
+        }
+
         let mut plan = PassPlan::new();
         let mut seen_targets: BTreeMap<String, DeclaredTarget> = BTreeMap::new();
         let mut feature_statuses = BTreeMap::new();
-        let mut reconcile_features: Vec<(String, bool, String, Vec<String>)> = Vec::new();
+        let mut reconcile_features: Vec<ReconcileFeatureEntry> = Vec::new();
 
         for entry in &self.features {
             let manifest = entry.feature.manifest();
@@ -235,7 +243,14 @@ impl RenderFeatureRegistry {
                 feature_statuses.insert(manifest.name, FeatureStatus::Disabled);
                 continue;
             }
-            if let Some(reason) = missing_feature_requirement(&manifest, caps) {
+            let has_any_fallback = manifest
+                .declared_passes
+                .iter()
+                .any(|p| p.fallback_pass.is_some());
+            let missing_req = missing_feature_requirement(&manifest, caps);
+            if let Some(reason) = missing_req.clone()
+                && !has_any_fallback
+            {
                 if manifest.optional {
                     for mut pass in manifest.declared_passes {
                         pass.optional = true;
@@ -262,6 +277,11 @@ impl RenderFeatureRegistry {
                 });
             }
 
+            let fallback_targets: std::collections::BTreeSet<String> = manifest
+                .declared_passes
+                .iter()
+                .filter_map(|p| p.fallback_pass.clone())
+                .collect();
             let pass_names: Vec<String> = manifest
                 .declared_passes
                 .iter()
@@ -270,18 +290,57 @@ impl RenderFeatureRegistry {
             let fallback_desc = manifest.fallback_description.clone();
             for mut pass in manifest.declared_passes {
                 pass.optional |= manifest.optional;
+                if !fallback_targets.contains(&pass.name) {
+                    pass.required_tier = pass.required_tier.max(manifest.required_tier);
+                    pass.requires_compute |= manifest.requires_compute;
+                    pass.requires_storage_buffers |= manifest.requires_storage_buffers;
+                    pass.requires_indirect_draw |= manifest.requires_indirect_draw;
+                    pass.requires_hdr |= manifest.requires_hdr;
+                }
                 plan.add_pass(pass);
             }
             feature_statuses.insert(manifest.name.clone(), FeatureStatus::Active);
-            reconcile_features.push((manifest.name, manifest.optional, fallback_desc, pass_names));
+            reconcile_features.push(ReconcileFeatureEntry {
+                name: manifest.name,
+                optional: manifest.optional,
+                fallback_description: fallback_desc,
+                pass_names,
+                missing_req,
+            });
         }
 
-        let resolved = plan.resolve(caps)?;
-        for (feat_name, is_optional, fallback_description, pass_names) in reconcile_features {
-            if pass_names.is_empty() && is_optional {
+        let resolved = match plan.resolve(caps) {
+            Ok(r) => r,
+            Err(PassValidationError::UnsupportedRequiredPass {
+                pass,
+                requirement: pass_reason,
+                active_tier,
+            }) => {
+                if let Some(entry) = reconcile_features
+                    .iter()
+                    .find(|e| !e.optional && e.pass_names.contains(&pass))
+                {
+                    return Err(FeaturePlanError::UnsupportedRequiredFeature {
+                        feature: entry.name.clone(),
+                        reason: entry.missing_req.clone().unwrap_or(pass_reason),
+                        active_tier,
+                    });
+                }
+                return Err(FeaturePlanError::InvalidPassPlan(
+                    PassValidationError::UnsupportedRequiredPass {
+                        pass,
+                        requirement: pass_reason,
+                        active_tier,
+                    },
+                ));
+            }
+            Err(e) => return Err(FeaturePlanError::InvalidPassPlan(e)),
+        };
+        for entry in reconcile_features {
+            if entry.pass_names.is_empty() && entry.optional {
                 continue;
             }
-            let any_active = pass_names.iter().any(|pn| {
+            let any_active = entry.pass_names.iter().any(|pn| {
                 matches!(
                     resolved.statuses.get(pn),
                     Some(
@@ -291,18 +350,19 @@ impl RenderFeatureRegistry {
                 )
             });
             if !any_active {
-                let first_skip_reason =
-                    pass_names
-                        .iter()
-                        .find_map(|pn| match resolved.statuses.get(pn) {
-                            Some(crate::pass_plan::ResolvedPassStatus::SkippedUnsupported {
-                                reason,
-                            }) => Some(reason.clone()),
-                            _ => None,
-                        });
-                if !is_optional {
+                let first_skip_reason = entry
+                    .pass_names
+                    .iter()
+                    .find_map(|pn| match resolved.statuses.get(pn) {
+                        Some(crate::pass_plan::ResolvedPassStatus::SkippedUnsupported {
+                            reason,
+                        }) => Some(reason.clone()),
+                        _ => None,
+                    })
+                    .or(entry.missing_req);
+                if !entry.optional {
                     return Err(FeaturePlanError::UnsupportedRequiredFeature {
-                        feature: feat_name,
+                        feature: entry.name,
                         reason: first_skip_reason
                             .unwrap_or_else(|| "required feature has no active passes".to_owned()),
                         active_tier: caps.tier,
@@ -311,11 +371,11 @@ impl RenderFeatureRegistry {
                 let reconciled = match first_skip_reason {
                     Some(reason) => FeatureStatus::SkippedUnsupported {
                         reason,
-                        fallback_description,
+                        fallback_description: entry.fallback_description,
                     },
                     None => FeatureStatus::Disabled,
                 };
-                feature_statuses.insert(feat_name, reconciled);
+                feature_statuses.insert(entry.name, reconciled);
             }
         }
         Ok(CompiledFeaturePlan {

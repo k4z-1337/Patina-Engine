@@ -711,8 +711,13 @@ impl GpuParticleBatch2d {
         };
 
         let mut particles = Vec::with_capacity(pool.particles.len());
-        for p in &pool.particles {
-            if !p.pos_px[0].is_finite() || !p.pos_px[1].is_finite() {
+        for (idx, p) in pool.particles.iter().enumerate() {
+            let exact = pool
+                .pos_exact_px
+                .get(idx)
+                .copied()
+                .unwrap_or([f64::from(p.pos_px[0]), f64::from(p.pos_px[1])]);
+            if !exact[0].is_finite() || !exact[1].is_finite() {
                 continue;
             }
             #[allow(clippy::cast_precision_loss)]
@@ -720,10 +725,7 @@ impl GpuParticleBatch2d {
             #[allow(clippy::cast_precision_loss)]
             let life = p.max_ticks.max(1) as f32;
             particles.push(GpuParticleInput2d {
-                origin_world: [
-                    f64::from(p.pos_px[0]) + off_x,
-                    f64::from(p.pos_px[1]) + off_y,
-                ],
+                origin_world: [exact[0] + off_x, exact[1] + off_y],
                 velocity_px_per_sec: [0.0, 0.0],
                 accel_px_per_sec2: [0.0, 0.0],
                 age_sec: age,

@@ -11,7 +11,7 @@
 //!   [`crate::DrawItem3d`] entries and [`crate::InstancedBatch3d`] instances while honoring
 //!   [`crate::Material3d::double_sided`] backface culling.
 
-use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::camera3d::{Camera3d, ProjectionMode3d};
@@ -466,9 +466,10 @@ impl Camera3d {
     }
 
     /// Projects an `f64` world-space point into top-left viewport pixel coordinates and WebGPU
-    /// `[0, 1]` NDC depth for `mode`: `Some([pixel_x, pixel_y, ndc_z])`, or `None` if behind the
-    /// active camera's near plane (`ndc_z < 0` for `Orthographic`/`Oblique2p5d`, `clip.w <= 0` for
-    /// `Perspective`).
+    /// `[0, 1]` NDC depth for `mode`: `Some([pixel_x, pixel_y, ndc_z])`, or `None` if clipped by
+    /// the active camera's `[near, far]` depth volume (`clip.w <= 0`, `ndc_z < 0`, or `ndc_z > 1`)
+    /// across [`ProjectionMode3d::Perspective`], [`ProjectionMode3d::Orthographic`], and
+    /// [`ProjectionMode3d::Oblique2p5d`].
     #[must_use]
     pub fn project_world_to_screen_with_projection(
         &self,
@@ -477,35 +478,47 @@ impl Camera3d {
         viewport_height: u32,
         mode: ProjectionMode3d,
     ) -> Option<[f32; 3]> {
-        if !world_pos.iter().all(|c| c.is_finite()) {
+        if !world_pos.iter().all(|c| c.is_finite())
+            || !self.position_world.iter().all(|c| c.is_finite())
+        {
             return None;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let w = (f64::from(viewport_width.max(1)) as f32).max(1.0);
-        #[allow(clippy::cast_possible_truncation)]
-        let h = (f64::from(viewport_height.max(1)) as f32).max(1.0);
-        let rel = self.relative_position(world_pos);
-        let clip: Vec4 =
-            self.view_proj_camera_relative_with_projection(w / h, mode) * rel.extend(1.0);
-        if clip.w <= 1e-6 || !clip.w.is_finite() {
+        let w_d = f64::from(viewport_width.max(1));
+        let h_d = f64::from(viewport_height.max(1));
+        let rel_d = glam::DVec4::new(
+            world_pos[0] - self.position_world[0],
+            world_pos[1] - self.position_world[1],
+            world_pos[2] - self.position_world[2],
+            1.0,
+        );
+        let clip = self.view_proj_camera_relative_f64(w_d / h_d, mode) * rel_d;
+        if !clip.w.is_finite() || clip.w <= 1.0e-9 {
             return None;
         }
         let inv_w = 1.0 / clip.w;
         let ndc_x = clip.x * inv_w;
         let ndc_y = clip.y * inv_w;
         let ndc_z = clip.z * inv_w;
-        if !ndc_z.is_finite() || !ndc_x.is_finite() || !ndc_y.is_finite() {
+        if !ndc_z.is_finite()
+            || !ndc_x.is_finite()
+            || !ndc_y.is_finite()
+            || ndc_z < -1.0e-6
+            || ndc_z > 1.0 + 1.0e-6
+        {
             return None;
         }
-        if !matches!(mode, ProjectionMode3d::Perspective) && ndc_z < -1e-5 {
+        let pixel_x_d = (ndc_x * 0.5 + 0.5) * w_d;
+        let pixel_y_d = (0.5 - ndc_y * 0.5) * h_d;
+        #[allow(clippy::cast_possible_truncation)]
+        let (pixel_x, pixel_y, ndc_z_f32) = (
+            pixel_x_d as f32,
+            pixel_y_d as f32,
+            ndc_z.clamp(0.0, 1.0) as f32,
+        );
+        if !pixel_x.is_finite() || !pixel_y.is_finite() || !ndc_z_f32.is_finite() {
             return None;
         }
-        let pixel_x = (ndc_x * 0.5 + 0.5) * w;
-        let pixel_y = (0.5 - ndc_y * 0.5) * h;
-        if !pixel_x.is_finite() || !pixel_y.is_finite() {
-            return None;
-        }
-        Some([pixel_x, pixel_y, ndc_z])
+        Some([pixel_x, pixel_y, ndc_z_f32])
     }
 }
 

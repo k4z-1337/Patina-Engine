@@ -7059,3 +7059,807 @@ fn repro_s46_bug10_srgb_present_entry_points_external_target_ldr_parity_and_sele
     gpu.destroy_texture(srgb_tex).unwrap();
     renderer.destroy(&mut gpu).unwrap();
 }
+
+#[test]
+fn repro_s47_bug7_oblique2p5d_csm_shadows_outline_fog_planar_transparent_sort_and_billboard_basis()
+{
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        AlphaMode3d, DirectionalLight3d, DrawItem3d, Material3d, PixelsPerMeter3d,
+        ProjectionMode3d, Renderer3d, Renderer3dConfig, Scene3d, generate_box,
+        generate_ground_plane,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 96,
+            height: 96,
+            msaa_samples: 1,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let floor_h = r
+        .upload_mesh(&mut gpu, "s47_b7_floor", &generate_ground_plane(20.0, 20.0))
+        .unwrap();
+    let box_h = r
+        .upload_mesh(&mut gpu, "s47_b7_box", &generate_box([2.0, 3.0, 2.0]))
+        .unwrap();
+
+    // 1. `PixelsPerMeter3d::oblique_camera_from_2d_view` at 720p (`zoom = 2.0` -> `vh_m = 11.25 m`,
+    //    `eye_offset_m = 22.5 m` -> `-view_pos.z = 31.82 m` > `DirectionalLight3d::default().csm_max_distance = 26 m`)
+    //    MUST still render directional CSM shadows around the visible `[0, 0, 0]` ground plane!
+    let ppm = PixelsPerMeter3d::default();
+    let (cam_wide, proj_wide) = ppm.oblique_camera_from_2d_view([0.0, 0.0], 0.0, 720, 2.0);
+    let mk_shadow_scene = |casts_shadow: bool| Scene3d {
+        camera: cam_wide,
+        projection: proj_wide,
+        sun: DirectionalLight3d {
+            direction_to_light: [0.65, 0.75, 0.1], // sun in +X/+Y sky -> casts shadow toward `-X`
+            color: [1.0, 1.0, 1.0],
+            intensity: 4.0,
+            ..DirectionalLight3d::default()
+        },
+        sky_zenith: [0.05, 0.05, 0.05],
+        sky_horizon: [0.05, 0.05, 0.05],
+        ground_ambient: [0.05, 0.05, 0.05],
+        items: vec![
+            DrawItem3d {
+                mesh: floor_h,
+                position_world: [0.0, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([0.9, 0.9, 0.9], 0.0, 0.9),
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            DrawItem3d {
+                mesh: box_h,
+                position_world: [1.5, 1.5, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([0.4, 0.4, 0.4], 0.0, 0.8),
+                casts_shadow,
+                skin_joint_base: None,
+            },
+        ],
+        ..Scene3d::default()
+    };
+    r.render_frame(&mut gpu, &mk_shadow_scene(false), None)
+        .unwrap();
+    let px_unshadowed = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+    r.render_frame(&mut gpu, &mk_shadow_scene(true), None)
+        .unwrap();
+    let px_shadowed = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+    let darkened_texels = px_unshadowed
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(px_shadowed.as_chunks::<4>().0.iter())
+        .filter(|(u, s)| i32::from(u[0]) - i32::from(s[0]) > 25)
+        .count();
+    assert!(
+        darkened_texels >= 30,
+        "Oblique2p5d CSM directional shadows vanished under oblique_camera_from_2d_view (darkened_texels={darkened_texels})!"
+    );
+
+    // 2. Planar vs radial transparent back-to-front sort in `Orthographic`:
+    //    Camera at `(0, 0, 10)` looking `-Z` (`ray_dir = (0, 0, -1)`).
+    //    - Near Blue translucent card at `(6.0, 0.0, 9.0)` -> planar depth `1.0` (NEARER screen),
+    //      radial `dist^2 = 6^2 + (-1)^2 = 37` (LARGER radial dist from `(0,0,10)`!).
+    //    - Far Red translucent card at `(1.0, 0.0, 5.0)` -> planar depth `5.0` (FARTHER from screen),
+    //      radial `dist^2 = 1^2 + (-5)^2 = 26` (SMALLER radial dist from `(0,0,10)`!).
+    //    Overlap column `x_world = 3.5` (`[1..6]` overlap when half-width is `4.0` -> `generate_box([8.0, 8.0, 0.1])`):
+    //    Near Blue (`z = 9.0`, `opacity = 0.9`) MUST draw AFTER Far Red (`z = 5.0`, `opacity = 0.9`), so Blue dominates!
+    let card_h = r
+        .upload_mesh(&mut gpu, "s47_b7_card", &generate_box([8.0, 8.0, 0.1]))
+        .unwrap();
+    let mut red_mat = Material3d::unlit([1.0, 0.0, 0.0]);
+    red_mat.alpha_mode = AlphaMode3d::Blend;
+    red_mat.opacity = 0.9;
+    let mut blue_mat = Material3d::unlit([0.0, 0.0, 1.0]);
+    blue_mat.alpha_mode = AlphaMode3d::Blend;
+    blue_mat.opacity = 0.9;
+    let mut ortho_scene = Scene3d {
+        projection: ProjectionMode3d::Orthographic {
+            vertical_size: 16.0,
+        },
+        sky_zenith: [0.0, 0.0, 0.0],
+        sky_horizon: [0.0, 0.0, 0.0],
+        ground_ambient: [0.0, 0.0, 0.0],
+        items: vec![
+            DrawItem3d {
+                mesh: card_h,
+                position_world: [6.0, 0.0, 9.0], // NEAR (`z=9`), radial^2 = 37
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: blue_mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            DrawItem3d {
+                mesh: card_h,
+                position_world: [1.0, 0.0, 5.0], // FAR (`z=5`), radial^2 = 26
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: red_mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+        ],
+        ..Scene3d::default()
+    };
+    ortho_scene.camera.position_world = [0.0, 0.0, 10.0];
+    ortho_scene.camera.target_world = [0.0, 0.0, 0.0];
+    r.render_frame(&mut gpu, &ortho_scene, None).unwrap();
+    let ortho_px = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+    // World x = +3.5 in width=96 (`vertical_size = 16`, aspect 1 -> `[-8, +8]`) is pixel `x = round((3.5 + 8)/16 * 96) = 69`, `y = 48`
+    let overlap_i = (48 * 96 + 69) * 4;
+    assert!(
+        ortho_px[overlap_i + 2] > ortho_px[overlap_i] + 80,
+        "Orthographic radial transparent sort drew Far Red (z=5) over Near Blue (z=9): px={:?}",
+        &ortho_px[overlap_i..overlap_i + 4]
+    );
+
+    r.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s47_bug8_shared_depth_spot_point_cutout_instanced_shadows_mesh_bounds_and_stale_cache() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use engine_gpu::{
+        ClearColor, GpuDevice, GpuError, NegotiationPolicy, TextureDesc, TextureFormat,
+        TextureUsage,
+    };
+    use engine_gpu_3d::{
+        AlphaMode3d, DirectionalLight3d, DrawItem3d, InstancedBatch3d, Material3d, MeshHandle3d,
+        MeshInstance3d, PixelsPerMeter3d, Renderer3d, Renderer3dConfig, Scene3d,
+        SharedDepthPhase3d, SharedDepthTarget3d, SpotLight3d, generate_box, generate_ground_plane,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            msaa_samples: 1,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let color_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s47_b8_color".to_owned(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let depth_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s47_b8_depth".to_owned(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Depth24PlusStencil8,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let target = SharedDepthTarget3d {
+        color: color_tex,
+        lamp_share: None,
+        depth_stencil: depth_tex,
+        target_size_px: [64, 64],
+        viewport_rect_px: None,
+        scissor_rect_px: None,
+        clear_color: Some(ClearColor::BLACK),
+        clear_depth: Some(1.0),
+    };
+
+    // 1. Out-of-bounds `MeshHandle3d(999)` in `encode_oblique_shared_depth` MUST return structured
+    //    `Err(GpuError::InvalidDescriptor)` instead of panicking with slice index out of bounds!
+    let bogus_mesh: MeshHandle3d = serde_json::from_str("999").unwrap();
+    let (cam, proj) =
+        PixelsPerMeter3d::default().oblique_camera_from_2d_view([0.0, 0.0], 0.0, 64, 1.0);
+    let bad_scene = Scene3d {
+        projection: proj,
+        camera: cam,
+        items: vec![DrawItem3d {
+            mesh: bogus_mesh,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.8),
+            casts_shadow: true,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    let bad_res = catch_unwind(AssertUnwindSafe(|| {
+        let mut enc = gpu.create_encoder("s47_b8_bad_mesh");
+        r.encode_oblique_shared_depth(
+            &mut gpu,
+            &mut enc,
+            &bad_scene,
+            target,
+            SharedDepthPhase3d::All,
+        )
+    }));
+    assert!(
+        matches!(
+            bad_res,
+            Ok(Err(GpuError::InvalidDescriptor {
+                field: "DrawItem3d.mesh",
+                ..
+            }))
+        ),
+        "encode_oblique_shared_depth panicked or failed wrong on invalid MeshHandle3d: {bad_res:?}"
+    );
+    let bad_batch_scene = Scene3d {
+        projection: proj,
+        camera: cam,
+        instanced_batches: vec![InstancedBatch3d {
+            mesh: bogus_mesh,
+            material: Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.8),
+            casts_shadow: true,
+            instances: vec![MeshInstance3d {
+                position_world: [0.0, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                tint: [1.0, 1.0, 1.0],
+            }],
+        }],
+        ..Scene3d::default()
+    };
+    let bad_batch_res = catch_unwind(AssertUnwindSafe(|| {
+        let mut enc = gpu.create_encoder("s47_b8_bad_batch_mesh");
+        r.encode_oblique_shared_depth(
+            &mut gpu,
+            &mut enc,
+            &bad_batch_scene,
+            target,
+            SharedDepthPhase3d::All,
+        )
+    }));
+    assert!(
+        matches!(
+            bad_batch_res,
+            Ok(Err(GpuError::InvalidDescriptor {
+                field: "InstancedBatch3d.mesh",
+                ..
+            }))
+        ),
+        "encode_oblique_shared_depth panicked or failed wrong on invalid InstancedBatch3d.mesh: {bad_batch_res:?}"
+    );
+
+    // 2. `InstancedBatch3d` must cast `SpotLight3d` shadows in `encode_oblique_shared_depth`!
+    let floor_h = r
+        .upload_mesh(&mut gpu, "s47_b8_floor", &generate_ground_plane(10.0, 10.0))
+        .unwrap();
+    let box_h = r
+        .upload_mesh(&mut gpu, "s47_b8_box", &generate_box([1.8, 1.8, 1.8]))
+        .unwrap();
+    let mk_spot_scene = |with_occluder_batch: bool| {
+        let mut sc = Scene3d {
+            camera: cam,
+            projection: proj,
+            sun: DirectionalLight3d {
+                intensity: 0.0,
+                ..DirectionalLight3d::default()
+            },
+            sky_zenith: [0.0, 0.0, 0.0],
+            sky_horizon: [0.0, 0.0, 0.0],
+            ground_ambient: [0.0, 0.0, 0.0],
+            spot_lights: vec![SpotLight3d {
+                position_world: [3.0, 4.0, 0.0],
+                direction: [-0.6, -0.8, 0.0],
+                range: 14.0,
+                color: [1.0, 1.0, 1.0],
+                intensity: 35.0,
+                inner_angle_rad: 0.5,
+                outer_angle_rad: 0.9,
+                casts_shadow: true,
+                shadow_bias: 0.002,
+            }],
+            items: vec![DrawItem3d {
+                mesh: floor_h,
+                position_world: [0.0, 0.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.9),
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        };
+        if with_occluder_batch {
+            sc.instanced_batches.push(InstancedBatch3d {
+                mesh: box_h,
+                material: Material3d::pbr([0.2, 0.2, 0.2], 0.0, 0.9),
+                casts_shadow: true,
+                instances: vec![MeshInstance3d {
+                    position_world: [1.5, 2.0, 0.0],
+                    rotation_y_radians: 0.0,
+                    scale: [0.8, 0.8, 0.8],
+                    tint: [1.0, 1.0, 1.0],
+                }],
+            });
+        }
+        sc
+    };
+    let mut e0 = gpu.create_encoder("s47_b8_no_occ");
+    r.encode_oblique_shared_depth(
+        &mut gpu,
+        &mut e0,
+        &mk_spot_scene(false),
+        target,
+        SharedDepthPhase3d::All,
+    )
+    .unwrap();
+    gpu.submit(e0);
+    let px_lit = gpu.readback_rgba8(color_tex).unwrap();
+
+    let mut e1 = gpu.create_encoder("s47_b8_with_occ");
+    r.encode_oblique_shared_depth(
+        &mut gpu,
+        &mut e1,
+        &mk_spot_scene(true),
+        target,
+        SharedDepthPhase3d::All,
+    )
+    .unwrap();
+    gpu.submit(e1);
+    let px_occ = gpu.readback_rgba8(color_tex).unwrap();
+    let mid = (32 * 64 + 32) * 4;
+    assert!(
+        px_lit[mid] > px_occ[mid].saturating_add(40),
+        "InstancedBatch3d failed to cast SpotLight3d shadow in encode_oblique_shared_depth: lit={} occ={}",
+        px_lit[mid],
+        px_occ[mid]
+    );
+
+    // 3. Stale `shared_depth_cached` guard: encoding `OpaqueAndMask` on Scene A (which has a red
+    //    transparent item at index 0), then calling `render_frame` on an unrelated empty scene for
+    //    3 frames, and then calling `Transparent` on Scene C (which has a GREEN transparent item at
+    //    index 0!) MUST render Scene C's GREEN item, NOT stale Scene A!
+    let mut red_tr = Material3d::unlit([1.0, 0.0, 0.0]);
+    red_tr.alpha_mode = AlphaMode3d::Blend;
+    red_tr.opacity = 1.0;
+    let mut green_tr = Material3d::unlit([0.0, 1.0, 0.0]);
+    green_tr.alpha_mode = AlphaMode3d::Blend;
+    green_tr.opacity = 1.0;
+    let mut scene_a = Scene3d {
+        camera: cam,
+        projection: proj,
+        items: vec![DrawItem3d {
+            mesh: box_h,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [2.0, 2.0, 2.0],
+            material: red_tr,
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    let mut ea = gpu.create_encoder("s47_b8_op_a");
+    r.encode_oblique_shared_depth(
+        &mut gpu,
+        &mut ea,
+        &scene_a,
+        target,
+        SharedDepthPhase3d::OpaqueAndMask,
+    )
+    .unwrap();
+    gpu.submit(ea);
+
+    // Interleave regular `render_frame` calls (overwriting `object_table_buf` and cycling `instance_ring`!)
+    let dummy_scene = Scene3d::default();
+    for _ in 0..3 {
+        r.render_frame(&mut gpu, &dummy_scene, None).unwrap();
+    }
+
+    // Now encode `Transparent` for `scene_c` (green transparent box at center)
+    scene_a.items[0].material = green_tr;
+    let mut ec = gpu.create_encoder("s47_b8_tr_c");
+    r.encode_oblique_shared_depth(
+        &mut gpu,
+        &mut ec,
+        &scene_a,
+        SharedDepthTarget3d {
+            clear_color: Some(ClearColor::BLACK),
+            clear_depth: Some(1.0),
+            ..target
+        },
+        SharedDepthPhase3d::Transparent,
+    )
+    .unwrap();
+    gpu.submit(ec);
+    let px_c = gpu.readback_rgba8(color_tex).unwrap();
+    assert!(
+        px_c[mid + 1] > 180 && px_c[mid] < 40,
+        "stale shared_depth_cached corrupted cross-frame SharedDepthPhase3d::Transparent: center={:?}",
+        &px_c[mid..mid + 4]
+    );
+
+    gpu.destroy_texture(color_tex).unwrap();
+    gpu.destroy_texture(depth_tex).unwrap();
+    r.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s47_bug9_debris3d_spot_point_shadows_decal_ssao_ssr_hiz_prepasses_and_cel_outlines() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        DebrisBatchPool3d, DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d,
+        DebrisMaterialEntry3d, Decal3d, DecalBatch3d, DecalShape3d, DirectionalLight3d, DrawItem3d,
+        Material3d, PieceKey, Renderer3d, Renderer3dConfig, Scene3d, SpotLight3d, generate_box,
+        generate_ground_plane,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 80,
+            height: 80,
+            msaa_samples: 1,
+            enable_ssao: true,
+            enable_ssr: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let floor_h = r
+        .upload_mesh(&mut gpu, "s47_b9_floor", &generate_ground_plane(12.0, 12.0))
+        .unwrap();
+    let chunk_h = r
+        .upload_mesh(&mut gpu, "s47_b9_chunk", &generate_box([1.6, 1.6, 1.6]))
+        .unwrap();
+
+    // 1. `DebrisClass3d::StructuralPiece` must cast `SpotLight3d` shadows, receive projected
+    //    `Decal3d` scorch/solid overlays on its front face, and emit `CelOutline` draws when
+    //    `material.outline_width > 0`!
+    let mut cel_debris_mat = Material3d::cel([0.35, 0.35, 0.38], [0.5, 0.5, 0.55], 0.2);
+    cel_debris_mat.outline_width = 0.08;
+    let materials = [DebrisMaterialEntry3d {
+        lod0_mesh: chunk_h,
+        lod1_mesh: chunk_h,
+        material: cel_debris_mat,
+    }];
+    let budget = DebrisBudget3d::desktop_webgpu();
+    let mut pool = DebrisBatchPool3d::with_capacity(64);
+
+    // Camera at `(0, 2.5, 5.5)` looking at `(0, 0, 0)`.
+    // Spotlight at `(3.0, 4.0, 0.0)` pointing `(-0.6, -0.8, 0.0)` toward `(0, 0, 0)`.
+    // Structural chunk at `(1.5, 2.0, 0.0)` blocks the spotlight from reaching `(0, 0, 0)`!
+    let mut base_scene = Scene3d {
+        sun: DirectionalLight3d {
+            intensity: 0.0,
+            ..DirectionalLight3d::default()
+        },
+        sky_zenith: [0.0, 0.0, 0.0],
+        sky_horizon: [0.0, 0.0, 0.0],
+        ground_ambient: [0.0, 0.0, 0.0],
+        spot_lights: vec![SpotLight3d {
+            position_world: [3.0, 4.0, 0.0],
+            direction: [-0.6, -0.8, 0.0],
+            range: 16.0,
+            color: [1.0, 1.0, 1.0],
+            intensity: 45.0,
+            inner_angle_rad: 0.5,
+            outer_angle_rad: 0.9,
+            casts_shadow: true,
+            shadow_bias: 0.002,
+        }],
+        items: vec![DrawItem3d {
+            mesh: floor_h,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.9),
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    base_scene.camera.position_world = [0.0, 2.5, 5.5];
+    base_scene.camera.target_world = [0.0, 0.0, 0.0];
+
+    r.render_frame_with_debris(
+        &mut gpu,
+        &base_scene,
+        None,
+        &mut pool,
+        &materials,
+        &[],
+        &budget,
+    )
+    .unwrap();
+    let px_no_debris = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+
+    let shadow_chunk = DebrisChunkInput3d {
+        key: Some(PieceKey {
+            structure: 1,
+            piece: 1,
+        }),
+        class: DebrisClass3d::StructuralPiece,
+        material_slot: 0,
+        position_world: [1.5, 2.0, 0.0],
+        rotation_quat: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+        tint: [1.0, 1.0, 1.0],
+        bounding_radius_local: 1.4,
+    };
+    let (stats_with_debris, _) = r
+        .render_frame_with_debris(
+            &mut gpu,
+            &base_scene,
+            None,
+            &mut pool,
+            &materials,
+            &[shadow_chunk],
+            &budget,
+        )
+        .unwrap();
+    let px_with_debris = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+    let center = (40 * 80 + 40) * 4;
+    assert!(
+        px_no_debris[center] > px_with_debris[center].saturating_add(40),
+        "StructuralPiece debris failed to cast SpotLight3d shadow onto floor center: no_debris={} with_debris={}",
+        px_no_debris[center],
+        px_with_debris[center]
+    );
+    assert!(
+        stats_with_debris.outline_draws > 0,
+        "cel-outlined DebrisMaterialEntry3d emitted 0 cel_outline draws!"
+    );
+
+    // 2. Decal projection onto a front-facing `StructuralPiece` wall at `(0, 1.2, 2.0)` (`hz = 1.6`,
+    //    front face at `z = 3.6`; camera at `(0, 1.2, 6.0)` looking at `(0, 1.2, 0.0)` with NO background
+    //    floor — only the structural debris wall exists, so if `decal_prepass_3d` omits `debris_plan`,
+    //    the bright green `Decal3d` at `z = 3.6` projects onto NOTHING!):
+    let mut decal_scene = Scene3d {
+        sun: DirectionalLight3d {
+            direction_to_light: [0.0, 0.3, 0.95],
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.8,
+            ..DirectionalLight3d::default()
+        },
+        sky_zenith: [0.0, 0.0, 0.0],
+        sky_horizon: [0.0, 0.0, 0.0],
+        ground_ambient: [0.0, 0.0, 0.0],
+        decals: DecalBatch3d {
+            decals: vec![Decal3d::on_surface(
+                [0.0, 1.2, 3.6],
+                [0.0, 0.0, 1.0],
+                0.0,
+                [0.7, 0.7, 0.7],
+                DecalShape3d::SolidRect,
+                [0.0, 1.0, 0.0, 1.0],
+            )],
+        },
+        ..Scene3d::default()
+    };
+    decal_scene.camera.position_world = [0.0, 1.2, 6.0];
+    decal_scene.camera.target_world = [0.0, 1.2, 0.0];
+    let wall_chunk = DebrisChunkInput3d {
+        key: Some(PieceKey {
+            structure: 2,
+            piece: 1,
+        }),
+        class: DebrisClass3d::StructuralPiece,
+        material_slot: 0,
+        position_world: [0.0, 1.2, 2.0],
+        rotation_quat: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.5, 1.5, 1.0],
+        tint: [0.2, 0.2, 0.2],
+        bounding_radius_local: 1.4,
+    };
+    r.render_frame_with_debris(
+        &mut gpu,
+        &decal_scene,
+        None,
+        &mut pool,
+        &materials,
+        &[wall_chunk],
+        &budget,
+    )
+    .unwrap();
+    let decal_px = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+    assert!(
+        decal_px[center + 1] > decal_px[center].saturating_add(60),
+        "Decal3d failed to project onto StructuralPiece debris face (decal_prepass_3d omitted debris!): center={:?}",
+        &decal_px[center..center + 4]
+    );
+
+    r.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s47_bug10_skinned_root_motion_culling_perspective_near_plane_project_and_zero_normal_nan()
+{
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        Camera3d, DrawItem3d, Material3d, MeshData3d, ProjectionMode3d, Renderer3d,
+        Renderer3dConfig, Scene3d, SkinPalette3d, Vertex3d, generate_box,
+    };
+
+    // 1. `Camera3d::project_world_to_screen_with_projection`: a point at `z = 4.5` in front of an
+    //    eye at `z = 5.0` (`dist = 0.5 < near = 1.0`, so `ndc_z < 0.0`, clipped by the near plane!)
+    //    MUST return `None` in `ProjectionMode3d::Perspective`, and `z = -200.0` (`dist = 205 > far = 100`)
+    //    MUST also return `None`!
+    let cam_near = Camera3d {
+        position_world: [0.0, 0.0, 5.0],
+        target_world: [0.0, 0.0, 0.0],
+        near: 1.0,
+        far: 100.0,
+        ..Camera3d::default()
+    };
+    assert_eq!(
+        cam_near.project_world_to_screen_with_projection(
+            [0.0, 0.0, 4.5],
+            800,
+            600,
+            ProjectionMode3d::Perspective,
+        ),
+        None,
+        "point closer than `near` clip plane (ndc_z < 0) must return None in Perspective"
+    );
+    assert_eq!(
+        cam_near.project_world_to_screen_with_projection(
+            [0.0, 0.0, -200.0],
+            800,
+            600,
+            ProjectionMode3d::Perspective,
+        ),
+        None,
+        "point beyond `far` clip plane (ndc_z > 1) must return None in Perspective"
+    );
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            msaa_samples: 1,
+            enable_ssao: true,
+            enable_ssr: true,
+            enable_bloom: false,
+            enable_hiz_occlusion: true,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 2. Skinned character mesh with `DrawItem3d::position_world = [0, 0, 0]` and root-motion bone
+    //    translation `[+15.0, 0.0, 0.0]` in `SkinPalette3d`: when camera aims at `[15.0, 0.0, 0.0]`,
+    //    `[0, 0, 0]` is completely outside the camera frustum, so naive un-skinned bounding-sphere
+    //    culling falsely culls the character even though joint 0 placed it dead-center on screen!
+    let mut skinned_box = generate_box([1.4, 1.4, 1.4]);
+    for v in &mut skinned_box.vertices {
+        v.joints_packed = 0; // joint 0
+        v.weights = [255, 0, 0, 0];
+    }
+    let sk_h = r.upload_mesh(&mut gpu, "s47_b10_sk", &skinned_box).unwrap();
+    let mut pal = SkinPalette3d::default();
+    pal.joints[0] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [15.0, 0.0, 0.0, 1.0],
+    ];
+    let mut sk_scene = Scene3d {
+        sky_zenith: [0.0, 0.0, 0.0],
+        sky_horizon: [0.0, 0.0, 0.0],
+        ground_ambient: [0.0, 0.0, 0.0],
+        skin_palette: pal,
+        items: vec![DrawItem3d {
+            mesh: sk_h,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: Material3d::unlit([0.1, 0.95, 0.2]),
+            casts_shadow: false,
+            skin_joint_base: Some(0),
+        }],
+        ..Scene3d::default()
+    };
+    sk_scene.camera.position_world = [15.0, 0.0, 4.0];
+    sk_scene.camera.target_world = [15.0, 0.0, 0.0];
+    r.render_frame(&mut gpu, &sk_scene, None).unwrap();
+    let sk_px = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+    let mid = (32 * 64 + 32) * 4;
+    assert!(
+        sk_px[mid + 1] > 180,
+        "skinned mesh translated +15m via SkinPalette3d root motion was falsely frustum-culled! center={:?}",
+        &sk_px[mid..mid + 4]
+    );
+
+    // 3. Zero-length vertex normal `[0.0, 0.0, 0.0]` with `CelOutline` + `SSAO` + `SSR` enabled
+    //    must NOT produce `NaN` (`normalize(vec3(0.0))`) in vertex/prepass shaders!
+    let zero_n_mesh = MeshData3d {
+        vertices: vec![
+            Vertex3d {
+                position: [-1.0, -1.0, 0.0],
+                normal: [0.0, 0.0, 0.0],
+                uv: [0.0, 1.0],
+                tangent: [0.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+            Vertex3d {
+                position: [1.0, -1.0, 0.0],
+                normal: [0.0, 0.0, 0.0],
+                uv: [1.0, 1.0],
+                tangent: [0.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+            Vertex3d {
+                position: [0.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 0.0],
+                uv: [0.5, 0.0],
+                tangent: [0.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+        ],
+        indices: vec![0, 1, 2],
+    };
+    let zn_h = r
+        .upload_mesh(&mut gpu, "s47_b10_zero_n", &zero_n_mesh)
+        .unwrap();
+    let mut cel_m = Material3d::cel([0.9, 0.3, 0.2], [1.0, 1.0, 1.0], 0.25);
+    cel_m.outline_width = 0.06;
+    cel_m.double_sided = true;
+    let mut zn_scene = Scene3d {
+        sky_zenith: [0.0, 0.0, 0.0],
+        sky_horizon: [0.0, 0.0, 0.0],
+        ground_ambient: [0.0, 0.0, 0.0],
+        items: vec![DrawItem3d {
+            mesh: zn_h,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.5, 1.5, 1.5],
+            material: cel_m,
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    zn_scene.camera.position_world = [0.0, 0.0, 3.5];
+    zn_scene.camera.target_world = [0.0, 0.0, 0.0];
+    r.render_frame(&mut gpu, &zn_scene, None).unwrap();
+    let zn_px = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+    assert!(
+        zn_px[mid] > 80,
+        "zero-length normal poisoned WGSL vertex/lighting shader with NaN (rendered black): {:?}",
+        &zn_px[mid..mid + 4]
+    );
+
+    r.destroy(&mut gpu).unwrap();
+}

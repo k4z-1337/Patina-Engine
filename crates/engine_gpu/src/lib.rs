@@ -41,10 +41,14 @@ pub use capabilities::{
     PowerPreference, ResourceTableMode,
 };
 pub use capture::{
-    ALLOWED_CAPTURE_BUNDLE_FILENAMES, CaptureAnnotationSpec, CaptureBundleEntry, CaptureFrameTag,
-    CaptureRing, CaptureZipBundle, CapturedImageRgba8, CompletedCapture,
-    DEFAULT_CAPTURE_RING_SLOTS, ImageDiffReport, MAX_CAPTURE_BUNDLE_BYTES, MAX_CAPTURE_IMAGE_BYTES,
-    MAX_CAPTURE_IMAGE_DIM, PinMarkerKind, encode_capture_bundle_zip, sha256_hex,
+    ALLOWED_CAPTURE_BUNDLE_FILENAMES, CaptureAnnotationSpec, CaptureBundleEntry,
+    CaptureBundleError, CaptureFrameTag, CaptureRing, CaptureZipBundle, CapturedImageRgba8,
+    CompletedCapture, CompressedCaptureFrame, DEFAULT_CAPTURE_RING_SLOTS,
+    DEFAULT_ROLLING_HISTORY_MAX_BYTES, ImageDiffReport, MAX_CAPTURE_BUNDLE_BYTES,
+    MAX_CAPTURE_IMAGE_BYTES, MAX_CAPTURE_IMAGE_DIM, MAX_ROLLING_HISTORY_CAP_BYTES, PRV1_MAGIC,
+    PRV1_VERSION, PinMarkerKind, RollingCaptureHistory, RollingTapPacer, VerifiedArtifactRef,
+    build_allowlisted_debug_bundle_zip, decode_qoi_rgba8, encode_capture_bundle_zip,
+    encode_qoi_rgba8, sha256_bytes, sha256_hex,
 };
 #[cfg(feature = "raw-wgpu")]
 pub use device::RawWgpuRefs;

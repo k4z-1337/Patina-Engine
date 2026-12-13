@@ -4825,3 +4825,318 @@ fn repro_s46_bug2_shader_contract_rejects_webgl2_texture_gather_1d_fine_derivati
         );
     }
 }
+
+#[test]
+fn repro_s47_bug1_compute_workgroup_and_binding_limits_capture_ring_open_encoder_and_zero_retention_error_tex()
+ {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use engine_gpu::{
+        BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, CaptureFrameTag, CaptureRing,
+        ComputePipelineDesc, GpuDevice, NegotiationPolicy, ShaderDesc, ShaderStages, TextureDesc,
+        TextureFormat, TextureTable, TextureTableDesc, TextureUsage,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy {
+        max_retained_recovery_bytes: 0,
+        ..NegotiationPolicy::default()
+    }) else {
+        return;
+    };
+
+    // 1. `@binding(1000)` exceeds WebGPU `max_bindings_per_bind_group = 1000` (valid indices `0..999`):
+    //    must return structured `Err(GpuError)` instead of panicking inside `wgpu`!
+    let high_bgl = catch_unwind(AssertUnwindSafe(|| {
+        gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "s47_high_binding".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 1000,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })
+    }));
+    assert!(
+        matches!(high_bgl, Ok(Err(_))),
+        "binding >= max_bindings_per_bind_group must return structured Err(GpuError), got {high_bgl:?}"
+    );
+
+    // 2. `@compute @workgroup_size(1024, 1, 1)` and oversized `var<workgroup>` shared memory must
+    //    return structured `Err(GpuError)` instead of panicking inside `wgpu`!
+    if gpu.capabilities().has_compute {
+        let max_wg_x = gpu.capabilities().max_compute_invocations_per_workgroup;
+        let over_wg_x = max_wg_x.saturating_add(256).max(512);
+        let sh_over = gpu
+            .create_shader(&ShaderDesc {
+                label: "s47_over_wg".to_owned(),
+                wgsl: format!("@compute @workgroup_size({over_wg_x}, 1, 1) fn cs() {{}}"),
+            })
+            .unwrap();
+        let over_res = catch_unwind(AssertUnwindSafe(|| {
+            gpu.create_compute_pipeline(&ComputePipelineDesc {
+                label: "s47_over_wg_pipe".to_owned(),
+                shader: sh_over,
+                entry_point: "cs".to_owned(),
+                bind_group_layouts: Vec::new(),
+            })
+        }));
+        assert!(
+            matches!(over_res, Ok(Err(_))),
+            "compute workgroup_size exceeding adapter limits must return Err(GpuError), got {over_res:?}"
+        );
+        gpu.destroy_shader(sh_over).unwrap();
+
+        let sh_mem = gpu
+            .create_shader(&ShaderDesc {
+                label: "s47_over_shared_mem".to_owned(),
+                wgsl: "var<workgroup> big_tile: array<vec4<f32>, 8192>;
+                       @compute @workgroup_size(1) fn cs(@builtin(local_invocation_index) li: u32) {
+                           big_tile[li] = vec4<f32>(1.0);
+                       }"
+                .to_owned(),
+            })
+            .unwrap();
+        let mem_res = catch_unwind(AssertUnwindSafe(|| {
+            gpu.create_compute_pipeline(&ComputePipelineDesc {
+                label: "s47_over_shared_mem_pipe".to_owned(),
+                shader: sh_mem,
+                entry_point: "cs".to_owned(),
+                bind_group_layouts: Vec::new(),
+            })
+        }));
+        assert!(
+            matches!(mem_res, Ok(Err(_))),
+            "var<workgroup> exceeding max_compute_workgroup_storage_size must return Err(GpuError), got {mem_res:?}"
+        );
+        gpu.destroy_shader(sh_mem).unwrap();
+    }
+
+    // 3. `CaptureRing`: polling while `FrameEncoder` is still open or after dropping an unsubmitted
+    //    `FrameEncoder` must NOT panic or yield a phantom all-zero `CompletedCapture`!
+    let src_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s47_cap_src".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_DST | TextureUsage::COPY_SRC | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(src_tex, &[200, 100, 50, 255].repeat(16))
+        .unwrap();
+    let mut ring = CaptureRing::new(2);
+    let mut open_enc = gpu.create_encoder("s47_abandoned_enc");
+    assert!(
+        ring.enqueue_capture(
+            &mut gpu,
+            &mut open_enc,
+            src_tex,
+            0,
+            CaptureFrameTag {
+                frame_index: 1,
+                sim_tick: 1,
+                origin: [0, 0],
+                size: [4, 4],
+            },
+        )
+        .unwrap()
+    );
+    let while_open = catch_unwind(AssertUnwindSafe(|| ring.poll_ready(&gpu)));
+    assert!(
+        matches!(while_open, Ok(Ok(ref v)) if v.is_empty()),
+        "poll_ready while FrameEncoder is unsubmitted must return Ok(empty), got {while_open:?}"
+    );
+    drop(open_enc); // abandoned without submit!
+    let after_drop = ring.flush_ready_blocking(&gpu).unwrap();
+    assert!(
+        after_drop.is_empty(),
+        "abandoned unsubmitted FrameEncoder must not emit phantom zero capture, got {} frame(s)",
+        after_drop.len()
+    );
+
+    // 4. `TextureTable::error_texture` with `max_retained_recovery_bytes == 0` must re-upload
+    //    its static 2x2 magenta/black checkerboard across `recreate_device_blocking`!
+    let mut table = TextureTable::new(
+        &mut gpu,
+        &TextureTableDesc {
+            label: "s47_zero_ret_tbl".to_owned(),
+            max_slots: 4,
+            ..TextureTableDesc::default()
+        },
+    )
+    .unwrap();
+    gpu.simulate_device_loss();
+    gpu.recreate_device_blocking().unwrap();
+    table.begin_frame(&mut gpu).unwrap();
+    let err_tex = table.texture_or_error(engine_gpu::TextureSlotHandle::invalid());
+    let err_px = gpu.readback_rgba8(err_tex).unwrap();
+    assert_eq!(
+        &err_px[0..4],
+        &[255, 0, 255, 255],
+        "error_texture lost its magenta checkerboard after zero-retention device recovery: {err_px:?}"
+    );
+
+    table.destroy(&mut gpu).unwrap();
+    gpu.destroy_texture(src_tex).unwrap();
+}
+
+#[test]
+fn repro_s47_bug2_dual_tier_feature_manifest_fallback_and_pass_plan_inactive_outputs() {
+    use engine_gpu::{
+        BackendKind, DeclaredPass, DeclaredTarget, DeviceKind, FeatureManifest, FeatureStatus,
+        GpuCapabilities, GpuTier, PassKind, PassPlan, RenderFeature, RenderFeatureRegistry,
+        ResolvedPassStatus, ResourceTableMode, TextureFormat,
+    };
+
+    struct DualTierLightingFeature {
+        optional: bool,
+    }
+    impl RenderFeature for DualTierLightingFeature {
+        fn manifest(&self) -> FeatureManifest {
+            FeatureManifest {
+                name: "dual_tier_lighting".to_owned(),
+                version: 1,
+                required_tier: GpuTier::Tier1WebGpuCore,
+                requires_compute: true,
+                optional: self.optional,
+                fallback_description: "Tier0 fragment lighting fallback".to_owned(),
+                declared_targets: vec![DeclaredTarget {
+                    name: "lit_out".to_owned(),
+                    format: TextureFormat::Rgba8Unorm,
+                    external: false,
+                }],
+                declared_passes: vec![
+                    DeclaredPass {
+                        name: "lit_compute_primary".to_owned(),
+                        kind: PassKind::Compute,
+                        required_tier: GpuTier::Tier1WebGpuCore,
+                        requires_compute: true,
+                        outputs: vec!["lit_out".to_owned()],
+                        fallback_pass: Some("lit_frag_fallback".to_owned()),
+                        ..DeclaredPass::default()
+                    },
+                    DeclaredPass {
+                        name: "lit_frag_fallback".to_owned(),
+                        kind: PassKind::Render,
+                        required_tier: GpuTier::Tier0WebGl2Compat,
+                        outputs: vec!["lit_out".to_owned()],
+                        ..DeclaredPass::default()
+                    },
+                ],
+                ..FeatureManifest::default()
+            }
+        }
+    }
+
+    let tier0 = GpuCapabilities {
+        tier: GpuTier::Tier0WebGl2Compat,
+        backend: BackendKind::Gl,
+        device_kind: DeviceKind::IntegratedGpu,
+        adapter_name: "s47_tier0_test".to_owned(),
+        has_compute: false,
+        has_storage_buffers: false,
+        has_indirect_draw: false,
+        has_timestamps: false,
+        has_hdr_render_targets: false,
+        has_texture_binding_arrays: false,
+        has_subgroups: false,
+        resource_table_mode: ResourceTableMode::CompatBatched,
+        max_texture_dimension_2d: 2048,
+        max_texture_array_layers: 256,
+        max_bind_groups: 4,
+        max_sampled_textures_per_stage: 16,
+        max_storage_buffers_per_stage: 0,
+        max_binding_array_elements: 0,
+        max_uniform_buffer_binding_bytes: 16_384,
+        max_storage_buffer_binding_bytes: 0,
+        max_buffer_size_bytes: 256 * 1024 * 1024,
+        max_compute_workgroups_per_dim: 0,
+        max_compute_invocations_per_workgroup: 0,
+        max_msaa_samples_rgba8: 1,
+        max_msaa_samples_hdr: 1,
+        min_uniform_buffer_offset_alignment: 256,
+        min_storage_buffer_offset_alignment: 256,
+        fallback_reason: None,
+    };
+
+    // 1a. Required (`optional: false`) dual-tier feature WITH a valid `Tier0` `fallback_pass`
+    //     must succeed on `Tier0` by substituting `lit_frag_fallback`!
+    let mut reg_req = RenderFeatureRegistry::new();
+    let _ = reg_req.register(Box::new(DualTierLightingFeature { optional: false }));
+    let compiled_req = reg_req
+        .compile_plan(&tier0)
+        .expect("required dual-tier feature with Tier0 fallback_pass must compile on Tier0");
+    assert_eq!(
+        compiled_req.pass_plan.active_passes,
+        vec!["lit_frag_fallback".to_owned()]
+    );
+
+    // 1b. Optional (`optional: true`) dual-tier feature WITH a valid `Tier0` `fallback_pass`
+    //     must ALSO run `lit_frag_fallback` on `Tier0` instead of stamping `requires_compute` onto the fallback!
+    let mut reg_opt = RenderFeatureRegistry::new();
+    let _ = reg_opt.register(Box::new(DualTierLightingFeature { optional: true }));
+    let compiled_opt = reg_opt.compile_plan(&tier0).unwrap();
+    assert_eq!(
+        compiled_opt.pass_plan.active_passes,
+        vec!["lit_frag_fallback".to_owned()],
+        "optional dual-tier feature must execute its Tier0 fallback_pass instead of skipping completely"
+    );
+    assert_eq!(
+        compiled_opt.feature_statuses.get("dual_tier_lighting"),
+        Some(&FeatureStatus::Active)
+    );
+
+    // 2. `PassPlan::resolve`: when primary pass `P` (`outputs: ["aux_buf", "hdr"]`) falls back to `F`
+    //    (`outputs: ["hdr"]`), `P`'s unproduced output `"aux_buf"` must enter `inactive_outputs` so
+    //    downstream optional consumer `opt_debug` cascade-skips instead of failing `UninitializedRead`!
+    let mut plan = PassPlan::new();
+    plan.add_target(DeclaredTarget {
+        name: "aux_buf".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    });
+    plan.add_target(DeclaredTarget {
+        name: "hdr".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    });
+    plan.add_target(DeclaredTarget {
+        name: "dbg_out".to_owned(),
+        format: TextureFormat::Rgba8Unorm,
+        external: false,
+    });
+    plan.add_pass(DeclaredPass {
+        name: "primary_compute".to_owned(),
+        kind: PassKind::Compute,
+        required_tier: GpuTier::Tier1WebGpuCore,
+        requires_compute: true,
+        outputs: vec!["aux_buf".to_owned(), "hdr".to_owned()],
+        fallback_pass: Some("tier0_fallback".to_owned()),
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "tier0_fallback".to_owned(),
+        kind: PassKind::Render,
+        required_tier: GpuTier::Tier0WebGl2Compat,
+        outputs: vec!["hdr".to_owned()],
+        ..DeclaredPass::default()
+    });
+    plan.add_pass(DeclaredPass {
+        name: "opt_aux_consumer".to_owned(),
+        kind: PassKind::Render,
+        optional: true,
+        inputs: vec!["aux_buf".to_owned()],
+        outputs: vec!["dbg_out".to_owned()],
+        ..DeclaredPass::default()
+    });
+    let resolved = plan
+        .resolve(&tier0)
+        .expect("primary-only output omitted by fallback_pass must cascade-skip optional consumer");
+    assert_eq!(resolved.active_passes, vec!["tier0_fallback".to_owned()]);
+    assert!(matches!(
+        resolved.statuses.get("opt_aux_consumer"),
+        Some(ResolvedPassStatus::SkippedUnsupported { .. })
+    ));
+}

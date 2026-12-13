@@ -7495,3 +7495,558 @@ fn repro_s46_bug6_shadow2d_clears_stale_mask_when_casters_empty_and_preserves_co
     );
     r.destroy(&mut gpu).unwrap();
 }
+
+#[test]
+fn repro_s47_bug3_post_resolve_and_composite_multi_encode_ubo_bgra_swapchain_and_sub_density_zoom()
+{
+    use bytemuck::Zeroable;
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        CompositeUpscaler2d, FOG_FLAT_2D, PostResolve2dPass, PostResolveUniform2d,
+        PostViewUniform2d, ScalingMode2d, ViewportConfig2d, ViewportLayout2d,
+    };
+
+    // 1. Pure-math sub-density zoom step: `scale = 1, scene_density = 2, zoom_steps = 1` must step
+    //    `layout.scale` from `1` (`zoom_steps = 0`) to `2` (`1 * 2`), NOT jump straight to `4`!
+    let l_z0 = ViewportLayout2d::compute_clamped(
+        &ViewportConfig2d {
+            internal_size_px: [640, 360],
+            scene_density: 2,
+            zoom_steps: 0,
+            scaling_mode: ScalingMode2d::Expand,
+            ..ViewportConfig2d::default()
+        },
+        [640, 360],
+        4096,
+    );
+    let l_z1 = ViewportLayout2d::compute_clamped(
+        &ViewportConfig2d {
+            internal_size_px: [640, 360],
+            scene_density: 2,
+            zoom_steps: 1,
+            scaling_mode: ScalingMode2d::Expand,
+            ..ViewportConfig2d::default()
+        },
+        [640, 360],
+        4096,
+    );
+    assert_eq!(l_z0.scale, 1);
+    assert_eq!(
+        l_z1.scale, 2,
+        "sub-density zoom_steps=1 jumped from scale=1 straight to {} instead of 2!",
+        l_z1.scale
+    );
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+
+    // 2. `PostResolve2dPass`: encoding twice on ONE `FrameEncoder` (exactly as `LookPasses2d` does
+    //    when `RenderPhase2d::PostFog` runs!) must NOT overwrite Pass 1's fog/vignette/sRGB uniform
+    //    with Pass 2's identity/sRGB uniform, AND must support `Bgra8UnormSrgb` swapchain targets!
+    let mut post_resolve = PostResolve2dPass::new(&mut gpu).unwrap();
+    let mk_tex = |gpu: &mut GpuDevice, label: &str, fmt: TextureFormat| {
+        gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width: 8,
+            height: 8,
+            format: fmt,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_SRC
+                | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap()
+    };
+    let src_tex = mk_tex(&mut gpu, "s47_pr_src", TextureFormat::Rgba8Unorm);
+    gpu.write_texture_2d(src_tex, &[40, 40, 40, 255].repeat(64))
+        .unwrap();
+    let ping_tex = mk_tex(&mut gpu, "s47_pr_ping", TextureFormat::Rgba8Unorm);
+    let out_srgb = mk_tex(&mut gpu, "s47_pr_srgb", TextureFormat::Rgba8UnormSrgb);
+    let out_bgra = mk_tex(&mut gpu, "s47_pr_bgra", TextureFormat::Bgra8UnormSrgb);
+
+    let view = PostViewUniform2d {
+        surface_size: [8.0, 8.0],
+        px_per_logical: [1.0, 1.0],
+        dst_origin: [0, 0],
+        dst_size: [8, 8],
+        shift: [0, 0],
+        texel_upscale: 1,
+        zoom: 1.0,
+        scene_origin: [0.0, 0.0],
+        sub_texel_frac: [0.0, 0.0],
+        scene_size: [8.0, 8.0],
+        _pad: [0.0, 0.0],
+        globals: [0.0, 0.0, 0.0, 0.0],
+    };
+    let foggy_resolve = PostResolveUniform2d {
+        flags: [0, 0, FOG_FLAT_2D, 0], // linear Rgba8Unorm intermediate (`srgb_encode = 0`), flat fog active!
+        fog_color_opacity: [0.9, 0.2, 0.1, 1.0], // 100% dense warm fog -> R >> 40!
+        ..PostResolveUniform2d::zeroed()
+    };
+    let identity_srgb_resolve = PostResolveUniform2d {
+        flags: [1, 0, 0, 0], // sRGB output (`srgb_encode = 1`), zero fog!
+        ..PostResolveUniform2d::zeroed()
+    };
+    let mut enc = gpu.create_encoder("s47_pr_two_pass");
+    post_resolve
+        .encode(
+            &mut gpu,
+            &mut enc,
+            src_tex,
+            ping_tex,
+            TextureFormat::Rgba8Unorm,
+            &view,
+            &foggy_resolve,
+            None,
+            None,
+        )
+        .unwrap();
+    post_resolve
+        .encode(
+            &mut gpu,
+            &mut enc,
+            ping_tex,
+            out_srgb,
+            TextureFormat::Rgba8UnormSrgb,
+            &view,
+            &identity_srgb_resolve,
+            None,
+            None,
+        )
+        .unwrap();
+    // Also verify `Bgra8UnormSrgb` swapchain target is accepted cleanly!
+    post_resolve
+        .encode(
+            &mut gpu,
+            &mut enc,
+            ping_tex,
+            out_bgra,
+            TextureFormat::Bgra8UnormSrgb,
+            &view,
+            &identity_srgb_resolve,
+            None,
+            None,
+        )
+        .expect("PostResolve2dPass must support Bgra8UnormSrgb swapchain targets");
+    gpu.submit(enc);
+
+    let ping_px = gpu.readback_rgba8(ping_tex).unwrap();
+    assert!(
+        ping_px[0] > 180,
+        "Pass 1 fog was wiped out by Pass 2 UBO overwrite on same FrameEncoder! got R={}",
+        ping_px[0]
+    );
+
+    // 3. `CompositeUpscaler2d`: encoding two viewports with different `dst_origin_px`
+    //    onto two targets in ONE `FrameEncoder` must NOT clobber Viewport A's `CompositeUniform2d`!
+    let mut comp = CompositeUpscaler2d::new(&mut gpu).unwrap();
+    let margin_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s47_comp_margin".to_owned(),
+            width: 6,
+            height: 6,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    // 6x6 margin around 4x4 scene: left half red, right half blue
+    let mut m_rgba = vec![0u8; 6 * 6 * 4];
+    for y in 0..6usize {
+        for x in 0..6usize {
+            let o = (y * 6 + x) * 4;
+            m_rgba[o..o + 4].copy_from_slice(if x < 3 {
+                &[240, 20, 20, 255]
+            } else {
+                &[20, 40, 240, 255]
+            });
+        }
+    }
+    gpu.write_texture_2d(margin_tex, &m_rgba).unwrap();
+    let dst_a = mk_tex(&mut gpu, "s47_comp_a", TextureFormat::Rgba8Unorm);
+    let dst_b = mk_tex(&mut gpu, "s47_comp_b", TextureFormat::Rgba8Unorm);
+    let mut layout_a = ViewportLayout2d::compute(
+        &ViewportConfig2d {
+            internal_size_px: [4, 4],
+            scaling_mode: ScalingMode2d::Letterbox {
+                bar_rgba8: [0, 0, 0, 255],
+            },
+            ..ViewportConfig2d::default()
+        },
+        [8, 8],
+    );
+    let mut layout_b = layout_a;
+    // Shift layout_b's dst_origin_px by +4 px so x=5 samples wildly different texel if UBO is overwritten!
+    layout_b.dst_origin_px = [4, 0];
+    layout_a.dst_origin_px = [0, 0];
+    let mut c_enc = gpu.create_encoder("s47_comp_multi");
+    comp.encode_to_texture(
+        &mut gpu,
+        &mut c_enc,
+        margin_tex,
+        dst_a,
+        TextureFormat::Rgba8Unorm,
+        &layout_a,
+        [0.0, 0.0],
+    )
+    .unwrap();
+    comp.encode_to_texture(
+        &mut gpu,
+        &mut c_enc,
+        margin_tex,
+        dst_b,
+        TextureFormat::Rgba8Unorm,
+        &layout_b,
+        [0.0, 0.0],
+    )
+    .unwrap();
+    gpu.submit(c_enc);
+    let px_a = gpu.readback_rgba8(dst_a).unwrap();
+    // At pixel (5, 4) in dst_a (`layout_a.dst_origin_px = [0,0]`), `x=5 >= 4` is the BLUE right half!
+    // If `layout_b` (`dst_origin_px = [4,0]`) overwrote `self.ubo`, `(5 - 4)/2 = 0.5` samples the RED left half!
+    let idx_right = (4 * 8 + 5) * 4;
+    assert!(
+        px_a[idx_right + 2] > 200 && px_a[idx_right] < 60,
+        "CompositeUpscaler2d Pass 1 UBO was overwritten by Pass 2: pixel(5,4)={:?}",
+        &px_a[idx_right..idx_right + 4]
+    );
+
+    comp.destroy(&mut gpu).unwrap();
+    post_resolve.destroy(&mut gpu).unwrap();
+    for t in [
+        src_tex, ping_tex, out_srgb, out_bgra, margin_tex, dst_a, dst_b,
+    ] {
+        gpu.destroy_texture(t).unwrap();
+    }
+}
+
+#[test]
+fn repro_s47_bug4_transition_grade_and_material_in_flight_retirement_and_grade_multi_encode_ubo() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        Grade2dPass, GradeFrame2d, GradeLut2d, PostMaterialView2d, ScreenTransition2d,
+        Transition2dPass, TransitionDirection2d, TransitionKind2d, TransitionRequest2d,
+    };
+
+    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        return;
+    };
+    let mk_scene = |gpu: &mut GpuDevice, label: &str, w: u32, h: u32, rgba: [u8; 4]| {
+        let t = gpu
+            .create_texture(&TextureDesc {
+                label: label.to_owned(),
+                width: w,
+                height: h,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::COPY_SRC
+                    | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        gpu.write_texture_2d(t, &rgba.repeat((w * h) as usize))
+            .unwrap();
+        t
+    };
+
+    // 1. `Transition2dPass`: encoding two viewports of DIFFERENT sizes (`16x16` then `32x32`) on ONE
+    //    `FrameEncoder` must NOT destroy the `16x16` snapshot texture while Pass 1's render pass on
+    //    the open `FrameEncoder` still samples it!
+    let mut tr_pass = Transition2dPass::new(&mut gpu).unwrap();
+    let tr_small = mk_scene(&mut gpu, "s47_tr_16", 16, 16, [200, 180, 160, 255]);
+    let tr_large = mk_scene(&mut gpu, "s47_tr_32", 32, 32, [160, 180, 200, 255]);
+    let mut tr_wipe = ScreenTransition2d::new_ms(
+        1,
+        TransitionKind2d::Wipe,
+        [0.0, 0.0, 0.0, 1.0],
+        TransitionDirection2d::Cover,
+        1000,
+    );
+    tr_wipe.advance_ns(500_000_000);
+    let req = TransitionRequest2d::BuiltIn {
+        transition: tr_wipe,
+        now_ns: 0,
+        flash_enabled: false,
+    };
+    let mut enc = gpu.create_encoder("s47_tr_resize_mid_enc");
+    tr_pass.begin_frame(&mut gpu);
+    tr_pass
+        .encode(
+            &mut gpu,
+            &mut enc,
+            tr_small,
+            [16, 16],
+            None,
+            false,
+            &req,
+            None,
+            PostMaterialView2d::default(),
+        )
+        .unwrap();
+    tr_pass
+        .encode(
+            &mut gpu,
+            &mut enc,
+            tr_large,
+            [32, 32],
+            None,
+            false,
+            &req,
+            None,
+            PostMaterialView2d::default(),
+        )
+        .unwrap();
+    gpu.try_submit(enc).expect(
+        "Transition2dPass must retire resized snapshot texture instead of destroying mid-encoder",
+    );
+
+    // 2. `Grade2dPass`: encoding two viewports on ONE `FrameEncoder` (first `16x16` with `strength = 1.0`,
+    //    second `32x32` with `strength = 0.05`) must neither destroy the `16x16` scratch mid-encoder
+    //    NOR overwrite Viewport 1's `strength = 1.0` UBO with Viewport 2's `strength = 0.05`!
+    let mut grade = Grade2dPass::new(&mut gpu).unwrap();
+    let mut inv_lut = GradeLut2d::identity(8).unwrap();
+    // Replace LUT bytes with solid bright green `[0, 255, 0, 255]` so `strength = 1.0` -> `[0, 255, 0]`,
+    // whereas `strength = 0.05` leaves `[200, 0, 0]` almost pure red!
+    for px in inv_lut.rgba8.as_chunks_mut::<4>().0 {
+        *px = [0, 255, 0, 255];
+    }
+    let (lut_tex, lut_size) = grade
+        .upload_lut_texture(&mut gpu, "s47_green_lut", &inv_lut)
+        .unwrap();
+    let g_small = mk_scene(&mut gpu, "s47_gr_16", 16, 16, [200, 0, 0, 255]);
+    let g_large = mk_scene(&mut gpu, "s47_gr_32", 32, 32, [200, 0, 0, 255]);
+    let mut g_enc = gpu.create_encoder("s47_gr_multi");
+    grade.begin_frame(&mut gpu);
+    grade
+        .encode(
+            &mut gpu,
+            &mut g_enc,
+            &GradeFrame2d {
+                scene_target: g_small,
+                scene_size_texels: [16, 16],
+                lut_a_texture: lut_tex,
+                lut_a_size: lut_size,
+                lut_b: None,
+                blend: 0.0,
+                strength: 1.0,
+                bypass: 0.0,
+                lamp_share_texture: None,
+            },
+        )
+        .unwrap();
+    grade
+        .encode(
+            &mut gpu,
+            &mut g_enc,
+            &GradeFrame2d {
+                scene_target: g_large,
+                scene_size_texels: [32, 32],
+                lut_a_texture: lut_tex,
+                lut_a_size: lut_size,
+                lut_b: None,
+                blend: 0.0,
+                strength: 0.05,
+                bypass: 0.0,
+                lamp_share_texture: None,
+            },
+        )
+        .unwrap();
+    gpu.try_submit(g_enc)
+        .expect("Grade2dPass must retire resized scratch instead of destroying mid-encoder");
+    let small_px = gpu.readback_rgba8(g_small).unwrap();
+    assert!(
+        small_px[1] > 230 && small_px[0] < 25,
+        "Grade2dPass Pass 1 (strength=1.0 -> green) was overwritten by Pass 2 (strength=0.05): {:?}",
+        &small_px[0..4]
+    );
+
+    gpu.destroy_texture(lut_tex).unwrap();
+    for t in [tr_small, tr_large, g_small, g_large] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    grade.destroy(&mut gpu).unwrap();
+    tr_pass.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+fn repro_s47_bug5_gable_negative_eave_reject_capsule_flat_sole_exit_normal_and_shade_nan_guard() {
+    use engine_gpu_2d::{
+        DirectionalRigLight2d, GableAxis2d, LightProxy2d, LightingSettings2d, PaintedLightingRig2d,
+        PartShape2d, ProxyPart2d, ReferenceRig2d, ShadeIn2d, SkyRig2d, UP_NORMAL_2D,
+        part_interval_2d, shade_painted_art_2d,
+    };
+
+    // 1. `PartShape2d::Gable` with negative `eave` (`-8.0 <= -2.0`) forms an empty volume against
+    //    the `H >= 0` floor plane and MUST be rejected by `LightProxy2d::validate()`!
+    let bad_gable = LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Gable {
+        min: [-4.0, -4.0],
+        max: [4.0, 4.0],
+        eave: -8.0,
+        ridge: -2.0,
+        axis: GableAxis2d::X,
+    })]);
+    assert!(
+        bad_gable.validate().is_err(),
+        "Gable with negative eave (-8.0) must be rejected by LightProxy2d::validate()"
+    );
+
+    // 2. `PartShape2d::Capsule` truncated at flat bottom sole `H = lo = 4.0`: a descending ray
+    //    `origin = [3.0, 0.0, 12.0], dir = [0.0, 0.0, -1.0]` exits through the flat sole `H = 4.0`
+    //    at `t1 = 8.0`, so its exit normal `n1` MUST be `[0.0, 0.0, -1.0]`, NOT the curved sphere normal!
+    let cap = PartShape2d::Capsule {
+        center: [0.0, 0.0],
+        radius: 10.0,
+        h: [4.0, 13.0],
+    };
+    let hit = part_interval_2d(&cap, [3.0, 0.0, 12.0], [0.0, 0.0, -1.0]);
+    assert!(hit.hit, "descending ray must hit capsule");
+    assert!(
+        (hit.t1 - 8.0).abs() < 1e-4,
+        "expected t1=8.0 at H=4.0 sole, got {}",
+        hit.t1
+    );
+    assert_eq!(
+        hit.n1,
+        [0.0, 0.0, -1.0],
+        "descending ray exiting flat H=lo capsule sole must report flat [0, 0, -1] normal, got {:?}",
+        hit.n1
+    );
+
+    // 3. `shade_painted_art_2d`: non-finite `emissive = NaN` or `h = NaN` must sanitize cleanly
+    //    without poisoning `ShadeOut2d.ratio` or `ShadeOut2d.lin` with `NaN`!
+    let sky = SkyRig2d {
+        sky: [0.35, 0.35, 0.4],
+        bounce: [0.1, 0.1, 0.1],
+    };
+    let sun = DirectionalRigLight2d {
+        l: [0.0, 0.0, 1.0],
+        d: [0.0, 0.0],
+        ci: [0.65, 0.65, 0.6],
+    };
+    let rig = PaintedLightingRig2d {
+        lights: vec![sun],
+        sky,
+        lamp_scale: 1.0,
+        exposure: 1.0,
+        is_reference: false,
+        reference: ReferenceRig2d {
+            lights: vec![sun],
+            sky,
+        },
+    };
+    let settings = LightingSettings2d::default();
+    let out = shade_painted_art_2d(
+        &ShadeIn2d {
+            albedo: [180, 140, 100],
+            n: UP_NORMAL_2D,
+            p: [10.0, 20.0, 0.0],
+            h: f32::NAN,
+            vis: &[f32::NAN],
+            ao_contact: true,
+            wrap: f32::NAN,
+            emissive: f32::NAN,
+            floor: f32::NAN,
+            relative: false,
+            tint_unit: None,
+        },
+        &rig,
+        &[],
+        &settings,
+    );
+    assert!(
+        out.ratio.iter().all(|v| v.is_finite())
+            && out.lin.iter().all(|v| v.is_finite())
+            && out.ao_t.is_finite(),
+        "shade_painted_art_2d leaked NaN on non-finite inputs: {out:?}"
+    );
+}
+
+#[test]
+fn repro_s47_bug6_100km_gpu_particle_exact_pos_zoomed_camera_crlf_pixel_font_and_png_trailing_bytes()
+ {
+    use engine_gpu_2d::{
+        Camera2d, GpuParticleBatch2d, IndexedImage2d, Palette2d, ParticleEmitterConfig2d,
+        ParticlePool2d, PixelFont2d, TextStyle2d, decode_indexed_png_2d, encode_indexed_png_2d,
+    };
+
+    // 1. `GpuParticleBatch2d::from_pool` at `+100 km` (`1.0e8 px`) with sub-pixel velocity
+    //    (`0.5 px/tick` for 3 ticks = `+1.5 px`) must preserve `pos_exact_px` in `f64`
+    //    instead of truncating through `p.pos_px` (`f32`, 1 ULP = 8.0 px -> frozen at 0.0)!
+    let cfg = ParticleEmitterConfig2d {
+        origin_px: [100_000_000.0, 100_000_000.0],
+        spawn_jitter_px: [0.0, 0.0],
+        base_vel_px_per_tick: [0.5, 0.0],
+        vel_jitter_px_per_tick: [0.0, 0.0],
+        gravity_px_per_tick2: [0.0, 0.0],
+        drag_per_tick: 1.0,
+        lifetime_ticks_range: [60, 60],
+        ..ParticleEmitterConfig2d::default()
+    };
+    let mut pool_far = ParticlePool2d::new(cfg, 8, 0x1234);
+    pool_far.spawn(1);
+    for _ in 0..3 {
+        pool_far.step_tick();
+    }
+    let batch_far =
+        GpuParticleBatch2d::from_pool(&pool_far, None, [-100_000_000.0, -100_000_000.0]);
+    assert_eq!(batch_far.particles.len(), 1);
+    assert!(
+        (batch_far.particles[0].origin_world[0] - 1.5).abs() < 1e-4,
+        "GpuParticleBatch2d::from_pool froze sub-pixel particle at +100 km: got {}, expected 1.5",
+        batch_far.particles[0].origin_world[0]
+    );
+
+    // 2. `Camera2d::to_uniform_zoomed(3.0)` at `center = 8_388_609.0` (exact integer `f32`) with
+    //    `viewport_px = [60, 60]` (`eff_w * 0.5 = 10.0`, exact integer `origin = 8_388_599.0`)
+    //    must compute `(raw_x * z).floor() / z` in `f64` instead of overflowing `2^24` odd integer
+    //    precision in `f32` (`8_388_599 * 3 = 25_165_797 -> 25_165_796 / 3 = 8_388_598.5`)!
+    let cam_zoom_far = Camera2d {
+        center: [8_388_609.0, 8_388_609.0],
+        viewport_px: [60, 60],
+        snap_to_texels: true,
+    };
+    let u_zoom_far = cam_zoom_far.to_uniform_zoomed(3.0);
+    assert_eq!(
+        u_zoom_far.origin_inv_size[0], 8_388_599.0,
+        "to_uniform_zoomed(3.0) lost integer texel precision in f32 multiply/divide: got {}",
+        u_zoom_far.origin_inv_size[0]
+    );
+
+    // 3. `PixelFont2d::wrap_lines`: CRLF `"AB\r\nCD"` must NOT leave trailing `\r` (`'?'` glyph),
+    //    and multi-space `"HP   100"` within `max_width_px` must NOT collapse to `"HP 100"`!
+    let style_unwrapped = TextStyle2d {
+        max_width_px: None,
+        ..TextStyle2d::default()
+    };
+    assert_eq!(
+        PixelFont2d::wrap_lines("AB\r\nCD", &style_unwrapped),
+        vec!["AB".to_owned(), "CD".to_owned()]
+    );
+    let style_wrapped = TextStyle2d {
+        max_width_px: Some(200.0),
+        ..TextStyle2d::default()
+    };
+    assert_eq!(
+        PixelFont2d::wrap_lines("HP   100", &style_wrapped),
+        vec!["HP   100".to_owned()]
+    );
+
+    // 4. `decode_indexed_png_2d`: trailing bytes appended after `IEND` must be rejected!
+    let pal = Palette2d {
+        entries: vec![[0, 0, 0, 0], [255, 0, 0, 255]],
+    };
+    let img = IndexedImage2d {
+        width: 2,
+        height: 2,
+        indices: vec![0, 1, 1, 0],
+    };
+    let mut png_bytes = encode_indexed_png_2d(&img, 8, Some(&pal)).unwrap();
+    png_bytes.extend_from_slice(b"TRAILING_JUNK");
+    assert!(
+        decode_indexed_png_2d(&png_bytes).is_err(),
+        "decode_indexed_png_2d must reject trailing garbage bytes after IEND"
+    );
+}
