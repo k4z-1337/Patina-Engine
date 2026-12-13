@@ -428,11 +428,26 @@ fn not_cooked(id: u64) -> Finding {
     }
 }
 
+/// A destruction finding as a validation problem carries it: the same code, path, expected, got
+/// and hint.
+impl From<Finding> for crate::preview::ProblemFinding {
+    fn from(f: Finding) -> Self {
+        Self {
+            code: f.code.to_owned(),
+            path: f.path,
+            expected: f.expected,
+            got: f.got,
+            hint: f.hint,
+        }
+    }
+}
+
 /// Destructible `id` has no `engine.transform`, so it has nowhere to stand
 /// ([`destructible_has_place`]): validation and export refuse it with
-/// [`DESTRUCTIBLE_NO_TRANSFORM`] before anything else about it, as Studio's inspector and the
-/// `destruction` tool do with this finding, and Studio's Play, MCP's `debug_session` and the
-/// game's runtime list it with this finding among the destructibles they skip.
+/// [`DESTRUCTIBLE_NO_TRANSFORM`] before anything else about it, validation's problem carrying
+/// this finding, as Studio's inspector and the `destruction` tool give it, and Studio's Play,
+/// MCP's `debug_session` and the game's runtime list it with this finding among the
+/// destructibles they skip.
 #[must_use]
 pub fn no_place(id: u64) -> Finding {
     Finding {

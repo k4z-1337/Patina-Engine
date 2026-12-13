@@ -781,6 +781,19 @@ fn unplaced(id: u64) -> Value {
         "entity": id.to_string(),
         "asset_ref": null,
         "code": engine_scene::preview::DESTRUCTIBLE_NO_TRANSFORM,
+        "finding": no_place_finding(id),
+    })
+}
+
+/// The finding every destruction host gives for destructible `id` with nowhere to stand
+/// (`engine_scene::destruction::no_place`), as a validation problem carries it.
+fn no_place_finding(id: u64) -> Value {
+    json!({
+        "code": engine_scene::preview::DESTRUCTIBLE_NO_TRANSFORM,
+        "path": format!("scene/entities/{id}/components/engine.transform"),
+        "expected": "an engine.transform",
+        "got": "none",
+        "hint": "Give it a position.",
     })
 }
 
@@ -2603,4 +2616,66 @@ fn giving_it_a_transform_stands_it_in_play_and_debug_session_and_undo_lists_it_a
     );
     s.undo().unwrap();
     assert_eq!(play(&mut s), (false, 2));
+}
+
+/// Validation, in Studio's Problems list and MCP's `scene_validate`, carries the finding the
+/// tool, the inspector, Play and `debug_session` give for a destructible with nowhere to stand,
+/// field for field, on its `scene.destructible_no_transform` problem: it carried none (hub
+/// #2749). Code, severity, entity, message and order are as before, once per destructible;
+/// beside a placed one only the unplaced one has it; settings that do not read keep the
+/// registry's problem first; placed, a refused destructible keeps its own finding.
+#[test]
+fn validation_carries_the_shared_finding_for_a_destructible_with_nowhere_to_stand() {
+    let r = || Some(recipe([2, 1, 1]));
+    // The tool's finding for #20, without the fields a problem carries elsewhere.
+    let tool = |c: &mut super::Client| {
+        let v = c.call(
+            "destruction",
+            json!({"operation":"validate","entity":"20"}),
+            true,
+        );
+        let mut f = v["findings"][0].clone();
+        let f = f.as_object_mut().unwrap();
+        f.remove("severity");
+        f.remove("entity");
+        json!(f)
+    };
+    for value in [both("", r()), cooked(WALL), cooked(""), both(WALL, r())] {
+        let (_p, root) = lone(Some(HOUSE), json!({DESTRUCTIBLE: value.clone()}));
+        let mut c = open(&root, true);
+        let problems = mcp_problems(&mut c);
+        assert_eq!(problems, [unplaced(20)], "{value}");
+        assert_eq!(problems[0]["finding"], tool(&mut c), "{value}");
+        assert_eq!(studio_problems(&studio(&root)), problems, "{value}");
+    }
+    // Beside item 77's placed wall (#4), only #20 is reported.
+    let (_p, root) = fixture(Some(HOUSE));
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["20"] = json!({"id": 20, "components": {DESTRUCTIBLE: both("", r())}});
+        m["next_entity_id"] = json!(21);
+    });
+    let mut c = open(&root, true);
+    assert_eq!(mcp_problems(&mut c), [unplaced(20)]);
+    assert_eq!(studio_problems(&studio(&root)), [unplaced(20)]);
+    drop(c);
+    // Settings that do not read: the registry's problem first, then this one, as before.
+    let (_p, root) = lone(
+        Some(HOUSE),
+        json!({DESTRUCTIBLE: {"structure": "", "wat": 1}}),
+    );
+    let mut c = open(&root, true);
+    let own = json!({"severity":"error","entity":"20","asset_ref":null,
+        "message":"Unknown property `wat` on component `engine.destructible`"});
+    assert_eq!(mcp_problems(&mut c), [own.clone(), unplaced(20)]);
+    assert_eq!(studio_problems(&studio(&root)), [own, unplaced(20)]);
+    drop(c);
+    // Placed and uncooked: its own problem with its own finding, and no missing transform.
+    let (_p, root) = lone(
+        Some(HOUSE),
+        json!({DESTRUCTIBLE: cooked(""), "engine.transform": {"xy": [0.0, 0.0]}}),
+    );
+    let mut c = open(&root, true);
+    let want = [uncooked(20, &tool_finding(&mut c, 20))];
+    assert_eq!(mcp_problems(&mut c), want);
+    assert_eq!(studio_problems(&studio(&root)), want);
 }

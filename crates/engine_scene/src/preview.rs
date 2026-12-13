@@ -120,7 +120,9 @@ pub struct ValidationProblem {
     pub material: Option<String>,
     /// For [`ASSET_TOO_LARGE`], the file's size and export's limit for it.
     pub size: Option<ProblemSize>,
-    /// For [`STRUCTURE_UNUSABLE`], destruction's finding about the structure file.
+    /// For [`STRUCTURE_UNUSABLE`], destruction's finding about the structure file; for
+    /// [`DESTRUCTIBLE_NO_TRANSFORM`], the finding the inspector, the `destruction` tool, Play and
+    /// `debug_session` give for one with nowhere to stand.
     pub finding: Option<ProblemFinding>,
 }
 

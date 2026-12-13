@@ -169,13 +169,7 @@ impl ImportChecks {
                 Err(findings) => findings
                     .into_iter()
                     .next()
-                    .map(|f| ProblemFinding {
-                        code: f.code.to_owned(),
-                        path: f.path,
-                        expected: f.expected,
-                        got: f.got,
-                        hint: f.hint,
-                    })
+                    .map(ProblemFinding::from)
                     .map_or(Ok(0), Err),
             };
             (stamped(watch), judged)
@@ -604,7 +598,8 @@ fn structure_file(
             parameter: None,
             material: None,
             size: None,
-            finding: None,
+            // The finding every destruction host gives (`destruction::no_place`).
+            finding: Some(destruction::no_place(id.0).into()),
         });
         return;
     }
