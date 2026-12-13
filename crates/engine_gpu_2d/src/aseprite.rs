@@ -971,6 +971,8 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
     let mut tags = Vec::<AseTag2d>::new();
     let mut slices = Vec::<AseSlice2d>::new();
     let mut frames = Vec::<AseFrame2d>::with_capacity(usize::from(frame_count));
+    let mut frame_indexed_raw: Vec<Vec<(u16, std::sync::Arc<[u8]>)>> =
+        Vec::with_capacity(usize::from(frame_count));
     let mut cumulative_cel_bytes: u64 = 0;
 
     for frame_i in 0..usize::from(frame_count) {
@@ -1349,6 +1351,7 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
         }
 
         // Expand raw/compressed cels after the frame's palette chunk has been parsed!
+        let mut cur_indexed_raw: Vec<(u16, std::sync::Arc<[u8]>)> = Vec::new();
         for c in raw_cels_deferred {
             let expanded_bytes = u64::from(c.width) * u64::from(c.height) * 4;
             cumulative_cel_bytes = cumulative_cel_bytes.saturating_add(expanded_bytes);
@@ -1370,6 +1373,9 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                 transparent_index,
                 is_bg,
             );
+            if color_depth == AseColorDepth::Indexed8 {
+                cur_indexed_raw.push((c.layer_index, std::sync::Arc::from(c.raw_pixels)));
+            }
             frame_cels.push(AseCel2d {
                 layer_index: c.layer_index,
                 x: c.x,
@@ -1406,6 +1412,30 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                         limit: MAX_ASE_TOTAL_CEL_BYTES,
                     });
                 }
+                let rgba8 = if color_depth == AseColorDepth::Indexed8
+                    && let Some(raw_arc) = frame_indexed_raw
+                        .get(usize::from(c.linked_frame))
+                        .and_then(|v| {
+                            v.iter()
+                                .find(|(li, _)| *li == c.layer_index)
+                                .map(|(_, raw)| std::sync::Arc::clone(raw))
+                        }) {
+                    let is_bg = layer_is_background
+                        .get(usize::from(c.layer_index))
+                        .copied()
+                        .unwrap_or(false);
+                    let reexpanded = expand_cel_pixels_to_rgba8(
+                        &raw_arc,
+                        color_depth,
+                        &palette,
+                        transparent_index,
+                        is_bg,
+                    );
+                    cur_indexed_raw.push((c.layer_index, raw_arc));
+                    reexpanded
+                } else {
+                    src_cel.rgba8.clone()
+                };
                 frame_cels.push(AseCel2d {
                     layer_index: c.layer_index,
                     x: c.x,
@@ -1414,12 +1444,13 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                     z_index: c.z_index,
                     width: src_cel.width,
                     height: src_cel.height,
-                    rgba8: src_cel.rgba8.clone(),
+                    rgba8,
                 });
             }
         }
 
         cur.pos = frame_end;
+        frame_indexed_raw.push(cur_indexed_raw);
         frames.push(AseFrame2d {
             duration_ms,
             cels: frame_cels,
@@ -1440,10 +1471,13 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
 }
 
 fn push_ase_string(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let len = u16::try_from(bytes.len().min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+    let mut max_len = s.len().min(usize::from(u16::MAX));
+    while max_len > 0 && !s.is_char_boundary(max_len) {
+        max_len -= 1;
+    }
+    let len = u16::try_from(max_len).unwrap_or(0);
     out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&bytes[..usize::from(len)]);
+    out.extend_from_slice(&s.as_bytes()[..usize::from(len)]);
 }
 
 fn wrap_chunk(chunk_type: u16, payload: &[u8]) -> Vec<u8> {

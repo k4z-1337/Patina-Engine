@@ -319,11 +319,20 @@ impl BillboardBatch3d {
             if trail.points.len() < 2 || emitted_quads >= max_quads {
                 continue;
             }
-            let valid_points: Vec<&TrailPoint3d> = trail
-                .points
-                .iter()
-                .filter(|p| p.position_world.iter().all(|c| c.is_finite()))
-                .collect();
+            let mut valid_points: Vec<&TrailPoint3d> = Vec::with_capacity(trail.points.len());
+            for pt in &trail.points {
+                if !pt.position_world.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                if let Some(prev) = valid_points.last() {
+                    let dp = glam::DVec3::from_array(pt.position_world)
+                        - glam::DVec3::from_array(prev.position_world);
+                    if !dp.is_finite() || dp.length_squared() <= 1.0e-12 {
+                        continue;
+                    }
+                }
+                valid_points.push(pt);
+            }
             if valid_points.len() < 2 {
                 continue;
             }
@@ -554,7 +563,7 @@ struct ParticlePool3dWire {
 
 impl From<ParticlePool3dWire> for ParticlePool3d {
     fn from(wire: ParticlePool3dWire) -> Self {
-        let cap = wire.max_particles.clamp(1, MAX_BILLBOARD_QUADS_3D);
+        let cap = wire.max_particles.min(MAX_BILLBOARD_QUADS_3D);
         let cap_usize = usize::try_from(cap).unwrap_or(64);
         let particles: Vec<Particle3d> = wire
             .particles
@@ -601,7 +610,7 @@ impl ParticlePool3d {
     /// Creates a bounded deterministic [`ParticlePool3d`] with `seed` and `max_particles` cap.
     #[must_use]
     pub fn new(config: ParticleEmitter3dConfig, max_particles: u32, seed: u64) -> Self {
-        let cap = max_particles.clamp(1, MAX_BILLBOARD_QUADS_3D);
+        let cap = max_particles.min(MAX_BILLBOARD_QUADS_3D);
         let safe_seed = if seed == 0 {
             DEFAULT_NONZERO_SEED_3D
         } else {
@@ -714,8 +723,10 @@ impl ParticlePool3d {
         }
         self.particles.truncate(write);
 
-        let cap =
-            usize::try_from(self.max_particles.clamp(1, MAX_BILLBOARD_QUADS_3D)).unwrap_or(64);
+        let cap = usize::try_from(self.max_particles.min(MAX_BILLBOARD_QUADS_3D)).unwrap_or(64);
+        if cap == 0 {
+            return;
+        }
         let raw_dir = glam::DVec3::new(
             f64::from(finite_or_3d(self.config.direction[0], 0.0)),
             f64::from(finite_or_3d(self.config.direction[1], 1.0)),

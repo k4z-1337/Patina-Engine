@@ -740,6 +740,21 @@ impl PostLights2dPass {
         view: &PostViewUniform2d,
         instances: &[LightInstance2d],
     ) -> Result<u32, GpuError> {
+        self.apply_scissored(gpu, enc, target_tex, view, instances, None)
+    }
+
+    /// Variant of [`Self::apply`] intersecting the visible aperture with an optional unzoomed
+    /// `scissor_override` (`ZoomFrame2d::base_scissor_px`) so zoomed sub-block overflow never
+    /// bleeds additive post-lights onto letterbox bars (`ADR-0009` §10).
+    pub fn apply_scissored(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        target_tex: TextureHandle,
+        view: &PostViewUniform2d,
+        instances: &[LightInstance2d],
+        scissor_override: Option<[u32; 4]>,
+    ) -> Result<u32, GpuError> {
         if instances.is_empty() {
             return Ok(0);
         }
@@ -747,13 +762,22 @@ impl PostLights2dPass {
         if lo[0] >= hi[0] || lo[1] >= hi[1] {
             return Ok(0);
         }
-        let sx = u32::try_from(lo[0]).unwrap_or(0);
-        let sy = u32::try_from(lo[1]).unwrap_or(0);
-        let sw = u32::try_from(hi[0] - lo[0]).unwrap_or(0);
-        let sh = u32::try_from(hi[1] - lo[1]).unwrap_or(0);
-        if sw == 0 || sh == 0 {
+        let raw_rect = [
+            u32::try_from(lo[0]).unwrap_or(0),
+            u32::try_from(lo[1]).unwrap_or(0),
+            u32::try_from(hi[0] - lo[0]).unwrap_or(0),
+            u32::try_from(hi[1] - lo[1]).unwrap_or(0),
+        ];
+        if raw_rect[2] == 0 || raw_rect[3] == 0 {
             return Ok(0);
         }
+        let (tw, th) = gpu.texture_dimensions(target_tex)?;
+        let Some([sx, sy, sw, sh]) = (match scissor_override {
+            Some(ov) => crate::composite::intersect_scissor_2d(raw_rect, ov, [tw, th]),
+            None => crate::composite::intersect_scissor_2d(raw_rect, [0, 0, tw, th], [tw, th]),
+        }) else {
+            return Ok(0);
+        };
 
         let capped = &instances[..instances.len().min(MAX_POST_LIGHTS_2D)];
         let count = u32::try_from(capped.len()).unwrap_or(0);
@@ -913,6 +937,30 @@ pub fn post_resolve_cpu_2d(
     bloom_glow_l0: Option<(&[[f32; 3]], [u32; 2])>,
     fog_noise_rgba8: Option<(&[u8], [u32; 2])>,
 ) -> Vec<u8> {
+    post_resolve_cpu_with_zoom_2d(
+        post_target_rgba8,
+        surface_size,
+        view,
+        resolve,
+        bloom_glow_l0,
+        fog_noise_rgba8,
+        None,
+    )
+}
+
+/// Zoom-aware CPU reference mirror of [`PostResolve2dPass::encode_with_clear_and_scissor`],
+/// enforcing [`crate::composite::ZoomFrame2d`] opaque bar clear and `base_scissor_px` isolation.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn post_resolve_cpu_with_zoom_2d(
+    post_target_rgba8: &[u8],
+    surface_size: [u32; 2],
+    view: &PostViewUniform2d,
+    resolve: &PostResolveUniform2d,
+    bloom_glow_l0: Option<(&[[f32; 3]], [u32; 2])>,
+    fog_noise_rgba8: Option<(&[u8], [u32; 2])>,
+    zoom_frame: Option<&crate::composite::ZoomFrame2d>,
+) -> Vec<u8> {
     let w = surface_size[0];
     let h = surface_size[1];
     let Some(req_u64) = u64::from(w)
@@ -928,11 +976,45 @@ pub fn post_resolve_cpu_2d(
         return Vec::new();
     }
 
+    let zf_scissor = zoom_frame.map(|zf| {
+        zf.base_scissor_px
+            .and_then(|sc| crate::composite::intersect_scissor_2d(sc, [0, 0, w, h], [w, h]))
+    });
+    let bar_clear_bytes = zoom_frame.map(|zf| {
+        let mut c = [
+            f32::from(zf.bar_rgba8[0]) / 255.0,
+            f32::from(zf.bar_rgba8[1]) / 255.0,
+            f32::from(zf.bar_rgba8[2]) / 255.0,
+        ];
+        if resolve.flags[0] != 0 {
+            c = c.map(srgb_to_linear_channel_2d);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        [
+            (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            255,
+        ]
+    });
+
     let mut out = vec![0u8; req];
     for py in 0..h {
         for px in 0..w {
             let idx =
                 usize::try_from((u64::from(py) * u64::from(w) + u64::from(px)) * 4).unwrap_or(0);
+            if let (Some(sc_opt), Some(bar_px)) = (zf_scissor, bar_clear_bytes) {
+                let inside = sc_opt.is_some_and(|[sx, sy, sw, sh]| {
+                    px >= sx
+                        && py >= sy
+                        && u64::from(px) < u64::from(sx) + u64::from(sw)
+                        && u64::from(py) < u64::from(sy) + u64::from(sh)
+                });
+                if !inside {
+                    out[idx..idx + 4].copy_from_slice(&bar_px);
+                    continue;
+                }
+            }
             let mut c = [
                 f32::from(post_target_rgba8[idx]) / 255.0,
                 f32::from(post_target_rgba8[idx + 1]) / 255.0,
@@ -1494,27 +1576,72 @@ impl PostResolve2dPass {
         bloom_glow_tex: Option<TextureHandle>,
         fog_noise_tex: Option<TextureHandle>,
     ) -> Result<(), GpuError> {
+        self.encode_with_clear_and_scissor(
+            gpu,
+            enc,
+            post_target_tex,
+            output_tex,
+            dst_format,
+            view,
+            resolve,
+            bloom_glow_tex,
+            fog_noise_tex,
+            ClearColor::BLACK,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::encode`] clearing `output_tex` to `clear_color` (e.g. letterbox
+    /// `bar_clear_color`) and scissoring the fullscreen resolve draw to `scissor_rect_px`
+    /// (`ZoomFrame2d::base_scissor_px` `ADR-0009` §10 parity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_clear_and_scissor(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        post_target_tex: TextureHandle,
+        output_tex: TextureHandle,
+        dst_format: TextureFormat,
+        view: &PostViewUniform2d,
+        resolve: &PostResolveUniform2d,
+        bloom_glow_tex: Option<TextureHandle>,
+        fog_noise_tex: Option<TextureHandle>,
+        clear_color: ClearColor,
+        scissor_rect_px: Option<[u32; 4]>,
+    ) -> Result<(), GpuError> {
         let pipe = self.ensure_pipeline(gpu, dst_format)?;
         gpu.write_buffer(self.view_ubo, 0, bytemuck::bytes_of(view))?;
         gpu.write_buffer(self.resolve_ubo, 0, bytemuck::bytes_of(resolve))?;
         let bloom_tex = bloom_glow_tex.unwrap_or(self.dummy_black_tex);
         let fog_tex = fog_noise_tex.unwrap_or(self.dummy_white_tex);
         let bg = self.ensure_cached_bg(gpu, post_target_tex, bloom_tex, fog_tex)?;
+        let (out_w, out_h) = gpu.texture_dimensions(output_tex)?;
+        let clipped_scissor = scissor_rect_px.map(|sc| {
+            crate::composite::intersect_scissor_2d(sc, [0, 0, out_w, out_h], [out_w, out_h])
+        });
         enc.render_pass(
             gpu,
             None,
             &RenderPassDesc {
                 label: "post_resolve_2d_pass".to_owned(),
-                color_attachments: vec![ColorAttachment::clear_texture(
-                    output_tex,
-                    ClearColor::BLACK,
-                )],
+                color_attachments: vec![ColorAttachment::clear_texture(output_tex, clear_color)],
                 depth_attachment: None,
             },
             |rp| {
-                rp.set_pipeline(pipe)?;
-                rp.set_bind_group(0, bg)?;
-                rp.draw(0..3, 0..1);
+                match clipped_scissor {
+                    None => {
+                        rp.set_pipeline(pipe)?;
+                        rp.set_bind_group(0, bg)?;
+                        rp.draw(0..3, 0..1);
+                    }
+                    Some(Some([sx, sy, sw, sh])) => {
+                        rp.set_scissor_rect(sx, sy, sw, sh);
+                        rp.set_pipeline(pipe)?;
+                        rp.set_bind_group(0, bg)?;
+                        rp.draw(0..3, 0..1);
+                    }
+                    Some(None) => {}
+                }
                 Ok(())
             },
         )

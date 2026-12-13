@@ -267,6 +267,12 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
             discovered_entries.insert(ep.name.clone(), stage);
         }
     }
+    if discovered_entries.is_empty() {
+        return Err(GpuError::ShaderValidation {
+            name: contract.name.clone(),
+            detail: "WGSL module defines zero @vertex/@fragment/@compute entry points".to_owned(),
+        });
+    }
 
     let mut uses_storage_buffers = false;
     let mut uses_binding_arrays = false;
@@ -653,6 +659,14 @@ fn check_webgl2_glsl_denylist(
     }
     for (idx, line) in glsl.lines().enumerate() {
         let line_no = idx.saturating_add(1);
+        if line.trim_start().starts_with("#extension ") {
+            return Err(GpuError::ShaderValidation {
+                name: shader_name.to_owned(),
+                detail: format!(
+                    "{entry_point}: non-core WebGL2 GLSL ES 3.00 extension directive on line {line_no}: {line}"
+                ),
+            });
+        }
         for rest in line.split("mix(").skip(1) {
             let trimmed = rest.trim_start();
             if trimmed.starts_with("ivec")

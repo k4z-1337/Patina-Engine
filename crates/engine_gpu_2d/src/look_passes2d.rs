@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use engine_gpu::{
-    ClearColor, FrameEncoder, GpuDevice, GpuError, TextureDesc, TextureFormat, TextureHandle,
-    TextureUsage,
+    ClearColor, ColorAttachment, DynamicBufferRing, FrameEncoder, GpuDevice, GpuError,
+    RenderPassDesc, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
 };
 use engine_material::Parameter;
 use serde::{Deserialize, Serialize};
@@ -16,12 +16,17 @@ use crate::bloom_post2d::{
     BloomSettings2d, MAX_POST_CONTACTS_2D, PostContact2d, PostContactWorld2d, PostEffects2d,
     PostScreenEffects2dPass, WorldBloom2dPass,
 };
-use crate::composite::{CompositeUpscaler2d, ViewportLayout2d, sub_pixel_shift_2d};
+use crate::composite::{
+    CompositeUpscaler2d, ViewportLayout2d, composite_clear_color_2d, intersect_scissor_2d,
+    sub_pixel_shift_2d,
+};
 use crate::light_proxy2d::{
     LightingSettings2d, LightingTier2d, SHADOW_BIAS_PX_DEFAULT_2D, srgb_encode_2d,
 };
 use crate::lighting_25d::{IRect2d, LightGlow2d};
-use crate::lit_pass2d::{ExtractedLighting2d, Lit2dPass, LitFrame2d, LitSpriteInput2d};
+use crate::lit_pass2d::{
+    ExtractedLighting2d, Lit2dPass, LitFrame2d, LitSpriteInput2d, LitSpriteMaskInput2d,
+};
 use crate::look2d::{
     FogSettings2d, FogState2d, Grade2dPass, GradeFrame2d, GradeSettings2d, LookQuality2d,
     VignetteSettings2d, vignette_width_for_zoom_2d,
@@ -46,40 +51,434 @@ use crate::transition2d::{Transition2dPass, TransitionRequest2d};
 use crate::ui_pass::{ExtractedUi2d, UiLayer2dPass, UiTarget2d};
 use crate::world_space::to_plane_2d;
 
-/// Fixed 2D/2.5D frame execution contract (`origin/main:engine_render::phases::RenderPhase` parity).
+/// Target resolution space of a [`RenderPhase2d`] (`ADR-0010` §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseResolution2d {
+    /// Internal pixel-art scene target (`(W*D + 2) × (H*D + 2)`).
+    Internal,
+    /// Native physical output target (`surface_size_px`, scissored to `ZoomFrame2d::base_scissor_px`).
+    Native,
+    /// Dedicated crisp UI canvas resolution (`ViewportConfig2d::ui_scale`, composited at native output).
+    Ui,
+}
+
+/// 3D–2D coexistence route for Phase 1 ([`RenderPhase2d::Opaque3d`], `ADR-0010` §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Opaque3dRoute2d {
+    /// Route A2: 3D renders into the internal `SceneTarget` `[1, 1, W*D, H*D]` (`shift = [0, 0]`),
+    /// sharing pixel-art upscale, `Grade2dPass`, `Transition`, `PostBloom`, and `Ui` while
+    /// suppressing 2D `PostLights`, `PostContactShadows`, `PostDepthOfField`, and 2D `PostFog`.
+    PixelArtSceneTarget,
+    /// Route B: 3D renders natively into `post_target` inside `base_scissor`; 2D renders onto a
+    /// transparent `SceneTarget`, alpha-composites over 3D (`encode_overlay_to_texture`), and
+    /// `Grade2dPass` runs once on the combined `post_target`.
+    Native,
+}
+
+/// Target and sub-viewport/scissor descriptor handed to an [`Opaque3dEncodeFn2d`] callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opaque3dEncodeContext2d {
+    /// Active 3D–2D coexistence route.
+    pub route: Opaque3dRoute2d,
+    /// Destination color target (`scene_target` on Route A2, `post_target` on Route B).
+    pub color_target: TextureHandle,
+    /// Texture format of `color_target` (`Rgba8Unorm`).
+    pub color_format: TextureFormat,
+    /// Full physical dimensions `[width, height]` of `color_target`.
+    pub target_size: [u32; 2],
+    /// Sub-rectangle `[x, y, width, height]` inside `color_target` where 3D renders.
+    pub viewport_rect: [u32; 4],
+    /// Clipped scissor `[x, y, width, height]` matching `viewport_rect`.
+    pub scissor_rect: [u32; 4],
+}
+
+/// Encoder callback recording Phase 1 (`RenderPhase2d::Opaque3d`) draws onto the shared [`FrameEncoder`].
+pub type Opaque3dEncodeFn2d<'a> = &'a mut dyn FnMut(
+    &mut GpuDevice,
+    &mut FrameEncoder,
+    Opaque3dEncodeContext2d,
+) -> Result<(), GpuError>;
+
+/// Optional Phase-12 ([`RenderPhase2d::DebugOverlay`]) pass trait — omitted whenever
+/// [`LookFramePhases2d::include_debug_overlay`] is `false` so clean game captures (`ADR-0011` `S1`)
+/// never include Studio gizmos, collision wireframes, or profiler HUDs.
+pub trait OverlayPass2d {
+    /// Encodes debug/editor overlay draws onto `output_target` (`LoadOp::Load`), returning draw count.
+    fn encode_overlay(
+        &mut self,
+        device: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        ring: Option<&mut DynamicBufferRing>,
+        output_target: TextureHandle,
+        output_format: TextureFormat,
+        output_size: [u32; 2],
+    ) -> Result<u32, GpuError>;
+}
+
+/// Optional `Opaque3d` coexistence and `DebugOverlay` (`S1` clean-capture) phase attachments for
+/// [`LookPasses2d::encode_frame_with_phases`] and [`LookPasses2d::render_frame_with_phases`].
+#[derive(Default)]
+pub struct LookFramePhases2d<'a> {
+    /// Optional Phase 1 (`RenderPhase2d::Opaque3d`) coexistence route and encoder callback.
+    pub opaque_3d: Option<(Opaque3dRoute2d, Opaque3dEncodeFn2d<'a>)>,
+    /// Optional Phase 12 (`RenderPhase2d::DebugOverlay`) debug/gizmo overlay pass.
+    pub debug_overlay: Option<&'a mut dyn OverlayPass2d>,
+    /// Optional shared [`DynamicBufferRing`] forwarded to `debug_overlay`.
+    pub overlay_ring: Option<&'a mut DynamicBufferRing>,
+    /// `ADR-0011` `S1` clean-capture gate (`false` omits `DebugOverlay` even when `debug_overlay` is `Some`).
+    pub include_debug_overlay: bool,
+}
+
+/// Maximum cached internal scene render targets (`slot 0` = pinned unzoomed base, `slots 1..4` = LRU zoomed).
+pub const SCENE_SLOTS_2D: usize = 4;
+
+/// Bundled offscreen scene attachments for one `[width, height]` internal scene target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneTarget2d {
+    /// `Rgba8Unorm` scene color attachment (`(W*D + 2) × (H*D + 2)`).
+    pub color: TextureHandle,
+    /// Optional `R8Unorm` `lamp_share` MRT attachment for `Grade2dPass` highlight protection.
+    pub lamp_share: Option<TextureHandle>,
+    /// Optional `Depth24PlusStencil8` attachment for oblique 2.5D Z-buffering & 8-channel sprite masks.
+    pub depth_stencil: Option<TextureHandle>,
+    /// Physical texel dimensions `[width, height]`.
+    pub size: [u32; 2],
+}
+
+/// Cumulative fixed-width `u64` telemetry for [`SceneCache2d`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneCacheStats2d {
+    /// Total GPU scene-target slot allocations performed.
+    pub allocations: u64,
+    /// Total cache hits reusing an already-allocated slot.
+    pub hits: u64,
+    /// Total LRU or base-resize slot evictions.
+    pub evictions: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SceneCacheSlot2d {
+    target: SceneTarget2d,
+    last_used_tick: u64,
+}
+
+/// 4-slot LRU offscreen `SceneTarget` pool (`origin/main:engine_render::scene_cache::SceneCache` parity).
+///
+/// Pins `slot 0` for the unzoomed base `[W*D + 2, H*D + 2]` resolution and LRU-caches up to `3`
+/// zoomed targets in `slots 1..4` so discrete camera zoom oscillations (`zoom_steps: 0 -> 1 -> 2 -> 3 -> 0`)
+/// perform **zero** GPU reallocations after warm-up.
+#[derive(Debug, Default)]
+pub struct SceneCache2d {
+    slots: [Option<SceneCacheSlot2d>; SCENE_SLOTS_2D],
+    base_size: [u32; 2],
+    clock: u64,
+    stats: SceneCacheStats2d,
+}
+
+impl SceneCache2d {
+    /// Creates an empty [`SceneCache2d`] (`0` GPU textures allocated until [`Self::acquire`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cumulative allocation, hit, and eviction counters.
+    #[must_use]
+    pub const fn stats(&self) -> SceneCacheStats2d {
+        self.stats
+    }
+
+    /// Number of currently resident scene-target slots (`0..=SCENE_SLOTS_2D`).
+    #[must_use]
+    pub fn active_slot_count(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
+    fn destroy_slot_textures(gpu: &mut GpuDevice, st: SceneTarget2d) -> Result<(), GpuError> {
+        let mut first_err = None;
+        if let Some(ds) = st.depth_stencil
+            && let Err(e) = gpu.destroy_texture(ds)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+        if let Some(ls) = st.lamp_share
+            && let Err(e) = gpu.destroy_texture(ls)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+        if let Err(e) = gpu.destroy_texture(st.color)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn ensure_optional_attachments(
+        gpu: &mut GpuDevice,
+        st: &mut SceneTarget2d,
+        slot_idx: usize,
+        need_lamp_share: bool,
+        need_depth_stencil: bool,
+    ) -> Result<(), GpuError> {
+        let [w, h] = st.size;
+        if need_lamp_share && st.lamp_share.is_none() {
+            st.lamp_share = Some(gpu.create_texture(&TextureDesc {
+                label: format!("scene_cache_2d_slot{slot_idx}_lamp_share"),
+                width: w,
+                height: h,
+                format: TextureFormat::R8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?);
+        }
+        if need_depth_stencil && st.depth_stencil.is_none() {
+            st.depth_stencil = Some(gpu.create_texture(&TextureDesc {
+                label: format!("scene_cache_2d_slot{slot_idx}_depth_stencil"),
+                width: w,
+                height: h,
+                format: TextureFormat::Depth24PlusStencil8,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?);
+        }
+        Ok(())
+    }
+
+    /// Acquires or reuses the [`SceneTarget2d`] for `active_size` given unzoomed `base_size`.
+    pub fn acquire(
+        &mut self,
+        gpu: &mut GpuDevice,
+        base_size: [u32; 2],
+        active_size: [u32; 2],
+        need_lamp_share: bool,
+        need_depth_stencil: bool,
+    ) -> Result<SceneTarget2d, GpuError> {
+        let bw = base_size[0].max(1);
+        let bh = base_size[1].max(1);
+        let aw = active_size[0].max(1);
+        let ah = active_size[1].max(1);
+        if bw == 0 || bh == 0 || aw == 0 || ah == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SceneCache2d::acquire",
+                detail: "scene target dimensions must be non-zero".to_owned(),
+            });
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+
+        // If the unzoomed base resolution changed, invalidate pinned slot 0 and zoomed slots 1..4.
+        if self.base_size != [0, 0] && self.base_size != [bw, bh] {
+            for slot_opt in &mut self.slots {
+                if let Some(old) = slot_opt.take() {
+                    let _ = Self::destroy_slot_textures(gpu, old.target);
+                    self.stats.evictions = self.stats.evictions.saturating_add(1);
+                }
+            }
+        }
+        self.base_size = [bw, bh];
+
+        if [aw, ah] == [bw, bh] {
+            if let Some(slot0) = &mut self.slots[0]
+                && slot0.target.size == [bw, bh]
+            {
+                Self::ensure_optional_attachments(
+                    gpu,
+                    &mut slot0.target,
+                    0,
+                    need_lamp_share,
+                    need_depth_stencil,
+                )?;
+                slot0.last_used_tick = now;
+                self.stats.hits = self.stats.hits.saturating_add(1);
+                return Ok(slot0.target);
+            }
+            if let Some(old) = self.slots[0].take() {
+                let _ = Self::destroy_slot_textures(gpu, old.target);
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+            }
+            let color = gpu.create_texture(&TextureDesc {
+                label: "scene_cache_2d_slot0_color".to_owned(),
+                width: bw,
+                height: bh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })?;
+            let mut target = SceneTarget2d {
+                color,
+                lamp_share: None,
+                depth_stencil: None,
+                size: [bw, bh],
+            };
+            if let Err(err) = Self::ensure_optional_attachments(
+                gpu,
+                &mut target,
+                0,
+                need_lamp_share,
+                need_depth_stencil,
+            ) {
+                let _ = Self::destroy_slot_textures(gpu, target);
+                return Err(err);
+            }
+            self.slots[0] = Some(SceneCacheSlot2d {
+                target,
+                last_used_tick: now,
+            });
+            self.stats.allocations = self.stats.allocations.saturating_add(1);
+            return Ok(target);
+        }
+
+        // Zoomed target (`[aw, ah] != [bw, bh]`): search LRU slots `1..SCENE_SLOTS_2D`.
+        for idx in 1..SCENE_SLOTS_2D {
+            if let Some(slot) = &mut self.slots[idx]
+                && slot.target.size == [aw, ah]
+            {
+                Self::ensure_optional_attachments(
+                    gpu,
+                    &mut slot.target,
+                    idx,
+                    need_lamp_share,
+                    need_depth_stencil,
+                )?;
+                slot.last_used_tick = now;
+                self.stats.hits = self.stats.hits.saturating_add(1);
+                return Ok(slot.target);
+            }
+        }
+
+        let target_idx =
+            if let Some(empty_idx) = (1..SCENE_SLOTS_2D).find(|&i| self.slots[i].is_none()) {
+                empty_idx
+            } else {
+                let lru_idx = (1..SCENE_SLOTS_2D)
+                    .min_by_key(|&i| self.slots[i].map_or(0, |s| s.last_used_tick))
+                    .unwrap_or(1);
+                if let Some(evicted) = self.slots[lru_idx].take() {
+                    let _ = Self::destroy_slot_textures(gpu, evicted.target);
+                    self.stats.evictions = self.stats.evictions.saturating_add(1);
+                }
+                lru_idx
+            };
+
+        let color = gpu.create_texture(&TextureDesc {
+            label: format!("scene_cache_2d_slot{target_idx}_color"),
+            width: aw,
+            height: ah,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let mut target = SceneTarget2d {
+            color,
+            lamp_share: None,
+            depth_stencil: None,
+            size: [aw, ah],
+        };
+        if let Err(err) = Self::ensure_optional_attachments(
+            gpu,
+            &mut target,
+            target_idx,
+            need_lamp_share,
+            need_depth_stencil,
+        ) {
+            let _ = Self::destroy_slot_textures(gpu, target);
+            return Err(err);
+        }
+        self.slots[target_idx] = Some(SceneCacheSlot2d {
+            target,
+            last_used_tick: now,
+        });
+        self.stats.allocations = self.stats.allocations.saturating_add(1);
+        Ok(target)
+    }
+
+    /// Releases all GPU textures held across all 4 slots.
+    pub fn destroy(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        let mut first_err = None;
+        for slot_opt in &mut self.slots {
+            if let Some(old) = slot_opt.take()
+                && let Err(e) = Self::destroy_slot_textures(gpu, old.target)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        self.base_size = [0, 0];
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Fixed 2D/2.5D/3D-coexistence frame execution contract (`origin/main:engine_render::phases::RenderPhase` parity).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderPhase2d {
+    /// Phase 1 (`ORDERED[0]`): Optional 3D opaque/forward render (`Route A2` scene target or `Route B` native).
+    Opaque3d = 0,
     /// `R8Unorm` shadow/proxy mask pass (`Off` 2D shadows or `ProxyMask` analytic 2.5D mask).
-    ShadowMask = 0,
+    ShadowMask = 1,
     /// `Rgba8Unorm` + `Depth16Unorm` (`CompareOp::Greater`) directional 2.5D height & group maps.
-    Occlusion = 1,
-    /// Primary 2D/2.5D scene draw (`Lit2dPass` or unlit world + `(Y + H)` oblique meshes).
-    World2d = 2,
-    /// Pre-composite unlit particles (`fs_particle` / `fs_particle_graded`) + 3D-LUT `Grade2dPass`.
-    LightingAndGrade = 3,
-    /// Pre-composite pixel-art scene-texel screen transition (`Fade`, `Wipe`, `Mosaic`, `Flash`, or custom).
-    Transition = 4,
-    /// Sub-texel integer or 4-tap sharp-bilinear `SceneTarget` upscale (`CompositeUpscaler2d`).
-    Composite = 5,
-    /// `POST_STACK[0]`: Native-resolution additive banded `PostLights` + custom `PostLights` materials.
-    PostLights = 6,
-    /// `POST_STACK[1]`: Native-aperture `PostContact2d` ground ellipses + custom `PostContactShadows` materials.
-    PostContactShadows = 7,
-    /// `POST_STACK[2]`: World-anchored Dual-Filter Kawase `WorldBloom2dPass` (`L0`) + custom `PostBloom` materials.
-    PostBloom = 8,
-    /// `POST_STACK[3]`: Screen-Y ground-plane `GroundFocus2d` DoF + custom `PostDepthOfField` materials.
-    PostDepthOfField = 9,
-    /// `POST_STACK[4]`: Fused native-resolution `PostResolve2dPass` (`bloom` + `fog` + `vignette`) + custom `PostFog` materials.
-    PostFog = 10,
+    Occlusion = 2,
+    /// Phase 2 (`ORDERED[1]`): Primary 2D/2.5D scene draw (`Lit2dPass` + 8-channel stencil masks + oblique meshes).
+    World2d = 3,
+    /// Phase 3 (`ORDERED[2]`): Pre-composite unlit particles + 3D-LUT `Grade2dPass` (deferred post-overlay on Route B).
+    LightingAndGrade = 4,
+    /// Phase 4 (`ORDERED[3]`): Screen transition (`Fade`, `Wipe`, `Mosaic`, WCAG `Flash`, or custom).
+    Transition = 5,
+    /// Phase 5 (`ORDERED[4]`): Sub-texel integer or 4-tap sharp-bilinear `SceneTarget` upscale (`CompositeUpscaler2d`).
+    Composite = 6,
+    /// Phase 6 (`ORDERED[5]`, `POST_STACK[0]`): Native-resolution additive banded `PostLights` + custom materials.
+    PostLights = 7,
+    /// Phase 7 (`ORDERED[6]`, `POST_STACK[1]`): Native-aperture `PostContact2d` ground ellipses + custom materials.
+    PostContactShadows = 8,
+    /// Phase 8 (`ORDERED[7]`, `POST_STACK[2]`): World-anchored Dual-Filter Kawase `WorldBloom2dPass` + custom materials.
+    PostBloom = 9,
+    /// Phase 9 (`ORDERED[8]`, `POST_STACK[3]`): Screen-Y ground-plane `GroundFocus2d` DoF + custom materials.
+    PostDepthOfField = 10,
+    /// Phase 10 (`ORDERED[9]`, `POST_STACK[4]`): Fused native-resolution `PostResolve2dPass` + custom `PostFog` materials.
+    PostFog = 11,
     /// Legacy alias for screen overlays.
-    ScreenOverlay = 11,
-    /// Crisp native-resolution HUD / UI pass (`UiLayer2dPass`, above transitions & post-processing).
-    Ui = 12,
+    ScreenOverlay = 12,
+    /// Phase 11 (`ORDERED[10]`): Crisp native-resolution HUD / UI pass (`UiLayer2dPass`).
+    Ui = 13,
+    /// Phase 12 (`ORDERED[11]`): Studio/profiler debug overlay pass (`OverlayPass2d`, gated by `include_debug_overlay`).
+    DebugOverlay = 14,
 }
 
 impl RenderPhase2d {
+    /// Alias matching `origin/main:RenderPhase::CompositeUpscale`.
+    #[allow(non_upper_case_globals)]
+    pub const CompositeUpscale: Self = Self::Composite;
+
+    /// Canonical 12-phase frame execution order (`ADR-0010` §4 & `origin/main:RenderPhase::ORDERED` parity).
+    pub const ORDERED: [Self; 12] = [
+        Self::Opaque3d,
+        Self::World2d,
+        Self::LightingAndGrade,
+        Self::Transition,
+        Self::Composite,
+        Self::PostLights,
+        Self::PostContactShadows,
+        Self::PostBloom,
+        Self::PostDepthOfField,
+        Self::PostFog,
+        Self::Ui,
+        Self::DebugOverlay,
+    ];
+
     /// Canonical 5-stage native-resolution post-composite stack (`origin/main:RenderPhase::POST_STACK` parity).
     pub const POST_STACK: [Self; 5] = [
         Self::PostLights,
@@ -88,6 +487,31 @@ impl RenderPhase2d {
         Self::PostDepthOfField,
         Self::PostFog,
     ];
+
+    /// Target resolution space of this phase under optional 3D coexistence `route`.
+    #[must_use]
+    pub const fn resolution(self, route: Option<Opaque3dRoute2d>) -> PhaseResolution2d {
+        match self {
+            Self::Opaque3d => match route {
+                Some(Opaque3dRoute2d::Native) => PhaseResolution2d::Native,
+                Some(Opaque3dRoute2d::PixelArtSceneTarget) | None => PhaseResolution2d::Internal,
+            },
+            Self::ShadowMask | Self::Occlusion | Self::World2d => PhaseResolution2d::Internal,
+            Self::LightingAndGrade | Self::Transition => match route {
+                Some(Opaque3dRoute2d::Native) => PhaseResolution2d::Native,
+                Some(Opaque3dRoute2d::PixelArtSceneTarget) | None => PhaseResolution2d::Internal,
+            },
+            Self::Ui => PhaseResolution2d::Ui,
+            Self::Composite
+            | Self::PostLights
+            | Self::PostContactShadows
+            | Self::PostBloom
+            | Self::PostDepthOfField
+            | Self::PostFog
+            | Self::ScreenOverlay
+            | Self::DebugOverlay => PhaseResolution2d::Native,
+        }
+    }
 }
 
 /// Authored `Stage::Post*` material bound to one stage in [`RenderPhase2d::POST_STACK`].
@@ -368,6 +792,15 @@ pub struct LookFrameStats2d {
     /// Authored `Stage::Post*` material draws encoded across [`RenderPhase2d::POST_STACK`].
     #[serde(default)]
     pub custom_post_draws: u32,
+    /// Hardware stencil cutout mask instances uploaded in `RenderPhase2d::World2d`.
+    #[serde(default)]
+    pub mask_instances: u32,
+    /// Hardware stencil cutout mask draw batches executed in `RenderPhase2d::World2d`.
+    #[serde(default)]
+    pub mask_draws: u32,
+    /// Debug/editor overlay draws encoded in `RenderPhase2d::DebugOverlay` (`0` on clean `S1` captures).
+    #[serde(default)]
+    pub debug_overlay_draws: u32,
 }
 
 /// Frame inputs supplied to [`LookPasses2d::encode_frame`] and [`LookPasses2d::render_frame`].
@@ -453,6 +886,9 @@ pub struct LookFrameMaterials2d<'a> {
     /// Ordered custom `Stage::Post*` materials bound to stages in [`RenderPhase2d::POST_STACK`],
     /// scissored strictly to `[layout.dst_origin_px, layout.dst_size_px]` so letterbox bars stay `[0, 0, 0, 255]`.
     pub custom_post_materials: &'a [RegisteredPostMaterial2d],
+    /// Optional 8-channel hardware stencil cutout writers ([`LitSpriteMaskInput2d`]) drawn before
+    /// stencil-tested `VisibleInsideMask` / `VisibleOutsideMask` [`LitSpriteInput2d`] receivers.
+    pub sprite_masks: &'a [LitSpriteMaskInput2d],
 }
 
 /// Lazy, zero-overhead-when-disabled 2.5D Look-stack frame orchestrator
@@ -657,13 +1093,29 @@ impl LookPasses2d {
     /// (with physical caster separation), [`Transition2dPass`], and the full 5-stage native +
     /// programmable [`RenderPhase2d::POST_STACK`] onto `enc` in a single atomic command buffer
     /// (zero mid-frame `gpu.try_submit`).
-    #[allow(clippy::too_many_lines)]
     pub fn encode_frame_with_materials(
         &mut self,
         gpu: &mut GpuDevice,
         enc: &mut FrameEncoder,
         frame: &LookFrame2d<'_>,
+        materials: Option<&mut LookFrameMaterials2d<'_>>,
+    ) -> Result<LookFrameStats2d, GpuError> {
+        self.encode_frame_with_phases(gpu, enc, frame, materials, None)
+    }
+
+    /// Full 12-phase [`RenderPhase2d::ORDERED`] encoder entry point supporting `Opaque3d`
+    /// coexistence ([`Opaque3dRoute2d::PixelArtSceneTarget`] Route A2 and [`Opaque3dRoute2d::Native`]
+    /// Route B), 8-channel stencil [`LitSpriteMaskInput2d`] writers,
+    /// [`ZoomFrame2d`](crate::composite::ZoomFrame2d) letterbox bar
+    /// isolation, and the `ADR-0011` `S1` [`LookFramePhases2d::include_debug_overlay`] gate.
+    #[allow(clippy::too_many_lines)]
+    pub fn encode_frame_with_phases(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        frame: &LookFrame2d<'_>,
         mut materials: Option<&mut LookFrameMaterials2d<'_>>,
+        mut phases: Option<&mut LookFramePhases2d<'_>>,
     ) -> Result<LookFrameStats2d, GpuError> {
         let [scene_w, scene_h] = frame.scene_target_size;
         let [out_w, out_h] = frame.layout.surface_size_px;
@@ -705,6 +1157,33 @@ impl LookPasses2d {
 
         let mut active =
             ActiveLook2d::resolve_with_lut(frame.settings, frame.grade_lut_a.is_some());
+        let opaque_route = phases
+            .as_ref()
+            .and_then(|p| p.opaque_3d.as_ref().map(|(r, _)| *r));
+        if opaque_route.is_some() {
+            // `ADR-0010` §4: 3D coexistence suppresses 2D `PostLights` and 2D `PostFog` while
+            // keeping `Grade2dPass`, `Transition2dPass`, `WorldBloom2dPass`, `Ui`, and `DebugOverlay`.
+            active.lights = false;
+            active.fog = false;
+            if opaque_route == Some(Opaque3dRoute2d::Native) {
+                // On Route B (`Native`), `Grade2dPass` runs once post-overlay on native `post_target`.
+                active.light_grade_bypass = false;
+            }
+        }
+        let eff_sub_texel_frac = if opaque_route == Some(Opaque3dRoute2d::PixelArtSceneTarget) {
+            // Route A2 pins `shift = [0, 0]` so 3D `[1, 1, W*D, H*D]` aligns texel-for-texel.
+            [0.0, 0.0]
+        } else {
+            frame.sub_texel_frac
+        };
+        let mut bar_rgba = frame.layout.bar_rgba8;
+        bar_rgba[3] = 255;
+        let bar_clear_unorm = composite_clear_color_2d(bar_rgba, false);
+        let bar_clear_out = composite_clear_color_2d(bar_rgba, frame.output_format.is_srgb());
+        let base_scissor = frame
+            .layout
+            .scissor_rect_px
+            .and_then(|sc| intersect_scissor_2d(sc, [0, 0, out_w, out_h], [out_w, out_h]));
         let art_zoom = frame.art_zoom.max(1);
         let density = frame.layout.scene_density.max(1);
         let scene_zoom_u64 = u64::from(art_zoom)
@@ -1002,6 +1481,88 @@ impl LookPasses2d {
             None
         };
 
+        // Phase 1 (`ORDERED[0]`): Optional `Opaque3d` coexistence (`Route A2` or `Route B`, `ADR-0010` §4).
+        let mut route_b_post_target: Option<TextureHandle> = None;
+        if let Some(ph_ctx) = phases.as_deref_mut()
+            && let Some((route, encode_3d)) = ph_ctx.opaque_3d.as_mut()
+        {
+            match *route {
+                Opaque3dRoute2d::PixelArtSceneTarget => {
+                    let mut clear_atts = vec![ColorAttachment::clear_texture(
+                        frame.scene_target,
+                        frame.clear_scene.unwrap_or(ClearColor::BLACK),
+                    )];
+                    if let Some(share_tex) = lamp_share_target {
+                        clear_atts.push(ColorAttachment::clear_texture(
+                            share_tex,
+                            ClearColor::TRANSPARENT,
+                        ));
+                    }
+                    enc.render_pass(
+                        gpu,
+                        None,
+                        &RenderPassDesc {
+                            label: "opaque3d_a2_scene_clear_2d".to_owned(),
+                            color_attachments: clear_atts,
+                            depth_attachment: None,
+                        },
+                        |_rp| Ok(()),
+                    )?;
+                    let inner_rect = if scene_w >= 3 && scene_h >= 3 {
+                        [1, 1, scene_w - 2, scene_h - 2]
+                    } else {
+                        [0, 0, scene_w, scene_h]
+                    };
+                    encode_3d(
+                        gpu,
+                        enc,
+                        Opaque3dEncodeContext2d {
+                            route: Opaque3dRoute2d::PixelArtSceneTarget,
+                            color_target: frame.scene_target,
+                            color_format: TextureFormat::Rgba8Unorm,
+                            target_size: [scene_w, scene_h],
+                            viewport_rect: inner_rect,
+                            scissor_rect: inner_rect,
+                        },
+                    )?;
+                    executed_phases.push(RenderPhase2d::Opaque3d);
+                }
+                Opaque3dRoute2d::Native => {
+                    let pt = self.ensure_post_target(gpu, [out_w, out_h])?;
+                    route_b_post_target = Some(pt);
+                    enc.render_pass(
+                        gpu,
+                        None,
+                        &RenderPassDesc {
+                            label: "opaque3d_b_post_clear_2d".to_owned(),
+                            color_attachments: vec![ColorAttachment::clear_texture(
+                                pt,
+                                bar_clear_unorm,
+                            )],
+                            depth_attachment: None,
+                        },
+                        |_rp| Ok(()),
+                    )?;
+                    let b_rect = base_scissor
+                        .or_else(|| Self::clamped_aperture_rect(frame.layout))
+                        .unwrap_or([0, 0, out_w, out_h]);
+                    encode_3d(
+                        gpu,
+                        enc,
+                        Opaque3dEncodeContext2d {
+                            route: Opaque3dRoute2d::Native,
+                            color_target: pt,
+                            color_format: TextureFormat::Rgba8Unorm,
+                            target_size: [out_w, out_h],
+                            viewport_rect: b_rect,
+                            scissor_rect: b_rect,
+                        },
+                    )?;
+                    executed_phases.push(RenderPhase2d::Opaque3d);
+                }
+            }
+        }
+
         // 2. World2d (`Lit2dPass` shaded in `Lit`, or unlit sprite + `(Y + H)` oblique crossing).
         let lamp_scale =
             if frame.settings.lights.enabled && frame.settings.lights.intensity.is_finite() {
@@ -1018,10 +1579,18 @@ impl LookPasses2d {
                 1.0
             };
 
+        let sprite_masks_slice: &[LitSpriteMaskInput2d] =
+            materials.as_ref().map_or(&[], |m| m.sprite_masks);
+        let eff_world_clear = match opaque_route {
+            Some(Opaque3dRoute2d::PixelArtSceneTarget) => None,
+            Some(Opaque3dRoute2d::Native) => Some(ClearColor::TRANSPARENT),
+            None => frame.clear_scene,
+        };
         let should_encode_world = active.lit
             || !frame.sprites.is_empty()
+            || !sprite_masks_slice.is_empty()
             || !frame.oblique_meshes.is_empty()
-            || frame.clear_scene.is_some();
+            || eff_world_clear.is_some();
 
         // Physical caster separation (`origin/main` `LookFrame::caster_sprites()` parity):
         // `Shadow2dPass`, `ProxyMask2dPass`, and `OcclusionMap2dPass` above consumed `frame.sprites`
@@ -1054,6 +1623,8 @@ impl LookPasses2d {
             frame.sprites
         };
 
+        let mut mask_instances = 0_u32;
+        let mut mask_draws = 0_u32;
         if should_encode_world {
             if self.lit_pass.is_none() {
                 self.lit_pass = Some(Lit2dPass::new(gpu)?);
@@ -1064,12 +1635,14 @@ impl LookPasses2d {
             } else {
                 None
             };
-            let _ = lit.prepare_and_encode_with_shadow_resolve(
+            let sprite_masks_for_lit: &[LitSpriteMaskInput2d] =
+                materials.as_ref().map_or(&[], |m| m.sprite_masks);
+            let lit_stats = lit.prepare_and_encode_with_masks(
                 gpu,
                 enc,
                 &LitFrame2d {
                     color_target: frame.scene_target,
-                    clear_color: frame.clear_scene,
+                    clear_color: eff_world_clear,
                     lamp_share_target,
                     depth_stencil_target: None,
                     target_size: [scene_w, scene_h],
@@ -1085,8 +1658,11 @@ impl LookPasses2d {
                     sprites: lit_sprites_slice,
                     oblique_meshes: frame.oblique_meshes,
                 },
+                sprite_masks_for_lit,
                 in_pass_shadow_resolve,
             )?;
+            mask_instances = lit_stats.mask_instances;
+            mask_draws = lit_stats.mask_draws;
             lighting_stats.shadow_resolved = in_pass_shadow_resolve.is_some();
             executed_phases.push(RenderPhase2d::World2d);
         } else {
@@ -1125,8 +1701,10 @@ impl LookPasses2d {
             particle_instances = p_stats.instances;
         }
 
+        let defer_grade_and_transition_to_route_b = opaque_route == Some(Opaque3dRoute2d::Native);
         let mut grade_executed = false;
-        if active.grade
+        if !defer_grade_and_transition_to_route_b
+            && active.grade
             && let Some((lut_a_tex, lut_a_size)) = frame.grade_lut_a
         {
             if self.grade_pass.is_none() {
@@ -1155,24 +1733,26 @@ impl LookPasses2d {
             grade_executed = g_stats.executed;
         }
 
-        if active.lit || particle_instances > 0 || grade_executed {
+        if !defer_grade_and_transition_to_route_b
+            && (active.lit || particle_instances > 0 || grade_executed)
+        {
             executed_phases.push(RenderPhase2d::LightingAndGrade);
         }
 
         // Exact `f64` world-space top-left of the active viewport (accounting for the 1-density-texel
-        // sub-texel margin + fractional `sub_texel_frac`):
+        // sub-texel margin + fractional `eff_sub_texel_frac`):
         #[allow(clippy::cast_precision_loss)]
         let scene_origin_world_f64 = [
             w0_f64[0] + (rem_x as f64) / (scene_zoom_u64 as f64),
             w0_f64[1] + (rem_y as f64) / (scene_zoom_u64 as f64),
         ];
-        let clean_sub_x = if frame.sub_texel_frac[0].is_finite() {
-            f64::from(frame.sub_texel_frac[0].clamp(0.0, 1.0))
+        let clean_sub_x = if eff_sub_texel_frac[0].is_finite() {
+            f64::from(eff_sub_texel_frac[0].clamp(0.0, 1.0))
         } else {
             0.0
         };
-        let clean_sub_y = if frame.sub_texel_frac[1].is_finite() {
-            f64::from(frame.sub_texel_frac[1].clamp(0.0, 1.0))
+        let clean_sub_y = if eff_sub_texel_frac[1].is_finite() {
+            f64::from(eff_sub_texel_frac[1].clamp(0.0, 1.0))
         } else {
             0.0
         };
@@ -1206,7 +1786,7 @@ impl LookPasses2d {
         //      stay `[0, 0, 0, 255]`, and HUD/UI stays crisp above wipes/fades).
         let mut transition_executed = false;
         let has_transition_req = materials.as_ref().is_some_and(|m| m.transition.is_some());
-        if has_transition_req {
+        if !defer_grade_and_transition_to_route_b && has_transition_req {
             if self.transition_pass.is_none() {
                 self.transition_pass = Some(Transition2dPass::new(gpu)?);
             }
@@ -1232,7 +1812,8 @@ impl LookPasses2d {
             } else {
                 tp.release_snapshot(gpu)?;
             }
-        } else if let Some(tp) = &mut self.transition_pass {
+        } else if !defer_grade_and_transition_to_route_b && let Some(tp) = &mut self.transition_pass
+        {
             tp.release_snapshot(gpu)?;
         }
 
@@ -1325,7 +1906,10 @@ impl LookPasses2d {
         let mut active_focus = None;
         let mut has_custom_post = false;
         let q = frame.settings.quality;
-        if let Some(mat_ctx) = materials.as_ref() {
+        if q != LookQuality2d::Off
+            && opaque_route.is_none()
+            && let Some(mat_ctx) = materials.as_ref()
+        {
             if let Some(pe) = mat_ctx.post_effects {
                 contact_color = pe.contact_color;
                 if q >= LookQuality2d::Low {
@@ -1352,17 +1936,25 @@ impl LookPasses2d {
                     }
                 }
             }
-            if q != LookQuality2d::Off && mat_ctx.library.is_some() {
-                has_custom_post = mat_ctx
-                    .custom_post_materials
-                    .iter()
-                    .any(|m| RenderPhase2d::POST_STACK.contains(&m.phase));
-            }
         }
-        let has_post_contacts = contact_color[3].is_finite()
+        if q != LookQuality2d::Off
+            && let Some(mat_ctx) = materials.as_ref()
+            && mat_ctx.library.is_some()
+        {
+            has_custom_post = mat_ctx.custom_post_materials.iter().any(|m| {
+                if opaque_route.is_some() {
+                    m.phase == RenderPhase2d::PostBloom
+                } else {
+                    RenderPhase2d::POST_STACK.contains(&m.phase)
+                }
+            });
+        }
+        let has_post_contacts = opaque_route.is_none()
+            && contact_color[3].is_finite()
             && contact_color[3] > 0.0
             && !self.scratch_post_contacts.is_empty();
-        let needs_post_chain = active.needs_post_target()
+        let needs_post_chain = route_b_post_target.is_some()
+            || active.needs_post_target()
             || has_post_contacts
             || active_focus.is_some()
             || has_custom_post;
@@ -1384,10 +1976,25 @@ impl LookPasses2d {
                 frame.output_target,
                 frame.output_format,
                 frame.layout,
-                frame.sub_texel_frac,
+                eff_sub_texel_frac,
             )?;
             executed_phases.push(RenderPhase2d::Composite);
             let ui_quads_drawn = self.encode_optional_ui(gpu, enc, frame, &mut executed_phases)?;
+            let mut debug_overlay_draws = 0_u32;
+            if let Some(ph_ctx) = phases.as_deref_mut()
+                && ph_ctx.include_debug_overlay
+                && let Some(ov) = ph_ctx.debug_overlay.as_deref_mut()
+            {
+                debug_overlay_draws = ov.encode_overlay(
+                    gpu,
+                    enc,
+                    ph_ctx.overlay_ring.as_deref_mut(),
+                    frame.output_target,
+                    frame.output_format,
+                    [out_w, out_h],
+                )?;
+                executed_phases.push(RenderPhase2d::DebugOverlay);
+            }
 
             let allocated_lamp_share = self
                 .grade_pass
@@ -1419,14 +2026,89 @@ impl LookPasses2d {
                 post_contact_ellipses: 0,
                 post_dof_executed: false,
                 custom_post_draws: 0,
+                mask_instances,
+                mask_draws,
+                debug_overlay_draws,
             });
         }
 
-        // Intermediate `Rgba8Unorm` `post_target` receives `Composite` (in raw sRGB bytes, so
-        // `dst_format = TextureFormat::Rgba8Unorm`), followed by `PostLights`, `WorldBloom`, and
-        // final `PostResolve` onto `frame.output_target` (`frame.output_format`).
-        let post_target = self.ensure_post_target(gpu, [out_w, out_h])?;
-        {
+        // Intermediate `Rgba8Unorm` `post_target` receives `Composite` (or `OverlayComposite` over
+        // Route B native 3D), followed by `POST_STACK` and final `PostResolve` onto `output_target`.
+        let post_target = match route_b_post_target {
+            Some(pt) => pt,
+            None => self.ensure_post_target(gpu, [out_w, out_h])?,
+        };
+        if defer_grade_and_transition_to_route_b {
+            {
+                let comp = self.composite.as_mut().expect("composite ensured");
+                comp.encode_overlay_to_texture(
+                    gpu,
+                    enc,
+                    frame.scene_target,
+                    post_target,
+                    TextureFormat::Rgba8Unorm,
+                    frame.layout,
+                    eff_sub_texel_frac,
+                )?;
+                executed_phases.push(RenderPhase2d::Composite);
+            }
+            if active.grade
+                && let Some((lut_a_tex, lut_a_size)) = frame.grade_lut_a
+            {
+                if self.grade_pass.is_none() {
+                    self.grade_pass = Some(Grade2dPass::new(gpu)?);
+                }
+                let gp = self.grade_pass.as_mut().expect("grade_pass ensured");
+                let g_stats = gp.encode(
+                    gpu,
+                    enc,
+                    &GradeFrame2d {
+                        scene_target: post_target,
+                        scene_size_texels: [out_w, out_h],
+                        lut_a_texture: lut_a_tex,
+                        lut_a_size,
+                        lut_b: frame.grade_lut_b,
+                        blend: frame.settings.grade.blend,
+                        strength: frame.settings.grade.strength,
+                        lamp_share_texture: None,
+                        bypass: 0.0,
+                    },
+                )?;
+                grade_executed = g_stats.executed;
+            }
+            if active.lit || particle_instances > 0 || grade_executed {
+                executed_phases.push(RenderPhase2d::LightingAndGrade);
+            }
+            if has_transition_req {
+                if self.transition_pass.is_none() {
+                    self.transition_pass = Some(Transition2dPass::new(gpu)?);
+                }
+                let tp = self
+                    .transition_pass
+                    .as_mut()
+                    .expect("transition_pass ensured");
+                let mat_ctx = materials.as_deref_mut().expect("checked above");
+                let req = mat_ctx.transition.expect("checked above");
+                transition_executed = tp.encode(
+                    gpu,
+                    enc,
+                    post_target,
+                    [out_w, out_h],
+                    base_scissor,
+                    frame.settings.reduced_motion,
+                    req,
+                    mat_ctx.library.as_deref_mut(),
+                    post_mat_view,
+                )?;
+                if transition_executed {
+                    executed_phases.push(RenderPhase2d::Transition);
+                } else {
+                    tp.release_snapshot(gpu)?;
+                }
+            } else if let Some(tp) = &mut self.transition_pass {
+                tp.release_snapshot(gpu)?;
+            }
+        } else {
             let comp = self.composite.as_mut().expect("composite ensured");
             comp.encode_to_texture(
                 gpu,
@@ -1435,7 +2117,7 @@ impl LookPasses2d {
                 post_target,
                 TextureFormat::Rgba8Unorm,
                 frame.layout,
-                frame.sub_texel_frac,
+                eff_sub_texel_frac,
             )?;
             executed_phases.push(RenderPhase2d::Composite);
         }
@@ -1448,15 +2130,15 @@ impl LookPasses2d {
         let shift = frame
             .layout
             .texel_upscale()
-            .map_or([0, 0], |ts| sub_pixel_shift_2d(frame.sub_texel_frac, ts));
+            .map_or([0, 0], |ts| sub_pixel_shift_2d(eff_sub_texel_frac, ts));
         let clean_frac = [
-            if frame.sub_texel_frac[0].is_finite() {
-                frame.sub_texel_frac[0].clamp(0.0, 1.0)
+            if eff_sub_texel_frac[0].is_finite() {
+                eff_sub_texel_frac[0].clamp(0.0, 1.0)
             } else {
                 0.0
             },
-            if frame.sub_texel_frac[1].is_finite() {
-                frame.sub_texel_frac[1].clamp(0.0, 1.0)
+            if eff_sub_texel_frac[1].is_finite() {
+                eff_sub_texel_frac[1].clamp(0.0, 1.0)
             } else {
                 0.0
             },
@@ -1487,7 +2169,10 @@ impl LookPasses2d {
             globals: frame.globals_vec4,
         };
 
-        let aperture_rect = Self::clamped_aperture_rect(frame.layout);
+        let aperture_rect = match (Self::clamped_aperture_rect(frame.layout), base_scissor) {
+            (Some(ap), Some(sc)) => intersect_scissor_2d(ap, sc, [out_w, out_h]),
+            (ap, _) => ap,
+        };
         let mut custom_post_draws = 0_u32;
 
         // Stage 1 / POST_STACK[0]: PostLights (built-in + custom PostLights materials)
@@ -1513,19 +2198,21 @@ impl LookPasses2d {
                     .post_lights_pass
                     .as_mut()
                     .expect("post_lights_pass ensured");
-                post_light_instances = pl_pass.apply(
+                post_light_instances = pl_pass.apply_scissored(
                     gpu,
                     enc,
                     post_target,
                     &post_view,
                     &self.scratch_light_instances,
+                    frame.layout.scissor_rect_px,
                 )?;
                 if post_light_instances > 0 {
                     post_lights_phase_ran = true;
                 }
             }
         }
-        if has_custom_post
+        if opaque_route.is_none()
+            && has_custom_post
             && let Some(rect) = aperture_rect
             && let Some(mat_ctx) = materials.as_deref_mut()
             && let Some(lib) = mat_ctx.library.as_deref_mut()
@@ -1577,7 +2264,8 @@ impl LookPasses2d {
                 post_contacts_phase_ran = true;
             }
         }
-        if has_custom_post
+        if opaque_route.is_none()
+            && has_custom_post
             && let Some(rect) = aperture_rect
             && let Some(mat_ctx) = materials.as_deref_mut()
             && let Some(lib) = mat_ctx.library.as_deref_mut()
@@ -1684,7 +2372,8 @@ impl LookPasses2d {
                 post_dof_phase_ran = true;
             }
         }
-        if has_custom_post
+        if opaque_route.is_none()
+            && has_custom_post
             && let Some(rect) = aperture_rect
             && let Some(mat_ctx) = materials.as_deref_mut()
             && let Some(lib) = mat_ctx.library.as_deref_mut()
@@ -1772,7 +2461,8 @@ impl LookPasses2d {
             vignette_params: [vig_w, 0.0, 0.0, 0.0],
         };
 
-        let has_custom_post_fog = has_custom_post
+        let has_custom_post_fog = opaque_route.is_none()
+            && has_custom_post
             && aperture_rect.is_some()
             && materials.as_ref().is_some_and(|m| {
                 m.custom_post_materials
@@ -1793,7 +2483,7 @@ impl LookPasses2d {
                     .post_resolve_pass
                     .as_mut()
                     .expect("post_resolve_pass ensured");
-                pr.encode(
+                pr.encode_with_clear_and_scissor(
                     gpu,
                     enc,
                     post_target,
@@ -1803,6 +2493,8 @@ impl LookPasses2d {
                     &resolve_unorm,
                     bloom_glow_tex,
                     fog_tex_opt,
+                    bar_clear_unorm,
+                    frame.layout.scissor_rect_px,
                 )?;
             }
             let rect = aperture_rect.expect("checked above");
@@ -1837,7 +2529,7 @@ impl LookPasses2d {
                 .post_resolve_pass
                 .as_mut()
                 .expect("post_resolve_pass ensured");
-            pr.encode(
+            pr.encode_with_clear_and_scissor(
                 gpu,
                 enc,
                 fog_scratch,
@@ -1847,6 +2539,8 @@ impl LookPasses2d {
                 &identity_resolve,
                 None,
                 None,
+                bar_clear_out,
+                frame.layout.scissor_rect_px,
             )?;
         } else {
             self.release_post_fog_scratch(gpu)?;
@@ -1854,7 +2548,7 @@ impl LookPasses2d {
                 .post_resolve_pass
                 .as_mut()
                 .expect("post_resolve_pass ensured");
-            pr.encode(
+            pr.encode_with_clear_and_scissor(
                 gpu,
                 enc,
                 post_target,
@@ -1864,10 +2558,29 @@ impl LookPasses2d {
                 &resolve_u,
                 bloom_glow_tex,
                 fog_tex_opt,
+                bar_clear_out,
+                frame.layout.scissor_rect_px,
             )?;
         }
-        executed_phases.push(RenderPhase2d::PostFog);
+        if opaque_route.is_none() || active.vignette {
+            executed_phases.push(RenderPhase2d::PostFog);
+        }
         let ui_quads_drawn = self.encode_optional_ui(gpu, enc, frame, &mut executed_phases)?;
+        let mut debug_overlay_draws = 0_u32;
+        if let Some(ph_ctx) = phases
+            && ph_ctx.include_debug_overlay
+            && let Some(ov) = ph_ctx.debug_overlay.as_deref_mut()
+        {
+            debug_overlay_draws = ov.encode_overlay(
+                gpu,
+                enc,
+                ph_ctx.overlay_ring.as_deref_mut(),
+                frame.output_target,
+                frame.output_format,
+                [out_w, out_h],
+            )?;
+            executed_phases.push(RenderPhase2d::DebugOverlay);
+        }
 
         let allocated_lamp_share = self
             .grade_pass
@@ -1899,6 +2612,9 @@ impl LookPasses2d {
             post_contact_ellipses,
             post_dof_executed,
             custom_post_draws,
+            mask_instances,
+            mask_draws,
+            debug_overlay_draws,
         })
     }
 
@@ -1918,8 +2634,19 @@ impl LookPasses2d {
         frame: &LookFrame2d<'_>,
         materials: Option<&mut LookFrameMaterials2d<'_>>,
     ) -> Result<LookFrameStats2d, GpuError> {
+        self.render_frame_with_phases(gpu, frame, materials, None)
+    }
+
+    /// Convenience single-submission wrapper around [`Self::encode_frame_with_phases`] + [`GpuDevice::try_submit`].
+    pub fn render_frame_with_phases(
+        &mut self,
+        gpu: &mut GpuDevice,
+        frame: &LookFrame2d<'_>,
+        materials: Option<&mut LookFrameMaterials2d<'_>>,
+        phases: Option<&mut LookFramePhases2d<'_>>,
+    ) -> Result<LookFrameStats2d, GpuError> {
         let mut enc = gpu.create_encoder("look_passes_2d_frame");
-        let stats = self.encode_frame_with_materials(gpu, &mut enc, frame, materials)?;
+        let stats = self.encode_frame_with_phases(gpu, &mut enc, frame, materials, phases)?;
         gpu.try_submit(enc)?;
         Ok(stats)
     }

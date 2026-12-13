@@ -3413,3 +3413,82 @@ fn repro_s40_bug2_ring_does_not_starve_recovery_budget_and_policy_caps_below_def
     ring.destroy(&mut gpu).unwrap();
     gpu.destroy_texture(tex).unwrap();
 }
+
+#[test]
+fn repro_s41_bug1_ticks_to_nanos_u128_left_shift_overflow_must_saturate_to_u64_max() {
+    use engine_gpu::ticks_to_nanos;
+
+    // prod = (1 << 63) * (1 << 23) = 1 << 86; exp2 = 65 - 23 = 42 (< 64).
+    // (1_u128 << 86).checked_shl(42) == Some(0), which previously wrapped to 0 instead of u64::MAX!
+    let ns_a = ticks_to_nanos(0, 1_u64 << 63, 2.0_f32.powi(65));
+    assert_eq!(
+        ns_a,
+        u64::MAX,
+        "ticks_to_nanos overflow shifted past bit 127 must saturate to u64::MAX, got {ns_a}"
+    );
+
+    let ns_b = ticks_to_nanos(0, 1_u64 << 42, 2.0_f32.powi(86));
+    assert_eq!(
+        ns_b,
+        u64::MAX,
+        "ticks_to_nanos with shift=63 must saturate to u64::MAX instead of wrapping to 0, got {ns_b}"
+    );
+}
+
+#[cfg(feature = "naga-validate")]
+#[test]
+fn repro_s41_bug2_webgl2_shader_contract_rejects_non_core_glsl_extensions_and_entryless_modules() {
+    use engine_gpu::{ShaderContract, ShaderTier, validate_contract};
+
+    // 1. textureSampleCompare on texture_depth_2d_array with const offset causes naga GLSL ES 3.00
+    //    to emit `#extension GL_EXT_texture_shadow_lod : require`, which is illegal in WebGL2!
+    let shadow_arr_offset_wgsl = r#"
+        @group(0) @binding(0) var shadow_arr: texture_depth_2d_array;
+        @group(0) @binding(1) var shadow_cmp: sampler_comparison;
+
+        @vertex
+        fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+            let x = f32(vi & 1u) * 2.0 - 1.0;
+            return vec4<f32>(x, 0.0, 0.0, 1.0);
+        }
+
+        @fragment
+        fn fs_main() -> @location(0) vec4<f32> {
+            let vis = textureSampleCompare(
+                shadow_arr,
+                shadow_cmp,
+                vec2<f32>(0.5, 0.5),
+                0,
+                0.5,
+                vec2<i32>(1, 0),
+            );
+            return vec4<f32>(vis, vis, vis, 1.0);
+        }
+    "#;
+    let ext_res = validate_contract(&ShaderContract {
+        name: "webgl2_shadow_array_offset".to_owned(),
+        contract_version: 1,
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: shadow_arr_offset_wgsl.to_owned(),
+        entry_points: Vec::new(),
+        fallback_shader: None,
+    });
+    assert!(
+        ext_res.is_err(),
+        "WebGl2Compat must reject WGSL that requires non-WebGL2 `#extension GL_EXT_texture_shadow_lod`, got {ext_res:?}"
+    );
+
+    // 2. A WGSL module with zero entry points must not validate as a runnable shader!
+    let entryless_res = validate_contract(&ShaderContract {
+        name: "entryless_module".to_owned(),
+        contract_version: 1,
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: "struct OnlyStruct { a: vec4<f32> }\n".to_owned(),
+        entry_points: Vec::new(),
+        fallback_shader: None,
+    });
+    assert!(
+        entryless_res.is_err(),
+        "validate_contract must reject WGSL modules with zero entry points, got {entryless_res:?}"
+    );
+}

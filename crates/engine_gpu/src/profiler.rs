@@ -63,12 +63,10 @@ pub fn ticks_to_nanos(begin_tick: u64, end_tick: u64, period_ns: f32) -> u64 {
         let Ok(shift) = u32::try_from(exp2) else {
             return u64::MAX;
         };
-        if shift >= 64 {
+        if shift >= 64 || prod > (u128::from(u64::MAX) >> shift) {
             return u64::MAX;
         }
-        prod.checked_shl(shift)
-            .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(u64::MAX)
+        u64::try_from(prod << shift).unwrap_or(u64::MAX)
     } else {
         let shift = u32::try_from(-exp2).unwrap_or(150);
         if shift > 128 {

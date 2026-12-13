@@ -327,7 +327,7 @@ impl SkinnedMesh2d {
             vertices,
             indices,
             texture,
-            uv_rect,
+            uv_rect: clean_uv_rect,
             blend: BlendMode::AlphaBlend,
             layer,
             sort_y_offset: 0.0,
@@ -464,10 +464,55 @@ impl SkinnedMesh2d {
 
         let ov = swaps.and_then(|s| s.overrides.get(&self.slot_name));
         let texture = ov.map_or(self.texture, |o| Some(o.texture));
-        let dst_uv = ov.map_or(self.uv_rect, |o| o.uv_rect);
+        let raw_src_uv = self.uv_rect;
+        let src_uv = [
+            if raw_src_uv[0].is_finite() {
+                f64::from(raw_src_uv[0])
+            } else {
+                0.0
+            },
+            if raw_src_uv[1].is_finite() {
+                f64::from(raw_src_uv[1])
+            } else {
+                0.0
+            },
+            if raw_src_uv[2].is_finite() {
+                f64::from(raw_src_uv[2])
+            } else {
+                1.0
+            },
+            if raw_src_uv[3].is_finite() {
+                f64::from(raw_src_uv[3])
+            } else {
+                1.0
+            },
+        ];
+        let raw_dst_uv = ov.map_or(raw_src_uv, |o| o.uv_rect);
+        let dst_uv = [
+            if raw_dst_uv[0].is_finite() {
+                f64::from(raw_dst_uv[0])
+            } else {
+                0.0
+            },
+            if raw_dst_uv[1].is_finite() {
+                f64::from(raw_dst_uv[1])
+            } else {
+                0.0
+            },
+            if raw_dst_uv[2].is_finite() {
+                f64::from(raw_dst_uv[2])
+            } else {
+                1.0
+            },
+            if raw_dst_uv[3].is_finite() {
+                f64::from(raw_dst_uv[3])
+            } else {
+                1.0
+            },
+        ];
         let ov_tint = ov.and_then(|o| o.tint).unwrap_or([1.0, 1.0, 1.0, 1.0]);
-        let src_du = (self.uv_rect[2] - self.uv_rect[0]).abs().max(1e-6);
-        let src_dv = (self.uv_rect[3] - self.uv_rect[1]).abs().max(1e-6);
+        let src_du = src_uv[2] - src_uv[0];
+        let src_dv = src_uv[3] - src_uv[1];
         let remap_uv = ov.is_some();
 
         let clean_root = [
@@ -540,17 +585,19 @@ impl SkinnedMesh2d {
                 if sv.uv[1].is_finite() { sv.uv[1] } else { 0.0 },
             ];
             let uv = if remap_uv {
-                let fx = ((f64::from(raw_uv[0]) - f64::from(self.uv_rect[0])) / f64::from(src_du))
-                    .clamp(0.0, 1.0);
-                let fy = ((f64::from(raw_uv[1]) - f64::from(self.uv_rect[1])) / f64::from(src_dv))
-                    .clamp(0.0, 1.0);
+                let fx = if src_du.abs() > 1.0e-9 {
+                    ((f64::from(raw_uv[0]) - src_uv[0]) / src_du).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let fy = if src_dv.abs() > 1.0e-9 {
+                    ((f64::from(raw_uv[1]) - src_uv[1]) / src_dv).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 [
-                    clamp_f64_to_f32_finite(
-                        f64::from(dst_uv[0]) + (f64::from(dst_uv[2]) - f64::from(dst_uv[0])) * fx,
-                    ),
-                    clamp_f64_to_f32_finite(
-                        f64::from(dst_uv[1]) + (f64::from(dst_uv[3]) - f64::from(dst_uv[1])) * fy,
-                    ),
+                    clamp_f64_to_f32_finite(dst_uv[0] + (dst_uv[2] - dst_uv[0]) * fx),
+                    clamp_f64_to_f32_finite(dst_uv[1] + (dst_uv[3] - dst_uv[1]) * fy),
                 ]
             } else {
                 raw_uv

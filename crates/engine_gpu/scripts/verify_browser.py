@@ -674,6 +674,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 or stats2d.get("particle_instances") != 1
                 or stats2d.get("ui_quads_drawn") != 1
                 or stats2d.get("surface_and_post_stack_verified") is not True
+                or stats2d.get("stencil_cache_phases_verified") is not True
                 or stats2d.get("all_three_tiers_verified") is not True
                 or stats2d.get("shadow_cpu_parity_ok") is not True
             ):

@@ -287,14 +287,18 @@ pub fn compute_visibility_polygon_2d(
     } else {
         0.15
     };
-    let clean_cone = cone.map(|(dir_rad, half_rad)| {
+    let clean_cone = cone.and_then(|(dir_rad, half_rad)| {
         let d = if dir_rad.is_finite() { dir_rad } else { 0.0 };
         let h = if half_rad.is_finite() {
             half_rad.clamp(0.02, std::f32::consts::PI)
         } else {
             0.5
         };
-        (d, h)
+        if h >= std::f32::consts::PI - 1.0e-5 {
+            None
+        } else {
+            Some((d, h))
+        }
     });
     let r = if radius_px.is_finite() {
         radius_px.clamp(0.0, 1.0e7)
@@ -530,7 +534,7 @@ impl FogOfWarGrid2d {
             },
         ];
         let clean_cs = if cell_size_px.is_finite() && cell_size_px > 0.0 {
-            cell_size_px.max(1.0)
+            cell_size_px.max(1.0e-4)
         } else {
             1.0
         };
@@ -1055,15 +1059,11 @@ fn point_in_triangle_f64(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> 
     if !area2.is_finite() || area2.abs() <= 1e-12 {
         return false;
     }
-    let d1 = cross(p, a, b);
-    let d2 = cross(p, b, c);
-    let d3 = cross(p, c, a);
-    if !d1.is_finite() || !d2.is_finite() || !d3.is_finite() {
-        return false;
-    }
-    let has_neg = (d1 < -1e-7) || (d2 < -1e-7) || (d3 < -1e-7);
-    let has_pos = (d1 > 1e-7) || (d2 > 1e-7) || (d3 > 1e-7);
-    !(has_neg && has_pos)
+    let inv_area2 = 1.0 / area2;
+    let w0 = cross(p, b, c) * inv_area2;
+    let w1 = cross(p, c, a) * inv_area2;
+    let w2 = cross(p, a, b) * inv_area2;
+    w0.is_finite() && w1.is_finite() && w2.is_finite() && w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6
 }
 
 #[inline]

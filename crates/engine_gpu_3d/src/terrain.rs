@@ -541,14 +541,22 @@ impl Heightfield3d {
             let y = (f64::from(self.height_at_grid(ix, iz)) - f64::from(y_drop))
                 .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
             let n_arr = self.normal_at_grid(ix, iz);
-            let n = Vec3::from_array(n_arr);
-            let raw_t = if n.x.abs() > 0.9 { Vec3::Z } else { Vec3::X };
-            let t = (raw_t - n * n.dot(raw_t)).normalize_or(Vec3::Z);
+            let nd = glam::DVec3::new(
+                f64::from(n_arr[0]),
+                f64::from(n_arr[1]),
+                f64::from(n_arr[2]),
+            );
+            let proj_u = glam::DVec3::X - nd * nd.x;
+            let td = proj_u.try_normalize().unwrap_or_else(|| {
+                glam::DVec3::new(0.0, if nd.x <= 0.0 { 1.0 } else { -1.0 }, 0.0)
+            });
+            #[allow(clippy::cast_possible_truncation)]
+            let t = Vec3::new(td.x as f32, td.y as f32, td.z as f32);
             Vertex3d {
                 position: [px, y, pz],
                 normal: n_arr,
                 uv: [fx * inv_max_x * uv_rep, fz * inv_max_z * uv_rep],
-                tangent: [t.x, t.y, t.z, 1.0],
+                tangent: [t.x, t.y, t.z, -1.0],
                 joints_packed: 0,
                 weights: [255, 0, 0, 0],
             }

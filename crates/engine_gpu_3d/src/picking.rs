@@ -14,9 +14,7 @@
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
-use crate::camera3d::{
-    Camera3d, ProjectionMode3d, f64_to_f32_camera_rel, normal_matrix_from_model,
-};
+use crate::camera3d::{Camera3d, ProjectionMode3d};
 use crate::debris3d::{DebrisBatchPool3d, DebrisChunkInput3d, DebrisMaterialEntry3d};
 use crate::geometry::MeshData3d;
 use crate::renderer3d::{MeshHandle3d, Scene3d};
@@ -653,27 +651,47 @@ pub fn ray_intersect_plane(
     }
     let dir = normalize_vec3_f64_or_picking(ray.direction, Vec3::NEG_Z);
     let n = normalize_vec3_f64_or_picking(plane_normal, Vec3::Y);
-    let denom = dir.dot(n);
-    if denom.abs() < 1e-7 {
+    let dir_d = glam::DVec3::new(f64::from(dir.x), f64::from(dir.y), f64::from(dir.z))
+        .try_normalize()
+        .unwrap_or(glam::DVec3::NEG_Z);
+    let n_d = if plane_normal.iter().all(|v| v.is_finite()) {
+        let raw = glam::DVec3::new(
+            f64::from(plane_normal[0]),
+            f64::from(plane_normal[1]),
+            f64::from(plane_normal[2]),
+        );
+        let max_abs = raw.abs().max_element();
+        if max_abs > 1e-12 {
+            (raw / max_abs).try_normalize().unwrap_or(glam::DVec3::Y)
+        } else {
+            glam::DVec3::Y
+        }
+    } else {
+        glam::DVec3::Y
+    };
+    let denom_d = dir_d.dot(n_d);
+    if !denom_d.is_finite() || denom_d.abs() < 1e-7 {
         return None;
     }
-    let back_face = denom > 0.0;
+    let back_face = denom_d > 0.0;
     if back_face && !double_sided {
         return None;
     }
-    let diff = Vec3::new(
-        f64_to_f32_camera_rel(plane_point_world[0] - ray.origin_world[0]),
-        f64_to_f32_camera_rel(plane_point_world[1] - ray.origin_world[1]),
-        f64_to_f32_camera_rel(plane_point_world[2] - ray.origin_world[2]),
-    );
-    let t = diff.dot(n) / denom;
+    let diff_d =
+        glam::DVec3::from_array(plane_point_world) - glam::DVec3::from_array(ray.origin_world);
+    let t_d = diff_d.dot(n_d) / denom_d;
+    if !t_d.is_finite() || !(0.0..=f64::from(max_distance)).contains(&t_d) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let t = t_d as f32;
     if !(0.0..=max_distance).contains(&t) {
         return None;
     }
     let oriented_n = if back_face { -n } else { n };
     Some(RayHit3d {
         distance: t,
-        point_world: ray.point_at(f64::from(t)),
+        point_world: ray.point_at(t_d),
         normal_world: oriented_n.to_array(),
         triangle_index: ANALYTIC_TRIANGLE_INDEX,
         barycentric: [0.0, 0.0],
@@ -843,29 +861,81 @@ pub fn ray_intersect_mesh_rot_scale(
         return None;
     }
     let world_dir = normalize_vec3_f64_or_picking(ray.direction, Vec3::NEG_Z);
-    // Subtract ray origin and object position in f64 before entering local f32 space.
-    let rel_origin = Vec3::new(
-        f64_to_f32_camera_rel(ray.origin_world[0] - position_world[0]),
-        f64_to_f32_camera_rel(ray.origin_world[1] - position_world[1]),
-        f64_to_f32_camera_rel(ray.origin_world[2] - position_world[2]),
-    );
+    let world_dir_d = glam::DVec3::new(
+        f64::from(world_dir.x),
+        f64::from(world_dir.y),
+        f64::from(world_dir.z),
+    )
+    .try_normalize()
+    .unwrap_or(glam::DVec3::NEG_Z);
+    // Subtract ray origin and object position in f64 and invert the 3x3 basis in f64 with
+    // scale-normalized rank check so millimeter-authored (`1e-4`) and vista-scaled meshes stay pickable!
+    let rel_origin_d =
+        glam::DVec3::from_array(ray.origin_world) - glam::DVec3::from_array(position_world);
     let upper = Mat3::from_mat4(rot_scale);
-    let det = upper.determinant();
-    if !det.is_finite() || det.abs() < 1e-9 {
+    let c0 = glam::DVec3::new(
+        f64::from(upper.x_axis.x),
+        f64::from(upper.x_axis.y),
+        f64::from(upper.x_axis.z),
+    );
+    let c1 = glam::DVec3::new(
+        f64::from(upper.y_axis.x),
+        f64::from(upper.y_axis.y),
+        f64::from(upper.y_axis.z),
+    );
+    let c2 = glam::DVec3::new(
+        f64::from(upper.z_axis.x),
+        f64::from(upper.z_axis.y),
+        f64::from(upper.z_axis.z),
+    );
+    let l0 = c0.length();
+    let l1 = c1.length();
+    let l2 = c2.length();
+    if !l0.is_finite()
+        || !l1.is_finite()
+        || !l2.is_finite()
+        || l0 < 1e-20
+        || l1 < 1e-20
+        || l2 < 1e-20
+    {
         return None;
     }
-    let inv_upper = upper.inverse();
-    let local_origin = inv_upper * rel_origin;
-    let local_dir_raw = inv_upper * world_dir;
-    let local_dir_len = local_dir_raw.length();
-    if !local_dir_len.is_finite() || local_dir_len < 1e-9 {
+    let upper_d = glam::DMat3::from_cols(c0, c1, c2);
+    let det_d = upper_d.determinant();
+    let vol_scale = l0 * l1 * l2;
+    if !det_d.is_finite() || !vol_scale.is_finite() || det_d.abs() < 1e-12 * vol_scale {
         return None;
     }
-    let local_dir = local_dir_raw / local_dir_len;
-    // Distance conversion: world_t = local_t / local_dir_len, so max_local_t = eff_max_distance * local_dir_len.
+    let inv_upper_d = upper_d.inverse();
+    let local_origin_d = inv_upper_d * rel_origin_d;
+    let local_dir_raw_d = inv_upper_d * world_dir_d;
+    let local_dir_len_d = local_dir_raw_d.length();
+    if !local_dir_len_d.is_finite() || local_dir_len_d < 1e-20 {
+        return None;
+    }
+    let local_dir_d = local_dir_raw_d / local_dir_len_d;
+    #[allow(clippy::cast_possible_truncation)]
+    let local_origin = Vec3::new(
+        local_origin_d
+            .x
+            .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+        local_origin_d
+            .y
+            .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+        local_origin_d
+            .z
+            .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    let local_dir = Vec3::new(
+        local_dir_d.x as f32,
+        local_dir_d.y as f32,
+        local_dir_d.z as f32,
+    );
+    // Distance conversion: world_t = local_t / local_dir_len_d, so max_local_t = eff_max_distance * local_dir_len_d.
     #[allow(clippy::cast_possible_truncation)]
     let mut best_local_t =
-        (f64::from(eff_max_distance) * f64::from(local_dir_len)).min(f64::from(f32::MAX)) as f32;
+        (f64::from(eff_max_distance) * local_dir_len_d).min(f64::from(f32::MAX)) as f32;
     if !best_local_t.is_finite() {
         return None;
     }
@@ -923,20 +993,40 @@ pub fn ray_intersect_mesh_rot_scale(
     }
 
     let (t_local, barycentric, local_n, triangle_index, back_face) = best?;
-    let world_t = t_local / local_dir_len;
+    let world_t_d = f64::from(t_local) / local_dir_len_d;
+    if !world_t_d.is_finite() || !(0.0..=f64::from(eff_max_distance)).contains(&world_t_d) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let world_t = world_t_d as f32;
     if !(0.0..=eff_max_distance).contains(&world_t) {
         return None;
     }
-    let nmat_cols = normal_matrix_from_model(rot_scale);
-    let nmat = Mat3::from_cols_array_2d(&nmat_cols);
-    let mut world_n = (nmat * local_n).normalize_or(-world_dir);
+    let local_n_d = glam::DVec3::new(
+        f64::from(local_n.x),
+        f64::from(local_n.y),
+        f64::from(local_n.z),
+    );
+    let world_n_raw_d = inv_upper_d.transpose() * local_n_d;
+    let wn_max = world_n_raw_d.abs().max_element();
+    let mut world_n = if wn_max.is_finite() && wn_max > 0.0 {
+        (world_n_raw_d / wn_max)
+            .try_normalize()
+            .map(|u| {
+                #[allow(clippy::cast_possible_truncation)]
+                Vec3::new(u.x as f32, u.y as f32, u.z as f32)
+            })
+            .unwrap_or(-world_dir)
+    } else {
+        -world_dir
+    };
     // Ensure normal faces the incoming ray even under mirrored scales.
     if world_n.dot(world_dir) > 0.0 {
         world_n = -world_n;
     }
     Some(RayHit3d {
         distance: world_t,
-        point_world: ray.point_at(f64::from(world_t)),
+        point_world: ray.point_at(world_t_d),
         normal_world: world_n.to_array(),
         triangle_index,
         barycentric,

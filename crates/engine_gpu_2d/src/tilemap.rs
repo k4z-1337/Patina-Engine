@@ -727,10 +727,13 @@ impl TilemapChunk2d {
         row: u32,
         projection: TileProjection2d,
     ) -> [f32; 2] {
-        let tl = self.cell_to_world_px(col, row, projection);
+        let tl = self.cell_to_world_px_f64(col, row, projection);
+        #[allow(clippy::cast_possible_truncation)]
         [
-            tl[0] + self.tile_size_px[0] * 0.5,
-            tl[1] + self.tile_size_px[1] * 0.5,
+            (tl[0] + f64::from(self.tile_size_px[0]) * 0.5)
+                .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+            (tl[1] + f64::from(self.tile_size_px[1]) * 0.5)
+                .clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
         ]
     }
 
@@ -795,7 +798,7 @@ impl TilemapChunk2d {
                         let ccy = (r as f64) * (th * 0.75) + th * 0.5;
                         let ex = (dx - ccx) / tw;
                         let ey = (dy - ccy) / th;
-                        let d2 = ex * ex + ey * ey;
+                        let d2 = ex * ex + (4.0 / 3.0) * ey * ey;
                         if best.is_none_or(|(_, _, bd)| d2 < bd) {
                             best = Some((c, r, d2));
                         }
@@ -819,7 +822,7 @@ impl TilemapChunk2d {
                         let ccy = (r as f64) * th + shift + th * 0.5;
                         let ex = (dx - ccx) / tw;
                         let ey = (dy - ccy) / th;
-                        let d2 = ex * ex + ey * ey;
+                        let d2 = (4.0 / 3.0) * ex * ex + ey * ey;
                         if best.is_none_or(|(_, _, bd)| d2 < bd) {
                             best = Some((c, r, d2));
                         }
@@ -1265,11 +1268,29 @@ impl TilemapChunk2d {
         let Some((c0, c1, r0, r1)) = self.visible_cell_bounds(camera) else {
             return Vec::new();
         };
-        let resolved = camera.resolve();
-        let ox = self.origin_px[0] - resolved.origin[0];
-        let oy = self.origin_px[1] - resolved.origin[1];
-        let tw = self.tile_size_px[0];
-        let th = self.tile_size_px[1];
+        let vw_half = f64::from(camera.viewport_px[0].max(1)) * 0.5;
+        let vh_half = f64::from(camera.viewport_px[1].max(1)) * 0.5;
+        let cx = if camera.center[0].is_finite() {
+            f64::from(camera.center[0])
+        } else {
+            0.0
+        };
+        let cy = if camera.center[1].is_finite() {
+            f64::from(camera.center[1])
+        } else {
+            0.0
+        };
+        let raw_cam_x0 = cx - vw_half;
+        let raw_cam_y0 = cy - vh_half;
+        let (cam_x0, cam_y0) = if camera.snap_to_texels {
+            (raw_cam_x0.floor(), raw_cam_y0.floor())
+        } else {
+            (raw_cam_x0, raw_cam_y0)
+        };
+        let orig_x = f64::from(self.origin_px[0]);
+        let orig_y = f64::from(self.origin_px[1]);
+        let tw_d = f64::from(self.tile_size_px[0]);
+        let th_d = f64::from(self.tile_size_px[1]);
 
         let cell_solid = |col: i64, row: i64| -> bool {
             if col < 0 || row < 0 {
@@ -1282,6 +1303,13 @@ impl TilemapChunk2d {
             id != 0 && is_solid(id)
         };
 
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
+
         let mut segs = Vec::new();
         for row in r0..r1 {
             for col in c0..c1 {
@@ -1290,12 +1318,12 @@ impl TilemapChunk2d {
                 if !cell_solid(ci, ri) {
                     continue;
                 }
-                #[allow(clippy::cast_precision_loss)]
-                let x0 = ox + (col as f32) * tw;
-                #[allow(clippy::cast_precision_loss)]
-                let y0 = oy + (row as f32) * th;
-                let x1 = x0 + tw;
-                let y1 = y0 + th;
+                let x0_d = (orig_x + f64::from(col) * tw_d) - cam_x0;
+                let y0_d = (orig_y + f64::from(row) * th_d) - cam_y0;
+                let x0 = clamp_f32(x0_d);
+                let y0 = clamp_f32(y0_d);
+                let x1 = clamp_f32(x0_d + tw_d);
+                let y1 = clamp_f32(y0_d + th_d);
                 if !cell_solid(ci, ri - 1) {
                     segs.push(ShadowSegment2d::new([x0, y0], [x1, y0]));
                 }

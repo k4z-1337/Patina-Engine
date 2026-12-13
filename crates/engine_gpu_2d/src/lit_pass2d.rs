@@ -24,11 +24,11 @@ use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode,
     BufferDesc, BufferHandle, BufferUsage, ClearColor, ColorAttachment, ColorTargetState,
-    CompareOp, CullMode, DepthAttachment, DepthState, FilterMode, FrameEncoder, GpuDevice,
-    GpuError, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineExt,
-    RenderPipelineHandle, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages,
-    StencilState, StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    ColorWriteMask, CompareOp, CullMode, DepthAttachment, DepthState, FilterMode, FrameEncoder,
+    GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc,
+    RenderPipelineExt, RenderPipelineHandle, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
+    ShaderStages, StencilOps, StencilState, StoreOp, TextureDesc, TextureFormat, TextureHandle,
+    TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +44,7 @@ use crate::proxy_occlusion2d::{
     CasterGroupKey2d, ExtractedDirectionalLight2d, OcclusionMap2dPass, ProxyCasterInput2d,
     ProxyInstance2d, ProxySpriteSource2d,
 };
-use crate::renderer::{MaskInteraction, SpriteMaskInteraction};
+use crate::renderer::{MAX_MASK_CHANNEL, MaskInteraction, SpriteMaskInteraction};
 use crate::shadow2d::{InPassShadowResolve2d, OpaqueBounds2d, ShadowCaster2d, ShadowCasterInput2d};
 use crate::sort_key::RenderLayer2d;
 use crate::world_space::OBLIQUE_HEIGHT_RANGE_2D;
@@ -748,6 +748,100 @@ impl LitSpriteInput2d {
     }
 }
 
+/// One alpha-cutout stencil mask writer quad for [`Lit2dPass`] (`0..=7` bitplane channel).
+///
+/// Writes `1 << channel` into the `Depth24PlusStencil8` stencil buffer (with
+/// [`ColorWriteMask::NONE`] and `depth_write = false`) wherever sampled alpha `> alpha_cutoff`,
+/// before stencil-tested [`LitSpriteInput2d`] draws (`VisibleInsideMask` / `VisibleOutsideMask`).
+#[derive(Debug, Clone)]
+pub struct LitSpriteMaskInput2d {
+    /// Deterministic tie-breaker ID (`u64`, never `usize` or pointer-derived).
+    pub stable_id: u64,
+    /// RGBA or indexed-palette GPU texture source.
+    pub source: ProxySpriteSource2d,
+    /// Full resident texture dimensions `[width, height]` in texels (`>= 1`).
+    pub texture_size: [u32; 2],
+    /// Source frame `[x, y, width, height]` in texture texels.
+    pub source_rect: [u32; 4],
+    /// `f64` world-space pivot/origin `[x, y]` in world pixels (`+100 km`-safe).
+    pub translation_world: [f64; 2],
+    /// Positive texel scale `[xscale, yscale]` (`[1.0, 1.0]` default).
+    pub scale_xy: [f32; 2],
+    /// Counter-clockwise rotation in radians around `pivot_px` (`0.0` default).
+    pub rotation_rad: f32,
+    /// Unflipped authored pivot `[px, py]` in source-frame texels (`[0.0, 0.0]` top-left default).
+    pub pivot_px: [f32; 2],
+    /// Horizontal mirror flag.
+    pub flip_x: bool,
+    /// Vertical mirror flag.
+    pub flip_y: bool,
+    /// Stencil bitplane channel (`0..=MAX_MASK_CHANNEL`, i.e. `0..=7`; `>= 8` is skipped cleanly).
+    pub channel: u8,
+    /// Alpha discard threshold (`(0.0..=1.0]`; non-finite or `<= 0.0` defaults to `0.5`, matching `ADR-0006`).
+    pub alpha_cutoff: f32,
+}
+
+impl LitSpriteMaskInput2d {
+    /// Convenience constructor for a `1x` top-left anchored RGBA cutout mask on `channel`.
+    #[must_use]
+    pub fn rect_rgba(
+        stable_id: u64,
+        texture: TextureHandle,
+        size_px: [u32; 2],
+        top_left_world: [f64; 2],
+        channel: u8,
+        alpha_cutoff: f32,
+    ) -> Self {
+        Self {
+            stable_id,
+            source: ProxySpriteSource2d::Rgba { texture },
+            texture_size: size_px,
+            source_rect: [0, 0, size_px[0], size_px[1]],
+            translation_world: top_left_world,
+            scale_xy: [1.0, 1.0],
+            rotation_rad: 0.0,
+            pivot_px: [0.0, 0.0],
+            flip_x: false,
+            flip_y: false,
+            channel,
+            alpha_cutoff,
+        }
+    }
+
+    /// Convenience constructor for a `1x` top-left anchored indexed-palette cutout mask on `channel`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rect_indexed(
+        stable_id: u64,
+        index_texture: TextureHandle,
+        palette_texture: TextureHandle,
+        palette_row: u32,
+        size_px: [u32; 2],
+        top_left_world: [f64; 2],
+        channel: u8,
+        alpha_cutoff: f32,
+    ) -> Self {
+        Self {
+            stable_id,
+            source: ProxySpriteSource2d::IndexedPalette {
+                index_texture,
+                palette_texture,
+                palette_row,
+            },
+            texture_size: size_px,
+            source_rect: [0, 0, size_px[0], size_px[1]],
+            translation_world: top_left_world,
+            scale_xy: [1.0, 1.0],
+            rotation_rad: 0.0,
+            pivot_px: [0.0, 0.0],
+            flip_x: false,
+            flip_y: false,
+            channel,
+            alpha_cutoff,
+        }
+    }
+}
+
 /// Telemetry returned by [`Lit2dPass::prepare_and_encode`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LitPassStats2d {
@@ -769,6 +863,12 @@ pub struct LitPassStats2d {
     pub oblique_meshes_drawn: u32,
     /// Total [`GpuObliqueVertex2d`] vertices rendered across oblique meshes.
     pub oblique_mesh_vertices: u32,
+    /// Hardware stencil cutout mask instances uploaded across channels `0..=7`.
+    #[serde(default)]
+    pub mask_instances: u32,
+    /// Hardware stencil cutout mask draw batches executed before world sprites.
+    #[serde(default)]
+    pub mask_draws: u32,
     /// GPU draw calls issued.
     pub draw_calls: u32,
 }
@@ -1442,6 +1542,24 @@ fn fs_graded_oblique_card(p: LitVertex) -> GradedObliqueCardOut {
     let ev = evaluate_oblique_sprite(p, raw);
     return GradedObliqueCardOut(ev.color, vec4<f32>(ev.share, 0.0, 0.0, ev.color.a), ev.depth);
 }
+
+@fragment
+fn fs_mask_write_rgba(p: LitVertex) -> @location(0) vec4<f32> {
+    let a = textureSample(sprite_texture, sprite_sampler, p.uv).a;
+    if (a <= p.color.a) {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mask_write_rgba_graded(p: LitVertex) -> GradedSprite {
+    let a = textureSample(sprite_texture, sprite_sampler, p.uv).a;
+    if (a <= p.color.a) {
+        discard;
+    }
+    return GradedSprite(vec4<f32>(0.0), vec4<f32>(0.0));
+}
 "#;
 
 /// Indexed-palette (`R8Unorm` slot + `Rgba8Unorm` palette strip) forward 2.5D lighting WGSL shader
@@ -2083,6 +2201,24 @@ fn fs_graded_oblique_palette(p: LitVertex) -> GradedObliqueCardOut {
     let ev = evaluate_oblique_sprite(p, raw);
     return GradedObliqueCardOut(ev.color, vec4<f32>(ev.share, 0.0, 0.0, ev.color.a), ev.depth);
 }
+
+@fragment
+fn fs_mask_write_palette(p: LitVertex) -> @location(0) vec4<f32> {
+    let a = sample_palette_raw(p).a;
+    if (a <= p.color.a) {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+
+@fragment
+fn fs_mask_write_palette_graded(p: LitVertex) -> GradedSprite {
+    let a = sample_palette_raw(p).a;
+    if (a <= p.color.a) {
+        discard;
+    }
+    return GradedSprite(vec4<f32>(0.0), vec4<f32>(0.0));
+}
 "#;
 
 /// Forward 2.5D `Absolute`-mode lit oblique mesh WGSL shader (`vs_oblique_mesh`, `fs_lit_mesh`,
@@ -2340,13 +2476,36 @@ struct LitBatchRun2d {
     range: Range<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LitMaskBatchRun2d {
+    source: ProxySpriteSource2d,
+    channel: u8,
+    range: Range<u32>,
+}
+
+fn mask_source_sort_key_2d(src: ProxySpriteSource2d) -> (u8, (u32, u32), (u32, u32), u32) {
+    match src {
+        ProxySpriteSource2d::Rgba { texture } => (0, texture.raw_parts(), (0, 0), 0),
+        ProxySpriteSource2d::IndexedPalette {
+            index_texture,
+            palette_texture,
+            palette_row,
+        } => (
+            1,
+            index_texture.raw_parts(),
+            palette_texture.raw_parts(),
+            palette_row,
+        ),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey2d {
     is_palette: bool,
     graded: bool,
     oblique: bool,
     depth_format: Option<TextureFormat>,
-    stencil_mode: u8, // 0 = None, 1 = VisibleInside(ch), 2 = VisibleOutside(ch)
+    stencil_mode: u8, // 0 = None, 1 = VisibleInside(ch), 2 = VisibleOutside(ch), 3 = MaskWrite(ch)
     stencil_channel: u8,
 }
 
@@ -2417,6 +2576,7 @@ pub struct Lit2dPass {
     quads: Vec<LitQuadInstance2d>,
     materials: Vec<LitMaterialInstance2d>,
     batches: Vec<LitBatchRun2d>,
+    mask_batches: Vec<LitMaskBatchRun2d>,
 }
 
 impl Lit2dPass {
@@ -2715,6 +2875,7 @@ impl Lit2dPass {
             quads: Vec::with_capacity(init_cap),
             materials: Vec::with_capacity(init_cap),
             batches: Vec::new(),
+            mask_batches: Vec::new(),
         };
 
         // Pre-warm baseline unmasked single-target RGBA & palette pipelines:
@@ -2752,43 +2913,73 @@ impl Lit2dPass {
         if let Some(&h) = self.pipelines.get(&key) {
             return Ok(h);
         }
-        let (shader, tex_bgl, fs_entry) = match (key.is_palette, key.graded, key.oblique) {
-            (false, false, false) => (self.rgba_shader, self.rgba_bgl, "fs_lit"),
-            (true, false, false) => (self.palette_shader, self.palette_bgl, "fs_lit_palette"),
-            (false, true, false) => (self.rgba_shader, self.rgba_bgl, "fs_graded_sprite"),
-            (true, true, false) => (self.palette_shader, self.palette_bgl, "fs_graded_palette"),
-            (false, false, true) => (self.rgba_shader, self.rgba_bgl, "fs_oblique_card"),
-            (true, false, true) => (self.palette_shader, self.palette_bgl, "fs_oblique_palette"),
-            (false, true, true) => (self.rgba_shader, self.rgba_bgl, "fs_graded_oblique_card"),
-            (true, true, true) => (
-                self.palette_shader,
-                self.palette_bgl,
-                "fs_graded_oblique_palette",
-            ),
+        let is_mask_write = key.stencil_mode == 3;
+        let (shader, tex_bgl, fs_entry) = if is_mask_write {
+            match (key.is_palette, key.graded) {
+                (false, false) => (self.rgba_shader, self.rgba_bgl, "fs_mask_write_rgba"),
+                (false, true) => (self.rgba_shader, self.rgba_bgl, "fs_mask_write_rgba_graded"),
+                (true, false) => (
+                    self.palette_shader,
+                    self.palette_bgl,
+                    "fs_mask_write_palette",
+                ),
+                (true, true) => (
+                    self.palette_shader,
+                    self.palette_bgl,
+                    "fs_mask_write_palette_graded",
+                ),
+            }
+        } else {
+            match (key.is_palette, key.graded, key.oblique) {
+                (false, false, false) => (self.rgba_shader, self.rgba_bgl, "fs_lit"),
+                (true, false, false) => (self.palette_shader, self.palette_bgl, "fs_lit_palette"),
+                (false, true, false) => (self.rgba_shader, self.rgba_bgl, "fs_graded_sprite"),
+                (true, true, false) => (self.palette_shader, self.palette_bgl, "fs_graded_palette"),
+                (false, false, true) => (self.rgba_shader, self.rgba_bgl, "fs_oblique_card"),
+                (true, false, true) => {
+                    (self.palette_shader, self.palette_bgl, "fs_oblique_palette")
+                }
+                (false, true, true) => (self.rgba_shader, self.rgba_bgl, "fs_graded_oblique_card"),
+                (true, true, true) => (
+                    self.palette_shader,
+                    self.palette_bgl,
+                    "fs_graded_oblique_palette",
+                ),
+            }
         };
         let mut color_targets = vec![ColorTargetState {
             format: TextureFormat::Rgba8Unorm,
-            blend: BlendMode::AlphaBlend,
+            blend: if is_mask_write {
+                BlendMode::Opaque
+            } else {
+                BlendMode::AlphaBlend
+            },
         }];
         if key.graded {
             color_targets.push(ColorTargetState {
                 format: TextureFormat::R8Unorm,
-                blend: BlendMode::AlphaBlend,
+                blend: if is_mask_write {
+                    BlendMode::Opaque
+                } else {
+                    BlendMode::AlphaBlend
+                },
             });
         }
         let depth = key.depth_format.map(|format| DepthState {
             format,
             depth_write: false,
-            depth_compare: if key.oblique {
+            depth_compare: if key.oblique && !is_mask_write {
                 CompareOp::LessEqual
             } else {
                 CompareOp::Always
             },
             bias: Default::default(),
         });
-        let stencil = match key.stencil_mode {
-            1 | 2 => StencilState::test_equal(1_u32 << u32::from(key.stencil_channel.min(7))),
-            _ => StencilState::default(),
+        let ch_bit = 1_u32 << u32::from(key.stencil_channel.min(7));
+        let (stencil, color_write_mask) = match key.stencil_mode {
+            1 | 2 => (StencilState::test_equal(ch_bit), ColorWriteMask::ALL),
+            3 => (StencilState::write_reference(ch_bit), ColorWriteMask::NONE),
+            _ => (StencilState::default(), ColorWriteMask::ALL),
         };
         let desc = RenderPipelineDesc {
             label: format!(
@@ -2813,11 +3004,12 @@ impl Lit2dPass {
             cull_mode: CullMode::None,
             sample_count: 1,
         };
-        let handle = if stencil.is_enabled() {
+        let handle = if stencil.is_enabled() || color_write_mask != ColorWriteMask::ALL {
             gpu.create_render_pipeline_ext(
                 &desc,
                 &RenderPipelineExt {
                     stencil,
+                    color_write_mask,
                     ..RenderPipelineExt::default()
                 },
             )?
@@ -2983,6 +3175,20 @@ impl Lit2dPass {
         frame: &LitFrame2d<'_>,
         shadow_resolve: Option<InPassShadowResolve2d>,
     ) -> Result<LitPassStats2d, GpuError> {
+        self.prepare_and_encode_with_masks(gpu, encoder, frame, &[], shadow_resolve)
+    }
+
+    /// Full encoder entry point accepting 8-channel hardware stencil cutout writers
+    /// ([`LitSpriteMaskInput2d`]) and an optional in-pass [`InPassShadowResolve2d`].
+    #[allow(clippy::too_many_lines)]
+    pub fn prepare_and_encode_with_masks(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &mut FrameEncoder,
+        frame: &LitFrame2d<'_>,
+        sprite_masks: &[LitSpriteMaskInput2d],
+        shadow_resolve: Option<InPassShadowResolve2d>,
+    ) -> Result<LitPassStats2d, GpuError> {
         let target_w = frame.target_size[0].max(1);
         let target_h = frame.target_size[1].max(1);
         let art_zoom = frame.art_zoom.max(1);
@@ -3025,6 +3231,7 @@ impl Lit2dPass {
         self.quads.clear();
         self.materials.clear();
         self.batches.clear();
+        self.mask_batches.clear();
 
         let mut sorted_dirs = frame.rig.directionals.clone();
         sorted_dirs.sort_by_key(|l| l.stable_id);
@@ -3190,6 +3397,132 @@ impl Lit2dPass {
         let mut ordinary_ground: Option<u32> = None;
         let art_zoom_f64 = f64::from(art_zoom);
         let oblique_active = !frame.oblique_meshes.is_empty();
+
+        // Pack optional 8-channel hardware stencil mask writers (`0..mask_instances`) at the front
+        // of `self.quads` / `self.materials`, sorted deterministically by `(channel, source, stable_id)`.
+        if !sprite_masks.is_empty() {
+            let mut valid_masks: Vec<&LitSpriteMaskInput2d> = sprite_masks
+                .iter()
+                .filter(|m| {
+                    m.channel <= MAX_MASK_CHANNEL
+                        && m.source_rect[2] > 0
+                        && m.source_rect[3] > 0
+                        && m.texture_size[0] > 0
+                        && m.texture_size[1] > 0
+                        && m.translation_world.iter().all(|v| v.is_finite())
+                        && m.scale_xy.iter().all(|v| v.is_finite() && *v > 0.0)
+                        && m.pivot_px.iter().all(|v| v.is_finite())
+                        && m.rotation_rad.is_finite()
+                })
+                .collect();
+            valid_masks.sort_by(|a, b| {
+                a.channel
+                    .cmp(&b.channel)
+                    .then_with(|| {
+                        mask_source_sort_key_2d(a.source).cmp(&mask_source_sort_key_2d(b.source))
+                    })
+                    .then_with(|| a.stable_id.cmp(&b.stable_id))
+            });
+            for m in valid_masks {
+                if self.quads.len() >= MAX_LIT_INSTANCES_2D {
+                    break;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let (tex_w_f, tex_h_f) = (m.texture_size[0] as f32, m.texture_size[1] as f32);
+                #[allow(clippy::cast_precision_loss)]
+                let (rx_f, ry_f, rw_f, rh_f) = (
+                    m.source_rect[0] as f32,
+                    m.source_rect[1] as f32,
+                    m.source_rect[2] as f32,
+                    m.source_rect[3] as f32,
+                );
+                let (u0, u1) = if m.flip_x {
+                    ((rx_f + rw_f) / tex_w_f, rx_f / tex_w_f)
+                } else {
+                    (rx_f / tex_w_f, (rx_f + rw_f) / tex_w_f)
+                };
+                let (v0, v1) = if m.flip_y {
+                    ((ry_f + rh_f) / tex_h_f, ry_f / tex_h_f)
+                } else {
+                    (ry_f / tex_h_f, (ry_f + rh_f) / tex_h_f)
+                };
+                let sx_w = f64::from(rw_f) * f64::from(m.scale_xy[0]);
+                let sy_h = f64::from(rh_f) * f64::from(m.scale_xy[1]);
+                let (sin_r, cos_r) = f64::from(m.rotation_rad).sin_cos();
+                #[allow(clippy::cast_possible_truncation)]
+                let axis_x = [(sx_w * cos_r) as f32, (sx_w * sin_r) as f32];
+                #[allow(clippy::cast_possible_truncation)]
+                let axis_y = [(-sy_h * sin_r) as f32, (sy_h * cos_r) as f32];
+                if !axis_x.iter().all(|v| v.is_finite()) || !axis_y.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let eff_pivot_x = if m.flip_x {
+                    rw_f - m.pivot_px[0]
+                } else {
+                    m.pivot_px[0]
+                };
+                let eff_pivot_y = if m.flip_y {
+                    rh_f - m.pivot_px[1]
+                } else {
+                    m.pivot_px[1]
+                };
+                let frac_px = f64::from(eff_pivot_x / rw_f);
+                let frac_py = f64::from(eff_pivot_y / rh_f);
+                let pivot_off_x = f64::from(axis_x[0]) * frac_px + f64::from(axis_y[0]) * frac_py;
+                let pivot_off_y = f64::from(axis_x[1]) * frac_px + f64::from(axis_y[1]) * frac_py;
+                let snapped_origin_x =
+                    ((m.translation_world[0] - pivot_off_x) * art_zoom_f64 + 0.5).floor()
+                        / art_zoom_f64;
+                let snapped_origin_y =
+                    ((m.translation_world[1] - pivot_off_y) * art_zoom_f64 + 0.5).floor()
+                        / art_zoom_f64;
+                #[allow(clippy::cast_possible_truncation)]
+                let rel_origin = [
+                    (snapped_origin_x - world_origin_f64[0]) as f32,
+                    (snapped_origin_y - world_origin_f64[1]) as f32,
+                ];
+                if !rel_origin.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let palette_row_f = match m.source {
+                    ProxySpriteSource2d::Rgba { .. } => 0.0,
+                    ProxySpriteSource2d::IndexedPalette { palette_row, .. } => {
+                        #[allow(clippy::cast_precision_loss)]
+                        {
+                            palette_row as f32
+                        }
+                    }
+                };
+                let cutoff = if m.alpha_cutoff.is_finite() && m.alpha_cutoff > 0.0 {
+                    m.alpha_cutoff.min(1.0)
+                } else {
+                    0.5
+                };
+                let Ok(slot_u32) = u32::try_from(self.quads.len()) else {
+                    break;
+                };
+                self.quads.push(LitQuadInstance2d {
+                    origin: rel_origin,
+                    axis_x,
+                    axis_y,
+                    depth: [0.0, palette_row_f],
+                    uv_rect: [u0, v0, u1, v1],
+                    tint: [1.0, 1.0, 1.0, cutoff],
+                });
+                self.materials.push(LitMaterialInstance2d::zeroed());
+                match self.mask_batches.last_mut() {
+                    Some(mb) if mb.channel == m.channel && mb.source == m.source => {
+                        mb.range.end = slot_u32 + 1;
+                    }
+                    _ => self.mask_batches.push(LitMaskBatchRun2d {
+                        source: m.source,
+                        channel: m.channel,
+                        range: slot_u32..slot_u32 + 1,
+                    }),
+                }
+            }
+        }
+        let mask_instances = u32::try_from(self.quads.len()).unwrap_or(0);
 
         for sp in frame.sprites {
             if self.quads.len() >= MAX_LIT_INSTANCES_2D {
@@ -3738,9 +4071,27 @@ impl Lit2dPass {
         })?;
 
         let graded = frame.lamp_share_target.is_some();
-        let effective_depth_attachment = if let Some(explicit_depth) = frame.depth_stencil_target {
+        let needs_stencil = !self.mask_batches.is_empty()
+            || self
+                .batches
+                .iter()
+                .any(|b| !matches!(b.stencil_mask.mode, MaskInteraction::None));
+        let needs_auto_depth_stencil = use_oblique_depth || needs_stencil;
+        let effective_depth_attachment = if let Some(mut explicit_depth) =
+            frame.depth_stencil_target
+        {
+            if needs_stencil
+                && explicit_depth.stencil.is_none()
+                && gpu.texture_format(explicit_depth.texture)
+                    == Ok(TextureFormat::Depth24PlusStencil8)
+            {
+                explicit_depth.stencil = Some(StencilOps {
+                    load: LoadOp::Clear(0),
+                    store: StoreOp::Discard,
+                });
+            }
             Some(explicit_depth)
-        } else if use_oblique_depth {
+        } else if needs_auto_depth_stencil {
             let need_realloc = self
                 .auto_depth
                 .is_none_or(|(_, sz)| sz != [target_w, target_h]);
@@ -3767,13 +4118,19 @@ impl Lit2dPass {
                 texture: tex,
                 load: LoadOp::Clear(1.0),
                 store: StoreOp::Discard,
-                stencil: None,
+                stencil: needs_stencil.then_some(StencilOps {
+                    load: LoadOp::Clear(0),
+                    store: StoreOp::Discard,
+                }),
             })
         } else {
             None
         };
         let depth_format =
             effective_depth_attachment.and_then(|d| gpu.texture_format(d.texture).ok());
+        let has_stencil_attachment = effective_depth_attachment
+            .is_some_and(|d| d.stencil.is_some())
+            && depth_format == Some(TextureFormat::Depth24PlusStencil8);
 
         struct PreparedRun2d {
             pipe: RenderPipelineHandle,
@@ -3790,12 +4147,102 @@ impl Lit2dPass {
             range: Range<u32>,
         }
 
+        struct PreparedMaskRun2d {
+            pipe: RenderPipelineHandle,
+            tex_bg: BindGroupHandle,
+            range: Range<u32>,
+        }
+
         let mut temp_bgs = vec![globals_bg];
+        let mut prepared_masks = Vec::with_capacity(self.mask_batches.len());
+        if has_stencil_attachment {
+            let mask_snapshot = self.mask_batches.clone();
+            for mrun in &mask_snapshot {
+                let is_palette = matches!(mrun.source, ProxySpriteSource2d::IndexedPalette { .. });
+                let pipe = match self.ensure_pipeline(
+                    gpu,
+                    PipelineKey2d {
+                        is_palette,
+                        graded,
+                        oblique: false,
+                        depth_format,
+                        stencil_mode: 3,
+                        stencil_channel: mrun.channel,
+                    },
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        for bg in temp_bgs {
+                            let _ = gpu.destroy_bind_group(bg);
+                        }
+                        return Err(err);
+                    }
+                };
+                let tex_bg_res = match mrun.source {
+                    ProxySpriteSource2d::Rgba { texture } => {
+                        gpu.create_bind_group(&BindGroupDesc {
+                            label: "lit_2d_mask_write_rgba_bg".to_owned(),
+                            layout: self.rgba_bgl,
+                            entries: vec![
+                                BindGroupEntry {
+                                    binding: 0,
+                                    resource: BindingResource::Texture(texture),
+                                },
+                                BindGroupEntry {
+                                    binding: 1,
+                                    resource: BindingResource::Sampler(self.nearest_sampler),
+                                },
+                            ],
+                        })
+                    }
+                    ProxySpriteSource2d::IndexedPalette {
+                        index_texture,
+                        palette_texture,
+                        ..
+                    } => gpu.create_bind_group(&BindGroupDesc {
+                        label: "lit_2d_mask_write_pal_bg".to_owned(),
+                        layout: self.palette_bgl,
+                        entries: vec![
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::Texture(index_texture),
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::Sampler(self.nearest_sampler),
+                            },
+                            BindGroupEntry {
+                                binding: 2,
+                                resource: BindingResource::Texture(palette_texture),
+                            },
+                        ],
+                    }),
+                };
+                let tex_bg = match tex_bg_res {
+                    Ok(bg) => {
+                        temp_bgs.push(bg);
+                        bg
+                    }
+                    Err(err) => {
+                        for bg in temp_bgs {
+                            let _ = gpu.destroy_bind_group(bg);
+                        }
+                        return Err(err);
+                    }
+                };
+                prepared_masks.push(PreparedMaskRun2d {
+                    pipe,
+                    tex_bg,
+                    range: mrun.range.clone(),
+                });
+            }
+        }
+
         let mut prepared = Vec::with_capacity(self.batches.len());
         let batch_snapshot = self.batches.clone();
         for run in &batch_snapshot {
             let (st_mode, st_ch, _) = stencil_state_for_mask_2d(run.stencil_mask);
-            if st_mode != 0 && depth_format.is_none() {
+            if st_mode != 0 && !has_stencil_attachment {
                 continue;
             }
             let is_palette = matches!(run.source, ProxySpriteSource2d::IndexedPalette { .. });
@@ -3988,8 +4435,10 @@ impl Lit2dPass {
         let view_bg = self.view_bg;
         let quad_vbo = self.quad_vbo;
         let mat_vbo = self.mat_vbo;
+        let default_mask_bg = self.default_mask_bg;
         let mesh_cam_bg = self.mesh_cam_bg;
         let mesh_vbo = self.mesh_vbo;
+        let mut mask_draws = 0_u32;
         let mut draw_calls = 0_u32;
 
         let pass_res = encoder.render_pass(
@@ -4001,9 +4450,27 @@ impl Lit2dPass {
                 depth_attachment: effective_depth_attachment,
             },
             |rp| {
+                let mut bound_sprite_vbos = false;
+                if !prepared_masks.is_empty() {
+                    rp.set_vertex_buffer(0, quad_vbo)?;
+                    rp.set_vertex_buffer(1, mat_vbo)?;
+                    bound_sprite_vbos = true;
+                    rp.set_stencil_reference(0xFF);
+                    for mrun in &prepared_masks {
+                        rp.set_pipeline(mrun.pipe)?;
+                        rp.set_bind_group(0, view_bg)?;
+                        rp.set_bind_group(1, mrun.tex_bg)?;
+                        rp.set_bind_group(2, globals_bg)?;
+                        rp.set_bind_group(3, default_mask_bg)?;
+                        rp.draw(0..4, mrun.range.clone());
+                        mask_draws = mask_draws.saturating_add(1);
+                        draw_calls = draw_calls.saturating_add(1);
+                    }
+                }
+
                 let split_ground = use_oblique_depth || shadow_resolve.is_some();
                 if !split_ground {
-                    if !prepared.is_empty() {
+                    if !prepared.is_empty() && !bound_sprite_vbos {
                         rp.set_vertex_buffer(0, quad_vbo)?;
                         rp.set_vertex_buffer(1, mat_vbo)?;
                     }
@@ -4021,7 +4488,6 @@ impl Lit2dPass {
                     }
                 } else {
                     // Phase 1: Ground sprites (`layer < cutoff_layer`) drawn before shadow resolve & oblique meshes:
-                    let mut bound_sprite_vbos = false;
                     for run in prepared.iter().filter(|r| !r.above_ground) {
                         if !bound_sprite_vbos {
                             rp.set_vertex_buffer(0, quad_vbo)?;
@@ -4095,7 +4561,9 @@ impl Lit2dPass {
         pass_res?;
 
         Ok(LitPassStats2d {
-            instances: u32::try_from(self.quads.len()).unwrap_or(0),
+            instances: u32::try_from(self.quads.len())
+                .unwrap_or(0)
+                .saturating_sub(mask_instances),
             material_words: unpadded_words,
             material_table_size: self.table_size,
             uploaded_lamps: u32::try_from(self.lamps.len()).unwrap_or(0),
@@ -4104,6 +4572,8 @@ impl Lit2dPass {
             graded_mrt: graded,
             oblique_meshes_drawn: drawn_oblique_meshes,
             oblique_mesh_vertices: u32::try_from(self.mesh_verts.len()).unwrap_or(0),
+            mask_instances,
+            mask_draws,
             draw_calls,
         })
     }
@@ -4167,6 +4637,8 @@ mod tests {
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_sprite"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_oblique_card"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_oblique_card"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask_write_rgba"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask_write_rgba_graded"),
             ],
             ..ShaderContract::default()
         };
@@ -4196,6 +4668,8 @@ mod tests {
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_palette"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_oblique_palette"),
                 EntryPointSpec::new(ShaderStage::Fragment, "fs_graded_oblique_palette"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask_write_palette"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask_write_palette_graded"),
             ],
             ..ShaderContract::default()
         };

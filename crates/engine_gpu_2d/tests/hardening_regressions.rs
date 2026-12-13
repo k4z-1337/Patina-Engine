@@ -5059,3 +5059,307 @@ fn repro_s40_bug6_blast_push2d_hardening_and_f64_large_world_body_picking() {
         "expected 0 hits 0.35 px outside box, got {miss:?}"
     );
 }
+
+#[test]
+fn repro_s41_bug3_visibility_polygon_narrow_wedge_backside_false_hit_subpixel_fow_cell_and_full_pi_cone()
+ {
+    use engine_gpu_2d::{FogOfWarGrid2d, ShadowSegment2d, compute_visibility_polygon_2d};
+
+    // 1. Nearby wall corner at x = +0.0005 creates a narrow ±1.5e-4 rad fan triangle with area2 > 1e-12.
+    //    A point at [-1.0, 0.0] (behind the +X cone!) must NEVER test inside that +X triangle!
+    let wall = [ShadowSegment2d::new([0.0005, 0.0], [0.0005, 1.0])];
+    let cone_poly = compute_visibility_polygon_2d([0.0, 0.0], 10.0, &wall, Some((0.0, 0.4)), 0.1);
+    assert!(
+        !cone_poly.contains_point_world([-1.0, 0.0]),
+        "point [-1.0, 0.0] behind +X visibility cone falsely matched narrow +X fan triangle!"
+    );
+
+    // 2. FogOfWarGrid2d::new must preserve valid positive sub-unit cell_size_px (matching serde TryFrom).
+    let grid = FogOfWarGrid2d::new(4, 4, [0.0, 0.0], 0.25);
+    assert_eq!(
+        grid.world_size_px(),
+        [1.0, 1.0],
+        "FogOfWarGrid2d::new(4, 4, .., 0.25) clamped cell_size_px to 1.0: world_size={:?}",
+        grid.world_size_px()
+    );
+
+    // 3. Full 360° cone `Some((0.0, PI))` must close the ring seamlessly across ±PI.
+    let full_cone = compute_visibility_polygon_2d(
+        [0.0, 0.0],
+        50.0,
+        &[],
+        Some((0.0, std::f32::consts::PI)),
+        0.1,
+    );
+    assert!(
+        full_cone.closed_ring,
+        "360-degree cone (half_rad == PI) must produce closed_ring = true without a back-seam gap"
+    );
+}
+
+#[test]
+fn repro_s41_bug4_skinned_mesh2d_flipped_uv_rect_swap_remap_and_from_grid_clean_uv_rect() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        Bone2d, BoneTransform2d, Layer2d, Rig2d, SkinnedMesh2d, SpriteSwapOverride2d,
+        SpriteSwapTable2d,
+    };
+
+    let rig = Rig2d {
+        bones: vec![Bone2d {
+            name: "root".to_owned(),
+            parent: None,
+            length_px: 10.0,
+            rest_local: BoneTransform2d::default(),
+        }],
+        attachments: Vec::new(),
+    };
+    let mut swaps = SpriteSwapTable2d::default();
+    swaps.overrides.insert(
+        "cape".to_owned(),
+        SpriteSwapOverride2d {
+            texture: TextureSlotHandle::invalid(),
+            uv_rect: [0.25, 0.0, 0.75, 1.0],
+            tint: None,
+            size_px: None,
+        },
+    );
+
+    // 1. Mirrored source `uv_rect = [1.0, 0.0, 0.0, 1.0]` across 2 columns (`ix = 0, 1, 2`):
+    //    swapped UVs MUST span `[0.25, 0.50, 0.75]`!
+    let mut flipped = SkinnedMesh2d::from_grid(
+        "cape",
+        2,
+        1,
+        [0.0, 0.0],
+        [20.0, 10.0],
+        [1.0, 0.0, 0.0, 1.0],
+        None,
+        Layer2d::ACTORS,
+    );
+    flipped.bake_inverse_bind_poses(&rig);
+    let mesh_flipped = flipped.deform(&rig, &rig.rest_pose(), [0.0, 0.0], false, Some(&swaps), 0.0);
+    assert!(
+        (mesh_flipped.vertices[0].uv[0] - 0.25).abs() < 1e-5
+            && (mesh_flipped.vertices[1].uv[0] - 0.50).abs() < 1e-5
+            && (mesh_flipped.vertices[2].uv[0] - 0.75).abs() < 1e-5,
+        "flipped uv_rect collapsed under SpriteSwapTable2d: got [{}, {}, {}]",
+        mesh_flipped.vertices[0].uv[0],
+        mesh_flipped.vertices[1].uv[0],
+        mesh_flipped.vertices[2].uv[0]
+    );
+
+    // 2. `from_grid` with NaN in `uv_rect` must store sanitized `clean_uv_rect` so swaps still remap cleanly!
+    let mut nan_uv = SkinnedMesh2d::from_grid(
+        "cape",
+        2,
+        1,
+        [0.0, 0.0],
+        [20.0, 10.0],
+        [f32::NAN, 0.0, 1.0, 1.0],
+        None,
+        Layer2d::ACTORS,
+    );
+    assert!(
+        nan_uv.uv_rect.iter().all(|u| u.is_finite()),
+        "SkinnedMesh2d::from_grid stored unsanitized uv_rect: {:?}",
+        nan_uv.uv_rect
+    );
+    nan_uv.bake_inverse_bind_poses(&rig);
+    let mesh_nan = nan_uv.deform(&rig, &rig.rest_pose(), [0.0, 0.0], false, Some(&swaps), 0.0);
+    assert!(
+        (mesh_nan.vertices[2].uv[0] - 0.75).abs() < 1e-5,
+        "swapped UV after NaN from_grid uv_rect collapsed to {}",
+        mesh_nan.vertices[2].uv[0]
+    );
+}
+
+#[test]
+fn repro_s41_bug5_tilemap_hex_voronoi_4_over_3_metric_and_f64_wall_occluders() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{Camera2d, TileProjection2d, TilemapChunk2d};
+
+    let chunk = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [100.0, 100.0],
+        4,
+        4,
+        2,
+        2,
+        TextureSlotHandle::invalid(),
+    );
+    assert_eq!(
+        chunk.world_to_cell([98.0, 74.0], TileProjection2d::HexPointyTop),
+        Some((0, 0)),
+        "HexPointyTop mispicked interior corner of (0, 0) due to missing 4/3 ey^2 Voronoi weight"
+    );
+    assert_eq!(
+        chunk.world_to_cell([74.0, 98.0], TileProjection2d::HexFlatTop),
+        Some((0, 0)),
+        "HexFlatTop mispicked interior corner of (0, 0) due to missing 4/3 ex^2 Voronoi weight"
+    );
+
+    let mut wide_chunk = TilemapChunk2d::new(
+        [0.0, 0.0],
+        [100_003.0, 16.0],
+        1001,
+        2,
+        2,
+        2,
+        TextureSlotHandle::invalid(),
+    );
+    wide_chunk.set_tile(999, 0, 1);
+    let cam = Camera2d {
+        center: [99_903_016.0, 8.0],
+        viewport_px: [32, 16],
+        snap_to_texels: false,
+    };
+    let segs = wide_chunk.extract_wall_occluders(&cam, |id| id == 1);
+    assert!(!segs.is_empty());
+    let min_x = segs
+        .iter()
+        .map(|s| s.a_px[0].min(s.b_px[0]))
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        (min_x - (-3.0)).abs() < 1e-3,
+        "extract_wall_occluders must compute camera-local wall coords in f64 (expected -3.0, got {min_x})"
+    );
+}
+
+#[test]
+fn repro_s41_bug6_aseprite_indexed8_linked_cel_palette_cycle_and_utf8_string_boundary() {
+    use engine_gpu_2d::{
+        AseBlendMode, AseColorDepth, AseFrame2d, AseLayer2d, AsepriteDoc2d, encode_aseprite,
+        parse_aseprite,
+    };
+
+    let wrap_chunk = |chunk_type: u16, payload: &[u8]| -> Vec<u8> {
+        let total = u32::try_from(payload.len() + 6).unwrap();
+        let mut b = Vec::with_capacity(payload.len() + 6);
+        b.extend_from_slice(&total.to_le_bytes());
+        b.extend_from_slice(&chunk_type.to_le_bytes());
+        b.extend_from_slice(payload);
+        b
+    };
+    let make_pal_chunk = |c1: [u8; 4]| -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&2u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&[0u8; 8]);
+        for c in [[0, 0, 0, 0], c1] {
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&c);
+        }
+        wrap_chunk(0x2019, &p)
+    };
+    let wrap_frame = |chunks: &[Vec<u8>]| -> Vec<u8> {
+        let body_len: usize = chunks.iter().map(Vec::len).sum();
+        let total = u32::try_from(16 + body_len).unwrap();
+        let count = u32::try_from(chunks.len()).unwrap();
+        let mut f = Vec::with_capacity(16 + body_len);
+        f.extend_from_slice(&total.to_le_bytes());
+        f.extend_from_slice(&0xF1FAu16.to_le_bytes());
+        f.extend_from_slice(&u16::try_from(count).unwrap().to_le_bytes());
+        f.extend_from_slice(&100u16.to_le_bytes());
+        f.extend_from_slice(&[0u8; 2]);
+        f.extend_from_slice(&count.to_le_bytes());
+        for c in chunks {
+            f.extend_from_slice(c);
+        }
+        f
+    };
+
+    let mut layer_p = Vec::new();
+    layer_p.extend_from_slice(&1u16.to_le_bytes());
+    layer_p.extend_from_slice(&0u16.to_le_bytes());
+    layer_p.extend_from_slice(&[0u8; 8]);
+    layer_p.push(255);
+    layer_p.extend_from_slice(&[0u8; 3]);
+    layer_p.extend_from_slice(&2u16.to_le_bytes());
+    layer_p.extend_from_slice(b"bg");
+    let layer_chunk = wrap_chunk(0x2004, &layer_p);
+
+    let mut cel0_p = Vec::new();
+    cel0_p.extend_from_slice(&0u16.to_le_bytes());
+    cel0_p.extend_from_slice(&0i16.to_le_bytes());
+    cel0_p.extend_from_slice(&0i16.to_le_bytes());
+    cel0_p.push(255);
+    cel0_p.extend_from_slice(&0u16.to_le_bytes());
+    cel0_p.extend_from_slice(&0i16.to_le_bytes());
+    cel0_p.extend_from_slice(&[0u8; 5]);
+    cel0_p.extend_from_slice(&1u16.to_le_bytes());
+    cel0_p.extend_from_slice(&1u16.to_le_bytes());
+    cel0_p.push(1u8);
+    let frame0 = wrap_frame(&[
+        make_pal_chunk([220, 60, 40, 255]),
+        layer_chunk,
+        wrap_chunk(0x2005, &cel0_p),
+    ]);
+
+    let mut cel1_p = Vec::new();
+    cel1_p.extend_from_slice(&0u16.to_le_bytes());
+    cel1_p.extend_from_slice(&0i16.to_le_bytes());
+    cel1_p.extend_from_slice(&0i16.to_le_bytes());
+    cel1_p.push(255);
+    cel1_p.extend_from_slice(&1u16.to_le_bytes()); // linked cel -> frame 0
+    cel1_p.extend_from_slice(&0i16.to_le_bytes());
+    cel1_p.extend_from_slice(&[0u8; 5]);
+    cel1_p.extend_from_slice(&0u16.to_le_bytes());
+    let frame1 = wrap_frame(&[
+        make_pal_chunk([40, 210, 80, 255]),
+        wrap_chunk(0x2005, &cel1_p),
+    ]);
+
+    let file_len = u32::try_from(128 + frame0.len() + frame1.len()).unwrap();
+    let mut bytes = vec![0u8; 128];
+    bytes[0..4].copy_from_slice(&file_len.to_le_bytes());
+    bytes[4..6].copy_from_slice(&0xA5E0u16.to_le_bytes());
+    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+    bytes[10..12].copy_from_slice(&1u16.to_le_bytes());
+    bytes[12..14].copy_from_slice(&8u16.to_le_bytes());
+    bytes[14..18].copy_from_slice(&1u32.to_le_bytes());
+    bytes[18..20].copy_from_slice(&100u16.to_le_bytes());
+    bytes[32..34].copy_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&frame0);
+    bytes.extend_from_slice(&frame1);
+
+    let parsed = parse_aseprite(&bytes).unwrap();
+    assert_eq!(parsed.composite_frame(0).unwrap(), vec![220, 60, 40, 255]);
+    assert_eq!(
+        parsed.composite_frame(1).unwrap(),
+        vec![40, 210, 80, 255],
+        "Indexed8 linked cel on frame 1 must re-expand against frame 1's updated palette!"
+    );
+
+    let mut long_name = "a".repeat(65_534);
+    long_name.push('é'); // straddles byte 65_535!
+    let doc = AsepriteDoc2d {
+        width: 1,
+        height: 1,
+        color_depth: AseColorDepth::Rgba32,
+        transparent_index: 0,
+        palette: Vec::new(),
+        layers: vec![AseLayer2d {
+            index: 0,
+            name: long_name,
+            visible: true,
+            is_group: false,
+            blend_mode: AseBlendMode::Normal,
+            opacity: 255,
+        }],
+        frames: vec![AseFrame2d {
+            duration_ms: 100,
+            cels: Vec::new(),
+        }],
+        tags: Vec::new(),
+        slices: Vec::new(),
+    };
+    let roundtrip = parse_aseprite(&encode_aseprite(&doc, false)).unwrap();
+    assert!(
+        !roundtrip.layers[0].name.contains('\u{FFFD}'),
+        "push_ase_string split multi-byte UTF-8 across 65535-byte boundary"
+    );
+    assert_eq!(roundtrip.layers[0].name.len(), 65_534);
+}

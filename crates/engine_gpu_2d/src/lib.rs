@@ -102,9 +102,10 @@ pub use camera::{
 };
 pub use composite::{
     COMPOSITE_UPSCALE_2D_WGSL, CompositeUniform2d, CompositeUpscaler2d, ScalingMode2d,
-    ViewportConfig2d, ViewportLayout2d, camera_view_info_2d, camera_view_info_for_mode_2d,
-    composite_clear_color_2d, composite_sharp_bilinear_sample_2d, composite_source_texel_2d,
-    composite_upscale_cpu_2d, sub_pixel_shift_2d,
+    ViewportConfig2d, ViewportLayout2d, ZoomFrame2d, camera_view_info_2d,
+    camera_view_info_for_mode_2d, composite_clear_color_2d, composite_sharp_bilinear_sample_2d,
+    composite_source_texel_2d, composite_upscale_cpu_2d, intersect_scissor_2d, sub_pixel_shift_2d,
+    zoomed_layout_2d,
 };
 pub use destruction_fx2d::{
     COSMETIC_FX_2D_TICK_SECONDS, CosmeticFxBudget2d, CosmeticFxPool2d, DamageKind2d,
@@ -163,13 +164,16 @@ pub use lighting_25d::{
 pub use lit_pass2d::{
     ExtractedLighting2d, ExtractedLitPointLight2d, ExtractedSpotLight2d, LIT_OBLIQUE_MESH_2D_WGSL,
     LIT_WORLD_PALETTE_2D_WGSL, LIT_WORLD_RGBA_2D_WGSL, LightReference2d, Lit2dPass, LitFrame2d,
-    LitMaterialInstance2d, LitPassStats2d, LitQuadInstance2d, LitSpriteInput2d, LitViewUniform2d,
-    MAX_LIT_INSTANCES_2D, MAX_LIT_MATERIAL_WORDS_2D, RigUniform2d, SkyLight2d,
+    LitMaterialInstance2d, LitPassStats2d, LitQuadInstance2d, LitSpriteInput2d,
+    LitSpriteMaskInput2d, LitViewUniform2d, MAX_LIT_INSTANCES_2D, MAX_LIT_MATERIAL_WORDS_2D,
+    RigUniform2d, SkyLight2d,
 };
 pub use look_passes2d::{
     ActiveLook2d, LightSettings2d, LightingFrameStats2d, LookFrame2d, LookFrameMaterials2d,
-    LookFrameStats2d, LookPasses2d, LookSettings2d, PostLightWorld2d, RegisteredPostMaterial2d,
-    RenderPhase2d, WindSettings2d,
+    LookFramePhases2d, LookFrameStats2d, LookPasses2d, LookSettings2d, Opaque3dEncodeContext2d,
+    Opaque3dEncodeFn2d, Opaque3dRoute2d, OverlayPass2d, PhaseResolution2d, PostLightWorld2d,
+    RegisteredPostMaterial2d, RenderPhase2d, SCENE_SLOTS_2D, SceneCache2d, SceneCacheStats2d,
+    SceneTarget2d, WindSettings2d,
 };
 pub use look2d::{
     FLASH_MIN_ONSET_INTERVAL_NS_2D, FOG_VIGNETTE_2D_WGSL, FlashLimiter2d, FogCpuInput2d,
@@ -210,8 +214,9 @@ pub use post_lights_resolve2d::{
     MAX_POST_LIGHTS_2D, POST_LIGHTS_2D_WGSL, POST_RESOLVE_2D_WGSL, PostLights2dPass,
     PostResolve2dPass, PostResolveUniform2d, PostViewUniform2d, build_post_light_instances_2d,
     post_is_visible_2d, post_light_band_2d, post_lights_cpu_2d, post_logical_px_from_edge_2d,
-    post_pixel_to_texel_2d, post_resolve_cpu_2d, post_scene_texel_2d, post_texel_to_pixel_2d,
-    post_texel_to_world_2d, post_visible_rect_2d, post_world_to_texel_2d,
+    post_pixel_to_texel_2d, post_resolve_cpu_2d, post_resolve_cpu_with_zoom_2d,
+    post_scene_texel_2d, post_texel_to_pixel_2d, post_texel_to_world_2d, post_visible_rect_2d,
+    post_world_to_texel_2d,
 };
 pub use postfx::{
     COLOR_LUT_DIM_2D, COLOR_LUT_STRIP_BYTES_2D, COLOR_LUT_STRIP_HEIGHT_2D,

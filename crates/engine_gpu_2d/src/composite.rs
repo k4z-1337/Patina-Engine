@@ -9,9 +9,9 @@ use engine_camera::{ViewCrop, ViewInfo, zoomed_scale};
 use engine_gpu::{
     BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferDesc, BufferHandle,
-    BufferUsage, ClearColor, ColorAttachment, ColorTargetState, CullMode, GpuDevice, GpuError,
-    PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, ShaderDesc,
-    ShaderHandle, ShaderStages, SurfaceFrame, TextureFormat, TextureHandle,
+    BufferUsage, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, CullMode, GpuDevice,
+    GpuError, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle,
+    ShaderDesc, ShaderHandle, ShaderStages, StoreOp, SurfaceFrame, TextureFormat, TextureHandle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -448,6 +448,88 @@ impl ViewportLayout2d {
     }
 }
 
+/// Output-aperture scissor and bar-clear contract under discrete camera zoom (`ADR-0009` §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoomFrame2d {
+    /// Unzoomed (`zoom_steps == 0`) output scissor `[x, y, width, height]` (`None` if completely off-surface).
+    pub base_scissor_px: Option<[u32; 4]>,
+    /// Unzoomed integer upscale factor `S >= 1` (`vignette_width_for_zoom_2d` & `PostLights` band scale).
+    pub base_scale: u32,
+    /// Unzoomed letterbox bar sRGB RGBA8 bytes.
+    pub bar_rgba8: [u8; 4],
+}
+
+impl ZoomFrame2d {
+    /// Returns the opaque render-pass [`ClearColor`] for `output_format` (`linear` when `is_srgb()`,
+    /// raw sRGB otherwise) with `a = 1.0`.
+    #[must_use]
+    pub fn bar_clear_color(&self, output_format: TextureFormat) -> ClearColor {
+        let mut rgba = self.bar_rgba8;
+        rgba[3] = 255;
+        composite_clear_color_2d(rgba, output_format.is_srgb())
+    }
+}
+
+/// Computes the zoomed [`ViewportLayout2d`] (`zoom_steps` composite steps) together with its
+/// unzoomed [`ZoomFrame2d`] scissor and bar-clear contract (`origin/main:zoomed_layout` parity).
+#[must_use]
+pub fn zoomed_layout_2d(
+    config: &ViewportConfig2d,
+    surface_size_px: [u32; 2],
+    zoom_steps: u32,
+) -> (ViewportLayout2d, ZoomFrame2d) {
+    let base_cfg = ViewportConfig2d {
+        zoom_steps: 0,
+        ..*config
+    };
+    let base = ViewportLayout2d::compute(&base_cfg, surface_size_px);
+    let zoomed = base.zoomed(zoom_steps);
+    let zf = ZoomFrame2d {
+        base_scissor_px: base.scissor_rect_px,
+        base_scale: base.scale,
+        bar_rgba8: base.bar_rgba8,
+    };
+    (zoomed, zf)
+}
+
+/// Checked `u64` intersection of two `[x, y, width, height]` scissor rectangles clipped to
+/// `target_size_px` (`None` if empty or zero-sized; never wraps `x + width`).
+#[must_use]
+pub fn intersect_scissor_2d(
+    a: [u32; 4],
+    b: [u32; 4],
+    target_size_px: [u32; 2],
+) -> Option<[u32; 4]> {
+    let tw = u64::from(target_size_px[0]);
+    let th = u64::from(target_size_px[1]);
+    if tw == 0 || th == 0 || a[2] == 0 || a[3] == 0 || b[2] == 0 || b[3] == 0 {
+        return None;
+    }
+    let ax0 = u64::from(a[0]);
+    let ay0 = u64::from(a[1]);
+    let ax1 = ax0.saturating_add(u64::from(a[2])).min(tw);
+    let ay1 = ay0.saturating_add(u64::from(a[3])).min(th);
+
+    let bx0 = u64::from(b[0]);
+    let by0 = u64::from(b[1]);
+    let bx1 = bx0.saturating_add(u64::from(b[2])).min(tw);
+    let by1 = by0.saturating_add(u64::from(b[3])).min(th);
+
+    let x0 = ax0.max(bx0);
+    let y0 = ay0.max(by0);
+    let x1 = ax1.min(bx1);
+    let y1 = ay1.min(by1);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([
+        u32::try_from(x0).ok()?,
+        u32::try_from(y0).ok()?,
+        u32::try_from(x1 - x0).ok()?,
+        u32::try_from(y1 - y0).ok()?,
+    ])
+}
+
 /// Builds [`engine_camera::ViewInfo`] from `layout` at whole-number `camera_zoom` with full
 /// `logical_size_px` (`engine_render::camera_view_info` parity).
 #[must_use]
@@ -806,6 +888,80 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(blended, 1.0);
 }
+
+@fragment
+fn fs_overlay_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(in.pixel));
+    let d = p - params.dst_origin;
+    if (any(d < vec2<i32>(0)) || any(d >= params.dst_size)) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+
+    let size = vec2<i32>(textureDimensions(scene));
+    let logical_size = max(size - vec2<i32>(2), vec2<i32>(1));
+    if (params.scale > 0 && all(params.dst_size == logical_size * params.scale)) {
+        let texel = clamp(
+            (d + params.shift) / params.scale + vec2<i32>(1),
+            vec2<i32>(0),
+            size - vec2<i32>(1),
+        );
+        let sample = textureLoad(scene, texel, 0);
+        var color = sample.rgb;
+        if (params.srgb_output != 0u) {
+            color = srgb_to_linear(color);
+        }
+        return vec4<f32>(color, clamp(sample.a, 0.0, 1.0));
+    }
+
+    let raw_scale_xy = max(
+        vec2<f32>(params.dst_size) / vec2<f32>(logical_size),
+        vec2<f32>(0.0001),
+    );
+    let sharpness = max(raw_scale_xy, vec2<f32>(1.0));
+    let frac = clamp(params.sub_texel_frac, vec2<f32>(0.0), vec2<f32>(1.0));
+    let src = (vec2<f32>(d) + vec2<f32>(0.5)) / raw_scale_xy + frac;
+    let centered = src - vec2<f32>(0.5);
+    let base_floor = floor(centered);
+    let f = centered - base_floor;
+    let f_sharp = clamp(
+        (f - vec2<f32>(0.5)) * sharpness + vec2<f32>(0.5),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let min_t = vec2<i32>(1);
+    var max_tx = logical_size.x;
+    if (frac.x > 0.0) {
+        max_tx = size.x - 1;
+    }
+    var max_ty = logical_size.y;
+    if (frac.y > 0.0) {
+        max_ty = size.y - 1;
+    }
+    let max_t = vec2<i32>(max_tx, max_ty);
+    let base_i = vec2<i32>(base_floor);
+    let t0 = clamp(base_i + vec2<i32>(1), min_t, max_t);
+    let t1 = clamp(base_i + vec2<i32>(2), min_t, max_t);
+
+    let s00 = textureLoad(scene, vec2<i32>(t0.x, t0.y), 0);
+    let s10 = textureLoad(scene, vec2<i32>(t1.x, t0.y), 0);
+    let s01 = textureLoad(scene, vec2<i32>(t0.x, t1.y), 0);
+    let s11 = textureLoad(scene, vec2<i32>(t1.x, t1.y), 0);
+    let p00 = vec4<f32>(srgb_to_linear(s00.rgb) * s00.a, s00.a);
+    let p10 = vec4<f32>(srgb_to_linear(s10.rgb) * s10.a, s10.a);
+    let p01 = vec4<f32>(srgb_to_linear(s01.rgb) * s01.a, s01.a);
+    let p11 = vec4<f32>(srgb_to_linear(s11.rgb) * s11.a, s11.a);
+    let top = mix(p00, p10, f_sharp.x);
+    let bot = mix(p01, p11, f_sharp.x);
+    let pm = mix(top, bot, f_sharp.y);
+    if (pm.a <= 1.0e-5) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    var rgb = pm.rgb / pm.a;
+    if (params.srgb_output == 0u) {
+        rgb = linear_to_srgb(rgb);
+    }
+    return vec4<f32>(rgb, clamp(pm.a, 0.0, 1.0));
+}
 "#;
 
 fn srgb_channel_to_linear_f64(u: u8) -> f64 {
@@ -868,6 +1024,7 @@ pub struct CompositeUpscaler2d {
     bgl: BindGroupLayoutHandle,
     shader: ShaderHandle,
     pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
+    overlay_pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
     active_bg: Option<(TextureHandle, BindGroupHandle)>,
     retired_bgs: Vec<BindGroupHandle>,
 }
@@ -919,6 +1076,7 @@ impl CompositeUpscaler2d {
             bgl,
             shader,
             pipelines: Vec::new(),
+            overlay_pipelines: Vec::new(),
             active_bg: None,
             retired_bgs: Vec::new(),
         })
@@ -992,6 +1150,80 @@ impl CompositeUpscaler2d {
             &RenderPassDesc {
                 label: "composite_upscale_2d_pass".to_owned(),
                 color_attachments: vec![ColorAttachment::clear_texture(dst_tex, clear)],
+                depth_attachment: None,
+            },
+            |pass| {
+                if let Some([sx, sy, sw, sh]) = scissor {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    pass.set_pipeline(pipe)?;
+                    pass.set_bind_group(0, bg)?;
+                    pass.draw(0..3, 0..1);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn ensure_overlay_pipeline(
+        &mut self,
+        gpu: &mut GpuDevice,
+        format: TextureFormat,
+    ) -> Result<RenderPipelineHandle, GpuError> {
+        if let Some(&(_, pipe)) = self.overlay_pipelines.iter().find(|&&(f, _)| f == format) {
+            return Ok(pipe);
+        }
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: format!("overlay_composite_2d_{format:?}"),
+            shader: self.shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_overlay_main".to_owned()),
+            bind_group_layouts: vec![self.bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        self.overlay_pipelines.push((format, pipe));
+        Ok(pipe)
+    }
+
+    /// Alpha-blends a transparent `(W*D + 2) × (H*D + 2)` `scene_margin_tex` over an already-rendered
+    /// `dst_tex` (`LoadOp::Load`, scissored to `layout.scissor_rect_px`, Route B `OverlayComposite`
+    /// `ADR-0010` §4 parity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_overlay_to_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut engine_gpu::FrameEncoder,
+        scene_margin_tex: TextureHandle,
+        dst_tex: TextureHandle,
+        dst_format: TextureFormat,
+        layout: &ViewportLayout2d,
+        sub_texel_frac: [f32; 2],
+    ) -> Result<(), GpuError> {
+        let srgb_output = dst_format.is_srgb();
+        let pipe = self.ensure_overlay_pipeline(gpu, dst_format)?;
+        let uniform = CompositeUniform2d::from_layout(layout, sub_texel_frac, srgb_output);
+        gpu.write_buffer(self.ubo, 0, bytemuck::bytes_of(&uniform))?;
+        let bg = self.ensure_scene_bg(gpu, scene_margin_tex)?;
+        let (dst_w, dst_h) = gpu.texture_dimensions(dst_tex)?;
+        let scissor = clip_composite_scissor_2d(layout.scissor_rect_px, dst_w, dst_h);
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "overlay_composite_2d_pass".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: ColorTarget::Texture(dst_tex),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
                 depth_attachment: None,
             },
             |pass| {
@@ -1169,6 +1401,9 @@ impl CompositeUpscaler2d {
             gpu.destroy_bind_group(bg)?;
         }
         for (_, pipe) in self.pipelines.drain(..) {
+            gpu.destroy_render_pipeline(pipe)?;
+        }
+        for (_, pipe) in self.overlay_pipelines.drain(..) {
             gpu.destroy_render_pipeline(pipe)?;
         }
         gpu.destroy_shader(self.shader)?;

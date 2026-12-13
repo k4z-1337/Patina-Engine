@@ -5121,3 +5121,190 @@ fn repro_s40_bug10_upload_mesh_and_parse_glb_validate_triangles_oob_and_pbr_fact
     );
     r3d.destroy(&mut gpu).unwrap();
 }
+
+#[test]
+fn repro_s41_bug7_picking_millimeter_scaled_mesh_and_f64_tilted_plane_at_2e7_meters() {
+    use engine_gpu_3d::{
+        MeshCollider3d, Ray3d, generate_box, ray_intersect_mesh, ray_intersect_plane,
+    };
+
+    // 1. Millimeter-authored 800 mm box (half-extents 400 mm) scaled by 0.0008 -> 64 cm world crate (`±0.32 m`):
+    let mm_box = MeshCollider3d::from_mesh(&generate_box([400.0, 400.0, 400.0]));
+    let ray = Ray3d::new([0.0, 0.0, 5.0], [0.0, 0.0, -1.0]);
+    let hit = ray_intersect_mesh(
+        &ray,
+        &mm_box,
+        [0.0, 0.0, 0.0],
+        0.0,
+        [0.0008; 3],
+        false,
+        100.0,
+    )
+    .expect("64 cm world crate (800 mm mesh at scale 0.0008) must be pickable!");
+    assert!(
+        (hit.distance - 4.68).abs() < 1e-3,
+        "expected front face hit at z=+0.32 (distance 4.68), got {}",
+        hit.distance
+    );
+
+    // 2. Tilted plane through `[0.0, 75_000.0, 0.0]` with normal `[0.6_f32, 0.8_f32, 0.0]` probed
+    //    25,000 km along the plane tangent, 2.0 m above the plane:
+    //    Premature `f32` narrowing of `plane_point - ray.origin` (`~2.0e7 m`, `f32` ULP = `2.0 m`)
+    //    previously corrupted the dot product by `> 0.5 m` (or flipped sign across the plane!).
+    let n_f32 = [0.6_f32, 0.8_f32, 0.0_f32];
+    let n_exact = glam::DVec3::new(f64::from(n_f32[0]), f64::from(n_f32[1]), 0.0).normalize();
+    let t_along_plane = glam::DVec3::new(-n_exact.y, n_exact.x, 0.0);
+    let p0 = glam::DVec3::new(0.0, 75_000.0, 0.0);
+    let ray_origin = p0 + t_along_plane * 25_000_001.25 + n_exact * 2.0;
+    #[allow(clippy::cast_possible_truncation)]
+    let ray_dir = [-n_exact.x as f32, -n_exact.y as f32, 0.0];
+    let plane_ray = Ray3d::new(ray_origin.to_array(), ray_dir);
+    let plane_hit = ray_intersect_plane(&plane_ray, p0.to_array(), n_f32, false, 100.0)
+        .expect("ray 2.0 m above tilted plane at 2.5e7 m must hit");
+    assert!(
+        (plane_hit.distance - 2.0).abs() < 1e-4,
+        "ray_intersect_plane lost precision due to premature f32 narrowing before dot: got {}",
+        plane_hit.distance
+    );
+}
+
+#[test]
+fn repro_s41_bug8_sky_atmosphere_cpu_radiance_matches_wgsl_floor_fract_in_negative_octants() {
+    use engine_gpu_3d::SkyAtmosphere3d;
+
+    let wgsl_fract = |x: f32| x - x.floor();
+    let wgsl_fract3 =
+        |v: glam::Vec3| glam::Vec3::new(wgsl_fract(v.x), wgsl_fract(v.y), wgsl_fract(v.z));
+    let wgsl_sky_hash33 = |p: glam::Vec3| -> glam::Vec3 {
+        let mut p3 = wgsl_fract3(p * glam::Vec3::new(0.1031, 0.1030, 0.0973));
+        let d = p3.dot(glam::Vec3::new(p3.y, p3.x, p3.z) + glam::Vec3::splat(33.33));
+        p3 += glam::Vec3::splat(d);
+        wgsl_fract3(glam::Vec3::new(
+            (p3.x + p3.y) * p3.z,
+            (p3.x + p3.z) * p3.y,
+            (p3.y + p3.z) * p3.x,
+        ))
+    };
+
+    let mut night = SkyAtmosphere3d::night();
+    night.cloud_coverage = 0.0;
+    night.cloud_density = 0.0;
+    night.star_intensity = 2.0;
+
+    let mut star_dir = None;
+    'search: for iy in 28..58 {
+        for ix in -60..-8 {
+            for iz in -60..-8 {
+                #[allow(clippy::cast_precision_loss)]
+                let cell = glam::Vec3::new(ix as f32, iy as f32, iz as f32);
+                let rnd = wgsl_sky_hash33(cell);
+                if rnd.x >= 0.96 {
+                    let center = glam::Vec3::splat(0.2) + rnd * 0.6;
+                    let dir = (cell + center).normalize();
+                    let scaled = dir * 68.0;
+                    if scaled.floor() == cell
+                        && (scaled - cell - center).length() < 0.10
+                        && dir.y > 0.35
+                    {
+                        star_dir = Some(dir);
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let dir = star_dir.expect("must find a WGSL star cell in (-X, +Y, -Z) sky octant");
+
+    let mut no_stars = night;
+    no_stars.star_intensity = 0.0;
+    let star_delta = night.sample_cpu_radiance(dir) - no_stars.sample_cpu_radiance(dir);
+    assert!(
+        star_delta.length() > 0.05,
+        "CPU sky radiance missed WGSL star at negative-octant dir {dir:?} due to signed Rust .fract(): delta={star_delta:?}"
+    );
+}
+
+#[test]
+fn repro_s41_bug9_heightfield3d_build_mesh_preserves_u_aligned_tangent_on_steep_x_cliffs() {
+    use engine_gpu_3d::{Heightfield3d, TerrainChunkConfig3d};
+
+    let heights = vec![
+        0.0, 3.0, 6.0, // z = 0
+        0.0, 3.0, 6.0, // z = 1
+        0.0, 3.0, 6.0, // z = 2
+    ];
+    let hf = Heightfield3d::new(3, 3, 1.0, [0.0, 0.0, 0.0], heights).unwrap();
+    let mesh = hf.build_mesh(TerrainChunkConfig3d {
+        skirt_depth: 0.0,
+        ..TerrainChunkConfig3d::default()
+    });
+
+    let v = mesh.vertices[4];
+    let n = glam::Vec3::from_array(v.normal);
+    let t = glam::Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+    let b = n.cross(t) * v.tangent[3];
+    let expected_t = glam::Vec3::new(1.0, 3.0, 0.0).normalize();
+
+    assert!(
+        t.dot(expected_t) > 0.999 && b.dot(glam::Vec3::Z) > 0.999,
+        "steep +X slope tangent jumped 90° to +Z instead of tracking +U=[0.3162, 0.9487, 0]: t={t:?}, b={b:?}, n={n:?}"
+    );
+}
+
+#[test]
+fn repro_s41_bug10_particle_pool3d_zero_capacity_and_ribbon_trail_duplicate_point_dedup() {
+    use engine_gpu_3d::{
+        BillboardBatch3d, BillboardBlend3d, Camera3d, ParticleEmitter3dConfig, ParticlePool3d,
+        RibbonTrail3d, TrailPoint3d,
+    };
+
+    let mut zero_pool = ParticlePool3d::new(ParticleEmitter3dConfig::default(), 0, 42);
+    zero_pool.step_tick(1.0 / 60.0, 8);
+    assert_eq!(
+        zero_pool.active_count(),
+        0,
+        "ParticlePool3d::new(..., 0, ..) clamped max_particles=0 up to 1 and spawned a particle!"
+    );
+
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 0.0],
+        target_world: [0.0, 0.0, -1.0],
+        up: [0.0, 1.0, 0.0],
+        ..Camera3d::default()
+    };
+    let mut batch = BillboardBatch3d::default();
+    batch.push_trail(RibbonTrail3d {
+        points: vec![
+            TrailPoint3d {
+                position_world: [0.0, 0.0, -5.0],
+                width: 1.0,
+                color_hdr: [1.0; 4],
+            },
+            TrailPoint3d {
+                position_world: [0.0, 0.0, -5.0],
+                width: 1.0,
+                color_hdr: [1.0; 4],
+            },
+            TrailPoint3d {
+                position_world: [0.0, 2.0, -5.0],
+                width: 1.0,
+                color_hdr: [1.0; 4],
+            },
+        ],
+        blend: BillboardBlend3d::Additive,
+        soft_edges: false,
+    });
+    let (_, add_verts) = batch.build_vertices(&cam, 16);
+    assert_eq!(
+        add_verts.len(),
+        6,
+        "duplicate control point [A, A, B] must collapse to 1 clean quad (6 verts), got {} verts",
+        add_verts.len()
+    );
+    assert!(
+        (add_verts[0].position[1] - add_verts[1].position[1]).abs() < 1e-5,
+        "vertical +Y trail start edge must extrude horizontally (equal Y on left/right), got v0l={:?}, v0r={:?}",
+        add_verts[0].position,
+        add_verts[1].position
+    );
+}

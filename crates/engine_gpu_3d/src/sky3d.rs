@@ -588,13 +588,18 @@ fn lerp_palette(a: &SkyAtmosphere3d, b: &SkyAtmosphere3d, t: f32) -> SkyAtmosphe
     }
 }
 
+#[inline]
+fn wgsl_fract_f32(x: f32) -> f32 {
+    x - x.floor()
+}
+
 /// Trig-free deterministic 2D hash matching `sky_hash21` in `SKY_WGSL`.
 #[inline]
 fn sky_hash21_cpu(p: Vec2) -> f32 {
-    let mut p3 = Vec3::new(p.x * 0.1031, p.y * 0.1031, p.x * 0.1031).fract();
+    let mut p3 = Vec3::new(p.x * 0.1031, p.y * 0.1031, p.x * 0.1031).fract_gl();
     let d = p3.dot(Vec3::new(p3.y, p3.z, p3.x) + Vec3::splat(33.33));
     p3 += Vec3::splat(d);
-    ((p3.x + p3.y) * p3.z).fract()
+    wgsl_fract_f32((p3.x + p3.y) * p3.z)
 }
 
 #[inline]
@@ -628,7 +633,7 @@ fn sky_fbm3_cpu(p: Vec2) -> f32 {
 /// Trig-free deterministic 3D hash matching `sky_hash33` in `SKY_WGSL`.
 #[inline]
 fn sky_hash33_cpu(p: Vec3) -> Vec3 {
-    let mut p3 = (p * Vec3::new(0.1031, 0.1030, 0.0973)).fract();
+    let mut p3 = (p * Vec3::new(0.1031, 0.1030, 0.0973)).fract_gl();
     let d = p3.dot(Vec3::new(p3.y, p3.x, p3.z) + Vec3::splat(33.33));
     p3 += Vec3::splat(d);
     Vec3::new(
@@ -636,7 +641,7 @@ fn sky_hash33_cpu(p: Vec3) -> Vec3 {
         (p3.x + p3.z) * p3.y,
         (p3.y + p3.z) * p3.x,
     )
-    .fract()
+    .fract_gl()
 }
 
 fn sample_stars_cpu(ray: Vec3, time_secs: f32) -> Vec3 {
@@ -706,10 +711,10 @@ mod tests {
 
         // Night starfield emits pinpoint stars on some upper-hemisphere rays.
         let mut star_hits = 0u32;
-        for ix in 0..40u32 {
-            for iz in 0..40u32 {
-                let fx = (f32::from(u16::try_from(ix).unwrap_or(0)) / 39.0) * 2.0 - 1.0;
-                let fz = (f32::from(u16::try_from(iz).unwrap_or(0)) / 39.0) * 2.0 - 1.0;
+        for ix in 0..80u32 {
+            for iz in 0..80u32 {
+                let fx = (f32::from(u16::try_from(ix).unwrap_or(0)) / 79.0) * 2.0 - 1.0;
+                let fz = (f32::from(u16::try_from(iz).unwrap_or(0)) / 79.0) * 2.0 - 1.0;
                 let dir = Vec3::new(fx, 0.72, fz).normalize();
                 if sample_stars_cpu(dir, 0.0).length() > 0.15 {
                     star_hits = star_hits.saturating_add(1);

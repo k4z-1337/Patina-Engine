@@ -17436,6 +17436,7 @@ fn live_2d_gpu_surface_cache_physical_casters_transition_and_5stage_post_stack_1
                     post_effects: Some(&post_effects),
                     world_contacts: &wc,
                     custom_post_materials: &custom_posts,
+                    sprite_masks: &[],
                 }),
             )
             .unwrap();
@@ -17550,6 +17551,1010 @@ fn live_2d_gpu_surface_cache_physical_casters_transition_and_5stage_post_stack_1
     mat_lib.destroy(&mut gpu).unwrap();
     look_passes.destroy(&mut gpu).unwrap();
     for tex in [idx_tex, pal_tex, ground_tex, scene_rt, out_rt] {
+        gpu.destroy_texture(tex).unwrap();
+    }
+    assert_eq!(gpu.resource_stats(), baseline);
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D GPU proofs"
+)]
+#[allow(clippy::too_many_lines)]
+fn live_2d_gpu_stencil_masks_scene_cache_zoom_bar_isolation_and_12phase_coexistence_parity() {
+    #[cfg(feature = "naga-validate")]
+    {
+        use engine_gpu::{
+            EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract,
+        };
+        use engine_gpu_2d::{
+            COMPOSITE_UPSCALE_2D_WGSL, LIT_WORLD_PALETTE_2D_WGSL, LIT_WORLD_RGBA_2D_WGSL,
+        };
+
+        validate_contract(&ShaderContract {
+            name: "s41_lit_rgba_masks".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: LIT_WORLD_RGBA_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_lit"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask_write_rgba"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask_write_rgba_graded"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        validate_contract(&ShaderContract {
+            name: "s41_lit_pal_masks".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: LIT_WORLD_PALETTE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_lit"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask_write_palette"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_mask_write_palette_graded"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        validate_contract(&ShaderContract {
+            name: "s41_overlay_composite".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: COMPOSITE_UPSCALE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_overlay_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+    }
+
+    use engine_gpu::{
+        BlendMode, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, DynamicBufferRing,
+        FrameEncoder, LoadOp, RenderPassDesc, RenderPipelineDesc, ShaderDesc, StoreOp, TextureDesc,
+        TextureFormat, TextureHandle, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        BloomSettings2d, ExtractedDirectionalLight2d, ExtractedLighting2d, ExtractedUi2d,
+        FOG_FLAT_2D, FogSettings2d, GradeLut2d, GradeSettings2d, LightSettings2d,
+        LightingSettings2d, LightingTier2d, Lit2dPass, LitFrame2d, LitSpriteInput2d,
+        LitSpriteMaskInput2d, LookFrame2d, LookFrameMaterials2d, LookFramePhases2d, LookPasses2d,
+        LookQuality2d, LookSettings2d, Opaque3dEncodeContext2d, Opaque3dRoute2d, OverlayPass2d,
+        PhaseResolution2d, PostLightWorld2d, PostResolveUniform2d, PostViewUniform2d,
+        RenderLayer2d, RenderPhase2d, ScalingMode2d, SceneCache2d, SkyLight2d,
+        SpriteMaskInteraction, UiQuad2d, UiTarget2d, ViewportConfig2d, ViewportLayout2d,
+        VignetteSettings2d, post_resolve_cpu_with_zoom_2d, sub_pixel_shift_2d,
+        vignette_width_for_zoom_2d, zoomed_layout_2d,
+    };
+
+    assert_eq!(RenderPhase2d::ORDERED.len(), 12);
+    assert_eq!(RenderPhase2d::ORDERED[0], RenderPhase2d::Opaque3d);
+    assert_eq!(RenderPhase2d::ORDERED[11], RenderPhase2d::DebugOverlay);
+    assert_eq!(
+        RenderPhase2d::Opaque3d.resolution(Some(Opaque3dRoute2d::PixelArtSceneTarget)),
+        PhaseResolution2d::Internal
+    );
+    assert_eq!(
+        RenderPhase2d::Opaque3d.resolution(Some(Opaque3dRoute2d::Native)),
+        PhaseResolution2d::Native
+    );
+    assert_eq!(RenderPhase2d::Ui.resolution(None), PhaseResolution2d::Ui);
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let baseline = gpu.resource_stats();
+
+    // -------------------------------------------------------------------------
+    // Proof 1: 8-Channel Hardware Stencil `LitSpriteMaskInput2d` Writers (with ZERO oblique meshes,
+    //          active 2-target `lamp_share` MRT, RGBA + IndexedPalette masks, +100 km parity, and
+    //          zero depth-stencil allocation when unused!).
+    // -------------------------------------------------------------------------
+    {
+        let fresh_lit = Lit2dPass::new(&mut gpu).unwrap();
+        let unmasked_tex_count = gpu.resource_stats().textures;
+        let dummy_rt = gpu
+            .create_texture(&TextureDesc {
+                label: "s41_unmasked_rt".to_owned(),
+                width: 18,
+                height: 18,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let mut lit_unmasked = fresh_lit;
+        let mut enc0 = gpu.create_encoder("s41_unmasked_enc");
+        let _ = lit_unmasked
+            .prepare_and_encode(
+                &mut gpu,
+                &mut enc0,
+                &LitFrame2d {
+                    color_target: dummy_rt,
+                    clear_color: Some(ClearColor::BLACK),
+                    lamp_share_target: None,
+                    depth_stencil_target: None,
+                    target_size: [18, 18],
+                    target_origin_texels: [-1, -1],
+                    art_zoom: 1,
+                    density: 1,
+                    lamp_intensity_scale: 1.0,
+                    lighting_enabled: false,
+                    settings: &LightingSettings2d::default(),
+                    rig: &ExtractedLighting2d::default(),
+                    occlusion_maps: None,
+                    contacts_texture: None,
+                    sprites: &[],
+                    oblique_meshes: &[],
+                },
+            )
+            .unwrap();
+        gpu.try_submit(enc0).unwrap();
+        // Only `dummy_rt` (+1) was added — `auto_depth` stayed unallocated (`0` extra textures)!
+        assert_eq!(gpu.resource_stats().textures, unmasked_tex_count + 1);
+        gpu.destroy_texture(dummy_rt).unwrap();
+        lit_unmasked.destroy(&mut gpu);
+    }
+
+    // Build 16x16 cutout mask on channel 3 (`[4..12, 4..12]` opaque alpha=255, outside alpha=0)
+    // and indexed mask on channel 6 (`[0..8, 0..16]` index 1 -> alpha=255, `[8..16, 0..16]` index 0 -> alpha=0).
+    let mut mask_rgba = vec![0_u8; 16 * 16 * 4];
+    for y in 4..12 {
+        for x in 4..12 {
+            let i = (y * 16 + x) * 4;
+            mask_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let mask_rgba_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_mask_rgba".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(mask_rgba_tex, &mask_rgba).unwrap();
+
+    let mut mask_idx = vec![0_u8; 16 * 16];
+    for y in 0..16 {
+        for x in 0..8 {
+            mask_idx[y * 16 + x] = 1;
+        }
+    }
+    let mask_idx_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_mask_idx".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(mask_idx_tex, &mask_idx).unwrap();
+    let mask_pal_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_mask_pal".to_owned(),
+            width: 2,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(mask_pal_tex, &[0, 0, 0, 0, 255, 255, 255, 255])
+        .unwrap();
+
+    let emerald_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_emerald".to_owned(),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(emerald_tex, &[24_u8, 220, 96, 255].repeat(4))
+        .unwrap();
+    let crimson_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_crimson".to_owned(),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(crimson_tex, &[224_u8, 40, 56, 255].repeat(4))
+        .unwrap();
+    let gold_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_gold".to_owned(),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(gold_tex, &[240_u8, 200, 32, 255].repeat(4))
+        .unwrap();
+
+    // Build a cool-shift 3D LUT (`size = 8`) to prove `lamp_share` 2-target MRT + Route A2/B grading!
+    let cool_lut = GradeLut2d::from_fn(8, |[r, g, b]| {
+        [
+            u8::try_from(u16::from(r) * 3 / 5).unwrap_or(0),
+            g,
+            u8::try_from(u16::from(b) + (255 - u16::from(b)) * 2 / 5).unwrap_or(255),
+        ]
+    })
+    .unwrap();
+    let lut_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_cool_lut".to_owned(),
+            width: 64,
+            height: 8,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(lut_tex, &cool_lut.rgba8).unwrap();
+
+    let vp_mask = ViewportConfig2d {
+        internal_size_px: [16, 16],
+        ..ViewportConfig2d::default()
+    };
+    let layout_mask = ViewportLayout2d::compute(&vp_mask, [16, 16]);
+    let scene_mask_rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_scene_mask_rt".to_owned(),
+            width: 18,
+            height: 18,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let out_mask_rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_out_mask_rt".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let lit_graded_settings = LookSettings2d {
+        quality: LookQuality2d::High,
+        grade: GradeSettings2d {
+            enabled: true,
+            strength: 0.6,
+            ..GradeSettings2d::default()
+        },
+        lighting: LightingSettings2d {
+            enabled: true,
+            mode_cap: LightingTier2d::Lit,
+            light_grade_bypass: 0.8,
+            ..LightingSettings2d::default()
+        },
+        ..LookSettings2d::default()
+    };
+    let sun_rig = ExtractedLighting2d {
+        directionals: vec![ExtractedDirectionalLight2d {
+            stable_id: 1,
+            direction: [0.0, 0.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            shadows: false,
+        }],
+        sky: SkyLight2d::new([0.2, 0.2, 0.2], [0.1, 0.1, 0.1]),
+        ..ExtractedLighting2d::default()
+    };
+
+    let mut look_passes = LookPasses2d::new();
+    let run_stencil_at_offset =
+        |gpu: &mut GpuDevice, lp: &mut LookPasses2d, offset_px: f64, origin_tex: i64| -> Vec<u8> {
+            let mut inside_ch3 =
+                LitSpriteInput2d::ground_rgba(10, emerald_tex, [2, 2], [offset_px, offset_px]);
+            inside_ch3.scale_xy = [8.0, 8.0];
+            inside_ch3.layer = RenderLayer2d::ACTORS;
+            inside_ch3.stencil_mask = SpriteMaskInteraction::visible_inside(3);
+
+            let mut outside_ch3 =
+                LitSpriteInput2d::ground_rgba(11, crimson_tex, [2, 2], [offset_px, offset_px]);
+            outside_ch3.scale_xy = [8.0, 8.0];
+            outside_ch3.layer = RenderLayer2d::GROUND;
+            outside_ch3.stencil_mask = SpriteMaskInteraction::visible_outside(3);
+
+            let mut inside_ch6 =
+                LitSpriteInput2d::ground_rgba(12, gold_tex, [2, 2], [offset_px, offset_px]);
+            inside_ch6.scale_xy = [8.0, 2.0]; // top strip y in [0..4]
+            inside_ch6.layer = RenderLayer2d::ACTORS;
+            inside_ch6.stencil_mask = SpriteMaskInteraction::visible_inside(6);
+
+            let sprites = [outside_ch3, inside_ch3, inside_ch6];
+            let masks = [
+                LitSpriteMaskInput2d::rect_rgba(
+                    1,
+                    mask_rgba_tex,
+                    [16, 16],
+                    [offset_px, offset_px],
+                    3,
+                    0.5,
+                ),
+                LitSpriteMaskInput2d::rect_indexed(
+                    2,
+                    mask_idx_tex,
+                    mask_pal_tex,
+                    0,
+                    [16, 16],
+                    [offset_px, offset_px],
+                    6,
+                    0.5,
+                ),
+            ];
+            let st = lp
+                .render_frame_with_materials(
+                    gpu,
+                    &LookFrame2d {
+                        scene_target: scene_mask_rt,
+                        scene_target_size: [18, 18],
+                        clear_scene: Some(ClearColor::BLACK),
+                        output_target: out_mask_rt,
+                        output_format: TextureFormat::Rgba8Unorm,
+                        layout: &layout_mask,
+                        base_viewport_scale: 1,
+                        target_origin_texels: [origin_tex, origin_tex],
+                        sub_texel_frac: [0.0, 0.0],
+                        art_zoom: 1,
+                        settings: &lit_graded_settings,
+                        reduced_motion_period: None,
+                        grade_lut_a: Some((lut_tex, 8)),
+                        grade_lut_b: None,
+                        fog_state: None,
+                        fog_noise_texture: None,
+                        globals_vec4: [0.0; 4],
+                        lit_rig: &sun_rig,
+                        sprites: &sprites,
+                        shadow_casters: &[],
+                        oblique_meshes: &[], // ZERO oblique meshes — auto_depth provisioned purely for stencil!
+                        particle_batches: &[],
+                        post_lights: &[],
+                        ui: None,
+                    },
+                    Some(&mut LookFrameMaterials2d {
+                        sprite_masks: &masks,
+                        ..LookFrameMaterials2d::default()
+                    }),
+                )
+                .unwrap();
+            assert_eq!(st.mask_instances, 2);
+            assert_eq!(st.mask_draws, 2);
+            assert!(st.lighting.lamp_share_active);
+            gpu.readback_rgba8(out_mask_rt).unwrap()
+        };
+
+    let mask_out_0 = run_stencil_at_offset(&mut gpu, &mut look_passes, 0.0, -1);
+    let mask_out_100km =
+        run_stencil_at_offset(&mut gpu, &mut look_passes, 3_200_000.0, 3_200_000 - 1);
+    assert_eq!(
+        mask_out_0, mask_out_100km,
+        "+100 km 8-channel LitSpriteMaskInput2d stencil output must be bit-identical"
+    );
+    let m_px = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 16 + x) * 4;
+        [mask_out_0[i], mask_out_0[i + 1], mask_out_0[i + 2]]
+    };
+    let center_inside_ch3 = m_px(8, 8); // inside ch3 [4..12, 4..12] -> emerald (high G)
+    let corner_outside_ch3_ch6 = m_px(14, 14); // outside ch3 & ch6 -> crimson (high R)
+    let top_left_inside_ch6 = m_px(2, 2); // inside ch6 [0..8, 0..4], outside ch3 -> gold (high R+G)
+    assert!(
+        center_inside_ch3[1] > center_inside_ch3[0] + 80,
+        "VisibleInsideMask(3) center must be emerald, got {center_inside_ch3:?}"
+    );
+    assert!(
+        corner_outside_ch3_ch6[0] > corner_outside_ch3_ch6[1] + 60,
+        "VisibleOutsideMask(3) corner must be crimson with zero emerald bleed, got {corner_outside_ch3_ch6:?}"
+    );
+    assert!(
+        top_left_inside_ch6[0] > 100 && top_left_inside_ch6[1] > 100,
+        "IndexedPalette VisibleInsideMask(6) top-left must be gold, got {top_left_inside_ch6:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Proof 2: 4-Slot LRU `SceneCache2d` (`zoom_steps: [0, 1, 2, 3, 2, 1, 0]`) + `ZoomFrame2d`
+    //          Letterbox Bar Isolation & `post_resolve_cpu_with_zoom_2d` <= 1 LSB Parity.
+    // -------------------------------------------------------------------------
+    // Surface `192 x 108`, internal `80 x 45` (`D = 1`):
+    // - Unzoomed `S = 2`: `dst_size = [160, 90]`, `dst_origin = [16, 9]`, `base_scissor = [16, 9, 160, 90]`.
+    // - `zoom_steps = 1` (`S' = 3`): `logical = [ceil(160/3)=54, ceil(90/3)=30]`,
+    //   `dst_size = [162, 90]`, `dst_origin = [15, 9]` -> overflows onto bar columns `x = 15` and `x = 176`!
+    let custom_bar = [31_u8, 20, 51, 255];
+    let vp_zoom_cfg = ViewportConfig2d {
+        internal_size_px: [80, 45],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: custom_bar,
+        },
+        ..ViewportConfig2d::default()
+    };
+    let (base_layout, base_zf) = zoomed_layout_2d(&vp_zoom_cfg, [192, 108], 0);
+    assert_eq!(base_zf.base_scissor_px, Some([16, 9, 160, 90]));
+    let base_scene_sz = base_layout.scene_target_size_px();
+
+    let mut scene_cache = SceneCache2d::new();
+    for z in [0_u32, 1, 2, 3, 2, 1, 0] {
+        let (zl, _) = zoomed_layout_2d(&vp_zoom_cfg, [192, 108], z);
+        let _ = scene_cache
+            .acquire(
+                &mut gpu,
+                base_scene_sz,
+                zl.scene_target_size_px(),
+                false,
+                false,
+            )
+            .unwrap();
+    }
+    assert_eq!(scene_cache.active_slot_count(), 4);
+    assert_eq!(scene_cache.stats().allocations, 4);
+    assert_eq!(scene_cache.stats().evictions, 0);
+    assert_eq!(scene_cache.stats().hits, 3);
+
+    let (z1_layout, z1_zf) = zoomed_layout_2d(&vp_zoom_cfg, [192, 108], 1);
+    assert_eq!(z1_layout.dst_origin_px, [15, 9]);
+    assert_eq!(z1_layout.dst_size_px, [162, 90]);
+    assert_eq!(z1_layout.scissor_rect_px, Some([16, 9, 160, 90]));
+    let z1_st = scene_cache
+        .acquire(
+            &mut gpu,
+            base_scene_sz,
+            z1_layout.scene_target_size_px(),
+            false,
+            false,
+        )
+        .unwrap();
+    let zoom_out_rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s41_zoom_out_rt".to_owned(),
+            width: 192,
+            height: 108,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let mut bright_wall = LitSpriteInput2d::ground_rgba(50, gold_tex, [2, 2], [0.0, 0.0]);
+    bright_wall.scale_xy = [40.0, 25.0];
+    let zoom_sprites = [bright_wall];
+    let edge_post_lights = [PostLightWorld2d {
+        position_world: [0.0, 15.0],
+        radius: 40.0,
+        bands: 4,
+        color: [1.0, 0.8, 0.5],
+    }];
+    let zoom_look_settings = LookSettings2d {
+        quality: LookQuality2d::High,
+        lights: LightSettings2d {
+            enabled: true,
+            intensity: 1.0,
+        },
+        bloom: BloomSettings2d {
+            enabled: true,
+            threshold: 0.2,
+            intensity: 0.5,
+            ..BloomSettings2d::default()
+        },
+        fog: FogSettings2d {
+            enabled: true,
+            color_rgb: [0.3, 0.7, 0.9],
+            opacity: 0.35,
+            ..FogSettings2d::default()
+        },
+        vignette: VignetteSettings2d {
+            enabled: true,
+            color_rgb: [0.05, 0.02, 0.08],
+            edge_opacity: 0.5,
+            width_px: 12.0,
+        },
+        ..LookSettings2d::default()
+    };
+    let z1_stats = look_passes
+        .render_frame(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target: z1_st.color,
+                scene_target_size: z1_st.size,
+                clear_scene: Some(ClearColor {
+                    r: 0.9,
+                    g: 0.8,
+                    b: 0.3,
+                    a: 1.0,
+                }),
+                output_target: zoom_out_rt,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &z1_layout,
+                base_viewport_scale: z1_zf.base_scale,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.0, 0.0],
+                art_zoom: 1,
+                settings: &zoom_look_settings,
+                reduced_motion_period: None,
+                grade_lut_a: None,
+                grade_lut_b: None,
+                fog_state: None,
+                fog_noise_texture: None,
+                globals_vec4: [0.0; 4],
+                lit_rig: &ExtractedLighting2d::default(),
+                sprites: &zoom_sprites,
+                shadow_casters: &[],
+                oblique_meshes: &[],
+                particle_batches: &[],
+                post_lights: &edge_post_lights,
+                ui: None,
+            },
+        )
+        .unwrap();
+    assert!(z1_stats.post_light_instances > 0 && z1_stats.bloom_levels > 0);
+    let zoom_rgba = gpu.readback_rgba8(zoom_out_rt).unwrap();
+    // Verify EVERY pixel outside `[16..176, 9..99]` — especially overflow columns `x = 15` and `x = 176`!
+    for py in 0..108_u32 {
+        for px in 0..192_u32 {
+            let inside = (16..176).contains(&px) && (9..99).contains(&py);
+            if !inside {
+                let i = ((py * 192 + px) * 4) as usize;
+                let got = &zoom_rgba[i..i + 4];
+                for c in 0..4 {
+                    assert!(
+                        got[c].abs_diff(custom_bar[c]) <= 1,
+                        "zoomed letterbox bar pixel ({px}, {py}) leaked light/bloom/fog/vignette: got {got:?}, expected {custom_bar:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify `post_resolve_cpu_with_zoom_2d` <= 1 LSB parity on a flat-fog + vignette zoomed frame:
+    let no_bloom_zoom_settings = LookSettings2d {
+        bloom: BloomSettings2d {
+            enabled: false,
+            ..BloomSettings2d::default()
+        },
+        lights: LightSettings2d {
+            enabled: false,
+            intensity: 0.0,
+        },
+        ..zoom_look_settings.clone()
+    };
+    let _ = look_passes
+        .render_frame(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target: z1_st.color,
+                scene_target_size: z1_st.size,
+                clear_scene: Some(ClearColor {
+                    r: 0.6,
+                    g: 0.5,
+                    b: 0.25,
+                    a: 1.0,
+                }),
+                output_target: zoom_out_rt,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &z1_layout,
+                base_viewport_scale: z1_zf.base_scale,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.0, 0.0],
+                art_zoom: 1,
+                settings: &no_bloom_zoom_settings,
+                reduced_motion_period: None,
+                grade_lut_a: None,
+                grade_lut_b: None,
+                fog_state: None,
+                fog_noise_texture: None,
+                globals_vec4: [0.0; 4],
+                lit_rig: &ExtractedLighting2d::default(),
+                sprites: &zoom_sprites,
+                shadow_casters: &[],
+                oblique_meshes: &[],
+                particle_batches: &[],
+                post_lights: &[],
+                ui: None,
+            },
+        )
+        .unwrap();
+    let gpu_zoom_resolve = gpu.readback_rgba8(zoom_out_rt).unwrap();
+    let mut post_input_cpu = vec![0_u8; 192 * 108 * 4];
+    let scene_z1_bytes = gpu.readback_rgba8(z1_st.color).unwrap();
+    engine_gpu_2d::composite_upscale_cpu_2d(
+        &scene_z1_bytes,
+        z1_st.size,
+        &z1_layout,
+        [0.0, 0.0],
+        &mut post_input_cpu,
+    );
+    let vig_w_z1 = vignette_width_for_zoom_2d(12.0, z1_zf.base_scale, z1_layout.scale);
+    let view_cpu = PostViewUniform2d {
+        surface_size: [192.0, 108.0],
+        px_per_logical: [
+            (z1_layout.dst_size_px[0] as f32) / (z1_layout.logical_size_px[0] as f32),
+            (z1_layout.dst_size_px[1] as f32) / (z1_layout.logical_size_px[1] as f32),
+        ],
+        dst_origin: z1_layout.dst_origin_px,
+        dst_size: [
+            i32::try_from(z1_layout.dst_size_px[0]).unwrap(),
+            i32::try_from(z1_layout.dst_size_px[1]).unwrap(),
+        ],
+        shift: sub_pixel_shift_2d([0.0, 0.0], z1_layout.texel_upscale().unwrap_or(1)),
+        texel_upscale: i32::try_from(z1_layout.texel_upscale().unwrap_or(0)).unwrap(),
+        zoom: 1.0,
+        scene_origin: [0.0, 0.0],
+        sub_texel_frac: [0.0, 0.0],
+        scene_size: [(z1_st.size[0] - 2) as f32, (z1_st.size[1] - 2) as f32],
+        _pad: [0.0; 2],
+        globals: [0.0; 4],
+    };
+    let resolve_cpu = PostResolveUniform2d {
+        flags: [0, 0, FOG_FLAT_2D, 1],
+        bloom_l0: [1.0, 1.0, 0.0, 0.0],
+        bloom_params: [1.0, 0.0, 0.0, 0.0],
+        fog_color_opacity: [0.3, 0.7, 0.9, 0.35],
+        fog_params: [0.0, 0.0, 8.0, 0.0],
+        vignette_color_opacity: [0.05, 0.02, 0.08, 0.5],
+        vignette_params: [vig_w_z1, 0.0, 0.0, 0.0],
+    };
+    let cpu_zoom_resolve = post_resolve_cpu_with_zoom_2d(
+        &post_input_cpu,
+        [192, 108],
+        &view_cpu,
+        &resolve_cpu,
+        None,
+        None,
+        Some(&z1_zf),
+    );
+    let max_zoom_diff = gpu_zoom_resolve
+        .iter()
+        .zip(cpu_zoom_resolve.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_zoom_diff <= 1,
+        "GPU zoomed PostResolve vs post_resolve_cpu_with_zoom_2d diverged by {max_zoom_diff} > 1 LSB"
+    );
+
+    // -------------------------------------------------------------------------
+    // Proof 3 & 4: 12-Phase `Opaque3d` Coexistence (Route A2 & Route B) + `OverlayPass2d`
+    //              `ADR-0011` `S1` Clean-Capture Exclusion.
+    // -------------------------------------------------------------------------
+    let fill3d_sh = gpu
+        .create_shader(&ShaderDesc {
+            label: "s41_mock3d_fill_sh".to_owned(),
+            wgsl: r#"
+                @vertex
+                fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+                    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+                    return vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+                }
+                @fragment
+                fn fs_3d() -> @location(0) vec4<f32> {
+                    return vec4<f32>(0.80, 0.50, 0.20, 1.0);
+                }
+                @fragment
+                fn fs_dbg() -> @location(0) vec4<f32> {
+                    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+                }
+            "#
+            .to_owned(),
+        })
+        .unwrap();
+    let fill3d_pipe = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "s41_mock3d_pipe".to_owned(),
+            shader: fill3d_sh,
+            vertex_entry: "vs".to_owned(),
+            fragment_entry: Some("fs_3d".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        })
+        .unwrap();
+    let dbg_pipe = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "s41_dbg_overlay_pipe".to_owned(),
+            shader: fill3d_sh,
+            vertex_entry: "vs".to_owned(),
+            fragment_entry: Some("fs_dbg".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        })
+        .unwrap();
+
+    struct CornerGizmoOverlay {
+        pipe: engine_gpu::RenderPipelineHandle,
+    }
+    impl OverlayPass2d for CornerGizmoOverlay {
+        fn encode_overlay(
+            &mut self,
+            device: &mut GpuDevice,
+            encoder: &mut FrameEncoder,
+            _ring: Option<&mut DynamicBufferRing>,
+            output_target: TextureHandle,
+            _output_format: TextureFormat,
+            _output_size: [u32; 2],
+        ) -> Result<u32, engine_gpu::GpuError> {
+            let p = self.pipe;
+            encoder.render_pass(
+                device,
+                None,
+                &RenderPassDesc {
+                    label: "s41_debug_gizmo_pass".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(output_target),
+                        resolve_target: None,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |rp| {
+                    rp.set_scissor_rect(0, 0, 8, 8);
+                    rp.set_pipeline(p)?;
+                    rp.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+            Ok(1)
+        }
+    }
+
+    let base_st = scene_cache
+        .acquire(&mut gpu, base_scene_sz, base_scene_sz, false, false)
+        .unwrap();
+    let mut small_emerald = LitSpriteInput2d::ground_rgba(77, emerald_tex, [2, 2], [4.0, 4.0]);
+    small_emerald.scale_xy = [6.0, 6.0]; // 12x12 sprite in top-left of 80x45 logical world
+    let coexist_sprites = [small_emerald];
+    let coexist_settings = LookSettings2d {
+        quality: LookQuality2d::High,
+        lights: LightSettings2d {
+            enabled: true,
+            intensity: 1.0,
+        },
+        fog: FogSettings2d {
+            enabled: true,
+            color_rgb: [0.1, 0.9, 0.9],
+            opacity: 0.8,
+            ..FogSettings2d::default()
+        },
+        grade: GradeSettings2d {
+            enabled: true,
+            strength: 1.0,
+            ..GradeSettings2d::default()
+        },
+        ..LookSettings2d::default()
+    };
+    let ui_target = UiTarget2d::from_scale([192, 108], 2, u32::MAX);
+    let mut extracted_ui = ExtractedUi2d::new();
+    extracted_ui.push(UiQuad2d::solid(
+        [60.0, 2.0, 12.0, 6.0],
+        [1.0, 1.0, 1.0, 1.0],
+    ));
+
+    // Route A2 (`PixelArtSceneTarget`): 3D renders into `[1, 1, 80, 45]`, leaving 1-px outer margin cleared,
+    // 2D emerald sprite draws over 3D, `Grade2dPass` grades both together, and 2D `PostLights` & `PostFog` are suppressed!
+    let mut draw_3d_cb =
+        |g: &mut GpuDevice, enc: &mut FrameEncoder, ctx: Opaque3dEncodeContext2d| {
+            let [vx, vy, vw, vh] = ctx.viewport_rect;
+            enc.render_pass(
+                g,
+                None,
+                &RenderPassDesc {
+                    label: "s41_3d_coexist_pass".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(ctx.color_target),
+                        resolve_target: None,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |rp| {
+                    #[allow(clippy::cast_precision_loss)]
+                    rp.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+                    rp.set_scissor_rect(vx, vy, vw, vh);
+                    rp.set_pipeline(fill3d_pipe)?;
+                    rp.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )
+        };
+    let a2_stats = look_passes
+        .render_frame_with_phases(
+            &mut gpu,
+            &LookFrame2d {
+                scene_target: base_st.color,
+                scene_target_size: base_st.size,
+                clear_scene: Some(ClearColor {
+                    r: 0.05,
+                    g: 0.07,
+                    b: 0.09,
+                    a: 1.0,
+                }),
+                output_target: zoom_out_rt,
+                output_format: TextureFormat::Rgba8Unorm,
+                layout: &base_layout,
+                base_viewport_scale: base_zf.base_scale,
+                target_origin_texels: [-1, -1],
+                sub_texel_frac: [0.5, 0.5], // Route A2 pins shift=[0,0] cleanly
+                art_zoom: 1,
+                settings: &coexist_settings,
+                reduced_motion_period: None,
+                grade_lut_a: Some((lut_tex, 8)),
+                grade_lut_b: None,
+                fog_state: None,
+                fog_noise_texture: None,
+                globals_vec4: [0.0; 4],
+                lit_rig: &ExtractedLighting2d::default(),
+                sprites: &coexist_sprites,
+                shadow_casters: &[],
+                oblique_meshes: &[],
+                particle_batches: &[],
+                post_lights: &edge_post_lights,
+                ui: Some((&ui_target, &extracted_ui)),
+            },
+            None,
+            Some(&mut LookFramePhases2d {
+                opaque_3d: Some((Opaque3dRoute2d::PixelArtSceneTarget, &mut draw_3d_cb)),
+                debug_overlay: None,
+                overlay_ring: None,
+                include_debug_overlay: false,
+            }),
+        )
+        .unwrap();
+    assert!(a2_stats.executed_phases.contains(&RenderPhase2d::Opaque3d));
+    assert!(
+        !a2_stats
+            .executed_phases
+            .contains(&RenderPhase2d::PostLights)
+    );
+    assert_eq!(a2_stats.post_light_instances, 0);
+
+    // Route B (`Native`) + Proof 4 (`include_debug_overlay = false` vs `true`):
+    let mut gizmo_ov = CornerGizmoOverlay { pipe: dbg_pipe };
+    let b_frame = LookFrame2d {
+        scene_target: base_st.color,
+        scene_target_size: base_st.size,
+        clear_scene: Some(ClearColor::BLACK),
+        output_target: zoom_out_rt,
+        output_format: TextureFormat::Rgba8Unorm,
+        layout: &base_layout,
+        base_viewport_scale: base_zf.base_scale,
+        target_origin_texels: [-1, -1],
+        sub_texel_frac: [0.0, 0.0],
+        art_zoom: 1,
+        settings: &coexist_settings,
+        reduced_motion_period: None,
+        grade_lut_a: Some((lut_tex, 8)),
+        grade_lut_b: None,
+        fog_state: None,
+        fog_noise_texture: None,
+        globals_vec4: [0.0; 4],
+        lit_rig: &ExtractedLighting2d::default(),
+        sprites: &coexist_sprites,
+        shadow_casters: &[],
+        oblique_meshes: &[],
+        particle_batches: &[],
+        post_lights: &edge_post_lights,
+        ui: Some((&ui_target, &extracted_ui)),
+    };
+    let b_no_ov_stats = look_passes
+        .render_frame_with_phases(
+            &mut gpu,
+            &b_frame,
+            None,
+            Some(&mut LookFramePhases2d {
+                opaque_3d: Some((Opaque3dRoute2d::Native, &mut draw_3d_cb)),
+                debug_overlay: None,
+                overlay_ring: None,
+                include_debug_overlay: false,
+            }),
+        )
+        .unwrap();
+    let img_b_none = gpu.readback_rgba8(zoom_out_rt).unwrap();
+
+    let b_s1_clean_stats = look_passes
+        .render_frame_with_phases(
+            &mut gpu,
+            &b_frame,
+            None,
+            Some(&mut LookFramePhases2d {
+                opaque_3d: Some((Opaque3dRoute2d::Native, &mut draw_3d_cb)),
+                debug_overlay: Some(&mut gizmo_ov),
+                overlay_ring: None,
+                include_debug_overlay: false,
+            }),
+        )
+        .unwrap();
+    let img_b_s1_clean = gpu.readback_rgba8(zoom_out_rt).unwrap();
+    assert_eq!(b_no_ov_stats.debug_overlay_draws, 0);
+    assert_eq!(b_s1_clean_stats.debug_overlay_draws, 0);
+    assert!(
+        !b_s1_clean_stats
+            .executed_phases
+            .contains(&RenderPhase2d::DebugOverlay)
+    );
+    assert_eq!(
+        img_b_none, img_b_s1_clean,
+        "ADR-0011 S1 clean capture (`include_debug_overlay = false`) must be byte-identical to `debug_overlay = None`"
+    );
+
+    let b_dbg_stats = look_passes
+        .render_frame_with_phases(
+            &mut gpu,
+            &b_frame,
+            None,
+            Some(&mut LookFramePhases2d {
+                opaque_3d: Some((Opaque3dRoute2d::Native, &mut draw_3d_cb)),
+                debug_overlay: Some(&mut gizmo_ov),
+                overlay_ring: None,
+                include_debug_overlay: true,
+            }),
+        )
+        .unwrap();
+    let img_b_dbg = gpu.readback_rgba8(zoom_out_rt).unwrap();
+    assert_eq!(b_dbg_stats.debug_overlay_draws, 1);
+    assert_eq!(
+        b_dbg_stats.executed_phases.last(),
+        Some(&RenderPhase2d::DebugOverlay)
+    );
+    // Corner `(2, 2)` is letterbox bar `[31, 20, 51, 255]` on clean capture vs magenta `[255, 0, 255, 255]` with DebugOverlay!
+    let clean_c = &img_b_s1_clean[((2 * 192 + 2) * 4)..((2 * 192 + 2) * 4 + 4)];
+    let dbg_c = &img_b_dbg[((2 * 192 + 2) * 4)..((2 * 192 + 2) * 4 + 4)];
+    assert!(clean_c[0].abs_diff(custom_bar[0]) <= 1);
+    assert_eq!(dbg_c, &[255, 0, 255, 255]);
+    // Inside Route B 3D background `(100, 60)` (outside 2D sprite `[4..16, 4..16]`): cool-LUT-graded warm 3D `[0.8, 0.5, 0.2]`,
+    // NOT black and NOT fog-cyan!
+    let b_3d_px = &img_b_s1_clean[((60 * 192 + 100) * 4)..((60 * 192 + 100) * 4 + 3)];
+    let b_2d_px = &img_b_s1_clean[((22 * 192 + 28) * 4)..((22 * 192 + 28) * 4 + 3)];
+    assert!(
+        b_3d_px[0] > 95 && b_3d_px[1] > 110,
+        "Route B 3D background under transparent 2D must survive graded without fog/black clobber: got {b_3d_px:?}"
+    );
+    assert!(
+        b_2d_px[1] > b_2d_px[0] + 80,
+        "Route B pixel-art 2D sprite must overlay 3D cleanly: got {b_2d_px:?}"
+    );
+
+    gpu.destroy_render_pipeline(dbg_pipe).unwrap();
+    gpu.destroy_render_pipeline(fill3d_pipe).unwrap();
+    gpu.destroy_shader(fill3d_sh).unwrap();
+    scene_cache.destroy(&mut gpu).unwrap();
+    look_passes.destroy(&mut gpu).unwrap();
+    for tex in [
+        mask_rgba_tex,
+        mask_idx_tex,
+        mask_pal_tex,
+        emerald_tex,
+        crimson_tex,
+        gold_tex,
+        lut_tex,
+        scene_mask_rt,
+        out_mask_rt,
+        zoom_out_rt,
+    ] {
         gpu.destroy_texture(tex).unwrap();
     }
     assert_eq!(gpu.resource_stats(), baseline);

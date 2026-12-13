@@ -60,6 +60,7 @@ struct ObliqueLookProofStats {
     particle_instances: u32,
     ui_quads_drawn: u32,
     surface_and_post_stack_verified: bool,
+    stencil_cache_phases_verified: bool,
     all_three_tiers_verified: bool,
     shadow_cpu_parity_ok: bool,
 }
@@ -718,6 +719,7 @@ fn render_all_three_tiers_and_final_lit(
                     post_effects: Some(&pe),
                     world_contacts: &wc,
                     custom_post_materials: &cp,
+                    sprite_masks: &[],
                 }),
             )
             .map_err(|e| e.to_string())?;
@@ -734,6 +736,7 @@ fn render_all_three_tiers_and_final_lit(
                     post_effects: None,
                     world_contacts: &[],
                     custom_post_materials: &[],
+                    sprite_masks: &[],
                 }),
             )
             .map_err(|e| e.to_string())?;
@@ -748,6 +751,117 @@ fn render_all_three_tiers_and_final_lit(
         {
             return Err(format!(
                 "Slice 40 SurfaceCache2d/Transition2dPass/POST_STACK preflight failed: s1={s1:?}, s2={s2:?}"
+            ));
+        }
+
+        // Slice 41 preflight: 8-channel `LitSpriteMaskInput2d` stencil writer + 4-slot LRU `SceneCache2d`
+        // + 12-phase `Opaque3dRoute2d::Native` coexistence & `OverlayPass2d` `S1` clean-capture gate.
+        use engine_gpu_2d::{
+            LitSpriteMaskInput2d, LookFramePhases2d, Opaque3dRoute2d, OverlayPass2d, SceneCache2d,
+            SpriteMaskInteraction, zoomed_layout_2d,
+        };
+        struct CountOverlay;
+        impl OverlayPass2d for CountOverlay {
+            fn encode_overlay(
+                &mut self,
+                _device: &mut GpuDevice,
+                _encoder: &mut engine_gpu::FrameEncoder,
+                _ring: Option<&mut engine_gpu::DynamicBufferRing>,
+                _output_target: TextureHandle,
+                _output_format: TextureFormat,
+                _output_size: [u32; 2],
+            ) -> Result<u32, engine_gpu::GpuError> {
+                Ok(1)
+            }
+        }
+
+        let mut scene_cache = SceneCache2d::new();
+        let vp_base = engine_gpu_2d::ViewportConfig2d {
+            internal_size_px: [W, H],
+            ..Default::default()
+        };
+        let (base_l, _) = zoomed_layout_2d(&vp_base, [OUT_W, OUT_H], 0);
+        let base_sz = base_l.scene_target_size_px();
+        for z in [0_u32, 1, 2, 1, 0] {
+            let (zl, _) = zoomed_layout_2d(&vp_base, [OUT_W, OUT_H], z);
+            let _ = scene_cache
+                .acquire(gpu, base_sz, zl.scene_target_size_px(), false, false)
+                .map_err(|e| e.to_string())?;
+        }
+        let sc_stats = scene_cache.stats();
+        scene_cache.destroy(gpu).map_err(|e| e.to_string())?;
+        if sc_stats.allocations != 3 || sc_stats.hits != 2 || sc_stats.evictions != 0 {
+            return Err(format!("SceneCache2d LRU stats mismatch: {sc_stats:?}"));
+        }
+
+        let mut masked_sp = scene.sprites[0].clone();
+        masked_sp.stencil_mask = SpriteMaskInteraction::visible_inside(3);
+        let mask_in = [LitSpriteMaskInput2d::rect_rgba(
+            901,
+            scene.column_tex,
+            [16, 48],
+            [88.0, 10.0],
+            3,
+            0.5,
+        )];
+        let masked_sprites = [masked_sp];
+        let mut ov = CountOverlay;
+        let mut op3d_fn =
+            |_g: &mut GpuDevice,
+             _e: &mut engine_gpu::FrameEncoder,
+             _ctx: engine_gpu_2d::Opaque3dEncodeContext2d| { Ok(()) };
+        let s41_clean = scene
+            .look_passes
+            .render_frame_with_phases(
+                gpu,
+                &LookFrame2d {
+                    sprites: &masked_sprites,
+                    oblique_meshes: &[],
+                    ..pf_frame
+                },
+                Some(&mut LookFrameMaterials2d {
+                    sprite_masks: &mask_in,
+                    ..LookFrameMaterials2d::default()
+                }),
+                Some(&mut LookFramePhases2d {
+                    opaque_3d: Some((Opaque3dRoute2d::Native, &mut op3d_fn)),
+                    debug_overlay: Some(&mut ov),
+                    overlay_ring: None,
+                    include_debug_overlay: false,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        let s41_dbg = scene
+            .look_passes
+            .render_frame_with_phases(
+                gpu,
+                &LookFrame2d {
+                    sprites: &masked_sprites,
+                    oblique_meshes: &[],
+                    ..pf_frame
+                },
+                Some(&mut LookFrameMaterials2d {
+                    sprite_masks: &mask_in,
+                    ..LookFrameMaterials2d::default()
+                }),
+                Some(&mut LookFramePhases2d {
+                    opaque_3d: None,
+                    debug_overlay: Some(&mut ov),
+                    overlay_ring: None,
+                    include_debug_overlay: true,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        if s41_clean.mask_draws != 1
+            || s41_clean.debug_overlay_draws != 0
+            || !s41_clean.executed_phases.contains(&RenderPhase2d::Opaque3d)
+            || s41_dbg.debug_overlay_draws != 1
+            || !s41_dbg
+                .executed_phases
+                .contains(&RenderPhase2d::DebugOverlay)
+        {
+            return Err(format!(
+                "Slice 41 stencil/phases preflight failed: clean={s41_clean:?}, dbg={s41_dbg:?}"
             ));
         }
     }
@@ -834,6 +948,7 @@ fn render_all_three_tiers_and_final_lit(
         particle_instances: lit_stats.particle_instances,
         ui_quads_drawn: lit_stats.ui_quads_drawn,
         surface_and_post_stack_verified: true,
+        stencil_cache_phases_verified: true,
         all_three_tiers_verified: true,
         shadow_cpu_parity_ok: true,
     };
