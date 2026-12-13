@@ -2257,7 +2257,10 @@ fn sdf_vector_font_scales_smoothly_with_outline_and_shadow_over_sdf_card() {
 }
 
 #[test]
-#[ignore = "requires live Vulkan (lavapipe) or GL (llvmpipe) GPU adapter"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn sprite_material_fx_outline_hit_flash_dissolve_grayscale_and_single_draw_batching() {
     let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
     let clear = [18, 22, 32, 255];
@@ -2478,7 +2481,10 @@ fn sprite_material_fx_outline_hit_flash_dissolve_grayscale_and_single_draw_batch
 }
 
 #[test]
-#[ignore = "requires live Vulkan (lavapipe) or GL (llvmpipe) GPU adapter"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn reflective_2d_water_mirrors_scene_ripples_over_time_shows_foam_and_survives_resize() {
     let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
     let mut renderer = Renderer2d::new(
@@ -2675,7 +2681,10 @@ fn reflective_2d_water_mirrors_scene_ripples_over_time_shows_foam_and_survives_r
 }
 
 #[test]
-#[ignore = "requires live Vulkan (lavapipe) or GL (llvmpipe) GPU adapter"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn truetype_ttf_msdf_renders_razor_sharp_corners_curved_holes_outline_and_shadow() {
     let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
     let clear = [22, 30, 48, 255];
@@ -2824,7 +2833,10 @@ fn truetype_ttf_msdf_renders_razor_sharp_corners_curved_holes_outline_and_shadow
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_screen_space_shockwave_heat_haze_and_vortex_distortion() {
     use engine_gpu_2d::Distortion2d;
 
@@ -3074,7 +3086,10 @@ fn live_2d_screen_space_shockwave_heat_haze_and_vortex_distortion() {
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_meshes_curved_ribbon_trails_lightning_and_radial_ui_gauge() {
     use engine_gpu_2d::{LightningArc2d, Mesh2d, RibbonTrail2d};
 
@@ -3401,7 +3416,10 @@ fn live_2d_meshes_curved_ribbon_trails_lightning_and_radial_ui_gauge() {
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_skinned_mesh_fabrik_ik_flip_swap_cage_and_lighting() {
     use engine_gpu_2d::{
         Bone2d, BoneTransform2d, FabrikIk2d, MeshCage2d, PointLight2d, Rig2d, SkinnedMesh2d,
@@ -3773,7 +3791,10 @@ fn live_2d_skinned_mesh_fabrik_ik_flip_swap_cage_and_lighting() {
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
     use engine_gpu_2d::{ClipStack2d, Mesh2d, SdfFont2d, SdfTextStyle2d, VectorShape2d};
 
@@ -4113,7 +4134,10 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_ttf_kern_rich_text_wrapping_and_scissor_clip() {
     use engine_gpu_2d::{
         MsdfBakeConfig2d, RichTextSpan2d, SdfTextStyle2d, TtfGlyphInput2d, TtfKernPairInput2d,
@@ -4375,7 +4399,10 @@ fn live_2d_ttf_kern_rich_text_wrapping_and_scissor_clip() {
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_color_lut_gameboy_cube_crt_scanlines_curvature_and_recovery() {
     use engine_gpu_2d::{ColorLut2d, ColorLutPreset2d, PostFx2dSettings};
 
@@ -4588,7 +4615,10 @@ fn live_2d_color_lut_gameboy_cube_crt_scanlines_curvature_and_recovery() {
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_visibility_polygon_fog_of_war_iris_wipe_resize_and_recovery() {
     use engine_gpu_2d::{
         FogOfWar2dPass, FogOfWar2dSettings, FogOfWarGrid2d, ShadowSegment2d, VisibilityPolygon2d,
@@ -4833,7 +4863,10 @@ fn live_2d_visibility_polygon_fog_of_war_iris_wipe_resize_and_recovery() {
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_autotile_blob47_animated_tiles_isometric_hex_and_picking() {
     use engine_gpu_2d::{
         AnimatedTileRule2d, AutoTileRuleSet2d, TileProjection2d, TilemapChunk2d,
@@ -5088,7 +5121,10 @@ fn live_2d_autotile_blob47_animated_tiles_isometric_hex_and_picking() {
 }
 
 #[test]
-#[ignore = "requires live GPU"]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
 fn live_2d_weather_rain_snow_sunbeams_mist_world_lock_resize_and_recovery() {
     use engine_gpu_2d::Weather2dSettings;
 
