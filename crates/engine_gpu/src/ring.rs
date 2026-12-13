@@ -242,13 +242,13 @@ impl DynamicBufferRing {
         let prev_cursor = self.allocator.used_in_frame();
         let (offset, padded_len) = self.allocator.allocate(&self.label, len_u64)?;
         let write_res = if padded_len == len_u64 {
-            gpu.write_buffer(self.buffer, offset, bytes)
+            gpu.write_buffer_transient(self.buffer, offset, bytes)
         } else {
             match usize::try_from(padded_len) {
                 Ok(padded_usize) => {
                     let mut tmp = vec![0u8; padded_usize];
                     tmp[..bytes.len()].copy_from_slice(bytes);
-                    gpu.write_buffer(self.buffer, offset, &tmp)
+                    gpu.write_buffer_transient(self.buffer, offset, &tmp)
                 }
                 Err(_) => Err(GpuError::ArithmeticOverflow {
                     context: "DynamicBufferRing::write_bytes::padded_usize",

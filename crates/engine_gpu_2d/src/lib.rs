@@ -46,8 +46,10 @@ pub mod shapes;
 pub mod skinned_mesh;
 pub mod sort_key;
 pub mod spline;
+pub mod surface_cache2d;
 pub mod text;
 pub mod tilemap;
+pub mod transition2d;
 pub mod ttf_msdf;
 pub mod ui;
 pub mod ui_pass;
@@ -77,12 +79,12 @@ pub use autotile_terrain2d::{
 };
 pub use bloom_post2d::{
     BloomGlowPrepared2d, BloomSettings2d, BloomUniform2d, GroundFocus2d, MAX_BLOOM_CPU_DIM_2D,
-    MAX_BLOOM_DENSITY_2D, MAX_BLOOM_LEVELS_2D, MAX_POST_CONTACTS_2D, PostContact2d, PostEffects2d,
-    PostScreenEffects2dPass, SCREEN_EFFECTS_2D_WGSL, ScreenEffectUniform2d,
-    WORLD_BLOOM_BRIGHT_2D_WGSL, WORLD_BLOOM_KAWASE_2D_WGSL, WORLD_BLOOM_RESOLVE_2D_WGSL,
-    WorldBloom2dPass, bloom_anchor_2d, bloom_anchor_i64_2d, bloom_blur_cpu_2d, bloom_bright_cpu_2d,
-    bloom_level_sizes_2d, bloom_resolve_cpu_2d, bloom_sample_cpu_2d, post_contact_shadows_cpu_2d,
-    post_ground_focus_dof_cpu_2d,
+    MAX_BLOOM_DENSITY_2D, MAX_BLOOM_LEVELS_2D, MAX_POST_CONTACTS_2D, PostContact2d,
+    PostContactWorld2d, PostEffects2d, PostScreenEffects2dPass, SCREEN_EFFECTS_2D_WGSL,
+    ScreenEffectUniform2d, WORLD_BLOOM_BRIGHT_2D_WGSL, WORLD_BLOOM_KAWASE_2D_WGSL,
+    WORLD_BLOOM_RESOLVE_2D_WGSL, WorldBloom2dPass, bloom_anchor_2d, bloom_anchor_i64_2d,
+    bloom_blur_cpu_2d, bloom_bright_cpu_2d, bloom_level_sizes_2d, bloom_resolve_cpu_2d,
+    bloom_sample_cpu_2d, post_contact_shadows_cpu_2d, post_ground_focus_dof_cpu_2d,
 };
 pub use camera::{
     BoundsConfig, BoundsExtents, BoundsTransition, Camera2d, Camera2dRig, Camera2dUniform,
@@ -165,8 +167,9 @@ pub use lit_pass2d::{
     MAX_LIT_INSTANCES_2D, MAX_LIT_MATERIAL_WORDS_2D, RigUniform2d, SkyLight2d,
 };
 pub use look_passes2d::{
-    ActiveLook2d, LightSettings2d, LightingFrameStats2d, LookFrame2d, LookFrameStats2d,
-    LookPasses2d, LookSettings2d, PostLightWorld2d, RenderPhase2d, WindSettings2d,
+    ActiveLook2d, LightSettings2d, LightingFrameStats2d, LookFrame2d, LookFrameMaterials2d,
+    LookFrameStats2d, LookPasses2d, LookSettings2d, PostLightWorld2d, RegisteredPostMaterial2d,
+    RenderPhase2d, WindSettings2d,
 };
 pub use look2d::{
     FLASH_MIN_ONSET_INTERVAL_NS_2D, FOG_VIGNETTE_2D_WGSL, FlashLimiter2d, FogCpuInput2d,
@@ -182,8 +185,10 @@ pub use look2d::{
 pub use material2d::{
     Blend as MaterialBlend2d, HookSource as MaterialHookSource2d, MaterialDef,
     MaterialEffectUniform2d, MaterialImage2d, MaterialInstance2d, MaterialLibrary2d,
-    Parameter as MaterialParameter2d, Stage as MaterialStage2d, TextureDef as MaterialTextureDef2d,
-    TileSurfaceFilter, UniformDef as MaterialUniformDef2d, logical_path as material_logical_path,
+    Parameter as MaterialParameter2d, PostMaterialView2d, Stage as MaterialStage2d,
+    SurfaceShadeRequest2d, TextureDef as MaterialTextureDef2d, TileSurfaceFilter,
+    UniformDef as MaterialUniformDef2d, logical_path as material_logical_path,
+    shade_surface_frame_cpu_2d,
 };
 pub use mesh2d::{
     LightningArc2d, MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, RibbonTrail2d,
@@ -273,6 +278,10 @@ pub use spline::{
     Spline2d, SplineRibbonStyle2d, SplineSample2d, SplineTerrainStyle2d,
     emit_spline_ribbon_sprites, emit_spline_terrain_sprites,
 };
+pub use surface_cache2d::{
+    DEFAULT_SURFACE_BUDGET_BYTES_2D, SurfaceBinding2d, SurfaceBudget2d, SurfaceCache2d,
+    SurfaceCacheReport2d, SurfaceSpan2d,
+};
 pub use text::{
     FONT_ADVANCE_X, FONT_ATLAS_COLS, FONT_ATLAS_ROWS, FONT_CELL_H, FONT_CELL_W, FONT_LINE_HEIGHT,
     PixelFont2d, TextAlign2d, TextStyle2d,
@@ -285,6 +294,7 @@ pub use tilemap::{
     blob47_index_from_neighbors, canonicalize_blob47_mask, cardinal16_index_from_neighbors,
     generate_blob47_tileset_rgba8, tile_phase_hash_2d, whole_ticks_per_frame_2d,
 };
+pub use transition2d::{Transition2dPass, TransitionRequest2d};
 pub use ttf_msdf::{
     MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_CMAP_ENTRIES, MAX_TTF_COMPOSITE_COMPONENTS,
     MAX_TTF_COMPOSITE_DEPTH, MAX_TTF_CONTOURS, MAX_TTF_GLYPHS, MAX_TTF_KERN_PAIRS, MAX_TTF_POINTS,

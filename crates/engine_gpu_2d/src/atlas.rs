@@ -72,6 +72,22 @@ pub enum AtlasError {
         /// Configured max atlas height.
         max_height: u32,
     },
+    /// Two or more inputs shared the same logical sprite name.
+    DuplicateSpriteName {
+        /// Duplicated sprite name.
+        name: String,
+    },
+    /// Sprite sheet dimensions were not evenly divisible by `(cols, rows)`.
+    NonDivisibleGrid {
+        /// Sheet width in pixels.
+        sheet_width: u32,
+        /// Sheet height in pixels.
+        sheet_height: u32,
+        /// Requested grid column count.
+        cols: u32,
+        /// Requested grid row count.
+        rows: u32,
+    },
 }
 
 impl fmt::Display for AtlasError {
@@ -103,6 +119,18 @@ impl fmt::Display for AtlasError {
             } => write!(
                 f,
                 "sprite `{name}` ({width}x{height}) does not fit in {max_width}x{max_height} atlas"
+            ),
+            Self::DuplicateSpriteName { name } => {
+                write!(f, "duplicate sprite name `{name}` in atlas input")
+            }
+            Self::NonDivisibleGrid {
+                sheet_width,
+                sheet_height,
+                cols,
+                rows,
+            } => write!(
+                f,
+                "sprite sheet {sheet_width}x{sheet_height} is not evenly divisible by {cols}x{rows} grid"
             ),
         }
     }
@@ -252,7 +280,13 @@ pub fn pack_sprite_atlas(
     let max_h = config.max_height.clamp(1, MAX_ATLAS_DIM);
     let pad = config.padding_px.min(16);
 
+    let mut seen_names = std::collections::BTreeSet::new();
     for inp in inputs {
+        if !seen_names.insert(inp.name) {
+            return Err(AtlasError::DuplicateSpriteName {
+                name: inp.name.to_owned(),
+            });
+        }
         if inp.width == 0
             || inp.height == 0
             || inp.width > MAX_ATLAS_DIM
@@ -472,11 +506,25 @@ pub fn slice_rgba8_grid(
     cols: u32,
     rows: u32,
 ) -> Result<Vec<(u32, u32, Vec<u8>)>, AtlasError> {
-    if sheet_w == 0 || sheet_h == 0 || cols == 0 || rows == 0 {
+    if sheet_w == 0
+        || sheet_h == 0
+        || cols == 0
+        || rows == 0
+        || sheet_w > MAX_ATLAS_DIM
+        || sheet_h > MAX_ATLAS_DIM
+    {
         return Err(AtlasError::InvalidDimensions {
             name: "sprite_sheet".to_owned(),
             width: sheet_w,
             height: sheet_h,
+        });
+    }
+    if !sheet_w.is_multiple_of(cols) || !sheet_h.is_multiple_of(rows) {
+        return Err(AtlasError::NonDivisibleGrid {
+            sheet_width: sheet_w,
+            sheet_height: sheet_h,
+            cols,
+            rows,
         });
     }
     let expected = u64::from(sheet_w)

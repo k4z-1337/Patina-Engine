@@ -675,18 +675,20 @@ pub(crate) fn plan_device_request(
     // `downlevel_defaults` on Desktop Vulkan/Metal/DX12!), bumping only explicitly requested fields
     // clamped to adapter availability.
     let mut desired_limits = wgpu::Limits::default();
-    desired_limits.max_texture_dimension_2d = desired_limits
-        .max_texture_dimension_2d
-        .max(policy.max_requested_texture_dim_2d);
-    desired_limits.max_buffer_size = desired_limits
-        .max_buffer_size
-        .max(policy.max_requested_buffer_bytes);
-    desired_limits.max_storage_buffer_binding_size = desired_limits
-        .max_storage_buffer_binding_size
-        .max(policy.max_requested_storage_binding_bytes);
-    desired_limits.max_uniform_buffer_binding_size = desired_limits
-        .max_uniform_buffer_binding_size
-        .max(policy.max_requested_uniform_binding_bytes);
+    if policy.max_requested_texture_dim_2d > 0 {
+        desired_limits.max_texture_dimension_2d = policy.max_requested_texture_dim_2d.max(2048);
+    }
+    if policy.max_requested_buffer_bytes > 0 {
+        desired_limits.max_buffer_size = policy.max_requested_buffer_bytes.max(1 << 20);
+    }
+    if policy.max_requested_storage_binding_bytes > 0 {
+        desired_limits.max_storage_buffer_binding_size =
+            policy.max_requested_storage_binding_bytes.max(1 << 20);
+    }
+    if policy.max_requested_uniform_binding_bytes > 0 {
+        desired_limits.max_uniform_buffer_binding_size =
+            policy.max_requested_uniform_binding_bytes.max(16_384);
+    }
 
     let mut desired_features = wgpu::Features::empty();
     if policy.request_timestamps && probe.features.contains(wgpu::Features::TIMESTAMP_QUERY) {

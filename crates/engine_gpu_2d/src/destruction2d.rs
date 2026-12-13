@@ -369,14 +369,31 @@ impl BlastPush2d {
     #[must_use]
     pub fn speed_mps(&self, amount_j: f64, distance_m: f64, mass_kg: f64) -> f64 {
         let radius = f64::from(self.radius_m);
-        let falloff = 1.0 - distance_m / radius;
-        if !(falloff > 0.0 && mass_kg > 0.0 && amount_j > 0.0 && radius > 0.0) {
+        let fraction = f64::from(self.fraction);
+        let max_speed = f64::from(self.max_speed_mps);
+        if !(radius.is_finite()
+            && radius > 0.0
+            && fraction.is_finite()
+            && fraction > 0.0
+            && max_speed.is_finite()
+            && max_speed > 0.0
+            && distance_m.is_finite()
+            && mass_kg.is_finite()
+            && mass_kg > 0.0
+            && amount_j.is_finite()
+            && amount_j > 0.0)
+        {
             return 0.0;
         }
-        let energy = f64::from(self.fraction) * amount_j * falloff;
+        let d = distance_m.max(0.0);
+        let falloff = 1.0 - d / radius;
+        if !(falloff.is_finite() && falloff > 0.0) {
+            return 0.0;
+        }
+        let energy = fraction * amount_j * falloff;
         let speed = (2.0 * energy / mass_kg).sqrt();
         if speed.is_finite() {
-            speed.min(f64::from(self.max_speed_mps))
+            speed.min(max_speed)
         } else {
             0.0
         }
@@ -853,13 +870,15 @@ pub fn pick_art_quads_2d<'a>(
         let Ok(quad_index) = u32::try_from(idx) else {
             continue;
         };
-        let dx = world_px[0] - q.centre[0];
-        let dy = world_px[1] - q.centre[1];
-        let (s, c) = q.rotation.sin_cos();
-        let lx = dx * c + dy * s + q.half[0];
-        let ly = -dx * s + dy * c + q.half[1];
-        let w = q.half[0] * 2.0;
-        let h = q.half[1] * 2.0;
+        let dx = f64::from(world_px[0]) - f64::from(q.centre[0]);
+        let dy = f64::from(world_px[1]) - f64::from(q.centre[1]);
+        let (s, c) = f64::from(q.rotation).sin_cos();
+        let hx = f64::from(q.half[0]);
+        let hy = f64::from(q.half[1]);
+        let lx = dx * c + dy * s + hx;
+        let ly = -dx * s + dy * c + hy;
+        let w = hx * 2.0;
+        let h = hy * 2.0;
         if !(0.0..w).contains(&lx) || !(0.0..h).contains(&ly) {
             continue;
         }
@@ -870,9 +889,12 @@ pub fn pick_art_quads_2d<'a>(
             if a.validate().is_err() {
                 continue;
             }
-            // Non-negative and bounded below `2 * half`.
+            // Non-negative and bounded below `2 * half` (checked against `q.src[2..4]`).
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let (tx, ty) = (lx as u32, ly as u32);
+            let (tx, ty) = (
+                lx.min(f64::from(u32::MAX)) as u32,
+                ly.min(f64::from(u32::MAX)) as u32,
+            );
             if tx >= q.src[2] || ty >= q.src[3] {
                 continue;
             }
@@ -902,10 +924,15 @@ pub fn pick_art_quads_2d<'a>(
             }
             q.tint
         };
+        #[allow(clippy::cast_possible_truncation)]
+        let local_uv = [
+            ((lx / w) as f32).clamp(0.0, 1.0),
+            ((ly / h) as f32).clamp(0.0, 1.0),
+        ];
         hits.push(ArtQuadPickHit2d {
             key: q.key(),
             quad_index,
-            local_uv: [(lx / w).clamp(0.0, 1.0), (ly / h).clamp(0.0, 1.0)],
+            local_uv,
             tinted_texel_rgba,
         });
     }
@@ -950,12 +977,13 @@ pub fn pick_draw_bodies_2d(
             continue;
         };
         let sag = if apply_cues && body.sag_px.is_finite() {
-            body.sag_px
+            f64::from(body.sag_px)
         } else {
             0.0
         };
-        let at = [body.position[0], body.position[1] + sag];
-        let (s, c) = body.rotation.sin_cos();
+        let at_x = f64::from(body.position[0]);
+        let at_y = f64::from(body.position[1]) + sag;
+        let (s, c) = f64::from(body.rotation).sin_cos();
         for (box_idx, b) in body.boxes.iter().enumerate().rev() {
             if !b.offset[0].is_finite()
                 || !b.offset[1].is_finite()
@@ -969,14 +997,15 @@ pub fn pick_draw_bodies_2d(
             let Ok(box_index) = u32::try_from(box_idx) else {
                 continue;
             };
-            let o = rotate_2d(b.offset, body.rotation);
-            let cx = at[0] + o[0];
-            let cy = at[1] + o[1];
-            let dx = world_px[0] - cx;
-            let dy = world_px[1] - cy;
+            let ox_f = f64::from(b.offset[0]);
+            let oy_f = f64::from(b.offset[1]);
+            let rot_ox = ox_f * c - oy_f * s;
+            let rot_oy = ox_f * s + oy_f * c;
+            let dx = (f64::from(world_px[0]) - at_x) - rot_ox;
+            let dy = (f64::from(world_px[1]) - at_y) - rot_oy;
             let lx = dx * c + dy * s;
             let ly = -dx * s + dy * c;
-            if lx.abs() <= b.half[0] && ly.abs() <= b.half[1] {
+            if lx.abs() <= f64::from(b.half[0]) && ly.abs() <= f64::from(b.half[1]) {
                 hits.push(DrawBodyPickHit2d {
                     key: PieceKey::new(structure, b.piece),
                     body_index,

@@ -3,13 +3,19 @@
 //! of [`engine_gpu`] (`#![forbid(unsafe_code)]`, pointer-width clean, zero GPU allocations when
 //! disabled, `+100 km` camera-origin invariant across WebGPU, WebGL2, Vulkan, and OpenGL).
 
+use std::collections::BTreeMap;
+
 use engine_gpu::{
     ClearColor, FrameEncoder, GpuDevice, GpuError, TextureDesc, TextureFormat, TextureHandle,
     TextureUsage,
 };
+use engine_material::Parameter;
 use serde::{Deserialize, Serialize};
 
-use crate::bloom_post2d::{BloomSettings2d, WorldBloom2dPass};
+use crate::bloom_post2d::{
+    BloomSettings2d, MAX_POST_CONTACTS_2D, PostContact2d, PostContactWorld2d, PostEffects2d,
+    PostScreenEffects2dPass, WorldBloom2dPass,
+};
 use crate::composite::{CompositeUpscaler2d, ViewportLayout2d, sub_pixel_shift_2d};
 use crate::light_proxy2d::{
     LightingSettings2d, LightingTier2d, SHADOW_BIAS_PX_DEFAULT_2D, srgb_encode_2d,
@@ -20,6 +26,7 @@ use crate::look2d::{
     FogSettings2d, FogState2d, Grade2dPass, GradeFrame2d, GradeSettings2d, LookQuality2d,
     VignetteSettings2d, vignette_width_for_zoom_2d,
 };
+use crate::material2d::{MaterialLibrary2d, PostMaterialView2d};
 use crate::oblique::ObliqueMeshInput2d;
 use crate::particles::{GpuParticleBatch2d, Particle2dPass, ParticleFrame2d};
 use crate::post_lights_resolve2d::{
@@ -34,10 +41,12 @@ use crate::shadow2d::{
     InPassShadowResolve2d, Shadow2dPass, ShadowCaster2d, ShadowCasterInput2d, ShadowFrame2d,
     ShadowSettings2d,
 };
+use crate::surface_cache2d::{SurfaceCache2d, SurfaceCacheReport2d, SurfaceSpan2d};
+use crate::transition2d::{Transition2dPass, TransitionRequest2d};
 use crate::ui_pass::{ExtractedUi2d, UiLayer2dPass, UiTarget2d};
 use crate::world_space::to_plane_2d;
 
-/// Fixed 10-phase 2D/2.5D frame execution contract (`origin/main:engine_render::phases::RenderPhase` parity).
+/// Fixed 2D/2.5D frame execution contract (`origin/main:engine_render::phases::RenderPhase` parity).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,18 +59,47 @@ pub enum RenderPhase2d {
     World2d = 2,
     /// Pre-composite unlit particles (`fs_particle` / `fs_particle_graded`) + 3D-LUT `Grade2dPass`.
     LightingAndGrade = 3,
+    /// Pre-composite pixel-art scene-texel screen transition (`Fade`, `Wipe`, `Mosaic`, `Flash`, or custom).
+    Transition = 4,
     /// Sub-texel integer or 4-tap sharp-bilinear `SceneTarget` upscale (`CompositeUpscaler2d`).
-    Composite = 4,
-    /// Native-resolution additive banded `PostLights` (`Off`/`ProxyMask` lights or `Lit` `LightGlow2d` halos).
-    PostLights = 5,
-    /// World-anchored Dual-Filter Kawase `WorldBloom2dPass` pyramid build (`L0`).
-    PostBloom = 6,
-    /// Fused native-resolution `PostResolve2dPass` (`bloom_glow` + flat/noise fog + zoom-compensated vignette).
-    PostFog = 7,
-    /// Scene/screen transitions & overlays (`ScreenTransition2d`).
-    ScreenOverlay = 8,
-    /// Crisp native-resolution HUD / UI pass.
-    Ui = 9,
+    Composite = 5,
+    /// `POST_STACK[0]`: Native-resolution additive banded `PostLights` + custom `PostLights` materials.
+    PostLights = 6,
+    /// `POST_STACK[1]`: Native-aperture `PostContact2d` ground ellipses + custom `PostContactShadows` materials.
+    PostContactShadows = 7,
+    /// `POST_STACK[2]`: World-anchored Dual-Filter Kawase `WorldBloom2dPass` (`L0`) + custom `PostBloom` materials.
+    PostBloom = 8,
+    /// `POST_STACK[3]`: Screen-Y ground-plane `GroundFocus2d` DoF + custom `PostDepthOfField` materials.
+    PostDepthOfField = 9,
+    /// `POST_STACK[4]`: Fused native-resolution `PostResolve2dPass` (`bloom` + `fog` + `vignette`) + custom `PostFog` materials.
+    PostFog = 10,
+    /// Legacy alias for screen overlays.
+    ScreenOverlay = 11,
+    /// Crisp native-resolution HUD / UI pass (`UiLayer2dPass`, above transitions & post-processing).
+    Ui = 12,
+}
+
+impl RenderPhase2d {
+    /// Canonical 5-stage native-resolution post-composite stack (`origin/main:RenderPhase::POST_STACK` parity).
+    pub const POST_STACK: [Self; 5] = [
+        Self::PostLights,
+        Self::PostContactShadows,
+        Self::PostBloom,
+        Self::PostDepthOfField,
+        Self::PostFog,
+    ];
+}
+
+/// Authored `Stage::Post*` material bound to one stage in [`RenderPhase2d::POST_STACK`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisteredPostMaterial2d {
+    /// Target post-processing phase in [`RenderPhase2d::POST_STACK`].
+    pub phase: RenderPhase2d,
+    /// Registered material ID in [`MaterialLibrary2d`].
+    pub material_id: String,
+    /// Optional parameter overrides for this draw.
+    #[serde(default)]
+    pub overrides: BTreeMap<String, Parameter>,
 }
 
 /// Master toggle and global intensity for post-composite 2D lights (`Off`/`ProxyMask`) and
@@ -315,6 +353,21 @@ pub struct LookFrameStats2d {
     /// `true` when the lazy `(ui_w + 2) × (ui_h + 2)` `Rgba8Unorm` UI canvas texture is allocated.
     #[serde(default)]
     pub allocated_ui_canvas: bool,
+    /// `Stage::Surface` cache telemetry (`active_pages == 0, total_bytes == 0` when unused).
+    #[serde(default)]
+    pub surface_cache: SurfaceCacheReport2d,
+    /// `true` when `RenderPhase2d::Transition` recorded GPU work on `scene_target`.
+    #[serde(default)]
+    pub transition_executed: bool,
+    /// Contact shadow ellipses rendered in `RenderPhase2d::PostContactShadows`.
+    #[serde(default)]
+    pub post_contact_ellipses: u32,
+    /// `true` when `GroundFocus2d` DoF executed in `RenderPhase2d::PostDepthOfField`.
+    #[serde(default)]
+    pub post_dof_executed: bool,
+    /// Authored `Stage::Post*` material draws encoded across [`RenderPhase2d::POST_STACK`].
+    #[serde(default)]
+    pub custom_post_draws: u32,
 }
 
 /// Frame inputs supplied to [`LookPasses2d::encode_frame`] and [`LookPasses2d::render_frame`].
@@ -376,6 +429,32 @@ pub struct LookFrame2d<'a> {
     pub ui: Option<(&'a UiTarget2d, &'a ExtractedUi2d)>,
 }
 
+/// Optional authored-material, `SurfaceCache2d`, `Transition2dPass`, and 5-stage `POST_STACK`
+/// frame inputs for [`LookPasses2d::encode_frame_with_materials`] and
+/// [`LookPasses2d::render_frame_with_materials`].
+#[derive(Default)]
+pub struct LookFrameMaterials2d<'a> {
+    /// Shared ring-backed [`MaterialLibrary2d`] executing `Stage::Surface` and `Stage::Post*` shaders.
+    pub library: Option<&'a mut MaterialLibrary2d>,
+    /// Optional budgeted [`SurfaceCache2d`] caching shaded sprite frames across frames.
+    pub surface_cache: Option<&'a mut SurfaceCache2d>,
+    /// Contiguous `[start, end)` sprite spans shaded for `Lit2dPass` while physical shadow/occlusion
+    /// casters keep raw unshaded art.
+    pub surface_spans: &'a [SurfaceSpan2d],
+    /// Optional pre-composite scene-texel [`TransitionRequest2d`] (`Fade`, `Wipe`, `Mosaic`,
+    /// WCAG-gated `Flash`, or `CustomMaterial`).
+    pub transition: Option<&'a TransitionRequest2d>,
+    /// Optional native-aperture `PostContactShadows` (`contacts` + `contact_color`) and
+    /// `PostDepthOfField` (`GroundFocus2d`).
+    pub post_effects: Option<&'a PostEffects2d>,
+    /// Optional `f64` world-space foot contact shadow ellipses (`+100 km`-invariant), projected
+    /// automatically into normalized active-aperture [`PostContact2d`] ellipses.
+    pub world_contacts: &'a [PostContactWorld2d],
+    /// Ordered custom `Stage::Post*` materials bound to stages in [`RenderPhase2d::POST_STACK`],
+    /// scissored strictly to `[layout.dst_origin_px, layout.dst_size_px]` so letterbox bars stay `[0, 0, 0, 255]`.
+    pub custom_post_materials: &'a [RegisteredPostMaterial2d],
+}
+
 /// Lazy, zero-overhead-when-disabled 2.5D Look-stack frame orchestrator
 /// (`origin/main:engine_render::look_passes::LookPasses` parity).
 #[derive(Default)]
@@ -387,16 +466,21 @@ pub struct LookPasses2d {
     lit_pass: Option<Lit2dPass>,
     particle_pass: Option<Particle2dPass>,
     grade_pass: Option<Grade2dPass>,
+    transition_pass: Option<Transition2dPass>,
     composite: Option<CompositeUpscaler2d>,
     post_lights_pass: Option<PostLights2dPass>,
+    post_screen_effects_pass: Option<PostScreenEffects2dPass>,
     world_bloom_pass: Option<WorldBloom2dPass>,
     post_resolve_pass: Option<PostResolve2dPass>,
     ui_pass: Option<UiLayer2dPass>,
     post_target_tex: Option<(TextureHandle, [u32; 2])>,
+    post_fog_scratch_tex: Option<(TextureHandle, [u32; 2])>,
     scratch_shadow_casters: Vec<ShadowCasterInput2d>,
     scratch_casters: Vec<ProxyCasterInput2d>,
+    scratch_shaded_sprites: Vec<LitSpriteInput2d>,
     scratch_post_lights: Vec<ExtractedPostLight2d>,
     scratch_light_instances: Vec<LightInstance2d>,
+    scratch_post_contacts: Vec<PostContact2d>,
 }
 
 impl LookPasses2d {
@@ -462,6 +546,64 @@ impl LookPasses2d {
         Ok(())
     }
 
+    fn ensure_post_fog_scratch(
+        &mut self,
+        gpu: &mut GpuDevice,
+        size: [u32; 2],
+    ) -> Result<TextureHandle, GpuError> {
+        let w = size[0].max(1);
+        let h = size[1].max(1);
+        if let Some((tex, sz)) = self.post_fog_scratch_tex
+            && sz == [w, h]
+        {
+            return Ok(tex);
+        }
+        let tex = gpu.create_texture(&TextureDesc {
+            label: "look_passes_2d_post_fog_scratch".to_owned(),
+            width: w,
+            height: h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        if let Some((old_tex, _)) = self.post_fog_scratch_tex.replace((tex, [w, h])) {
+            let _ = gpu.destroy_texture(old_tex);
+        }
+        Ok(tex)
+    }
+
+    fn release_post_fog_scratch(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if let Some((old_tex, _)) = self.post_fog_scratch_tex.take() {
+            gpu.destroy_texture(old_tex)?;
+        }
+        Ok(())
+    }
+
+    fn clamped_aperture_rect(layout: &ViewportLayout2d) -> Option<[u32; 4]> {
+        let [sw, sh] = layout.surface_size_px;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let ox = i64::from(layout.dst_origin_px[0]);
+        let oy = i64::from(layout.dst_origin_px[1]);
+        let dw = i64::from(layout.dst_size_px[0]);
+        let dh = i64::from(layout.dst_size_px[1]);
+        let x0 = ox.clamp(0, i64::from(sw));
+        let y0 = oy.clamp(0, i64::from(sh));
+        let x1 = ox.saturating_add(dw).clamp(0, i64::from(sw));
+        let y1 = oy.saturating_add(dh).clamp(0, i64::from(sh));
+        let w = u32::try_from(x1.saturating_sub(x0)).unwrap_or(0);
+        let h = u32::try_from(y1.saturating_sub(y0)).unwrap_or(0);
+        (w > 0 && h > 0).then(|| {
+            [
+                u32::try_from(x0).unwrap_or(0),
+                u32::try_from(y0).unwrap_or(0),
+                w,
+                h,
+            ]
+        })
+    }
+
     fn encode_optional_ui(
         &mut self,
         gpu: &mut GpuDevice,
@@ -500,13 +642,28 @@ impl LookPasses2d {
     }
 
     /// Encodes the complete 2D/2.5D Look pipeline (`ShadowMask / Occlusion -> World2d ->
-    /// LightingAndGrade (Particles + Grade) -> Composite -> PostLights -> PostBloom -> PostFog`)
+    /// LightingAndGrade (Particles + Grade) -> Composite -> PostLights -> PostBloom -> PostFog -> Ui`)
     /// onto `enc` without mid-frame submissions.
     pub fn encode_frame(
         &mut self,
         gpu: &mut GpuDevice,
         enc: &mut FrameEncoder,
         frame: &LookFrame2d<'_>,
+    ) -> Result<LookFrameStats2d, GpuError> {
+        self.encode_frame_with_materials(gpu, enc, frame, None)
+    }
+
+    /// Encodes the complete 2D/2.5D Look pipeline including optional `Stage::Surface` [`SurfaceCache2d`]
+    /// (with physical caster separation), [`Transition2dPass`], and the full 5-stage native +
+    /// programmable [`RenderPhase2d::POST_STACK`] onto `enc` in a single atomic command buffer
+    /// (zero mid-frame `gpu.try_submit`).
+    #[allow(clippy::too_many_lines)]
+    pub fn encode_frame_with_materials(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        frame: &LookFrame2d<'_>,
+        mut materials: Option<&mut LookFrameMaterials2d<'_>>,
     ) -> Result<LookFrameStats2d, GpuError> {
         let [scene_w, scene_h] = frame.scene_target_size;
         let [out_w, out_h] = frame.layout.surface_size_px;
@@ -525,6 +682,9 @@ impl LookPasses2d {
         if let Some(gp) = &mut self.grade_pass {
             gp.begin_frame(gpu);
         }
+        if let Some(tp) = &mut self.transition_pass {
+            tp.begin_frame(gpu);
+        }
         if let Some(pp) = &mut self.particle_pass {
             pp.begin_frame(gpu);
         }
@@ -536,6 +696,11 @@ impl LookPasses2d {
         }
         if let Some(up) = &mut self.ui_pass {
             up.begin_frame(gpu);
+        }
+        if let Some(mat_ctx) = materials.as_deref_mut()
+            && let Some(lib) = mat_ctx.library.as_deref_mut()
+        {
+            lib.begin_frame(gpu);
         }
 
         let mut active =
@@ -858,6 +1023,37 @@ impl LookPasses2d {
             || !frame.oblique_meshes.is_empty()
             || frame.clear_scene.is_some();
 
+        // Physical caster separation (`origin/main` `LookFrame::caster_sprites()` parity):
+        // `Shadow2dPass`, `ProxyMask2dPass`, and `OcclusionMap2dPass` above consumed `frame.sprites`
+        // (authored unshaded textures + palettes). Now `SurfaceCache2d` repaints only `Lit2dPass`
+        // display albedo when `surface_spans` is non-empty!
+        let mut surface_cache_report = SurfaceCacheReport2d::default();
+        let mut use_shaded_sprites = false;
+        if should_encode_world
+            && !frame.sprites.is_empty()
+            && let Some(mat_ctx) = materials.as_deref_mut()
+            && !mat_ctx.surface_spans.is_empty()
+            && let (Some(lib), Some(cache)) = (
+                mat_ctx.library.as_deref_mut(),
+                mat_ctx.surface_cache.as_deref_mut(),
+            )
+        {
+            surface_cache_report = cache.prepare_lit_sprites(
+                gpu,
+                enc,
+                lib,
+                frame.sprites,
+                mat_ctx.surface_spans,
+                &mut self.scratch_shaded_sprites,
+            )?;
+            use_shaded_sprites = true;
+        }
+        let lit_sprites_slice: &[LitSpriteInput2d] = if use_shaded_sprites {
+            &self.scratch_shaded_sprites
+        } else {
+            frame.sprites
+        };
+
         if should_encode_world {
             if self.lit_pass.is_none() {
                 self.lit_pass = Some(Lit2dPass::new(gpu)?);
@@ -886,7 +1082,7 @@ impl LookPasses2d {
                     rig: frame.lit_rig,
                     occlusion_maps: occ_ref,
                     contacts_texture: contacts_tex,
-                    sprites: frame.sprites,
+                    sprites: lit_sprites_slice,
                     oblique_meshes: frame.oblique_meshes,
                 },
                 in_pass_shadow_resolve,
@@ -961,6 +1157,83 @@ impl LookPasses2d {
 
         if active.lit || particle_instances > 0 || grade_executed {
             executed_phases.push(RenderPhase2d::LightingAndGrade);
+        }
+
+        // Exact `f64` world-space top-left of the active viewport (accounting for the 1-density-texel
+        // sub-texel margin + fractional `sub_texel_frac`):
+        #[allow(clippy::cast_precision_loss)]
+        let scene_origin_world_f64 = [
+            w0_f64[0] + (rem_x as f64) / (scene_zoom_u64 as f64),
+            w0_f64[1] + (rem_y as f64) / (scene_zoom_u64 as f64),
+        ];
+        let clean_sub_x = if frame.sub_texel_frac[0].is_finite() {
+            f64::from(frame.sub_texel_frac[0].clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        let clean_sub_y = if frame.sub_texel_frac[1].is_finite() {
+            f64::from(frame.sub_texel_frac[1].clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        let active_view_origin_world_f64 = [
+            scene_origin_world_f64[0] + (1.0 + clean_sub_x) / f64::from(art_zoom),
+            scene_origin_world_f64[1] + (1.0 + clean_sub_y) / f64::from(art_zoom),
+        ];
+        let active_view_size_world_f64 = [
+            f64::from(frame.layout.logical_size_px[0].max(1)) / f64::from(art_zoom),
+            f64::from(frame.layout.logical_size_px[1].max(1)) / f64::from(art_zoom),
+        ];
+        #[allow(clippy::cast_precision_loss)]
+        let post_mat_view = PostMaterialView2d {
+            camera_origin_world_px: active_view_origin_world_f64,
+            zoom: scene_zoom_u64 as f32,
+            time_sec: if frame.globals_vec4[0].is_finite() {
+                f64::from(frame.globals_vec4[0])
+            } else {
+                0.0
+            },
+            dt_sec: if frame.globals_vec4[1].is_finite() {
+                frame.globals_vec4[1].max(0.0)
+            } else {
+                0.0
+            },
+            progress: 0.0,
+        };
+
+        // 3.5. RenderPhase2d::Transition on `scene_target` (pixel-art texel space, BEFORE `Composite`
+        //      and BEFORE `RenderPhase2d::Ui` so Mosaic blocks snap to scene texels, letterbox bars
+        //      stay `[0, 0, 0, 255]`, and HUD/UI stays crisp above wipes/fades).
+        let mut transition_executed = false;
+        let has_transition_req = materials.as_ref().is_some_and(|m| m.transition.is_some());
+        if has_transition_req {
+            if self.transition_pass.is_none() {
+                self.transition_pass = Some(Transition2dPass::new(gpu)?);
+            }
+            let tp = self
+                .transition_pass
+                .as_mut()
+                .expect("transition_pass ensured");
+            let mat_ctx = materials.as_deref_mut().expect("checked above");
+            let req = mat_ctx.transition.expect("checked above");
+            transition_executed = tp.encode(
+                gpu,
+                enc,
+                frame.scene_target,
+                [scene_w, scene_h],
+                None,
+                frame.settings.reduced_motion,
+                req,
+                mat_ctx.library.as_deref_mut(),
+                post_mat_view,
+            )?;
+            if transition_executed {
+                executed_phases.push(RenderPhase2d::Transition);
+            } else {
+                tp.release_snapshot(gpu)?;
+            }
+        } else if let Some(tp) = &mut self.transition_pass {
+            tp.release_snapshot(gpu)?;
         }
 
         // 4. Refine post-composite `PostLights` list (`LightGlow2d`-only in `Lit` vs full `post_lights`
@@ -1045,13 +1318,64 @@ impl LookPasses2d {
         }
         active.lights = active.lights && !self.scratch_post_lights.is_empty();
 
-        // 5. Composite + optional native-resolution Post chain (`PostLights -> PostBloom -> PostFog`).
+        // Assemble `PostContactShadows` (`post_effects.contacts` + `+100 km`-projected `world_contacts`)
+        // and `PostDepthOfField` (`GroundFocus2d`), plus custom `Stage::Post*` material checks.
+        self.scratch_post_contacts.clear();
+        let mut contact_color = [0.0_f32, 0.0, 0.0, 0.35];
+        let mut active_focus = None;
+        let mut has_custom_post = false;
+        let q = frame.settings.quality;
+        if let Some(mat_ctx) = materials.as_ref() {
+            if let Some(pe) = mat_ctx.post_effects {
+                contact_color = pe.contact_color;
+                if q >= LookQuality2d::Low {
+                    for c in pe.contacts.iter().copied().filter(PostContact2d::is_valid) {
+                        if self.scratch_post_contacts.len() < MAX_POST_CONTACTS_2D {
+                            self.scratch_post_contacts.push(c);
+                        }
+                    }
+                }
+                if q >= LookQuality2d::Medium {
+                    active_focus = pe.active_focus();
+                }
+            }
+            if q >= LookQuality2d::Low {
+                for wc in mat_ctx.world_contacts {
+                    if self.scratch_post_contacts.len() >= MAX_POST_CONTACTS_2D {
+                        break;
+                    }
+                    if let Some(proj) = wc.project_to_aperture(
+                        active_view_origin_world_f64,
+                        active_view_size_world_f64,
+                    ) {
+                        self.scratch_post_contacts.push(proj);
+                    }
+                }
+            }
+            if q != LookQuality2d::Off && mat_ctx.library.is_some() {
+                has_custom_post = mat_ctx
+                    .custom_post_materials
+                    .iter()
+                    .any(|m| RenderPhase2d::POST_STACK.contains(&m.phase));
+            }
+        }
+        let has_post_contacts = contact_color[3].is_finite()
+            && contact_color[3] > 0.0
+            && !self.scratch_post_contacts.is_empty();
+        let needs_post_chain = active.needs_post_target()
+            || has_post_contacts
+            || active_focus.is_some()
+            || has_custom_post;
+
+        // 5. Composite + optional native-resolution 5-stage `POST_STACK`
+        //    (`PostLights -> PostContactShadows -> PostBloom -> PostDepthOfField -> PostFog`).
         if self.composite.is_none() {
             self.composite = Some(CompositeUpscaler2d::new(gpu)?);
         }
 
-        if !active.needs_post_target() {
+        if !needs_post_chain {
             self.release_post_target(gpu)?;
+            self.release_post_fog_scratch(gpu)?;
             let comp = self.composite.as_mut().expect("composite ensured");
             comp.encode_to_texture(
                 gpu,
@@ -1090,6 +1414,11 @@ impl LookPasses2d {
                 allocated_post_target: false,
                 ui_quads_drawn,
                 allocated_ui_canvas,
+                surface_cache: surface_cache_report,
+                transition_executed,
+                post_contact_ellipses: 0,
+                post_dof_executed: false,
+                custom_post_draws: 0,
             });
         }
 
@@ -1158,7 +1487,12 @@ impl LookPasses2d {
             globals: frame.globals_vec4,
         };
 
+        let aperture_rect = Self::clamped_aperture_rect(frame.layout);
+        let mut custom_post_draws = 0_u32;
+
+        // Stage 1 / POST_STACK[0]: PostLights (built-in + custom PostLights materials)
         let mut post_light_instances = 0_u32;
+        let mut post_lights_phase_ran = false;
         if active.lights {
             let global_post_intensity = if frame.settings.lights.intensity.is_finite() {
                 frame.settings.lights.intensity.max(0.0)
@@ -1187,14 +1521,94 @@ impl LookPasses2d {
                     &self.scratch_light_instances,
                 )?;
                 if post_light_instances > 0 {
-                    executed_phases.push(RenderPhase2d::PostLights);
+                    post_lights_phase_ran = true;
                 }
             }
         }
+        if has_custom_post
+            && let Some(rect) = aperture_rect
+            && let Some(mat_ctx) = materials.as_deref_mut()
+            && let Some(lib) = mat_ctx.library.as_deref_mut()
+        {
+            for cm in mat_ctx
+                .custom_post_materials
+                .iter()
+                .filter(|m| m.phase == RenderPhase2d::PostLights)
+            {
+                lib.encode_post_material_with_view(
+                    gpu,
+                    enc,
+                    &cm.material_id,
+                    &cm.overrides,
+                    post_target,
+                    Some(rect),
+                    post_mat_view,
+                )?;
+                custom_post_draws = custom_post_draws.saturating_add(1);
+                post_lights_phase_ran = true;
+            }
+        }
+        if post_lights_phase_ran {
+            executed_phases.push(RenderPhase2d::PostLights);
+        }
 
+        // Stage 2 / POST_STACK[1]: PostContactShadows (built-in ellipses + custom PostContactShadows materials)
+        let mut post_contact_ellipses = 0_u32;
+        let mut post_contacts_phase_ran = false;
+        if has_post_contacts && let Some(rect) = aperture_rect {
+            if self.post_screen_effects_pass.is_none() {
+                self.post_screen_effects_pass = Some(PostScreenEffects2dPass::new(gpu)?);
+            }
+            let se = self
+                .post_screen_effects_pass
+                .as_mut()
+                .expect("post_screen_effects_pass ensured");
+            if se.encode_contacts(
+                gpu,
+                enc,
+                post_target,
+                [out_w, out_h],
+                rect,
+                &self.scratch_post_contacts,
+                contact_color,
+            )? {
+                post_contact_ellipses =
+                    u32::try_from(self.scratch_post_contacts.len()).unwrap_or(u32::MAX);
+                post_contacts_phase_ran = true;
+            }
+        }
+        if has_custom_post
+            && let Some(rect) = aperture_rect
+            && let Some(mat_ctx) = materials.as_deref_mut()
+            && let Some(lib) = mat_ctx.library.as_deref_mut()
+        {
+            for cm in mat_ctx
+                .custom_post_materials
+                .iter()
+                .filter(|m| m.phase == RenderPhase2d::PostContactShadows)
+            {
+                lib.encode_post_material_with_view(
+                    gpu,
+                    enc,
+                    &cm.material_id,
+                    &cm.overrides,
+                    post_target,
+                    Some(rect),
+                    post_mat_view,
+                )?;
+                custom_post_draws = custom_post_draws.saturating_add(1);
+                post_contacts_phase_ran = true;
+            }
+        }
+        if post_contacts_phase_ran {
+            executed_phases.push(RenderPhase2d::PostContactShadows);
+        }
+
+        // Stage 3 / POST_STACK[2]: PostBloom (world-anchored Kawase pyramid + custom PostBloom materials)
         let mut bloom_glow_tex: Option<TextureHandle> = None;
         let mut bloom_l0_vec = [1.0_f32, 1.0, 0.0, 0.0];
         let mut bloom_levels = 0_u32;
+        let mut post_bloom_phase_ran = false;
         if active.bloom {
             if self.world_bloom_pass.is_none() {
                 self.world_bloom_pass = Some(WorldBloom2dPass::new(gpu)?);
@@ -1224,8 +1638,77 @@ impl LookPasses2d {
                     ];
                 }
                 bloom_levels = prepared.levels;
-                executed_phases.push(RenderPhase2d::PostBloom);
+                post_bloom_phase_ran = true;
             }
+        }
+        if has_custom_post
+            && let Some(rect) = aperture_rect
+            && let Some(mat_ctx) = materials.as_deref_mut()
+            && let Some(lib) = mat_ctx.library.as_deref_mut()
+        {
+            for cm in mat_ctx
+                .custom_post_materials
+                .iter()
+                .filter(|m| m.phase == RenderPhase2d::PostBloom)
+            {
+                lib.encode_post_material_with_view(
+                    gpu,
+                    enc,
+                    &cm.material_id,
+                    &cm.overrides,
+                    post_target,
+                    Some(rect),
+                    post_mat_view,
+                )?;
+                custom_post_draws = custom_post_draws.saturating_add(1);
+                post_bloom_phase_ran = true;
+            }
+        }
+        if post_bloom_phase_ran {
+            executed_phases.push(RenderPhase2d::PostBloom);
+        }
+
+        // Stage 4 / POST_STACK[3]: PostDepthOfField (GroundFocus2d + custom PostDepthOfField materials)
+        let mut post_dof_executed = false;
+        let mut post_dof_phase_ran = false;
+        if let (Some(focus), Some(rect)) = (active_focus, aperture_rect) {
+            if self.post_screen_effects_pass.is_none() {
+                self.post_screen_effects_pass = Some(PostScreenEffects2dPass::new(gpu)?);
+            }
+            let se = self
+                .post_screen_effects_pass
+                .as_mut()
+                .expect("post_screen_effects_pass ensured");
+            if se.encode_ground_focus_dof(gpu, enc, post_target, [out_w, out_h], rect, focus)? {
+                post_dof_executed = true;
+                post_dof_phase_ran = true;
+            }
+        }
+        if has_custom_post
+            && let Some(rect) = aperture_rect
+            && let Some(mat_ctx) = materials.as_deref_mut()
+            && let Some(lib) = mat_ctx.library.as_deref_mut()
+        {
+            for cm in mat_ctx
+                .custom_post_materials
+                .iter()
+                .filter(|m| m.phase == RenderPhase2d::PostDepthOfField)
+            {
+                lib.encode_post_material_with_view(
+                    gpu,
+                    enc,
+                    &cm.material_id,
+                    &cm.overrides,
+                    post_target,
+                    Some(rect),
+                    post_mat_view,
+                )?;
+                custom_post_draws = custom_post_draws.saturating_add(1);
+                post_dof_phase_ran = true;
+            }
+        }
+        if post_dof_phase_ran {
+            executed_phases.push(RenderPhase2d::PostDepthOfField);
         }
 
         let (fog_mode, fog_tex_opt, eff_drift, eff_nwp) = if active.fog {
@@ -1289,24 +1772,100 @@ impl LookPasses2d {
             vignette_params: [vig_w, 0.0, 0.0, 0.0],
         };
 
+        let has_custom_post_fog = has_custom_post
+            && aperture_rect.is_some()
+            && materials.as_ref().is_some_and(|m| {
+                m.custom_post_materials
+                    .iter()
+                    .any(|cm| cm.phase == RenderPhase2d::PostFog)
+            });
+
         if self.post_resolve_pass.is_none() {
             self.post_resolve_pass = Some(PostResolve2dPass::new(gpu)?);
         }
-        let pr = self
-            .post_resolve_pass
-            .as_mut()
-            .expect("post_resolve_pass ensured");
-        pr.encode(
-            gpu,
-            enc,
-            post_target,
-            frame.output_target,
-            frame.output_format,
-            &post_view,
-            &resolve_u,
-            bloom_glow_tex,
-            fog_tex_opt,
-        )?;
+
+        if has_custom_post_fog {
+            let fog_scratch = self.ensure_post_fog_scratch(gpu, [out_w, out_h])?;
+            let mut resolve_unorm = resolve_u;
+            resolve_unorm.flags[0] = 0; // Resolve in raw sRGB bytes before custom PostFog shaders
+            {
+                let pr = self
+                    .post_resolve_pass
+                    .as_mut()
+                    .expect("post_resolve_pass ensured");
+                pr.encode(
+                    gpu,
+                    enc,
+                    post_target,
+                    fog_scratch,
+                    TextureFormat::Rgba8Unorm,
+                    &post_view,
+                    &resolve_unorm,
+                    bloom_glow_tex,
+                    fog_tex_opt,
+                )?;
+            }
+            let rect = aperture_rect.expect("checked above");
+            let mat_ctx = materials.expect("checked above");
+            let lib = mat_ctx.library.as_deref_mut().expect("checked above");
+            for cm in mat_ctx
+                .custom_post_materials
+                .iter()
+                .filter(|m| m.phase == RenderPhase2d::PostFog)
+            {
+                lib.encode_post_material_with_view(
+                    gpu,
+                    enc,
+                    &cm.material_id,
+                    &cm.overrides,
+                    fog_scratch,
+                    Some(rect),
+                    post_mat_view,
+                )?;
+                custom_post_draws = custom_post_draws.saturating_add(1);
+            }
+            let identity_resolve = PostResolveUniform2d {
+                flags: [u32::from(frame.output_format.is_srgb()), 0, FOG_OFF_2D, 0],
+                bloom_l0: [1.0, 1.0, 0.0, 0.0],
+                bloom_params: [1.0, 0.0, 0.0, 0.0],
+                fog_color_opacity: [0.0; 4],
+                fog_params: [0.0, 0.0, 8.0, 0.0],
+                vignette_color_opacity: [0.0; 4],
+                vignette_params: [1.0, 0.0, 0.0, 0.0],
+            };
+            let pr = self
+                .post_resolve_pass
+                .as_mut()
+                .expect("post_resolve_pass ensured");
+            pr.encode(
+                gpu,
+                enc,
+                fog_scratch,
+                frame.output_target,
+                frame.output_format,
+                &post_view,
+                &identity_resolve,
+                None,
+                None,
+            )?;
+        } else {
+            self.release_post_fog_scratch(gpu)?;
+            let pr = self
+                .post_resolve_pass
+                .as_mut()
+                .expect("post_resolve_pass ensured");
+            pr.encode(
+                gpu,
+                enc,
+                post_target,
+                frame.output_target,
+                frame.output_format,
+                &post_view,
+                &resolve_u,
+                bloom_glow_tex,
+                fog_tex_opt,
+            )?;
+        }
         executed_phases.push(RenderPhase2d::PostFog);
         let ui_quads_drawn = self.encode_optional_ui(gpu, enc, frame, &mut executed_phases)?;
 
@@ -1335,6 +1894,11 @@ impl LookPasses2d {
             allocated_post_target: self.post_target_tex.is_some(),
             ui_quads_drawn,
             allocated_ui_canvas,
+            surface_cache: surface_cache_report,
+            transition_executed,
+            post_contact_ellipses,
+            post_dof_executed,
+            custom_post_draws,
         })
     }
 
@@ -1344,8 +1908,18 @@ impl LookPasses2d {
         gpu: &mut GpuDevice,
         frame: &LookFrame2d<'_>,
     ) -> Result<LookFrameStats2d, GpuError> {
+        self.render_frame_with_materials(gpu, frame, None)
+    }
+
+    /// Convenience single-submission wrapper around [`Self::encode_frame_with_materials`] + [`GpuDevice::try_submit`].
+    pub fn render_frame_with_materials(
+        &mut self,
+        gpu: &mut GpuDevice,
+        frame: &LookFrame2d<'_>,
+        materials: Option<&mut LookFrameMaterials2d<'_>>,
+    ) -> Result<LookFrameStats2d, GpuError> {
         let mut enc = gpu.create_encoder("look_passes_2d_frame");
-        let stats = self.encode_frame(gpu, &mut enc, frame)?;
+        let stats = self.encode_frame_with_materials(gpu, &mut enc, frame, materials)?;
         gpu.try_submit(enc)?;
         Ok(stats)
     }
@@ -1354,6 +1928,7 @@ impl LookPasses2d {
     /// returns cleanly to baseline.
     pub fn destroy(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
         self.release_post_target(gpu)?;
+        self.release_post_fog_scratch(gpu)?;
         if let Some(up) = self.ui_pass.take() {
             up.destroy(gpu)?;
         }
@@ -1363,11 +1938,17 @@ impl LookPasses2d {
         if let Some(wb) = self.world_bloom_pass.take() {
             wb.destroy(gpu)?;
         }
+        if let Some(se) = self.post_screen_effects_pass.take() {
+            se.destroy(gpu)?;
+        }
         if let Some(pl) = self.post_lights_pass.take() {
             pl.destroy(gpu)?;
         }
         if let Some(comp) = self.composite.take() {
             comp.destroy(gpu)?;
+        }
+        if let Some(tp) = self.transition_pass.take() {
+            tp.destroy(gpu)?;
         }
         if let Some(gp) = self.grade_pass.take() {
             gp.destroy(gpu)?;

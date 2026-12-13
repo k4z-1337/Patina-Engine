@@ -295,17 +295,24 @@ impl Camera2d {
         #[allow(clippy::cast_precision_loss)]
         let size = [w as f32, h as f32];
         let cx = if self.center[0].is_finite() {
-            self.center[0].clamp(-1.0e30, 1.0e30)
+            f64::from(self.center[0]).clamp(-1.0e30, 1.0e30)
         } else {
             0.0
         };
         let cy = if self.center[1].is_finite() {
-            self.center[1].clamp(-1.0e30, 1.0e30)
+            f64::from(self.center[1]).clamp(-1.0e30, 1.0e30)
         } else {
             0.0
         };
-        let raw_x = cx - size[0] * 0.5;
-        let raw_y = cy - size[1] * 0.5;
+        let raw_x = cx - f64::from(w) * 0.5;
+        let raw_y = cy - f64::from(h) * 0.5;
+
+        let clamp_f32 = |v: f64| -> f32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        };
 
         if self.snap_to_texels {
             let mut snapped_x = raw_x.floor();
@@ -320,14 +327,19 @@ impl Camera2d {
                 snapped_y += 1.0;
                 frac_y = 0.0;
             }
+            #[allow(clippy::cast_possible_truncation)]
+            let sub_texel_frac = [
+                (frac_x as f32).clamp(0.0, 1.0),
+                (frac_y as f32).clamp(0.0, 1.0),
+            ];
             ResolvedCamera2d {
-                origin: [snapped_x, snapped_y],
-                sub_texel_frac: [frac_x, frac_y],
+                origin: [clamp_f32(snapped_x), clamp_f32(snapped_y)],
+                sub_texel_frac,
                 size,
             }
         } else {
             ResolvedCamera2d {
-                origin: [raw_x, raw_y],
+                origin: [clamp_f32(raw_x), clamp_f32(raw_y)],
                 sub_texel_frac: [0.0, 0.0],
                 size,
             }
@@ -660,30 +672,43 @@ impl Camera2dRig {
         }
 
         let dz_x = if self.deadzone_half_px[0].is_finite() {
-            self.deadzone_half_px[0].max(0.0)
+            f64::from(self.deadzone_half_px[0].max(0.0))
         } else {
             0.0
         };
         let dz_y = if self.deadzone_half_px[1].is_finite() {
-            self.deadzone_half_px[1].max(0.0)
+            f64::from(self.deadzone_half_px[1].max(0.0))
         } else {
             0.0
         };
-        let mut desired = self.center;
+        let mut cx = if self.center[0].is_finite() {
+            f64::from(self.center[0])
+        } else {
+            0.0
+        };
+        let mut cy = if self.center[1].is_finite() {
+            f64::from(self.center[1])
+        } else {
+            0.0
+        };
+        let mut desired_x = cx;
+        let mut desired_y = cy;
         if target_px[0].is_finite() {
-            let dx = target_px[0] - self.center[0];
+            let tx = f64::from(target_px[0]);
+            let dx = tx - cx;
             if dx > dz_x {
-                desired[0] = target_px[0] - dz_x;
+                desired_x = tx - dz_x;
             } else if dx < -dz_x {
-                desired[0] = target_px[0] + dz_x;
+                desired_x = tx + dz_x;
             }
         }
         if target_px[1].is_finite() {
-            let dy = target_px[1] - self.center[1];
+            let ty = f64::from(target_px[1]);
+            let dy = ty - cy;
             if dy > dz_y {
-                desired[1] = target_px[1] - dz_y;
+                desired_y = ty - dz_y;
             } else if dy < -dz_y {
-                desired[1] = target_px[1] + dz_y;
+                desired_y = ty + dz_y;
             }
         }
 
@@ -698,10 +723,12 @@ impl Camera2dRig {
         } else if dt <= 0.0 {
             0.0
         } else {
-            1.0 - (-self.follow_stiffness * dt).exp()
+            1.0 - (-f64::from(self.follow_stiffness) * f64::from(dt)).exp()
         };
-        self.center[0] += (desired[0] - self.center[0]) * alpha;
-        self.center[1] += (desired[1] - self.center[1]) * alpha;
+        if alpha > 0.0 {
+            cx += (desired_x - cx) * alpha;
+            cy += (desired_y - cy) * alpha;
+        }
 
         if let Some([min_x, min_y, max_x, max_y]) = self.world_bounds
             && min_x.is_finite()
@@ -710,28 +737,35 @@ impl Camera2dRig {
             && max_y.is_finite()
         {
             let z = if self.zoom.is_finite() {
-                self.zoom.clamp(0.1, 16.0)
+                f64::from(self.zoom.clamp(0.1, 16.0))
             } else {
                 1.0
             };
-            #[allow(clippy::cast_precision_loss)]
-            let half_w = (self.viewport_px[0].max(1) as f32 * 0.5) / z;
-            #[allow(clippy::cast_precision_loss)]
-            let half_h = (self.viewport_px[1].max(1) as f32 * 0.5) / z;
-            let lo_x = min_x + half_w;
-            let hi_x = max_x - half_w;
-            self.center[0] = if lo_x <= hi_x {
-                self.center[0].clamp(lo_x, hi_x)
+            let half_w = (f64::from(self.viewport_px[0].max(1)) * 0.5) / z;
+            let half_h = (f64::from(self.viewport_px[1].max(1)) * 0.5) / z;
+            let min_xf = f64::from(min_x);
+            let max_xf = f64::from(max_x);
+            let lo_x = min_xf + half_w;
+            let hi_x = max_xf - half_w;
+            cx = if lo_x <= hi_x {
+                cx.clamp(lo_x, hi_x)
             } else {
-                (min_x + max_x) * 0.5
+                (min_xf + max_xf) * 0.5
             };
-            let lo_y = min_y + half_h;
-            let hi_y = max_y - half_h;
-            self.center[1] = if lo_y <= hi_y {
-                self.center[1].clamp(lo_y, hi_y)
+            let min_yf = f64::from(min_y);
+            let max_yf = f64::from(max_y);
+            let lo_y = min_yf + half_h;
+            let hi_y = max_yf - half_h;
+            cy = if lo_y <= hi_y {
+                cy.clamp(lo_y, hi_y)
             } else {
-                (min_y + max_y) * 0.5
+                (min_yf + max_yf) * 0.5
             };
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.center[0] = cx.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
+            self.center[1] = cy.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
         }
 
         let cur_trauma = if self.trauma.is_finite() {
@@ -811,12 +845,38 @@ impl Camera2dRig {
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        let canon_bits = |v: f32| -> u32 { if v == 0.0 { 0u32 } else { v.to_bits() } };
+        let canon_bits = |v: f32| -> u32 {
+            if v.is_nan() {
+                0x7fc0_0000
+            } else if v == 0.0 {
+                0u32
+            } else {
+                v.to_bits()
+            }
+        };
         mix(&canon_bits(self.center[0]).to_le_bytes());
         mix(&canon_bits(self.center[1]).to_le_bytes());
+        mix(&self.viewport_px[0].to_le_bytes());
+        mix(&self.viewport_px[1].to_le_bytes());
         mix(&canon_bits(self.zoom).to_le_bytes());
+        mix(&[u8::from(self.snap_to_texels)]);
+        mix(&canon_bits(self.deadzone_half_px[0]).to_le_bytes());
+        mix(&canon_bits(self.deadzone_half_px[1]).to_le_bytes());
+        mix(&canon_bits(self.follow_stiffness).to_le_bytes());
+        match self.world_bounds {
+            Some(b) => {
+                mix(&[1u8]);
+                for c in b {
+                    mix(&canon_bits(c).to_le_bytes());
+                }
+            }
+            None => mix(&[0u8]),
+        }
         mix(&canon_bits(self.trauma).to_le_bytes());
+        mix(&canon_bits(self.trauma_decay_per_sec).to_le_bytes());
+        mix(&canon_bits(self.max_shake_offset_px).to_le_bytes());
         mix(&self.tick.to_le_bytes());
+        mix(&self.seed.to_le_bytes());
         h
     }
 }

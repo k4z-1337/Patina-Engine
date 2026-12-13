@@ -82,45 +82,60 @@ impl DepthOfField3dSettings {
             };
         }
         let def = Self::default();
-        let focus = if self.focus_distance.is_finite() {
+        let focus = f64::from(if self.focus_distance.is_finite() {
             self.focus_distance.clamp(0.1, 1.0e7)
         } else {
             def.focus_distance
-        };
-        let range = if self.focus_range.is_finite() {
+        });
+        let range = f64::from(if self.focus_range.is_finite() {
             self.focus_range.clamp(0.05, 1.0e6)
         } else {
             def.focus_range
-        };
-        let near_scale = if self.near_blur_scale.is_finite() {
+        });
+        let near_scale = f64::from(if self.near_blur_scale.is_finite() {
             self.near_blur_scale.clamp(0.0, 4.0)
         } else {
             def.near_blur_scale
-        };
-        let far_scale = if self.far_blur_scale.is_finite() {
+        });
+        let far_scale = f64::from(if self.far_blur_scale.is_finite() {
             self.far_blur_scale.clamp(0.0, 4.0)
         } else {
             def.far_blur_scale
-        };
-        let delta = linear_depth - focus;
+        });
+        let delta = f64::from(linear_depth) - focus;
         if !delta.is_finite() || delta.abs() <= range {
             return 0.0;
         }
         if delta < 0.0 {
+            if near_scale <= 0.0 {
+                return 0.0;
+            }
             let near_span = (focus - range).max(0.25);
             let t = ((-delta - range) / near_span) * near_scale;
             if t.is_finite() {
-                -t.clamp(0.0, 1.0)
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    -(t.clamp(0.0, 1.0) as f32)
+                }
             } else {
                 0.0
             }
         } else {
+            if far_scale <= 0.0 {
+                return 0.0;
+            }
             let far_span = (focus * 0.85 + range).max(0.5);
             let t = ((delta - range) / far_span) * far_scale;
             if t.is_finite() {
-                t.clamp(0.0, 1.0)
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    t.clamp(0.0, 1.0) as f32
+                }
             } else {
-                1.0
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    far_scale.clamp(0.0, 1.0) as f32
+                }
             }
         }
     }

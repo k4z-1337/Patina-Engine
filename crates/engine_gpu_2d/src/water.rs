@@ -93,8 +93,18 @@ impl Water2dRegion {
             let c = fin(v, default).clamp(lo, hi);
             if c == 0.0 { 0.0 } else { c }
         };
-        let raw_phase = fin(self.time_sec, 0.0) * fin(self.wave_speed, 0.0);
-        let phase = fin(raw_phase, 0.0);
+        let phase_f64 = f64::from(fin(self.time_sec, 0.0)) * f64::from(fin(self.wave_speed, 0.0));
+        // Exact common period of `sin(1.0 * phase)`, `sin(1.41 * phase)`, and `sin(1.1 * phase)`
+        // in `WATER_2D_WGSL` is `200 * PI`, keeping wave animation smooth across arbitrary uptimes.
+        #[allow(clippy::cast_possible_truncation)]
+        let phase = if phase_f64.is_finite() {
+            fin(
+                phase_f64.rem_euclid(200.0 * std::f64::consts::PI) as f32,
+                0.0,
+            )
+        } else {
+            0.0
+        };
         GpuWater2d {
             pos_size: [
                 fin(self.pos_px[0], 0.0),

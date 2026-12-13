@@ -7624,10 +7624,27 @@ impl Renderer3d {
                 detail: format!("mesh `{label}` must contain non-empty vertices and indices"),
             });
         }
+        if !mesh.indices.len().is_multiple_of(3) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "MeshData3d.indices",
+                detail: format!(
+                    "mesh `{label}` index count {} must be a multiple of 3 for TriangleList topology",
+                    mesh.indices.len()
+                ),
+            });
+        }
         let vertex_count =
             u32::try_from(mesh.vertices.len()).map_err(|_| GpuError::ArithmeticOverflow {
                 context: "upload_mesh::vertex_count",
             })?;
+        if let Some(&bad_idx) = mesh.indices.iter().find(|&&idx| idx >= vertex_count) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "MeshData3d.indices",
+                detail: format!(
+                    "mesh `{label}` contains out-of-bounds vertex index {bad_idx} (vertex_count={vertex_count})"
+                ),
+            });
+        }
         let index_count =
             u32::try_from(mesh.indices.len()).map_err(|_| GpuError::ArithmeticOverflow {
                 context: "upload_mesh::index_count",

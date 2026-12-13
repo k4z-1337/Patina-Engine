@@ -3235,3 +3235,181 @@ fn repro_s39_bug2_stencil_is_enabled_detects_non_ignore_faces_and_pass_plan_feat
         compiled.feature_statuses.get("opt_compute_cull")
     );
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+)]
+fn repro_s40_bug1_unaligned_vertex_attr_bgl_stage_limits_and_9_mrt_return_gpu_error() {
+    use engine_gpu::{
+        BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, ClearColor, ColorAttachment,
+        ColorTargetState, GpuDevice, GpuError, NegotiationPolicy, RenderPassDesc,
+        RenderPipelineDesc, ShaderDesc, ShaderStages, TextureDesc, TextureFormat, TextureUsage,
+        VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+
+    // 1. Unaligned VertexAttribute.offset (2 % 4 != 0) must return Err(GpuError), not panic in wgpu.
+    let shader = gpu
+        .create_shader(&ShaderDesc {
+            label: "s40_b1_sh".to_owned(),
+            wgsl: "@vertex fn vs(@location(0) x: f32) -> @builtin(position) vec4<f32> { return vec4<f32>(x, 0.0, 0.0, 1.0); }\n@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }".to_owned(),
+        })
+        .expect("valid shader");
+    let bad_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+        label: "s40_b1_unaligned_attr".to_owned(),
+        shader,
+        vertex_entry: "vs".to_owned(),
+        fragment_entry: Some("fs".to_owned()),
+        bind_group_layouts: Vec::new(),
+        vertex_buffers: vec![VertexBufferLayout {
+            array_stride: 8,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![VertexAttribute {
+                format: VertexFormat::Float32,
+                offset: 2,
+                shader_location: 0,
+            }],
+        }],
+        color_targets: vec![ColorTargetState::default()],
+        ..RenderPipelineDesc::default()
+    });
+    assert!(
+        matches!(bad_pipe, Err(GpuError::InvalidDescriptor { .. })),
+        "unaligned VertexAttribute.offset=2 must return Err(GpuError::InvalidDescriptor), got {bad_pipe:?}"
+    );
+
+    // 2. BGL exceeding max_sampled_textures_per_stage must return Err(GpuError), not panic in wgpu.
+    let over_tex = gpu
+        .capabilities()
+        .max_sampled_textures_per_stage
+        .saturating_add(1);
+    if over_tex <= 512 {
+        let entries = (0..over_tex)
+            .map(|b| BindGroupLayoutEntry {
+                binding: b,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::Texture2d,
+                array_count: None,
+            })
+            .collect();
+        let bad_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "s40_b1_over_tex".to_owned(),
+            entries,
+        });
+        assert!(
+            bad_bgl.is_err(),
+            "BGL exceeding max_sampled_textures_per_stage must return Err(GpuError)"
+        );
+    }
+
+    // 3. RenderPassDesc with 9 (> 8) color attachments must return Err(GpuError), not panic in wgpu.
+    let mut targets = Vec::new();
+    for i in 0..9 {
+        targets.push(
+            gpu.create_texture(&TextureDesc {
+                label: format!("s40_b1_rt_{i}"),
+                width: 4,
+                height: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .expect("rt"),
+        );
+    }
+    let mut enc = gpu.create_encoder("s40_b1_enc");
+    let pass_res = enc.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "s40_b1_9_mrt".to_owned(),
+            color_attachments: targets
+                .iter()
+                .map(|&t| ColorAttachment::clear_texture(t, ClearColor::BLACK))
+                .collect(),
+            depth_attachment: None,
+        },
+        |_rp| Ok(()),
+    );
+    assert!(
+        matches!(pass_res, Err(GpuError::InvalidDescriptor { .. })),
+        "RenderPassDesc with 9 color attachments must return Err(GpuError::InvalidDescriptor), got {pass_res:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+)]
+fn repro_s40_bug2_ring_does_not_starve_recovery_budget_and_policy_caps_below_default_apply() {
+    use engine_gpu::{
+        BufferRingDesc, BufferUsage, DynamicBufferRing, GpuDevice, NegotiationPolicy, TextureDesc,
+        TextureFormat, TextureUsage,
+    };
+
+    // 1. Explicit sub-default NegotiationPolicy caps must be honored on modern adapters too.
+    let capped_gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
+        max_requested_texture_dim_2d: 4096,
+        max_requested_buffer_bytes: 64 * 1024 * 1024,
+        ..NegotiationPolicy::default()
+    })
+    .unwrap();
+    assert_eq!(
+        capped_gpu.capabilities().max_texture_dimension_2d,
+        4096,
+        "explicit max_requested_texture_dim_2d=4096 must apply instead of being floored at 8192"
+    );
+    assert_eq!(
+        capped_gpu.capabilities().max_buffer_size_bytes,
+        64 * 1024 * 1024,
+        "explicit max_requested_buffer_bytes=64 MiB must apply instead of being floored at 256 MiB"
+    );
+    drop(capped_gpu);
+
+    // 2. Transient DynamicBufferRing writes must NOT allocate retained_cpu_bytes or starve textures.
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
+        max_retained_recovery_bytes: 4096,
+        ..NegotiationPolicy::default()
+    })
+    .unwrap();
+    let mut ring = DynamicBufferRing::new(
+        &mut gpu,
+        &BufferRingDesc {
+            label: "s40_b2_ring".to_owned(),
+            bytes_per_frame: 1024,
+            frames_in_flight: 3,
+            usage: BufferUsage::UNIFORM,
+        },
+    )
+    .expect("ring");
+    ring.write_bytes(&mut gpu, &[7u8; 64])
+        .expect("transient ring write");
+    assert_eq!(
+        gpu.retained_cpu_bytes(),
+        0,
+        "transient DynamicBufferRing writes must not consume persistent recovery RAM"
+    );
+
+    let rgba = [220u8, 90, 40, 255].repeat(32 * 32); // 4096 bytes — exact recovery budget!
+    let tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s40_b2_persistent_tex".to_owned(),
+            width: 32,
+            height: 32,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .expect("tex");
+    gpu.write_texture_2d(tex, &rgba).expect("upload");
+    gpu.simulate_device_loss();
+    gpu.recreate_device_blocking().expect("recreate");
+    let readback = gpu.readback_rgba8(tex).expect("readback");
+    assert_eq!(&readback[..4], &[220, 90, 40, 255]);
+    ring.destroy(&mut gpu).unwrap();
+    gpu.destroy_texture(tex).unwrap();
+}

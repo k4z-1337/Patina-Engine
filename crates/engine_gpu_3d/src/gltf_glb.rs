@@ -1788,6 +1788,16 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 (0..u32::try_from(vcount).unwrap_or(0)).collect()
             };
 
+            let clean_non_neg =
+                |v: f32, default: f32| -> f32 { if v.is_finite() { v.max(0.0) } else { default } };
+            let clean_unit = |v: f32, default: f32| -> f32 {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    default
+                }
+            };
+
             let (material, textures, double_sided) = if let Some(gm) = prim
                 .material
                 .and_then(|m| usize::try_from(m).ok())
@@ -1797,15 +1807,20 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 let base_rgba = pbr
                     .and_then(|p| p.base_color_factor)
                     .unwrap_or([0.8, 0.8, 0.8, 1.0]);
-                let base = [base_rgba[0], base_rgba[1], base_rgba[2]];
-                let metallic = pbr.and_then(|p| p.metallic_factor).unwrap_or(0.0);
-                let roughness = pbr.and_then(|p| p.roughness_factor).unwrap_or(0.5);
+                let base = [
+                    clean_non_neg(base_rgba[0], 0.8),
+                    clean_non_neg(base_rgba[1], 0.8),
+                    clean_non_neg(base_rgba[2], 0.8),
+                ];
+                let metallic = clean_unit(pbr.and_then(|p| p.metallic_factor).unwrap_or(0.0), 0.0);
+                let roughness =
+                    clean_unit(pbr.and_then(|p| p.roughness_factor).unwrap_or(0.5), 0.5);
                 let mut mat = Material3d::pbr(base, metallic, roughness);
-                mat.opacity = base_rgba[3].clamp(0.0, 1.0);
+                mat.opacity = clean_unit(base_rgba[3], 1.0);
                 mat.alpha_mode = match gm.alpha_mode.as_deref() {
                     None | Some("OPAQUE") => AlphaMode3d::Opaque,
                     Some("MASK") => AlphaMode3d::Mask {
-                        cutoff: gm.alpha_cutoff.unwrap_or(0.5).clamp(0.0, 1.0),
+                        cutoff: clean_unit(gm.alpha_cutoff.unwrap_or(0.5), 0.5),
                     },
                     Some("BLEND") => AlphaMode3d::Blend,
                     Some(other) => {
@@ -1815,7 +1830,11 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     }
                 };
                 if let Some(em) = gm.emissive_factor {
-                    mat.emissive_or_rim = em;
+                    mat.emissive_or_rim = [
+                        clean_non_neg(em[0], 0.0),
+                        clean_non_neg(em[1], 0.0),
+                        clean_non_neg(em[2], 0.0),
+                    ];
                 }
                 let base_color_image = match pbr.and_then(|p| p.base_color_texture.as_ref()) {
                     Some(info) => resolve_tex_image(info.index)?,
@@ -2051,6 +2070,17 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
             });
         }
     }
+    for p in &primitives {
+        if !p.mesh.indices.len().is_multiple_of(3) {
+            return Err(GlbError::InvalidJson {
+                detail: format!(
+                    "TRIANGLES primitive `{}` index count {} is not a multiple of 3",
+                    p.name,
+                    p.mesh.indices.len()
+                ),
+            });
+        }
+    }
 
     // Parse glTF 2.0 scene-graph nodes & active scene root list (enforcing explicit node cap).
     if u32::try_from(root.nodes.len()).unwrap_or(u32::MAX) > MAX_GLB_NODES {
@@ -2163,6 +2193,15 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     context: "skin_ibms",
                     actual: u64::from(s.count),
                     limit: u64::from(MAX_JOINTS_3D),
+                });
+            }
+            if usize::try_from(s.count).unwrap_or(0) < skin.joints.len() {
+                return Err(GlbError::InvalidJson {
+                    detail: format!(
+                        "skin inverseBindMatrices count {} is less than joints count {}",
+                        s.count,
+                        skin.joints.len()
+                    ),
                 });
             }
             read_vec_f32::<16>(&s)?
@@ -2279,8 +2318,18 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                             limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
                         });
                     }
+                    let vals = read_vec_f32::<3>(&s)?;
+                    if vals.len() != times.len() {
+                        return Err(GlbError::InvalidJson {
+                            detail: format!(
+                                "animation translation output count {} != input timestamp count {}",
+                                vals.len(),
+                                times.len()
+                            ),
+                        });
+                    }
                     entry.translation_times = times;
-                    entry.translations = read_vec_f32::<3>(&s)?;
+                    entry.translations = vals;
                 }
                 "rotation" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC4")?;
@@ -2291,8 +2340,18 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                             limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
                         });
                     }
+                    let vals = read_vec_f32::<4>(&s)?;
+                    if vals.len() != times.len() {
+                        return Err(GlbError::InvalidJson {
+                            detail: format!(
+                                "animation rotation output count {} != input timestamp count {}",
+                                vals.len(),
+                                times.len()
+                            ),
+                        });
+                    }
                     entry.rotation_times = times;
-                    entry.rotations = read_vec_f32::<4>(&s)?;
+                    entry.rotations = vals;
                 }
                 "scale" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC3")?;
@@ -2303,8 +2362,18 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                             limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
                         });
                     }
+                    let vals = read_vec_f32::<3>(&s)?;
+                    if vals.len() != times.len() {
+                        return Err(GlbError::InvalidJson {
+                            detail: format!(
+                                "animation scale output count {} != input timestamp count {}",
+                                vals.len(),
+                                times.len()
+                            ),
+                        });
+                    }
                     entry.scale_times = times;
-                    entry.scales = read_vec_f32::<3>(&s)?;
+                    entry.scales = vals;
                 }
                 _ => {}
             }

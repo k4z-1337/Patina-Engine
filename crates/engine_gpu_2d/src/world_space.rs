@@ -64,11 +64,30 @@ pub const fn depth_key_2d(p: [f32; 3]) -> f32 {
 /// (`origin/main` `oblique_sync` parity).
 #[inline]
 #[must_use]
-pub const fn oblique_point_for_order_2d(plane_px: [f32; 2], depth_target: f32) -> [f32; 3] {
+pub fn oblique_point_for_order_2d(plane_px: [f32; 2], depth_target: f32) -> [f32; 3] {
+    let x = if plane_px[0].is_finite() {
+        plane_px[0]
+    } else {
+        0.0
+    };
+    let py = if plane_px[1].is_finite() {
+        f64::from(plane_px[1])
+    } else {
+        0.0
+    };
+    let dt = if depth_target.is_finite() {
+        f64::from(depth_target)
+    } else {
+        0.0
+    };
+    let y = (0.5 * (dt + py)).clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+    let h = (0.5 * (dt - py)).clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+    #[allow(clippy::cast_possible_truncation)]
+    let (yf, hf) = (y as f32, h as f32);
     [
-        plane_px[0],
-        0.5 * (depth_target + plane_px[1]),
-        0.5 * (depth_target - plane_px[1]),
+        if x == 0.0 { 0.0 } else { x },
+        if yf == 0.0 { 0.0 } else { yf },
+        if hf == 0.0 { 0.0 } else { hf },
     ]
 }
 
@@ -159,16 +178,47 @@ pub fn shadow_offset_per_height_2d(toward_light: [f32; 3]) -> Option<[f32; 2]> {
         return None;
     }
     #[allow(clippy::cast_possible_truncation)]
-    Some([(-lx / lz) as f32, (-ly / lz) as f32])
+    let (dx, dy) = ((-lx / lz) as f32, (-ly / lz) as f32);
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some([
+        if dx == 0.0 { 0.0 } else { dx },
+        if dy == 0.0 { 0.0 } else { dy },
+    ])
 }
 
 /// Ground point `(X + H · d.x, Y + H · d.y)` where the shadow of lighting-space point `p` lands.
 #[inline]
 #[must_use]
-pub const fn shadow_ground_point_2d(p: [f32; 3], offset_per_height: [f32; 2]) -> [f32; 2] {
+pub fn shadow_ground_point_2d(p: [f32; 3], offset_per_height: [f32; 2]) -> [f32; 2] {
+    let px = if p[0].is_finite() { p[0] } else { 0.0 };
+    let py = if p[1].is_finite() { p[1] } else { 0.0 };
+    if !p[2].is_finite() || p[2] == 0.0 {
+        return [
+            if px == 0.0 { 0.0 } else { px },
+            if py == 0.0 { 0.0 } else { py },
+        ];
+    }
+    let dx = if offset_per_height[0].is_finite() {
+        f64::from(offset_per_height[0])
+    } else {
+        0.0
+    };
+    let dy = if offset_per_height[1].is_finite() {
+        f64::from(offset_per_height[1])
+    } else {
+        0.0
+    };
+    let gx =
+        (f64::from(px) + f64::from(p[2]) * dx).clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+    let gy =
+        (f64::from(py) + f64::from(p[2]) * dy).clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+    #[allow(clippy::cast_possible_truncation)]
+    let (gxf, gyf) = (gx as f32, gy as f32);
     [
-        p[0] + p[2] * offset_per_height[0],
-        p[1] + p[2] * offset_per_height[1],
+        if gxf == 0.0 { 0.0 } else { gxf },
+        if gyf == 0.0 { 0.0 } else { gyf },
     ]
 }
 

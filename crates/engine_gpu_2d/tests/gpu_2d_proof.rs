@@ -16830,3 +16830,727 @@ fn live_2d_gpu_ui_layer2d_pass_100km_zoom_grade_invariance_nine_slice_and_srgb_c
     }
     assert_eq!(gpu.resource_stats(), baseline);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D GPU proofs"
+)]
+fn live_2d_gpu_surface_cache_physical_casters_transition_and_5stage_post_stack_100km_parity() {
+    use std::collections::BTreeMap;
+
+    use engine_gpu::{ClearColor, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{
+        BloomSettings2d, ExtractedLighting2d, ExtractedUi2d, FogSettings2d, GroundFocus2d,
+        LightSettings2d, LitSpriteInput2d, LookFrame2d, LookFrameMaterials2d, LookPasses2d,
+        LookQuality2d, LookSettings2d, MaterialBlend2d, MaterialDef, MaterialLibrary2d,
+        MaterialParameter2d, MaterialStage2d, MaterialUniformDef2d, PostContactWorld2d,
+        PostEffects2d, PostLightWorld2d, ProxySpriteSource2d, RegisteredPostMaterial2d,
+        RenderLayer2d, RenderPhase2d, ScalingMode2d, ScreenTransition2d, ShadowSettings2d,
+        SurfaceBinding2d, SurfaceBudget2d, SurfaceCache2d, SurfaceSpan2d, TransitionDirection2d,
+        TransitionKind2d, TransitionRequest2d, UiQuad2d, UiTarget2d, ViewportConfig2d,
+        ViewportLayout2d, VignetteSettings2d, shade_surface_frame_cpu_2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let baseline = gpu.resource_stats();
+
+    let mut mat_lib = MaterialLibrary2d::new(&mut gpu).unwrap();
+    // 1. Register `Stage::Surface` dye material (`Blend::Replace`, tinting indexed sprite by `param_dye_rgba()`)
+    mat_lib
+        .register(
+            &mut gpu,
+            MaterialDef {
+                id: "hero_dye".to_owned(),
+                shader: "materials/hero_dye.wgsl".to_owned(),
+                stage: MaterialStage2d::Surface,
+                blend: MaterialBlend2d::Replace,
+                vertex_hook: false,
+                uniforms: vec![MaterialUniformDef2d {
+                    name: "dye_rgba".to_owned(),
+                    default: MaterialParameter2d::Vec4([1.0, 1.0, 1.0, 1.0]),
+                }],
+                textures: Vec::new(),
+            },
+            "fn material_fragment(_p: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {\n    let d = param_dye_rgba();\n    return vec4<f32>(base.rgb * d.rgb, base.a * d.a);\n}",
+            &[],
+        )
+        .unwrap();
+
+    // 2. Register two `Stage::Post*` materials for `PostContactShadows` and `PostFog`
+    for (id, stage) in [
+        ("warm_contact_boost", MaterialStage2d::PostContactShadows),
+        ("emerald_fog_tint", MaterialStage2d::PostFog),
+    ] {
+        mat_lib
+            .register(
+                &mut gpu,
+                MaterialDef {
+                    id: id.to_owned(),
+                    shader: format!("materials/{id}.wgsl"),
+                    stage,
+                    blend: MaterialBlend2d::Replace,
+                    vertex_hook: false,
+                    uniforms: vec![MaterialUniformDef2d {
+                        name: "add_rgb".to_owned(),
+                        default: MaterialParameter2d::Vec4([0.04, 0.02, 0.01, 0.0]),
+                    }],
+                    textures: Vec::new(),
+                },
+                "fn material_fragment(_p: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {\n    let a = param_add_rgb();\n    return vec4<f32>(clamp(base.rgb + a.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), base.a);\n}",
+                &[],
+            )
+            .unwrap();
+    }
+
+    // Shared 8x8 `R8Unorm` indexed sprite (`index = 1` opaque body) + 4x1 `Rgba8Unorm` palette (`slot 1 = [200, 200, 200, 255]`).
+    let idx_bytes = vec![1_u8; 8 * 8];
+    let pal_bytes = [
+        0_u8, 0, 0, 0, // slot 0: transparent
+        200, 200, 200, 255, // slot 1: neutral bright gray
+        255, 255, 255, 255, // slot 2
+        0, 0, 0, 255, // slot 3
+    ];
+    let idx_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s40_hero_idx".to_owned(),
+            width: 8,
+            height: 8,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(idx_tex, &idx_bytes).unwrap();
+    let pal_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s40_hero_pal".to_owned(),
+            width: 4,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(pal_tex, &pal_bytes).unwrap();
+    let ground_rgba = [120_u8, 128, 136, 255].repeat(4 * 4);
+    let ground_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "s40_ground_rgba".to_owned(),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    gpu.write_texture_2d(ground_tex, &ground_rgba).unwrap();
+
+    // Verify `shade_surface_frame_cpu_2d` oracle against single-encoder `encode_surface_frame`:
+    let cobalt_ov = BTreeMap::from([(
+        "dye_rgba".to_owned(),
+        MaterialParameter2d::Vec4([0.25, 0.55, 1.0, 1.0]),
+    )]);
+    let ember_ov = BTreeMap::from([(
+        "dye_rgba".to_owned(),
+        MaterialParameter2d::Vec4([1.0, 0.45, 0.20, 1.0]),
+    )]);
+    let cloak_invisible_ov = BTreeMap::from([(
+        "dye_rgba".to_owned(),
+        MaterialParameter2d::Vec4([1.0, 1.0, 1.0, 0.0]),
+    )]);
+    let cpu_cobalt = shade_surface_frame_cpu_2d(
+        &mat_lib,
+        "hero_dye",
+        &cobalt_ov,
+        &idx_bytes,
+        [8, 8],
+        [0, 0, 8, 8],
+        Some((&pal_bytes, [4, 1], 0)),
+        |_p, _uv, base, [values, _color]| {
+            [
+                base[0] * values[0],
+                base[1] * values[1],
+                base[2] * values[2],
+                base[3] * values[3],
+            ]
+        },
+    )
+    .unwrap();
+
+    // Viewport with 16px letterbox/pillarbox bars all around:
+    // internal [80, 48] at 2x = [160, 96] centered inside [192, 128] -> dst_origin = [16, 16]!
+    let vp_cfg = ViewportConfig2d {
+        internal_size_px: [80, 48],
+        scaling_mode: ScalingMode2d::Letterbox {
+            bar_rgba8: [0, 0, 0, 255],
+        },
+        scene_density: 1,
+        ui_scale: Some(2),
+        ..ViewportConfig2d::default()
+    };
+    let layout = ViewportLayout2d::compute(&vp_cfg, [192, 128]);
+    assert_eq!(layout.dst_origin_px, [16, 16]);
+    assert_eq!(layout.dst_size_px, [160, 96]);
+    let [sw, sh] = layout.scene_target_size_px();
+
+    let scene_rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s40_scene_rt".to_owned(),
+            width: sw,
+            height: sh,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let out_rt = gpu
+        .create_texture(&TextureDesc {
+            label: "s40_out_rt".to_owned(),
+            width: 192,
+            height: 128,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let mut look_passes = LookPasses2d::new();
+    let mut surface_cache = SurfaceCache2d::default();
+
+    // Part A: Two instances of the SAME indexed sprite dyed Cobalt & Ember in ONE encoder,
+    //         plus physical caster separation (cloaked `alpha = 0` sprite still casts identical shadow!).
+    let make_indexed_actor = |id: u64, pos_world: [f64; 2]| LitSpriteInput2d {
+        stable_id: id,
+        group_key: None,
+        source: ProxySpriteSource2d::IndexedPalette {
+            index_texture: idx_tex,
+            palette_texture: pal_tex,
+            palette_row: 0,
+        },
+        texture_size: [8, 8],
+        source_rect: [0, 0, 8, 8],
+        translation_world: pos_world,
+        scale_xy: [1.0, 1.0],
+        rotation_x_y: 0.0,
+        axes_override: None,
+        pivot_px: [0.0, 8.0],
+        flip_x: false,
+        flip_y: false,
+        tint: [1.0, 1.0, 1.0, 1.0],
+        depth_z: 0.0,
+        layer: RenderLayer2d::ACTORS,
+        surface: Default::default(),
+        proxy: None,
+        receiver_mask_texture: None,
+        emissive: None,
+        stencil_mask: Default::default(),
+    };
+
+    let mut ground_bg = LitSpriteInput2d::ground_rgba(1, ground_tex, [4, 4], [0.0, 0.0]);
+    ground_bg.scale_xy = [20.0, 12.0];
+    let sprites_a = vec![
+        ground_bg.clone(),
+        make_indexed_actor(2, [12.0, 28.0]),
+        make_indexed_actor(3, [32.0, 28.0]),
+        make_indexed_actor(4, [52.0, 28.0]), // cloaked (`alpha=0`) display, full shadow caster!
+    ];
+    let spans_a = vec![
+        SurfaceSpan2d::single(
+            1,
+            SurfaceBinding2d {
+                material_id: "hero_dye".to_owned(),
+                overrides: cobalt_ov.clone(),
+            },
+        ),
+        SurfaceSpan2d::single(
+            2,
+            SurfaceBinding2d {
+                material_id: "hero_dye".to_owned(),
+                overrides: ember_ov.clone(),
+            },
+        ),
+        SurfaceSpan2d::single(
+            3,
+            SurfaceBinding2d {
+                material_id: "hero_dye".to_owned(),
+                overrides: cloak_invisible_ov,
+            },
+        ),
+    ];
+    let shadow_only_settings = LookSettings2d {
+        quality: LookQuality2d::Low,
+        shadows: ShadowSettings2d {
+            enabled: true,
+            opacity: 0.5,
+            shear_x: 1.0,
+            ..ShadowSettings2d::default()
+        },
+        ..LookSettings2d::default()
+    };
+    let rig_empty = ExtractedLighting2d::default();
+    let frame_a = LookFrame2d {
+        scene_target: scene_rt,
+        scene_target_size: [sw, sh],
+        clear_scene: Some(ClearColor::BLACK),
+        output_target: out_rt,
+        output_format: TextureFormat::Rgba8Unorm,
+        layout: &layout,
+        base_viewport_scale: layout.scale,
+        target_origin_texels: [-1, -1],
+        sub_texel_frac: [0.0, 0.0],
+        art_zoom: 1,
+        settings: &shadow_only_settings,
+        reduced_motion_period: None,
+        grade_lut_a: None,
+        grade_lut_b: None,
+        fog_state: None,
+        fog_noise_texture: None,
+        globals_vec4: [0.0; 4],
+        lit_rig: &rig_empty,
+        sprites: &sprites_a,
+        shadow_casters: &[],
+        oblique_meshes: &[],
+        particle_batches: &[],
+        post_lights: &[],
+        ui: None,
+    };
+
+    // Control frame with NO surface materials (raw unshaded sprites):
+    let _ = look_passes.render_frame(&mut gpu, &frame_a).unwrap();
+    let raw_shadow_mask = gpu
+        .readback_texture_bytes(look_passes.shadow_mask_texture().unwrap())
+        .unwrap();
+
+    // Frame 1 with 3 distinct surface bindings on the same indexed texture:
+    let st_f1 = look_passes
+        .render_frame_with_materials(
+            &mut gpu,
+            &frame_a,
+            Some(&mut LookFrameMaterials2d {
+                library: Some(&mut mat_lib),
+                surface_cache: Some(&mut surface_cache),
+                surface_spans: &spans_a,
+                ..LookFrameMaterials2d::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(st_f1.surface_cache.repainted_frames, 3);
+    assert_eq!(st_f1.surface_cache.reused_frames, 0);
+    assert_eq!(st_f1.surface_cache.active_pages, 3);
+    let dyed_shadow_mask = gpu
+        .readback_texture_bytes(look_passes.shadow_mask_texture().unwrap())
+        .unwrap();
+    assert_eq!(
+        raw_shadow_mask, dyed_shadow_mask,
+        "physical caster separation failed: Stage::Surface dye/cloak altered Shadow2dPass silhouette!"
+    );
+
+    // Frame 2 with identical bindings MUST reuse all 3 cached pages with 0 repaints!
+    let st_f2 = look_passes
+        .render_frame_with_materials(
+            &mut gpu,
+            &frame_a,
+            Some(&mut LookFrameMaterials2d {
+                library: Some(&mut mat_lib),
+                surface_cache: Some(&mut surface_cache),
+                surface_spans: &spans_a,
+                ..LookFrameMaterials2d::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(st_f2.surface_cache.repainted_frames, 0);
+    assert_eq!(st_f2.surface_cache.reused_frames, 3);
+
+    let scene_rgba = gpu.readback_rgba8(scene_rt).unwrap();
+    let scene_px = |tx: u32, ty: u32| -> [u8; 4] {
+        let i = ((ty * sw + tx) * 4) as usize;
+        [
+            scene_rgba[i],
+            scene_rgba[i + 1],
+            scene_rgba[i + 2],
+            scene_rgba[i + 3],
+        ]
+    };
+    // Scene texel `(1 + 14, 1 + 24) = (15, 25)` sits inside cobalt hero `[12..20, 20..28]`:
+    let got_cobalt = scene_px(15, 25);
+    let exp_cobalt = [cpu_cobalt[0], cpu_cobalt[1], cpu_cobalt[2], cpu_cobalt[3]];
+    for c in 0..3 {
+        assert!(
+            got_cobalt[c].abs_diff(exp_cobalt[c]) <= 1,
+            "SurfaceCache2d cobalt dye mismatch vs shade_surface_frame_cpu_2d: got {got_cobalt:?}, expected {exp_cobalt:?}"
+        );
+    }
+    // Scene texel `(1 + 34, 1 + 24) = (35, 25)` sits inside ember hero `[32..40, 20..28]`:
+    let got_ember = scene_px(35, 25);
+    assert!(
+        got_ember[0] > got_ember[2] + 100 && got_cobalt[2] > got_cobalt[0] + 100,
+        "two instances sharing one R8Unorm sprite must display distinct cobalt vs ember dyes: cobalt={got_cobalt:?}, ember={got_ember:?}"
+    );
+    // Cloaked actor `#4` (`[52..60, 20..28]`) has `alpha == 0` in Lit2dPass (revealing ground), yet cast its shadow to the right!
+    let cloaked_upper_body = scene_px(55, 21); // upper half of [52..60, 20..28], above foot shadow
+    let cloaked_lower_shadow = scene_px(55, 25); // lower half of [52..60, 20..28], revealing ground darkened 50% by its own shadow!
+    let unlit_ground = scene_px(5, 5);
+    assert_eq!(
+        cloaked_upper_body, unlit_ground,
+        "alpha=0 surface-cloaked actor must not draw [200,200,200] body over ground"
+    );
+    for c in 0..3 {
+        assert!(
+            cloaked_lower_shadow[c].abs_diff(unlit_ground[c] / 2) <= 1,
+            "alpha=0 surface-cloaked actor must STILL cast 50% physical shadow onto exposed ground: shadow={cloaked_lower_shadow:?}, ground={unlit_ground:?}"
+        );
+    }
+
+    // Tight 256-byte budget (1 `8x8` RGBA8 page = 256 bytes): requesting 3 distinct pages in 1 frame
+    // fits 1 page (`total_bytes == 256`) and cleanly falls back on the other 2 (`budget_fallbacks == 2`)!
+    surface_cache.set_budget(&mut gpu, SurfaceBudget2d(256));
+    assert!(surface_cache.total_bytes() <= 256);
+    let st_tight = look_passes
+        .render_frame_with_materials(
+            &mut gpu,
+            &frame_a,
+            Some(&mut LookFrameMaterials2d {
+                library: Some(&mut mat_lib),
+                surface_cache: Some(&mut surface_cache),
+                surface_spans: &spans_a,
+                ..LookFrameMaterials2d::default()
+            }),
+        )
+        .unwrap();
+    assert!(st_tight.surface_cache.total_bytes <= 256);
+    assert_eq!(st_tight.surface_cache.active_pages, 1);
+    assert_eq!(st_tight.surface_cache.budget_fallbacks, 2);
+    surface_cache.set_budget(&mut gpu, SurfaceBudget2d::default());
+
+    // Part B: WCAG `FlashLimiter2d` gate in `Transition2dPass` (<= 3 flash onsets per rolling second):
+    for flash_id in 1..=3_u64 {
+        let st_fl = look_passes
+            .render_frame_with_materials(
+                &mut gpu,
+                &frame_a,
+                Some(&mut LookFrameMaterials2d {
+                    transition: Some(&TransitionRequest2d::BuiltIn {
+                        transition: ScreenTransition2d::new_ms(
+                            flash_id,
+                            TransitionKind2d::Flash,
+                            [1.0, 1.0, 1.0, 1.0],
+                            TransitionDirection2d::Reveal,
+                            200,
+                        ),
+                        now_ns: flash_id * 350_000_000,
+                        flash_enabled: true,
+                    }),
+                    ..LookFrameMaterials2d::default()
+                }),
+            )
+            .unwrap();
+        assert!(st_fl.transition_executed);
+    }
+    // Rapid 4th onset 50ms after onset #3 (`< 333,333,334 ns` interval) MUST be suppressed (`0` GPU work)!
+    let st_fl_blocked = look_passes
+        .render_frame_with_materials(
+            &mut gpu,
+            &frame_a,
+            Some(&mut LookFrameMaterials2d {
+                transition: Some(&TransitionRequest2d::BuiltIn {
+                    transition: ScreenTransition2d::new_ms(
+                        99,
+                        TransitionKind2d::Flash,
+                        [1.0, 1.0, 1.0, 1.0],
+                        TransitionDirection2d::Reveal,
+                        200,
+                    ),
+                    now_ns: 3 * 350_000_000 + 50_000_000,
+                    flash_enabled: true,
+                }),
+                ..LookFrameMaterials2d::default()
+            }),
+        )
+        .unwrap();
+    assert!(
+        !st_fl_blocked.transition_executed,
+        "FlashLimiter2d must suppress >3 flash onsets within 1 rolling second"
+    );
+
+    // Part C: Full 5-stage `POST_STACK` (`PostLights` + `PostContactShadows` + `PostBloom` +
+    //         `PostDepthOfField` + `PostFog` + 2 custom post materials) + `Mosaic` transition +
+    //         crisp `RenderPhase2d::Ui` + letterbox bar `[0, 0, 0, 255]` isolation + `+100 km` 0-LSB invariance!
+    let full_post_settings = LookSettings2d {
+        quality: LookQuality2d::High,
+        lights: LightSettings2d {
+            enabled: true,
+            intensity: 0.9,
+        },
+        bloom: BloomSettings2d {
+            enabled: true,
+            threshold: 0.45,
+            intensity: 0.35,
+            levels: 2,
+            ..BloomSettings2d::default()
+        },
+        fog: FogSettings2d {
+            enabled: true,
+            color_rgb: [0.18, 0.24, 0.34],
+            opacity: 0.20,
+            ..FogSettings2d::default()
+        },
+        vignette: VignetteSettings2d {
+            enabled: true,
+            color_rgb: [0.02, 0.03, 0.06],
+            edge_opacity: 0.35,
+            width_px: 12.0,
+        },
+        ..LookSettings2d::default()
+    };
+    let ui_target = UiTarget2d::compute(&vp_cfg, [192, 128]);
+    let mut hud_ui = ExtractedUi2d::new();
+    // Place crisp checkerboard-like 2-quad HUD inside `[20..36, 20..30]` logical (`[40..72, 40..60]` physical)
+    hud_ui.push(UiQuad2d::solid(
+        [20.0, 20.0, 8.0, 10.0],
+        [0.95, 0.98, 1.0, 1.0],
+    ));
+    hud_ui.push(UiQuad2d::solid(
+        [28.0, 20.0, 8.0, 10.0],
+        [0.15, 0.70, 0.95, 1.0],
+    ));
+
+    let post_effects = PostEffects2d {
+        contacts: Vec::new(),
+        contact_color: [0.0, 0.0, 0.0, 0.45],
+        focus: Some(GroundFocus2d {
+            center_y: 0.55,
+            half_width: 0.15,
+            max_radius_px: 3.0,
+        }),
+    };
+    let custom_posts = vec![
+        RegisteredPostMaterial2d {
+            phase: RenderPhase2d::PostContactShadows,
+            material_id: "warm_contact_boost".to_owned(),
+            overrides: BTreeMap::from([(
+                "add_rgb".to_owned(),
+                MaterialParameter2d::Vec4([0.05, 0.02, 0.0, 0.0]),
+            )]),
+        },
+        RegisteredPostMaterial2d {
+            phase: RenderPhase2d::PostFog,
+            material_id: "emerald_fog_tint".to_owned(),
+            overrides: BTreeMap::from([(
+                "add_rgb".to_owned(),
+                MaterialParameter2d::Vec4([0.0, 0.04, 0.03, 0.0]),
+            )]),
+        },
+    ];
+    let mut mosaic_tr = ScreenTransition2d::new_ms(
+        777,
+        TransitionKind2d::Mosaic { block_px: 6 },
+        [0.08, 0.10, 0.16, 0.30],
+        TransitionDirection2d::Cover,
+        1000,
+    );
+    mosaic_tr.advance_ns(500_000_000); // coverage = 0.5 -> cell = 3 scene texels
+
+    let run_full_stack = |gpu: &mut GpuDevice,
+                          lp: &mut LookPasses2d,
+                          lib: &mut MaterialLibrary2d,
+                          sc: &mut SurfaceCache2d,
+                          shift_px: [f64; 2],
+                          origin_tex: [i64; 2],
+                          with_mosaic: bool|
+     -> (Vec<u8>, engine_gpu_2d::LookFrameStats2d) {
+        let mut g = LitSpriteInput2d::ground_rgba(1, ground_tex, [4, 4], shift_px);
+        g.scale_xy = [20.0, 12.0];
+        let sp = vec![
+            g,
+            make_indexed_actor(2, [shift_px[0] + 18.0, shift_px[1] + 30.0]),
+            make_indexed_actor(3, [shift_px[0] + 46.0, shift_px[1] + 30.0]),
+        ];
+        let spans = vec![
+            SurfaceSpan2d::single(
+                1,
+                SurfaceBinding2d {
+                    material_id: "hero_dye".to_owned(),
+                    overrides: cobalt_ov.clone(),
+                },
+            ),
+            SurfaceSpan2d::single(
+                2,
+                SurfaceBinding2d {
+                    material_id: "hero_dye".to_owned(),
+                    overrides: ember_ov.clone(),
+                },
+            ),
+        ];
+        let pl = [PostLightWorld2d {
+            position_world: [shift_px[0] + 22.0, shift_px[1] + 24.0],
+            radius: 26.0,
+            bands: 4,
+            color: [0.95, 0.80, 0.45],
+        }];
+        let wc = [PostContactWorld2d {
+            foot_world_px: [shift_px[0] + 22.0, shift_px[1] + 30.0],
+            radius_world_px: [9.0, 4.0],
+        }];
+        let tr_req = TransitionRequest2d::BuiltIn {
+            transition: mosaic_tr,
+            now_ns: 5_000_000_000,
+            flash_enabled: true,
+        };
+        let mut enc = gpu.create_encoder("s40_single_encoder_full_stack");
+        let stats = lp
+            .encode_frame_with_materials(
+                gpu,
+                &mut enc,
+                &LookFrame2d {
+                    scene_target: scene_rt,
+                    scene_target_size: [sw, sh],
+                    clear_scene: Some(ClearColor::BLACK),
+                    output_target: out_rt,
+                    output_format: TextureFormat::Rgba8Unorm,
+                    layout: &layout,
+                    base_viewport_scale: layout.scale,
+                    target_origin_texels: origin_tex,
+                    sub_texel_frac: [0.25, 0.5],
+                    art_zoom: 1,
+                    settings: &full_post_settings,
+                    reduced_motion_period: None,
+                    grade_lut_a: None,
+                    grade_lut_b: None,
+                    fog_state: None,
+                    fog_noise_texture: None,
+                    globals_vec4: [12.5, 1.0 / 60.0, 100.0, 0.0],
+                    lit_rig: &rig_empty,
+                    sprites: &sp,
+                    shadow_casters: &[],
+                    oblique_meshes: &[],
+                    particle_batches: &[],
+                    post_lights: &pl,
+                    ui: Some((&ui_target, &hud_ui)),
+                },
+                Some(&mut LookFrameMaterials2d {
+                    library: Some(lib),
+                    surface_cache: Some(sc),
+                    surface_spans: &spans,
+                    transition: with_mosaic.then_some(&tr_req),
+                    post_effects: Some(&post_effects),
+                    world_contacts: &wc,
+                    custom_post_materials: &custom_posts,
+                }),
+            )
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        (gpu.readback_rgba8(out_rt).unwrap(), stats)
+    };
+
+    let (img_0, st_0) = run_full_stack(
+        &mut gpu,
+        &mut look_passes,
+        &mut mat_lib,
+        &mut surface_cache,
+        [0.0, 0.0],
+        [-1, -1],
+        true,
+    );
+    // Verify canonical phase ordering across `Transition -> Composite -> POST_STACK[0..5] -> Ui`!
+    assert_eq!(
+        st_0.executed_phases,
+        vec![
+            RenderPhase2d::World2d,
+            RenderPhase2d::Transition,
+            RenderPhase2d::Composite,
+            RenderPhase2d::PostLights,
+            RenderPhase2d::PostContactShadows,
+            RenderPhase2d::PostBloom,
+            RenderPhase2d::PostDepthOfField,
+            RenderPhase2d::PostFog,
+            RenderPhase2d::Ui,
+        ]
+    );
+    assert_eq!(st_0.post_contact_ellipses, 1);
+    assert!(st_0.post_dof_executed);
+    assert_eq!(st_0.custom_post_draws, 2);
+    assert_eq!(st_0.ui_quads_drawn, 2);
+
+    // `+100 km` shift MUST be 0-LSB bit-identical!
+    let (img_100km, _) = run_full_stack(
+        &mut gpu,
+        &mut look_passes,
+        &mut mat_lib,
+        &mut surface_cache,
+        [100_000.0, -100_000.0],
+        [100_000 - 1, -100_000 - 1],
+        true,
+    );
+    assert_eq!(
+        img_0, img_100km,
+        "full 5-stage POST_STACK + SurfaceCache2d + Transition2dPass diverged at +100 km!"
+    );
+
+    // Non-mosaic comparison: opaque `RenderPhase2d::Ui` quads (`[40..72, 40..60]`) MUST remain 0-LSB
+    // identical across `Mosaic` vs non-`Mosaic`, and letterbox bars (`y < 16`, `y >= 112`, `x < 16`, `x >= 176`)
+    // MUST stay strictly `[0, 0, 0, 255]`!
+    let (img_no_mosaic, _) = run_full_stack(
+        &mut gpu,
+        &mut look_passes,
+        &mut mat_lib,
+        &mut surface_cache,
+        [0.0, 0.0],
+        [-1, -1],
+        false,
+    );
+    assert_ne!(
+        img_0, img_no_mosaic,
+        "Mosaic transition must alter world aperture pixels"
+    );
+    for py in 40..60_u32 {
+        for px in 40..72_u32 {
+            let i = ((py * 192 + px) * 4) as usize;
+            assert_eq!(
+                &img_0[i..i + 4],
+                &img_no_mosaic[i..i + 4],
+                "RenderPhase2d::Ui pixel ({px}, {py}) was corrupted by pre-composite Mosaic transition!"
+            );
+        }
+    }
+    for py in 0..128_u32 {
+        for px in 0..192_u32 {
+            if !(16..176).contains(&px) || !(16..112).contains(&py) {
+                let i = ((py * 192 + px) * 4) as usize;
+                assert_eq!(
+                    &img_0[i..i + 4],
+                    &[0, 0, 0, 255],
+                    "letterbox/pillarbox bar pixel ({px}, {py}) leaked post/custom material color: {:?}",
+                    &img_0[i..i + 4]
+                );
+            }
+        }
+    }
+
+    // Device-loss recovery: `SurfaceCache2d` detects `recovery_epoch` bump, repaints cached pages
+    // automatically, and reproduces the exact frame bit-for-bit!
+    gpu.simulate_device_loss();
+    gpu.recreate_device_blocking().unwrap();
+    let (img_recovered, st_rec) = run_full_stack(
+        &mut gpu,
+        &mut look_passes,
+        &mut mat_lib,
+        &mut surface_cache,
+        [0.0, 0.0],
+        [-1, -1],
+        true,
+    );
+    assert_eq!(st_rec.surface_cache.repainted_frames, 2);
+    assert_eq!(
+        img_0, img_recovered,
+        "full Slice 40 pipeline must survive simulated device-loss recovery bit-identically"
+    );
+
+    surface_cache.destroy(&mut gpu);
+    mat_lib.destroy(&mut gpu).unwrap();
+    look_passes.destroy(&mut gpu).unwrap();
+    for tex in [idx_tex, pal_tex, ground_tex, scene_rt, out_rt] {
+        gpu.destroy_texture(tex).unwrap();
+    }
+    assert_eq!(gpu.resource_stats(), baseline);
+}

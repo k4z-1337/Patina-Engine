@@ -1427,6 +1427,60 @@ impl WorldBloom2dPass {
     }
 }
 
+/// `f64` world-space (`+100 km`-safe) foot-anchored 2D contact shadow ellipse projected into
+/// normalized active-aperture [`PostContact2d`] coordinates at `RenderPhase2d::PostContactShadows`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PostContactWorld2d {
+    /// `f64` world-space foot center `[x, y]` in world pixels.
+    pub foot_world_px: [f64; 2],
+    /// Semi-axes `[rx, ry]` in logical world pixels (`> 0`).
+    pub radius_world_px: [f32; 2],
+}
+
+impl PostContactWorld2d {
+    /// Projects this world-space ellipse into normalized active-aperture [`PostContact2d`]
+    /// coordinates given `camera_origin_world_px` (`f64` top-left of the active logical viewport)
+    /// and `logical_view_size_px` (`[width, height]` in world pixels), returning `None` when
+    /// non-finite, non-positive, or completely outside a conservative `[-1, 2]²` culling margin.
+    #[must_use]
+    pub fn project_to_aperture(
+        &self,
+        camera_origin_world_px: [f64; 2],
+        logical_view_size_px: [f64; 2],
+    ) -> Option<PostContact2d> {
+        if !self.foot_world_px[0].is_finite()
+            || !self.foot_world_px[1].is_finite()
+            || !self.radius_world_px[0].is_finite()
+            || !self.radius_world_px[1].is_finite()
+            || self.radius_world_px[0].min(self.radius_world_px[1]) <= 0.0
+            || !camera_origin_world_px[0].is_finite()
+            || !camera_origin_world_px[1].is_finite()
+            || !logical_view_size_px[0].is_finite()
+            || !logical_view_size_px[1].is_finite()
+            || logical_view_size_px[0] <= 0.0
+            || logical_view_size_px[1] <= 0.0
+        {
+            return None;
+        }
+        let u = (self.foot_world_px[0] - camera_origin_world_px[0]) / logical_view_size_px[0];
+        let v = (self.foot_world_px[1] - camera_origin_world_px[1]) / logical_view_size_px[1];
+        let rx = f64::from(self.radius_world_px[0]) / logical_view_size_px[0];
+        let ry = f64::from(self.radius_world_px[1]) / logical_view_size_px[1];
+        if !u.is_finite() || !v.is_finite() || !rx.is_finite() || !ry.is_finite() {
+            return None;
+        }
+        if u + rx < 0.0 || u - rx > 1.0 || v + ry < 0.0 || v - ry > 1.0 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let c = PostContact2d {
+            center: [u as f32, v as f32],
+            radius: [rx as f32, ry as f32],
+        };
+        c.is_valid().then_some(c)
+    }
+}
+
 /// One normalized-aperture 2D contact shadow ellipse (`engine_render::post_registry::PostContact` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PostContact2d {
@@ -1915,6 +1969,167 @@ impl PostScreenEffects2dPass {
         Ok(slot.as_ref().expect("slot ensured"))
     }
 
+    /// Encodes `RenderPhase2d::PostContactShadows` (`contacts` + `contact_color`) onto `target_tex`
+    /// inside `aperture_rect_px` without running `GroundFocus2d` (`Ok(true)` iff drawn).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_contacts(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        target_tex: TextureHandle,
+        target_size: [u32; 2],
+        aperture_rect_px: [u32; 4],
+        contacts: &[PostContact2d],
+        contact_color: [f32; 4],
+    ) -> Result<bool, GpuError> {
+        let Some([rx, ry, rw, rh]) = clip_aperture_rect_2d(target_size, aperture_rect_px) else {
+            return Ok(false);
+        };
+        if !contact_color[3].is_finite()
+            || contact_color[3] <= 0.0
+            || !contacts.iter().any(PostContact2d::is_valid)
+        {
+            return Ok(false);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let rect_f = [rx as f32, ry as f32, rw as f32, rh as f32];
+        let pipe = self.pipe;
+        let bgl = self.bgl;
+        let slot = Self::ensure_slot(
+            bgl,
+            &mut self.contact_slot,
+            gpu,
+            "post_contact_shadows_2d",
+            target_size,
+        )?;
+        let mut u = ScreenEffectUniform2d::zeroed();
+        u.color = contact_color.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        u.rect = rect_f;
+        let mut count = 0u32;
+        for (dst, c) in u
+            .ellipses
+            .iter_mut()
+            .zip(contacts.iter().copied().filter(PostContact2d::is_valid))
+        {
+            *dst = [c.center[0], c.center[1], c.radius[0], c.radius[1]];
+            count += 1;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            u.values = [3.0, 1.0, count as f32, 0.0];
+        }
+        gpu.write_buffer(slot.ubo, 0, bytemuck::bytes_of(&u))?;
+        enc.copy_texture_to_texture_mip(
+            gpu,
+            target_tex,
+            0,
+            slot.snapshot_tex,
+            0,
+            target_size[0],
+            target_size[1],
+        )?;
+        let bg = slot.bg;
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "post_contact_shadows_2d_pass".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: engine_gpu::ColorTarget::Texture(target_tex),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.set_scissor_rect(rx, ry, rw, rh);
+                rp.set_bind_group(0, bg)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Encodes `RenderPhase2d::PostDepthOfField` (`GroundFocus2d`) onto `target_tex` inside
+    /// `aperture_rect_px` (`Ok(true)` iff drawn).
+    pub fn encode_ground_focus_dof(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: &mut FrameEncoder,
+        target_tex: TextureHandle,
+        target_size: [u32; 2],
+        aperture_rect_px: [u32; 4],
+        focus: GroundFocus2d,
+    ) -> Result<bool, GpuError> {
+        let Some([rx, ry, rw, rh]) = clip_aperture_rect_2d(target_size, aperture_rect_px) else {
+            return Ok(false);
+        };
+        if !focus.is_active() {
+            return Ok(false);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let rect_f = [rx as f32, ry as f32, rw as f32, rh as f32];
+        let pipe = self.pipe;
+        let bgl = self.bgl;
+        let slot = Self::ensure_slot(
+            bgl,
+            &mut self.dof_slot,
+            gpu,
+            "post_ground_focus_dof_2d",
+            target_size,
+        )?;
+        let mut u = ScreenEffectUniform2d::zeroed();
+        u.rect = rect_f;
+        u.values = [
+            4.0,
+            focus.center_y.clamp(0.0, 1.0),
+            focus.half_width.clamp(0.0, 1.0),
+            focus.max_radius_px.min(32.0),
+        ];
+        gpu.write_buffer(slot.ubo, 0, bytemuck::bytes_of(&u))?;
+        enc.copy_texture_to_texture_mip(
+            gpu,
+            target_tex,
+            0,
+            slot.snapshot_tex,
+            0,
+            target_size[0],
+            target_size[1],
+        )?;
+        let bg = slot.bg;
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "post_ground_focus_dof_2d_pass".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: engine_gpu::ColorTarget::Texture(target_tex),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            },
+            |rp| {
+                rp.set_pipeline(pipe)?;
+                rp.set_scissor_rect(rx, ry, rw, rh);
+                rp.set_bind_group(0, bg)?;
+                rp.draw(0..3, 0..1);
+                Ok(())
+            },
+        )?;
+        Ok(true)
+    }
+
     /// Applies `PostContactShadows` (followed by `PostDepthOfField` `GroundFocus2d` in phase order)
     /// onto `target_tex` inside `aperture_rect_px`, returning the number of passes drawn (`0..=2`).
     pub fn apply(
@@ -1926,136 +2141,30 @@ impl PostScreenEffects2dPass {
         aperture_rect_px: [u32; 4],
         effects: &PostEffects2d,
     ) -> Result<u32, GpuError> {
-        let Some([rx, ry, rw, rh]) = clip_aperture_rect_2d(target_size, aperture_rect_px) else {
-            return Ok(0);
-        };
-        if !effects.is_active() {
-            return Ok(0);
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let rect_f = [rx as f32, ry as f32, rw as f32, rh as f32];
-        let pipe = self.pipe;
-        let bgl = self.bgl;
         let mut draws = 0u32;
-
-        if effects.has_contacts() {
-            let slot = Self::ensure_slot(
-                bgl,
-                &mut self.contact_slot,
-                gpu,
-                "post_contact_shadows_2d",
-                target_size,
-            )?;
-            let mut u = ScreenEffectUniform2d::zeroed();
-            u.color = effects.contact_color.map(|c| {
-                if c.is_finite() {
-                    c.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            });
-            u.rect = rect_f;
-            let mut count = 0u32;
-            for (dst, c) in u.ellipses.iter_mut().zip(
-                effects
-                    .contacts
-                    .iter()
-                    .copied()
-                    .filter(PostContact2d::is_valid),
-            ) {
-                *dst = [c.center[0], c.center[1], c.radius[0], c.radius[1]];
-                count += 1;
-            }
-            #[allow(clippy::cast_precision_loss)]
-            {
-                u.values = [3.0, 1.0, count as f32, 0.0];
-            }
-            gpu.write_buffer(slot.ubo, 0, bytemuck::bytes_of(&u))?;
-            enc.copy_texture_to_texture_mip(
-                gpu,
-                target_tex,
-                0,
-                slot.snapshot_tex,
-                0,
-                target_size[0],
-                target_size[1],
-            )?;
-            let bg = slot.bg;
-            enc.render_pass(
-                gpu,
-                None,
-                &RenderPassDesc {
-                    label: "post_contact_shadows_2d_pass".to_owned(),
-                    color_attachments: vec![ColorAttachment {
-                        target: engine_gpu::ColorTarget::Texture(target_tex),
-                        resolve_target: None,
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    }],
-                    depth_attachment: None,
-                },
-                |rp| {
-                    rp.set_pipeline(pipe)?;
-                    rp.set_scissor_rect(rx, ry, rw, rh);
-                    rp.set_bind_group(0, bg)?;
-                    rp.draw(0..3, 0..1);
-                    Ok(())
-                },
-            )?;
+        if self.encode_contacts(
+            gpu,
+            enc,
+            target_tex,
+            target_size,
+            aperture_rect_px,
+            &effects.contacts,
+            effects.contact_color,
+        )? {
             draws += 1;
         }
-
-        if let Some(f) = effects.active_focus() {
-            let slot = Self::ensure_slot(
-                bgl,
-                &mut self.dof_slot,
+        if let Some(f) = effects.active_focus()
+            && self.encode_ground_focus_dof(
                 gpu,
-                "post_ground_focus_dof_2d",
-                target_size,
-            )?;
-            let mut u = ScreenEffectUniform2d::zeroed();
-            u.rect = rect_f;
-            u.values = [
-                4.0,
-                f.center_y.clamp(0.0, 1.0),
-                f.half_width.clamp(0.0, 1.0),
-                f.max_radius_px.min(32.0),
-            ];
-            gpu.write_buffer(slot.ubo, 0, bytemuck::bytes_of(&u))?;
-            enc.copy_texture_to_texture_mip(
-                gpu,
+                enc,
                 target_tex,
-                0,
-                slot.snapshot_tex,
-                0,
-                target_size[0],
-                target_size[1],
-            )?;
-            let bg = slot.bg;
-            enc.render_pass(
-                gpu,
-                None,
-                &RenderPassDesc {
-                    label: "post_ground_focus_dof_2d_pass".to_owned(),
-                    color_attachments: vec![ColorAttachment {
-                        target: engine_gpu::ColorTarget::Texture(target_tex),
-                        resolve_target: None,
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    }],
-                    depth_attachment: None,
-                },
-                |rp| {
-                    rp.set_pipeline(pipe)?;
-                    rp.set_scissor_rect(rx, ry, rw, rh);
-                    rp.set_bind_group(0, bg)?;
-                    rp.draw(0..3, 0..1);
-                    Ok(())
-                },
-            )?;
+                target_size,
+                aperture_rect_px,
+                f,
+            )?
+        {
             draws += 1;
         }
-
         Ok(draws)
     }
 

@@ -1274,6 +1274,20 @@ impl GpuDevice {
     }
 
     /// Uploads `data` to `handle` at fixed-width `u64` byte `offset`.
+    /// Writes tightly packed bytes to `handle` at `offset` without allocating a new CPU
+    /// device-loss recovery shadow copy (used by transient per-frame [`crate::DynamicBufferRing`]
+    /// uploads so ephemeral ring buffers never starve persistent texture/buffer recovery budget).
+    pub fn write_buffer_transient(
+        &mut self,
+        handle: BufferHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), GpuError> {
+        self.write_buffer_inner(handle, offset, data, false)
+    }
+
+    /// Uploads CPU bytes to an existing `COPY_DST` buffer at `offset` (both `offset` and
+    /// `data.len()` must be multiples of `wgpu::COPY_BUFFER_ALIGNMENT` = 4 bytes).
     ///
     /// When `self.policy.max_retained_recovery_bytes` permits, retains a CPU shadow copy
     /// so [`Self::recreate_device`] can automatically restore the buffer after device loss.
@@ -1282,6 +1296,16 @@ impl GpuDevice {
         handle: BufferHandle,
         offset: u64,
         data: &[u8],
+    ) -> Result<(), GpuError> {
+        self.write_buffer_inner(handle, offset, data, true)
+    }
+
+    fn write_buffer_inner(
+        &mut self,
+        handle: BufferHandle,
+        offset: u64,
+        data: &[u8],
+        retain_for_recovery: bool,
     ) -> Result<(), GpuError> {
         let entry = self.buffers.get_mut(handle.index(), handle.generation())?;
         if !entry.desc.usage.contains(BufferUsage::COPY_DST) {
@@ -1328,10 +1352,11 @@ impl GpuDevice {
                 if off_usize + data.len() <= existing.len() {
                     existing[off_usize..off_usize + data.len()].copy_from_slice(data);
                 }
-            } else if self
-                .retained_cpu_bytes
-                .checked_add(buf_size)
-                .is_some_and(|total| total <= self.policy.max_retained_recovery_bytes)
+            } else if retain_for_recovery
+                && self
+                    .retained_cpu_bytes
+                    .checked_add(buf_size)
+                    .is_some_and(|total| total <= self.policy.max_retained_recovery_bytes)
             {
                 let mut shadow = vec![0u8; buf_usize];
                 shadow[off_usize..off_usize + data.len()].copy_from_slice(data);
@@ -2131,6 +2156,9 @@ impl GpuDevice {
     ) -> Result<wgpu::BindGroupLayout, GpuError> {
         let mut entries = Vec::with_capacity(desc.entries.len());
         let mut seen_bindings = std::collections::BTreeSet::new();
+        let mut sampled_tex_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE] non-array bindings
+        let mut array_tex_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE] binding_array elements
+        let mut storage_buf_per_stage = [0_u64; 3]; // [VERTEX, FRAGMENT, COMPUTE]
         for entry in &desc.entries {
             if !seen_bindings.insert(entry.binding) {
                 return Err(GpuError::InvalidDescriptor {
@@ -2249,6 +2277,87 @@ impl GpuDevice {
                     wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)
                 }
             };
+            let vis = entry.visibility.to_wgpu();
+            if matches!(
+                entry.kind,
+                BindingKind::Texture2d
+                    | BindingKind::Texture2dUnfilterable
+                    | BindingKind::DepthTexture2d
+            ) {
+                if let Some(arr_len) = entry.array_count {
+                    let elem_count = u64::from(arr_len);
+                    let max_arr = u64::from(capabilities.max_binding_array_elements);
+                    for (si, stage_flag) in [
+                        wgpu::ShaderStages::VERTEX,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::ShaderStages::COMPUTE,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if vis.contains(stage_flag) {
+                            array_tex_per_stage[si] =
+                                array_tex_per_stage[si].saturating_add(elem_count);
+                            if array_tex_per_stage[si] > max_arr {
+                                return Err(GpuError::SizeOutOfBounds {
+                                    label: format!(
+                                        "{}.binding_array_elements_per_stage",
+                                        desc.label
+                                    ),
+                                    requested: array_tex_per_stage[si],
+                                    limit: max_arr,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let max_tex = u64::from(capabilities.max_sampled_textures_per_stage);
+                    for (si, stage_flag) in [
+                        wgpu::ShaderStages::VERTEX,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::ShaderStages::COMPUTE,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if vis.contains(stage_flag) {
+                            sampled_tex_per_stage[si] = sampled_tex_per_stage[si].saturating_add(1);
+                            if sampled_tex_per_stage[si] > max_tex {
+                                return Err(GpuError::SizeOutOfBounds {
+                                    label: format!("{}.sampled_textures_per_stage", desc.label),
+                                    requested: sampled_tex_per_stage[si],
+                                    limit: max_tex,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if matches!(
+                entry.kind,
+                BindingKind::StorageBufferReadOnly | BindingKind::StorageBufferReadWrite
+            ) {
+                let max_sb = u64::from(capabilities.max_storage_buffers_per_stage);
+                for (si, stage_flag) in [
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::ShaderStages::COMPUTE,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if vis.contains(stage_flag) {
+                        storage_buf_per_stage[si] = storage_buf_per_stage[si].saturating_add(1);
+                        if storage_buf_per_stage[si] > max_sb {
+                            return Err(GpuError::SizeOutOfBounds {
+                                label: format!("{}.storage_buffers_per_stage", desc.label),
+                                requested: storage_buf_per_stage[si],
+                                limit: max_sb,
+                            });
+                        }
+                    }
+                }
+            }
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding: entry.binding,
                 visibility: entry.visibility.to_wgpu(),
@@ -2911,6 +3020,15 @@ impl GpuDevice {
                     });
                 }
                 seen_vertex_locations |= loc_bit;
+                if !attr.offset.is_multiple_of(4) {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "VertexAttribute.offset",
+                        detail: format!(
+                            "render pipeline `{}` vertex buffer {slot} @location({}): offset {} must be 4-byte aligned",
+                            desc.label, attr.shader_location, attr.offset
+                        ),
+                    });
+                }
                 let attr_end = attr
                     .offset
                     .checked_add(attr.format.byte_size())
@@ -3904,6 +4022,16 @@ impl FrameEncoder {
                 detail: format!(
                     "render pass `{}` must declare at least one color or depth attachment",
                     desc.label
+                ),
+            });
+        }
+        if desc.color_attachments.len() > 8 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPassDesc.color_attachments",
+                detail: format!(
+                    "render pass `{}` declares {} color attachments, exceeding WebGPU maximum 8",
+                    desc.label,
+                    desc.color_attachments.len()
                 ),
             });
         }

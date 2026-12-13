@@ -1344,23 +1344,28 @@ impl DebrisBatchPool3d {
             if !raw.iter().all(|v| v.is_finite()) {
                 return Quat::IDENTITY;
             }
-            let max_abs = raw[0]
+            let max_abs = f64::from(raw[0])
                 .abs()
-                .max(raw[1].abs())
-                .max(raw[2].abs())
-                .max(raw[3].abs());
-            if max_abs <= 1e-30 {
+                .max(f64::from(raw[1]).abs())
+                .max(f64::from(raw[2]).abs())
+                .max(f64::from(raw[3]).abs());
+            if max_abs <= 0.0 {
                 return Quat::IDENTITY;
             }
-            let scaled = Quat::from_xyzw(
-                raw[0] / max_abs,
-                raw[1] / max_abs,
-                raw[2] / max_abs,
-                raw[3] / max_abs,
-            );
-            let len_sq = scaled.length_squared();
-            if len_sq.is_finite() && len_sq > 1e-12 {
-                scaled / len_sq.sqrt()
+            let inv_max = 1.0 / max_abs;
+            let sx = f64::from(raw[0]) * inv_max;
+            let sy = f64::from(raw[1]) * inv_max;
+            let sz = f64::from(raw[2]) * inv_max;
+            let sw = f64::from(raw[3]) * inv_max;
+            let len = (sx * sx + sy * sy + sz * sz + sw * sw).sqrt();
+            if len.is_finite() && len > 1e-12 {
+                #[allow(clippy::cast_possible_truncation)]
+                Quat::from_xyzw(
+                    (sx / len) as f32,
+                    (sy / len) as f32,
+                    (sz / len) as f32,
+                    (sw / len) as f32,
+                )
             } else {
                 Quat::IDENTITY
             }

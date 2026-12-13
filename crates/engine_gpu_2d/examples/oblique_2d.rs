@@ -15,15 +15,19 @@ use engine_gpu_2d::{
     BoundsConfig, BoundsExtents, BoundsTransition, Camera2d, CameraCommand, CameraMotionPrefs,
     CameraRigConfig, CameraTarget, DirectionalRigLight2d, ExtractedDirectionalLight2d,
     ExtractedLighting2d, ExtractedLitPointLight2d, ExtractedUi2d, FollowConfig, FollowMode,
-    GpuParticleBatch2d, GpuParticleInput2d, Grade2dPass, GradeLut2d, GradeSettings2d, KickEvent,
-    KickPreset, LightProxy2d, LightReference2d, LightingSettings2d, LightingTier2d,
-    LitSpriteInput2d, LookFrame2d, LookFrameStats2d, LookPasses2d, LookQuality2d, LookSettings2d,
-    MIN_KICK_HOLD_TICKS, MIN_RUMBLE_STEP_TICKS, MovingQuantize, ObliqueGeometry2d,
-    ObliqueMeshInput2d, PaintedLightingRig2d, PartShape2d, ParticleBlend2d, PixelsPerMeter2d,
-    ProxyPart2d, QuantizeConfig, RecordedRig, ReferenceRig2d, RenderPhase2d, Renderer2d,
-    Renderer2dConfig, RigInput, RumbleEvent, RumblePreset, ScalingMode2d, ShadeIn2d,
-    ShadowCaster2d, ShadowCasterInput2d, ShadowFrame2d, ShadowSettings2d, ShadowSource2d,
-    SkyLight2d, SkyRig2d, StampedCommand, UP_NORMAL_2D, UiQuad2d, UiTarget2d, ViewportConfig2d,
+    GpuParticleBatch2d, GpuParticleInput2d, Grade2dPass, GradeLut2d, GradeSettings2d,
+    GroundFocus2d, KickEvent, KickPreset, LightProxy2d, LightReference2d, LightingSettings2d,
+    LightingTier2d, LitSpriteInput2d, LookFrame2d, LookFrameMaterials2d, LookFrameStats2d,
+    LookPasses2d, LookQuality2d, LookSettings2d, MIN_KICK_HOLD_TICKS, MIN_RUMBLE_STEP_TICKS,
+    MaterialBlend2d, MaterialDef, MaterialLibrary2d, MaterialParameter2d, MaterialStage2d,
+    MaterialUniformDef2d, MovingQuantize, ObliqueGeometry2d, ObliqueMeshInput2d,
+    PaintedLightingRig2d, PartShape2d, ParticleBlend2d, PixelsPerMeter2d, PostContactWorld2d,
+    PostEffects2d, ProxyPart2d, QuantizeConfig, RecordedRig, ReferenceRig2d,
+    RegisteredPostMaterial2d, RenderPhase2d, Renderer2d, Renderer2dConfig, RigInput, RumbleEvent,
+    RumblePreset, ScalingMode2d, ScreenTransition2d, ShadeIn2d, ShadowCaster2d,
+    ShadowCasterInput2d, ShadowFrame2d, ShadowSettings2d, ShadowSource2d, SkyLight2d, SkyRig2d,
+    StampedCommand, SurfaceBinding2d, SurfaceCache2d, SurfaceSpan2d, TransitionDirection2d,
+    TransitionKind2d, TransitionRequest2d, UP_NORMAL_2D, UiQuad2d, UiTarget2d, ViewportConfig2d,
     ViewportLayout2d, ZoomMode, ZoomRequest, ZoomStop, camera_trace_digest_u64,
     camera_view_info_for_mode_2d, from_plane_2d, from_shadow_screen_angle_2d, ground_ratio_2d,
     normalise_intensity_2d, normalise_terms_2d, reference_from_ratio_2d, shade_painted_art_2d,
@@ -55,6 +59,7 @@ struct ObliqueLookProofStats {
     occlusion_maps_built: u32,
     particle_instances: u32,
     ui_quads_drawn: u32,
+    surface_and_post_stack_verified: bool,
     all_three_tiers_verified: bool,
     shadow_cpu_parity_ok: bool,
 }
@@ -585,6 +590,168 @@ fn render_all_three_tiers_and_final_lit(
         }
     }
 
+    // Exercise encoder-native `MaterialLibrary2d` + `SurfaceCache2d` (repaint on frame 1, cache
+    // hit on frame 2 with physical caster separation) + `Transition2dPass` + 5-stage `POST_STACK`
+    // (`PostContactShadows`, `PostDepthOfField`, custom `PostFog`) on both native & browser backends!
+    {
+        let mut mat_lib = MaterialLibrary2d::new(gpu).map_err(|e| e.to_string())?;
+        mat_lib
+            .register(
+                gpu,
+                MaterialDef {
+                    id: "column_dye".to_owned(),
+                    shader: "materials/column_dye.wgsl".to_owned(),
+                    stage: MaterialStage2d::Surface,
+                    blend: MaterialBlend2d::Replace,
+                    vertex_hook: false,
+                    uniforms: vec![MaterialUniformDef2d {
+                        name: "tint".to_owned(),
+                        default: MaterialParameter2d::Vec4([0.35, 0.85, 1.0, 1.0]),
+                    }],
+                    textures: Vec::new(),
+                },
+                "fn material_fragment(_p: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {\n    let t = param_tint();\n    return vec4<f32>(base.rgb * t.rgb, base.a * t.a);\n}",
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+        mat_lib
+            .register(
+                gpu,
+                MaterialDef {
+                    id: "mist_boost".to_owned(),
+                    shader: "materials/mist_boost.wgsl".to_owned(),
+                    stage: MaterialStage2d::PostFog,
+                    blend: MaterialBlend2d::Replace,
+                    vertex_hook: false,
+                    uniforms: vec![MaterialUniformDef2d {
+                        name: "lift".to_owned(),
+                        default: MaterialParameter2d::Float(0.02),
+                    }],
+                    textures: Vec::new(),
+                },
+                "fn material_fragment(_p: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {\n    let l = param_lift();\n    return vec4<f32>(clamp(base.rgb + vec3<f32>(l), vec3<f32>(0.0), vec3<f32>(1.0)), base.a);\n}",
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut sc = SurfaceCache2d::default();
+        let spans = [SurfaceSpan2d::single(
+            1,
+            SurfaceBinding2d::new("column_dye"),
+        )];
+        let mut tr = ScreenTransition2d::new_ms(
+            1,
+            TransitionKind2d::Mosaic { block_px: 4 },
+            [0.05, 0.08, 0.14, 0.25],
+            TransitionDirection2d::Cover,
+            400,
+        );
+        tr.advance_ns(200_000_000);
+        let tr_req = TransitionRequest2d::BuiltIn {
+            transition: tr,
+            now_ns: 1_000_000_000,
+            flash_enabled: true,
+        };
+        let pe = PostEffects2d {
+            contacts: Vec::new(),
+            contact_color: [0.0, 0.0, 0.0, 0.35],
+            focus: Some(GroundFocus2d {
+                center_y: 0.5,
+                half_width: 0.2,
+                max_radius_px: 2.0,
+            }),
+        };
+        let wc = [PostContactWorld2d {
+            foot_world_px: [96.0, 62.0],
+            radius_world_px: [8.0, 3.5],
+        }];
+        let cp = [RegisteredPostMaterial2d {
+            phase: RenderPhase2d::PostFog,
+            material_id: "mist_boost".to_owned(),
+            overrides: Default::default(),
+        }];
+        let preflight_settings = LookSettings2d {
+            quality: LookQuality2d::High,
+            lighting: LightingSettings2d {
+                enabled: true,
+                mode_cap: LightingTier2d::Lit,
+                ..LightingSettings2d::default()
+            },
+            ..LookSettings2d::default()
+        };
+        let pf_frame = LookFrame2d {
+            scene_target: scene.scene_target,
+            scene_target_size: [sw, sh],
+            clear_scene: Some(clear),
+            output_target: scene.output_target,
+            output_format: TextureFormat::Rgba8Unorm,
+            layout: &scene.layout,
+            base_viewport_scale: scene.layout.scale,
+            target_origin_texels: [-1, -1],
+            sub_texel_frac: [0.0, 0.0],
+            art_zoom: 1,
+            settings: &preflight_settings,
+            reduced_motion_period: None,
+            grade_lut_a: None,
+            grade_lut_b: None,
+            fog_state: None,
+            fog_noise_texture: None,
+            globals_vec4: [0.5, 0.016, 1.0, 0.0],
+            lit_rig: &scene.rig,
+            sprites: &scene.sprites,
+            shadow_casters: &[],
+            oblique_meshes: &scene.meshes,
+            particle_batches: &[],
+            post_lights: &[],
+            ui: None,
+        };
+        let s1 = scene
+            .look_passes
+            .render_frame_with_materials(
+                gpu,
+                &pf_frame,
+                Some(&mut LookFrameMaterials2d {
+                    library: Some(&mut mat_lib),
+                    surface_cache: Some(&mut sc),
+                    surface_spans: &spans,
+                    transition: Some(&tr_req),
+                    post_effects: Some(&pe),
+                    world_contacts: &wc,
+                    custom_post_materials: &cp,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        let s2 = scene
+            .look_passes
+            .render_frame_with_materials(
+                gpu,
+                &pf_frame,
+                Some(&mut LookFrameMaterials2d {
+                    library: Some(&mut mat_lib),
+                    surface_cache: Some(&mut sc),
+                    surface_spans: &spans,
+                    transition: None,
+                    post_effects: None,
+                    world_contacts: &[],
+                    custom_post_materials: &[],
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        sc.destroy(gpu);
+        mat_lib.destroy(gpu).map_err(|e| e.to_string())?;
+        if s1.surface_cache.repainted_frames != 1
+            || s2.surface_cache.reused_frames != 1
+            || !s1.transition_executed
+            || s1.post_contact_ellipses != 1
+            || !s1.post_dof_executed
+            || s1.custom_post_draws != 1
+        {
+            return Err(format!(
+                "Slice 40 SurfaceCache2d/Transition2dPass/POST_STACK preflight failed: s1={s1:?}, s2={s2:?}"
+            ));
+        }
+    }
+
     let lit_settings = LookSettings2d {
         quality: LookQuality2d::High,
         grade: GradeSettings2d {
@@ -666,6 +833,7 @@ fn render_all_three_tiers_and_final_lit(
         occlusion_maps_built: lit_stats.lighting.occlusion_maps_built,
         particle_instances: lit_stats.particle_instances,
         ui_quads_drawn: lit_stats.ui_quads_drawn,
+        surface_and_post_stack_verified: true,
         all_three_tiers_verified: true,
         shadow_cpu_parity_ok: true,
     };

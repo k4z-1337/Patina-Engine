@@ -4926,3 +4926,198 @@ fn repro_s39_bug10_skinning_and_morph_horner_u64_tick_modulo_and_f64_morph_weigh
         w_quarter
     );
 }
+
+#[test]
+fn repro_s40_bug7_spot_shadow_subnormal_dir_and_oblique_view_proj_beyond_i32_texels() {
+    use engine_gpu_3d::{
+        Camera3d, SpotLight3d, oblique_view_proj_xyh, spot_light_view_proj_camera_relative,
+    };
+
+    // 1. Spotlight shadow matrix must aim along -Z (not snap 90 deg to -Y) for small finite vectors.
+    let cam = Camera3d::default();
+    let spot = SpotLight3d {
+        position_world: cam.position_world,
+        direction: [0.0, 0.0, -1.0e-35],
+        range: 20.0,
+        outer_angle_rad: 0.5,
+        casts_shadow: true,
+        ..SpotLight3d::default()
+    };
+    let vp = spot_light_view_proj_camera_relative(&spot, &cam);
+    let clip = vp * glam::Vec4::new(0.0, 0.0, -5.0, 1.0);
+    assert!(
+        clip.w > 0.0 && (clip.x / clip.w).abs() < 1.0e-4 && (clip.y / clip.w).abs() < 1.0e-4,
+        "spotlight shadow snapped away from -Z target: clip={clip:?}"
+    );
+
+    // 2. oblique_view_proj_xyh must not clamp texel origin at i32::MAX (2.147e9 texels).
+    let m = oblique_view_proj_xyh([1.0e9, 0.0], 4, [320, 180]);
+    let c = m * glam::Vec4::new(1.0e9, 0.0, 0.0, 1.0);
+    assert!(
+        c.x.is_finite() && c.x.abs() < 0.05,
+        "camera center [1e9, 0, 0] projected off-screen due to i32 clamp: clip={c:?}"
+    );
+}
+
+#[test]
+fn repro_s40_bug8_dof_evaluate_signed_coc_f64_no_overflow_inversion() {
+    use engine_gpu_3d::DepthOfField3dSettings;
+
+    let dof_near = DepthOfField3dSettings {
+        enabled: true,
+        focus_distance: 0.2,
+        focus_range: 0.05,
+        near_blur_scale: 1.0,
+        far_blur_scale: 0.0,
+        ..DepthOfField3dSettings::default()
+    };
+    // Extreme near foreground must saturate to -1.0 (full near blur), NOT collapse to 0.0 (sharp)!
+    let coc_near = dof_near.evaluate_signed_coc(-1.0e38);
+    assert!(
+        (coc_near - (-1.0)).abs() < 1.0e-6,
+        "near CoC overflowed to in-focus 0.0 instead of -1.0: got {coc_near}"
+    );
+
+    // With far_blur_scale == 0.0, ANY far depth (including 3.0e38) must produce 0.0 blur, NOT 1.0!
+    let coc_far_disabled = dof_near.evaluate_signed_coc(3.0e38);
+    assert_eq!(
+        coc_far_disabled, 0.0,
+        "far_blur_scale == 0.0 produced CoC {coc_far_disabled} instead of 0.0"
+    );
+}
+
+#[test]
+fn repro_s40_bug9_debris_subnormal_quat_and_cosmetic_fx_small_hit_direction() {
+    use engine_gpu_3d::{
+        Camera3d, CosmeticFxBudget3d, CosmeticFxPool3d, DamageKind3d, DebrisBatchPool3d,
+        DebrisBudget3d, DebrisChunkInput3d, DebrisClass3d, DecalBatch3d, FrustumPlanes3d,
+        FxEventContext3d, FxJournalEvent3d, MaterialPreset3d, PieceKey,
+    };
+
+    // 1. DebrisBatchPool3d must normalize non-zero sub-1e-30 quaternions (180 deg around +Y).
+    let cam = Camera3d::default();
+    let frustum = FrustumPlanes3d::from_view_proj(cam.view_proj_camera_relative(1.0));
+    let mut pool = DebrisBatchPool3d::with_capacity(16);
+    let chunk = DebrisChunkInput3d {
+        key: Some(PieceKey::new(1, 1)),
+        class: DebrisClass3d::StructuralPiece,
+        material_slot: 0,
+        position_world: [0.0, 1.5, 0.0],
+        rotation_quat: [0.0, 1.0e-35, 0.0, 0.0], // 180 deg about +Y => X axis flips to -1.0
+        scale: [1.0, 1.0, 1.0],
+        tint: [1.0, 1.0, 1.0],
+        bounding_radius_local: 1.0,
+    };
+    let rep = pool.prepare_frame(
+        &cam,
+        &frustum,
+        1,
+        &[chunk],
+        &DebrisBudget3d::desktop_webgpu(),
+        0,
+    );
+    assert_eq!(rep.structural_drawn, 1);
+    let c0_x = pool.visible_instances()[0].model_c0[0];
+    assert!(
+        (c0_x - (-1.0)).abs() < 1.0e-5,
+        "180-deg Y quaternion snapped to identity: model_c0[0] = {c0_x} (expected -1.0)"
+    );
+
+    // 2. CosmeticFxPool3d must preserve small non-zero downward hit directions [0, -1e-8, 0]
+    //    so floor scorch decals face +Y instead of snapping 90 deg to +Z wall fallback.
+    let mut fx = CosmeticFxPool3d::new(CosmeticFxBudget3d::webgl2_compat());
+    fx.ingest(
+        &FxJournalEvent3d::Damage {
+            tick: 1,
+            structure: 10,
+            piece: 1,
+            kind: DamageKind3d::Explosive,
+            amount: 400.0,
+            position: [0.0, 0.0, 0.0],
+            direction: [0.0, -1.0e-8, 0.0],
+            source: 1,
+        },
+        &FxEventContext3d {
+            origin_world: [0.0, 0.0, 0.0],
+            material: MaterialPreset3d::Concrete,
+            material_slot: 0,
+            anchor_local: None,
+        },
+    );
+    let mut decals = DecalBatch3d::default();
+    assert!(fx.emit_decals(&mut decals) >= 1);
+    let up_world = decals.decals[0].unit_rotation() * glam::Vec3::Y;
+    assert!(
+        up_world.y > 0.99,
+        "floor hit scorch decal snapped to wall normal {up_world:?} instead of +Y"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
+)]
+fn repro_s40_bug10_upload_mesh_and_parse_glb_validate_triangles_oob_and_pbr_factors() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        Material3d, MeshData3d, Renderer3d, Renderer3dConfig, Vertex3d, encode_glb_with_textures,
+        parse_glb,
+    };
+
+    // 1. parse_glb must reject TRIANGLES primitives whose index count is not a multiple of 3.
+    let bad_mesh = MeshData3d {
+        vertices: vec![Vertex3d::default(); 4],
+        indices: vec![0, 1, 2, 3], // 4 indices != 3k!
+    };
+    let bad_glb = encode_glb_with_textures(
+        "non_tri",
+        &bad_mesh,
+        &Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.5),
+        None,
+        None,
+        None,
+    );
+    assert!(
+        parse_glb(&bad_glb).is_err(),
+        "TRIANGLES GLB with 4 indices must return Err(GlbError), got Ok"
+    );
+
+    // 2. parse_glb must clamp negative PBR material factors to physical [0..1] / >= 0 bounds.
+    let valid_mesh = MeshData3d {
+        vertices: vec![Vertex3d::default(); 3],
+        indices: vec![0, 1, 2],
+    };
+    let neg_mat = Material3d::pbr([-2.0, 0.5, 0.5], -1.5, -0.4);
+    let neg_glb = encode_glb_with_textures("neg_pbr", &valid_mesh, &neg_mat, None, None, None);
+    let parsed = parse_glb(&neg_glb).expect("valid triangle GLB");
+    let m = &parsed.primitives[0].material;
+    assert!(
+        m.base_color[0] >= 0.0
+            && (0.0..=1.0).contains(&m.metallic)
+            && (0.0..=1.0).contains(&m.roughness),
+        "negative PBR factors leaked unvalidated: {m:?}"
+    );
+
+    // 3. Renderer3d::upload_mesh must reject OOB vertex indices and non-multiple-of-3 triangle lists.
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut r3d = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("r3d");
+    let oob_mesh = MeshData3d {
+        vertices: vec![Vertex3d::default(); 3],
+        indices: vec![0, 1, 99],
+    };
+    assert!(r3d.upload_mesh(&mut gpu, "oob_mesh", &oob_mesh).is_err());
+    assert!(
+        r3d.upload_mesh(&mut gpu, "quad_idx_mesh", &bad_mesh)
+            .is_err()
+    );
+    r3d.destroy(&mut gpu).unwrap();
+}

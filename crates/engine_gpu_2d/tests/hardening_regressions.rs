@@ -4862,3 +4862,200 @@ fn repro_s39_bug6_lighting2d_filters_invalid_lights_before_cap_rect_overflow_zer
         "intersect_clip_rect_2d saturated at u32::MAX and truncated overlap width from 30 to 20"
     );
 }
+
+#[test]
+fn repro_s40_bug3_water_phase_precision_and_world_space_finite_overflow_guards() {
+    use engine_gpu_2d::{
+        Water2dRegion, oblique_point_for_order_2d, shadow_ground_point_2d,
+        shadow_offset_per_height_2d,
+    };
+
+    // 1. Water2dRegion wave phase must advance smoothly at long uptimes without f32 ULP freeze.
+    let mut w0 = Water2dRegion::new([0.0, 0.0], [128.0, 64.0], 2_097_151.0 + 0.75);
+    w0.wave_speed = 8.05;
+    let mut w1 = w0;
+    w1.time_sec = 2_097_151.0 + 0.875; // +0.125 s => +1.00625 rad
+    let p0 = w0.to_gpu().wave_params[2];
+    let p1 = w1.to_gpu().wave_params[2];
+    let d_sin = (p1.sin() - p0.sin()).abs();
+    assert!(
+        d_sin > 0.1,
+        "water wave phase froze at long uptime: p0={p0}, p1={p1}, |sin(p1)-sin(p0)|={d_sin}"
+    );
+
+    // 2. oblique_point_for_order_2d must not overflow finite inputs to +Inf.
+    let ob = oblique_point_for_order_2d([0.0, 2.5e38], 2.5e38);
+    assert!(
+        ob[1].is_finite() && (ob[1] - 2.5e38).abs() < 1.0e32,
+        "got {ob:?}"
+    );
+    assert!(ob[2].is_finite() && ob[2].abs() == 0.0, "got {ob:?}");
+
+    // 3. shadow_offset_per_height_2d must never return Some([±Inf, _]), and shadow_ground_point_2d
+    //    at H = 0 must never produce NaN.
+    let grazing = shadow_offset_per_height_2d([1.0, 0.0, 1.0e-39]);
+    assert!(
+        grazing.is_none_or(|o| o[0].is_finite() && o[1].is_finite()),
+        "expected None or finite offset, got {grazing:?}"
+    );
+    let gp = shadow_ground_point_2d([12.0, 34.0, 0.0], [f32::NEG_INFINITY, 0.0]);
+    assert_eq!(gp, [12.0, 34.0]);
+}
+
+#[test]
+fn repro_s40_bug4_slice_grid_rejects_non_divisible_sheets_and_packer_rejects_duplicate_names() {
+    use engine_gpu_2d::{AtlasPackConfig2d, AtlasSpriteInput, pack_sprite_atlas, slice_rgba8_grid};
+
+    // 1. Non-divisible 10x7 sheet sliced into 3x2 must NOT silently drop remainder pixels.
+    let non_div = vec![255u8; 10 * 7 * 4];
+    assert!(
+        slice_rgba8_grid(&non_div, 10, 7, 3, 2).is_err(),
+        "10x7 sheet is not evenly divisible by 3x2 and must return Err(AtlasError)"
+    );
+
+    // 2. Duplicate sprite names in pack_sprite_atlas must return Err(AtlasError), not overwrite.
+    let px = [255u8, 0, 0, 255];
+    let inputs = [
+        AtlasSpriteInput {
+            name: "hero_idle",
+            width: 1,
+            height: 1,
+            rgba8: &px,
+        },
+        AtlasSpriteInput {
+            name: "hero_idle",
+            width: 1,
+            height: 1,
+            rgba8: &px,
+        },
+    ];
+    assert!(
+        pack_sprite_atlas(&inputs, &AtlasPackConfig2d::default()).is_err(),
+        "duplicate sprite names must be rejected rather than silently orphaned"
+    );
+}
+
+#[test]
+fn repro_s40_bug5_camera2d_f64_subtexel_step_follow_finite_and_rig_full_digest() {
+    use engine_gpu_2d::{Camera2d, Camera2dRig};
+
+    // 1. Camera2d::resolve must preserve 0.5 sub-texel remainder at +20M px via f64 arithmetic.
+    let cam = Camera2d {
+        center: [20_000_000.0, 45.0],
+        viewport_px: [3, 3],
+        snap_to_texels: true,
+    };
+    assert!(
+        (cam.resolve().sub_texel_frac[0] - 0.5).abs() < 1.0e-5,
+        "expected sub_texel_frac[0] == 0.5, got {}",
+        cam.resolve().sub_texel_frac[0]
+    );
+
+    // 2. step_follow with dt_sec = 0.0 and wide finite span must not poison center with NaN,
+    //    nor overflow narrow world_bounds midpoint to +Inf.
+    let mut rig = Camera2dRig {
+        viewport_px: [320, 180],
+        ..Camera2dRig::default()
+    };
+    rig.center = [-2.0e38, 0.0];
+    rig.step_follow([2.0e38, 0.0], 0.0);
+    assert!(
+        rig.center[0].is_finite(),
+        "dt=0 poisoned center to {:?}",
+        rig.center
+    );
+
+    rig.center = [0.0, 0.0];
+    rig.world_bounds = Some([2.0e38, 0.0, 2.0e38, 10.0]);
+    rig.step_follow([0.0, 0.0], 1.0 / 60.0);
+    assert!(
+        rig.center[0].is_finite(),
+        "world_bounds midpoint overflowed to {:?}",
+        rig.center
+    );
+
+    // 3. state_digest_u64 must canonicalize NaN payloads and include seed / bounds / config fields.
+    let a = Camera2dRig {
+        viewport_px: [320, 180],
+        ..Camera2dRig::default()
+    };
+    let mut b = a.clone();
+    b.seed ^= 0xDEAD_BEEF;
+    assert_ne!(
+        a.state_digest_u64(),
+        b.state_digest_u64(),
+        "digest ignored seed"
+    );
+
+    let mut nan_a = a.clone();
+    nan_a.zoom = f32::from_bits(0x7fc0_0001);
+    let mut nan_b = a;
+    nan_b.zoom = f32::from_bits(0xffc0_0042);
+    assert_eq!(
+        nan_a.state_digest_u64(),
+        nan_b.state_digest_u64(),
+        "digest leaked raw NaN payload"
+    );
+}
+
+#[test]
+fn repro_s40_bug6_blast_push2d_hardening_and_f64_large_world_body_picking() {
+    use engine_gpu_2d::{
+        BlastPush2d, DEFAULT_BLAST_PUSH_2D, DrawBody2d, DrawBox2d, PieceState2d,
+        pick_draw_bodies_2d,
+    };
+
+    // 1. BlastPush2d::speed_mps must match BlastPush3d::speed_mps hardening on edge inputs.
+    let bp = DEFAULT_BLAST_PUSH_2D;
+    let at_zero = bp.speed_mps(500.0, 0.0, 10.0);
+    let at_neg_dist = bp.speed_mps(500.0, -9.0, 10.0);
+    assert!(
+        (at_neg_dist - at_zero).abs() < 1.0e-9,
+        "negative distance boosted blast speed above d=0: {at_neg_dist} vs {at_zero}"
+    );
+    assert_eq!(
+        (BlastPush2d {
+            radius_m: f32::INFINITY,
+            ..bp
+        })
+        .speed_mps(500.0, 100.0, 10.0),
+        0.0
+    );
+    assert_eq!(
+        (BlastPush2d {
+            max_speed_mps: -5.0,
+            ..bp
+        })
+        .speed_mps(500.0, 0.5, 10.0),
+        0.0
+    );
+    assert_eq!(
+        (BlastPush2d {
+            max_speed_mps: f32::NAN,
+            ..bp
+        })
+        .speed_mps(500.0, 0.5, 10.0),
+        0.0
+    );
+
+    // 2. pick_draw_bodies_2d at 20M px must not lose sub-pixel box offset to f32 ULP rounding.
+    let body = DrawBody2d {
+        id: "destruct-7-p1".to_owned(),
+        state: PieceState2d::Intact,
+        piece: Some(1),
+        position: [20_000_000.0, 20_000_000.0],
+        rotation: 0.0,
+        boxes: vec![DrawBox2d {
+            piece: 1,
+            half: [0.4, 0.4],
+            offset: [0.75, 0.0], // True X span: [20_000_000.35, 20_000_001.15]
+        }],
+        stress: 0.0,
+        sag_px: 0.0,
+    };
+    let miss = pick_draw_bodies_2d([20_000_000.0, 20_000_000.0], 7, &[body], false);
+    assert!(
+        miss.is_empty(),
+        "expected 0 hits 0.35 px outside box, got {miss:?}"
+    );
+}

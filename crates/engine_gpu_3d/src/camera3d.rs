@@ -140,28 +140,21 @@ pub fn oblique_view_proj_xyh(camera_xy_px: [f32; 2], zoom: u32, logical_size: [u
     };
     let texel_x = cx * zf - half_x;
     let texel_y = cy * zf - half_y;
-    let floor_clamped_i32 = |v: f64| -> i32 {
-        if !v.is_finite() {
-            return -1;
-        }
-        let clamped = v
-            .floor()
-            .clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX));
-        // Bound proven by `clamp(i32::MIN + 1, i32::MAX)` above.
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            (clamped as i32) - 1
-        }
+    let orig_x = if texel_x.is_finite() {
+        texel_x.floor() - 1.0
+    } else {
+        -1.0
     };
-    let orig_ix = floor_clamped_i32(texel_x);
-    let orig_iy = floor_clamped_i32(texel_y);
+    let orig_y = if texel_y.is_finite() {
+        texel_y.floor() - 1.0
+    } else {
+        -1.0
+    };
     let target_w = logical_w.saturating_add(2);
     let target_h = logical_h.saturating_add(2);
 
     let size_x = f64::from(target_w);
     let size_y = f64::from(target_h);
-    let orig_x = f64::from(orig_ix);
-    let orig_y = f64::from(orig_iy);
 
     let top = orig_y / zf;
     let bottom = (orig_y + size_y) / zf;

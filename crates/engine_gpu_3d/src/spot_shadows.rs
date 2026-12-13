@@ -66,18 +66,7 @@ const _: () = {
 #[must_use]
 pub fn spot_light_view_proj_camera_relative(spot: &SpotLight3d, camera: &Camera3d) -> Mat4 {
     let eye_rel: Vec3 = camera.relative_position(spot.position_world);
-    let dir = {
-        let dx = f64::from(spot.direction[0]);
-        let dy = f64::from(spot.direction[1]);
-        let dz = f64::from(spot.direction[2]);
-        let len = (dx * dx + dy * dy + dz * dz).sqrt();
-        if len.is_finite() && len > 1e-30 {
-            #[allow(clippy::cast_possible_truncation)]
-            Vec3::new((dx / len) as f32, (dy / len) as f32, (dz / len) as f32)
-        } else {
-            Vec3::NEG_Y
-        }
-    };
+    let dir = crate::camera3d::normalize_vec3_f64_or(spot.direction, Vec3::NEG_Y);
     let up = if dir.y.abs() > 0.97 { Vec3::Z } else { Vec3::Y };
     let view = look_to_rh(eye_rel, dir, up);
     let outer = if spot.outer_angle_rad.is_finite() {
