@@ -17,9 +17,9 @@ fn signed_multiresolution_paint_blocker_and_authored_link_agree_on_native_and_wa
     let collision = doc.layer_mut("Collision").unwrap();
     collision.int_grid_size = Some(4);
     collision.px_offset = [2, 0];
-    collision.set_tile(IVec2::new(-1, 0), 1); // x=[-2,2) overlaps both -1 and 0.
+    collision.set_tile(IVec2::new(-1, 0), 1).unwrap(); // x=[-2,2) overlaps both -1 and 0.
     let mut roads = TileLayerDoc::new("Roads", 0.);
-    roads.set_tile(IVec2::new(1, 1), 5);
+    roads.set_tile(IVec2::new(1, 1), 5).unwrap();
     doc.tile_layers.push(roads);
     doc.properties.insert(
         "navigation".into(),
@@ -74,7 +74,10 @@ fn sparse_layers_reject_invalid_chunks_and_bound_large_raster_work() {
     let mut doc = SceneDocument::new_template("Invalid asset", 1);
     doc.properties.insert("navigation".into(),json!({"min":[0,0],"max":[2147483647,2147483647],"layers":[{"name":"Collision","solid":[1]}]}));
     doc.layer_mut("Collision").unwrap().int_grid_size = Some(u32::MAX);
-    doc.layer_mut("Collision").unwrap().set_tile(IVec2::ZERO, 1);
+    doc.layer_mut("Collision")
+        .unwrap()
+        .set_tile(IVec2::ZERO, 1)
+        .unwrap();
     assert!(
         SceneNav::from_document(&doc)
             .err()
@@ -110,14 +113,14 @@ fn dirty_chunk_refresh_preserves_other_chunk_and_live_blockers() {
     );
     let layer = doc.layer_mut("Collision").unwrap();
     for x in [-18, 3, 21] {
-        layer.set_tile(IVec2::new(x, 0), 1);
+        layer.set_tile(IVec2::new(x, 0), 1).unwrap();
     }
     let mut source = SceneNav::from_document(&doc).unwrap();
     let mut grid = source.build().unwrap();
     grid.set_blocked(c(1, 0), true);
     let layer = doc.layer_mut("Collision").unwrap();
-    layer.set_tile(IVec2::new(-18, 0), 0);
-    layer.set_tile(IVec2::new(3, 0), 0);
+    layer.set_tile(IVec2::new(-18, 0), 0).unwrap();
+    layer.set_tile(IVec2::new(3, 0), 0).unwrap();
     assert!(source.refresh_chunk(&doc, &mut grid, c(0, 0)).unwrap());
     assert!(grid.blocked(c(1, 0)));
     assert!(!grid.tile(c(3, 0)).unwrap().solid);

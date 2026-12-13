@@ -169,7 +169,7 @@ fn painted_starter_tiles_export_with_the_starter_art() {
     let mut doc = engine_scene::SceneDocument::new_template("Own tiles", 32);
     let ground = doc.layer_mut("Ground").unwrap();
     ground.tileset_rel_path = Some("tiles/own.png".into());
-    ground.set_tile(glam::IVec2::ZERO, 1);
+    ground.set_tile(glam::IVec2::ZERO, 1).unwrap();
     doc.save_to_path(&project.path().join("own.scene.json"))
         .unwrap();
     let mut cmd = command(project.path(), "own.scene.json", true);

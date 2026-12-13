@@ -150,7 +150,9 @@ pub(crate) fn bake_displays(
             let (_, changes) = binding.bake(doc, &name)?;
             let mut display = TileLayerDoc::new(&binding.display, 0.);
             for (p, tile) in changes.tiles {
-                display.set_tile(p.into(), tile);
+                display
+                    .set_tile(p.into(), tile)
+                    .map_err(|e| e.to_string())?;
             }
             result.insert(binding.display, display.chunks);
         }
@@ -250,11 +252,21 @@ pub(crate) fn paint(
         orig.entry((p.x, p.y))
             .or_insert_with(|| doc.layer(name).unwrap().get_tile(p));
     }
+    let cells = affected_cells(orig.keys().map(|&(x, y)| [x, y]));
+    // Every chunk written is checked first, source and display, so a refusal changes nothing.
+    for &(p, _) in edits {
+        doc.layer(name).unwrap().check_chunk_at(p)?;
+    }
+    for &p in &cells {
+        if let Some(display) = doc.layer(&bind.display) {
+            display.check_chunk_at(p.into())?;
+        }
+    }
     let src = doc.layer_mut(name).unwrap();
     for &(p, v) in edits {
-        src.set_tile(p, v);
+        src.set_tile(p, v)?;
     }
-    let atlas: Vec<_> = affected_cells(orig.keys().map(|&(x, y)| [x, y]))
+    let atlas: Vec<_> = cells
         .into_iter()
         .map(|p| {
             let tile = bind.set.resolve(bind.seed, p, |q| {
@@ -265,7 +277,7 @@ pub(crate) fn paint(
         .collect();
     let display = doc.layer_mut(&bind.display).unwrap();
     for (p, v) in atlas {
-        display.set_tile(p.into(), v);
+        display.set_tile(p.into(), v)?;
     }
     Ok(Some(orig))
 }

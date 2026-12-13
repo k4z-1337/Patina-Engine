@@ -12,6 +12,10 @@ use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
 use glam::IVec2;
 use serde_json::json;
 
+/// Why painting a template's layer is never refused: these builders paint only layers of a
+/// fresh `SceneDocument::new_template`, whose chunks `set_tile` itself makes, all whole.
+const FRESH_LAYER: &str = "a template layer's chunks are whole";
+
 /// Builds the ready-to-play `"Meadowbrook Sample"` starter scene (`32 px` logical grid, `20 × 12` tiles = `640 × 384 px`).
 pub fn build_meadowbrook_sample_scene(
     registry: &ComponentRegistry,
@@ -32,7 +36,7 @@ pub fn build_meadowbrook_sample_scene(
                 } else {
                     1 // Meadow Grass
                 };
-                ground.set_tile(IVec2::new(x, y), tile);
+                ground.set_tile(IVec2::new(x, y), tile).expect(FRESH_LAYER);
             }
         }
     }
@@ -43,7 +47,7 @@ pub fn build_meadowbrook_sample_scene(
             for x in 1..=7 {
                 let corner = (x == 1 || x == 7) && (y == -3 || y == 1);
                 if !corner {
-                    decor.set_tile(IVec2::new(x, y), 2); // Tall Grass
+                    decor.set_tile(IVec2::new(x, y), 2).expect(FRESH_LAYER); // Tall Grass
                 }
             }
         }
@@ -53,7 +57,7 @@ pub fn build_meadowbrook_sample_scene(
             IVec2::new(-8, 2),
             IVec2::new(0, -4),
         ] {
-            decor.set_tile(pos, 6); // Wildflowers
+            decor.set_tile(pos, 6).expect(FRESH_LAYER); // Wildflowers
         }
     }
 
@@ -61,7 +65,7 @@ pub fn build_meadowbrook_sample_scene(
     if let Some(col) = doc.layer_mut("Collision") {
         for y in -3..=-1 {
             for x in -6..=-4 {
-                col.set_tile(IVec2::new(x, y), 8);
+                col.set_tile(IVec2::new(x, y), 8).expect(FRESH_LAYER);
             }
         }
     }
@@ -130,7 +134,7 @@ pub fn build_trial_courtyard_template_scene(
                 } else {
                     1 // Meadow Grass
                 };
-                ground.set_tile(IVec2::new(x, y), tile);
+                ground.set_tile(IVec2::new(x, y), tile).expect(FRESH_LAYER);
             }
         }
     }
@@ -138,7 +142,7 @@ pub fn build_trial_courtyard_template_scene(
     if let Some(decor) = doc.layer_mut("Decor") {
         for y in -4..=-2 {
             for x in -9..=-6 {
-                decor.set_tile(IVec2::new(x, y), 2); // Tall Grass wild band
+                decor.set_tile(IVec2::new(x, y), 2).expect(FRESH_LAYER); // Tall Grass wild band
             }
         }
         for pos in [
@@ -147,14 +151,14 @@ pub fn build_trial_courtyard_template_scene(
             IVec2::new(-3, 4),
             IVec2::new(2, 4),
         ] {
-            decor.set_tile(pos, 6); // Wildflowers
+            decor.set_tile(pos, 6).expect(FRESH_LAYER); // Wildflowers
         }
     }
 
     if let Some(col) = doc.layer_mut("Collision") {
         for y in -5..=-3 {
             for x in -2..=0 {
-                col.set_tile(IVec2::new(x, y), 8);
+                col.set_tile(IVec2::new(x, y), 8).expect(FRESH_LAYER);
             }
         }
     }
@@ -281,7 +285,7 @@ pub fn build_approach_road_template_scene(
                 } else {
                     1 // Meadow Grass
                 };
-                ground.set_tile(IVec2::new(x, y), tile);
+                ground.set_tile(IVec2::new(x, y), tile).expect(FRESH_LAYER);
             }
         }
     }
@@ -293,18 +297,18 @@ pub fn build_approach_road_template_scene(
             IVec2::new(4, 1),
             IVec2::new(1, -3),
         ] {
-            decor.set_tile(pos, 6); // Wildflowers
+            decor.set_tile(pos, 6).expect(FRESH_LAYER); // Wildflowers
         }
     }
 
     // Close the steps beyond x = 7 so the turn-back rim opens nothing!
     if let Some(col) = doc.layer_mut("Collision") {
         for y in -4..=1 {
-            col.set_tile(IVec2::new(7, y), 8);
+            col.set_tile(IVec2::new(7, y), 8).expect(FRESH_LAYER);
         }
         for y in -3..=-1 {
             for x in -8..=-6 {
-                col.set_tile(IVec2::new(x, y), 8);
+                col.set_tile(IVec2::new(x, y), 8).expect(FRESH_LAYER);
             }
         }
     }
@@ -455,21 +459,21 @@ pub fn build_supply_waystation_template_scene(
                 } else {
                     1
                 };
-                ground.set_tile(pos, tid);
+                ground.set_tile(pos, tid).expect(FRESH_LAYER);
             }
         }
     }
 
     if let Some(decor) = doc.layer_mut("Decor") {
         for pos in [IVec2::new(-6, 3), IVec2::new(5, 3)] {
-            decor.set_tile(pos, 6);
+            decor.set_tile(pos, 6).expect(FRESH_LAYER);
         }
     }
 
     if let Some(col) = doc.layer_mut("Collision") {
         for gy in -5..=-3 {
             for gx in -8..=-5 {
-                col.set_tile(IVec2::new(gx, gy), 8);
+                col.set_tile(IVec2::new(gx, gy), 8).expect(FRESH_LAYER);
             }
         }
     }
@@ -616,21 +620,21 @@ pub fn build_roster_gate_template_scene(
                 } else {
                     1
                 };
-                ground.set_tile(pos, tid);
+                ground.set_tile(pos, tid).expect(FRESH_LAYER);
             }
         }
     }
 
     if let Some(decor) = doc.layer_mut("Decor") {
         for pos in [IVec2::new(-7, 2), IVec2::new(7, 2), IVec2::new(5, -4)] {
-            decor.set_tile(pos, 6);
+            decor.set_tile(pos, 6).expect(FRESH_LAYER);
         }
     }
 
     if let Some(col) = doc.layer_mut("Collision") {
         for gy in -5..=-4 {
             for gx in -8..=-6 {
-                col.set_tile(IVec2::new(gx, gy), 8);
+                col.set_tile(IVec2::new(gx, gy), 8).expect(FRESH_LAYER);
             }
         }
     }
@@ -756,21 +760,21 @@ pub fn build_reconnect_digest_template_scene(
                 } else {
                     1
                 };
-                ground.set_tile(pos, tid);
+                ground.set_tile(pos, tid).expect(FRESH_LAYER);
             }
         }
     }
 
     if let Some(decor) = doc.layer_mut("Decor") {
         for pos in [IVec2::new(-6, 2), IVec2::new(6, 3), IVec2::new(4, -4)] {
-            decor.set_tile(pos, 6);
+            decor.set_tile(pos, 6).expect(FRESH_LAYER);
         }
     }
 
     if let Some(col) = doc.layer_mut("Collision") {
         for gy in -5..=-3 {
             for gx in -8..=-6 {
-                col.set_tile(IVec2::new(gx, gy), 8);
+                col.set_tile(IVec2::new(gx, gy), 8).expect(FRESH_LAYER);
             }
         }
     }
@@ -898,7 +902,7 @@ pub fn build_errand_notice_board_template_scene(
                 } else {
                     1
                 };
-                ground.set_tile(pos, tid);
+                ground.set_tile(pos, tid).expect(FRESH_LAYER);
             }
         }
     }
@@ -906,7 +910,7 @@ pub fn build_errand_notice_board_template_scene(
     if let Some(col) = doc.layer_mut("Collision") {
         for gy in -5..=-3 {
             for gx in -8..=-6 {
-                col.set_tile(IVec2::new(gx, gy), 8);
+                col.set_tile(IVec2::new(gx, gy), 8).expect(FRESH_LAYER);
             }
         }
     }
@@ -1030,7 +1034,7 @@ pub fn build_practice_trial_template_scene(
                 } else {
                     1
                 };
-                ground.set_tile(pos, tid);
+                ground.set_tile(pos, tid).expect(FRESH_LAYER);
             }
         }
     }
@@ -1038,7 +1042,7 @@ pub fn build_practice_trial_template_scene(
     if let Some(col) = doc.layer_mut("Collision") {
         for gy in -5..=-3 {
             for gx in -8..=-6 {
-                col.set_tile(IVec2::new(gx, gy), 8);
+                col.set_tile(IVec2::new(gx, gy), 8).expect(FRESH_LAYER);
             }
         }
     }

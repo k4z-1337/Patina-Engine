@@ -283,11 +283,11 @@ mod tests {
         s.active_layer = "Ground".into();
         let layer = s.doc.layer_mut("Ground").unwrap();
         let source = IVec2::new(-200, -300);
-        layer.set_tile(source, 9);
-        layer.set_tile(source + IVec2::Y, 7);
+        layer.set_tile(source, 9).unwrap();
+        layer.set_tile(source + IVec2::Y, 7).unwrap();
         for x in 0..4 {
             for y in 0..2 {
-                layer.set_tile(IVec2::new(400 + x, -300 + y), 4);
+                layer.set_tile(IVec2::new(400 + x, -300 + y), 4).unwrap();
             }
         }
         s.copy_tile_stamp(source + IVec2::ONE, source).unwrap();

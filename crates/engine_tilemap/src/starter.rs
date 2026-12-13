@@ -310,11 +310,11 @@ mod tests {
         let ground = doc.layer_mut("Ground").unwrap();
         for y in 0..4 {
             for x in 0..4 {
-                ground.set_tile(IVec2::new(x, y), 1);
+                ground.set_tile(IVec2::new(x, y), 1).unwrap();
             }
         }
         for (x, y) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
-            ground.set_tile(IVec2::new(x, y), 3);
+            ground.set_tile(IVec2::new(x, y), 3).unwrap();
         }
         let project = starter_project(&doc).unwrap().unwrap();
         let names: Vec<_> = project.worlds[0].levels[0]
@@ -350,7 +350,8 @@ mod tests {
         let mut doc = SceneDocument::new_template("Small", 16);
         doc.layer_mut("Ground")
             .unwrap()
-            .set_tile(IVec2::new(2, 0), 4);
+            .set_tile(IVec2::new(2, 0), 4)
+            .unwrap();
         let project = starter_project(&doc).unwrap().unwrap();
         let tile = &layer(&project, "Ground").tiles[0];
         assert_eq!(tile.px, IVec2::new(32, 0));

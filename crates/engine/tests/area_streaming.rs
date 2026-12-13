@@ -350,7 +350,8 @@ fn streamed_ldtk_and_studio_terrain_participate_in_fixed_collision_and_leave_wit
     let mut east = SceneDocument::new_template("east", 8);
     east.layer_mut("Collision")
         .unwrap()
-        .set_tile(glam::IVec2::new(6, 0), 2);
+        .set_tile(glam::IVec2::new(6, 0), 2)
+        .unwrap();
     dir.write("east.scene.json", east.to_json_pretty().unwrap());
     let mut manifest = AssetManifest::default();
     manifest
@@ -436,11 +437,11 @@ fn saved_paint_layers_resolve_scene_relative_atlases_extract_in_order_and_render
     ground.tileset_rel_path = Some("../art/tiles.png".into());
     ground.px_offset = [1, 2];
     for (x, tile) in [(-1, 2), (0, 1), (1, 2)] {
-        ground.set_tile(glam::IVec2::new(x, 0), tile);
+        ground.set_tile(glam::IVec2::new(x, 0), tile).unwrap();
     }
-    ground.set_tile(glam::IVec2::new(0, 1), 1);
+    ground.set_tile(glam::IVec2::new(0, 1), 1).unwrap();
     let decor = doc.layer_mut("Decor").unwrap();
-    decor.set_tile(glam::IVec2::new(0, 0), 2);
+    decor.set_tile(glam::IVec2::new(0, 0), 2).unwrap();
     decor.px_offset = [1, 2];
     decor.elevation = 0.5;
     doc.save_to_path(&dir.0.join("scenes/garden.scene.json"))

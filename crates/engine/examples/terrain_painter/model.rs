@@ -60,7 +60,9 @@ impl Yard {
             for x in 0..COLS {
                 let terrain = initial_terrain([x, y]);
                 if terrain != 0 {
-                    source.set_tile(IVec2::new(x, y), i32::from(terrain));
+                    source
+                        .set_tile(IVec2::new(x, y), i32::from(terrain))
+                        .expect("a fresh layer's chunks are whole");
                 }
             }
         }

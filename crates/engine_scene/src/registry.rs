@@ -55,8 +55,8 @@ pub enum SceneSdkError {
     #[error("I/O error: {0}")]
     Io(String),
     /// A map's tile layer holds a chunk that is not [`crate::TILE_CHUNK_SIDE`] squared cells
-    /// ([`crate::document::check_tile_chunks`]); the layer is named. Nothing was opened or
-    /// recovered.
+    /// ([`crate::document::check_tile_chunks`], [`crate::TileLayerDoc::check_chunk_at`]); the
+    /// layer is named. Nothing was opened, recovered or written.
     #[error("invalid tile chunk length in {0}")]
     TileChunkLength(String),
     /// A map whose script references a file operation must re-point could not be rewritten

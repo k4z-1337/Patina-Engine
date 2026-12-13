@@ -468,7 +468,7 @@ fn convert_level_to_scene(
                     let world_px = layer_world_px + IVec2::new(tile.px[0], tile.px[1]);
                     let cell = IVec2::new(world_px.x.div_euclid(gs), world_px.y.div_euclid(gs));
                     // Store `t + 1` (`1`-based) so atlas tile `t = 0` (`src = [0, 0]`) is never pruned!
-                    tdoc.set_tile(cell, tile.t.saturating_add(1));
+                    tdoc.set_tile(cell, tile.t.saturating_add(1))?;
                 }
                 tile_layers.push(tdoc);
             }
@@ -492,7 +492,7 @@ fn convert_level_to_scene(
                         }
                         let world_px = layer_world_px + IVec2::new(tile.px[0], tile.px[1]);
                         let cell = IVec2::new(world_px.x.div_euclid(gs), world_px.y.div_euclid(gs));
-                        auto_doc.set_tile(cell, tile.t.saturating_add(1));
+                        auto_doc.set_tile(cell, tile.t.saturating_add(1))?;
                     }
                     tile_layers.push(auto_doc);
                 }
@@ -520,7 +520,7 @@ fn convert_level_to_scene(
                     }
                     let lx = (idx % w) as i32;
                     let ly = (idx / w) as i32;
-                    idoc.set_tile(origin_tile + IVec2::new(lx, ly), val);
+                    idoc.set_tile(origin_tile + IVec2::new(lx, ly), val)?;
                 }
                 tile_layers.push(idoc);
             }

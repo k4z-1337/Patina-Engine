@@ -178,8 +178,12 @@ impl EditorCommand for PaintTileCommand {
             .layer_mut(&self.layer_name)
             .ok_or_else(|| SceneSdkError::UnknownLayer(self.layer_name.clone()))?;
 
+        // Every cell's chunk is checked first, so a refused batch changes nothing.
+        for &(coord, _) in &self.edits {
+            layer.check_chunk_at(coord)?;
+        }
         for &(coord, new_tile) in &self.edits {
-            let prev = layer.set_tile(coord, new_tile);
+            let prev = layer.set_tile(coord, new_tile)?;
             self.previous.entry((coord.x, coord.y)).or_insert(prev);
         }
         Ok(())
@@ -205,8 +209,11 @@ impl EditorCommand for PaintTileCommand {
             .layer_mut(&self.layer_name)
             .ok_or_else(|| SceneSdkError::UnknownLayer(self.layer_name.clone()))?;
 
+        for &(x, y) in self.previous.keys() {
+            layer.check_chunk_at(IVec2::new(x, y))?;
+        }
         for (&(x, y), &orig_tile) in &self.previous {
-            layer.set_tile(IVec2::new(x, y), orig_tile);
+            layer.set_tile(IVec2::new(x, y), orig_tile)?;
         }
         Ok(())
     }

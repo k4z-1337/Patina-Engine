@@ -781,7 +781,8 @@ end
         scene
             .layer_mut("Ground")
             .unwrap()
-            .set_tile(IVec2::new(gx, 1), 1);
+            .set_tile(IVec2::new(gx, 1), 1)
+            .unwrap();
     }
     let spawn_id = scene.allocate_entity_id();
     scene.entities.insert(
@@ -949,7 +950,7 @@ fn t53_camera_clamp_missing_asset_diagnostics_and_starter_provenance() {
     if let Some(ground) = doc.layer_mut("Ground") {
         for y in 0..22 {
             for x in 0..20 {
-                ground.set_tile(IVec2::new(x, y), 1);
+                ground.set_tile(IVec2::new(x, y), 1).unwrap();
             }
         }
     }

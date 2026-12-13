@@ -293,12 +293,31 @@ impl TileLayerDoc {
             .unwrap_or(0)
     }
 
+    /// Refuses, as "invalid tile chunk length in <layer>" (the judgement maps are opened and
+    /// recovered with, [`check_tile_chunks`]), when the chunk holding `coord` exists and is not
+    /// [`TILE_CHUNK_SIDE`] squared cells: short, empty or over-long. A missing chunk, or one
+    /// beside a bad chunk, is fine.
+    pub fn check_chunk_at(&self, coord: IVec2) -> Result<(), SceneSdkError> {
+        let (key, _) = chunk_key_and_index(coord);
+        match self.chunks.get(&key) {
+            Some(chunk) if chunk.len() != tile_chunk_cells()? => {
+                Err(SceneSdkError::TileChunkLength(self.name.clone()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Sets the tile ID at `coord`, returning the previous tile ID. Automatically prunes all-zero chunks!
-    pub fn set_tile(&mut self, coord: IVec2, tile_id: i32) -> i32 {
+    /// Refused, changing nothing, when the chunk holding `coord` is not whole
+    /// ([`Self::check_chunk_at`]): nothing is padded, truncated or repaired.
+    pub fn set_tile(&mut self, coord: IVec2, tile_id: i32) -> Result<i32, SceneSdkError> {
+        self.check_chunk_at(coord)?;
         let (key, local_idx) = chunk_key_and_index(coord);
-        if tile_id == 0 {
+        // A chunk that exists is whole (checked above), so `local_idx` (0..TILE_CHUNK_SIDE²)
+        // is in range.
+        Ok(if tile_id == 0 {
             let Some(chunk) = self.chunks.get_mut(&key) else {
-                return 0;
+                return Ok(0);
             };
             let prev = chunk[local_idx];
             chunk[local_idx] = 0;
@@ -307,12 +326,12 @@ impl TileLayerDoc {
             }
             prev
         } else {
-            let len = (TILE_CHUNK_SIDE * TILE_CHUNK_SIDE) as usize;
+            let len = tile_chunk_cells()?;
             let chunk = self.chunks.entry(key).or_insert_with(|| vec![0; len]);
             let prev = chunk[local_idx];
             chunk[local_idx] = tile_id;
             prev
-        }
+        })
     }
 
     /// Counts non-zero painted tiles across all chunks in this layer.
@@ -833,10 +852,7 @@ pub fn read_map_recovery(scene: &Path) -> Result<Option<String>, String> {
 /// first such layer: tile code reads and writes a chunk's cells by index, so no host opens or
 /// recovers such a map (Studio and MCP alike). Nothing is padded, truncated or repaired.
 pub fn check_tile_chunks(doc: &SceneDocument) -> Result<(), SceneSdkError> {
-    let side = usize::try_from(TILE_CHUNK_SIDE).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-    let cells = side.checked_mul(side).ok_or_else(|| {
-        SceneSdkError::Io("tile chunk side squared does not fit this platform".into())
-    })?;
+    let cells = tile_chunk_cells()?;
     match doc
         .tile_layers
         .iter()
@@ -845,6 +861,15 @@ pub fn check_tile_chunks(doc: &SceneDocument) -> Result<(), SceneSdkError> {
         Some(layer) => Err(SceneSdkError::TileChunkLength(layer.name.clone())),
         None => Ok(()),
     }
+}
+
+/// The cells in a whole tile chunk: [`TILE_CHUNK_SIDE`] squared, with checked conversion and
+/// multiplication. The one length [`check_tile_chunks`] and [`TileLayerDoc::set_tile`] accept.
+fn tile_chunk_cells() -> Result<usize, SceneSdkError> {
+    let side = usize::try_from(TILE_CHUNK_SIDE).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+    side.checked_mul(side).ok_or_else(|| {
+        SceneSdkError::Io("tile chunk side squared does not fit this platform".into())
+    })
 }
 
 /// A map read from `path` as a host opens it: [`SceneDocument::load_from_path`], then refused

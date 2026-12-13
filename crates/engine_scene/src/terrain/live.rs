@@ -49,7 +49,7 @@ impl LiveTerrain {
         let view = doc.layer_mut(&binding.display).expect("validated display");
         view.chunks.clear();
         for (p, v) in changes.tiles {
-            view.set_tile(p.into(), v);
+            view.set_tile(p.into(), v).map_err(|e| e.to_string())?;
         }
         world.tiles.insert(collision_layer, tiles);
         Ok(Self {
@@ -110,7 +110,13 @@ impl LiveTerrain {
             original.push((*p, self.layer.terrain_at(*p)));
         }
         let changes = self.layer.paint(brush)?;
-        self.write(doc, &changes);
+        if let Err(e) = self.write(doc, &changes) {
+            // Refused before writing anything: the live layer goes back as it was.
+            self.layer
+                .paint(original)
+                .expect("captured original terrain");
+            return Err(e);
+        }
         let chunks = changes.dirty_chunks(std::num::NonZeroU16::new(16).unwrap());
         if let Err(e) =
             self.nav_source
@@ -120,7 +126,7 @@ impl LiveTerrain {
                 .layer
                 .paint(original)
                 .expect("captured original terrain");
-            self.write(doc, &restore);
+            self.write(doc, &restore)?;
             return Err(e);
         }
         for (&p, &id) in &changes.terrain {
@@ -133,14 +139,26 @@ impl LiveTerrain {
         }
         Ok(changes)
     }
-    fn write(&self, doc: &mut SceneDocument, changes: &Changes) {
+    /// Writes `changes` into the source and display layers, refused before writing anything
+    /// when a chunk written is not whole ([`crate::TileLayerDoc::check_chunk_at`]).
+    fn write(&self, doc: &mut SceneDocument, changes: &Changes) -> Result<(), String> {
+        let refused = |e: SceneSdkError| e.to_string();
+        let src = doc.layer(&self.source).expect("validated source");
+        for &p in changes.terrain.keys() {
+            src.check_chunk_at(p.into()).map_err(refused)?;
+        }
+        let view = doc.layer(&self.display).expect("validated display");
+        for &p in changes.tiles.keys() {
+            view.check_chunk_at(p.into()).map_err(refused)?;
+        }
         let src = doc.layer_mut(&self.source).expect("validated source");
         for (&p, &id) in &changes.terrain {
-            src.set_tile(p.into(), i32::from(id));
+            src.set_tile(p.into(), i32::from(id)).map_err(refused)?;
         }
         let view = doc.layer_mut(&self.display).expect("validated display");
         for (&p, &id) in &changes.tiles {
-            view.set_tile(p.into(), id);
+            view.set_tile(p.into(), id).map_err(refused)?;
         }
+        Ok(())
     }
 }

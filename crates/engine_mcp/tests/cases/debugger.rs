@@ -19,7 +19,7 @@ fn debugger_scene() -> SceneDocument {
     doc.next_entity_id = 2;
     // Solid wall blocking eastward movement at tile (3, 1) -> x=48..64, y=16..32.
     let col = doc.layer_mut("Collision").expect("collision layer");
-    col.set_tile(glam::IVec2::new(3, 1), 1);
+    col.set_tile(glam::IVec2::new(3, 1), 1).unwrap();
     doc
 }
 

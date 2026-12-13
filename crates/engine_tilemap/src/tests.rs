@@ -755,7 +755,7 @@ fn collision_tiles_match_scene_import_for_offset_int_grid_with_different_cell_si
     let mut legacy = SceneDocument::new_template("legacy", 8);
     let layer = legacy.layer_mut("Collision").unwrap();
     layer.kind = engine_scene::SceneLayerKind::Tiles;
-    layer.set_tile(IVec2::new(-1, 0), 2);
+    layer.set_tile(IVec2::new(-1, 0), 2).unwrap();
     let mut space = CollisionWorld2d::default();
     space
         .tiles

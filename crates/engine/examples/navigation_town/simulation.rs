@@ -45,9 +45,15 @@ impl Layout {
                     b'm' => 3,
                     _ => 2,
                 };
-                doc.layer_mut("Ground").unwrap().set_tile(cell, terrain);
+                doc.layer_mut("Ground")
+                    .unwrap()
+                    .set_tile(cell, terrain)
+                    .expect("a fresh layer's chunks are whole");
                 if matches!(tile, b'#' | b'H') {
-                    doc.layer_mut("Collision").unwrap().set_tile(cell, 1);
+                    doc.layer_mut("Collision")
+                        .unwrap()
+                        .set_tile(cell, 1)
+                        .expect("a fresh layer's chunks are whole");
                 }
             }
         }

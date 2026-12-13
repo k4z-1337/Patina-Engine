@@ -44,7 +44,8 @@ fn the_player_is_stopped_by_props_and_walls_and_characters_patrol() {
     for y in -2..3 {
         doc.layer_mut("Collision")
             .unwrap()
-            .set_tile(glam::IVec2::new(3, y), 8);
+            .set_tile(glam::IVec2::new(3, y), 8)
+            .unwrap();
     }
     let mut registry = ComponentRegistry::with_engine_defaults();
     let mut prefabs = PrefabRegistry::default();
