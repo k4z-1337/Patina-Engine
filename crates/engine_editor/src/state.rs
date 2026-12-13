@@ -5954,11 +5954,13 @@ end
         });
 
         let default_scene = project_dir.join("scenes").join("meadowbrook.scene.json");
+        // The manifest's default scene is picked only by plain names, inside the project and as
+        // a file, as MCP confines one; otherwise the fallback below opens, as for one the project lacks. (The
+        // fallback's own lookup is not confined.)
         let manifest_scene = manifest
             .as_ref()
-            .and_then(|m| m.default_scene.as_ref())
-            .map(|rel| project_dir.join(rel))
-            .filter(|p| p.exists());
+            .and_then(|m| m.default_scene.as_deref())
+            .and_then(|rel| engine_scene::project::default_scene_in(project_dir, rel));
 
         let scene_to_open = if let Some(ms) = manifest_scene {
             ms

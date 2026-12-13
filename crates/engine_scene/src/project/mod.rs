@@ -186,9 +186,7 @@ pub fn manifest_scene(root: &Path) -> io::Result<Option<PathBuf>> {
     let path = PathBuf::from(m.default_scene.ok_or_else(|| {
         io::Error::other("Project manifest has no default_scene. Supply --scene.")
     })?);
-    if path
-        .components()
-        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    if !plain_names(&path)
         || !path
             .to_str()
             .is_some_and(|p| p.ends_with(".scene.json") && !p.contains('\\') && !p.contains(':'))
@@ -196,6 +194,33 @@ pub fn manifest_scene(root: &Path) -> io::Result<Option<PathBuf>> {
         return Err(io::Error::other("Invalid project default_scene path."));
     }
     Ok(Some(path))
+}
+
+/// Whether `path` is only plain names: no root, drive, `.` or `..` (an empty segment, or a `.`
+/// between names, is no name and is skipped).
+fn plain_names(path: &Path) -> bool {
+    path.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Manifest default scene `rel` in the project at `root`, when a host may open it: named by
+/// plain names, as [`manifest_scene`] requires, and a regular file inside the project once links
+/// are followed, with its folder, as MCP's session requires before opening a scene. `None`
+/// otherwise (outside the project, through a link that leads out, a folder, or no such file),
+/// so Studio opens its fallback map, as for a default scene the project lacks. Nothing outside
+/// the project is opened; the suffix, backslash and colon rules of [`manifest_scene`] are not
+/// applied here.
+pub fn default_scene_in(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = Path::new(rel);
+    if !plain_names(rel) {
+        return None;
+    }
+    let path = root.join(rel);
+    let real_root = root.canonicalize().ok()?;
+    let real = path.canonicalize().ok()?;
+    let folder = path.parent()?.canonicalize().ok()?;
+    let inside = real.starts_with(&real_root) && folder.starts_with(&real_root);
+    (inside && real.is_file()).then_some(path)
 }
 
 mod storage;

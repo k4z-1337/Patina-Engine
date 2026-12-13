@@ -18,7 +18,9 @@
 //! clean held copy over its own file once that file has stopped being text, however Save Scene
 //! As spells the project's root. Opening a project lists a script named through a spelling
 //! validation refuses (`..`, absolute, a `.` or empty segment) as Missing, whatever is outside
-//! the project; a real file the project's scan lists keeps its mark.
+//! the project; a real file the project's scan lists keeps its mark. Opening a project picks
+//! its manifest's default scene only by plain names, inside the project and as a file, as MCP
+//! confines one.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -2295,6 +2297,330 @@ fn the_project_open_judges_a_refused_script_path_as_validation_does() {
         studio_listed(&s, colon),
         Some(true),
         "a project opened before: as before"
+    );
+}
+
+/// How MCP, opened on the project with no `--scene`, takes its manifest's default scene: `Ok`
+/// when it opens, or what it says when it does not.
+fn mcp_opens_default_scene(root: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_patina-mcp"))
+        .args(["--stdio", "--project"])
+        .arg(root)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
+/// Opening a project picks a manifest default scene only as MCP confines one: named by plain
+/// names (no root, no `..`, and no leading `.`), and a file inside the project once links are
+/// followed. (MCP's suffix, backslash and colon rules are not applied, as before.) So it never picks one through `..` or an absolute path to a scene outside, a
+/// symlink inside the project to a scene outside, a scene reached through a folder link that
+/// leads outside, a leading `.`, a `..` between names or an absolute path naming one of the
+/// project's own scenes, a folder at the path, or an empty default scene (the project folder).
+/// Each now ends exactly as the same project whose default scene it lacks: Studio opens its
+/// usual fallback map, with the same scene, tabs, Files entries, problems, selection, banner and
+/// log. Studio used to open the scene outside (as its map), open the project's own scene through
+/// a folder outside or under a refused spelling (or, for the absolute path, as the plain path
+/// opens it), or fail to open on a folder or the empty name. Nothing is written inside
+/// or out; Studio and MCP end the same with no file outside. MCP, opened with no `--scene`,
+/// refuses each in its own words, as before; opened on the fallback map, its project files and
+/// problems are those for the default scene the project lacks.
+/// The neighbours keep their results: a default scene in the project opens, and so does one
+/// with an empty segment or a `.` between names (skipped, as MCP reads them, which opens it
+/// too), and so do links inside the project to its own scene or folder, and a default scene
+/// under a project folder spelled through a link or with a trailing slash; one the project
+/// lacks, no default scene, and a backslash spelling (a file name with a backslash on Unix) open
+/// the fallback map. The fallback's own lookup is not confined: a
+/// default naming the fallback map's path, a link there to a scene outside, is refused by the
+/// pick and then opened by the fallback, exactly as with no default scene (MCP refuses it).
+/// Unix only: folder names compared as text, the symlinks.
+#[cfg(unix)]
+#[test]
+fn the_project_open_never_picks_a_default_scene_outside_the_project() {
+    const OTHER_MAP: &str = "scenes/other.scene.json";
+    let set_default = |root: &Path, scene: Option<&str>| {
+        let manifest = match scene {
+            Some(scene) => json!({"name": "Meadowbrook", "default_scene": scene}),
+            None => json!({"name": "Meadowbrook"}),
+        };
+        std::fs::write(root.join("patina.project.json"), manifest.to_string()).unwrap();
+    };
+    // Studio's state after opening, with each run's folders named alike.
+    let opened = |root: &Path, outside: &Path| -> Result<String, String> {
+        let mut s = StudioState::new_with_sample();
+        s.open_project_directory(root).map_err(|e| e.to_string())?;
+        let entries: Vec<(String, bool)> = s
+            .files
+            .entries
+            .values()
+            .map(|e| (e.rel_path.clone(), e.is_missing))
+            .collect();
+        let console: Vec<String> = s.console.iter().map(|e| e.text.clone()).collect();
+        let state = format!(
+            "{:?}",
+            (
+                (s.scene_path.clone(), s.doc.entities.len()),
+                (s.files.open_tabs.clone(), s.files.active_tab, entries),
+                (studio_problems(&s), s.selected_entity),
+                (s.last_error_banner.clone(), console),
+            )
+        );
+        Ok(state
+            .replace(&root.display().to_string(), "<root>")
+            .replace(&outside.display().to_string(), "<outside>")
+            .replace(outside.file_name().unwrap().to_str().unwrap(), "<outside>"))
+    };
+    // What MCP reports on the map Studio falls back to: its project files and problems.
+    let mcp_on_map = |root: &Path| {
+        let mut c = open(root, false);
+        let page = c.call("project_files", json!({}), true);
+        format!("{:?}", (page, mcp_problems(&mut c))).replace(&root.display().to_string(), "<root>")
+    };
+    let setup = |scene: Option<&str>| {
+        let (q, root) = with_prefabs();
+        let outside = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        std::fs::copy(root.join(MAIN), root.join(OTHER_MAP)).unwrap();
+        // The scene outside has an entity of its own, so loading it shows.
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+        v["entities"]["90"] = json!({"id": 90, "components": {}});
+        v["next_entity_id"] = json!(91);
+        let outside_text = serde_json::to_string_pretty(&v).unwrap();
+        std::fs::write(outside.path().join("outside.scene.json"), &outside_text).unwrap();
+        set_default(&root, scene);
+        (q, root, outside)
+    };
+
+    // The result for a default scene the project lacks.
+    let (_q, root, outside) = setup(Some("scenes/nothing.scene.json"));
+    let missing = opened(&root, outside.path()).unwrap();
+    assert!(
+        missing.contains("<root>/scenes/meadowbrook.scene.json"),
+        "{missing}"
+    );
+    let missing_mcp = mcp_opens_default_scene(&root);
+    assert!(
+        missing_mcp.is_err(),
+        "MCP does not fall back: {missing_mcp:?}"
+    );
+
+    const INVALID: &str = "Invalid project default_scene path.";
+    const OUTSIDE_WORDS: &str = "scene resolves outside the project";
+    for (case, mcp_words) in [
+        ("`..`, naming a scene outside the project", INVALID),
+        ("absolute, naming a scene outside the project", INVALID),
+        (
+            "a symlink inside the project to a scene outside",
+            OUTSIDE_WORDS,
+        ),
+        ("through a folder link that leads outside", OUTSIDE_WORDS),
+        ("a leading `.`, naming the project's own scene", INVALID),
+        (
+            "a `..` between names, naming the project's own scene",
+            INVALID,
+        ),
+        ("absolute, naming the project's own scene", INVALID),
+        ("a folder at the path", "Is a directory"),
+        ("an empty default scene", INVALID),
+    ] {
+        let (_q, root, outside) = setup(None);
+        let sibling = outside
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let scene = match case {
+            "`..`, naming a scene outside the project" => {
+                format!("../{sibling}/outside.scene.json")
+            }
+            "absolute, naming a scene outside the project" => {
+                format!("{}/outside.scene.json", outside.path().display())
+            }
+            "a symlink inside the project to a scene outside" => {
+                std::os::unix::fs::symlink(
+                    outside.path().join("outside.scene.json"),
+                    root.join("scenes/linked.scene.json"),
+                )
+                .unwrap();
+                "scenes/linked.scene.json".to_owned()
+            }
+            "through a folder link that leads outside" => {
+                std::os::unix::fs::symlink(outside.path(), root.join("scenes/away")).unwrap();
+                std::os::unix::fs::symlink(
+                    root.join(OTHER_MAP),
+                    outside.path().join("back.scene.json"),
+                )
+                .unwrap();
+                "scenes/away/back.scene.json".to_owned()
+            }
+            "a leading `.`, naming the project's own scene" => format!("./{OTHER_MAP}"),
+            "a `..` between names, naming the project's own scene" => {
+                "scenes/../scenes/other.scene.json".to_owned()
+            }
+            "absolute, naming the project's own scene" => {
+                root.join(OTHER_MAP).display().to_string()
+            }
+            "an empty default scene" => String::new(),
+            _ => {
+                std::fs::create_dir_all(root.join("scenes/folder.scene.json")).unwrap();
+                "scenes/folder.scene.json".to_owned()
+            }
+        };
+        set_default(&root, Some(&scene));
+        let before = (files(&root), files(outside.path()));
+        let end = opened(&root, outside.path());
+        let after = (files(&root), files(outside.path()));
+        assert!(after == before, "{case}: nothing written, inside or out");
+        let mcp = mcp_opens_default_scene(&root).unwrap_err();
+        assert!(
+            mcp.contains(mcp_words),
+            "{case}: MCP refuses it, as before: {mcp}"
+        );
+        let on_map = mcp_on_map(&root);
+        // The same, with nothing outside the project.
+        std::fs::remove_dir_all(outside.path()).unwrap();
+        std::fs::create_dir(outside.path()).unwrap();
+        assert_eq!(
+            opened(&root, outside.path()),
+            end,
+            "{case}: with no file outside"
+        );
+        assert_eq!(
+            mcp_on_map(&root),
+            on_map,
+            "{case}: MCP with no file outside"
+        );
+        // The same project, its default scene one it lacks.
+        set_default(&root, Some("scenes/nothing.scene.json"));
+        let lacks = opened(&root, outside.path()).unwrap();
+        assert!(
+            lacks.contains("<root>/scenes/meadowbrook.scene.json"),
+            "{lacks}"
+        );
+        assert_eq!(
+            end.as_ref(),
+            Ok(&lacks),
+            "{case}: as a default scene the project lacks"
+        );
+        assert_eq!(
+            mcp_on_map(&root),
+            on_map,
+            "{case}: MCP's files and problems"
+        );
+    }
+
+    // The neighbours keep their results.
+    for (case, scene, opens) in [
+        ("a default scene in the project", Some(OTHER_MAP), OTHER_MAP),
+        (
+            "an empty segment",
+            Some("scenes//other.scene.json"),
+            "scenes//other.scene.json",
+        ),
+        (
+            "a `.` between names",
+            Some("scenes/./other.scene.json"),
+            "scenes/./other.scene.json",
+        ),
+        ("no default scene", None, MAIN),
+        (
+            "a backslash spelling",
+            Some("scenes\\other.scene.json"),
+            MAIN,
+        ),
+    ] {
+        let (_q, root, outside) = setup(scene);
+        let end = opened(&root, outside.path()).unwrap();
+        assert!(end.contains(&format!("<root>/{opens}")), "{case}: {end}");
+        if opens != MAIN {
+            assert_eq!(
+                mcp_opens_default_scene(&root),
+                Ok(()),
+                "{case}: MCP opens it"
+            );
+        } else {
+            assert_eq!(end, missing, "{case}: the fallback map");
+        }
+    }
+
+    // Links inside the project, and the project's folder spelled another way, still open it.
+    for case in [
+        "a file link inside to the project's scene",
+        "a folder link inside to the project's folder",
+        "the project's folder through a link",
+        "the project's folder with a trailing slash",
+    ] {
+        let (_q, root, outside) = setup(None);
+        let mut project = root.clone();
+        let scene = match case {
+            "a file link inside to the project's scene" => {
+                std::os::unix::fs::symlink(
+                    root.join(OTHER_MAP),
+                    root.join("scenes/alias.scene.json"),
+                )
+                .unwrap();
+                "scenes/alias.scene.json"
+            }
+            "a folder link inside to the project's folder" => {
+                std::os::unix::fs::symlink(root.join("scenes"), root.join("scenes/inner")).unwrap();
+                "scenes/inner/other.scene.json"
+            }
+            "the project's folder through a link" => {
+                project = outside.path().join("project-link");
+                std::os::unix::fs::symlink(&root, &project).unwrap();
+                OTHER_MAP
+            }
+            _ => {
+                project = std::path::PathBuf::from(format!("{}/", root.display()));
+                OTHER_MAP
+            }
+        };
+        set_default(&root, Some(scene));
+        let mut s = StudioState::new_with_sample();
+        s.open_project_directory(&project).unwrap();
+        assert_eq!(s.scene_path, project.join(scene), "{case}");
+        assert_eq!(
+            s.files.open_tabs,
+            vec![engine_editor::OpenTabKind::MapScene {
+                rel_path: scene.to_owned()
+            }],
+            "{case}"
+        );
+        assert_eq!(
+            mcp_opens_default_scene(&project),
+            Ok(()),
+            "{case}: MCP opens it"
+        );
+    }
+
+    // The fallback's own lookup is not confined: the fallback map's path as the default, a link
+    // to a scene outside, is refused by the pick and opened by the fallback, as with no default.
+    let ends = [Some(MAIN), None].map(|scene| {
+        let (_q, root, outside) = setup(scene);
+        std::fs::remove_file(root.join(MAIN)).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("outside.scene.json"), root.join(MAIN))
+            .unwrap();
+        let end = opened(&root, outside.path()).unwrap();
+        assert!(
+            end.contains("<root>/scenes/meadowbrook.scene.json\", 13)"),
+            "{end}"
+        );
+        if scene.is_some() {
+            let mcp = mcp_opens_default_scene(&root).unwrap_err();
+            assert!(mcp.contains(OUTSIDE_WORDS), "MCP refuses it: {mcp}");
+        }
+        end
+    });
+    assert_eq!(
+        ends[0], ends[1],
+        "the fallback's link: as with no default scene"
     );
 }
 
