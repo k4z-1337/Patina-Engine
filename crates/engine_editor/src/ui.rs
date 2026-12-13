@@ -6431,4 +6431,432 @@ mod place_browser_tests {
         assert!(!pane(&window_labels(&mut fresh)), "a fresh open draws none");
         assert!(!pane(&window_labels(&mut studio)), "as a fresh open");
     }
+
+    /// Drives the Files panel headless, frame by frame, with pointer and key events and a clock,
+    /// and reads what it shows by accessible names. Only the Files panel is drawn (not Studio's
+    /// global shortcuts), and F2's row selection and tree focus are set as a click would set
+    /// them; menus, boxes, typing and Ctrl+Z go through egui's own input.
+    struct FilesPanel {
+        ctx: egui::Context,
+        ui_state: StudioUiInteraction,
+        time: f64,
+        nodes: Vec<(String, Option<String>, bool, egui::Rect)>,
+    }
+
+    impl FilesPanel {
+        /// A fresh window: no egui memory, as a fresh session's.
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            Self {
+                ctx,
+                ui_state: StudioUiInteraction::new(),
+                time: 0.0,
+                nodes: Vec::new(),
+            }
+        }
+
+        /// Draws one frame 0.1 s after the last with these events.
+        fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420.0, 900.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            let ui_state = &self.ui_state;
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::files_ui::draw_files_panel_contents(ui, &ctx, studio, ui_state);
+            });
+            out.textures_delta.clear();
+            self.nodes = out
+                .platform_output
+                .accesskit_update
+                .map(|update| {
+                    update
+                        .nodes
+                        .iter()
+                        .filter_map(|(_, node)| {
+                            // AccessKit's bounds are egui's own f32 rectangles widened to
+                            // f64, so narrowing them back is exact.
+                            let b = node.bounds()?;
+                            Some((
+                                node.label().unwrap_or_default().to_owned(),
+                                node.value().map(str::to_owned),
+                                node.role() == egui::accesskit::Role::TextInput,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                                ),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+
+        /// Lets `frames` frames (0.1 s each) pass with no input.
+        fn wait(&mut self, studio: &mut StudioState, frames: u32) {
+            for _ in 0..frames {
+                self.frame(studio, Vec::new());
+            }
+        }
+
+        fn rect_where(
+            &self,
+            what: &str,
+            pick: impl Fn(&str, Option<&str>, bool) -> bool,
+        ) -> egui::Rect {
+            self.nodes
+                .iter()
+                .find(|(label, value, text_input, _)| pick(label, value.as_deref(), *text_input))
+                .map(|n| n.3)
+                .unwrap_or_else(|| panic!("no {what} drawn: {:?}", self.nodes))
+        }
+
+        fn click_at(
+            &mut self,
+            studio: &mut StudioState,
+            pos: egui::Pos2,
+            button: egui::PointerButton,
+        ) {
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(studio, vec![egui::Event::PointerMoved(pos), press(true)]);
+            self.frame(studio, vec![press(false)]);
+            self.frame(studio, Vec::new());
+        }
+
+        /// Clicks the control labelled `label`.
+        fn click(&mut self, studio: &mut StudioState, label: &str) {
+            let at = self.rect_where(label, |l, _, _| l == label).center();
+            self.click_at(studio, at, egui::PointerButton::Primary);
+        }
+
+        /// Opens the Rename card of `rel` as F2 on its selected row does.
+        fn f2_on(&mut self, studio: &mut StudioState, rel: &str) {
+            studio.files.selected_row_key = Some(format!("file:{rel}"));
+            studio.files.request_tree_focus = true;
+            self.frame(studio, Vec::new());
+            self.key(studio, egui::Key::F2, egui::Modifiers::NONE);
+        }
+
+        /// Opens the Move card of `name`'s row from its right-click menu.
+        fn move_from_menu(&mut self, studio: &mut StudioState, name: &str) {
+            let row = self
+                .rect_where(name, |l, _, _| l.starts_with(&format!("{name} (")))
+                .center();
+            self.click_at(studio, row, egui::PointerButton::Secondary);
+            self.click(studio, "Move to folder…");
+        }
+
+        /// Clicks into the card's text box (its text input, not the text run inside), which
+        /// shows `text`.
+        fn focus_box(&mut self, studio: &mut StudioState, text: &str) {
+            let at = self
+                .rect_where("text box", |_, v, text_input| text_input && v == Some(text))
+                .center();
+            self.click_at(studio, at, egui::PointerButton::Primary);
+        }
+
+        fn key(&mut self, studio: &mut StudioState, key: egui::Key, modifiers: egui::Modifiers) {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            self.frame(studio, vec![event(true)]);
+            self.frame(studio, vec![event(false)]);
+        }
+
+        fn type_text(&mut self, studio: &mut StudioState, text: &str) {
+            self.frame(studio, vec![egui::Event::Text(text.to_owned())]);
+        }
+    }
+
+    /// The text the open Rename or Move card holds.
+    fn card_text(studio: &StudioState) -> Option<String> {
+        match &studio.files.pending_file_dialog {
+            Some(engine_scene::project_files::PendingFileDialog::Rename { new_name, .. }) => {
+                Some(new_name.clone())
+            }
+            Some(engine_scene::project_files::PendingFileDialog::Move { target_dir, .. }) => {
+                Some(target_dir.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// A Meadowbrook copy with a second script, `behaviors/a_only.pscript`.
+    fn two_scripts() -> tempfile::TempDir {
+        let project = meadowbrook();
+        std::fs::copy(
+            project.path().join("behaviors/guide.pscript"),
+            project.path().join("behaviors/a_only.pscript"),
+        )
+        .unwrap();
+        project
+    }
+
+    const GUIDE: &str = "behaviors/guide.pscript";
+    const A_ONLY: &str = "behaviors/a_only.pscript";
+
+    /// Opens a card on `rel` the way `opener` names: F2 on its selected row, or its row's
+    /// right-click menu.
+    fn open_card(panel: &mut FilesPanel, studio: &mut StudioState, opener: &str, rel: &str) {
+        let name = rel.rsplit('/').next().unwrap();
+        match opener {
+            "Rename (F2)" => panel.f2_on(studio, rel),
+            "Rename (menu)" => {
+                let row = panel
+                    .rect_where(name, |l, _, _| l.starts_with(&format!("{name} (")))
+                    .center();
+                panel.click_at(studio, row, egui::PointerButton::Secondary);
+                panel.click(studio, "Rename…  (F2)");
+            }
+            _ => panel.move_from_menu(studio, name),
+        }
+        assert!(card_text(studio).is_some(), "{opener} on {rel}: a card");
+    }
+
+    /// Opens a card on `rel`, clicks into its box and presses Ctrl+Z: the card's text after.
+    fn undone_in_new_card(
+        panel: &mut FilesPanel,
+        studio: &mut StudioState,
+        opener: &str,
+        rel: &str,
+    ) -> Option<String> {
+        open_card(panel, studio, opener, rel);
+        let text = card_text(studio).unwrap();
+        panel.focus_box(studio, &text);
+        panel.key(studio, egui::Key::Z, egui::Modifiers::COMMAND);
+        card_text(studio)
+    }
+
+    /// Types `typed` into the open card's box and lets it settle (egui saves an undo point once
+    /// a change has stood for a second).
+    fn type_and_settle(panel: &mut FilesPanel, studio: &mut StudioState, typed: &str) {
+        let before = card_text(studio).unwrap();
+        panel.focus_box(studio, &before);
+        panel.type_text(studio, typed);
+        panel.wait(studio, 15);
+        assert_eq!(card_text(studio), Some(format!("{before}{typed}")), "typed");
+    }
+
+    /// A Rename or Move card opened after another one undoes as a fresh session's card does:
+    /// Ctrl+Z in it brings back nothing typed in an earlier card. Each card kind's box used to
+    /// keep one egui state, undo history included, so after text was typed into one card,
+    /// Ctrl+Z in a later card of that kind put the earlier text back in its box
+    /// (one confirm away from acting on it): for the same or another file of the project after
+    /// Cancel, and
+    /// after another project or a scene of another project opened while the card still showed.
+    /// Now each card's box starts without that history, whichever way the card is opened (F2,
+    /// or the row's menu).
+    #[test]
+    fn a_later_rename_or_move_card_undoes_as_a_fresh_card_does() {
+        for opener in ["Rename (F2)", "Rename (menu)", "Move (menu)"] {
+            for between in [
+                "the same file again",
+                "another file of the project",
+                "another project opened",
+                "a scene of another project opened",
+            ] {
+                let case = format!("{opener}, then {between}");
+                let a = two_scripts();
+                let b = two_scripts();
+                let (root, later) = match between {
+                    "the same file again" => (a.path(), GUIDE),
+                    "another file of the project" => (a.path(), A_ONLY),
+                    "another project opened" => (b.path(), A_ONLY),
+                    _ => (b.path(), GUIDE),
+                };
+                let open_later = |s: &mut StudioState| {
+                    if between.starts_with("a scene") {
+                        s.open_scene_from(&root.join("scenes/meadowbrook.scene.json"))
+                            .unwrap();
+                    } else {
+                        s.open_project_directory(root).unwrap();
+                    }
+                };
+                // A fresh session's card.
+                let mut fresh = StudioState::new_with_sample();
+                open_later(&mut fresh);
+                let mut panel = FilesPanel::new();
+                panel.frame(&mut fresh, Vec::new());
+                let fresh_card = undone_in_new_card(&mut panel, &mut fresh, opener, later);
+                let expected = if opener.starts_with("Move") {
+                    "behaviors"
+                } else {
+                    later.rsplit('/').next().unwrap()
+                };
+                assert_eq!(fresh_card.as_deref(), Some(expected), "{case}: fresh");
+
+                let mut studio = StudioState::new_with_sample();
+                studio.open_project_directory(a.path()).unwrap();
+                let mut panel = FilesPanel::new();
+                panel.frame(&mut studio, Vec::new());
+                open_card(&mut panel, &mut studio, opener, GUIDE);
+                type_and_settle(&mut panel, &mut studio, "_typed");
+                let within =
+                    between == "the same file again" || between == "another file of the project";
+                if within {
+                    panel.click(&mut studio, "Cancel");
+                } else {
+                    // The open drops the card still showing (item 134's reset, or Files
+                    // starting afresh for a scene of another project).
+                    open_later(&mut studio);
+                }
+                assert_eq!(card_text(&studio), None, "{case}: closed");
+                panel.frame(&mut studio, Vec::new());
+                assert_eq!(
+                    undone_in_new_card(&mut panel, &mut studio, opener, later),
+                    fresh_card,
+                    "{case}: as a fresh card"
+                );
+            }
+        }
+    }
+
+    /// A card keeps its own undo and redo, the Rename and Move boxes keep separate histories,
+    /// and Cancel, a confirm, an open refused for unsaved edits, an open that fails to load a
+    /// map and reopening the current project keep their results.
+    #[test]
+    fn a_rename_or_move_card_keeps_its_own_undo_and_its_results() {
+        let a = two_scripts();
+        let b = two_scripts();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(a.path()).unwrap();
+        let mut panel = FilesPanel::new();
+        panel.frame(&mut studio, Vec::new());
+        let bytes = |root: &std::path::Path| {
+            let mut out = Vec::new();
+            for dir in ["behaviors", "scenes"] {
+                for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                    let path = e.unwrap().path();
+                    out.push((path.clone(), std::fs::read(path).unwrap()));
+                }
+            }
+            out.sort();
+            out
+        };
+        let start = bytes(a.path());
+
+        // Ctrl+Z in a Move card after text was typed in a Rename card brings back nothing, as
+        // before (the boxes have their own ids; with each card's box cleared on opening, a shared
+        // id would now behave the same).
+        open_card(&mut panel, &mut studio, "Rename (F2)", GUIDE);
+        type_and_settle(&mut panel, &mut studio, "_typed");
+        panel.click(&mut studio, "Cancel");
+        open_card(&mut panel, &mut studio, "Move (menu)", A_ONLY);
+        panel.focus_box(&mut studio, "behaviors");
+        panel.key(&mut studio, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(
+            card_text(&studio).as_deref(),
+            Some("behaviors"),
+            "separate histories"
+        );
+        panel.click(&mut studio, "Cancel");
+
+        // Each part below starts in a fresh window, so earlier parts' typing cannot reach it.
+        // Undo and redo within one card, of either kind.
+        let mut panel = FilesPanel::new();
+        panel.frame(&mut studio, Vec::new());
+        for (opener, initial) in [
+            ("Rename (F2)", "a_only.pscript"),
+            ("Move (menu)", "behaviors"),
+        ] {
+            open_card(&mut panel, &mut studio, opener, A_ONLY);
+            type_and_settle(&mut panel, &mut studio, "_y");
+            panel.key(&mut studio, egui::Key::Z, egui::Modifiers::COMMAND);
+            assert_eq!(
+                card_text(&studio).as_deref(),
+                Some(initial),
+                "{opener}: undo"
+            );
+            panel.key(
+                &mut studio,
+                egui::Key::Z,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            );
+            assert_eq!(
+                card_text(&studio),
+                Some(format!("{initial}_y")),
+                "{opener}: redo"
+            );
+            panel.click(&mut studio, "Cancel");
+        }
+        assert_eq!(bytes(a.path()), start, "Cancel changes nothing");
+
+        // A card open across a refused open, a failed open and reopening the current project
+        // keeps its text and its own history.
+        let mut panel = FilesPanel::new();
+        panel.frame(&mut studio, Vec::new());
+        open_card(&mut panel, &mut studio, "Rename (F2)", GUIDE);
+        type_and_settle(&mut panel, &mut studio, "_k");
+        studio
+            .set_entity_property(
+                engine_scene::SceneEntityId(2),
+                "engine.name",
+                "value",
+                serde_json::json!("Edited"),
+                None,
+            )
+            .unwrap();
+        let refused = studio
+            .open_project_directory(b.path())
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("Save or discard"), "refused: {refused}");
+        studio.undo().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let failed = studio
+            .open_project_directory(empty.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !failed.contains("Save or discard"),
+            "a load failure: {failed}"
+        );
+        studio.open_project_directory(a.path()).unwrap();
+        panel.frame(&mut studio, Vec::new());
+        assert_eq!(
+            card_text(&studio).as_deref(),
+            Some("guide.pscript_k"),
+            "the card kept"
+        );
+        panel.focus_box(&mut studio, "guide.pscript_k");
+        panel.key(&mut studio, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(
+            card_text(&studio).as_deref(),
+            Some("guide.pscript"),
+            "its own history kept"
+        );
+        panel.click(&mut studio, "Cancel");
+
+        // A confirm renames the file, as before.
+        let mut panel = FilesPanel::new();
+        panel.frame(&mut studio, Vec::new());
+        open_card(&mut panel, &mut studio, "Rename (F2)", A_ONLY);
+        panel.focus_box(&mut studio, "a_only.pscript");
+        panel.key(&mut studio, egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&mut studio, "renamed.pscript");
+        panel.click(&mut studio, "Rename");
+        assert_eq!(card_text(&studio), None, "confirmed");
+        assert!(
+            a.path().join("behaviors/renamed.pscript").is_file(),
+            "renamed"
+        );
+        assert!(!a.path().join(A_ONLY).exists(), "renamed");
+    }
 }

@@ -189,6 +189,32 @@ fn rail_button(
     resp.on_hover_text(a11y_label).clicked()
 }
 
+/// The Rename card's name box.
+fn rename_input_id() -> Id {
+    Id::unique("patina_files_rename_input")
+}
+
+/// The Move card's folder box.
+fn move_input_id() -> Id {
+    Id::unique("patina_files_move_input")
+}
+
+/// Opens a Rename or Move card. Its box starts as a fresh session's first card's does: egui
+/// keeps one box state per id, undo history included, so without this Ctrl+Z in it could bring
+/// back text typed in an earlier card, for the same or another file or in a project opened
+/// before. (Trash cards have no box and are opened directly.)
+fn open_file_dialog(ctx: &egui::Context, studio: &mut StudioState, dialog: PendingFileDialog) {
+    let input = match dialog {
+        PendingFileDialog::Rename { .. } => Some(rename_input_id()),
+        PendingFileDialog::Move { .. } => Some(move_input_id()),
+        PendingFileDialog::ConfirmTrash { .. } => None,
+    };
+    if let Some(id) = input {
+        ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+    }
+    studio.files.pending_file_dialog = Some(dialog);
+}
+
 /// Renders the `Files` project tree panel (`Filter`, summary badges, keyboard tree navigation, context menus).
 pub fn draw_files_panel_contents(
     ui: &mut Ui,
@@ -416,10 +442,14 @@ pub fn draw_files_panel_contents(
             && r.folder_expanded.is_none()
             && r.kind != ProjectItemKind::InstalledLibrary
         {
-            studio.files.pending_file_dialog = Some(PendingFileDialog::Rename {
-                old_rel: r.target_path.clone(),
-                new_name: r.label.clone(),
-            });
+            open_file_dialog(
+                ctx,
+                studio,
+                PendingFileDialog::Rename {
+                    old_rel: r.target_path.clone(),
+                    new_name: r.label.clone(),
+                },
+            );
         } else if ctx.input(|i| i.key_pressed(Key::Delete))
             && let Some(sel_k) = studio.files.selected_row_key.clone()
             && let Some(r) = visible_rows.iter().find(|r| r.key == sel_k)
@@ -457,7 +487,7 @@ pub fn draw_files_panel_contents(
                     }
                     let te = ui.add(
                         TextEdit::singleline(&mut new_name)
-                            .id(Id::unique("patina_files_rename_input"))
+                            .id(rename_input_id())
                             .desired_width(f32::INFINITY),
                     );
                     if te.changed() {
@@ -484,7 +514,7 @@ pub fn draw_files_panel_contents(
                     ui.label(semibold("Move to folder", 12.0).color(p.text_primary));
                     let te = ui.add(
                         TextEdit::singleline(&mut target_dir)
-                            .id(Id::unique("patina_files_move_input"))
+                            .id(move_input_id())
                             .hint_text("e.g. behaviors/north")
                             .desired_width(f32::INFINITY),
                     );
@@ -830,10 +860,14 @@ fn draw_tree_row(
             ui.separator();
             if row.kind != ProjectItemKind::InstalledLibrary {
                 if ui.button("Rename…  (F2)").clicked() {
-                    studio.files.pending_file_dialog = Some(PendingFileDialog::Rename {
-                        old_rel: row.target_path.clone(),
-                        new_name: row.label.clone(),
-                    });
+                    open_file_dialog(
+                        ctx,
+                        studio,
+                        PendingFileDialog::Rename {
+                            old_rel: row.target_path.clone(),
+                            new_name: row.label.clone(),
+                        },
+                    );
                     ui.close();
                 }
                 if ui.button("Move to folder…").clicked() {
@@ -842,10 +876,14 @@ fn draw_tree_row(
                         .rsplit_once('/')
                         .map_or("behaviors", |(d, _)| d)
                         .to_owned();
-                    studio.files.pending_file_dialog = Some(PendingFileDialog::Move {
-                        old_rel: row.target_path.clone(),
-                        target_dir: cur_dir,
-                    });
+                    open_file_dialog(
+                        ctx,
+                        studio,
+                        PendingFileDialog::Move {
+                            old_rel: row.target_path.clone(),
+                            target_dir: cur_dir,
+                        },
+                    );
                     ui.close();
                 }
                 if ui
