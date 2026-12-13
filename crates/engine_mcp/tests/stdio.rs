@@ -424,6 +424,8 @@ mod unreadable_files;
 #[path = "cases/validate_apply.rs"]
 mod validate_apply;
 
+#[path = "cases/linked_map_recovery.rs"]
+mod linked_map_recovery;
 #[path = "cases/save_unknown_keys.rs"]
 mod save_unknown_keys;
 #[path = "cases/scene_recover.rs"]

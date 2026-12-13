@@ -132,6 +132,9 @@ struct Recover {
     expected_revision: String,
     dry_run: bool,
 }
+/// What MCP says of a launched scene changed on disk since the session opened or saved it: its
+/// contents, or a link in its path now leading elsewhere.
+const CHANGED_ON_DISK: &str = "The launched scene on disk changed since opening or saving";
 /// Refuses a map whose tile chunks are not `TILE_CHUNK_SIDE` squared: the session never holds
 /// one, whether opened or recovered.
 fn check_tile_chunks(doc: &SceneDocument) -> Result<(), String> {
@@ -173,7 +176,9 @@ pub struct Session {
     relative: PathBuf,
     path: PathBuf,
     /// The map's path as opened, `root` joined with `relative`, not resolved: where Studio keeps
-    /// the open map's recovery copy, beside a link to the map when the map is one.
+    /// the open map's recovery copy, beside a link to the map when the map is one. Its folder is
+    /// checked to be in the project when the session opens. The recovery offer, `scene_recover`
+    /// and `scene_save`'s clearing all use it.
     opened: PathBuf,
     baseline: String,
     writer: Option<File>,
@@ -212,7 +217,14 @@ impl Session {
         }
         let root = root.canonicalize()?;
         let path = root.join(relative).canonicalize()?;
-        if !path.starts_with(&root) {
+        // The map's recovery copy sits beside the map as opened, so that folder must be in the
+        // project too, not only the map a link leads to.
+        let folder = root
+            .join(relative)
+            .parent()
+            .map(Path::canonicalize)
+            .transpose()?;
+        if !path.starts_with(&root) || !folder.is_some_and(|f| f.starts_with(&root)) {
             return Err("scene resolves outside the project".into());
         }
         let writer = if permissions.write {
@@ -282,13 +294,17 @@ impl Session {
     /// none, else its project path, whether it is offered and, when it is not, the refusal
     /// recovering it gives. That is Studio's judgement (the read and parse of
     /// [`engine_scene::document::load_map_recovery`]) plus the tile-chunk check MCP opens and
-    /// recovers maps with, so the offer and the recovery agree. Read only: nothing is
-    /// recovered, written or removed.
+    /// recovers maps with, so the offer and the recovery agree. The copy is the one beside the
+    /// map as opened, as Studio's is: a link's own copy, never its target's. Read only: nothing
+    /// is recovered, written or removed.
     fn recovery(&self) -> Value {
         let copy = engine_scene::document::autosave_path_for(&self.relative)
             .to_string_lossy()
             .replace('\\', "/");
-        let judged = engine_scene::document::load_map_recovery(&self.path)
+        if !self.opened_unchanged() {
+            return json!({"copy": copy, "offered": false, "reason": CHANGED_ON_DISK});
+        }
+        let judged = engine_scene::document::load_map_recovery(&self.opened)
             .map_err(|err| err.to_string())
             .and_then(|doc| doc.as_ref().map(check_tile_chunks).transpose());
         match judged {
@@ -320,6 +336,20 @@ impl Session {
         } else {
             Err(conflict(expected, actual))
         }
+    }
+    /// Whether the map as opened is still this session's map in this project: `opened` still
+    /// leads to the map the session opened (`path`), and its folder, where the recovery copy
+    /// sits, is still in the project. Links in the scene's path are followed again on every
+    /// use, so a link changed since opening is caught here, before anything is read beside the
+    /// map, recovered or removed. A change between this check and the read or removal it guards
+    /// is not caught.
+    fn opened_unchanged(&self) -> bool {
+        self.opened.canonicalize().is_ok_and(|p| p == self.path)
+            && self
+                .opened
+                .parent()
+                .and_then(|f| f.canonicalize().ok())
+                .is_some_and(|f| f.starts_with(&self.root))
     }
     fn record(&mut self, tool: &str, label: &str) {
         if self.audit.len() == AUDIT_LIMIT {
@@ -922,8 +952,9 @@ impl Session {
     }
     /// Studio's Recover Crash Autosave: the open map's recovery copy, read again now with the
     /// read Studio's recovery uses (`engine_scene::document::recover_map`), installed as one
-    /// undoable entry (`RecoverMapCommand`). A refusal is recovering's own words and changes
-    /// nothing; the copy and the map file are never written.
+    /// undoable entry (`RecoverMapCommand`). The copy is the one beside the map as opened, as in
+    /// `session_info`. A refusal is recovering's own words and changes nothing; the copy and the
+    /// map file are never written.
     fn recover(&mut self, args: Value) -> ToolResult {
         let a: Recover = arguments(args)?;
         if !a.dry_run {
@@ -943,8 +974,11 @@ impl Session {
             v["copy"] = json!(copy);
             v
         };
-        let recovered =
-            engine_scene::document::recover_map(&self.path).map_err(|e| refused(e.to_string()))?;
+        if !self.opened_unchanged() {
+            return Err(refused(CHANGED_ON_DISK.to_owned()));
+        }
+        let recovered = engine_scene::document::recover_map(&self.opened)
+            .map_err(|e| refused(e.to_string()))?;
         check_tile_chunks(&recovered).map_err(refused)?;
         if a.dry_run {
             return Ok(
@@ -979,11 +1013,12 @@ impl Session {
             .canonicalize()
             .map_err(disk_error)?
             != self.path
+            || !self.opened_unchanged()
             || read_scene(&self.path).map_err(disk_error)? != self.baseline
         {
             return Err(failure(
                 "external_change",
-                "The launched scene on disk changed since opening or saving",
+                CHANGED_ON_DISK,
                 "scene",
                 "Reopen the externally edited scene before reapplying your edits.",
             ));
