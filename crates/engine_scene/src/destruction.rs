@@ -403,6 +403,22 @@ impl SideViewStanding {
     }
 }
 
+/// Destructible `id` names neither a recipe nor a cooked structure file, so there is nothing to
+/// stand: an error wherever it is judged (the inspector and the `destruction` tool, Play,
+/// `debug_session`, validation and export), as every host refuses to stand it.
+fn not_cooked(id: u64) -> Finding {
+    Finding {
+        severity: Severity::Error,
+        code: "destruction.not_cooked",
+        entity: id.to_string(),
+        path: component_path(id, "recipe"),
+        expected: "a recipe, or a cooked *.structure.json".into(),
+        got: "none".into(),
+        hint: "Set a recipe (brick_wall or grid), or point structure at a cooked *.structure.json."
+            .into(),
+    }
+}
+
 /// The report, plus the structure when it loaded and passed its data checks. With `place`,
 /// where the side view stands it is judged too.
 fn check_full(
@@ -486,14 +502,7 @@ fn check_full(
             }
         }
         (None, true) => {
-            report.findings.push(finding(
-                Severity::Warning,
-                "destruction.not_cooked",
-                component_path(id, "recipe"),
-                "a recipe, or a cooked *.structure.json",
-                "none".into(),
-                "Set a recipe (brick_wall or grid), or point structure at a cooked *.structure.json.",
-            ));
+            report.findings.push(not_cooked(id));
             return (report, None);
         }
         (None, false) => match load(files, rel) {
@@ -572,8 +581,22 @@ fn check_full(
             hint: i.hint,
         });
     }
-    let Ok(structure) = Structure::new(&def) else {
-        return (report, None);
+    // `new` refuses only what `check` found, which returned above; should it refuse anyway,
+    // that is an error too, so a report with no structure always says why.
+    let structure = match Structure::new(&def) {
+        Ok(structure) => structure,
+        Err(issues) => {
+            report.findings.extend(issues.into_iter().map(|i| Finding {
+                severity: Severity::Error,
+                code: i.code,
+                entity: entity.clone(),
+                path: format!("{source}#{}", i.path),
+                expected: i.expected,
+                got: i.got,
+                hint: i.hint,
+            }));
+            return (report, None);
+        }
     };
     report.analysis = Some(summarize(
         &def,
@@ -685,15 +708,9 @@ pub fn cooked_from(
             id: StructureId(id),
             ..def
         }),
-        _ if errors.is_empty() => Err(vec![Finding {
-            severity: Severity::Error,
-            code: "destruction.not_cooked",
-            entity: id.to_string(),
-            path: component_path(id, "recipe"),
-            expected: "a recipe, or a cooked *.structure.json".into(),
-            got: "none".into(),
-            hint: "Set a recipe (brick_wall or grid), or point structure at a cooked *.structure.json.".into(),
-        }]),
+        // A check with no structure always reports an error (`check_full`); this keeps the
+        // refusal non-empty all the same.
+        _ if errors.is_empty() => Err(vec![not_cooked(id)]),
         _ => Err(errors),
     }
 }

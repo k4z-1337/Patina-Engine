@@ -274,8 +274,8 @@ fn destructible_component_and_checks_discover_edit_validate_undo_over_stdio_and_
     let uncooked = c.call("destruction", json!({"operation":"validate",}), true);
     assert_eq!(codes(&uncooked["findings"]), ["destruction.not_cooked"]);
     assert_eq!(
-        (&uncooked["ok"], &uncooked["warnings"]),
-        (&json!(true), &json!(1))
+        (&uncooked["ok"], &uncooked["errors"], &uncooked["warnings"]),
+        (&json!(false), &json!(1), &json!(0))
     );
     c.call(
         "transaction_apply",

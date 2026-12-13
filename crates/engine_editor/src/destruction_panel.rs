@@ -400,6 +400,46 @@ mod tests {
         assert!(panel.report().unwrap().is_err());
     }
 
+    /// Studio's inspector judges an uncooked destructible as Play and export do: an error, drawn
+    /// in the error colour (it was a warning, hub #2740). Giving it a recipe clears it.
+    #[test]
+    fn the_inspector_calls_an_uncooked_destructible_an_error() {
+        let mut studio = StudioState::new_with_sample();
+        studio.doc = SceneDocument::new_template("House", 16);
+        let id = studio.doc.allocate_entity_id();
+        studio.doc.entities.insert(
+            id,
+            EntityRecord {
+                extra: Default::default(),
+                id,
+                prefab: None,
+                components: Default::default(),
+            },
+        );
+        studio
+            .set_entity_property(id, COMPONENT, "structure", json!(""), None)
+            .unwrap();
+        let mut panel = Panel::default();
+        panel.refresh(&studio, id);
+        let Some(Ok(report)) = panel.report() else {
+            panic!("{:?}", panel.report());
+        };
+        let judged: Vec<_> = report
+            .findings
+            .iter()
+            .map(|f| (f.code, f.severity))
+            .collect();
+        assert_eq!(judged, [("destruction.not_cooked", Severity::Error)]);
+        studio
+            .set_entity_property(id, COMPONENT, "recipe", recipe("brick_wall"), None)
+            .unwrap();
+        panel.refresh(&studio, id);
+        let Some(Ok(report)) = panel.report() else {
+            panic!("{:?}", panel.report());
+        };
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
     /// The check is kept by revision, so it must not read as current for a map recovered at the
     /// revision it was made at. Recovery advances the revision (hub #2730); it used to reset it to
     /// 0, the revision of a map just opened, and the panel kept the old map's check.

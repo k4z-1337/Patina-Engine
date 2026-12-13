@@ -78,8 +78,8 @@ fn str(v: &Value) -> &str {
     v.as_str().unwrap()
 }
 
-/// The destruction tool's first error finding for entity `id` (its warning for an uncooked
-/// destructible, which export refuses), without the fields a problem carries elsewhere.
+/// The destruction tool's first error finding for entity `id` (an uncooked destructible's
+/// included, which export refuses too), without the fields a problem carries elsewhere.
 fn tool_finding(c: &mut super::Client, id: u64) -> Value {
     let v = c.call(
         "destruction",
@@ -636,7 +636,7 @@ fn an_uncooked_destructible_is_reported_alike() {
             finding["path"],
             "scene/entities/4/components/engine.destructible/recipe"
         );
-        // The destruction tool calls it a warning and `ok`; export refuses it.
+        // The destruction tool calls it an error, not `ok`, as export refuses it (hub #2740).
         let tool = c.call(
             "destruction",
             json!({"operation":"validate","entity":"4"}),
@@ -644,7 +644,7 @@ fn an_uncooked_destructible_is_reported_alike() {
         );
         assert_eq!(
             (&tool["ok"], &tool["findings"][0]["severity"]),
-            (&json!(true), &json!("warning"))
+            (&json!(false), &json!("error"))
         );
         let want = [uncooked(4, &finding)];
         assert_eq!(mcp_problems(&mut c), want, "{value}");
@@ -708,6 +708,15 @@ fn giving_an_uncooked_destructible_a_source_clears_both_hosts() {
             true,
         );
     };
+    let tool_ok = |c: &mut super::Client| {
+        c.call(
+            "destruction",
+            json!({"operation":"validate","entity":"4"}),
+            true,
+        )["ok"]
+            .clone()
+    };
+    assert_eq!(tool_ok(&mut c), false);
     // A recipe clears it; Undo brings it back.
     set(&mut c, "0", "recipe", recipe([2, 1, 1]));
     s.set_entity_property(
@@ -720,11 +729,13 @@ fn giving_an_uncooked_destructible_a_source_clears_both_hosts() {
     .unwrap();
     assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
     assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    assert_eq!(tool_ok(&mut c), true);
     c.call("undo", json!({"expected_revision":"1"}), true);
     s.undo().unwrap();
     let back = [uncooked(4, &tool_finding(&mut c, 4))];
     assert_eq!(mcp_problems(&mut c), back);
     assert_eq!(studio_problems(&s), back);
+    assert_eq!(tool_ok(&mut c), false);
     // So does a structure file that stands.
     set(&mut c, "2", "structure", json!(WALL));
     s.set_entity_property(
@@ -737,6 +748,7 @@ fn giving_an_uncooked_destructible_a_source_clears_both_hosts() {
     .unwrap();
     assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
     assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    assert_eq!(tool_ok(&mut c), true);
 }
 
 #[test]
@@ -2073,4 +2085,116 @@ fn correcting_the_recipe_clears_both_hosts() {
     assert_eq!(studio_problems(&s), [recipe_problem(4, &overloaded(4))]);
     c.call("undo", json!({"expected_revision":"1"}), true);
     assert_eq!(mcp_problems(&mut c), [recipe_problem(4, &overloaded(4))]);
+}
+
+/// What each surface says of destructible `id`: the `destruction` tool's validate (ok, errors,
+/// warnings, each finding's code and severity), report (ok) and preview (findings, and whether
+/// the hit did anything), then validation's problems (code, severity) and whether export
+/// refuses.
+fn surfaces(c: &mut super::Client, id: &str) -> Value {
+    let hit = json!({"piece":1,"kind":"melee","amount":10.0,"position":[0.0,0.0,0.0],"direction":[1.0,0.0,0.0]});
+    let judged = |fs: &Value| -> Vec<String> {
+        fs.as_array()
+            .unwrap()
+            .iter()
+            .map(|f| format!("{} {}", str(&f["code"]), str(&f["severity"])))
+            .collect()
+    };
+    let v = c.call(
+        "destruction",
+        json!({"operation":"validate","entity":id}),
+        true,
+    );
+    let r = c.call(
+        "destruction",
+        json!({"operation":"report","entity":id}),
+        true,
+    );
+    let p = c.call(
+        "destruction",
+        json!({"operation":"preview","entity":id,"hits":[hit]}),
+        true,
+    );
+    let problems: Vec<String> = mcp_problems(c)
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["code"].as_str().unwrap_or("own"),
+                str(&p["severity"])
+            )
+        })
+        .collect();
+    json!({
+        "validate": [v["ok"], v["errors"], v["warnings"], judged(&v["findings"])],
+        "report": r["ok"],
+        "preview": [judged(&p["findings"]), !p["events"].as_array().unwrap().is_empty()],
+        "problems": problems,
+        "export refuses": export_error(c).is_some(),
+    })
+}
+
+/// The `destruction` tool judges an uncooked destructible as Play, `debug_session`, validation
+/// and export do: an error, so not `ok` (it was a warning and `ok`, hub #2740). Its neighbours
+/// keep what they had: a recipe alone and a structure alone are clean everywhere; both sources,
+/// and settings that do not read, are one error each. Without a transform, validation and
+/// export lead with that (item 80) while the tool, which does not judge placement, still says
+/// uncooked, now as an error.
+#[test]
+fn the_destruction_tool_judges_an_uncooked_destructible_as_validation_and_export_do() {
+    let clean = json!({"validate": [true, 0, 0, []], "report": true, "preview": [[], true],
+        "problems": [], "export refuses": false});
+    let refused = |code: &str, problem: &str| {
+        json!({"validate": [false, 1, 0, [format!("{code} error")]], "report": false,
+            "preview": [[format!("{code} error")], false],
+            "problems": [format!("{problem} error")], "export refuses": true})
+    };
+    let cases = [
+        (
+            "uncooked",
+            Some(cooked("")),
+            refused("destruction.not_cooked", STRUCTURE_UNUSABLE),
+        ),
+        (
+            "recipe alone",
+            Some(both("", Some(recipe([2, 1, 1])))),
+            clean.clone(),
+        ),
+        ("structure alone", Some(cooked(WALL)), clean),
+        (
+            "both sources",
+            Some(both(WALL, Some(recipe([2, 1, 1])))),
+            refused("destruction.source_conflict", STRUCTURE_UNUSABLE),
+        ),
+        (
+            "settings that do not read",
+            Some(json!({"structure": "", "wat": 1})),
+            refused("destruction.component_invalid", "own"),
+        ),
+        (
+            "uncooked, no transform",
+            None,
+            refused(
+                "destruction.not_cooked",
+                engine_scene::preview::DESTRUCTIBLE_NO_TRANSFORM,
+            ),
+        ),
+    ];
+    for (what, value, want) in cases {
+        let (_p, root) = match value {
+            Some(value) => {
+                let (p, r) = fixture(Some(HOUSE));
+                set_destructible(&r, "4", value);
+                (p, r)
+            }
+            None => lone(Some(HOUSE), json!({DESTRUCTIBLE: cooked("")})),
+        };
+        let id = if what.contains("no transform") {
+            "20"
+        } else {
+            "4"
+        };
+        let mut c = open(&root, true);
+        assert_eq!(surfaces(&mut c, id), want, "{what}");
+    }
 }
