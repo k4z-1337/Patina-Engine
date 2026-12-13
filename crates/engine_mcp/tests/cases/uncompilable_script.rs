@@ -4,8 +4,9 @@
 //! project's file, as export does. Validation reports; it refuses and writes nothing. Studio's
 //! Play refuses a script file it could not load (one that is not UTF-8 text) in validation's
 //! and export's words, never as missing, and its Files panel lists such a file as present, as
-//! MCP's `project_files` does. Opening such a file, from the Files panel or the Inspector, or
-//! adding a starter template over it, refuses in validation's words and makes up no draft.
+//! MCP's `project_files` does. Opening such a file, from the Files panel or the Inspector,
+//! adding a starter template over it, or switching to a Script tab for it that Studio holds no
+//! copy of, refuses in validation's words and makes up no draft.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -631,6 +632,292 @@ fn the_inspector_keeps_its_results_for_other_scripts() {
     s.open_script_for_entity(SceneEntityId(2), GUIDE);
     assert_eq!(s.last_error_banner, None, "held copy opens");
     assert_eq!(s.scripts.documents[GUIDE].source, held);
+}
+
+/// The index of Studio's Script tab for `path`, if one is open.
+fn script_tab(s: &StudioState, path: &str) -> Option<usize> {
+    s.files.open_tabs.iter().position(|tab| {
+        matches!(tab, engine_scene::project_files::OpenTabKind::Script { rel_path } if rel_path == path)
+    })
+}
+
+/// Studio over the fixture at `root` with a Script tab for `guide.pscript` that it holds no copy
+/// of: the script had no file, so opening it from the Inspector made a new draft; `file` is then
+/// put there (`None` leaves it missing) and a whole-project discard (reopening the map and
+/// choosing Discard) drops the never-saved draft but keeps its tab. Also writes `other.pscript`,
+/// a valid script listed in Files. With `unreadable` the file is made unreadable before the
+/// discard; `None` when this user can read it anyway. Returns Studio and the tab's index.
+fn tab_without_a_copy(
+    root: &Path,
+    file: Option<&[u8]>,
+    unreadable: bool,
+) -> Option<(StudioState, usize)> {
+    let good = std::fs::read(root.join(GUIDE)).unwrap();
+    std::fs::write(root.join(OTHER), &good).unwrap();
+    std::fs::remove_file(root.join(GUIDE)).unwrap();
+    let mut s = studio(root);
+    s.open_script_for_entity(SceneEntityId(2), GUIDE);
+    assert!(s.scripts.documents[GUIDE].is_dirty(), "a new draft");
+    if let Some(file) = file {
+        std::fs::write(root.join(GUIDE), file).unwrap();
+    }
+    if unreadable && !make_unreadable(&root.join(GUIDE)) {
+        return None;
+    }
+    s.request_open_scene(root.join(MAIN).display().to_string())
+        .unwrap();
+    s.confirm_discard_and_continue().unwrap();
+    assert!(
+        !s.scripts.documents.contains_key(GUIDE),
+        "the draft is dropped"
+    );
+    let tab = script_tab(&s, GUIDE).expect("its tab stays");
+    Some((s, tab))
+}
+
+/// Switching to a Script tab whose script Studio holds no copy of, and whose file it could not
+/// load, is refused as opening the file is: validation's reason as the banner, no draft, the
+/// tab left open and Studio where it was (tab, surface, script and selection). It used to make up
+/// a template draft there, which Play ran and Save wrote over the file. Closing the active tab
+/// after it (which makes it next) shows the first map tab instead, or, with none open, the map
+/// surface with no script. Validation and Play are unchanged, nothing is written, and fixing the
+/// file and reopening the project opens the real script. MCP has no tab verb; it reports the
+/// file as present with the same problem.
+#[test]
+fn a_script_tab_studio_could_not_load_is_refused_when_switched_to() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        let (_p, root) = with_prefabs();
+        let good = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+        let Some((mut s, tab)) = tab_without_a_copy(&root, Some(&bytes), unreadable) else {
+            eprintln!("skipped {case}: this user can read a file with no permissions");
+            continue;
+        };
+        let before = files_metadata(&root);
+        let bytes_before = (!unreadable).then(|| files(&root));
+
+        let mut c = open(&root, true);
+        let mcp = mcp_problems(&mut c);
+        assert_eq!(mcp_listed(&mut c, GUIDE), Some(false), "{case}");
+        let reason = mcp[0]["diagnostic"]["title"].as_str().unwrap().to_owned();
+        // From another script's tab: Studio stays there.
+        s.open_project_file(OTHER);
+        let other = script_tab(&s, OTHER).unwrap();
+        assert_eq!((s.files.active_tab, other), (tab + 1, tab + 1), "{case}");
+        s.selected_entity = Some(SceneEntityId(2));
+        s.last_error_banner = None;
+        let shown = |s: &StudioState| {
+            (
+                s.files.active_tab,
+                s.scripts.surface,
+                s.scripts.active_script.clone(),
+                s.selected_entity,
+            )
+        };
+        let before_switch = shown(&s);
+        s.activate_open_tab(tab);
+        assert_eq!(
+            s.last_error_banner.as_deref(),
+            Some(reason.as_str()),
+            "{case}"
+        );
+        assert!(
+            s.console
+                .iter()
+                .any(|e| format!("{:?}", e.level) == "Error" && e.text == reason),
+            "{case}: logged"
+        );
+        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert_eq!(script_tab(&s, GUIDE), Some(tab), "{case}: the tab stays");
+        assert_eq!(
+            shown(&s),
+            before_switch,
+            "{case}: Studio stays where it was"
+        );
+        let play = s.start_play().unwrap_err().to_string();
+        assert!(play.ends_with(&reason), "{case}: {play}");
+        assert_eq!(studio_problems(&s), mcp, "{case}");
+
+        // Closing the active tab after it makes it next: the first map tab is shown instead.
+        s.last_error_banner = None;
+        s.request_close_tab(other);
+        assert_eq!(script_tab(&s, OTHER), None, "{case}: closed");
+        assert_eq!(
+            s.last_error_banner.as_deref(),
+            Some(reason.as_str()),
+            "{case}"
+        );
+        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert!(
+            matches!(
+                s.files.open_tabs[s.files.active_tab],
+                engine_scene::project_files::OpenTabKind::MapScene { .. }
+            ),
+            "{case}: the map tab is shown"
+        );
+        assert_eq!(
+            s.scripts.surface,
+            engine_editor::WorkspaceSurface::Map,
+            "{case}"
+        );
+        assert_eq!(
+            s.selected_entity,
+            Some(SceneEntityId(2)),
+            "{case}: selection kept"
+        );
+
+        // With no map tab open, the map surface is shown with no script, never the closed one.
+        s.open_project_file(OTHER);
+        s.request_close_tab(0);
+        assert_eq!(s.files.open_tabs.len(), 2, "{case}: the map tab is closed");
+        let other = script_tab(&s, OTHER).unwrap();
+        s.request_close_tab(other);
+        assert_eq!(script_tab(&s, GUIDE), Some(0), "{case}");
+        assert_eq!(s.files.open_tabs.len(), 1, "{case}");
+        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert_eq!(
+            (s.scripts.surface, s.scripts.active_script.as_deref()),
+            (engine_editor::WorkspaceSurface::Map, None),
+            "{case}"
+        );
+
+        assert_eq!(files_metadata(&root), before, "{case}: nothing written");
+        if let Some(bytes) = &bytes_before {
+            assert_eq!(&files(&root), bytes, "{case}: nothing written");
+        }
+        // Saving afterwards (the refused tab, now the active one, then everything) has no draft
+        // to write over the file.
+        let guide = |root: &Path| {
+            files_metadata(root)
+                .into_iter()
+                .find(|f| f.0.ends_with(GUIDE))
+        };
+        let guide_before = guide(&root);
+        s.execute_command_action(engine_editor::CommandAction::SaveScene);
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(guide(&root), guide_before, "{case}: Save");
+        if let Some(bytes) = &bytes_before {
+            assert_eq!(
+                files(&root)[&root.join(GUIDE)],
+                bytes[&root.join(GUIDE)],
+                "{case}"
+            );
+        }
+
+        drop((s, c));
+        if unreadable {
+            restore_permissions(&root.join(GUIDE));
+        }
+        std::fs::write(root.join(GUIDE), &good).unwrap();
+        let mut s = studio(&root);
+        s.last_error_banner = None;
+        s.open_script_for_entity(SceneEntityId(2), GUIDE);
+        assert_eq!(s.last_error_banner, None, "{case}: fixed");
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (good.as_str(), false)
+        );
+        assert!(script_tab_open(&s, GUIDE), "{case}: fixed");
+    }
+}
+
+/// When the first map tab cannot be opened (its file is gone and Studio no longer holds it),
+/// closing the tab next to a refused Script tab shows the current map's tab instead, never
+/// leaving the closed tab's script on screen.
+#[test]
+fn a_refused_script_tab_falls_back_to_a_map_that_opens() {
+    const SECOND: &str = "scenes/second.scene.json";
+    let (_p, root) = with_prefabs();
+    std::fs::copy(root.join(MAIN), root.join(SECOND)).unwrap();
+    std::fs::write(root.join(OTHER), std::fs::read(root.join(GUIDE)).unwrap()).unwrap();
+    std::fs::remove_file(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    // An unsaved edit on the first map, so the discard below stops holding it.
+    s.detach_behavior_from_entity(SceneEntityId(1)).ok();
+    s.attach_existing_behavior(SceneEntityId(1), OTHER).unwrap();
+    s.open_project_file(SECOND);
+    s.open_script_for_entity(SceneEntityId(2), GUIDE);
+    std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+    s.request_open_scene(root.join(SECOND).display().to_string())
+        .unwrap();
+    s.confirm_discard_and_continue().unwrap();
+    std::fs::remove_file(root.join(MAIN)).unwrap();
+    let tab = script_tab(&s, GUIDE).unwrap();
+    assert!(!s.scripts.documents.contains_key(GUIDE));
+
+    s.open_project_file(OTHER);
+    let other = script_tab(&s, OTHER).unwrap();
+    assert_eq!((s.files.active_tab, other), (tab + 1, tab + 1));
+    s.request_close_tab(other);
+    let second = s.files.open_tabs.iter().position(|tab| {
+        matches!(tab, engine_scene::project_files::OpenTabKind::MapScene { rel_path } if rel_path == SECOND)
+    });
+    assert_eq!(
+        Some(s.files.active_tab),
+        second,
+        "the current map's tab is shown"
+    );
+    assert_eq!(s.scripts.surface, engine_editor::WorkspaceSurface::Map);
+    assert!(!s.scripts.documents.contains_key(GUIDE), "no draft");
+}
+
+/// Switching to a Script tab keeps its results for other scripts: with no file it makes a new
+/// draft, as before; a valid or uncompilable script Studio holds shows that copy, clean; and a
+/// copy Studio holds over a file that is no longer text, or is gone, shows the held copy.
+#[test]
+fn a_script_tab_keeps_its_results_for_other_scripts() {
+    let (_p, root) = with_prefabs();
+    let (mut s, tab) = tab_without_a_copy(&root, None, false).unwrap();
+    s.last_error_banner = None;
+    s.activate_open_tab(tab);
+    assert_eq!(s.last_error_banner, None);
+    assert!(s.scripts.documents[GUIDE].is_dirty(), "a new draft");
+    assert_eq!(s.files.active_tab, tab);
+
+    for text in [None, Some(BROKEN)] {
+        let (_q, root) = with_prefabs();
+        if let Some(text) = text {
+            std::fs::write(root.join(GUIDE), text).unwrap();
+        }
+        let file = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+        let mut s = studio(&root);
+        s.open_script_for_entity(SceneEntityId(2), GUIDE);
+        let tab = script_tab(&s, GUIDE).unwrap();
+        s.activate_open_tab(0);
+        s.activate_open_tab(tab);
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (file.as_str(), false)
+        );
+        assert_eq!(s.files.active_tab, tab);
+    }
+
+    for gone in [false, true] {
+        let (_q, root) = with_prefabs();
+        let mut s = studio(&root);
+        s.open_script_for_entity(SceneEntityId(2), GUIDE);
+        let tab = script_tab(&s, GUIDE).unwrap();
+        let held = s.scripts.documents[GUIDE].source.clone();
+        if gone {
+            std::fs::remove_file(root.join(GUIDE)).unwrap();
+        } else {
+            std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+        }
+        s.activate_open_tab(0);
+        s.last_error_banner = None;
+        s.activate_open_tab(tab);
+        assert_eq!(s.last_error_banner, None, "held copy shown");
+        assert_eq!(s.scripts.documents[GUIDE].source, held);
+        assert_eq!(s.files.active_tab, tab);
+    }
 }
 
 /// The first entity in the map at `root` with a transform and no script.

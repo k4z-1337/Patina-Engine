@@ -1345,8 +1345,8 @@ impl StudioState {
     /// give validation's reason ([`engine_sprite::project_checks::project_script`]), and no draft
     /// is made up in its place, so Play never runs one and Save never writes one over the file.
     /// A copy Studio holds, and a script with no file (which opening creates), are not refused.
-    /// The Files panel, the Inspector's Edit script and its starter templates all go through
-    /// this. Returns the reason when refused.
+    /// The Files panel, the Inspector's Edit script and its starter templates, and switching to
+    /// a Script tab all go through this. Returns the reason when refused.
     #[cfg(not(target_family = "wasm"))]
     fn refuse_unloadable_script(&mut self, rel: &str) -> Result<(), String> {
         if self.scripts.documents.contains_key(rel) {
@@ -5437,6 +5437,16 @@ end
                 self.scripts.surface = WorkspaceSurface::Map;
             }
             OpenTabKind::Script { rel_path } => {
+                // A tab whose script Studio no longer holds (a never-saved draft dropped by a
+                // whole-project discard) and whose file it cannot load is refused, as opening
+                // it is: the tab stays open and Studio stays where it was.
+                #[cfg(not(target_family = "wasm"))]
+                if self.refuse_unloadable_script(&rel_path).is_err() {
+                    if self.files.active_tab == tab_index {
+                        self.show_instead_of_refused_tab(tab_index);
+                    }
+                    return;
+                }
                 if self.files.split_script_beside_map {
                     self.scripts.open_script(&rel_path, self.selected_entity);
                     self.scripts.surface = WorkspaceSurface::Map;
@@ -5449,6 +5459,40 @@ end
             }
         }
         self.files.active_tab = tab_index;
+    }
+
+    /// Shows another document when a caller made refused Script tab `refused` active (closing the
+    /// active tab beside it makes it next). It tries the current map's tab, then the other map
+    /// tabs, then the other tabs that open without a refusal (not a Script tab Studio holds no
+    /// copy of), moving on when one fails to open; with none, the map surface with no script, so
+    /// no closed tab's script is left on screen under the refused tab.
+    #[cfg(not(target_family = "wasm"))]
+    fn show_instead_of_refused_tab(&mut self, refused: usize) {
+        let candidates: Vec<usize> = {
+            let tabs = &self.files.open_tabs;
+            let current = self.current_map_path();
+            let map = |index: usize| match &tabs[index] {
+                OpenTabKind::MapScene { rel_path } => Some(*rel_path == current),
+                _ => None,
+            };
+            let held = |index: usize| match &tabs[index] {
+                OpenTabKind::Script { rel_path } => self.scripts.documents.contains_key(rel_path),
+                _ => true,
+            };
+            let others = (0..tabs.len()).filter(|&index| index != refused);
+            let current_map = others.clone().filter(|&index| map(index) == Some(true));
+            let other_maps = others.clone().filter(|&index| map(index) == Some(false));
+            let rest = others.filter(|&index| map(index).is_none() && held(index));
+            current_map.chain(other_maps).chain(rest).collect()
+        };
+        for index in candidates {
+            self.activate_open_tab(index);
+            if self.files.active_tab != refused {
+                return;
+            }
+        }
+        self.scripts.active_script = None;
+        self.scripts.surface = WorkspaceSurface::Map;
     }
 
     /// Requests closing `open_tabs[tab_index]`. Prompts `Save / Discard / Cancel` if the document is dirty!
