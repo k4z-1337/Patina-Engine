@@ -6053,7 +6053,13 @@ end
 
         self.install_loaded_scene(&scene_to_open, loaded);
 
-        // Surface any `patina.behavior` assets referenced by `self.doc` that are missing on disk!
+        // List as Missing every `patina.behavior` asset the map names that the project lacks, as
+        // validation judges it ([`engine_sprite::project_checks::script_present`]): a path
+        // validation refuses is never present, whatever is outside the project, and nothing
+        // outside it is looked up. A script Studio holds is present, and a file the project's
+        // scan listed stays as listed (a real script whose own name validation refuses, such as
+        // one with a colon, as MCP's `project_files` lists it). An empty asset names no file, so
+        // it has no entry.
         for rec in self.doc.entities.values() {
             if let Ok(res) = rec.resolve_components(&self.registry, &self.prefabs)
                 && let Some(asset_rel) = res
@@ -6062,7 +6068,17 @@ end
                     .and_then(Value::as_str)
             {
                 let norm = asset_rel.replace('\\', "/");
-                if !project_dir.join(&norm).exists() {
+                let held = self.scripts.documents.contains_key(&norm);
+                // Listed by this project's scan: an entry left from a project opened before does
+                // not count. Only a key some entry has is looked up, and those are plain paths.
+                let listed = self.files.entries.get(&norm).is_some_and(|e| !e.is_missing)
+                    && std::fs::symlink_metadata(project_dir.join(&norm))
+                        .is_ok_and(|meta| meta.is_file());
+                if !norm.is_empty()
+                    && !held
+                    && !listed
+                    && !engine_sprite::project_checks::script_present(Some(project_dir), &norm)
+                {
                     self.files.register_script_entry(&norm, true);
                 }
             }

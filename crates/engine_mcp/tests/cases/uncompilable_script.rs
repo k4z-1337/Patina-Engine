@@ -16,7 +16,9 @@
 //! (backslashes, absolute, outside the project, ...) in validation's words, never as missing.
 //! "Open beside Map" on a script with no file leaves the split as it was. Saving never writes a
 //! clean held copy over its own file once that file has stopped being text, however Save Scene
-//! As spells the project's root.
+//! As spells the project's root. Opening a project lists a script named through a spelling
+//! validation refuses (`..`, absolute, a `.` or empty segment) as Missing, whatever is outside
+//! the project; a real file the project's scan lists keeps its mark.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -2068,6 +2070,232 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
             assert!(!s.scripts.documents[GUIDE].is_dirty(), "{label}");
         }
     }
+}
+
+/// Opening a project judges a script whose path validation refuses (through `..`, absolute,
+/// with a `.` or empty segment, spelled with backslashes) as validation and item 112's Files
+/// marker do: it is never present, so Files lists it Missing, as for such a path with no file.
+/// The project open used to look the path up unconfined, so a file outside the project, or the
+/// project's own script under a refused spelling, left it unlisted. Now Studio ends the same
+/// with or without a file outside the project: the same Files entries, problems, tabs, active
+/// script, selection, banner and log. Its problems equal MCP's `scene_validate` (validation's
+/// words); MCP's `project_files` does not list it (item 112's difference, unchanged); Play
+/// refuses in validation's words; nothing outside the project is loaded, and nothing is
+/// written inside or out.
+/// The neighbours keep their marks: a script with no file, a symlink inside the project to a
+/// script outside it, and a folder at a script's path are Missing; a backslash spelling of the
+/// project's own script is present; a real script whose own name validation refuses (a colon)
+/// is present in both hosts, as the project's scan lists it, while such a path the project lacks
+/// stays Missing even when a project opened before listed a file there; an empty asset is
+/// listed by neither host. Unix only: the folder names compared, a colon in a file name, and the
+/// symlink.
+#[cfg(unix)]
+#[test]
+fn the_project_open_judges_a_refused_script_path_as_validation_does() {
+    const OUTSIDE: &str =
+        "object Outside\n  on interact(player)\n    say \"outside\" to player\n  end\nend\n";
+    let set_asset = |root: &Path, asset: &str| {
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+        v["entities"]["2"]["components"]["patina.behavior"]["asset"] = json!(asset);
+        std::fs::write(root.join(MAIN), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    };
+    let state = |s: &StudioState| {
+        let entries: Vec<(String, bool)> = s
+            .files
+            .entries
+            .values()
+            .map(|e| (e.rel_path.clone(), e.is_missing))
+            .collect();
+        let console: Vec<String> = s.console.iter().map(|e| e.text.clone()).collect();
+        let tabs = (s.files.open_tabs.clone(), s.files.active_tab);
+        let held: Vec<String> = s.scripts.documents.keys().cloned().collect();
+        (
+            entries,
+            studio_problems(s),
+            tabs,
+            (s.scripts.active_script.clone(), s.selected_entity),
+            (s.last_error_banner.clone(), console, held),
+        )
+    };
+    for case in [
+        "`..`, naming a script outside the project",
+        "absolute, naming a script outside the project",
+        "`..` spelled with backslashes",
+        "a `.` segment, naming the project's own script",
+        "an empty segment, naming the project's own script",
+    ] {
+        let mut ends = Vec::new();
+        for outside_file in [true, false] {
+            let (_q, root) = with_prefabs();
+            let outside = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+            let sibling = outside.path().file_name().unwrap().to_str().unwrap();
+            let asset = match case {
+                "`..`, naming a script outside the project" => {
+                    format!("../{sibling}/outside.pscript")
+                }
+                "absolute, naming a script outside the project" => {
+                    format!("{}/outside.pscript", outside.path().display())
+                }
+                "`..` spelled with backslashes" => format!("..\\{sibling}\\outside.pscript"),
+                "a `.` segment, naming the project's own script" => format!("./{GUIDE}"),
+                _ => GUIDE.replace('/', "//"),
+            };
+            let own = !asset.contains("outside");
+            if own && !outside_file {
+                continue;
+            }
+            if outside_file {
+                std::fs::write(outside.path().join("outside.pscript"), OUTSIDE).unwrap();
+            }
+            set_asset(&root, &asset);
+            let key = asset.replace('\\', "/");
+            let label = if own {
+                case.to_owned()
+            } else {
+                format!("{case} (file outside: {outside_file})")
+            };
+            let before = (files(&root), files(outside.path()));
+            let mut s = studio(&root);
+            assert_eq!(
+                studio_listed(&s, &key),
+                Some(true),
+                "{label}: Missing in Files"
+            );
+            let mut c = open(&root, true);
+            let mcp = mcp_problems(&mut c);
+            assert_eq!(studio_problems(&s), mcp, "{label}");
+            let refused: Vec<&Value> = mcp.iter().filter(|p| p["entity"] == "2").collect();
+            assert_eq!(refused.len(), 1, "{label}: {mcp:?}");
+            let reason = refused[0]["message"].as_str().unwrap().to_owned();
+            assert!(
+                reason.starts_with("Invalid value for `patina.behavior.asset`: "),
+                "{reason}"
+            );
+            assert_eq!(
+                mcp_listed(&mut c, &key),
+                None,
+                "{label}: MCP does not list it"
+            );
+            drop(c);
+            assert!(
+                s.scripts
+                    .documents
+                    .values()
+                    .all(|d| !d.source.contains("Outside")),
+                "{label}: nothing loaded from outside"
+            );
+            // Each run has its own folders; compare with them named alike.
+            let end = format!("{:?}", state(&s))
+                .replace(&root.display().to_string(), "<root>")
+                .replace(&outside.path().display().to_string(), "<outside>")
+                .replace(sibling, "<outside>");
+            ends.push(end);
+            assert_eq!(s.last_error_banner, None, "{label}");
+            let play = s.start_play().unwrap_err().to_string();
+            assert_eq!(play, reason, "{label}: Play in validation's words");
+            assert!(s.pie.is_none(), "{label}");
+            let after = (files(&root), files(outside.path()));
+            assert!(after == before, "{label}: nothing written, inside or out");
+        }
+        if let [with, without] = ends.as_slice() {
+            assert_eq!(
+                with, without,
+                "{case}: Studio ends the same with or without the outside file"
+            );
+        }
+    }
+
+    // The neighbours keep their marks.
+    for case in [
+        "no file",
+        "a symlink to a script outside",
+        "a folder",
+        "backslashes",
+        "a colon in the file's name",
+        "empty",
+    ] {
+        let (_q, root) = with_prefabs();
+        let outside = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        std::fs::write(outside.path().join("outside.pscript"), OUTSIDE).unwrap();
+        let (asset, key, mark) = match case {
+            "no file" => (
+                "behaviors/missing.pscript".to_owned(),
+                "behaviors/missing.pscript",
+                Some(true),
+            ),
+            "a symlink to a script outside" => {
+                std::os::unix::fs::symlink(
+                    outside.path().join("outside.pscript"),
+                    root.join("behaviors/linked.pscript"),
+                )
+                .unwrap();
+                (
+                    "behaviors/linked.pscript".to_owned(),
+                    "behaviors/linked.pscript",
+                    Some(true),
+                )
+            }
+            "a folder" => {
+                std::fs::create_dir_all(root.join("behaviors/folder.pscript")).unwrap();
+                (
+                    "behaviors/folder.pscript".to_owned(),
+                    "behaviors/folder.pscript",
+                    Some(true),
+                )
+            }
+            "backslashes" => (GUIDE.replace('/', "\\"), GUIDE, Some(false)),
+            "a colon in the file's name" => {
+                std::fs::write(root.join("behaviors/gu:ide.pscript"), "object Guide\nend\n")
+                    .unwrap();
+                (
+                    "behaviors/gu:ide.pscript".to_owned(),
+                    "behaviors/gu:ide.pscript",
+                    Some(false),
+                )
+            }
+            _ => (String::new(), "", None),
+        };
+        set_asset(&root, &asset);
+        let s = studio(&root);
+        assert_eq!(studio_listed(&s, key), mark, "{case}: as before");
+        assert!(
+            s.scripts
+                .documents
+                .values()
+                .all(|d| !d.source.contains("Outside")),
+            "{case}: nothing loaded from outside"
+        );
+        let mut c = open(&root, true);
+        assert_eq!(studio_problems(&s), mcp_problems(&mut c), "{case}");
+        if case == "a colon in the file's name" {
+            assert_eq!(
+                mcp_listed(&mut c, key),
+                Some(false),
+                "{case}: as MCP lists it"
+            );
+        }
+    }
+
+    // A project opened before listed a colon-named file this project lacks: still Missing.
+    let colon = "sprites/x:y.png";
+    let (_a, before) = with_prefabs();
+    std::fs::create_dir_all(before.join("sprites")).unwrap();
+    std::fs::write(before.join(colon), b"not looked at").unwrap();
+    let mut s = studio(&before);
+    assert_eq!(
+        studio_listed(&s, colon),
+        Some(false),
+        "the first project lists its file"
+    );
+    let (_b, root) = with_prefabs();
+    set_asset(&root, colon);
+    s.open_project_directory(&root).unwrap();
+    assert_eq!(
+        studio_listed(&s, colon),
+        Some(true),
+        "a project opened before: as before"
+    );
 }
 
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
