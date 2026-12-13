@@ -3316,7 +3316,8 @@ impl StudioState {
             return Err(err);
         }
         let old_path = self.current_map_path();
-        // The project the held scripts belong to, as Save on a script's tab finds it.
+        // The project the held scripts belong to, as Save on a script's tab finds it; the map's
+        // scripts are its own when they go to the same folder, however the path spells it.
         let held_root = self
             .files
             .project_root
@@ -3339,7 +3340,7 @@ impl StudioState {
         if let Err(script_err) = self.scripts.save_all_drafts_under(
             &project_root,
             &referenced_scripts,
-            project_root == held_root,
+            same_folder(&project_root, &held_root),
         ) {
             self.last_error_banner = Some(script_err.clone());
             self.log(LogLevel::Error, script_err.clone());
@@ -6276,6 +6277,49 @@ pub fn extract_xy(resolved: &BTreeMap<String, Value>) -> Vec2 {
             )
         })
         .unwrap_or(Vec2::ZERO)
+}
+
+/// Whether folders `a` and `b` are the same folder, however each is spelled (relative, through
+/// `..` or through a symlink): compared as resolved when both resolve, and as written when
+/// either does not (it does not exist, or cannot be read). An empty path is the working folder.
+/// Two mounts of one folder (a bind mount) resolve apart, so they count as different.
+#[cfg(not(target_family = "wasm"))]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let resolve = |p: &Path| {
+        let p = if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        };
+        p.canonicalize()
+    };
+    match (resolve(a), resolve(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod same_folder_tests {
+    use super::same_folder;
+    use std::path::Path;
+
+    #[test]
+    fn a_folder_is_itself_however_it_is_spelled() {
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            same_folder(Path::new(""), &cwd),
+            "the empty path is the working folder"
+        );
+        assert!(same_folder(Path::new("."), Path::new("")));
+        assert!(same_folder(&cwd.join("src/.."), &cwd));
+        assert!(!same_folder(&cwd.join("src"), &cwd));
+        // A folder that does not resolve is compared as written.
+        let gone = cwd.join("no-such-folder");
+        assert!(same_folder(&gone, &gone));
+        assert!(!same_folder(&gone.join("../no-such-folder"), &gone));
+        assert!(!same_folder(&gone, &cwd));
+    }
 }
 
 fn json_to_script_value(val: &Value) -> Option<ScriptValue> {

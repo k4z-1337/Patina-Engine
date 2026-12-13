@@ -15,7 +15,8 @@
 //! a backslash-separated asset as that script. Play refuses every asset validation refuses
 //! (backslashes, absolute, outside the project, ...) in validation's words, never as missing.
 //! "Open beside Map" on a script with no file leaves the split as it was. Saving never writes a
-//! clean held copy over its own file once that file has stopped being text.
+//! clean held copy over its own file once that file has stopped being text, however Save Scene
+//! As spells the project's root.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1871,6 +1872,201 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
             "{label}: as before"
         );
         assert!(!s.scripts.documents[GUIDE].is_dirty(), "{label}");
+    }
+}
+
+/// The project's root spelled other ways that a typed Save Scene As path can reach: relative to
+/// the working directory, through a `..` component, through a symlinked folder. Unix only: a
+/// Windows root carries a drive prefix a relative path may not reach.
+#[cfg(unix)]
+fn root_spellings(root: &Path, holder: &Path) -> Vec<(&'static str, std::path::PathBuf)> {
+    let name = root.file_name().unwrap();
+    let mut out = Vec::new();
+    let cwd = std::env::current_dir().unwrap();
+    let up = cwd
+        .components()
+        .skip(1)
+        .fold(std::path::PathBuf::new(), |p, _| p.join(".."));
+    out.push(("relative", up.join(root.strip_prefix("/").unwrap())));
+    let sibling = holder.join("sibling");
+    std::fs::create_dir_all(&sibling).unwrap();
+    // `holder` is in the root's parent folder, so `holder/sibling/../..` is that folder.
+    let through_dots = sibling.join("..").join("..").join(name);
+    out.push(("through `..`", through_dots));
+    let link = holder.join("linked");
+    std::os::unix::fs::symlink(root, &link).unwrap();
+    out.push(("through a symlinked folder", link));
+    assert!(out.iter().all(|(_, spelled)| !spelled.starts_with(root)));
+    out
+}
+
+/// Save Scene As to a map under the project's root keeps a clean held script's own file once it
+/// has stopped being UTF-8 text, however the root is spelled in the typed path: relative to the
+/// working directory, through a `..` component, or through a symlinked folder. Each used to
+/// write the held text over it, since the roots were compared as written. The file keeps its
+/// bytes, no other file's length or read-only flag changes but the new map, the held copy stays
+/// clean with its text, no banner is shown, the active script and selection stay, and the map is
+/// saved under the path as typed, as before. MCP, with no held-draft or Save verb, reports the
+/// script uncompilable; Studio, judging again, reports nothing uncompilable, as before.
+/// The neighbours keep their results under each spelling: a copy with unsaved edits, a gone
+/// file, other text and UTF-8 text over the cap are written; an unreadable file fails in the
+/// same words as before. A non-text file in another folder, reached through a symlink (run
+/// once), is written over, as before. Unix only (see [`root_spellings`]).
+#[cfg(unix)]
+#[test]
+fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
+    for spelling in 0..3 {
+        let (_p, root) = with_prefabs();
+        let holder = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        let spellings = root_spellings(&root, holder.path());
+        let Some((how, spelled)) = spellings.get(spelling).cloned() else {
+            continue;
+        };
+        let mut s = studio(&root);
+        let held = s.scripts.documents[GUIDE].source.clone();
+        std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+        s.open_project_file(GUIDE);
+        let mut c = open(&root, true);
+        let mcp = mcp_problems(&mut c);
+        drop(c);
+        assert_eq!(
+            uncompilable(&mcp).len(),
+            2,
+            "{how}: MCP judges the file: {mcp:?}"
+        );
+        s.refresh_validation();
+        let problems = studio_problems(&s);
+        assert!(
+            uncompilable(&problems).is_empty(),
+            "{how}: Studio judges its copy"
+        );
+        let keep = (s.scripts.active_script.clone(), s.selected_entity);
+        let copy = root.join("scenes/copy.scene.json");
+        let others = |root: &Path| {
+            let mut m = files_metadata(root);
+            m.retain(|(path, ..)| *path != copy);
+            m
+        };
+        let before = others(&root);
+        let typed = spelled.join("scenes/copy.scene.json");
+
+        s.last_error_banner = None;
+        s.save_scene_to(&typed).unwrap();
+        let now = std::fs::read(root.join(GUIDE)).unwrap();
+        assert!(
+            now == NOT_TEXT,
+            "{how}: the file's bytes kept (held text: {})",
+            now == held.as_bytes()
+        );
+        assert_eq!(others(&root), before, "{how}: nothing else written");
+        assert!(copy.is_file(), "{how}: the map saved");
+        assert_eq!(s.scene_path, typed, "{how}: saved under the path as typed");
+        assert_eq!(s.last_error_banner, None, "{how}");
+        let doc = &s.scripts.documents[GUIDE];
+        let kept = (doc.source.as_str(), doc.is_dirty());
+        assert_eq!(
+            kept,
+            (held.as_str(), false),
+            "{how}: the held copy kept, clean"
+        );
+        assert_eq!(
+            (s.scripts.active_script.clone(), s.selected_entity),
+            keep,
+            "{how}"
+        );
+        s.refresh_validation();
+        assert_eq!(studio_problems(&s), problems, "{how}");
+    }
+
+    // The neighbours keep their results under each spelling.
+    let mut big_text = b"# ".to_vec();
+    big_text.resize(300 * 1024, b'a');
+    big_text.push(b'\n');
+    let other = b"object Guide\nend\n".to_vec();
+    for spelling in 0..3 {
+        for case in [
+            "unsaved edits",
+            "gone",
+            "other text",
+            "text over the cap",
+            "unreadable",
+            "another folder",
+        ] {
+            let (_q, root) = with_prefabs();
+            let holder = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+            let spellings = root_spellings(&root, holder.path());
+            let Some((how, mut spelled)) = spellings.get(spelling).cloned() else {
+                continue;
+            };
+            if case == "another folder" && how != "through a symlinked folder" {
+                continue;
+            }
+            let label = format!("{case}, {how}");
+            let mut s = studio(&root);
+            let held = s.scripts.documents[GUIDE].source.clone();
+            let edited = format!("{held}# my edit\n");
+            let mut written = root.join(GUIDE);
+            let file = match case {
+                "unsaved edits" => {
+                    let registry = s.scripts.behavior_registry.clone();
+                    let doc = s.scripts.documents.get_mut(GUIDE).unwrap();
+                    doc.set_source(edited.clone(), &registry);
+                    Some(NOT_TEXT.to_vec())
+                }
+                "gone" => None,
+                "other text" | "unreadable" => Some(other.clone()),
+                "text over the cap" => Some(big_text.clone()),
+                _ => {
+                    let there = holder.path().join("there");
+                    std::fs::create_dir_all(there.join("scenes")).unwrap();
+                    std::fs::create_dir_all(there.join("behaviors")).unwrap();
+                    std::fs::write(there.join(GUIDE), NOT_TEXT).unwrap();
+                    std::os::unix::fs::symlink(&there, holder.path().join("there-link")).unwrap();
+                    spelled = holder.path().join("there-link");
+                    written = there.join(GUIDE);
+                    None
+                }
+            };
+            match &file {
+                Some(bytes) => std::fs::write(root.join(GUIDE), bytes).unwrap(),
+                None if case == "gone" => std::fs::remove_file(root.join(GUIDE)).unwrap(),
+                None => {}
+            }
+            if case == "unreadable" && !make_unreadable(&root.join(GUIDE)) {
+                eprintln!("skipped {label}: this user can read a file with no permissions");
+                continue;
+            }
+            s.open_project_file(GUIDE);
+            s.last_error_banner = None;
+            let result = s.save_scene_to(&spelled.join("scenes/copy.scene.json"));
+            if case == "unreadable" {
+                let banner = format!(
+                    "Failed saving script `{}`: Permission denied (os error 13)",
+                    spelled.join(GUIDE).display()
+                );
+                let err = result.unwrap_err().to_string();
+                assert_eq!(
+                    s.last_error_banner,
+                    Some(banner.clone()),
+                    "{label}: as before"
+                );
+                assert_eq!(err, format!("I/O error: {banner}"), "{label}: as before");
+                restore_permissions(&written);
+            } else {
+                result.unwrap();
+                assert_eq!(s.last_error_banner, None, "{label}");
+            }
+            let want = match case {
+                "unsaved edits" => edited.as_bytes(),
+                "unreadable" => other.as_slice(),
+                _ => held.as_bytes(),
+            };
+            assert!(
+                std::fs::read(&written).unwrap() == want,
+                "{label}: as before"
+            );
+            assert!(!s.scripts.documents[GUIDE].is_dirty(), "{label}");
+        }
     }
 }
 
