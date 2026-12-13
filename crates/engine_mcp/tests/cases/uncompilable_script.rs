@@ -4,7 +4,8 @@
 //! project's file, as export does. Validation reports; it refuses and writes nothing. Studio's
 //! Play refuses a script file it could not load (one that is not UTF-8 text) in validation's
 //! and export's words, never as missing, and its Files panel lists such a file as present, as
-//! MCP's `project_files` does.
+//! MCP's `project_files` does. Opening such a file, from the Files panel or the Inspector,
+//! refuses in validation's words and makes up no draft.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -474,6 +475,162 @@ fn an_unattached_script_studio_could_not_load_is_refused_when_opened() {
     assert_eq!(s.files.open_tabs, tabs, "no tab");
     s.start_play().unwrap();
     assert_eq!(files(&root), before, "nothing written");
+}
+
+/// Whether Studio has a Script tab open for `path`.
+fn script_tab_open(s: &StudioState, path: &str) -> bool {
+    s.files.open_tabs.iter().any(|tab| {
+        matches!(tab, engine_scene::project_files::OpenTabKind::Script { rel_path } if rel_path == path)
+    })
+}
+
+/// The Inspector's Edit script (`open_script_for_entity`) refuses a script file that is there
+/// but Studio could not load, as a Files open does: validation's reason as the banner, no
+/// draft and no tab, so Play still refuses with that reason and no Save can write a made-up
+/// template over the file (it used to do both). Validation is unchanged, nothing is written,
+/// and fixing the file and reopening opens the real script. MCP has no script-open verb; it
+/// reports the file as present with the same problem.
+#[test]
+fn the_inspector_refuses_a_script_studio_could_not_load() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        let (_p, root) = with_prefabs();
+        let good = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+        std::fs::write(root.join(GUIDE), &bytes).unwrap();
+        if unreadable && !make_unreadable(&root.join(GUIDE)) {
+            eprintln!("skipped {case}: this user can read a file with no permissions");
+            continue;
+        }
+        let before = files_metadata(&root);
+        let bytes_before = (!unreadable).then(|| files(&root));
+
+        let mut c = open(&root, true);
+        let mcp = mcp_problems(&mut c);
+        assert_eq!(mcp_listed(&mut c, GUIDE), Some(false), "{case}");
+        let reason = mcp[0]["diagnostic"]["title"].as_str().unwrap().to_owned();
+        let mut s = studio(&root);
+        let tabs = s.files.open_tabs.clone();
+        s.selected_entity = None;
+        s.open_script_for_entity(SceneEntityId(2), GUIDE);
+        assert_eq!(s.selected_entity, None, "{case}: selection unchanged");
+        assert_eq!(
+            s.last_error_banner.as_deref(),
+            Some(reason.as_str()),
+            "{case}"
+        );
+        assert!(
+            s.console
+                .iter()
+                .any(|e| format!("{:?}", e.level) == "Error" && e.text == reason),
+            "{case}: logged"
+        );
+        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert_eq!(s.files.open_tabs, tabs, "{case}: no tab");
+        assert_eq!(studio_listed(&s, GUIDE), Some(false), "{case}");
+        let play = s.start_play().unwrap_err().to_string();
+        assert!(play.ends_with(&reason), "{case}: {play}");
+        assert_eq!(studio_problems(&s), mcp, "{case}");
+        assert_eq!(files_metadata(&root), before, "{case}: nothing written");
+        if let Some(bytes) = &bytes_before {
+            assert_eq!(&files(&root), bytes, "{case}: nothing written");
+        }
+        // Save All afterwards has no draft to write over the file (it used to write the template).
+        let guide = |root: &Path| {
+            files_metadata(root)
+                .into_iter()
+                .find(|f| f.0.ends_with(GUIDE))
+        };
+        let guide_before = guide(&root);
+        s.execute_command_action(engine_editor::CommandAction::SaveAll);
+        assert_eq!(guide(&root), guide_before, "{case}: Save All");
+        if let Some(bytes) = &bytes_before {
+            assert_eq!(
+                files(&root)[&root.join(GUIDE)],
+                bytes[&root.join(GUIDE)],
+                "{case}"
+            );
+        }
+
+        drop((s, c));
+        if unreadable {
+            restore_permissions(&root.join(GUIDE));
+        }
+        std::fs::write(root.join(GUIDE), &good).unwrap();
+        let mut s = studio(&root);
+        s.last_error_banner = None;
+        s.open_script_for_entity(SceneEntityId(2), GUIDE);
+        assert_eq!(s.last_error_banner, None, "{case}: fixed");
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (good.as_str(), false)
+        );
+        assert!(script_tab_open(&s, GUIDE), "{case}: fixed");
+    }
+}
+
+/// The Inspector's neighbours keep their results: a valid or uncompilable script opens its file
+/// unchanged; a script with no file opens a new draft, which Save creates; an empty or outside
+/// path opens nothing; and a copy Studio holds over a file that is no longer text, or is gone,
+/// opens the held copy.
+#[test]
+fn the_inspector_keeps_its_results_for_other_scripts() {
+    for text in [None, Some(BROKEN)] {
+        let (_p, root) = with_prefabs();
+        if let Some(text) = text {
+            std::fs::write(root.join(GUIDE), text).unwrap();
+        }
+        let file = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+        let mut s = studio(&root);
+        s.open_script_for_entity(SceneEntityId(2), GUIDE);
+        let doc = &s.scripts.documents[GUIDE];
+        assert_eq!(
+            (doc.source.as_str(), doc.is_dirty()),
+            (file.as_str(), false)
+        );
+        assert!(script_tab_open(&s, GUIDE));
+    }
+
+    let missing = "behaviors/missing.pscript";
+    for asset in [missing, "", "../outside.pscript"] {
+        let (_q, root) = with_prefabs();
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+        v["entities"]["2"]["components"]["patina.behavior"]["asset"] = json!(asset);
+        std::fs::write(root.join(MAIN), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let mut s = studio(&root);
+        let tabs = s.files.open_tabs.len();
+        s.open_script_for_entity(SceneEntityId(2), asset);
+        if asset == missing {
+            assert!(s.scripts.documents[missing].is_dirty(), "a new draft");
+            assert_eq!(s.files.open_tabs.len(), tabs + 1);
+            s.execute_command_action(engine_editor::CommandAction::SaveScene);
+            assert!(root.join(missing).is_file(), "Save creates it");
+        } else {
+            assert!(!s.scripts.documents.contains_key(asset), "{asset:?}");
+            assert_eq!(s.files.open_tabs.len(), tabs, "{asset:?}");
+        }
+    }
+
+    let (_q, root) = with_prefabs();
+    let mut s = studio(&root);
+    let held = s.scripts.documents[GUIDE].source.clone();
+    std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+    s.last_error_banner = None;
+    s.open_script_for_entity(SceneEntityId(2), GUIDE);
+    assert_eq!(s.last_error_banner, None, "held copy opens");
+    assert_eq!(s.scripts.documents[GUIDE].source, held);
+    assert!(script_tab_open(&s, GUIDE));
+    std::fs::remove_file(root.join(GUIDE)).unwrap();
+    s.open_script_for_entity(SceneEntityId(2), GUIDE);
+    assert_eq!(s.last_error_banner, None, "held copy opens");
+    assert_eq!(s.scripts.documents[GUIDE].source, held);
 }
 
 /// Every file under `root` with its length and permissions, but the MCP session's own lock,

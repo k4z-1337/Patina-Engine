@@ -1340,6 +1340,27 @@ impl StudioState {
         }
     }
 
+    /// Refuses opening script `rel` when Studio holds no copy of it because it could not load the
+    /// file (not UTF-8 text, unreadable, over the size cap): the banner and an error log line
+    /// give validation's reason ([`engine_sprite::project_checks::project_script`]), and no draft
+    /// is made up in its place, so Play never runs one and Save never writes one over the file.
+    /// A copy Studio holds, and a script with no file (which opening creates), are not refused.
+    /// The Files panel and the Inspector both open scripts through this.
+    #[cfg(not(target_family = "wasm"))]
+    fn refuse_unloadable_script(&mut self, rel: &str) -> bool {
+        if self.scripts.documents.contains_key(rel) {
+            return false;
+        }
+        let root = self.validation_root();
+        let Err(reason) = engine_sprite::project_checks::project_script(root.as_deref(), rel)
+        else {
+            return false;
+        };
+        self.last_error_banner = Some(reason.clone());
+        self.log(LogLevel::Error, reason);
+        true
+    }
+
     /// The project validation reads files from, and Play reads a script Studio does not hold.
     #[cfg(not(target_family = "wasm"))]
     fn validation_root(&self) -> Option<std::path::PathBuf> {
@@ -4680,6 +4701,10 @@ impl StudioState {
         {
             return;
         }
+        #[cfg(not(target_family = "wasm"))]
+        if self.refuse_unloadable_script(&asset_path.replace('\\', "/")) {
+            return;
+        }
         self.secondary_selection.clear();
         self.selected_entity = Some(entity_id);
         self.files.register_script_entry(asset_path, false);
@@ -5348,18 +5373,8 @@ end
                     self.restore_focus_after_stop = false;
                 }
                 ProjectItemKind::Script => {
-                    // A file Studio holds no copy of because it could not load it (not UTF-8
-                    // text, unreadable, over the size cap) is refused in validation's words; no
-                    // draft is made up in its place, so Play and Save never use one.
                     #[cfg(not(target_family = "wasm"))]
-                    if !self.scripts.documents.contains_key(&norm)
-                        && let Err(reason) = engine_sprite::project_checks::project_script(
-                            self.validation_root().as_deref(),
-                            &norm,
-                        )
-                    {
-                        self.last_error_banner = Some(reason.clone());
-                        self.log(LogLevel::Error, reason);
+                    if self.refuse_unloadable_script(&norm) {
                         return;
                     }
                     self.files.open_or_focus_tab(OpenTabKind::Script {
