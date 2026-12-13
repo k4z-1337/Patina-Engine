@@ -3,7 +3,9 @@
 //! `SceneDocument::instantiate`), into a scratch world it drops. A component that validates but
 //! does not apply — a collider with no positive size inside the world's coordinate range — is
 //! refused by preflight and the real export alike, in Play's words, before anything is written.
-//! Validation reports it in Play's words, alike in both hosts (item 88).
+//! Validation reports it in Play's words, alike in both hosts (item 88). Audio, particle, rig
+//! and terrain settings export judges in its entity loop are refused there in the same words
+//! (hub #2755).
 use super::export_components::{carried, play, with_component};
 use super::export_transforms::{export, studio_export};
 use super::file_caps::edit_json;
@@ -79,40 +81,148 @@ fn a_component_that_validates_but_does_not_apply_is_refused_before_anything_is_w
     }
 }
 
-/// Settings export already judges through `component_files` keep export's own words, which
-/// come first, beside another entity's collider that does not apply.
+/// Settings export judges in its entity loop (`component_files`: audio, particle, rig and
+/// terrain) are refused there, as before, so they still come first beside another entity's
+/// collider that does not apply, which the final pass refuses. They are refused in Play's
+/// words after export's entity and component, as the collider is (hub #2755), so MCP's failure
+/// points at the entity. Nothing is exported and the map is untouched.
 #[test]
-fn exports_own_judgement_of_settings_comes_first_in_its_own_words() {
+fn settings_export_judges_first_are_refused_first_in_plays_words() {
     let cases = [
         (
             "engine.audio_emitter_2d",
             json!({"near_px": 500.0, "far_px": 10.0}),
-            "far_px must be finite and strictly greater than near_px",
+            "Invalid value for `engine.audio_emitter_2d.<apply>`: far_px must be finite and strictly greater than near_px",
         ),
         (
             "engine.particle_emitter_2d",
             json!({"lifetime_min_ticks": 30, "lifetime_max_ticks": 10}),
-            "lifetime_max_ticks must be >= lifetime_min_ticks",
+            "Invalid value for `engine.particle_emitter_2d.<apply>`: lifetime_max_ticks must be >= lifetime_min_ticks",
         ),
     ];
-    for (component, value, want) in cases {
+    for (component, value, play_words) in cases {
         let (_p, root) = with_component(MAIN, "2", component, value);
         edit_json(&root, MAIN, |m| {
             m["entities"]["1"]["components"][COLLIDER] = json!({"size": [0.0, 16.0]})
         });
+        let map = std::fs::read(root.join(MAIN)).unwrap();
+        let want = format!("Scene entity 2 component {component}: {play_words}");
         let mut c = open(&root, true);
-        assert_eq!(export_error(&mut c), Some(want.to_owned()), "{component}");
+        assert_eq!(export_error(&mut c), Some(want.clone()), "{component}");
+        let refused = export(&mut c, "0", false);
         assert_eq!(
-            export(&mut c, "0", false)["message"],
-            json!(want),
+            (&refused["code"], &refused["message"], &refused["path"]),
+            (
+                &json!("export_error"),
+                &json!(want),
+                &json!("scene/entities/2")
+            ),
             "{component}"
         );
         drop(c);
-        assert_eq!(
-            studio_preflight(&root),
-            Some(want.to_owned()),
-            "{component}"
+        assert_eq!(studio_preflight(&root), Some(want.clone()), "{component}");
+        assert_eq!(studio_export(&root), Err(want), "{component}");
+        assert!(
+            !root.join("exports").exists(),
+            "{component}: nothing exported"
         );
+        assert_eq!(std::fs::read(root.join(MAIN)).unwrap(), map, "{component}");
+    }
+}
+
+/// A value the fields of an audio, particle, rig or terrain component refuse, on a map entity
+/// or in a prefab file, and a prefab file's rig or terrain with no settings: preflight and
+/// export refuse it, in Studio and over MCP, in the words validation and Play give it, after
+/// export's entity and component, where they gave `component_files`' own words before
+/// (hub #2755). Nothing is
+/// exported, and the map and prefab are untouched.
+#[test]
+fn values_their_fields_refuse_are_refused_by_export_in_plays_words() {
+    let cases = [
+        (
+            MAIN,
+            "2",
+            2,
+            "engine.particle_emitter_2d",
+            json!({"lifetime_min_ticks": 0}),
+            "Invalid value for `engine.particle_emitter_2d.lifetime_min_ticks`: value 0 is below minimum 1",
+        ),
+        (
+            MAIN,
+            "2",
+            2,
+            "engine.spline_terrain_2d",
+            json!({"settings": {"points": []}}),
+            "Invalid value for `engine.spline_terrain_2d.settings`: spline terrain requires 2..=128 control points",
+        ),
+        (
+            MAIN,
+            "2",
+            2,
+            "engine.audio_emitter_2d",
+            json!({"near_px": "x"}),
+            "Invalid value for `engine.audio_emitter_2d.near_px`: expected a number",
+        ),
+        (
+            KIT,
+            "",
+            12,
+            "engine.audio_emitter_2d",
+            json!({"near_px": "x"}),
+            "Invalid value for `engine.audio_emitter_2d.near_px`: expected a number",
+        ),
+        (
+            MAIN,
+            "2",
+            2,
+            "engine.rig_2d",
+            json!({"settings": {"bones": "x"}}),
+            "Invalid value for `engine.rig_2d.settings`: invalid type: string \"x\", expected a sequence",
+        ),
+        // A prefab file's component is not filled with defaults: no settings reach the apply.
+        (
+            KIT,
+            "",
+            12,
+            "engine.rig_2d",
+            json!({}),
+            "Invalid value for `engine.rig_2d.<apply>`: invalid type: null, expected struct Rig2dConfig",
+        ),
+        (
+            KIT,
+            "",
+            12,
+            "engine.spline_terrain_2d",
+            json!({}),
+            "Invalid value for `engine.spline_terrain_2d.<apply>`: invalid type: null, expected struct SplineTerrain2dConfig",
+        ),
+    ];
+    for (file, entity, id, component, value, words) in cases {
+        let (_p, root) = with_component(file, entity, component, value.clone());
+        let (map, kit) = (
+            std::fs::read(root.join(MAIN)).unwrap(),
+            std::fs::read(root.join(KIT)).unwrap(),
+        );
+        let case = format!("{component} {value} in {file}#{entity}");
+        let want = format!("Scene entity {id} component {component}: {words}");
+        let own = json!({"severity": "error", "entity": id.to_string(), "asset_ref": null, "message": words});
+        let mut c = open(&root, true);
+        assert_eq!(mcp_problems(&mut c), std::slice::from_ref(&own), "{case}");
+        assert_eq!(export_error(&mut c), Some(want.clone()), "{case}");
+        let refused = export(&mut c, "0", false);
+        assert_eq!(
+            (&refused["message"], &refused["path"]),
+            (&json!(want), &json!(format!("scene/entities/{id}"))),
+            "{case}"
+        );
+        drop(c);
+        assert_eq!(studio_problems(&studio(&root)), [own], "{case}");
+        assert_eq!(studio_preflight(&root), Some(want.clone()), "{case}");
+        assert_eq!(studio_export(&root), Err(want), "{case}");
+        assert_eq!(play(&root), Err(words.to_owned()), "{case}: Play's words");
+        assert!(!root.join("exports").exists(), "{case}: nothing exported");
+        assert_eq!(std::fs::read(root.join(MAIN)).unwrap(), map, "{case}");
+        assert_eq!(std::fs::read(root.join(KIT)).unwrap(), kit, "{case}");
     }
 }
 

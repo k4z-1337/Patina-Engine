@@ -705,7 +705,7 @@ fn prepare(
                 continue;
             }
             if name == "engine.particle_emitter_2d" {
-                for (_, image) in component_files(name, value)? {
+                for (_, image) in settings_files(registry, record.id.0, name, value)? {
                     let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
                         .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
                     let bytes = files::read(&root, &image, max_bytes)?;
@@ -721,7 +721,7 @@ fn prepare(
                 continue;
             }
             if name == "engine.audio_emitter_2d" {
-                for (_, sound) in component_files(name, value)? {
+                for (_, sound) in settings_files(registry, record.id.0, name, value)? {
                     let bytes = read_sound(&root, &sound)?;
                     let digest = sha256_hex(&bytes);
                     if verified
@@ -740,7 +740,7 @@ fn prepare(
             if name == "engine.rig_2d" {
                 let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
                     .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                for (_, img_path) in component_files(name, value)? {
+                for (_, img_path) in settings_files(registry, record.id.0, name, value)? {
                     let bytes = files::read(&root, &img_path, max_bytes)?;
                     let digest = sha256_hex(&bytes);
                     if verified
@@ -756,7 +756,7 @@ fn prepare(
             if name == "engine.spline_terrain_2d" {
                 let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
                     .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                for (_, img_path) in component_files(name, value)? {
+                for (_, img_path) in settings_files(registry, record.id.0, name, value)? {
                     let bytes = files::read(&root, &img_path, max_bytes)?;
                     let digest = sha256_hex(&bytes);
                     if verified
@@ -864,7 +864,8 @@ fn prepare(
     // component (`ComponentDescriptor::attach`, from `SceneDocument::instantiate`), so a
     // component Play refuses is refused here in Play's words rather than shipped to a game that
     // cannot load. Attached to a scratch world, dropped here. Last, so every refusal export
-    // makes of its own comes first, as before.
+    // makes in its entity loop comes first, as before (settings it judges there are worded as
+    // here, through `settings_files`).
     let mut scratch = engine_core::World::new();
     for record in flattened.entities.values() {
         let entity = scratch.spawn(());
@@ -872,7 +873,7 @@ fn prepare(
             if let Some(descriptor) = registry.get(name) {
                 descriptor
                     .attach(&mut scratch, entity, value)
-                    .map_err(|e| format!("Scene entity {} component {name}: {e}", record.id.0))?;
+                    .map_err(|e| component_refusal(record.id.0, name, &e))?;
             }
         }
     }
@@ -977,7 +978,8 @@ pub const IMAGE_ASSET: &str = "image";
 /// `engine.particle_emitter_2d`'s image, and the images of an `engine.rig_2d` (each once, in
 /// path order) and an `engine.spline_terrain_2d` (fill, then cap). Empty paths name nothing;
 /// other components name none here. An error is why export refuses the component itself
-/// (its settings do not read or validate), before it reads any file.
+/// (its settings do not read or validate), before it reads any file; export words that
+/// refusal as Play does ([`settings_files`]).
 pub fn component_files(
     component: &str,
     value: &Value,
@@ -1034,6 +1036,38 @@ pub fn component_files(
             named(IMAGE_ASSET, vec![cfg.fill_image, cfg.cap_image])
         }
         _ => Vec::new(),
+    })
+}
+
+/// Export's refusal of entity `id`'s component `name` as Play refuses it: the entity and
+/// component, then the registry's words (`ComponentDescriptor::attach`).
+fn component_refusal(id: u64, name: &str, err: &engine_scene::SceneSdkError) -> String {
+    format!("Scene entity {id} component {name}: {err}")
+}
+
+/// The files entity `id`'s component `name` names ([`component_files`]), or, when its settings
+/// do not read or validate, the refusal Play and validation give for them, in their words
+/// ([`component_refusal`]): judged by the registry's `ComponentDescriptor::attach` on a
+/// scratch world dropped here. The registry refuses every setting `component_files` refuses
+/// (and more, such as unknown properties, which export's final attach pass reports); should it
+/// ever accept what `component_files` refuses, export keeps its own words rather than shipping
+/// settings the game would not read.
+fn settings_files(
+    registry: &ComponentRegistry,
+    id: u64,
+    name: &str,
+    value: &Value,
+) -> Result<Vec<(&'static str, String)>, String> {
+    component_files(name, value).map_err(|own| {
+        let mut scratch = engine_core::World::new();
+        let entity = scratch.spawn(());
+        match registry
+            .get(name)
+            .map(|d| d.attach(&mut scratch, entity, value))
+        {
+            Some(Err(err)) => component_refusal(id, name, &err),
+            _ => own,
+        }
     })
 }
 

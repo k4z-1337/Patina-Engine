@@ -1,7 +1,8 @@
 //! Validation judges each resolved component as Play and an exported game load it
 //! (`ComponentDescriptor::attach`, item 87), into a scratch world it drops: a component that
 //! validates field by field but does not apply is reported on its entity in Play's words, alike
-//! in Studio's Problems list and MCP `scene_validate`. Play and export refuse it as before.
+//! in Studio's Problems list and MCP `scene_validate`. Play refuses it as before; preflight and
+//! export refuse it in Play's words after `Scene entity {id} component {name}: ` (hub #2755).
 use super::export_components::{carried, play, with_component};
 use super::export_transforms::export;
 use super::meadowbrook::open;
@@ -15,25 +16,11 @@ fn apply(component: &str, reason: &str) -> String {
 }
 
 /// Every class that validates but does not apply, on a map entity, in a prefab file its
-/// instance resolves, and as an instance's override, with Play's words and export's refusal.
-fn cases() -> Vec<(
-    &'static str,
-    &'static str,
-    u64,
-    &'static str,
-    Value,
-    String,
-    String,
-)> {
+/// instance resolves, and as an instance's override, with Play's words.
+fn cases() -> Vec<(&'static str, &'static str, u64, &'static str, Value, String)> {
     let no_size = "Expected a positive width and height within the world coordinate range";
     let far = "far_px must be finite and strictly greater than near_px";
     let life = "lifetime_max_ticks must be >= lifetime_min_ticks";
-    let collider = |id: u64| {
-        format!(
-            "Scene entity {id} component engine.collider2d: {}",
-            apply("engine.collider2d", no_size)
-        )
-    };
     vec![
         (
             MAIN,
@@ -42,7 +29,6 @@ fn cases() -> Vec<(
             "engine.collider2d",
             json!({"size": [0.0, 16.0]}),
             apply("engine.collider2d", no_size),
-            collider(2),
         ),
         (
             KIT,
@@ -51,7 +37,6 @@ fn cases() -> Vec<(
             "engine.collider2d",
             json!({"size": [-4.0, 16.0]}),
             apply("engine.collider2d", no_size),
-            collider(12),
         ),
         (
             MAIN,
@@ -60,7 +45,6 @@ fn cases() -> Vec<(
             "engine.collider2d",
             json!({"offset": [1e39, 0.0]}),
             apply("engine.collider2d", no_size),
-            collider(12),
         ),
         (
             MAIN,
@@ -69,7 +53,6 @@ fn cases() -> Vec<(
             "engine.audio_emitter_2d",
             json!({"near_px": 500.0, "far_px": 10.0}),
             apply("engine.audio_emitter_2d", far),
-            far.into(),
         ),
         (
             KIT,
@@ -78,7 +61,6 @@ fn cases() -> Vec<(
             "engine.audio_emitter_2d",
             json!({"near_px": 500.0, "far_px": 10.0}),
             apply("engine.audio_emitter_2d", far),
-            far.into(),
         ),
         (
             MAIN,
@@ -87,7 +69,6 @@ fn cases() -> Vec<(
             "engine.audio_emitter_2d",
             json!({"near_px": 500.0, "far_px": 10.0}),
             apply("engine.audio_emitter_2d", far),
-            far.into(),
         ),
         (
             MAIN,
@@ -96,7 +77,6 @@ fn cases() -> Vec<(
             "engine.particle_emitter_2d",
             json!({"lifetime_min_ticks": 30, "lifetime_max_ticks": 10}),
             apply("engine.particle_emitter_2d", life),
-            life.into(),
         ),
         (
             MAIN,
@@ -105,7 +85,6 @@ fn cases() -> Vec<(
             "engine.particle_emitter_2d",
             json!({"lifetime_min_ticks": 30, "lifetime_max_ticks": 10}),
             apply("engine.particle_emitter_2d", life),
-            life.into(),
         ),
         // A prefab file's component is not filled with defaults, so one with no settings
         // reaches Play and export without them.
@@ -119,7 +98,6 @@ fn cases() -> Vec<(
                 "engine.rig_2d",
                 "invalid type: null, expected struct Rig2dConfig",
             ),
-            "engine.rig_2d missing settings field".into(),
         ),
         (
             KIT,
@@ -131,16 +109,18 @@ fn cases() -> Vec<(
                 "engine.spline_terrain_2d",
                 "invalid type: null, expected struct SplineTerrain2dConfig",
             ),
-            "engine.spline_terrain_2d missing settings field".into(),
         ),
     ]
 }
 
 /// Each is reported once, on its entity, as an error, word for word alike in both hosts; Play
-/// and export refuse it as before; and validating writes nothing.
+/// refuses it as before, and preflight and export refuse it in Play's words after export's
+/// entity and component (audio, particle, rig and terrain settings no longer in export's own
+/// `component_files` words, hub #2755); and validating writes nothing.
 #[test]
 fn a_component_that_does_not_apply_is_reported_alike_in_both_hosts() {
-    for (file, entity, id, component, value, words, refused) in cases() {
+    for (file, entity, id, component, value, words) in cases() {
+        let refused = format!("Scene entity {id} component {component}: {words}");
         let (_p, root) = with_component(file, entity, component, value.clone());
         let (map, kit) = (
             std::fs::read(root.join(MAIN)).unwrap(),
@@ -153,7 +133,7 @@ fn a_component_that_does_not_apply_is_reported_alike_in_both_hosts() {
         assert_eq!(
             export_error(&mut c),
             Some(refused.clone()),
-            "{case}: export refuses as before"
+            "{case}: export refuses in Play's words"
         );
         drop(c);
         let s = studio(&root);

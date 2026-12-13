@@ -3,7 +3,8 @@
 //! Play and the exported game's player refuse by. A component the registry refuses is refused by
 //! preflight (MCP `scene_export` with `dry_run`, and Studio's Export window) and the real export
 //! alike, naming the entity and component, in the registry's words, before anything is written.
-//! Export's own refusals come first, in their own words, as before.
+//! Export's own refusals come first, as before; audio, particle, rig and terrain settings it
+//! judges in its entity loop are worded as Play words them (hub #2755).
 use super::export_transforms::{export, studio_export};
 use super::file_caps::edit_json;
 use super::meadowbrook::open;
