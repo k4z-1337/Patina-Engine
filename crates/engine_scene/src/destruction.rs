@@ -30,6 +30,9 @@ pub const MAX_STRUCTURE_BYTES: u64 = 64 << 20;
 /// The side view's refusal of a piece placed beyond its range
 /// ([`StructureDef::out_of_range_2d`]).
 pub const OUT_OF_RANGE_2D: &str = "destruction.out_of_range_2d";
+/// A recipe that does not cook ([`CookSpec::cook`]): the component's own recipe check reports
+/// it, as the field's validation.
+pub const RECIPE_INVALID: &str = "destruction.recipe_invalid";
 /// The 2D solver's refusal of a body the side view would stand
 /// ([`StructureDef::solver_refuses_2d`]).
 pub const SOLVER_REFUSED: &str = "destruction.solver_refused";

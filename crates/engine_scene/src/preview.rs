@@ -219,12 +219,13 @@ pub const ASSET_TOO_LARGE: &str = "scene.asset_too_large";
 
 /// Problem code: an entity's `engine.destructible` has a structure its check refuses: a cooked
 /// structure file with a recipe set as well, or missing, misnamed, too large, unreadable,
-/// invalid, or not standing; or neither a file nor a recipe (uncooked); or a file or a recipe
-/// its transform places beyond the 2D side view's range (`destruction.out_of_range_2d`), or
-/// whose bodies the 2D solver would refuse after the destructibles before it
-/// (`destruction.solver_refused`). So the destructible does not stand in Play and export
-/// refuses the scene. `asset_ref` is the file and `asset_kind` `structure`, when it names one,
-/// and `finding` the check's first error, as export reports it.
+/// invalid, or not standing; or neither a file nor a recipe (uncooked); or a recipe alone that
+/// cooks into a structure that does not stand; or a file or a recipe its transform places
+/// beyond the 2D side view's range (`destruction.out_of_range_2d`), or whose bodies the 2D
+/// solver would refuse after the destructibles before it (`destruction.solver_refused`). So
+/// the destructible does not stand in Play and export refuses the scene. `asset_ref` is the
+/// file and `asset_kind` `structure`, when it names one, and `finding` the check's first error,
+/// as export reports it.
 pub const STRUCTURE_UNUSABLE: &str = "scene.structure_unusable";
 
 /// Problem code: a file an entity's component names, or that a material it names names, is in

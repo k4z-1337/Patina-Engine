@@ -1828,3 +1828,249 @@ fn making_room_clears_both_hosts() {
     );
     assert_eq!(played(&root, 10), (true, Vec::new()));
 }
+
+/// Destructible settings cooked from `recipe` alone, of `material`, with `preset`.
+fn alone(preset: &str, material: &str, recipe: Value) -> Value {
+    json!({"preset":preset,"material":material,"structure":"","recipe":recipe})
+}
+
+/// A column 1 m square of `n` 10 m cells, `10 n` metres high.
+fn column(n: u32) -> Value {
+    cells([1.0, f64::from(n) * 10.0, 1.0], [1, n, 1])
+}
+
+/// The check's refusal of entity `id`'s recipe at `at`, with `code`, `expected`, `got` and
+/// `hint`.
+fn recipe_finding(id: u64, code: &str, at: &str, expected: &str, got: &str, hint: &str) -> Value {
+    json!({
+        "code": code,
+        "path": format!("scene/entities/{id}/components/engine.destructible/recipe#{at}"),
+        "expected": expected,
+        "got": got,
+        "hint": hint,
+    })
+}
+
+/// The 820 m column's first overloaded bond, the one at its foot.
+fn overloaded(id: u64) -> Value {
+    recipe_finding(
+        id,
+        "destruction.overloaded_at_rest",
+        "bonds[id=1]",
+        "utilisation at most 1 under the structure's own weight",
+        "1.007 (Compression)",
+        "Add a support under the load, widen the contact, or use a stronger material.",
+    )
+}
+
+fn absurd(got: &str) -> Value {
+    recipe_finding(
+        4,
+        "destruction.absurd_mass",
+        "pieces[1].mass_kg",
+        "0.001 to 1000000000 kg",
+        got,
+        "Check the piece's scale and material density.",
+    )
+}
+
+/// Every path's word on destructible `id`'s recipe: the destruction tool's first finding,
+/// both hosts' one problem, preflight's and the real export's refusal, all from `want`, and
+/// Play, which skips it with that first and logs each error it has.
+fn recipe_judged_alike(root: &Path, id: u64, want: &Value, what: &str) {
+    let problem = recipe_problem(id, want);
+    let mut c = open(root, true);
+    assert_eq!(&tool_finding(&mut c, id), want, "{what}");
+    assert_eq!(
+        mcp_problems(&mut c),
+        std::slice::from_ref(&problem),
+        "{what}"
+    );
+    assert_eq!(export_error(&mut c), Some(refusal(id, want)), "{what}");
+    let real = super::file_caps::export_for_real(&mut c);
+    assert_eq!(real, Some(refusal(id, want)), "{what}: the real export");
+    drop(c);
+    assert_eq!(studio_problems(&studio(root)), [problem], "{what}");
+    let (stood, log) = played(root, id);
+    assert!(!stood, "{what}");
+    let f = want;
+    let first = format!(
+        "Destructible {id} does not stand in Play: {} at {} (expected {}, got {}). {}",
+        str(&f["code"]),
+        str(&f["path"]),
+        str(&f["expected"]),
+        str(&f["got"]),
+        str(&f["hint"])
+    );
+    assert_eq!(log.first(), Some(&first), "{what}");
+    let skip = format!(
+        "Destructible {id} does not stand in Play: {}",
+        str(&f["code"])
+    );
+    assert!(log.iter().all(|l| l.starts_with(&skip)), "{what}: {log:?}");
+}
+
+/// A recipe that cooks but whose structure its check refuses does not stand, so Play skips it
+/// and export refuses it. Both hosts now report it alike, with the check's first finding, as
+/// they report a file's: overloaded at rest (an 820 m brick column) and pieces too light or
+/// too heavy (a 1 cm wood cube, a 1 km metal cube).
+#[test]
+fn a_recipe_that_cooks_but_does_not_stand_is_reported_alike() {
+    let cases = [
+        (
+            "an 820 m column",
+            alone("structural", "brick", column(82)),
+            overloaded(4),
+        ),
+        (
+            "a 1 cm wood cube",
+            alone("structural", "wood", cells([0.01, 0.01, 0.01], [1, 1, 1])),
+            absurd("0.0005000000000000001"),
+        ),
+        (
+            "a 1 km metal cube",
+            alone(
+                "structural",
+                "metal",
+                cells([1000.0, 1000.0, 1000.0], [1, 1, 1]),
+            ),
+            absurd("7850000000000"),
+        ),
+    ];
+    for (what, settings, want) in cases {
+        let (_p, root) = fixture(None);
+        set_destructible(&root, "4", settings);
+        recipe_judged_alike(&root, 4, &want, what);
+    }
+}
+
+/// Recipes that stand are clean, export and stand as before: a 500 m column, the 820 m column
+/// as a cover (a cover has no load check), and a 1 cm concrete cube.
+#[test]
+fn recipes_that_stand_stay_clean() {
+    let cases = [
+        ("a 500 m column", alone("structural", "brick", column(50))),
+        ("an 820 m cover", alone("cover", "brick", column(82))),
+        (
+            "a 1 cm concrete cube",
+            alone(
+                "structural",
+                "concrete",
+                cells([0.01, 0.01, 0.01], [1, 1, 1]),
+            ),
+        ),
+    ];
+    for (what, settings) in cases {
+        let (_p, root) = fixture(None);
+        set_destructible(&root, "4", settings);
+        let mut c = open(&root, true);
+        assert_eq!(mcp_problems(&mut c), Vec::<Value>::new(), "{what}");
+        assert_eq!(export_error(&mut c), None, "{what}");
+        drop(c);
+        assert_eq!(
+            studio_problems(&studio(&root)),
+            Vec::<Value>::new(),
+            "{what}"
+        );
+        assert_eq!(played(&root, 4), (true, Vec::new()), "{what}");
+    }
+}
+
+/// A recipe that does not cook keeps its own problem, the recipe field's, alone: it is not
+/// reported twice. Export refuses it as before.
+#[test]
+fn a_recipe_that_does_not_cook_keeps_its_own_problem() {
+    let (_p, root) = fixture(None);
+    set_destructible(
+        &root,
+        "4",
+        alone("structural", "brick", cells([1.0, 1.0, 1.0], [0, 1, 1])),
+    );
+    let field = "Invalid value for `engine.destructible.recipe`: recipe.cells: expected at least 1 cell on each axis, got [0, 1, 1]";
+    let mut c = open(&root, true);
+    let problems = mcp_problems(&mut c);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0]["message"], field);
+    let want = recipe_finding(
+        4,
+        "destruction.recipe_invalid",
+        "recipe.cells",
+        "at least 1 cell on each axis",
+        "[0, 1, 1]",
+        "Change the recipe: sizes in metres, pieces at least 1 cm, within the piece and bond limits.",
+    );
+    assert_eq!(export_error(&mut c), Some(refusal(4, &want)));
+    drop(c);
+    assert_eq!(studio_problems(&studio(&root)), problems);
+}
+
+/// A prefab's recipe is judged on its instance: the prefab's own overloaded recipe, and an
+/// instance overriding a standing prefab recipe with it.
+#[test]
+fn a_prefab_recipe_is_judged_on_its_instance() {
+    let cases = [
+        (alone("structural", "brick", column(82)), None),
+        (
+            alone("structural", "brick", column(50)),
+            Some(json!({"recipe": column(82)})),
+        ),
+    ];
+    for (kit, instance) in cases {
+        let (_p, root) = fixture(None);
+        edit_json(&root, MAIN, |m| {
+            let e = &mut m["entities"];
+            e["4"]["components"]
+                .as_object_mut()
+                .unwrap()
+                .remove(DESTRUCTIBLE);
+            if let Some(over) = &instance {
+                e["12"]["components"][DESTRUCTIBLE] = over.clone();
+            }
+        });
+        edit_json(&root, KIT, |k| k["components"][DESTRUCTIBLE] = kit.clone());
+        let what = format!("{instance:?}");
+        recipe_judged_alike(&root, 12, &overloaded(12), &what);
+    }
+}
+
+/// Lowering the column clears both hosts and export accepts it; undo brings it back.
+#[test]
+fn correcting_the_recipe_clears_both_hosts() {
+    let (_p, root) = fixture(None);
+    set_destructible(&root, "4", alone("structural", "brick", column(82)));
+    let mut c = open(&root, true);
+    let mut s = studio(&root);
+    assert_eq!(studio_problems(&s).len(), 1);
+    assert_eq!(mcp_problems(&mut c).len(), 1);
+    let lower = column(50);
+    s.set_entity_property(
+        SceneEntityId(4),
+        DESTRUCTIBLE,
+        "recipe",
+        lower.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Lower it","dry_run":false,"edits":[{
+            "op":"component.set","entity":"4","component":DESTRUCTIBLE,
+            "field":"recipe","value":lower}]}),
+        true,
+    );
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    let preflight = c.rpc(
+        "tools/call",
+        json!({"name":"scene_export","arguments":{"expected_revision":"1","target":"web","dry_run":true}}),
+    );
+    assert_eq!(
+        preflight["result"]["structuredContent"]["message"],
+        Value::Null,
+        "{preflight}"
+    );
+    s.undo().unwrap();
+    assert_eq!(studio_problems(&s), [recipe_problem(4, &overloaded(4))]);
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    assert_eq!(mcp_problems(&mut c), [recipe_problem(4, &overloaded(4))]);
+}

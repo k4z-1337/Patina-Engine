@@ -562,12 +562,15 @@ fn missing_files(
 /// confined to the project and bounded by its cap, from its metadata first, so an oversized
 /// file is not read, and every error it can give is about the file. An uncooked destructible
 /// has no file to read. The problem carries the first error, as export reports it. Settings
-/// that do not read are left to the component's own checks, and so is a recipe alone, which
-/// the component cooks, except where the 2D side view stands it: that check also judges the
-/// destructible where its transform places it (`destruction.out_of_range_2d`), then whether
-/// the 2D solver takes its bodies (`destruction.solver_refused`) in the world the
-/// destructibles before it, in scene ID order, stand in (`standing`, which each that stands
-/// adds to), whatever its source, after everything else.
+/// that do not read are left to the component's own checks, and so is a recipe alone that does
+/// not cook (`destruction.recipe_invalid`), which the component's recipe check reports. A
+/// recipe that cooks is judged as a file is: its data (`destruction.absurd_mass`), its load
+/// at rest for a structural preset (`destruction.overloaded_at_rest`, ...), then how the 2D
+/// side view stands it. That check judges the destructible where its transform places it
+/// (`destruction.out_of_range_2d`), then whether the 2D solver takes its bodies
+/// (`destruction.solver_refused`) in the world the destructibles before it, in scene ID
+/// order, stand in (`standing`, which each that stands adds to), whatever its source, after
+/// everything else.
 ///
 /// Export refuses a destructible with nowhere to stand ([`export::destructible_has_place`])
 /// before it judges anything else about it, so that is its one problem instead,
@@ -619,11 +622,9 @@ fn structure_file(
         }
         Err(f) => f,
     };
-    // A recipe alone is the component's own check, but for how the side view stands it.
-    if recipe_alone
-        && f.code != destruction::OUT_OF_RANGE_2D
-        && f.code != destruction::SOLVER_REFUSED
-    {
+    // A recipe that does not cook is the component's own recipe check's to report, as it
+    // does in both hosts; whatever else refuses a recipe that cooks is reported here.
+    if recipe_alone && f.code == destruction::RECIPE_INVALID {
         return;
     }
     // An uncooked destructible names no file, nor does a recipe.
