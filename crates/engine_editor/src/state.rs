@@ -3761,6 +3761,24 @@ impl StudioState {
                 .unwrap_or("behaviors/guide.pscript")
                 .to_owned();
 
+            // An asset separated by backslashes is not a project path: it is refused in the
+            // component's own validation, as Problems and export refuse it, never called missing,
+            // whatever file its `/` spelling names. (Other paths validation refuses, such as
+            // absolute ones, `..` or empty segments, keep Play's "missing", as before.)
+            if asset_path.contains('\\')
+                && let Err(refusal) = self.registry.validate_property(
+                    "patina.behavior",
+                    "asset",
+                    &Value::String(asset_path.clone()),
+                )
+            {
+                let banner = format!("Play didn't start: {refusal}");
+                self.scripts.blocked_play_banner = Some(banner.clone());
+                self.last_error_banner = Some(banner.clone());
+                self.log(LogLevel::Error, banner);
+                return Err(refusal);
+            }
+
             let Some(sdoc) = self.scripts.documents.get(&asset_path) else {
                 // A file Studio could not load is judged as validation judges it, refused with
                 // export's reason (unreadable, over the size cap, not UTF-8 text), never "missing".

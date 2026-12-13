@@ -12,7 +12,8 @@
 //! copy's path, and opens a copy Studio holds as held. A refused "Open beside Map" leaves the
 //! layout as it was. The Inspector opens a backslash-separated path as the script its `/` path
 //! names, and a script fixed outside Studio with the file's own text; its behavior card judges
-//! a backslash-separated asset as that script.
+//! a backslash-separated asset as that script. Play refuses a backslash-separated asset in
+//! validation's words, never as missing.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -315,6 +316,146 @@ fn play_refuses_a_script_that_is_not_text_in_validation_and_exports_words() {
         let mut s = studio(&root);
         assert_eq!(studio_problems(&s), Vec::<Value>::new(), "{case}: fixed");
         s.start_play().unwrap();
+    }
+}
+
+/// Play refuses a behavior asset separated by backslashes in validation's own words (the invalid
+/// `patina.behavior.asset` Problems, MCP's `scene_validate` and export report), never as
+/// missing, whatever its `/` spelling names: a valid script, one that does not compile, one with
+/// no file, one Studio could not load, held with unsaved edits, an outside path with
+/// backslashes, and a drive letter. It used to call each "missing", even with the file there.
+/// No session starts; the banner is said and logged; the tabs, selection and held copies are
+/// kept; nothing is written. The `/` spelling of a valid script, an uncompilable one, one with
+/// no file and one Studio cannot load keeps its own result. MCP has no Play for a project's
+/// map; `playtest_bot_run` runs only built-in fixtures.
+#[test]
+fn play_refuses_a_backslash_asset_in_validations_words() {
+    const BACKSLASH: &str = "behaviors\\guide.pscript";
+    for (case, asset) in [
+        ("a valid script", BACKSLASH),
+        ("an uncompilable script", BACKSLASH),
+        ("a script with no file", BACKSLASH),
+        ("a script Studio cannot load", BACKSLASH),
+        ("a held script with unsaved edits", BACKSLASH),
+        ("an outside path", "..\\guide.pscript"),
+        ("a drive letter", "C:\\project\\behaviors\\guide.pscript"),
+    ] {
+        let (_q, root) = with_prefabs();
+        let scene = std::fs::read_to_string(root.join(MAIN)).unwrap();
+        let named = serde_json::to_string(asset).unwrap();
+        std::fs::write(
+            root.join(MAIN),
+            scene.replace(&format!("\"{GUIDE}\""), &named),
+        )
+        .unwrap();
+        match case {
+            "an uncompilable script" => std::fs::write(root.join(GUIDE), BROKEN).unwrap(),
+            "a script with no file" => std::fs::remove_file(root.join(GUIDE)).unwrap(),
+            "a script Studio cannot load" => std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap(),
+            _ => {}
+        }
+        let mut s = studio(&root);
+        if case == "a held script with unsaved edits" {
+            hold(&mut s, "object Guide\nend\n");
+        }
+        let behavior = &s.doc.entities[&SceneEntityId(2)].components["patina.behavior"];
+        assert_eq!(
+            behavior["asset"],
+            json!(asset),
+            "{case}: the scene's spelling"
+        );
+        let mut c = open(&root, true);
+        let mcp = mcp_problems(&mut c);
+        assert_eq!(studio_problems(&s), mcp, "{case}");
+        let invalid: Vec<&Value> = mcp.iter().filter(|p| p["entity"] == "2").collect();
+        assert_eq!(invalid.len(), 1, "{case}: {mcp:?}");
+        let reason = invalid[0]["message"].as_str().unwrap().to_owned();
+        assert!(
+            reason.starts_with("Invalid value for `patina.behavior.asset`: "),
+            "{reason}"
+        );
+        let export = export_error(&mut c).unwrap();
+        assert!(
+            export.contains("invalid sprite asset path"),
+            "{case}: {export}"
+        );
+
+        s.open_project_file(OTHER);
+        let held: Vec<(String, String, bool)> = s
+            .scripts
+            .documents
+            .iter()
+            .map(|(k, d)| (k.clone(), d.source.clone(), d.is_dirty()))
+            .collect();
+        let layout = (
+            s.files.open_tabs.clone(),
+            s.files.active_tab,
+            s.scripts.active_script.clone(),
+            s.selected_entity,
+        );
+        let before = files(&root);
+        let play = s.start_play().unwrap_err().to_string();
+        assert_eq!(play, reason, "{case}: validation's words");
+        assert!(!play.contains("missing"), "{case}: {play}");
+        let banner = format!("Play didn't start: {reason}");
+        assert_eq!(s.last_error_banner.as_deref(), Some(banner.as_str()));
+        assert_eq!(
+            s.scripts.blocked_play_banner.as_deref(),
+            Some(banner.as_str())
+        );
+        assert!(
+            s.console
+                .iter()
+                .any(|e| format!("{:?}", e.level) == "Error" && e.text == banner),
+            "{case}: logged"
+        );
+        assert!(s.pie.is_none(), "{case}: no session");
+        let held_after: Vec<(String, String, bool)> = s
+            .scripts
+            .documents
+            .iter()
+            .map(|(k, d)| (k.clone(), d.source.clone(), d.is_dirty()))
+            .collect();
+        assert_eq!(held_after, held, "{case}: held copies kept");
+        assert_eq!(
+            (
+                s.files.open_tabs.clone(),
+                s.files.active_tab,
+                s.scripts.active_script.clone(),
+                s.selected_entity,
+            ),
+            layout,
+            "{case}: tabs and selection kept"
+        );
+        assert_eq!(files(&root), before, "{case}: nothing written");
+        assert_eq!(studio_problems(&s), mcp, "{case}: validation unchanged");
+        assert_eq!(
+            export_error(&mut c).unwrap(),
+            export,
+            "{case}: export unchanged"
+        );
+    }
+
+    // The `/` spelling keeps its results: a valid script starts; the others keep their words.
+    for case in ["valid", "uncompilable", "no file", "cannot load"] {
+        let (_q, root) = with_prefabs();
+        match case {
+            "uncompilable" => std::fs::write(root.join(GUIDE), BROKEN).unwrap(),
+            "no file" => std::fs::remove_file(root.join(GUIDE)).unwrap(),
+            "cannot load" => std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap(),
+            _ => {}
+        }
+        let mut s = studio(&root);
+        let play = s.start_play().map(|_| ()).map_err(|e| e.to_string());
+        match case {
+            "valid" => assert_eq!(play, Ok(())),
+            "uncompilable" => assert!(play.unwrap_err().contains("line 4 has an error (PS0001)")),
+            "no file" => assert!(
+                play.unwrap_err()
+                    .ends_with(&format!("`{GUIDE}` (attached to #2) is missing."))
+            ),
+            _ => assert!(play.unwrap_err().ends_with("is not UTF-8 text")),
+        }
     }
 }
 
@@ -1470,8 +1611,8 @@ fn open_beside_map_keeps_its_results_for_other_scripts() {
 /// or with backslashes. It used to make up a dirty template there, which Play ran and Save All
 /// wrote over the fixed file. From the map: no banner; the script active on the Script surface
 /// in one Script tab; listed present; selected and owned by the entity; nothing written; Studio's
-/// problems equal MCP's; Save All keeps the text. Play starts for the `/` spelling and still
-/// calls the backslash one missing, as before. A copy Studio holds over a file since changed
+/// problems equal MCP's; Save All keeps the text. Play starts for the `/` spelling and refuses
+/// the backslash one in validation's words (item 124). A copy Studio holds over a file since changed
 /// outside Studio opens as held. MCP has no script-open verb.
 #[test]
 fn the_inspector_opens_a_script_fixed_outside_studio_with_its_own_text() {
@@ -1542,11 +1683,13 @@ fn the_inspector_opens_a_script_fixed_outside_studio_with_its_own_text() {
             );
             assert_eq!(files(&root), before, "{label}: nothing written");
             let mut c = open(&root, true);
-            assert_eq!(studio_problems(&s), mcp_problems(&mut c), "{label}");
+            let mcp = mcp_problems(&mut c);
+            assert_eq!(studio_problems(&s), mcp, "{label}");
             drop(c);
             if backslash {
+                // Refused in validation's words, never as missing (item 124).
                 let play = s.start_play().unwrap_err().to_string();
-                assert!(play.contains("is missing"), "{label}: as before: {play}");
+                assert!(mcp.iter().any(|p| p["message"] == play), "{label}: {play}");
             } else {
                 s.start_play().unwrap();
                 s.stop_play();
