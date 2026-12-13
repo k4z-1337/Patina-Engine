@@ -1,7 +1,9 @@
 //! `scene_validate` and Studio's Problems list report an entity whose script is present but
 //! does not compile, alike, with a stable code, the entity, the script's path and the compiler's
 //! diagnostic. Studio judges a script it holds by its copy, as its Play does; MCP judges the
-//! project's file, as export does. Validation reports; it refuses and writes nothing.
+//! project's file, as export does. Validation reports; it refuses and writes nothing. Studio's
+//! Play refuses a script file it could not load (one that is not UTF-8 text) in validation's
+//! and export's words, never as missing.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -201,6 +203,160 @@ fn a_script_that_is_not_text_is_reported_as_not_compiling() {
     assert_eq!(
         export_error(&mut c).unwrap(),
         format!("{GUIDE} is not UTF-8 text")
+    );
+}
+
+/// Every file under `root`, with its bytes, but the MCP session's own lock.
+fn files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if !path.ends_with(".patina-mcp.lock") {
+                out.insert(path.clone(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+const NOT_TEXT: [u8; 4] = [0xff, 0xfe, b'o', b'b'];
+
+/// The kit's instance (#12) alone uses `GUIDE`: Rowan (#2) uses a good copy of it elsewhere.
+fn instance_only(root: &Path) {
+    std::fs::copy(root.join(GUIDE), root.join(OTHER)).unwrap();
+    let mut v: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+    v["entities"]["2"]["components"]["patina.behavior"]["asset"] = json!(OTHER);
+    std::fs::write(root.join(MAIN), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+}
+
+/// Studio's Play refuses a script that is there but is not UTF-8 text in the words validation
+/// and export use for it, never as missing, whether a map entity and a prefab instance share it
+/// or only the instance uses it. Validation reports it once per entity, alike in both hosts.
+/// Validating and starting Play write nothing, and fixing the file and reopening clears it
+/// everywhere.
+#[test]
+fn play_refuses_a_script_that_is_not_text_in_validation_and_exports_words() {
+    for (case, entities) in [("shared", &["2", "12"][..]), ("instance only", &["12"])] {
+        let (_p, root) = with_prefabs();
+        if entities.len() == 1 {
+            instance_only(&root);
+        }
+        let good = std::fs::read(root.join(GUIDE)).unwrap();
+        std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+        let reason = format!("{GUIDE} is not UTF-8 text");
+        let before = files(&root);
+
+        let mut c = open(&root, true);
+        let mcp = mcp_problems(&mut c);
+        let found: Vec<_> = uncompilable(&mcp)
+            .into_iter()
+            .map(|(e, _, d)| (e, d))
+            .collect();
+        let not_text = json!({"code": null, "title": reason, "line": null, "column": null});
+        let expected: Vec<_> = entities
+            .iter()
+            .map(|e| ((*e).to_owned(), not_text.clone()))
+            .collect();
+        assert_eq!(found, expected, "{case}");
+        assert_eq!(mcp.len(), entities.len(), "{case}: one problem each");
+        assert_eq!(
+            export_error(&mut c).as_deref(),
+            Some(reason.as_str()),
+            "{case}"
+        );
+
+        let mut s = studio(&root);
+        assert_eq!(studio_problems(&s), mcp, "{case}");
+        let play = s.start_play().unwrap_err();
+        assert!(
+            matches!(&play, engine_scene::SceneSdkError::ValidationFailed { field, reason: why, .. }
+                if field == "asset" && *why == reason),
+            "{case}: {play}"
+        );
+        let banner = format!("Play didn't start: {reason}");
+        assert_eq!(
+            s.last_error_banner.as_deref(),
+            Some(banner.as_str()),
+            "{case}"
+        );
+        assert_eq!(
+            s.scripts.blocked_play_banner.as_deref(),
+            Some(banner.as_str())
+        );
+        assert!(s.pie.is_none(), "{case}: Play did not start");
+        assert!(
+            s.console
+                .iter()
+                .any(|e| format!("{:?}", e.level) == "Error" && e.text == banner),
+            "{case}: logged"
+        );
+        assert!(!play.to_string().contains("missing"), "{case}: {play}");
+        assert_eq!(files(&root), before, "{case}: nothing written");
+
+        drop(c);
+        std::fs::write(root.join(GUIDE), &good).unwrap();
+        let mut c = open(&root, true);
+        assert_eq!(mcp_problems(&mut c), Vec::<Value>::new(), "{case}: fixed");
+        assert_eq!(export_error(&mut c), None, "{case}: fixed");
+        let mut s = studio(&root);
+        assert_eq!(studio_problems(&s), Vec::<Value>::new(), "{case}: fixed");
+        s.start_play().unwrap();
+    }
+}
+
+/// Play's neighbours keep their words: a missing, empty or outside-project script is missing to
+/// Play, a script that does not compile names its line, a valid one starts, and a good copy
+/// Studio holds over a file that is not text starts Play (judged by the copy, as before), while
+/// MCP and export judge the file.
+#[test]
+fn play_keeps_its_words_for_missing_uncompilable_valid_and_held_scripts() {
+    for asset in ["behaviors/missing.pscript", "", "../outside.pscript"] {
+        let (_p, root) = with_prefabs();
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MAIN)).unwrap()).unwrap();
+        v["entities"]["2"]["components"]["patina.behavior"]["asset"] = json!(asset);
+        std::fs::write(root.join(MAIN), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let mut s = studio(&root);
+        s.start_play().unwrap_err();
+        let missing = format!("Play didn't start because `{asset}` (attached to #2) is missing.");
+        assert_eq!(
+            s.last_error_banner.as_deref(),
+            Some(missing.as_str()),
+            "{asset}"
+        );
+    }
+
+    let (_p, root) = with_prefabs();
+    studio(&root).start_play().unwrap();
+    std::fs::write(root.join(GUIDE), BROKEN).unwrap();
+    let mut s = studio(&root);
+    s.start_play().unwrap_err();
+    assert_eq!(
+        s.last_error_banner.as_deref(),
+        Some(
+            "Play didn't start because guide.pscript line 4 has an error (PS0001). Your draft is safe."
+        )
+    );
+
+    let (_q, root) = with_prefabs();
+    let mut s = studio(&root);
+    std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
+    s.refresh_validation();
+    assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    s.start_play().unwrap();
+    let mut c = open(&root, true);
+    assert_eq!(uncompilable(&mcp_problems(&mut c)).len(), 2);
+    let not_text = format!("{GUIDE} is not UTF-8 text");
+    assert_eq!(export_error(&mut c).as_deref(), Some(not_text.as_str()));
+    assert_eq!(
+        std::fs::read(root.join(GUIDE)).unwrap(),
+        NOT_TEXT,
+        "untouched"
     );
 }
 

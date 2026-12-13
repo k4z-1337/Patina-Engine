@@ -275,14 +275,11 @@ fn project_scripts<'a>(
             known.insert(rel.clone(), engine_script::scene_play::held_check(copy));
             continue;
         }
-        let Some(root) = root.filter(|root| {
-            engine_scene::project_path::confined_join(root, rel).is_ok_and(|full| full.is_file())
-        }) else {
-            known.insert(rel.clone(), ScriptCheck::Missing);
-            continue;
-        };
-        match crate::project::export::read_script(root, rel) {
-            Ok(source) => {
+        match project_script(root, rel) {
+            Ok(None) => {
+                known.insert(rel.clone(), ScriptCheck::Missing);
+            }
+            Ok(Some(source)) => {
                 sources.insert(rel.clone(), source);
             }
             Err(why) => {
@@ -307,6 +304,22 @@ fn project_scripts<'a>(
         known.insert(rel, state);
     }
     (known, compiled)
+}
+
+/// A script the host does not hold, as validation judges it in the project at `root`:
+/// `Ok(None)` when there is no such project or file (the script is missing), its source when
+/// export reads it, or export's reason when it cannot ([`crate::project::export::read_script`]:
+/// unreadable, over its size cap, or not UTF-8 text; export puts the entity before the first
+/// two). Studio's Play judges a script it does not hold with this too, so it never calls a file
+/// validation reads "missing".
+pub fn project_script(root: Option<&Path>, rel: &str) -> Result<Option<String>, String> {
+    let Some(root) = root.filter(|root| {
+        root.exists()
+            && engine_scene::project_path::confined_join(root, rel).is_ok_and(|full| full.is_file())
+    }) else {
+        return Ok(None);
+    };
+    crate::project::export::read_script(root, rel).map(Some)
 }
 
 /// Asset problems in `doc`, whose project is `root`: imported sprites and tilemaps that cannot
@@ -800,5 +813,24 @@ mod tests {
         checks.begin(dir.path());
         checks.finish();
         assert!(checks.entries.is_empty(), "unused checks are dropped");
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod project_script_tests {
+    use super::project_script;
+    use std::path::Path;
+
+    /// A project root that does not exist is no project: validation (`scene_problems`) and
+    /// Studio's Play both call its scripts missing, even when the path resolves against the
+    /// working directory, as the empty root a relative scene path gives does (tests run in the
+    /// package directory, where `Cargo.toml` is a readable file).
+    #[test]
+    fn a_root_that_does_not_exist_has_no_scripts() {
+        assert_eq!(project_script(Some(Path::new("")), "Cargo.toml"), Ok(None));
+        assert_eq!(project_script(None, "Cargo.toml"), Ok(None));
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(project_script(Some(here), "Cargo.toml").unwrap().is_some());
+        assert_eq!(project_script(Some(here), "no-such.pscript"), Ok(None));
     }
 }

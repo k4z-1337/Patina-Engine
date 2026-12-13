@@ -1327,11 +1327,7 @@ impl StudioState {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            let root = self.files.project_root.clone().or_else(|| {
-                self.scene_path
-                    .exists()
-                    .then(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path))
-            });
+            let root = self.validation_root();
             self.problems = engine_sprite::project_checks::scene_problems(
                 root.as_deref(),
                 &self.doc,
@@ -1342,6 +1338,16 @@ impl StudioState {
                 &mut self.import_checks,
             );
         }
+    }
+
+    /// The project validation reads files from, and Play reads a script Studio does not hold.
+    #[cfg(not(target_family = "wasm"))]
+    fn validation_root(&self) -> Option<std::path::PathBuf> {
+        self.files.project_root.clone().or_else(|| {
+            self.scene_path
+                .exists()
+                .then(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path))
+        })
     }
 
     /// Window title reflecting Patina Studio branding, scene name, dirty marker, and Play state.
@@ -3690,6 +3696,23 @@ impl StudioState {
                 .to_owned();
 
             let Some(sdoc) = self.scripts.documents.get(&asset_path) else {
+                // A file Studio could not load is judged as validation judges it, refused with
+                // export's reason (unreadable, over the size cap, not UTF-8 text), never "missing".
+                #[cfg(not(target_family = "wasm"))]
+                if let Err(reason) = engine_sprite::project_checks::project_script(
+                    self.validation_root().as_deref(),
+                    &asset_path,
+                ) {
+                    let banner = format!("Play didn't start: {reason}");
+                    self.scripts.blocked_play_banner = Some(banner.clone());
+                    self.last_error_banner = Some(banner.clone());
+                    self.log(LogLevel::Error, banner);
+                    return Err(SceneSdkError::ValidationFailed {
+                        component: "patina.behavior".to_owned(),
+                        field: "asset".to_owned(),
+                        reason,
+                    });
+                }
                 let msg = format!(
                     "Play didn't start because `{asset_path}` (attached to #{}) is missing.",
                     eid.0
