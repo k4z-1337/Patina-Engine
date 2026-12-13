@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705), and a destructible placed beyond the side view's 1,000,000 px is judged once, where its transform places it, before Play (item 96, hub #2708), a body the 2D solver would refuse is judged once, in the world every host stands destructibles in, before Play (item 97, hub #2712), a recipe alone whose cooked structure its check refuses is reported before Play (item 98, hub #2719), and Studio offers a map's crash-recovery copy only while recovering it would be accepted (item 99, hub #2722). MCP map recovery was blocked on a decision (item 100, hub #2727); on Peter's ruling, map recovery is one undoable entry in Studio and over MCP's `scene_recover` (item 101, hub #2730), and MCP's `scene_save` clears the map's recovery copy as Studio's save does (item 102, hub #2734), and, for a map opened through a link, MCP offers, recovers and clears the link's own copy, as Studio does (item 103, hub #2737). The `destruction` tool and Studio's inspector now call an uncooked destructible an error, as Play, validation and export do (item 104, hub #2740), and lead with a missing transform as validation and export do (item 105, hub #2743). Studio's Play and MCP's `debug_session` list a destructible with no transform once instead of skipping it silently (item 106, hub #2746), and validation's missing-transform problem carries that shared finding (item 107, hub #2749). Studio now refuses maps and recovery copies whose tile chunks are not 16 by 16, as MCP does, with one shared judgement (item 108, hub #2752), and preflight and export refuse audio, particle, rig and terrain settings in Play's and validation's words (item 109, hub #2755).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705), and a destructible placed beyond the side view's 1,000,000 px is judged once, where its transform places it, before Play (item 96, hub #2708), a body the 2D solver would refuse is judged once, in the world every host stands destructibles in, before Play (item 97, hub #2712), a recipe alone whose cooked structure its check refuses is reported before Play (item 98, hub #2719), and Studio offers a map's crash-recovery copy only while recovering it would be accepted (item 99, hub #2722). MCP map recovery was blocked on a decision (item 100, hub #2727); on Peter's ruling, map recovery is one undoable entry in Studio and over MCP's `scene_recover` (item 101, hub #2730), and MCP's `scene_save` clears the map's recovery copy as Studio's save does (item 102, hub #2734), and, for a map opened through a link, MCP offers, recovers and clears the link's own copy, as Studio does (item 103, hub #2737). The `destruction` tool and Studio's inspector now call an uncooked destructible an error, as Play, validation and export do (item 104, hub #2740), and lead with a missing transform as validation and export do (item 105, hub #2743). Studio's Play and MCP's `debug_session` list a destructible with no transform once instead of skipping it silently (item 106, hub #2746), and validation's missing-transform problem carries that shared finding (item 107, hub #2749). Studio now refuses maps and recovery copies whose tile chunks are not 16 by 16, as MCP does, with one shared judgement (item 108, hub #2752), and preflight and export refuse audio, particle, rig and terrain settings in Play's and validation's words (item 109, hub #2755). Writing a tile into a chunk that is not 16 by 16, in a map built or parsed in code, is refused in the same words instead of panicking, and a refused paint, undo or terrain stroke changes nothing (item 110, hub #2758).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -3248,7 +3248,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **From code at `273a3fb`:**
       - MCP's private `check_tile_chunks` (`engine_mcp/src/session.rs`) refused any chunk whose length is not `TILE_CHUNK_SIDE`² (256) as "invalid tile chunk length in <layer>", naming the first such layer. It ran on MCP open, in `session_info`'s `recovery` and in `scene_recover` (item 101, named there as an MCP-only difference).
       - Studio's disk loads ran `SceneDocument::load_from_path` (parse only): project open (`open_project_directory`), File → Open (`open_scene_with_decision`), an unparked map tab (`activate_map_document`) and Discard's revert (`discard_map_document`). Its recovery offer and recovery ran `load_map_recovery` (bounded read, then parse). None checked chunk length.
-      - Tile code assumes 256 cells: `TileLayerDoc::set_tile` indexes the chunk directly. `get_tile` reads past the end as 0. Navigation, terrain sources, streaming painted layers and collision tiles each refuse or drop such a chunk with their own handling.
+      - Tile code assumes 256 cells: `TileLayerDoc::set_tile` indexes the chunk directly (until item 110, which makes it refuse such a chunk). `get_tile` reads past the end as 0. Navigation, terrain sources, streaming painted layers and collision tiles each refuse or drop such a chunk with their own handling.
       - **Not a documented contract:** no doc, ADR, commit or comment calls Studio's acceptance deliberate. Items 101-107 carried it as a named remain.
     - **Reproduced at `273a3fb`** (Meadowbrook copies, real MCP processes and `StudioState`; first Ground chunk short at 255, long at 257, empty at 0):
       - **Opening the map:** MCP refused each with "invalid tile chunk length in Ground". Studio's project open accepted each and held the chunk as written.
@@ -3328,7 +3328,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - MCP loop preview and no held draft over MCP;
       - decoding bounded only by the file limit;
       - the check-to-use link race, and the two MCP-only link refusals.
-      - **Newly seen, not taken:** `set_tile` still panics on a short or empty chunk if one reaches a document by any other route. No Studio or MCP open or recovery path now lets one in.
+      - **Newly seen, not taken:** `set_tile` still panics on a short or empty chunk if one reaches a document by any other route. No Studio or MCP open or recovery path now lets one in. (Closed by item 110.)
 
 109. **Preflight and export refuse audio, particle, rig and terrain settings in Play's and validation's words (hub #2755, queue item 3).**
     - **From code at `85f87ab`:**
@@ -3419,13 +3419,104 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - MCP loop preview and no held draft over MCP;
       - decoding bounded only by the file limit;
       - the check-to-use link race, and the two MCP-only link refusals;
-      - `set_tile` still panicking on a short or empty chunk if one reaches a document by another route.
+      - `set_tile` still panicking on a short or empty chunk if one reaches a document by another route (closed by item 110).
+
+110. **Writing a tile into a chunk that is not 16 by 16 is refused instead of panicking (hub #2758, queue item 3).**
+    - **From code at `192487e`:**
+      - `TileLayerDoc::set_tile` indexed a chunk's cells directly (`chunk[local_idx]`). Painting or erasing a cell at or past a short chunk's end, or any cell of an empty chunk, panicked. An over-long chunk did not panic: its extra cells stayed, and a pruned and undone chunk came back at 256 cells. `get_tile` reads past the end as 0.
+      - `EditorCommand::apply` promises not to change the map when it returns an error. `PaintTileCommand` wrote its cells one by one with no error path.
+      - **Routes:** no Studio, MCP, CLI, browser or runtime path lets such a chunk reach a held map any more.
+        - Studio's and MCP's opens and recoveries refuse one (item 108).
+        - LDtk import, templates, samples and stamps build chunks only through `set_tile`.
+        - No `SceneEdit` carries chunk data.
+        - The runtime holds its scene read-only, and its painted layers refuse a bad chunk themselves.
+      - **What remains is programmatic:** a document parsed or built in code (`SceneDocument::from_json`, the public `chunks`, `StudioState::doc`), then painted.
+      - Navigation ("layer <name> has an invalid tile chunk length"), terrain sources (refused at parse), streaming painted layers ("invalid chunk <key> in painted layer <name>") and collision tiles (`None`) keep their own handling.
+    - **Reproduced at `192487e`** at the shared document layer, through the command bus every host's tile edit uses: `SceneEdit::Paint` executed on an `UndoStack`, on a map parsed with `from_json`. Ground chunk `0,0` held 255, 0 or 257 cells, beside a whole chunk `1,0`. Results:
+      - **Panics:**
+        - painting cell 15,15 into the 255-cell chunk (`index out of bounds: the len is 255 but the index is 255`, `document.rs:312`);
+        - erasing it (`:303`);
+        - any paint into the empty chunk (`:312`);
+        - any erase there (`:303`).
+      - **No panic:** a cell in range of the short chunk painted into it, and the long chunk painted.
+      - **Neighbours:** whole chunks, and the whole chunk beside the bad one, painted as expected.
+      - Studio and MCP cannot reach this through their interfaces, as above.
+    - **Fix (one judgement, item 108's):**
+      - New `TileLayerDoc::check_chunk_at(coord)` refuses, as `SceneSdkError::TileChunkLength` ("invalid tile chunk length in <layer>"), when the chunk holding the cell exists and is not `TILE_CHUNK_SIDE`² cells. It uses the same cell count as `check_tile_chunks` (new private `tile_chunk_cells`).
+      - `set_tile` now returns `Result<i32, SceneSdkError>` and refuses through it, changing nothing. Nothing is padded, truncated or repaired.
+      - `PaintTileCommand` checks every cell before writing, in apply and in undo, so a refused batch or undo changes nothing.
+      - `terrain::paint` checks the source cells and the display cells it will draw before writing either.
+      - Live terrain checks before writing, refuses, and puts its own layer back.
+      - Other callers: LDtk import propagates the error. The terrain bake and live terrain's start return it. Studio's template builders and the two examples paint only fresh layers, whose chunks `set_tile` makes, and say so in an `expect` (`FRESH_LAYER`). Tests unwrap.
+    - **What changed:**
+      - A write into a short or empty chunk is refused instead of panicking.
+      - A write into an over-long chunk is now refused too, where it used to paint. This is named: it is the judgement maps are opened with, and it stops the prune and undo from dropping or truncating the extra cells.
+      - `set_tile`'s signature now returns a `Result`, a public engine_scene API change.
+    - **Unchanged:**
+      - whole chunks: values, prune, previous values, coalescing;
+      - `get_tile`, and item 108's open and recovery refusals;
+      - validation, Play, export, navigation, terrain sources, streaming and collision tiles;
+      - `SceneTransaction` skipping an edit whose cell already reads its value (erasing past a bad chunk's end reads 0, so it is no edit);
+      - `tools/list`.
+    - **Proof:** new `engine_scene` `tile_chunk_writes` (4 tests, plus 4 with feature `terrain`, which the workspace run and `--all-features` enable; plain `cargo test -p engine_scene` skips them):
+      - **`set_tile`** on 255, 0 and 257 cells, first and last cell, paint and erase: refused in the shared words, and the map is unchanged.
+      - **The paint command,** the same cases:
+        - `SceneEdit::Paint` on an `UndoStack`;
+        - a `SceneTransaction`, dry run and commit;
+        - a batch whose first cell is in the whole chunk.
+        - Each is refused, with the map, revision and history unchanged.
+      - **Undo** of a two-cell paint, after one chunk is cut short: refused, nothing restored (not even the whole chunk's cell, restored first), and it stays undoable.
+      - **Neighbours:**
+        - whole chunks paint and erase their first and last cell, and the emptied chunk is pruned;
+        - far coordinates (`i32::MIN` and `i32::MAX`) paint new whole chunks;
+        - a cell in the whole chunk beside a bad one paints and undoes, with the bad chunk's cells kept exactly;
+        - reading past a bad chunk's end gives 0.
+      - **Terrain** (feature `terrain`, item 108's yard):
+        - with the Ground display chunk cut short, `terrain.paint` is refused with the map and history unchanged, and live terrain refuses the stroke with the map unchanged and its layer back;
+        - with a Collision source chunk cut short, a two-cell stroke whose first cell is in a whole chunk is refused ("invalid tile chunk length in Collision") with nothing written, through the paint command and through live terrain.
+      - **Old code:** the command-level tests (paint, transaction, batch, undo, terrain, live), run against the engine_scene source at `192487e`, all fail (4 of 4). The `set_tile` tests use the new `Result` and do not compile against the old API; the probe above shows its panics.
+      - **Mutations**, each failing a test:
+        - `set_tile`'s check dropped (direct indexing restored);
+        - apply's precheck dropped;
+        - undo's precheck dropped;
+        - terrain paint's source precheck dropped, and its display precheck dropped;
+        - live terrain's source precheck dropped, and its display precheck dropped.
+    - **Not proven:**
+      - Studio and MCP are not exercised, since neither can reach such a chunk; the hosts' tile edits run this same command code.
+      - Undo of a terrain stroke into a source chunk cut short afterwards is refused by the same prechecks, but has no test of its own.
+      - Ran on 64-bit native Linux only.
+    - **Run:**
+      - the full verify, after the fix (before the review's two extra source-chunk tests): engine_script 53; engine_scene 31, 43 with `project-files` and 55 with all features; engine_mcp 247; engine_editor 170; engine_sprite 23 with `scene` and 31 with `destruction`; area_streaming 5; destruction2d 6; playtest 4; clippy on 11 targets; WebGPU and WebGL2 backend checks 10 each; fmt; the workspace build;
+      - after the review: engine_scene 31, and 57 with all features; clippy native (`--all-features --all-targets`) and wasm32 for engine_scene; fmt;
+      - clippy `-D warnings` for every other crate touched: engine_editor and engine_scene on wasm32 too, plus engine_tilemap, engine_mcp, engine_sprite with `scene`, and the engine examples;
+      - a read-only review (code and tests lenses) with adversarial checks. It found no code fault. It found one test gap, the terrain source layer, now covered (above). It also corrected the transaction test's comment.
+      - `tools/list` is unchanged (no tool or schema changed).
+    - **Remains:** item 109's remains, unchanged, except that `set_tile` panicking on a short or empty chunk is closed:
+      - export's missing-transform sentence (parked Open item 7);
+      - the unreadable-settings leading-finding difference;
+      - run-time and save refusals;
+      - authored bodies after destructibles;
+      - Play logging every error finding while validation, export and the tool lead with the first;
+      - other pixels-per-metre scales judged only at run time;
+      - torn reads under the limit, and write by path;
+      - ordinary map open and load unbounded, and Studio saving and autosaving at any size;
+      - the open-time FIFO race and its `libc` dependency decision;
+      - no device/inode check off Unix;
+      - the aggregate export limits;
+      - browser Studio not reporting destructibles;
+      - the over-limit script held-copy difference, the registry difference, the non-UTF-8 wording, held-copy differences and held drafts unsaved;
+      - number spelling;
+      - the general `UnknownField` decision;
+      - no Studio dry-run UI;
+      - MCP loop preview and no held draft over MCP;
+      - decoding bounded only by the file limit;
+      - the check-to-use link race, and the two MCP-only link refusals.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-109).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-110).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
