@@ -640,6 +640,56 @@ impl EditorCommand for RemoveComponentCommand {
     }
 }
 
+/// Replaces the whole map with its crash-recovery copy as one entry on the ordinary
+/// [`UndoStack`]: undo puts back the map as it was, with the history before it still reachable,
+/// and redo installs the copy again. Each step advances the revision, as every edit does.
+/// Studio's Recover Crash Autosave and MCP's `scene_recover` both commit this, with the copy
+/// read by `document::recover_map`.
+pub struct RecoverMapCommand {
+    /// The map to swap in: the recovered copy until applied, then the map it replaced.
+    other: SceneDocument,
+}
+
+impl RecoverMapCommand {
+    /// The history entry's label.
+    pub const LABEL: &'static str = "Recover crash autosave";
+
+    /// Recovery of `recovered`, the map's copy as read back.
+    pub fn new(recovered: SceneDocument) -> Self {
+        Self { other: recovered }
+    }
+}
+
+impl EditorCommand for RecoverMapCommand {
+    fn label(&self) -> &str {
+        Self::LABEL
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        std::mem::swap(doc, &mut self.other);
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        std::mem::swap(doc, &mut self.other);
+        Ok(())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 // ---------------- UndoStack ----------------
 
 /// Bounded undo/redo command history tracking save-dirty state (`EDITOR_DESIGN.md` `S7`).

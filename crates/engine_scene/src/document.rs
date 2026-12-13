@@ -844,6 +844,15 @@ pub fn load_map_recovery(scene: &Path) -> Result<Option<SceneDocument>, SceneSdk
         .transpose()
 }
 
+/// Map `scene`'s recovery copy read back for recovering it ([`load_map_recovery`]), refused as
+/// "it no longer exists" when there is none. Studio's Recover Crash Autosave and MCP's
+/// `scene_recover` read the copy again with this when recovering, and install it as one
+/// [`crate::RecoverMapCommand`].
+#[cfg(not(target_family = "wasm"))]
+pub fn recover_map(scene: &Path) -> Result<SceneDocument, SceneSdkError> {
+    load_map_recovery(scene)?.ok_or_else(|| SceneSdkError::Io("it no longer exists".to_owned()))
+}
+
 /// Whether map `scene`'s recovery copy is offered: `None` when there is none, `Ok` when
 /// recovering it would be accepted ([`load_map_recovery`]), or else the refusal recovering gives.
 /// Studio's File menu, status note and start screen offer the copy with this, and MCP's

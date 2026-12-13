@@ -66,7 +66,7 @@ pub mod tween;
 pub use proxy::SceneProxySource;
 
 pub use commands::{
-    DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand,
+    DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand, RecoverMapCommand,
     RemoveComponentCommand, SetPropertyCommand, SetTilesetCommand, UndoStack,
 };
 pub use document::{
