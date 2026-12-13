@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705), and a destructible placed beyond the side view's 1,000,000 px is judged once, where its transform places it, before Play (item 96, hub #2708), a body the 2D solver would refuse is judged once, in the world every host stands destructibles in, before Play (item 97, hub #2712), a recipe alone whose cooked structure its check refuses is reported before Play (item 98, hub #2719), and Studio offers a map's crash-recovery copy only while recovering it would be accepted (item 99, hub #2722). MCP map recovery was blocked on a decision (item 100, hub #2727); on Peter's ruling, map recovery is one undoable entry in Studio and over MCP's `scene_recover` (item 101, hub #2730), and MCP's `scene_save` clears the map's recovery copy as Studio's save does (item 102, hub #2734), and, for a map opened through a link, MCP offers, recovers and clears the link's own copy, as Studio does (item 103, hub #2737). The `destruction` tool and Studio's inspector now call an uncooked destructible an error, as Play, validation and export do (item 104, hub #2740), and lead with a missing transform as validation and export do (item 105, hub #2743). Studio's Play and MCP's `debug_session` list a destructible with no transform once instead of skipping it silently (item 106, hub #2746), and validation's missing-transform problem carries that shared finding (item 107, hub #2749). Studio now refuses maps and recovery copies whose tile chunks are not 16 by 16, as MCP does, with one shared judgement (item 108, hub #2752), and preflight and export refuse audio, particle, rig and terrain settings in Play's and validation's words (item 109, hub #2755). Writing a tile into a chunk that is not 16 by 16, in a map built or parsed in code, is refused in the same words instead of panicking, and a refused paint, undo or terrain stroke changes nothing (item 110, hub #2758).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643) or does not compile (item 71, hub #2645), and a material, sound or image file it names that is missing (item 72, hub #2647), a behavior parameter override Play and export refuse (item 73, hub #2652), a material file export refuses because its definition does not parse or validate (item 74, hub #2654), a material's missing shader or texture (item 75, hub #2656), a file larger than export reads for it (item 76, hub #2658), a destructible's cooked structure file its check refuses (item 77, hub #2660), a recipe set together with a structure file (item 78, hub #2662), an uncooked destructible (item 79, hub #2664), a destructible with no transform (item 80, hub #2666), a sound sidecar export refuses (item 81, hub #2668), a file export cannot open (item 82, hub #2670; the aggregate export limits stay with export), the loop tab now reads a sound's metadata bounded, as export does (item 83, hub #2673), preflight judges a material's shader and textures as the export's copy reads them (item 84, hub #2675), export refuses a transform the registry refuses (item 85, hub #2678), any other component the registry refuses (item 86, hub #2680), any component that validates but does not apply (item 87, hub #2682), validation reports such a component (item 88, hub #2685), the loop tab reads its track as export does (item 89, hub #2687), loop points are read and set over MCP (item 90, hub #2689), the shared crash-recovery read is bounded (item 91, hub #2691), the map's recovery-copy read is bounded (item 92, hub #2693), the rename reads each map whole as the file it checked (item 93, hub #2696), a structure whose structural pieces have no shape is judged once, in the shared check (item 94, hub #2701), a structure whose gravity is not along -y is judged once, in the shared 2D rule, before Play (item 95, hub #2705), and a destructible placed beyond the side view's 1,000,000 px is judged once, where its transform places it, before Play (item 96, hub #2708), a body the 2D solver would refuse is judged once, in the world every host stands destructibles in, before Play (item 97, hub #2712), a recipe alone whose cooked structure its check refuses is reported before Play (item 98, hub #2719), and Studio offers a map's crash-recovery copy only while recovering it would be accepted (item 99, hub #2722). MCP map recovery was blocked on a decision (item 100, hub #2727); on Peter's ruling, map recovery is one undoable entry in Studio and over MCP's `scene_recover` (item 101, hub #2730), and MCP's `scene_save` clears the map's recovery copy as Studio's save does (item 102, hub #2734), and, for a map opened through a link, MCP offers, recovers and clears the link's own copy, as Studio does (item 103, hub #2737). The `destruction` tool and Studio's inspector now call an uncooked destructible an error, as Play, validation and export do (item 104, hub #2740), and lead with a missing transform as validation and export do (item 105, hub #2743). Studio's Play and MCP's `debug_session` list a destructible with no transform once instead of skipping it silently (item 106, hub #2746), and validation's missing-transform problem carries that shared finding (item 107, hub #2749). Studio now refuses maps and recovery copies whose tile chunks are not 16 by 16, as MCP does, with one shared judgement (item 108, hub #2752), and preflight and export refuse audio, particle, rig and terrain settings in Play's and validation's words (item 109, hub #2755). Writing a tile into a chunk that is not 16 by 16, in a map built or parsed in code, is refused in the same words instead of panicking, and a refused paint, undo or terrain stroke changes nothing (item 110, hub #2758). Studio's Play refuses an attached script that is not UTF-8 text in validation's and export's words instead of calling it missing, through validation's own judgement (item 111, hub #2760).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -1090,7 +1090,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **One broken script shared by several entities:** refused by Play and export.
       - **Broken held copy over a good file:** Studio's Play refused it; export passed.
       - **Good held copy over a broken file:** Play passed; export refused it.
-      - **Non-UTF-8 script:** Studio does not load it, so its Play calls it "missing"; export refuses it with "is not UTF-8 text". Widened plainly: this is the same read-then-compile path export uses, so validation reports it as not compiling, with no location. A script over 256 KiB takes the same path and is reported with export's read error.
+      - **Non-UTF-8 script:** Studio does not load it, so its Play calls it "missing" (until item 111: Play now refuses it in export's words); export refuses it with "is not UTF-8 text". Widened plainly: this is the same read-then-compile path export uses, so validation reports it as not compiling, with no location. A script over 256 KiB takes the same path and is reported with export's read error.
       - **Already reported, one problem each and not reported twice:** a missing script, an empty path (item 70) and an outside path (the component's own validation).
     - **Fix, in the shared path, with no MCP-only check and no new tool:**
       - **One compile entry point:** `engine_script::scene_play::check_scripts` is the structured form of `compile_scripts` (export's messages are byte for byte unchanged), and `failing_scripts` finds every script it refuses. It sets each refused script aside and checks the rest again, so one broken script does not hide another, and a linking error is charged to the scripts that extend.
@@ -1130,7 +1130,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **export proofs:** they pass on Chromium WebGPU and WebGL2 with the backend asserted, and the three native destruction digests are unchanged. These ran just before `ScriptsError::diagnostic` was boxed for clippy. The boxing is type-only, and its strings are pinned by the `check_scripts` unit test.
     - **Remains:**
       - **Registries can differ:** Studio compiles with its project's behavior registry, while export (and so MCP's validation) uses the default one. A project whose `patina.project.json` adds actions can be clean in Studio and refused by MCP and export. This disagreement between Play and export predates this change and is not changed here.
-      - **Wording differs for a non-UTF-8 script:** Studio's Play calls it missing, while validation and export say it is not UTF-8.
+      - **Wording differs for a non-UTF-8 script:** Studio's Play calls it missing, while validation and export say it is not UTF-8. (Closed by item 111.)
       - **Held copies:** Studio and MCP still differ where Studio holds a copy that differs from the file, as each host's Play or export does.
       - **Not reported:** missing non-script assets (sounds, materials; fixed in item 72, hub #2647) and an attached script's parameter errors, which export finds when it starts instances (item 73, hub #2652).
       - **Only the two script problems carry a code** (item 72 adds a third).
@@ -3504,7 +3504,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - no device/inode check off Unix;
       - the aggregate export limits;
       - browser Studio not reporting destructibles;
-      - the over-limit script held-copy difference, the registry difference, the non-UTF-8 wording, held-copy differences and held drafts unsaved;
+      - the over-limit script held-copy difference, the registry difference, the non-UTF-8 wording (closed by item 111), held-copy differences and held drafts unsaved;
       - number spelling;
       - the general `UnknownField` decision;
       - no Studio dry-run UI;
@@ -3512,11 +3512,103 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - decoding bounded only by the file limit;
       - the check-to-use link race, and the two MCP-only link refusals.
 
+111. **Studio's Play refuses a script that is not UTF-8 text in validation's and export's words, not as missing (hub #2760, queue item 3).**
+    - **From code at `e74329d`:**
+      - Studio loads attached scripts with `std::fs::read_to_string`. A file that is not UTF-8 text fails to load, so Studio does not hold it.
+      - Play's branch for a script Studio does not hold said "Play didn't start because `<script>` (attached to #N) is missing."
+      - For any script Studio does not hold, Studio's Problems list and MCP's `scene_validate` read the project file as export does (item 71: `export::read_script`).
+      - MCP has no Play that compiles scripts: its `scene_validate`, preflight and export are its only judges of a script. Browser Studio has no project files and still calls a script it does not hold missing, as its validation does.
+    - **Reproduced at `e74329d`** on the item 71 fixture, with `guide.pscript` written as bytes that are not UTF-8.
+      - **Shared** by Rowan (#2) and the kit's instance (#12):
+        - Studio's Play: "Play didn't start because `behaviors/guide.pscript` (attached to #2) is missing."
+        - Studio's Problems list and MCP's `scene_validate`: `scene.script_uncompilable` on #2 and #12, each "Entity #N's script `behaviors/guide.pscript` does not compile (behaviors/guide.pscript is not UTF-8 text), …", diagnostic title "behaviors/guide.pscript is not UTF-8 text", no code or location.
+        - Preflight and export: "behaviors/guide.pscript is not UTF-8 text".
+      - **The instance alone** (#2 given a good copy elsewhere): the same, with Play saying "(attached to #12) is missing."
+      - **Neighbours, unchanged by this slice:**
+        - **Missing, empty and outside-project scripts:** each is "missing" to Play, with one validation problem each.
+        - **An uncompilable UTF-8 script:** "Play didn't start because guide.pscript line 4 has an error (PS0001). Your draft is safe."
+        - **A valid script:** Play starts.
+        - **A good copy Studio holds over a file that is not UTF-8:** Play starts and Studio's Problems list is clean, judged by the copy as item 71 records. MCP reports the file.
+    - **Fix (one judgement, validation's):**
+      - New `engine_sprite::project_checks::project_script(root, rel)` decides what validation already decided for a script the host does not hold:
+        - no such project (a root that does not exist, such as the empty root a relative scene path gives, which validation already dropped) or no such file: missing;
+        - otherwise the file is read as export reads it, giving its source or export's reason (`export::read_script`).
+      - Validation's `project_scripts` now calls it, so its behaviour is unchanged.
+      - Studio's Play calls it too, on native, for a script Studio does not hold. When the file is there and export's read refuses it, Play refuses with that reason: banner "Play didn't start: <reason>", logged, and the error's reason is export's words byte for byte. Otherwise Play says "missing" as before.
+      - A new private `StudioState::validation_root` is the project root validation already used, shared by both.
+    - **What changed:**
+      - Play's words for a script file that is not UTF-8 text.
+      - **Named:** the same judgement also gives export's words for a file that is there but cannot be read (permission denied) or is over the 256 KiB script cap and failed Studio's load, where Play said "missing". Validation and export already said this.
+      - **Unchanged:**
+        - validation codes, messages and locations; preflight and export wording;
+        - missing, empty and outside scripts; valid and uncompilable UTF-8 scripts;
+        - held copies, the over-limit held copy, and the registry difference;
+        - browser Studio, MCP and `tools/list` (no tool or schema changed).
+      - A readable file Studio does not hold still says "missing" to Play, as before. Opening a project or a map loads every script it references, so this needs, for example, a file created outside Studio afterwards. It is a held-copy difference and is not taken.
+    - **Proof:** new tests in `engine_mcp` `uncompilable_script` (now 10):
+      - **Play's refusal,** for the shared script and for the instance alone:
+        - Play is refused with `ValidationFailed { field: "asset", reason: "<script> is not UTF-8 text" }`, the same words as validation's diagnostic title and preflight's message, never "missing", and the banner and the Play-blocked banner read "Play didn't start: <reason>";
+        - no preview starts;
+        - exactly one problem per entity, alike in Studio and MCP;
+        - validating, preflight and starting Play change no file (every file under the project compared byte for byte, except the MCP session's own lock);
+        - writing the file back as valid UTF-8 and reopening clears it in both hosts, and Play starts. In the same Studio session Play still says missing: see Newly seen.
+      - **Neighbours keep their words:**
+        - missing, empty and outside scripts keep Play's exact "missing" banner;
+        - an uncompilable script keeps its exact line banner;
+        - a valid script starts;
+        - a good held copy over a file that is not text starts Play and is clean in Studio, while MCP reports both entities and the file is untouched.
+      - **The root:** `engine_sprite` `project_script` unit test. A root that does not exist has no scripts, even when the path resolves against the working directory, so Play and validation see the same project. This was found in review: Play first passed the root without validation's `exists()` filter, and with a relative `--scene` path it would have said "not UTF-8 text" where Problems said missing. The filter now lives in `project_script`.
+      - **Old code:** the Play test fails on the `e74329d` sources of `state.rs` and `project_checks.rs` ("…(attached to #2) is missing.").
+      - **Mutations,** each failing tests:
+        - dropping Play's judgement, which restores "missing", fails 1;
+        - `project_script` treating a file export cannot read as missing fails 3;
+        - dropping `project_script`'s `exists()` filter fails 1.
+      - The existing `uncompilable_script`, `missing_script` and other MCP and Studio tests pass.
+    - **Not proven:**
+      - The permission-denied and over-cap cases have no test of their own.
+      - For those two, Play and validation give export's reason without the "Scene entity N script <path>:" that export puts before it. Validation already differed from export there. For a non-UTF-8 file all three agree byte for byte.
+      - Browser Studio is unchanged and untested here.
+      - 64-bit native Linux only.
+    - **Run:**
+      - the full verify on the final code: engine_script 53; engine_scene 31, 43 with `project-files` and 57 with all features; engine_mcp 249; engine_editor 170; engine_sprite 23 with `scene` and 32 with `destruction`; area_streaming 5; destruction2d 6; playtest 4; clippy on 11 targets; WebGPU and WebGL2 backend checks 10 each; fmt; the workspace build;
+      - an earlier full run, before the review's root fix, does not count, because sources changed while it ran;
+      - clippy `-D warnings`: engine_editor, engine_mcp and engine_sprite (`scene`, all features), plus engine_editor and engine_sprite on wasm32;
+      - two read-only reviews (code and tests/docs lenses) with adversarial checks:
+        - the first found the root difference, now fixed and tested (above);
+        - the second found no code fault;
+        - their doc corrections are applied;
+      - `tools/list` is unchanged (no tool or schema changed).
+    - **Newly seen, not taken:**
+      - Studio's Files panel still marks an attached script it could not load (not UTF-8, unreadable) as Missing, while MCP's `project_files` reports the file as not missing.
+      - A script fixed outside Studio after it failed to load is still "missing" to Play until the map or project is opened again. This is a held-copy difference.
+      - With a relative `--scene` path and no Files project, the inferred root is the empty path. Validation (unchanged) and now Play both treat it as no project and call every script Studio does not hold missing, a script that is not UTF-8 included. Resolving that root is separate work.
+    - **Remains:** item 110's remains, unchanged, except that the non-UTF-8 wording is closed:
+      - export's missing-transform sentence (parked Open item 7);
+      - the unreadable-settings leading-finding difference;
+      - run-time and save refusals;
+      - authored bodies after destructibles;
+      - Play logging every error finding while validation, export and the tool lead with the first;
+      - other pixels-per-metre scales judged only at run time;
+      - torn reads under the limit, and write by path;
+      - ordinary map open and load unbounded, and Studio saving and autosaving at any size;
+      - the open-time FIFO race and its `libc` dependency decision;
+      - no device/inode check off Unix;
+      - the aggregate export limits;
+      - browser Studio not reporting destructibles;
+      - the over-limit script held-copy difference, the registry difference, held-copy differences and held drafts unsaved;
+      - number spelling;
+      - the general `UnknownField` decision;
+      - no Studio dry-run UI;
+      - MCP loop preview and no held draft over MCP;
+      - decoding bounded only by the file limit;
+      - the check-to-use link race, and the two MCP-only link refusals;
+      - newly seen here: the Files panel's Missing marker for a script Studio could not load, a script fixed outside Studio staying "missing" to Play until reopened, and the empty root of a relative `--scene` path.
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-110).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-111).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
