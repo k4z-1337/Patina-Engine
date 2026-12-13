@@ -1690,39 +1690,48 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
         }
     };
 
-    // Sort sprites deterministically by (RenderLayer2d, sort_y + foot_offset, stable_id, seq).
-    let mut ground_sprites = Vec::new();
-    let mut actor_sprites = Vec::new();
-    let mut ui_sprites = Vec::new();
+    // Sort sprites deterministically via the shared `SortKey2d` + `SortingGroup2d` resolver,
+    // honoring explicit `ObliqueSprite2d::foot_px` overrides identically to GPU `render_oblique`.
+    let effective_sprites: Vec<Sprite2d> = sprites
+        .iter()
+        .map(|os| {
+            let mut sp = os.sprite;
+            if let Some(fp) = os.foot_px
+                && fp[0].is_finite()
+                && fp[1].is_finite()
+            {
+                sp.sort_y = fp[1];
+                if let Some(mut ys) = sp.ysort {
+                    ys.foot_offset_y = 0.0;
+                    sp.ysort = Some(ys);
+                }
+            }
+            sp
+        })
+        .collect();
+    let anchors =
+        crate::renderer::collect_shared_group_anchors_2d(effective_sprites.iter().enumerate());
+    let mut ground_sprites: Vec<(crate::sort_key::SortKey2d, u64, usize, &ObliqueSprite2d)> =
+        Vec::new();
+    let mut actor_sprites: Vec<(crate::sort_key::SortKey2d, u64, usize, &ObliqueSprite2d)> =
+        Vec::new();
+    let mut ui_sprites: Vec<(crate::sort_key::SortKey2d, u64, usize, &ObliqueSprite2d)> =
+        Vec::new();
     for (seq, os) in sprites.iter().enumerate() {
-        let rl = os
-            .sprite
-            .sorting_group
-            .filter(|g| g.group_id != 0)
-            .map_or_else(|| os.sprite.effective_inner_layer(), |g| g.layer);
+        let key =
+            crate::renderer::resolve_sprite_sort_key_2d(&effective_sprites[seq], seq, &anchors);
+        let rl = key.outer_layer();
         if rl >= RenderLayer2d::UI {
-            ui_sprites.push((seq, os));
+            ui_sprites.push((key, os.sprite.stable_id, seq, os));
         } else if rl < RenderLayer2d::ACTORS || meshes.is_empty() {
-            ground_sprites.push((seq, os));
+            ground_sprites.push((key, os.sprite.stable_id, seq, os));
         } else {
-            actor_sprites.push((seq, os));
+            actor_sprites.push((key, os.sprite.stable_id, seq, os));
         }
     }
-    let sort_fn = |list: &mut Vec<(usize, &ObliqueSprite2d)>| {
-        list.sort_by(|(sa, a), (sb, b)| {
-            let la = a.sprite.effective_inner_layer();
-            let lb = b.sprite.effective_inner_layer();
-            let fa = a.resolved_foot_f64()[1];
-            let fb = b.resolved_foot_f64()[1];
-            la.cmp(&lb)
-                .then_with(|| fa.total_cmp(&fb))
-                .then_with(|| a.sprite.stable_id.cmp(&b.sprite.stable_id))
-                .then_with(|| sa.cmp(sb))
-        });
-    };
-    sort_fn(&mut ground_sprites);
-    sort_fn(&mut actor_sprites);
-    sort_fn(&mut ui_sprites);
+    ground_sprites.sort_unstable_by_key(|&(k, id, s, _)| (k, id, s));
+    actor_sprites.sort_unstable_by_key(|&(k, id, s, _)| (k, id, s));
+    ui_sprites.sort_unstable_by_key(|&(k, id, s, _)| (k, id, s));
 
     let draw_sprite_cpu = |os: &ObliqueSprite2d,
                            test_depth: bool,
@@ -1730,7 +1739,13 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
                            out_buf: &mut [u8],
                            z_buf: &mut [f32]| {
         let sp = &os.sprite;
-        if sp.size_px[0] <= 0.0 || sp.size_px[1] <= 0.0 {
+        if !sp.pos_px[0].is_finite()
+            || !sp.pos_px[1].is_finite()
+            || !sp.size_px[0].is_finite()
+            || !sp.size_px[1].is_finite()
+            || sp.size_px[0] <= 0.0
+            || sp.size_px[1] <= 0.0
+        {
             return;
         }
         let Some((tw, th, tbytes)) = resolve_tex(sp.texture) else {
@@ -1743,7 +1758,12 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
         let sh = f64::from(sp.size_px[1]);
         let piv_x = rel_pos_x + f64::from(eff_piv[0]) * sw;
         let piv_y = rel_pos_y + f64::from(eff_piv[1]) * sh;
-        let (sin_a, cos_a) = f64::from(sp.rotation_rad).sin_cos();
+        let rot = if sp.rotation_rad.is_finite() {
+            f64::from(sp.rotation_rad)
+        } else {
+            0.0
+        };
+        let (sin_a, cos_a) = rot.sin_cos();
         let shear = if sp.sway_shear_x.is_finite() {
             f64::from(sp.sway_shear_x)
         } else {
@@ -1760,6 +1780,36 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
         let foot = os.resolved_foot_f64();
         let foot_rel = [foot[0] - ox, foot[1] - oy];
         let valid_proxy = os.proxy.as_ref().filter(|p| p.validate().is_ok());
+        let base_h = if os.base_height.is_finite() {
+            os.base_height
+        } else {
+            0.0
+        };
+        let clean_tint = [
+            if sp.tint[0].is_finite() {
+                sp.tint[0].max(0.0)
+            } else {
+                0.0
+            },
+            if sp.tint[1].is_finite() {
+                sp.tint[1].max(0.0)
+            } else {
+                0.0
+            },
+            if sp.tint[2].is_finite() {
+                sp.tint[2].max(0.0)
+            } else {
+                0.0
+            },
+            if sp.tint[3].is_finite() {
+                sp.tint[3].clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        ];
+        if clean_tint[3] <= 0.0 {
+            return;
+        }
 
         for py in 0..height {
             let rel_wy = (f64::from(py) + 0.5) * view_h / f64::from(height);
@@ -1782,12 +1832,12 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
                 let v = v0 + (v1 - v0) * (cv as f32);
                 let texel = sample_nearest(Some((tw, th, tbytes)), u, v);
                 let col = [
-                    texel[0] * sp.tint[0],
-                    texel[1] * sp.tint[1],
-                    texel[2] * sp.tint[2],
-                    texel[3] * sp.tint[3],
+                    texel[0] * clean_tint[0],
+                    texel[1] * clean_tint[1],
+                    texel[2] * clean_tint[2],
+                    texel[3] * clean_tint[3],
                 ];
-                if col[3] <= 0.0 {
+                if !col[3].is_finite() || col[3] <= 0.0 {
                     continue;
                 }
                 let p_idx =
@@ -1803,13 +1853,17 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
                         #[allow(clippy::cast_possible_truncation)]
                         let sy = ((rel_wy - foot_rel[1]) as f32) * inv_ts;
                         let rec = reconstruct_proxy_2d(&proxy.parts, false, None, sx, sy);
-                        if rec.part.is_some() {
+                        if rec.part.is_some() && rec.h.is_finite() {
                             h_local = rec.h * proxy.texel_scale;
                         }
                     }
-                    let h = os.base_height + h_local;
+                    let h = base_h + h_local;
                     #[allow(clippy::cast_possible_truncation)]
-                    let d = (((rel_wy as f32) + 2.0 * h) * dz + wz_rel).clamp(0.0, 1.0);
+                    let raw_d = ((rel_wy as f32) + 2.0 * h) * dz + wz_rel;
+                    if !raw_d.is_finite() {
+                        continue;
+                    }
+                    let d = raw_d.clamp(0.0, 1.0);
                     if d > z_buf[p_idx] {
                         continue;
                     }
@@ -1823,7 +1877,7 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
     };
 
     // 1. Ground sprites (no depth test/write).
-    for (_, os) in &ground_sprites {
+    for &(_, _, _, os) in &ground_sprites {
         draw_sprite_cpu(os, false, &mut resolve_texture, out_rgba8, &mut depth_buf);
     }
 
@@ -1902,12 +1956,12 @@ pub fn rasterize_oblique_scene_cpu_2d<'a, F>(
     }
 
     // 3. Crossing actor sprites (depth test LessEqual, no depth write).
-    for (_, os) in &actor_sprites {
+    for &(_, _, _, os) in &actor_sprites {
         draw_sprite_cpu(os, true, &mut resolve_texture, out_rgba8, &mut depth_buf);
     }
 
     // 4. UI overlay sprites (no depth test/write).
-    for (_, os) in &ui_sprites {
+    for &(_, _, _, os) in &ui_sprites {
         draw_sprite_cpu(os, false, &mut resolve_texture, out_rgba8, &mut depth_buf);
     }
 }

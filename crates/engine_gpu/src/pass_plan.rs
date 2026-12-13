@@ -267,6 +267,15 @@ impl PassPlan {
                     });
                 }
             }
+            let mut seen_outputs: BTreeSet<&str> = BTreeSet::new();
+            for out in &pass.outputs {
+                if !seen_outputs.insert(out.as_str()) {
+                    return Err(PassValidationError::ReadWriteHazard {
+                        pass: pass.name.clone(),
+                        target: out.clone(),
+                    });
+                }
+            }
             if let Some(fb) = &pass.fallback_pass {
                 let Some(&fb_idx) = pass_index.get(fb.as_str()) else {
                     return Err(PassValidationError::MissingFallbackPass {
@@ -318,7 +327,7 @@ impl PassPlan {
         let mut must_run: Vec<bool> = self
             .passes
             .iter()
-            .map(|p| !fallback_targets.contains(p.name.as_str()) && p.enabled && !p.optional)
+            .map(|p| !fallback_targets.contains(p.name.as_str()) && !p.optional)
             .collect();
         let mut queue: VecDeque<usize> = fallback_in_degree
             .iter()
@@ -332,9 +341,14 @@ impl PassPlan {
                 statuses.insert(pass.name.clone(), ResolvedPassStatus::Disabled);
             } else if !pass.enabled {
                 if must_run[idx] {
+                    let requirement = if fallback_targets.contains(pass.name.as_str()) {
+                        "fallback pass is disabled".to_owned()
+                    } else {
+                        "required pass is disabled".to_owned()
+                    };
                     return Err(PassValidationError::UnsupportedRequiredPass {
                         pass: pass.name.clone(),
-                        requirement: "fallback pass is disabled".to_owned(),
+                        requirement,
                         active_tier: caps.tier,
                     });
                 }

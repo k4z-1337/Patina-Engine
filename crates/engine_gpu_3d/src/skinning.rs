@@ -898,18 +898,57 @@ fn quat_from_unit_vecs(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
     Quat::from_rotation_arc(f, t)
 }
 
-fn world_parent_rotation(skeleton: &Skeleton3d, worlds: &[Mat4], joint_idx: usize) -> Quat {
+fn world_parent_rotation(
+    skeleton: &Skeleton3d,
+    worlds: &[Mat4],
+    local_poses: &[JointTransform3d],
+    joint_idx: usize,
+) -> Quat {
     let Some(parent_u32) = skeleton.joints.get(joint_idx).and_then(|j| j.parent) else {
         return Quat::IDENTITY;
     };
     let Ok(parent_idx) = usize::try_from(parent_u32) else {
         return Quat::IDENTITY;
     };
-    let Some(&parent_mat) = worlds.get(parent_idx) else {
-        return Quat::IDENTITY;
-    };
-    let (_, rot, _) = parent_mat.to_scale_rotation_translation();
-    norm_quat(rot)
+    if let Some(&parent_mat) = worlds.get(parent_idx) {
+        let det = parent_mat.determinant();
+        let lx = parent_mat.x_axis.truncate().length_squared();
+        let ly = parent_mat.y_axis.truncate().length_squared();
+        let lz = parent_mat.z_axis.truncate().length_squared();
+        if parent_mat.is_finite()
+            && det.is_finite()
+            && det > 1e-8
+            && lx > 1e-10
+            && ly > 1e-10
+            && lz > 1e-10
+        {
+            let (_, rot, _) = parent_mat.to_scale_rotation_translation();
+            return norm_quat(rot);
+        }
+    }
+    // Singular / zero-scale / mirrored ancestor fallback: compose ancestor local unit quaternions
+    // directly from root to `parent_idx` (cycle-guarded) without dividing by zero scale axes.
+    let count = skeleton.joints.len();
+    let mut chain = Vec::new();
+    let mut cur = Some(parent_idx);
+    while let Some(idx) = cur {
+        if idx >= count || chain.contains(&idx) {
+            break;
+        }
+        chain.push(idx);
+        cur = skeleton.joints[idx]
+            .parent
+            .and_then(|p| usize::try_from(p).ok());
+    }
+    let mut acc = Quat::IDENTITY;
+    for &idx in chain.iter().rev() {
+        let tr = local_poses
+            .get(idx)
+            .copied()
+            .unwrap_or(skeleton.joints[idx].rest_local);
+        acc = norm_quat(acc * norm_quat(Quat::from_array(tr.rotation)));
+    }
+    acc
 }
 
 /// Solves analytic Law-of-Cosines 2-bone Inverse Kinematics in place on `local_poses`.
@@ -1027,7 +1066,7 @@ pub fn solve_two_bone_ik(
     let u_cur = (p_mid - p_root).normalize_or(Vec3::Y);
     let u_des = (desired_mid - p_root).normalize_or(Vec3::Y);
     let q_root_delta_world = quat_from_unit_vecs(u_cur, u_des, bend_dir);
-    let parent_rot_root = world_parent_rotation(skeleton, &worlds_0, root_i);
+    let parent_rot_root = world_parent_rotation(skeleton, &worlds_0, local_poses, root_i);
     let q_root_local_old = norm_quat(Quat::from_array(local_poses[root_i].rotation));
     let q_root_local_new = norm_quat(
         parent_rot_root.conjugate() * q_root_delta_world * parent_rot_root * q_root_local_old,
@@ -1047,7 +1086,7 @@ pub fn solve_two_bone_ik(
     let l_cur = (p_end1 - p_mid1).normalize_or(Vec3::Y);
     let l_des = (desired_end - p_mid1).normalize_or(Vec3::Y);
     let q_mid_delta_world = quat_from_unit_vecs(l_cur, l_des, bend_dir);
-    let parent_rot_mid = world_parent_rotation(skeleton, &worlds_1, mid_i);
+    let parent_rot_mid = world_parent_rotation(skeleton, &worlds_1, local_poses, mid_i);
     let q_mid_local_old = norm_quat(Quat::from_array(local_poses[mid_i].rotation));
     let q_mid_local_new = norm_quat(
         parent_rot_mid.conjugate() * q_mid_delta_world * parent_rot_mid * q_mid_local_old,
@@ -1310,7 +1349,7 @@ pub fn solve_fabrik_ik(
         let cur_dir = (p_next - p_cur).normalize_or(Vec3::Y);
         let des_dir = (pts[i + 1] - pts[i]).normalize_or(cur_dir);
         let q_delta_world = quat_from_unit_vecs(cur_dir, des_dir, fallback_axis);
-        let parent_rot = world_parent_rotation(skeleton, &worlds_cur, j_idx);
+        let parent_rot = world_parent_rotation(skeleton, &worlds_cur, local_poses, j_idx);
         let q_local_old = norm_quat(Quat::from_array(local_poses[j_idx].rotation));
         let q_local_new =
             norm_quat(parent_rot.conjugate() * q_delta_world * parent_rot * q_local_old);

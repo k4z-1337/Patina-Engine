@@ -961,10 +961,11 @@ impl TilemapChunk2d {
                 {
                     continue;
                 }
-                let resolved_id = anim_rules
+                let resolved_raw = anim_rules
                     .iter()
-                    .find(|r| r.base_tile_id == base_id)
+                    .find(|r| (r.base_tile_id & TILE_ID_MASK) == base_id)
                     .map_or(base_id, |r| r.resolve_tile_id(tick));
+                let resolved_id = resolved_raw & TILE_ID_MASK;
                 if resolved_id == 0 {
                     continue;
                 }
@@ -980,8 +981,8 @@ impl TilemapChunk2d {
 
                 let mut sp = Sprite2d::new(self.texture, [px, py], [tw, th]);
                 sp.uv_rect = [u0, v0, u1, v1];
-                sp.flip_x = (raw & TILE_FLIP_X) != 0;
-                sp.flip_y = (raw & TILE_FLIP_Y) != 0;
+                sp.flip_x = ((raw ^ resolved_raw) & TILE_FLIP_X) != 0;
+                sp.flip_y = ((raw ^ resolved_raw) & TILE_FLIP_Y) != 0;
                 sp.normal_texture = self.normal_texture;
                 sp.layer = self.layer;
                 sp.blend = self.blend;
@@ -1103,10 +1104,11 @@ impl TilemapChunk2d {
                 {
                     continue;
                 }
-                let resolved_id = anim_rules
+                let resolved_raw = anim_rules
                     .iter()
-                    .find(|r| r.base_tile_id == base_id)
+                    .find(|r| (r.base_tile_id & TILE_ID_MASK) == base_id)
                     .map_or(base_id, |r| r.resolve_tile_id(tick));
+                let resolved_id = resolved_raw & TILE_ID_MASK;
                 if resolved_id == 0 {
                     continue;
                 }
@@ -1123,8 +1125,8 @@ impl TilemapChunk2d {
                 let mut sp =
                     IndexedSprite2d::new(index_texture, palette, resolved_row, [px, py], [tw, th]);
                 sp.uv_rect = [u0, v0, u1, v1];
-                sp.flip_x = (raw & TILE_FLIP_X) != 0;
-                sp.flip_y = (raw & TILE_FLIP_Y) != 0;
+                sp.flip_x = ((raw ^ resolved_raw) & TILE_FLIP_X) != 0;
+                sp.flip_y = ((raw ^ resolved_raw) & TILE_FLIP_Y) != 0;
                 sp.layer = self.layer;
                 sp.blend = self.blend;
                 sp.sort_y = py + th;
@@ -1189,13 +1191,14 @@ impl TilemapChunk2d {
                 }
                 let col_i = i32::try_from(col).unwrap_or(i32::MAX);
                 let cx = cell_origin[0].saturating_add(col_i);
-                let resolved_id = hashed_anims
+                let resolved_raw = hashed_anims
                     .iter()
                     .find(|(bid, _)| (*bid & TILE_ID_MASK) == base_id)
                     .and_then(|(_, anim)| {
                         anim.resolve_tile_id_at_cell(tick, fixed_hz, cx, cy, salt)
                     })
                     .unwrap_or(base_id);
+                let resolved_id = resolved_raw & TILE_ID_MASK;
                 if resolved_id == 0 {
                     continue;
                 }
@@ -1209,8 +1212,8 @@ impl TilemapChunk2d {
 
                 let mut sp = Sprite2d::new(self.texture, [px, py], [tw, th]);
                 sp.uv_rect = [u0, v0, u0 + inv_atlas_w, v0 + inv_atlas_h];
-                sp.flip_x = (raw & TILE_FLIP_X) != 0;
-                sp.flip_y = (raw & TILE_FLIP_Y) != 0;
+                sp.flip_x = ((raw ^ resolved_raw) & TILE_FLIP_X) != 0;
+                sp.flip_y = ((raw ^ resolved_raw) & TILE_FLIP_Y) != 0;
                 sp.normal_texture = self.normal_texture;
                 sp.layer = self.layer;
                 sp.blend = self.blend;

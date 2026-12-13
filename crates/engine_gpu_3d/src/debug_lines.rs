@@ -203,7 +203,14 @@ impl DebugLines3d {
 
     /// Appends an RGB (+X red, +Y green, +Z blue) 3-axis transform gizmo triad.
     pub fn axes(&mut self, origin_world: [f64; 3], length: f64, overlay: bool) {
-        let len = length.max(1e-4);
+        if !origin_world.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let len = if length.is_finite() {
+            length.clamp(1e-4, 1.0e8)
+        } else {
+            1.0
+        };
         let [ox, oy, oz] = origin_world;
         self.push_segment(
             origin_world,
@@ -234,8 +241,15 @@ impl DebugLines3d {
         color: [f32; 4],
         overlay: bool,
     ) {
+        if !center_world.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let segs = segments.clamp(6, 128);
-        let r = radius.abs();
+        let r = if radius.is_finite() {
+            radius.abs().min(1.0e8)
+        } else {
+            1.0
+        };
         let step = std::f64::consts::TAU / f64::from(segs);
         for i in 0..segs {
             let a0 = f64::from(i) * step;
@@ -263,8 +277,15 @@ impl DebugLines3d {
         color: [f32; 4],
         overlay: bool,
     ) {
+        if !center_world.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let segs = segments.clamp(8, 96);
-        let r = radius.abs();
+        let r = if radius.is_finite() {
+            radius.abs().min(1.0e8)
+        } else {
+            1.0
+        };
         let step = std::f64::consts::TAU / f64::from(segs);
         for i in 0..segs {
             let a0 = f64::from(i) * step;
@@ -306,8 +327,15 @@ impl DebugLines3d {
         axis_color_x: [f32; 4],
         axis_color_z: [f32; 4],
     ) {
+        if !origin_world.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let n = half_cells.min(64);
-        let step = spacing.max(0.05);
+        let step = if spacing.is_finite() {
+            spacing.clamp(0.05, 1.0e6)
+        } else {
+            1.0
+        };
         let extent = f64::from(n) * step;
         let [ox, oy, oz] = origin_world;
         let n_i32 = i32::try_from(n).unwrap_or(64);
@@ -495,18 +523,55 @@ impl DebugLines3d {
     ) -> Vec<DebugLineVertex3d> {
         let count = lines.len().min(max_segments);
         let mut verts = Vec::with_capacity(count.saturating_mul(2));
+        let clean_pos = |v: glam::Vec3| -> [f32; 3] {
+            [
+                if v.x.is_finite() { v.x } else { 0.0 },
+                if v.y.is_finite() { v.y } else { 0.0 },
+                if v.z.is_finite() { v.z } else { 0.0 },
+            ]
+        };
+        let clean_color = |c: [f32; 4]| -> [f32; 4] {
+            [
+                if c[0].is_finite() {
+                    c[0].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[1].is_finite() {
+                    c[1].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[2].is_finite() {
+                    c[2].clamp(0.0, 1.0e4)
+                } else {
+                    0.0
+                },
+                if c[3].is_finite() {
+                    c[3].clamp(0.0, 1.0)
+                } else {
+                    1.0
+                },
+            ]
+        };
         for seg in &lines[..count] {
-            let p0 = camera.relative_position(seg.start_world);
-            let p1 = camera.relative_position(seg.end_world);
+            if !seg.start_world.iter().all(|v| v.is_finite())
+                || !seg.end_world.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let p0 = clean_pos(camera.relative_position(seg.start_world));
+            let p1 = clean_pos(camera.relative_position(seg.end_world));
+            let color = clean_color(seg.color);
             verts.push(DebugLineVertex3d {
-                position: [p0.x, p0.y, p0.z],
+                position: p0,
                 _pad0: 0.0,
-                color: seg.color,
+                color,
             });
             verts.push(DebugLineVertex3d {
-                position: [p1.x, p1.y, p1.z],
+                position: p1,
                 _pad0: 0.0,
-                color: seg.color,
+                color,
             });
         }
         verts

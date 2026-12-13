@@ -12284,3 +12284,261 @@ fn live_2d_post_lights_and_fused_post_resolve_gpu_cpu_parity_and_aseprite_18_mod
     assert_eq!(leaked.bind_groups, 0);
     assert_eq!(leaked.samplers, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_dual_grid_wang_corners_and_blob47_autotiler_chunk_delta_and_wall_occluders() {
+    use engine_gpu_2d::{
+        AutotileLayer2d, TerrainDef2d, TerrainEntry2d, TerrainGround2d, TerrainLayout2d,
+        TerrainVariant2d, TilemapChunk2d, apply_terrain_changes_to_chunk_2d,
+    };
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU16;
+
+    // Build a complete compiled TerrainSet2d with:
+    // - Terrain 1 ("Dry stone wall", `Blob47`, `priority: 20`, `solid: true`, tiles `1..=47` + `101..=147`)
+    // - Terrain 2 ("Gravel path", `WangCorners`, `priority: 5`, `solid: false`, tiles `51..=65` + `151..=165`)
+    let mut blob_masks = BTreeMap::new();
+    let mut blob_unique: Vec<u8> = (0..=255_u8)
+        .map(|m| TerrainLayout2d::Blob47.normalize(m))
+        .collect();
+    blob_unique.sort_unstable();
+    blob_unique.dedup();
+    assert_eq!(blob_unique.len(), 47);
+    for (idx, mask_key) in blob_unique.into_iter().enumerate() {
+        let base_tile = i32::try_from(idx + 1).unwrap();
+        blob_masks.insert(
+            mask_key,
+            vec![
+                TerrainVariant2d {
+                    tile: base_tile,
+                    weight: 3,
+                },
+                TerrainVariant2d {
+                    tile: base_tile + 100,
+                    weight: 1,
+                },
+            ],
+        );
+    }
+    let mut wang_masks = BTreeMap::new();
+    for mask_key in 1..=15_u8 {
+        let base_tile = 50 + i32::from(mask_key);
+        wang_masks.insert(
+            mask_key,
+            vec![
+                TerrainVariant2d {
+                    tile: base_tile,
+                    weight: 3,
+                },
+                TerrainVariant2d {
+                    tile: base_tile + 100,
+                    weight: 1,
+                },
+            ],
+        );
+    }
+    let mut terrains = BTreeMap::new();
+    terrains.insert(
+        1_u16,
+        TerrainEntry2d {
+            name: "Dry stone wall".to_owned(),
+            priority: 20,
+            layout: TerrainLayout2d::Blob47,
+            ground: TerrainGround2d {
+                solid: true,
+                nav_cost: 0,
+                surface: "stone".to_owned(),
+                footstep: Some("stone".to_owned()),
+                flammable: false,
+            },
+            masks: blob_masks,
+        },
+    );
+    terrains.insert(
+        2_u16,
+        TerrainEntry2d {
+            name: "Gravel path".to_owned(),
+            priority: 5,
+            layout: TerrainLayout2d::WangCorners,
+            ground: TerrainGround2d {
+                solid: false,
+                nav_cost: 1,
+                surface: "gravel".to_owned(),
+                footstep: Some("gravel".to_owned()),
+                flammable: false,
+            },
+            masks: wang_masks,
+        },
+    );
+    let set = TerrainDef2d { terrains }.compile().unwrap();
+
+    // 16 cols x 11 rows = 176-tile RGBA8 terrain atlas (`8x8` px per tile = `128 x 88` px):
+    // - Stone wall (`1..=47`, `101..=147`): warm amber-red (`R >= 200`, `B <= 60`)
+    // - Gravel path (`51..=65`, `151..=165`): cool cyan-blue (`B >= 200`, `R <= 60`)
+    const TS_COLS: u32 = 16;
+    const TS_ROWS: u32 = 11;
+    const TILE_PX: u32 = 8;
+    const ATLAS_W: u32 = TS_COLS * TILE_PX;
+    const ATLAS_H: u32 = TS_ROWS * TILE_PX;
+    let mut atlas_rgba8 = vec![0_u8; (ATLAS_W * ATLAS_H * 4) as usize];
+    for tile_id in 1..=(TS_COLS * TS_ROWS) {
+        let zero = tile_id - 1;
+        let tc = zero % TS_COLS;
+        let tr = zero / TS_COLS;
+        let is_wall = (1..=47).contains(&tile_id) || (101..=147).contains(&tile_id);
+        let is_gravel = (51..=65).contains(&tile_id) || (151..=165).contains(&tile_id);
+        let mod_v = u8::try_from(tile_id % 37).unwrap_or(0);
+        let color = if is_wall {
+            [210_u8.saturating_add(mod_v), 120, 40, 255]
+        } else if is_gravel {
+            [36, 150, 210_u8.saturating_add(mod_v), 255]
+        } else {
+            [40, 40, 40, 255]
+        };
+        for py in 0..TILE_PX {
+            for px in 0..TILE_PX {
+                let ax = tc * TILE_PX + px;
+                let ay = tr * TILE_PX + py;
+                let off = ((ay * ATLAS_W + ax) * 4) as usize;
+                atlas_rgba8[off..off + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 64,
+            height: 64,
+            clear_rgba8: [12, 18, 14, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+    let atlas_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "autotile_yard_atlas",
+            ATLAS_W,
+            ATLAS_H,
+            &atlas_rgba8,
+        )
+        .unwrap();
+
+    // Paint a 2x2 Blob47 dry-stone wall block at `(1..=2, 1..=2)` and a WangCorners gravel path
+    // along `(4..=6, 4..=5)` inside an `8x8` chunk (`64x64` px).
+    let mut layer = AutotileLayer2d::new(set, 0x0051_ce31_002d);
+    let initial = layer
+        .paint([
+            ([1, 1], 1),
+            ([2, 1], 1),
+            ([1, 2], 1),
+            ([2, 2], 1),
+            ([4, 4], 2),
+            ([5, 4], 2),
+            ([6, 4], 2),
+            ([4, 5], 2),
+            ([5, 5], 2),
+            ([6, 5], 2),
+        ])
+        .unwrap();
+    assert!(!initial.tiles.is_empty());
+    // Dual-grid `WangCorners`: cell `[3, 3]` has SE corner `[4, 4] == 2` (`mask == 4`), so `[3, 3]`
+    // resolves a non-zero gravel transition corner tile even though `terrain_at([3, 3]) == 0`!
+    assert_eq!(layer.terrain_at([3, 3]), 0);
+    assert!(
+        matches!(layer.tile_at([3, 3]), 54 | 154),
+        "dual-grid WangCorners must emit SE corner mask=4 tile (54 or 154) at [3, 3], got {}",
+        layer.tile_at([3, 3])
+    );
+
+    let mut chunk = TilemapChunk2d::new([0.0, 0.0], [8.0, 8.0], 8, 8, TS_COLS, TS_ROWS, atlas_tex);
+    let written = layer.populate_tilemap_chunk(&mut chunk, [0, 0]).unwrap();
+    assert!(written >= 16);
+
+    let cam = Camera2d {
+        center: [32.0, 32.0],
+        viewport_px: [64, 64],
+        snap_to_texels: true,
+    };
+    // Solid wall occluder extraction directly driven by `Blob47` tile IDs:
+    let wall_segs = chunk.extract_wall_occluders(&cam, |tid| {
+        (1..=47).contains(&tid) || (101..=147).contains(&tid)
+    });
+    assert_eq!(
+        wall_segs.len(),
+        8,
+        "2x2 solid Blob47 stone wall block must emit 8 exterior perimeter segments (skipping 4 shared interior edges)"
+    );
+
+    let mut sprites = Vec::new();
+    chunk.emit_visible_sprites(&cam, &mut sprites);
+    let (out_initial, _) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    let frame_initial = gpu.readback_rgba8(out_initial).unwrap();
+
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * 64 + x) * 4) as usize;
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    };
+    // Empty cell `(7, 0)` -> clear color `[12, 18, 14, 255]`
+    assert_eq!(px_at(&frame_initial, 60, 4), [12, 18, 14, 255]);
+    // Blob47 stone wall cell `(1, 1)` center `(12, 12)` -> warm amber (`R >= 210, B == 40`)
+    let wall_px = px_at(&frame_initial, 12, 12);
+    assert!(
+        wall_px[0] >= 210 && wall_px[2] == 40,
+        "expected stone wall texel, got {wall_px:?}"
+    );
+    // Dual-grid WangCorners SE transition cell `(3, 3)` center `(28, 28)` -> cool gravel (`B >= 210, R == 36`)
+    let wang_seam_px = px_at(&frame_initial, 28, 28);
+    assert!(
+        wang_seam_px[2] >= 210 && wang_seam_px[0] == 36,
+        "expected WangCorners dual-grid gravel transition texel at (28, 28), got {wang_seam_px:?}"
+    );
+
+    // Apply incremental higher-priority Blob47 wall paint over gravel at `[4, 4]`:
+    // Stone wall (`priority 20 > 5`) overrides `[4, 4]`, then undo (`([4, 4], 2)`) restores the exact
+    // deterministic SplitMix64 variants and 0-LSB identical rendered GPU frame!
+    let seam_edit = layer.paint([([4, 4], 1)]).unwrap();
+    assert_eq!(
+        seam_edit.dirty_chunks(NonZeroU16::new(8).unwrap()),
+        [[0, 0]].into_iter().collect()
+    );
+    apply_terrain_changes_to_chunk_2d(&mut chunk, [0, 0], &seam_edit).unwrap();
+    sprites.clear();
+    chunk.emit_visible_sprites(&cam, &mut sprites);
+    let (out_edited, _) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    let frame_edited = gpu.readback_rgba8(out_edited).unwrap();
+    let edited_4_4 = px_at(&frame_edited, 36, 36);
+    assert!(
+        edited_4_4[0] >= 210 && edited_4_4[2] == 40,
+        "higher-priority Blob47 stone wall at [4, 4] must override lower-priority WangCorners gravel, got {edited_4_4:?}"
+    );
+
+    let undo_edit = layer.paint([([4, 4], 2)]).unwrap();
+    apply_terrain_changes_to_chunk_2d(&mut chunk, [0, 0], &undo_edit).unwrap();
+    sprites.clear();
+    chunk.emit_visible_sprites(&cam, &mut sprites);
+    let (out_undone, _) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    let frame_undone = gpu.readback_rgba8(out_undone).unwrap();
+    assert_eq!(
+        frame_initial, frame_undone,
+        "undoing incremental autotile paint must restore bit-identical GPU tile variants across the seam"
+    );
+
+    renderer
+        .unregister_rgba8_texture(&mut gpu, atlas_tex)
+        .unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0);
+    assert_eq!(leaked.textures, 0);
+    assert_eq!(leaked.render_pipelines, 0);
+    assert_eq!(leaked.bind_groups, 0);
+    assert_eq!(leaked.samplers, 0);
+}

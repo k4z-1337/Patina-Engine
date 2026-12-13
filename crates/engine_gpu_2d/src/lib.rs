@@ -17,6 +17,7 @@
 pub mod anim;
 pub mod aseprite;
 pub mod atlas;
+pub mod autotile_terrain2d;
 pub mod bloom_post2d;
 pub mod camera;
 pub mod composite;
@@ -63,6 +64,11 @@ pub use atlas::{
     AtlasError, AtlasPackConfig2d, AtlasSpriteInput, MAX_ATLAS_DIM, MAX_ATLAS_ENTRIES,
     MAX_SIDE_WEBGL2, PackedAtlas2d, exceeds_webgl2_texture_side, pack_sprite_atlas,
     pack_sprite_atlas_webgl2_first, slice_rgba8_grid,
+};
+pub use autotile_terrain2d::{
+    AutotileLayer2d, TerrainCell2d, TerrainChanges2d, TerrainDef2d, TerrainEntry2d,
+    TerrainGround2d, TerrainLayout2d, TerrainSet2d, TerrainVariant2d, affected_terrain_cells_2d,
+    apply_terrain_changes_to_chunk_2d, terrain_variant_hash_2d,
 };
 pub use bloom_post2d::{
     BloomSettings2d, BloomUniform2d, GroundFocus2d, MAX_BLOOM_DENSITY_2D, MAX_BLOOM_LEVELS_2D,

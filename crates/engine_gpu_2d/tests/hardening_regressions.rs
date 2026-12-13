@@ -2468,3 +2468,206 @@ fn repro_s30_bug5_atlas_names_digest_pot_enforcement_and_distortion2d_nan_and_ma
         "Distortion2d::evaluate_mask_local at dist=0.70 must match WGSL smoothstep(0.75, 1.0, dist) == 1.0"
     );
 }
+
+#[test]
+fn repro_s31_bug3_tilemap_animated_rule_masks_flip_flags_on_base_and_resolved_frames() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        AnimatedTileRule2d, Camera2d, IndexTextureHandle2d, PaletteTextureHandle2d, TILE_FLIP_X,
+        TILE_FLIP_Y, TilemapChunk2d,
+    };
+
+    let tex = TextureSlotHandle::invalid();
+    let mut chunk = TilemapChunk2d::new([0.0, 0.0], [16.0, 16.0], 1, 1, 3, 2, tex);
+    chunk.set_tile(0, 0, 2);
+    let cam = Camera2d {
+        center: [8.0, 8.0],
+        viewport_px: [32, 32],
+        snap_to_texels: true,
+    };
+    // Direct struct / JSON deserialization where `base_tile_id` or frame tile ID carries `TILE_FLIP_X | TILE_FLIP_Y`:
+    let rule = AnimatedTileRule2d {
+        base_tile_id: 2 | TILE_FLIP_Y,
+        frames: vec![(2 | TILE_FLIP_X, 4)],
+    };
+    let mut sprites = Vec::new();
+    chunk.emit_visible_sprites_animated(&cam, std::slice::from_ref(&rule), 0, &mut sprites);
+    assert_eq!(sprites.len(), 1);
+    // Tile ID 2 (zero_idx = 1 in a 3-col atlas) must have `u0 = 1.0 / 3.0` and XOR/combine the frame's `TILE_FLIP_X`!
+    assert!(
+        (sprites[0].uv_rect[0] - (1.0 / 3.0)).abs() < 1e-5,
+        "AnimatedTileRule2d frame carrying TILE_FLIP_X must mask TILE_ID_MASK before computing atlas UV (got uv_rect={:?})",
+        sprites[0].uv_rect
+    );
+    assert!(
+        sprites[0].flip_x,
+        "AnimatedTileRule2d frame carrying TILE_FLIP_X must propagate flip_x to emitted Sprite2d"
+    );
+
+    let idx_tex = IndexTextureHandle2d::invalid();
+    let pal_tex = PaletteTextureHandle2d::invalid();
+    let mut indexed = Vec::new();
+    chunk.emit_visible_indexed_sprites_cycled(
+        &cam,
+        idx_tex,
+        pal_tex,
+        None,
+        0,
+        &[rule],
+        0,
+        60.0,
+        false,
+        &mut indexed,
+    );
+    assert_eq!(indexed.len(), 1);
+    assert!((indexed[0].uv_rect[0] - (1.0 / 3.0)).abs() < 1e-5);
+    assert!(indexed[0].flip_x);
+}
+
+#[test]
+fn repro_s31_bug4_oblique_cpu_rasterizer_sanitizes_nan_height_tint_and_matches_sorting_group_order()
+{
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{
+        Camera2d, ObliqueGeometry2d, ObliqueMesh2d, ObliqueSprite2d, RenderLayer2d, SortingGroup2d,
+        Sprite2d, rasterize_oblique_scene_cpu_2d,
+    };
+    use std::sync::Arc;
+
+    let cam = Camera2d {
+        center: [8.0, 8.0],
+        viewport_px: [16, 16],
+        snap_to_texels: true,
+    };
+    let white_4x4 = [255_u8; 4 * 4 * 4];
+    let tex = TextureSlotHandle::invalid();
+
+    // Foreground pure-BLUE vertical wall at y = 14 (height H = 0..14 -> screen Y = 14 - H = 0..14),
+    // occluding pixels around (8, 8) with Y+H = 14..28!
+    let wall_geom = ObliqueGeometry2d::quad(
+        [
+            [0.0, 14.0, 0.0],
+            [16.0, 14.0, 0.0],
+            [16.0, 14.0, 14.0],
+            [0.0, 14.0, 14.0],
+        ],
+        [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        [0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let wall = ObliqueMesh2d::new(Arc::new(wall_geom), None);
+
+    // Background actor behind the wall (`pos_px = [0, 2]`, foot y = 10 < wall y = 14) with `base_height: f32::NAN`!
+    // Must NEVER bypass depth testing via `NaN > z_buf == false` and overwrite the foreground blue wall!
+    let mut actor_sp = Sprite2d::new(tex, [0.0, 2.0], [16.0, 12.0]);
+    actor_sp.render_layer = Some(RenderLayer2d::ACTORS);
+    actor_sp.tint = [1.0, 0.0, 0.0, 1.0];
+    actor_sp.sort_y = 10.0;
+    let mut nan_actor = ObliqueSprite2d::new(actor_sp);
+    nan_actor.base_height = f32::NAN;
+
+    let mut out = vec![0_u8; 16 * 16 * 4];
+    rasterize_oblique_scene_cpu_2d(
+        &cam,
+        [0, 0, 0, 255],
+        std::slice::from_ref(&wall),
+        &[nan_actor],
+        |_| Some((4, 4, &white_4x4)),
+        &mut out,
+        16,
+        16,
+    );
+    let mid = (8 * 16 + 8) * 4;
+    assert_eq!(
+        &out[mid..mid + 4],
+        &[0, 0, 255, 255],
+        "ObliqueSprite2d with NaN base_height behind a foreground ObliqueMesh2d wall must be occluded, got {:?}",
+        &out[mid..mid + 4]
+    );
+
+    // Also verify SortingGroup2d `order` (`outer_z_bias`) controls CPU oblique draw order identically
+    // to GPU `resolve_sprite_sort_key_2d` (old `oblique.rs` ignored `group.order` and fell through to `seq`):
+    let mut top_sp = Sprite2d::new(tex, [0.0, 0.0], [16.0, 16.0]);
+    top_sp.render_layer = Some(RenderLayer2d::ACTORS);
+    top_sp.tint = [0.0, 1.0, 0.0, 1.0]; // GREEN submitted FIRST (seq=0) with higher group.order = 10
+    top_sp.sort_y = 8.0;
+    top_sp.sorting_group = Some(SortingGroup2d {
+        group_id: 7,
+        layer: RenderLayer2d::ACTORS,
+        order: 10,
+        sort_at_root: false,
+    });
+
+    let mut bottom_sp = Sprite2d::new(tex, [0.0, 0.0], [16.0, 16.0]);
+    bottom_sp.render_layer = Some(RenderLayer2d::ACTORS);
+    bottom_sp.tint = [1.0, 0.0, 0.0, 1.0]; // RED submitted SECOND (seq=1) with lower group.order = 1
+    bottom_sp.sort_y = 8.0;
+    bottom_sp.sorting_group = Some(SortingGroup2d {
+        group_id: 8,
+        layer: RenderLayer2d::ACTORS,
+        order: 1,
+        sort_at_root: false,
+    });
+
+    let mut out_sg = vec![0_u8; 16 * 16 * 4];
+    rasterize_oblique_scene_cpu_2d(
+        &cam,
+        [0, 0, 0, 255],
+        &[],
+        &[
+            ObliqueSprite2d::new(top_sp),
+            ObliqueSprite2d::new(bottom_sp),
+        ],
+        |_| Some((4, 4, &white_4x4)),
+        &mut out_sg,
+        16,
+        16,
+    );
+    assert_eq!(
+        &out_sg[mid..mid + 4],
+        &[0, 255, 0, 255],
+        "higher SortingGroup2d::order (10 > 1) must draw on top in rasterize_oblique_scene_cpu_2d"
+    );
+}
+
+#[test]
+fn repro_s31_bug5_pixel_font2d_preserves_whitespace_only_lines_and_sanitizes_nan_layout() {
+    use engine_gpu::TextureSlotHandle;
+    use engine_gpu_2d::{PixelFont2d, TextAlign2d, TextStyle2d};
+
+    let style_wrap = TextStyle2d {
+        max_width_px: Some(100.0),
+        ..TextStyle2d::default()
+    };
+    let wrapped = PixelFont2d::wrap_lines("A\n   \nB", &style_wrap);
+    assert_eq!(
+        wrapped,
+        vec!["A".to_owned(), String::new(), "B".to_owned()],
+        "whitespace-only paragraph between explicit newlines must preserve its blank line when word-wrapping"
+    );
+
+    let font = PixelFont2d {
+        texture: TextureSlotHandle::invalid(),
+    };
+    let nan_style = TextStyle2d {
+        align: TextAlign2d::Center,
+        max_width_px: Some(f32::NAN),
+        extra_line_spacing_px: f32::NAN,
+        drop_shadow: None,
+        ..TextStyle2d::default()
+    };
+    let dims = PixelFont2d::measure_text("HI", &nan_style);
+    assert!(
+        dims[0].is_finite() && dims[1].is_finite(),
+        "PixelFont2d::measure_text must sanitize NaN layout fields: {dims:?}"
+    );
+    let mut glyphs = Vec::new();
+    font.emit_sprites("HI", [10.0, 20.0], &nan_style, 100, &mut glyphs);
+    assert_eq!(glyphs.len(), 2);
+    assert!(
+        glyphs
+            .iter()
+            .all(|g| g.pos_px[0].is_finite() && g.pos_px[1].is_finite()),
+        "PixelFont2d::emit_sprites must never emit NaN glyph positions on NaN max_width_px / extra_line_spacing_px"
+    );
+}

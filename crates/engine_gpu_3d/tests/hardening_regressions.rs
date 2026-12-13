@@ -2864,3 +2864,249 @@ LUT_3D_SIZE 2\n\
         "BrdfLut3d::content_digest_u64 must include width & height dimensions"
     );
 }
+
+#[test]
+fn repro_s31_bug6_ik_solvers_preserve_ancestor_rotation_when_ancestor_joint_has_zero_scale_axis() {
+    use engine_gpu_3d::{
+        FabrikIk3d, Joint3d, JointTransform3d, Skeleton3d, TwoBoneIk3d, solve_fabrik_ik,
+        solve_two_bone_ik,
+    };
+    use glam::{Mat4, Quat};
+
+    // Ancestor joint 0 is rotated +90 deg around X (mapping local XY plane -> model XZ plane)
+    // and flattened along local Z (`scale: [1.0, 1.0, 0.0]`, full 1.0 scale across model XZ!).
+    // A target at `[1.0, 0.0, 1.0]` requires rotating around model Y (= local -Z, NOT commuting with Rx(90)!).
+    // `parent_mat.to_scale_rotation_translation()` divides `0.0 / 0.0 = NaN`, collapsing `parent_rot` to
+    // `Quat::IDENTITY` so `shoulder` twists around local Y instead of swinging in model XZ!
+    let rot_x90 = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2).to_array();
+    let skeleton = Skeleton3d {
+        joints: vec![
+            Joint3d {
+                name: "zero_scale_parent".to_owned(),
+                parent: None,
+                rest_local: JointTransform3d {
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: rot_x90,
+                    scale: [1.0, 1.0, 0.0],
+                },
+                inverse_bind_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+            Joint3d {
+                name: "shoulder".to_owned(),
+                parent: Some(0),
+                rest_local: JointTransform3d::default(),
+                inverse_bind_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+            Joint3d {
+                name: "elbow".to_owned(),
+                parent: Some(1),
+                rest_local: JointTransform3d {
+                    translation: [0.0, 1.0, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+            Joint3d {
+                name: "wrist".to_owned(),
+                parent: Some(2),
+                rest_local: JointTransform3d {
+                    translation: [0.0, 1.0, 0.0],
+                    ..JointTransform3d::default()
+                },
+                inverse_bind_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+        ],
+    };
+    let mut poses: Vec<JointTransform3d> = skeleton.joints.iter().map(|j| j.rest_local).collect();
+    let res2 = solve_two_bone_ik(
+        &skeleton,
+        &mut poses,
+        TwoBoneIk3d {
+            root_joint: 1,
+            mid_joint: 2,
+            end_joint: 3,
+            target_model_space: [1.0, 0.0, 1.0],
+            pole_model_space: [2.0, 0.0, 0.0],
+            weight: 1.0,
+        },
+    );
+    assert!(
+        res2.residual_error < 1e-2,
+        "solve_two_bone_ik must preserve non-commuting ancestor rotation under singular scale=[1,1,0] and reach [1,0,1], got end={:?} err={}",
+        res2.end_position_model,
+        res2.residual_error
+    );
+
+    let mut poses_f: Vec<JointTransform3d> = skeleton.joints.iter().map(|j| j.rest_local).collect();
+    let res_f = solve_fabrik_ik(
+        &skeleton,
+        &mut poses_f,
+        &FabrikIk3d {
+            chain_joints: vec![1, 2, 3],
+            target_model_space: [1.0, 0.0, 1.0],
+            pole_model_space: Some([2.0, 0.0, 0.0]),
+            max_iterations: 16,
+            tolerance: 1e-3,
+            weight: 1.0,
+        },
+    );
+    assert!(
+        res_f.residual_error < 1e-2,
+        "solve_fabrik_ik must preserve non-commuting ancestor rotation under singular scale=[1,1,0] and reach [1,0,1], got end={:?} err={}",
+        res_f.end_position_model,
+        res_f.residual_error
+    );
+}
+
+#[test]
+fn repro_s31_bug7_particle_pool3d_state_digest_includes_capacity_and_emitter_config() {
+    use engine_gpu_3d::{ParticleEmitter3dConfig, ParticlePool3d};
+
+    let cfg_a = ParticleEmitter3dConfig::default();
+    let mut cfg_b = cfg_a;
+    cfg_b.gravity = [0.0, 9.81, 0.0];
+
+    let pool_a = ParticlePool3d::new(cfg_a, 64, 0x1234);
+    let pool_b = ParticlePool3d::new(cfg_b, 64, 0x1234);
+    let pool_cap = ParticlePool3d::new(cfg_a, 128, 0x1234);
+
+    assert_ne!(
+        pool_a.state_digest_u64(),
+        pool_b.state_digest_u64(),
+        "ParticlePool3d::state_digest_u64 must include ParticleEmitter3dConfig fields"
+    );
+    assert_ne!(
+        pool_a.state_digest_u64(),
+        pool_cap.state_digest_u64(),
+        "ParticlePool3d::state_digest_u64 must include max_particles capacity"
+    );
+
+    let mut cfg_nan_pos = cfg_a;
+    let mut cfg_nan_neg = cfg_a;
+    cfg_nan_pos.drag = f32::from_bits(0x7fc0_0001);
+    cfg_nan_neg.drag = f32::from_bits(0xffc0_0042);
+    assert_eq!(
+        ParticlePool3d::new(cfg_nan_pos, 64, 0x1234).state_digest_u64(),
+        ParticlePool3d::new(cfg_nan_neg, 64, 0x1234).state_digest_u64(),
+        "ParticlePool3d::state_digest_u64 must canonicalize NaN sign/payload bits"
+    );
+}
+
+#[test]
+fn repro_s31_bug8_ribbon_trail3d_sanitizes_nan_inf_and_negative_hdr_colors() {
+    use engine_gpu_3d::{
+        BillboardBatch3d, BillboardBlend3d, Camera3d, RibbonTrail3d, TrailPoint3d,
+    };
+
+    let mut batch = BillboardBatch3d::default();
+    batch.push_trail(RibbonTrail3d {
+        points: vec![
+            TrailPoint3d {
+                position_world: [0.0, 0.0, 0.0],
+                width: 0.5,
+                color_hdr: [f32::NAN, f32::INFINITY, -5.0, f32::NAN],
+            },
+            TrailPoint3d {
+                position_world: [1.0, 0.0, 0.0],
+                width: 0.5,
+                color_hdr: [1.0, 2.0, 3.0, 2.5],
+            },
+        ],
+        blend: BillboardBlend3d::Additive,
+        soft_edges: true,
+    });
+    let (_alpha_v, add_v) = batch.build_vertices(&Camera3d::default(), 16);
+    assert_eq!(add_v.len(), 6);
+    for v in &add_v {
+        assert!(
+            v.color_hdr.iter().all(|c| c.is_finite() && *c >= 0.0) && v.color_hdr[3] <= 1.0,
+            "RibbonTrail3d vertex color_hdr must be finite, non-negative HDR RGB, and alpha in [0, 1], got {:?}",
+            v.color_hdr
+        );
+    }
+}
+
+#[test]
+fn repro_s31_bug9_parse_glb_decomposes_matrix_authored_skeleton_joint_rest_local() {
+    use engine_gpu_3d::parse_glb;
+
+    // Minimal valid GLB with 1 triangle primitive and 1 skin whose joint node uses glTF 2.0 `"matrix"`
+    // translating `[3.0, 4.0, 5.0]` and scaling `[2.0, 2.0, 2.0]`.
+    let mut bin = Vec::new();
+    for pos in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in pos {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let bin_len = bin.len();
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{bin_len}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{bin_len}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"name":"bone_mat","matrix":[2,0,0,0, 0,2,0,0, 0,0,2,0, 3,4,5,1]}},{{"mesh":0,"skin":0}}],"skins":[{{"joints":[0]}}]}}"#
+    );
+    let mut json_bytes = json.into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(&0x4654_6C67_u32.to_le_bytes());
+    glb.extend_from_slice(&2_u32.to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+    glb.extend_from_slice(&u32::try_from(json_bytes.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&u32::try_from(bin.len()).unwrap().to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let asset = parse_glb(&glb).unwrap();
+    let skel = asset.skeleton.expect("skin must parse");
+    assert_eq!(skel.joints.len(), 1);
+    let tr = skel.joints[0].rest_local;
+    assert!(
+        (tr.translation[0] - 3.0).abs() < 1e-4
+            && (tr.translation[1] - 4.0).abs() < 1e-4
+            && (tr.translation[2] - 5.0).abs() < 1e-4
+            && (tr.scale[0] - 2.0).abs() < 1e-4,
+        "matrix-authored glTF skeleton joint must decompose rest_local instead of collapsing to identity: {tr:?}"
+    );
+}
+
+#[test]
+fn repro_s31_bug10_debug_lines3d_sanitizes_infinite_radii_spacings_and_non_finite_colors() {
+    use engine_gpu_3d::{Camera3d, DebugLine3d, DebugLines3d};
+
+    let mut lines = DebugLines3d::default();
+    lines.circle_xz(
+        [0.0, 0.0, 0.0],
+        f64::INFINITY,
+        12,
+        [1.0, 1.0, 0.0, 1.0],
+        false,
+    );
+    lines.sphere_wireframe([0.0, 0.0, 0.0], f64::NAN, 12, [0.0, 1.0, 1.0, 1.0], true);
+    lines.grid_xz(
+        [0.0, 0.0, 0.0],
+        4,
+        f64::INFINITY,
+        [0.5, 0.5, 0.5, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+    );
+    lines.axes([0.0, 0.0, 0.0], f64::INFINITY, true);
+    lines.line(
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [f32::NAN, f32::INFINITY, -1.0, f32::NAN],
+    );
+
+    let mut all_segs: Vec<DebugLine3d> = lines.depth_tested.clone();
+    all_segs.extend_from_slice(&lines.overlay);
+    let verts = DebugLines3d::build_vertices(&all_segs, &Camera3d::default(), 4096);
+    assert!(!verts.is_empty());
+    for v in &verts {
+        assert!(
+            v.position.iter().all(|c| c.is_finite()) && v.color.iter().all(|c| c.is_finite()),
+            "DebugLines3d::build_vertices must never emit NaN/Inf positions or colors: {v:?}"
+        );
+    }
+}

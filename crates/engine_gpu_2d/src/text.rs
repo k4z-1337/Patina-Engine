@@ -230,10 +230,17 @@ impl PixelFont2d {
     pub fn wrap_lines(text: &str, style: &TextStyle2d) -> Vec<String> {
         let scale = style.scale.max(1);
         let adv_x = f32::from(u16::try_from(FONT_ADVANCE_X.saturating_mul(scale)).unwrap_or(6));
-        let max_chars = style.max_width_px.map(|mw| {
+        let max_chars = style.max_width_px.filter(|mw| mw.is_finite()).map(|mw| {
+            let ratio = (mw.max(adv_x) / adv_x).floor();
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let chars = (mw.max(adv_x) / adv_x).floor() as usize;
-            chars.max(1)
+            let chars_u32 = if ratio >= f32::from(u16::MAX) {
+                u32::from(u16::MAX)
+            } else if ratio >= 1.0 {
+                ratio as u32
+            } else {
+                1
+            };
+            usize::try_from(chars_u32).unwrap_or(1).max(1)
         });
 
         let mut lines = Vec::new();
@@ -242,7 +249,7 @@ impl PixelFont2d {
                 lines.push(paragraph.to_owned());
                 continue;
             };
-            if paragraph.is_empty() {
+            if paragraph.trim().is_empty() {
                 lines.push(String::new());
                 continue;
             }
@@ -293,8 +300,13 @@ impl PixelFont2d {
         let lines = Self::wrap_lines(text, style);
         let scale = style.scale.max(1);
         let adv_x = f32::from(u16::try_from(FONT_ADVANCE_X.saturating_mul(scale)).unwrap_or(6));
+        let extra_spacing = if style.extra_line_spacing_px.is_finite() {
+            style.extra_line_spacing_px
+        } else {
+            0.0
+        };
         let line_h = f32::from(u16::try_from(FONT_LINE_HEIGHT.saturating_mul(scale)).unwrap_or(9))
-            + style.extra_line_spacing_px;
+            + extra_spacing;
         let max_cols = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
         let w = f32::from(u16::try_from(max_cols).unwrap_or(u16::MAX)) * adv_x;
         let h = f32::from(u16::try_from(lines.len()).unwrap_or(u16::MAX)) * line_h;
@@ -317,11 +329,29 @@ impl PixelFont2d {
         let cell_w = f32::from(u16::try_from(FONT_CELL_W.saturating_mul(scale)).unwrap_or(8));
         let cell_h = f32::from(u16::try_from(FONT_CELL_H.saturating_mul(scale)).unwrap_or(8));
         let adv_x = f32::from(u16::try_from(FONT_ADVANCE_X.saturating_mul(scale)).unwrap_or(6));
+        let extra_spacing = if style.extra_line_spacing_px.is_finite() {
+            style.extra_line_spacing_px
+        } else {
+            0.0
+        };
         let line_h = f32::from(u16::try_from(FONT_LINE_HEIGHT.saturating_mul(scale)).unwrap_or(9))
-            + style.extra_line_spacing_px;
+            + extra_spacing;
         let inv_cols = 1.0 / f32::from(u16::try_from(FONT_ATLAS_COLS).unwrap_or(16));
         let inv_rows = 1.0 / f32::from(u16::try_from(FONT_ATLAS_ROWS).unwrap_or(6));
-        let align_box_w = style.max_width_px.unwrap_or(0.0);
+        let align_box_w = style
+            .max_width_px
+            .filter(|mw| mw.is_finite())
+            .unwrap_or(0.0);
+        let base_x = if pos_px[0].is_finite() {
+            pos_px[0]
+        } else {
+            0.0
+        };
+        let base_y = if pos_px[1].is_finite() {
+            pos_px[1]
+        } else {
+            0.0
+        };
 
         let mut emitted = 0u32;
         let mut glyph_seq = 0u64;
@@ -330,11 +360,11 @@ impl PixelFont2d {
             let line_chars = line.chars().count();
             let line_w = f32::from(u16::try_from(line_chars).unwrap_or(u16::MAX)) * adv_x;
             let start_x = match style.align {
-                TextAlign2d::Left => pos_px[0],
-                TextAlign2d::Center => pos_px[0] + (align_box_w - line_w) * 0.5,
-                TextAlign2d::Right => pos_px[0] + (align_box_w - line_w),
+                TextAlign2d::Left => base_x,
+                TextAlign2d::Center => base_x + (align_box_w - line_w) * 0.5,
+                TextAlign2d::Right => base_x + (align_box_w - line_w),
             };
-            let y = pos_px[1] + f32::from(u16::try_from(line_i).unwrap_or(u16::MAX)) * line_h;
+            let y = base_y + f32::from(u16::try_from(line_i).unwrap_or(u16::MAX)) * line_h;
 
             for (col_i, ch) in line.chars().enumerate() {
                 let code = ch as u32;

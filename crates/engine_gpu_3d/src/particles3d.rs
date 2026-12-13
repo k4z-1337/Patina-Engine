@@ -192,6 +192,30 @@ impl BillboardBatch3d {
         let mut additive_verts = Vec::new();
         let mut emitted_quads = 0usize;
 
+        let sanitize_color_hdr = |c: [f32; 4]| -> [f32; 4] {
+            [
+                if c[0].is_finite() {
+                    c[0].clamp(0.0, 1.0e5)
+                } else {
+                    0.0
+                },
+                if c[1].is_finite() {
+                    c[1].clamp(0.0, 1.0e5)
+                } else {
+                    0.0
+                },
+                if c[2].is_finite() {
+                    c[2].clamp(0.0, 1.0e5)
+                } else {
+                    0.0
+                },
+                if c[3].is_finite() {
+                    c[3].clamp(0.0, 1.0)
+                } else {
+                    1.0
+                },
+            ]
+        };
         let push_billboard_quad = |bb: &Billboard3d, out: &mut Vec<BillboardVertex3d>| {
             let center = camera.relative_position(bb.position_world);
             let (base_r, base_u) = match bb.orientation {
@@ -231,28 +255,7 @@ impl BillboardBatch3d {
             let p11 = center + axis_r + axis_u;
             let p01 = center - axis_r + axis_u;
             let shape = bb.shape.as_f32();
-            let col = [
-                if bb.color_hdr[0].is_finite() {
-                    bb.color_hdr[0].clamp(0.0, 1.0e5)
-                } else {
-                    0.0
-                },
-                if bb.color_hdr[1].is_finite() {
-                    bb.color_hdr[1].clamp(0.0, 1.0e5)
-                } else {
-                    0.0
-                },
-                if bb.color_hdr[2].is_finite() {
-                    bb.color_hdr[2].clamp(0.0, 1.0e5)
-                } else {
-                    0.0
-                },
-                if bb.color_hdr[3].is_finite() {
-                    bb.color_hdr[3].clamp(0.0, 1.0)
-                } else {
-                    1.0
-                },
-            ];
+            let col = sanitize_color_hdr(bb.color_hdr);
 
             let v00 = BillboardVertex3d {
                 position: p00.to_array(),
@@ -345,8 +348,8 @@ impl BillboardBatch3d {
                 let p0_r = rel_pts[i] + side_offsets[i];
                 let p1_l = rel_pts[i + 1] - side_offsets[i + 1];
                 let p1_r = rel_pts[i + 1] + side_offsets[i + 1];
-                let c0 = trail.points[i].color_hdr;
-                let c1 = trail.points[i + 1].color_hdr;
+                let c0 = sanitize_color_hdr(trail.points[i].color_hdr);
+                let c1 = sanitize_color_hdr(trail.points[i + 1].color_hdr);
 
                 let v0l = BillboardVertex3d {
                     position: p0_l.to_array(),
@@ -809,13 +812,63 @@ impl ParticlePool3d {
                 *h = h.wrapping_mul(0x0100_0000_01b3);
             }
         };
+        let canon_f64 = |v: f64| -> u64 {
+            if v.is_nan() {
+                0x7ff8_0000_0000_0000
+            } else if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            }
+        };
+        let canon_f32 = |v: f32| -> u32 {
+            if v.is_nan() {
+                0x7fc0_0000
+            } else if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            }
+        };
+
+        mix_bytes(&mut h, &self.max_particles.to_le_bytes());
+        for &coord in &self.config.origin_world {
+            mix_bytes(&mut h, &canon_f64(coord).to_le_bytes());
+        }
+        for f in [
+            self.config.spawn_radius,
+            self.config.direction[0],
+            self.config.direction[1],
+            self.config.direction[2],
+            self.config.cone_half_angle_rad,
+            self.config.speed_range[0],
+            self.config.speed_range[1],
+            self.config.gravity[0],
+            self.config.gravity[1],
+            self.config.gravity[2],
+            self.config.drag,
+            self.config.lifetime_range_s[0],
+            self.config.lifetime_range_s[1],
+            self.config.size_range[0],
+            self.config.size_range[1],
+            self.config.start_color_hdr[0],
+            self.config.start_color_hdr[1],
+            self.config.start_color_hdr[2],
+            self.config.start_color_hdr[3],
+            self.config.end_color_hdr[0],
+            self.config.end_color_hdr[1],
+            self.config.end_color_hdr[2],
+            self.config.end_color_hdr[3],
+        ] {
+            mix_bytes(&mut h, &canon_f32(f).to_le_bytes());
+        }
+        mix_bytes(&mut h, &[self.config.shape as u8, self.config.blend as u8]);
         mix_bytes(&mut h, &self.tick.to_le_bytes());
         mix_bytes(&mut h, &self.rng_state.to_le_bytes());
         mix_bytes(&mut h, &self.active_count().to_le_bytes());
         for p in &self.particles {
             for &coord in &p.position_world {
-                let bits = if coord == 0.0 { 0u64 } else { coord.to_bits() };
-                mix_bytes(&mut h, &bits.to_le_bytes());
+                mix_bytes(&mut h, &canon_f64(coord).to_le_bytes());
             }
             for f in [
                 p.velocity[0],
@@ -826,8 +879,7 @@ impl ParticlePool3d {
                 p.rotation_rad,
                 p.spin_rad_s,
             ] {
-                let bits = if f == 0.0 { 0u32 } else { f.to_bits() };
-                mix_bytes(&mut h, &bits.to_le_bytes());
+                mix_bytes(&mut h, &canon_f32(f).to_le_bytes());
             }
         }
         h

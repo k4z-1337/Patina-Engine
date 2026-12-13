@@ -270,15 +270,22 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
 
     let mut uses_storage_buffers = false;
     let mut uses_binding_arrays = false;
+    let mut uses_storage_textures = false;
     for (_, gv) in module.global_variables.iter() {
         if matches!(gv.space, naga::AddressSpace::Storage { .. }) {
             uses_storage_buffers = true;
         }
-        if matches!(
-            module.types[gv.ty].inner,
-            naga::TypeInner::BindingArray { .. }
-        ) {
-            uses_binding_arrays = true;
+        match module.types[gv.ty].inner {
+            naga::TypeInner::BindingArray { .. } => {
+                uses_binding_arrays = true;
+            }
+            naga::TypeInner::Image {
+                class: naga::ImageClass::Storage { .. },
+                ..
+            } => {
+                uses_storage_textures = true;
+            }
+            _ => {}
         }
     }
 
@@ -303,9 +310,18 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
                     detail: "ShaderTier::WebGl2Compat forbids binding_array resources".to_owned(),
                 });
             }
+            if uses_storage_textures {
+                return Err(GpuError::ShaderValidation {
+                    name: contract.name.clone(),
+                    detail: "ShaderTier::WebGl2Compat forbids storage textures; use render attachments/sampled textures or tag as WebGpuCore with fallback_shader".to_owned(),
+                });
+            }
         }
         ShaderTier::WebGpuCore | ShaderTier::NativeModern => {
-            let needs_fallback = uses_compute || uses_storage_buffers || uses_binding_arrays;
+            let needs_fallback = uses_compute
+                || uses_storage_buffers
+                || uses_binding_arrays
+                || uses_storage_textures;
             let has_fallback = contract
                 .fallback_shader
                 .as_deref()
@@ -314,7 +330,7 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
                 return Err(GpuError::ShaderValidation {
                     name: contract.name.clone(),
                     detail: format!(
-                        "shader tagged {:?} uses modern GPU features (compute={uses_compute}, storage={uses_storage_buffers}, binding_arrays={uses_binding_arrays}) without declaring a non-empty `fallback_shader`",
+                        "shader tagged {:?} uses modern GPU features (compute={uses_compute}, storage={uses_storage_buffers}, binding_arrays={uses_binding_arrays}, storage_textures={uses_storage_textures}) without declaring a non-empty `fallback_shader`",
                         contract.tier
                     ),
                 });
@@ -434,8 +450,13 @@ pub fn validate_contract(contract: &ShaderContract) -> Result<ValidatedShader, G
         }
     }
 
-    let content_hash_hex =
-        hash_contract_hex(contract.contract_version, contract.tier, &contract.wgsl);
+    let content_hash_hex = hash_contract_parts_hex(
+        contract.contract_version,
+        contract.tier,
+        &contract.wgsl,
+        &contract.entry_points,
+        contract.fallback_shader.as_deref(),
+    );
 
     Ok(ValidatedShader {
         name: contract.name.clone(),
@@ -497,14 +518,45 @@ fn check_webgl2_glsl_denylist(
 
 /// Pure-Rust FIPS 180-4 SHA-256 over fixed-width framed contract metadata + WGSL bytes
 /// (pointer-width clean: explicit `u32`/`u64` framing, zero `usize` hashing).
+#[cfg(test)]
 fn hash_contract_hex(contract_version: u32, tier: ShaderTier, wgsl: &str) -> String {
+    hash_contract_parts_hex(contract_version, tier, wgsl, &[], None)
+}
+
+#[cfg(any(test, feature = "naga-validate"))]
+fn hash_contract_parts_hex(
+    contract_version: u32,
+    tier: ShaderTier,
+    wgsl: &str,
+    entry_points: &[EntryPointSpec],
+    fallback_shader: Option<&str>,
+) -> String {
     let wgsl_bytes = wgsl.as_bytes();
     let wgsl_len = u64::try_from(wgsl_bytes.len()).unwrap_or(u64::MAX);
-    let mut payload = Vec::with_capacity(16 + wgsl_bytes.len());
+    let ep_count = u64::try_from(entry_points.len()).unwrap_or(u64::MAX);
+    let mut payload = Vec::with_capacity(32 + wgsl_bytes.len());
     payload.extend_from_slice(&contract_version.to_le_bytes());
     payload.extend_from_slice(&(tier as u32).to_le_bytes());
     payload.extend_from_slice(&wgsl_len.to_le_bytes());
     payload.extend_from_slice(wgsl_bytes);
+    payload.extend_from_slice(&ep_count.to_le_bytes());
+    for ep in entry_points {
+        let name_bytes = ep.name.as_bytes();
+        let name_len = u64::try_from(name_bytes.len()).unwrap_or(u64::MAX);
+        payload.extend_from_slice(&(ep.stage as u32).to_le_bytes());
+        payload.extend_from_slice(&name_len.to_le_bytes());
+        payload.extend_from_slice(name_bytes);
+    }
+    match fallback_shader {
+        Some(fb) => {
+            let fb_bytes = fb.as_bytes();
+            let fb_len = u64::try_from(fb_bytes.len()).unwrap_or(u64::MAX);
+            payload.push(1_u8);
+            payload.extend_from_slice(&fb_len.to_le_bytes());
+            payload.extend_from_slice(fb_bytes);
+        }
+        None => payload.push(0_u8),
+    }
     sha256_hex(&payload)
 }
 

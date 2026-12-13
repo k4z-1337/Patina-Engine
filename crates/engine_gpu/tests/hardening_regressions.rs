@@ -1641,3 +1641,147 @@ fn repro_s29_bug1_generate_rgba8_mip_chain_preserves_npot_odd_trailing_texels_an
     let zero_alpha_mips = generate_rgba8_mip_chain(2, 2, &zero_alpha_2x2, MipFilterMode::SrgbColor);
     assert_eq!(zero_alpha_mips[1].2, vec![188, 0, 0, 0]);
 }
+
+#[cfg(feature = "naga-validate")]
+#[test]
+fn repro_s31_bug1_shader_contract_content_hash_includes_entry_points_and_enforces_storage_textures()
+{
+    use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract};
+
+    let shared_wgsl = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(vid);
+    return vec4<f32>(x, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_red() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_blue() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+}
+"#;
+    let c_red = ShaderContract {
+        name: "multi_ep_red".to_owned(),
+        contract_version: 1,
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: shared_wgsl.to_owned(),
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+            EntryPointSpec::new(ShaderStage::Fragment, "fs_red"),
+        ],
+        fallback_shader: None,
+    };
+    let c_blue = ShaderContract {
+        name: "multi_ep_blue".to_owned(),
+        contract_version: 1,
+        tier: ShaderTier::WebGl2Compat,
+        wgsl: shared_wgsl.to_owned(),
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+            EntryPointSpec::new(ShaderStage::Fragment, "fs_blue"),
+        ],
+        fallback_shader: None,
+    };
+    let v_red = validate_contract(&c_red).unwrap();
+    let v_blue = validate_contract(&c_blue).unwrap();
+    assert_ne!(v_red.glsl_es300_sources, v_blue.glsl_es300_sources);
+    assert_ne!(
+        v_red.content_hash_hex, v_blue.content_hash_hex,
+        "ValidatedShader::content_hash_hex must not collide across contracts selecting different entry points / GLSL ES 3.00 outputs"
+    );
+
+    // Storage texture (`texture_storage_2d`) in a fragment shader without `@compute` or `var<storage>`
+    // requires modern WebGPU / Native capabilities and must demand `fallback_shader` on `WebGpuCore`!
+    let storage_tex_wgsl = r#"
+@group(0) @binding(0)
+var out_img: texture_storage_2d<rgba8unorm, write>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_store(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    textureStore(out_img, vec2<i32>(i32(pos.x), i32(pos.y)), vec4<f32>(1.0, 0.5, 0.0, 1.0));
+    return vec4<f32>(1.0);
+}
+"#;
+    let missing_fb = ShaderContract {
+        name: "frag_storage_tex_no_fb".to_owned(),
+        contract_version: 1,
+        tier: ShaderTier::WebGpuCore,
+        wgsl: storage_tex_wgsl.to_owned(),
+        entry_points: vec![
+            EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+            EntryPointSpec::new(ShaderStage::Fragment, "fs_store"),
+        ],
+        fallback_shader: None,
+    };
+    assert!(
+        validate_contract(&missing_fb).is_err(),
+        "WebGpuCore shader using texture_storage_2d without fallback_shader must fail validation"
+    );
+}
+
+#[test]
+fn repro_s31_bug2_pass_plan_rejects_duplicate_output_targets_and_disabled_required_primary_passes()
+{
+    use engine_gpu::{
+        DeclaredPass, DeclaredTarget, GpuTier, PassKind, PassPlan, PassValidationError,
+        TextureFormat,
+    };
+
+    let caps = synthetic_caps(GpuTier::Tier1WebGpuCore);
+
+    // 1. A single pass declaring the same color output attachment twice (`outputs: ["c", "c"]`)
+    //    is a write-write attachment hazard in WebGPU/Vulkan/WebGL2 and must fail validation.
+    let mut dup_out = PassPlan::new();
+    dup_out
+        .add_target(DeclaredTarget {
+            name: "c".to_owned(),
+            format: TextureFormat::Rgba8Unorm,
+            external: false,
+        })
+        .add_pass(DeclaredPass {
+            name: "mrt_alias".to_owned(),
+            kind: PassKind::Render,
+            outputs: vec!["c".to_owned(), "c".to_owned()],
+            ..DeclaredPass::default()
+        });
+    assert!(
+        dup_out.resolve(&caps).is_err(),
+        "PassPlan::resolve must reject duplicate write-write output targets in a single pass"
+    );
+
+    // 2. Disabling a required (`optional: false`) primary pass via `set_enabled(..., false)` must
+    //    fail resolution with `UnsupportedRequiredPass` instead of silently producing 0 active passes!
+    let mut req_plan = PassPlan::new();
+    req_plan
+        .add_target(DeclaredTarget {
+            name: "swapchain".to_owned(),
+            format: TextureFormat::Rgba8Unorm,
+            external: true,
+        })
+        .add_pass(DeclaredPass {
+            name: "present".to_owned(),
+            kind: PassKind::Render,
+            outputs: vec!["swapchain".to_owned()],
+            optional: false,
+            enabled: true,
+            ..DeclaredPass::default()
+        });
+    assert!(req_plan.set_enabled("present", false));
+    assert!(
+        matches!(
+            req_plan.resolve(&caps),
+            Err(PassValidationError::UnsupportedRequiredPass { .. })
+        ),
+        "disabling an `optional: false` primary pass must fail PassPlan::resolve"
+    );
+}

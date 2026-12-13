@@ -2157,14 +2157,39 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
             let parent_joint = node_parent
                 .get(&node_id)
                 .and_then(|p_node| node_to_joint.get(p_node).copied());
+            let rest_local = if node.matrix.is_some()
+                && node.translation.is_none()
+                && node.rotation.is_none()
+                && node.scale.is_none()
+            {
+                let (scale, rotation, translation) = decompose_world_trs_safe(node.local_mat4());
+                JointTransform3d {
+                    translation,
+                    rotation,
+                    scale,
+                }
+            } else {
+                let raw_t = node.translation.unwrap_or([0.0, 0.0, 0.0]);
+                let raw_r = node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let raw_s = node.scale.unwrap_or([1.0, 1.0, 1.0]);
+                JointTransform3d {
+                    translation: [
+                        if raw_t[0].is_finite() { raw_t[0] } else { 0.0 },
+                        if raw_t[1].is_finite() { raw_t[1] } else { 0.0 },
+                        if raw_t[2].is_finite() { raw_t[2] } else { 0.0 },
+                    ],
+                    rotation: safe_norm_quat_glb(raw_r).to_array(),
+                    scale: [
+                        if raw_s[0].is_finite() { raw_s[0] } else { 1.0 },
+                        if raw_s[1].is_finite() { raw_s[1] } else { 1.0 },
+                        if raw_s[2].is_finite() { raw_s[2] } else { 1.0 },
+                    ],
+                }
+            };
             joints.push(Joint3d {
                 name: node.name.clone().unwrap_or_else(|| format!("joint_{j_i}")),
                 parent: parent_joint,
-                rest_local: JointTransform3d {
-                    translation: node.translation.unwrap_or([0.0, 0.0, 0.0]),
-                    rotation: node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
-                    scale: node.scale.unwrap_or([1.0, 1.0, 1.0]),
-                },
+                rest_local,
                 inverse_bind_matrix: ibms
                     .get(j_i)
                     .copied()
