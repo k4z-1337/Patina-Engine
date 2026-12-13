@@ -245,6 +245,18 @@ pub const SOUND_SIDECAR_UNUSABLE: &str = "scene.sound_sidecar_unusable";
 /// about the destructible. `entity` is the entity.
 pub const DESTRUCTIBLE_NO_TRANSFORM: &str = "scene.destructible_no_transform";
 
+/// The component a destructible stands at, which export requires of it.
+pub const DESTRUCTIBLE_PLACE: &str = "engine.transform";
+
+/// Whether a destructible with these resolved `components` has somewhere to stand: one
+/// without [`DESTRUCTIBLE_PLACE`] does not stand in Studio's Play, MCP's `debug_session` or the
+/// game, and export, validation, Studio's inspector and the `destruction` tool refuse it
+/// ([`DESTRUCTIBLE_NO_TRANSFORM`]) without judging its structure.
+#[must_use]
+pub fn destructible_has_place(components: &BTreeMap<String, serde_json::Value>) -> bool {
+    components.contains_key(DESTRUCTIBLE_PLACE)
+}
+
 /// Problem code: an entity's `patina.behavior.params` names a parameter its script does not
 /// declare, so Play and export refuse the scene. `asset_ref` is the script, `parameter` the
 /// override.

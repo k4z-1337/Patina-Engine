@@ -7,6 +7,7 @@
 //! with validation, dry run and undo. Studio's inspector and MCP `destruction` (validate and
 //! report) all call [`inspect`], so they report the same findings for the same
 //! scene. Nothing here runs unless a scene has a destructible entity.
+use crate::preview::{DESTRUCTIBLE_NO_TRANSFORM, DESTRUCTIBLE_PLACE, destructible_has_place};
 use crate::{
     ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, PrefabRegistry, SceneDocument,
     SceneEntityId, registry::JsonField,
@@ -169,7 +170,8 @@ pub enum Severity {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     pub severity: Severity,
-    /// Stable code, `destruction.*`.
+    /// Stable code: `destruction.*`, or `scene.destructible_no_transform` for one with nowhere
+    /// to stand, as validation reports it.
     pub code: &'static str,
     /// The entity, as a canonical decimal string.
     pub entity: String,
@@ -189,7 +191,8 @@ pub struct StructureReport {
     pub material: MaterialPreset,
     pub structure: String,
     pub findings: Vec<Finding>,
-    /// Present when the cooked structure loaded and passed its data checks.
+    /// Present when the destructible has somewhere to stand and its cooked structure loaded and
+    /// passed its data checks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Summary>,
 }
@@ -296,7 +299,13 @@ pub fn inspect(
             continue;
         };
         let place = standing.place(&components);
-        let (report, loaded) = check_full(StructureFiles::Project(root), record.id.0, value, place);
+        let (report, loaded) = judge(
+            StructureFiles::Project(root),
+            record.id.0,
+            value,
+            &components,
+            &standing,
+        );
         stands(&report, loaded.as_ref(), place, &mut standing);
         out.push(report);
     }
@@ -384,7 +393,7 @@ impl SideViewStanding {
     /// this world. `None` without a transform, when it has nowhere to stand.
     #[must_use]
     pub fn place(&self, components: &BTreeMap<String, Value>) -> Option<Placement2d> {
-        components.get("engine.transform").map(|t| Placement2d {
+        components.get(DESTRUCTIBLE_PLACE).map(|t| Placement2d {
             origin_px: crate::registry::transform_xy(t),
             pixels_per_metre: engine_physics_rapier2d::DEFAULT_PIXELS_PER_METRE,
             standing: self.bodies,
@@ -417,6 +426,53 @@ fn not_cooked(id: u64) -> Finding {
         hint: "Set a recipe (brick_wall or grid), or point structure at a cooked *.structure.json."
             .into(),
     }
+}
+
+/// Destructible `id` has no `engine.transform`, so it has nowhere to stand
+/// ([`destructible_has_place`]): Play does not stand it, and validation and export refuse it
+/// with [`DESTRUCTIBLE_NO_TRANSFORM`] before anything else about it, as this does.
+fn no_place(id: u64) -> Finding {
+    Finding {
+        severity: Severity::Error,
+        code: DESTRUCTIBLE_NO_TRANSFORM,
+        entity: id.to_string(),
+        path: format!("scene/entities/{id}/components/{DESTRUCTIBLE_PLACE}"),
+        expected: format!("an {DESTRUCTIBLE_PLACE}"),
+        got: "none".into(),
+        hint: "Give it a position.".into(),
+    }
+}
+
+/// Destructible `id`, with these resolved `components`, judged as Studio's inspector and the
+/// `destruction` tool show it, in the order export judges it: with nowhere to stand, that
+/// leads, and its structure is not judged or analysed, as validation and export do not judge
+/// it; settings that do not read are still reported after it, as validation reports them beside
+/// it. Placed, its structure is judged where the side view stands it ([`check_full`]).
+fn judge(
+    files: StructureFiles<'_>,
+    id: u64,
+    value: &Value,
+    components: &BTreeMap<String, Value>,
+    standing: &SideViewStanding,
+) -> (StructureReport, Option<(Structure, StructureDef)>) {
+    if !destructible_has_place(components) {
+        let Ok(settings) = serde_json::from_value::<Destructible>(value.clone()) else {
+            // `check_full` reports settings that do not read, and nothing more.
+            let (mut report, _) = check_full(files, id, value, None);
+            report.findings.insert(0, no_place(id));
+            return (report, None);
+        };
+        let report = StructureReport {
+            entity: id.to_string(),
+            preset: settings.preset,
+            material: settings.material,
+            structure: settings.structure,
+            findings: vec![no_place(id)],
+            analysis: None,
+        };
+        return (report, None);
+    }
+    check_full(files, id, value, standing.place(components))
 }
 
 /// The report, plus the structure when it loaded and passed its data checks. With `place`,
@@ -753,8 +809,14 @@ pub fn preview(
             hint: "Preview at most 64 hits at a time.".into(),
         });
     }
-    let (value, place) = lookup(root, doc, registry, prefabs, entity)?;
-    let (report, loaded) = check_full(StructureFiles::Project(root), entity.0, &value, place);
+    let (value, components, standing) = lookup(root, doc, registry, prefabs, entity)?;
+    let (report, loaded) = judge(
+        StructureFiles::Project(root),
+        entity.0,
+        &value,
+        &components,
+        &standing,
+    );
     let mut out = Preview {
         entity: report.entity,
         findings: report.findings,
@@ -814,14 +876,15 @@ pub fn preview(
     Ok(out)
 }
 
-/// Entity `entity`'s resolved `engine.destructible`, and where the side view stands it.
+/// Entity `entity`'s resolved `engine.destructible`, its resolved components, and the side
+/// view's world after the destructibles before it.
 fn lookup(
     root: Option<&Path>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
     entity: SceneEntityId,
-) -> Result<(Value, Option<Placement2d>), LookupError> {
+) -> Result<(Value, BTreeMap<String, Value>, SideViewStanding), LookupError> {
     let record = doc.entities.get(&entity).ok_or_else(|| LookupError {
         code: "unknown_entity",
         message: format!("Scene entity {} does not exist", entity.0),
@@ -842,17 +905,16 @@ fn lookup(
             stand(root, record.id.0, &components, &mut standing);
         }
     }
-    let place = standing.place(&components);
-    components
+    let value = components
         .get(COMPONENT)
         .cloned()
-        .map(|value| (value, place))
         .ok_or_else(|| LookupError {
             code: "not_destructible",
             message: format!("Scene entity {} has no {COMPONENT}", entity.0),
             path: format!("scene/entities/{}/components", entity.0),
             hint: "Make it destructible: add engine.destructible with component.set.".into(),
-        })
+        })?;
+    Ok((value, components, standing))
 }
 
 type LoadError = (&'static str, &'static str, String, &'static str);

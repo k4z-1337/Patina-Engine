@@ -342,7 +342,9 @@ mod tests {
                 extra: Default::default(),
                 id,
                 prefab: None,
-                components: Default::default(),
+                // Placed, so its structure is what is judged: without a transform the one
+                // finding is that it has nowhere to stand.
+                components: [("engine.transform".to_owned(), json!({"xy": [0.0, 0.0]}))].into(),
             },
         );
         let mut panel = Panel::default();
@@ -400,6 +402,51 @@ mod tests {
         assert!(panel.report().unwrap().is_err());
     }
 
+    /// Studio's inspector judges a destructible with nowhere to stand as validation and export
+    /// do: that is its one finding, an error, whatever its structure (it showed a good recipe as
+    /// clean, hub #2743). Placing it clears it, showing its structure; Undo brings it back.
+    #[test]
+    fn the_inspector_calls_a_destructible_with_nowhere_to_stand_an_error() {
+        let mut studio = StudioState::new_with_sample();
+        studio.doc = SceneDocument::new_template("House", 16);
+        let id = studio.doc.allocate_entity_id();
+        studio.doc.entities.insert(
+            id,
+            EntityRecord {
+                extra: Default::default(),
+                id,
+                prefab: None,
+                components: Default::default(),
+            },
+        );
+        studio
+            .set_entity_property(id, COMPONENT, "recipe", recipe("brick_wall"), None)
+            .unwrap();
+        let judged = |studio: &StudioState| {
+            let mut panel = Panel::default();
+            panel.refresh(studio, id);
+            let Some(Ok(report)) = panel.report() else {
+                panic!("{:?}", panel.report());
+            };
+            report
+                .findings
+                .iter()
+                .map(|f| (f.code, f.severity))
+                .collect::<Vec<_>>()
+        };
+        let unplaced = [(
+            engine_scene::preview::DESTRUCTIBLE_NO_TRANSFORM,
+            Severity::Error,
+        )];
+        assert_eq!(judged(&studio), unplaced);
+        studio
+            .set_entity_property(id, "engine.transform", "xy", json!([0.0, 0.0]), None)
+            .unwrap();
+        assert_eq!(judged(&studio), []);
+        studio.undo().unwrap();
+        assert_eq!(judged(&studio), unplaced);
+    }
+
     /// Studio's inspector judges an uncooked destructible as Play and export do: an error, drawn
     /// in the error colour (it was a warning, hub #2740). Giving it a recipe clears it.
     #[test]
@@ -413,7 +460,9 @@ mod tests {
                 extra: Default::default(),
                 id,
                 prefab: None,
-                components: Default::default(),
+                // Placed, so its structure is what is judged: without a transform the one
+                // finding is that it has nowhere to stand.
+                components: [("engine.transform".to_owned(), json!({"xy": [0.0, 0.0]}))].into(),
             },
         );
         studio
@@ -458,7 +507,7 @@ mod tests {
                 extra: Default::default(),
                 id,
                 prefab: None,
-                components: Default::default(),
+                components: [("engine.transform".to_owned(), json!({"xy": [0.0, 0.0]}))].into(),
             },
         );
         let opened = studio.doc.clone();

@@ -354,15 +354,9 @@ type Standing = engine_scene::destruction::SideViewStanding;
 #[cfg(not(feature = "destruction"))]
 type Standing = u32;
 
-/// The component a destructible stands at, which export requires of it.
-pub const DESTRUCTIBLE_PLACE: &str = "engine.transform";
-
-/// Whether a destructible with these resolved `components` has somewhere to stand: export
-/// refuses one without [`DESTRUCTIBLE_PLACE`] before it reads its settings, and Studio's Play
-/// and MCP's `debug_session` do not stand it.
-pub fn destructible_has_place(components: &BTreeMap<String, serde_json::Value>) -> bool {
-    components.contains_key(DESTRUCTIBLE_PLACE)
-}
+/// Where a destructible stands, and whether it has somewhere to: export refuses one without a
+/// place before it reads its settings, judged by the code every host shares.
+pub use engine_scene::preview::{DESTRUCTIBLE_PLACE, destructible_has_place};
 
 /// Without destruction built in, export cannot check a destructible, so it refuses it.
 #[cfg(not(feature = "destruction"))]

@@ -46,7 +46,9 @@ fn destructible_component_and_checks_discover_edit_validate_undo_over_stdio_and_
                 extra: Default::default(),
                 id,
                 prefab: None,
-                components: Default::default(),
+                // Placed, so its structure is what is judged: without a transform the one
+                // finding is that it has nowhere to stand.
+                components: [("engine.transform".to_owned(), json!({"xy": [0.0, 0.0]}))].into(),
             },
         );
     }
@@ -325,7 +327,9 @@ fn a_recipe_cooks_a_wall_and_a_sledgehammer_preview_makes_a_hole_without_changin
             extra: Default::default(),
             id,
             prefab: None,
-            components: Default::default(),
+            // Placed, so its structure is what is judged: without a transform the one
+            // finding is that it has nowhere to stand.
+            components: [("engine.transform".to_owned(), json!({"xy": [0.0, 0.0]}))].into(),
         },
     );
     doc.save_to_path(&root.path().join("map.scene.json"))

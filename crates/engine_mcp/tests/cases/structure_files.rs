@@ -2137,9 +2137,8 @@ fn surfaces(c: &mut super::Client, id: &str) -> Value {
 /// The `destruction` tool judges an uncooked destructible as Play, `debug_session`, validation
 /// and export do: an error, so not `ok` (it was a warning and `ok`, hub #2740). Its neighbours
 /// keep what they had: a recipe alone and a structure alone are clean everywhere; both sources,
-/// and settings that do not read, are one error each. Without a transform, validation and
-/// export lead with that (item 80) while the tool, which does not judge placement, still says
-/// uncooked, now as an error.
+/// and settings that do not read, are one error each. Without a transform, the tool, validation
+/// and export report that (item 80; the tool since hub #2743).
 #[test]
 fn the_destruction_tool_judges_an_uncooked_destructible_as_validation_and_export_do() {
     let clean = json!({"validate": [true, 0, 0, []], "report": true, "preview": [[], true],
@@ -2174,10 +2173,7 @@ fn the_destruction_tool_judges_an_uncooked_destructible_as_validation_and_export
         (
             "uncooked, no transform",
             None,
-            refused(
-                "destruction.not_cooked",
-                engine_scene::preview::DESTRUCTIBLE_NO_TRANSFORM,
-            ),
+            refused(NO_TRANSFORM, NO_TRANSFORM),
         ),
     ];
     for (what, value, want) in cases {
@@ -2197,4 +2193,230 @@ fn the_destruction_tool_judges_an_uncooked_destructible_as_validation_and_export
         let mut c = open(&root, true);
         assert_eq!(surfaces(&mut c, id), want, "{what}");
     }
+}
+
+const NO_TRANSFORM: &str = engine_scene::preview::DESTRUCTIBLE_NO_TRANSFORM;
+
+/// What MCP's `debug_session` stands of the map at `root`: how many structures stand and the
+/// codes of the destructibles it skipped, or the code it refused to start with.
+fn debugged(root: &Path) -> Value {
+    let data = tempfile::tempdir().unwrap();
+    let mut cmd = super::command(root, MAIN, true);
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data.path());
+    let mut c = super::Client::launch(cmd);
+    let start = c.rpc(
+        "tools/call",
+        json!({"name":"debug_session","arguments":{"op":"start","hz":60}}),
+    );
+    if start["result"]["isError"] == true {
+        return json!({"refused": start["result"]["structuredContent"]["code"]});
+    }
+    let d = &c.call("debug_session", json!({"op":"inspect"}), true)["destruction"];
+    let skipped: Vec<&str> = d["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| str(&s["code"]))
+        .collect();
+    json!({"stood": d["structures"].as_array().unwrap().len(), "skipped": skipped})
+}
+
+/// The `destruction` tool and Studio's inspector judge a destructible with nowhere to stand as
+/// validation and export do (item 80): `scene.destructible_no_transform`, an error, leading,
+/// whatever its structure, which is not judged, so not `ok` and nothing to preview (settings
+/// that do not read are reported after it, as validation reports them beside it). They said `ok` for a
+/// good recipe or file, and reported only the structure otherwise (hub #2743). Play and
+/// `debug_session` stand none of them and say nothing, as before. Placed, each keeps its
+/// established result, and a recipe placed out of the side view's range is still that refusal.
+#[test]
+fn the_destruction_tool_judges_a_destructible_with_nowhere_to_stand_as_validation_and_export_do() {
+    let unplaced = json!({"validate": [false, 1, 0, [format!("{NO_TRANSFORM} error")]],
+        "report": false, "preview": [[format!("{NO_TRANSFORM} error")], false],
+        "problems": [format!("{NO_TRANSFORM} error")], "export refuses": true});
+    let refused = |code: &str, problem: &str| {
+        json!({"validate": [false, 1, 0, [format!("{code} error")]], "report": false,
+            "preview": [[format!("{code} error")], false],
+            "problems": [format!("{problem} error")], "export refuses": true})
+    };
+    let clean = json!({"validate": [true, 0, 0, []], "report": true, "preview": [[], true],
+        "problems": [], "export refuses": false});
+    let none = json!({"stood": 0, "skipped": []});
+    let skipped = |code: &str| json!({"stood": 0, "skipped": [code]});
+    let unreadable = json!({"structure": "", "wat": 1});
+    // Settings that do not read: validation reports the registry's problem beside the missing
+    // transform, and the tool its own finding for them after it; export refuses the transform.
+    let invalid = "destruction.component_invalid error";
+    let own_and_unplaced = json!({
+        "validate": [false, 2, 0, [format!("{NO_TRANSFORM} error"), invalid]], "report": false,
+        "preview": [[format!("{NO_TRANSFORM} error"), invalid], false],
+        "problems": ["own error", format!("{NO_TRANSFORM} error")], "export refuses": true});
+    let r = || Some(recipe([2, 1, 1]));
+    let at = |x: f64| Some(json!([x, 0.0]));
+    let cases = [
+        (
+            "recipe, unplaced",
+            both("", r()),
+            None,
+            unplaced.clone(),
+            none.clone(),
+        ),
+        (
+            "file, unplaced",
+            cooked(WALL),
+            None,
+            unplaced.clone(),
+            none.clone(),
+        ),
+        (
+            "uncooked, unplaced",
+            cooked(""),
+            None,
+            unplaced.clone(),
+            none.clone(),
+        ),
+        (
+            "both, unplaced",
+            both(WALL, r()),
+            None,
+            unplaced.clone(),
+            none.clone(),
+        ),
+        (
+            "unreadable, unplaced",
+            unreadable.clone(),
+            None,
+            own_and_unplaced,
+            json!({"refused": "debug_session_error"}),
+        ),
+        (
+            "recipe, placed",
+            both("", r()),
+            at(0.0),
+            clean.clone(),
+            json!({"stood": 1, "skipped": []}),
+        ),
+        (
+            "file, placed",
+            cooked(WALL),
+            at(0.0),
+            clean,
+            json!({"stood": 1, "skipped": []}),
+        ),
+        (
+            "uncooked, placed",
+            cooked(""),
+            at(0.0),
+            refused("destruction.not_cooked", STRUCTURE_UNUSABLE),
+            skipped("destruction.not_cooked"),
+        ),
+        (
+            "both, placed",
+            both(WALL, r()),
+            at(0.0),
+            refused("destruction.source_conflict", STRUCTURE_UNUSABLE),
+            skipped("destruction.source_conflict"),
+        ),
+        (
+            "unreadable, placed",
+            unreadable,
+            at(0.0),
+            refused("destruction.component_invalid", "own"),
+            json!({"refused": "debug_session_error"}),
+        ),
+        (
+            "recipe, out of range",
+            both("", r()),
+            at(1000000.0),
+            json!({"validate": [false, 1, 0, ["destruction.out_of_range_2d error"]],
+                "report": false, "preview": [["destruction.out_of_range_2d error"], true],
+                "problems": ["own warning", format!("{STRUCTURE_UNUSABLE} error")],
+                "export refuses": true}),
+            skipped("destruction.out_of_range_2d"),
+        ),
+    ];
+    for (what, value, xy, want, debug) in cases {
+        let mut components = json!({DESTRUCTIBLE: value});
+        if let Some(xy) = xy {
+            components["engine.transform"] = json!({"xy": xy});
+        }
+        let placed = !components["engine.transform"].is_null();
+        let (_p, root) = lone(Some(HOUSE), components);
+        let mut c = open(&root, true);
+        assert_eq!(surfaces(&mut c, "20"), want, "{what}");
+        assert_eq!(
+            mcp_problems(&mut c),
+            studio_problems(&studio(&root)),
+            "{what}"
+        );
+        if !placed && !what.starts_with("unreadable") {
+            // The tool's one finding, word for word, beside export's refusal.
+            let tool = c.call(
+                "destruction",
+                json!({"operation":"validate","entity":"20"}),
+                true,
+            );
+            assert_eq!(
+                tool["findings"],
+                json!([{"severity":"error","code":NO_TRANSFORM,"entity":"20",
+                    "path":"scene/entities/20/components/engine.transform",
+                    "expected":"an engine.transform","got":"none","hint":"Give it a position."}]),
+                "{what}"
+            );
+            assert_eq!(export_error(&mut c), Some(no_place(20)), "{what}");
+            let report = c.call(
+                "destruction",
+                json!({"operation":"report","entity":"20"}),
+                true,
+            );
+            assert!(report["structures"][0].get("analysis").is_none(), "{what}");
+        }
+        drop(c);
+        assert_eq!(debugged(&root), debug, "{what}");
+        if placed || what.starts_with("unreadable") {
+            continue;
+        }
+        let (stood, log) = played(&root, 20);
+        assert!(!stood && log.is_empty(), "{what}: {log:?}");
+    }
+}
+
+/// Giving an unplaced destructible a transform clears the tool's refusal, showing its structure
+/// (a good recipe: `ok`); Undo takes the place away and the refusal comes back, and Redo
+/// clears it again.
+#[test]
+fn giving_it_a_transform_clears_the_tool_and_undo_restores_it() {
+    let (_p, root) = lone(
+        Some(HOUSE),
+        json!({DESTRUCTIBLE: both("", Some(recipe([2, 1, 1])))}),
+    );
+    let mut c = open(&root, true);
+    let tool = |c: &mut super::Client| {
+        let v = c.call(
+            "destruction",
+            json!({"operation":"validate","entity":"20"}),
+            true,
+        );
+        let codes: Vec<String> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| str(&f["code"]).to_owned())
+            .collect();
+        (v["ok"].clone(), codes)
+    };
+    let refused = (json!(false), vec![NO_TRANSFORM.to_owned()]);
+    assert_eq!(tool(&mut c), refused);
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Place it","dry_run":false,"edits":[{
+            "op":"component.set","entity":"20","component":"engine.transform",
+            "field":"xy","value":[0.0, 0.0]}]}),
+        true,
+    );
+    assert_eq!(tool(&mut c), (json!(true), Vec::<String>::new()));
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    assert_eq!(tool(&mut c), refused);
+    c.call("redo", json!({"expected_revision":"2"}), true);
+    assert_eq!(tool(&mut c), (json!(true), Vec::<String>::new()));
 }
