@@ -7,7 +7,7 @@
 //! MCP's `project_files` does. Opening such a file, from the Files panel or the Inspector,
 //! adding a starter template over it, or switching to a Script tab for it that Studio holds no
 //! copy of, refuses in validation's words and makes up no draft. Once fixed outside Studio, it
-//! opens from Files with the file's own text.
+//! opens from Files, and a starter template at its path attaches it, with the file's own text.
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
@@ -1167,6 +1167,98 @@ fn a_starter_template_over_a_script_studio_could_not_load_is_refused() {
             "{case}: fixed"
         );
     }
+}
+
+/// A starter template at the path of a script Studio could not load when the project opened (not
+/// UTF-8 text, unreadable, over the cap and not text), since fixed outside Studio, attaches the
+/// file's own text, clean, loaded as a Files open loads it, whether it is the first try or a
+/// retry after Add behavior refused the unfixed file (item 114). It used to attach a made-up
+/// template, which Play ran and Save All wrote over the fixed file. Nothing is written by adding
+/// it, saving keeps the file's text, and Studio's problems equal MCP's. A copy Studio holds over
+/// a file since changed outside Studio is attached as held. MCP has no starter-template verb.
+#[test]
+fn a_starter_template_over_a_script_fixed_outside_studio_attaches_its_file() {
+    let mut over_cap = vec![0xffu8];
+    over_cap.resize(300 * 1024, b' ');
+    let cases: [(&str, Vec<u8>, bool); 3] = [
+        ("not UTF-8 text", NOT_TEXT.to_vec(), false),
+        ("over the cap and not text", over_cap, false),
+        ("unreadable", b"object Guide\nend\n".to_vec(), true),
+    ];
+    for (case, bytes, unreadable) in cases {
+        for retry in [false, true] {
+            let (_p, root) = with_prefabs();
+            let fixed = std::fs::read_to_string(root.join(GUIDE))
+                .unwrap()
+                .replace("Greets", "Welcomes");
+            let entity = unscripted_entity(&root);
+            std::fs::write(root.join(GUIDE), &bytes).unwrap();
+            if unreadable && !make_unreadable(&root.join(GUIDE)) {
+                eprintln!("skipped {case}: this user can read a file with no permissions");
+                break;
+            }
+            let mut s = studio(&root);
+            assert!(
+                !s.scripts.documents.contains_key(GUIDE),
+                "{case}: not loaded"
+            );
+            if retry {
+                s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
+                    .unwrap_err();
+            }
+            if unreadable {
+                restore_permissions(&root.join(GUIDE));
+            }
+            std::fs::write(root.join(GUIDE), &fixed).unwrap();
+            let before = files(&root);
+            let undo = s.undo.undo_len();
+
+            s.last_error_banner = None;
+            let path = s
+                .attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
+                .unwrap();
+            s.open_script_for_entity(entity, &path);
+            assert_eq!(
+                (path.as_str(), s.last_error_banner.as_deref()),
+                (GUIDE, None)
+            );
+            let doc = &s.scripts.documents[GUIDE];
+            assert_eq!(
+                (doc.source.as_str(), doc.is_dirty()),
+                (fixed.as_str(), false),
+                "{case} (retry {retry}): the file's own text, clean"
+            );
+            assert_eq!(behavior_asset(&s, entity).as_deref(), Some(GUIDE), "{case}");
+            assert_eq!(s.undo.undo_len(), undo + 1, "{case}: one undo step");
+            assert!(script_tab_open(&s, GUIDE), "{case}");
+            assert_eq!(files(&root), before, "{case}: nothing written");
+
+            let mut c = open(&root, true);
+            assert_eq!(studio_problems(&s), mcp_problems(&mut c), "{case}");
+            drop(c);
+            s.start_play().unwrap();
+            s.stop_play();
+            s.execute_command_action(engine_editor::CommandAction::SaveAll);
+            assert_eq!(
+                std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+                fixed,
+                "{case} (retry {retry}): saving keeps the file's text"
+            );
+        }
+    }
+
+    let (_q, root) = with_prefabs();
+    let entity = unscripted_entity(&root);
+    let mut s = studio(&root);
+    let held = s.scripts.documents[GUIDE].source.clone();
+    std::fs::write(
+        root.join(GUIDE),
+        "# Changed outside Studio\nobject Guide\nend\n",
+    )
+    .unwrap();
+    s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
+        .unwrap();
+    assert_eq!(s.scripts.documents[GUIDE].source, held, "the held copy");
 }
 
 /// Add behavior's neighbours keep their results: with no file at the template's path it

@@ -1365,8 +1365,9 @@ impl StudioState {
     /// Loads script `rel` from the project as opening the project and installing a map do
     /// ([`ScriptWorkspaceState::load_missing_drafts_from`]) when Studio holds no copy and the
     /// file reads as text (one it could not load when the project opened, since fixed outside
-    /// Studio), so opening it shows the file's own text, clean, rather than a made-up draft that
-    /// Play would run and Save would write over it, and Problems judge that copy. A copy Studio
+    /// Studio), so opening it from Files, or adding a starter template at its path, uses the
+    /// file's own text, clean, rather than a made-up draft that Play would run and Save would
+    /// write over it, and Problems judge that copy. A copy Studio
     /// holds is kept; a script with no file loads nothing.
     #[cfg(not(target_family = "wasm"))]
     fn load_unheld_script(&mut self, rel: &str) {
@@ -4666,17 +4667,21 @@ impl StudioState {
         };
         // A file already at the template's path that Studio could not load is refused, attaching
         // nothing, rather than held as the template, which Play would run and Save would write.
+        // One it can read but holds no copy of (fixed outside Studio since the project opened)
+        // is loaded as opening it from Files loads it, so its own text is attached.
         #[cfg(not(target_family = "wasm"))]
-        self.refuse_unloadable_script(
-            &self
+        {
+            let template_path = self
                 .scripts
-                .template_script_path(template, slug_opt.as_deref()),
-        )
-        .map_err(|reason| SceneSdkError::ValidationFailed {
-            component: "patina.behavior".to_owned(),
-            field: "asset".to_owned(),
-            reason,
-        })?;
+                .template_script_path(template, slug_opt.as_deref());
+            self.refuse_unloadable_script(&template_path)
+                .map_err(|reason| SceneSdkError::ValidationFailed {
+                    component: "patina.behavior".to_owned(),
+                    field: "asset".to_owned(),
+                    reason,
+                })?;
+            self.load_unheld_script(&template_path);
+        }
         let path = self
             .scripts
             .ensure_template_script(template, slug_opt.as_deref());
