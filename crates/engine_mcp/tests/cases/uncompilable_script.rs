@@ -24,7 +24,7 @@
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
-use engine_editor::{BehaviorTemplateKind, StudioState};
+use engine_editor::{BehaviorTemplateKind, ProjectItemKind, StudioState};
 use engine_scene::SceneEntityId;
 use engine_scene::preview::{SCRIPT_UNCOMPILABLE, ValidationProblem};
 use serde_json::{Value, json};
@@ -2622,6 +2622,282 @@ fn the_project_open_never_picks_a_default_scene_outside_the_project() {
         ends[0], ends[1],
         "the fallback's link: as with no default scene"
     );
+}
+
+/// Studio's state after `open` on a project, and the log lines that open added.
+fn after_open(s: &mut StudioState, root: &Path) -> Result<String, String> {
+    let logged = s.console.len();
+    s.open_project_directory(root).map_err(|e| e.to_string())?;
+    let f = &s.files;
+    let console: Vec<&str> = s.console[logged..]
+        .iter()
+        .map(|e| e.text.as_str())
+        .collect();
+    Ok(format!(
+        "{:#?}",
+        (
+            (&f.entries, &f.folders, &f.expanded_folders, &f.scan_notes),
+            (&f.open_tabs, f.active_tab, &f.selected_row_key, f.rail_mode),
+            (
+                &f.project_name,
+                &f.project_root,
+                &s.scene_path,
+                s.doc.entities.len()
+            ),
+            (
+                studio_problems(s),
+                s.selected_entity,
+                &s.last_error_banner,
+                console
+            ),
+        )
+    ))
+}
+
+/// Opening a sample-assets project after another project leaves Files exactly as a fresh
+/// session opening it does. After a sample-assets project, Studio used to keep the previous
+/// project's prefab, sprite and sound entries (only maps and scripts were dropped), listed as
+/// present files: a stale prefab row named the other project's prefab, and opening a stale
+/// sprite path opened its preview where a fresh session opens nothing. And after any project, a
+/// folder row for the previous project's script subfolder stayed, empty, also when a project of
+/// its own was opened second. Now the entries, folders, expanded folders, tabs, selection,
+/// scene, problems, banner and the open's log lines equal a fresh open's, and opening that stale
+/// path then ends with a fresh session's tabs, active tab and banner; MCP's `project_files` for the new project lists none of them, as before, and
+/// its problems equal Studio's. The result does not depend on reading the previous project (it
+/// is unreadable for that open, where this user cannot read it anyway), and none of its bytes
+/// change.
+/// The other orders (a project of its own, or one with its own `Prefabs` or `assets` folder and
+/// no Meadowbrook map, opened after a sample-assets project, and a sample-assets project opened
+/// after one of its own) list no stale entry, as before, and now equal a fresh open (they kept
+/// the folder row); script entries are never carried; an entry or
+/// script subfolder the new project has (a sprite and a prefab at the previous project's paths,
+/// the prefab with another id) is the new project's. Kept, named: the previous project's prefabs
+/// stay in Studio's prefab registry (the Place browser lists them), a separate carry-over. Unix
+/// only: the unreadable previous project.
+#[cfg(unix)]
+#[test]
+fn a_sample_assets_project_opened_second_lists_only_its_own_files() {
+    use super::meadowbrook::meadowbrook_copy;
+    use std::os::unix::fs::PermissionsExt;
+    let write = |root: &Path, files: &[(&str, Vec<u8>)]| {
+        for (rel, bytes) in files {
+            std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(root.join(rel), bytes).unwrap();
+        }
+    };
+    let kit = super::rename_prefab_references::kit;
+    // The first project: Meadowbrook with prefabs, a sprite, a sound and a script of its own,
+    // and a sprite and a prefab at paths the second project also has.
+    let first = || {
+        let (q, a) = with_prefabs();
+        write(
+            &a,
+            &[
+                ("sprites/a_only.png", b"png".to_vec()),
+                ("sprites/shared.png", b"png-a".to_vec()),
+                ("sounds/a_only.ogg", b"ogg".to_vec()),
+                ("prefabs/a_only.prefab.json", kit("npc.a_only").into_bytes()),
+                ("behaviors/a_only.pscript", b"# a".to_vec()),
+                ("behaviors/a_sub/a_sub.pscript", b"# a".to_vec()),
+            ],
+        );
+        (q, a)
+    };
+    let stale = [
+        "sprites/a_only.png",
+        "sounds/a_only.ogg",
+        "prefabs/a_only.prefab.json",
+        "prefabs/held_kit.prefab.json",
+        "behaviors/a_only.pscript",
+    ];
+    let second = |own: &str| {
+        let q = meadowbrook_copy();
+        let b = q.path().canonicalize().unwrap();
+        write(
+            &b,
+            &[
+                ("sprites/shared.png", b"png-b".to_vec()),
+                ("sprites/b_only.png", b"png".to_vec()),
+                (
+                    "prefabs/guide_kit.prefab.json",
+                    kit("npc.b_kit").into_bytes(),
+                ),
+                ("behaviors/b_sub/b_sub.pscript", b"# b".to_vec()),
+            ],
+        );
+        match own {
+            "its own" => std::fs::write(
+                b.join("patina.project.json"),
+                json!({"name": "B", "include_sample_assets": false}).to_string(),
+            )
+            .unwrap(),
+            "its own assets folder" => {
+                std::fs::rename(b.join(MAIN), b.join("scenes/b.scene.json")).unwrap();
+                write(&b, &[("assets/b.txt", b"b".to_vec())]);
+            }
+            "its own Prefabs folder" => {
+                std::fs::rename(b.join(MAIN), b.join("scenes/b.scene.json")).unwrap();
+                write(
+                    &b,
+                    &[("Prefabs/b.prefab.json", kit("npc.b_own").into_bytes())],
+                );
+            }
+            _ => {}
+        }
+        (q, b)
+    };
+    let fresh = |b: &Path| after_open(&mut StudioState::new_with_sample(), b).unwrap();
+
+    // A sample-assets project after a sample-assets project.
+    let (_qa, a) = first();
+    let (_qb, b) = second("sample assets");
+    let expected = fresh(&b);
+    let mut s = StudioState::new_with_sample();
+    after_open(&mut s, &a).unwrap();
+    let a_files = files(&a);
+    // The first project, unreadable for the second open; its mode is restored however it ends.
+    struct Readable<'a>(&'a Path);
+    impl Drop for Readable<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let guard = Readable(&a);
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(&a).is_err();
+    let end = after_open(&mut s, &b);
+    drop(guard);
+    eprintln!("the first project unreadable for the second open: {unreadable}");
+    assert_eq!(files(&a), a_files, "nothing of the first project changed");
+    assert!(
+        !s.files.folders.iter().any(|f| f == "Scripts/a_sub"),
+        "no stale folder row"
+    );
+    assert!(
+        s.files.folders.iter().any(|f| f == "Scripts/b_sub"),
+        "the second project's own"
+    );
+    assert_eq!(
+        end.unwrap(),
+        expected,
+        "as a fresh open of the second project"
+    );
+    let mut c = open(&b, false);
+    for path in stale {
+        assert_eq!(
+            studio_listed(&s, path),
+            None,
+            "{path}: not in Studio's Files"
+        );
+        assert_eq!(
+            mcp_listed(&mut c, path),
+            None,
+            "{path}: not in MCP's project_files"
+        );
+    }
+    // The second project's own files, and the built-in entries a fresh session lists.
+    for path in [
+        "sprites/shared.png",
+        "sprites/b_only.png",
+        "prefabs/guide_kit.prefab.json",
+    ] {
+        assert_eq!(
+            studio_listed(&s, path),
+            Some(false),
+            "{path}: the second project's"
+        );
+    }
+    let built_in = engine_editor::ProjectExplorerState::new_with_sample().entries;
+    let built_in: Vec<_> = built_in
+        .values()
+        .filter(|e| !matches!(e.kind, ProjectItemKind::MapScene | ProjectItemKind::Script))
+        .collect();
+    assert!(!built_in.is_empty());
+    for e in built_in {
+        assert_eq!(
+            s.files.entries.get(&e.rel_path),
+            Some(e),
+            "built in: {}",
+            e.rel_path
+        );
+    }
+    assert_eq!(
+        s.files.entries["prefabs/guide_kit.prefab.json"]
+            .placeable_prefab
+            .as_deref(),
+        Some("npc.b_kit"),
+        "the second project's prefab at the shared path"
+    );
+    assert_eq!(
+        studio_problems(&s),
+        mcp_problems(&mut c),
+        "Problems equal MCP's"
+    );
+    drop(c);
+    // Opening the stale path ends as it does in a fresh session.
+    let mut f = StudioState::new_with_sample();
+    f.open_project_directory(&b).unwrap();
+    for t in [&mut s, &mut f] {
+        t.open_project_file("sprites/a_only.png");
+    }
+    assert_eq!(
+        format!(
+            "{:?}",
+            (&s.files.open_tabs, s.files.active_tab, &s.last_error_banner)
+        ),
+        format!(
+            "{:?}",
+            (&f.files.open_tabs, f.files.active_tab, &f.last_error_banner)
+        ),
+        "opening the first project's sprite path"
+    );
+    // Kept, named: the first project's prefabs stay in the prefab registry.
+    assert!(s.prefabs.get("npc.a_only").is_some() && f.prefabs.get("npc.a_only").is_none());
+
+    // The neighbours keep their results.
+    for (case, first_own, second_own) in [
+        (
+            "a project of its own after a sample-assets one",
+            false,
+            "its own",
+        ),
+        (
+            "its own Prefabs folder after a sample-assets one",
+            false,
+            "its own Prefabs folder",
+        ),
+        (
+            "its own assets folder after a sample-assets one",
+            false,
+            "its own assets folder",
+        ),
+        (
+            "a sample-assets project after one of its own",
+            true,
+            "sample assets",
+        ),
+    ] {
+        let (_qa, a) = first();
+        if first_own {
+            std::fs::write(
+                a.join("patina.project.json"),
+                json!({"name": "A", "include_sample_assets": false}).to_string(),
+            )
+            .unwrap();
+        }
+        let (_qb, b) = second(second_own);
+        let expected = fresh(&b);
+        let mut s = StudioState::new_with_sample();
+        after_open(&mut s, &a).unwrap();
+        assert_eq!(after_open(&mut s, &b).unwrap(), expected, "{case}");
+        for path in stale {
+            assert_eq!(studio_listed(&s, path), None, "{case}: {path}");
+        }
+        assert!(
+            !s.files.folders.iter().any(|f| f == "Scripts/a_sub"),
+            "{case}: folder"
+        );
+    }
 }
 
 /// Files' "Open beside Map" on a script with no file (a Missing row) ends exactly as opening it
