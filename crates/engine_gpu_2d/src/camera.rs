@@ -97,8 +97,12 @@ impl Camera2dUniform {
         } else {
             1.0
         };
-        let top = oy;
-        let bottom = oy + view_h;
+        let top = if oy.is_finite() {
+            oy.clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let bottom = top + view_h;
         let reach = 2.0 * f64::from(OBLIQUE_HEIGHT_RANGE_2D);
         let near = bottom + reach;
         let span = (bottom - top) + 2.0 * reach;
@@ -172,15 +176,35 @@ impl Camera2d {
         let h = self.viewport_px[1].max(1);
         #[allow(clippy::cast_precision_loss)]
         let size = [w as f32, h as f32];
-        let raw_x = self.center[0] - size[0] * 0.5;
-        let raw_y = self.center[1] - size[1] * 0.5;
+        let cx = if self.center[0].is_finite() {
+            self.center[0].clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let cy = if self.center[1].is_finite() {
+            self.center[1].clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let raw_x = cx - size[0] * 0.5;
+        let raw_y = cy - size[1] * 0.5;
 
         if self.snap_to_texels {
-            let snapped_x = raw_x.floor();
-            let snapped_y = raw_y.floor();
+            let mut snapped_x = raw_x.floor();
+            let mut frac_x = raw_x - snapped_x;
+            if frac_x >= 1.0 {
+                snapped_x += 1.0;
+                frac_x = 0.0;
+            }
+            let mut snapped_y = raw_y.floor();
+            let mut frac_y = raw_y - snapped_y;
+            if frac_y >= 1.0 {
+                snapped_y += 1.0;
+                frac_y = 0.0;
+            }
             ResolvedCamera2d {
                 origin: [snapped_x, snapped_y],
-                sub_texel_frac: [raw_x - snapped_x, raw_y - snapped_y],
+                sub_texel_frac: [frac_x, frac_y],
                 size,
             }
         } else {
@@ -298,12 +322,26 @@ impl Camera2d {
     /// zooms out, clamped to `0.1..=16.0`), keeping `self.center` anchored at screen center.
     #[must_use]
     pub fn to_uniform_zoomed(&self, zoom: f32) -> Camera2dUniform {
-        let z = zoom.clamp(0.1, 16.0);
+        let z = if zoom.is_finite() {
+            zoom.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
         let r = self.resolve();
         let eff_w = r.size[0] / z;
         let eff_h = r.size[1] / z;
-        let raw_x = self.center[0] - eff_w * 0.5;
-        let raw_y = self.center[1] - eff_h * 0.5;
+        let cx = if self.center[0].is_finite() {
+            self.center[0].clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let cy = if self.center[1].is_finite() {
+            self.center[1].clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let raw_x = cx - eff_w * 0.5;
+        let raw_y = cy - eff_h * 0.5;
         let (ox, oy) = if self.snap_to_texels {
             ((raw_x * z).floor() / z, (raw_y * z).floor() / z)
         } else {
@@ -459,6 +497,11 @@ impl Camera2dRig {
             0.0
         };
         self.tick = self.tick.wrapping_add(1);
+        if !self.zoom.is_finite() {
+            self.zoom = 1.0;
+        } else {
+            self.zoom = self.zoom.clamp(0.1, 16.0);
+        }
         for c in &mut self.center {
             if !c.is_finite() {
                 *c = 0.0;
@@ -584,8 +627,18 @@ impl Camera2dRig {
     #[must_use]
     pub fn camera(&self) -> Camera2d {
         let shake = self.shake_offset_px();
+        let cx = if self.center[0].is_finite() {
+            self.center[0].clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
+        let cy = if self.center[1].is_finite() {
+            self.center[1].clamp(-1.0e30, 1.0e30)
+        } else {
+            0.0
+        };
         Camera2d {
-            center: [self.center[0] + shake[0], self.center[1] + shake[1]],
+            center: [cx + shake[0], cy + shake[1]],
             viewport_px: self.viewport_px,
             snap_to_texels: self.snap_to_texels,
         }
@@ -607,10 +660,11 @@ impl Camera2dRig {
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        mix(&self.center[0].to_bits().to_le_bytes());
-        mix(&self.center[1].to_bits().to_le_bytes());
-        mix(&self.zoom.to_bits().to_le_bytes());
-        mix(&self.trauma.to_bits().to_le_bytes());
+        let canon_bits = |v: f32| -> u32 { if v == 0.0 { 0u32 } else { v.to_bits() } };
+        mix(&canon_bits(self.center[0]).to_le_bytes());
+        mix(&canon_bits(self.center[1]).to_le_bytes());
+        mix(&canon_bits(self.zoom).to_le_bytes());
+        mix(&canon_bits(self.trauma).to_le_bytes());
         mix(&self.tick.to_le_bytes());
         h
     }

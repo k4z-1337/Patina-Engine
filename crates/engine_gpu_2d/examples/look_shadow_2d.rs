@@ -7,11 +7,12 @@ use engine_gpu::{GpuDevice, NegotiationPolicy};
 #[cfg(not(target_family = "wasm"))]
 use engine_gpu_2d::grade_apply_cpu_2d;
 use engine_gpu_2d::{
-    Camera2d, FLASH_MIN_ONSET_INTERVAL_NS_2D, FlashLimiter2d, GRADE_LUT_DEFAULT_SIZE_2D,
-    GradeLut2d, GradeLutHandle2d, GradeSettings2d, IndexedImage2d, IndexedShadowCaster2d,
-    IndexedSprite2d, Layer2d, NineSlice2d, Palette2d, PaletteStrip2d, RenderLayer2d, Renderer2d,
-    Renderer2dConfig, ScreenTransition2d, ShadowCaster2d, ShadowSettings2d, SliceMode2d, Sprite2d,
-    SpriteShadowCaster2d, TransitionDirection2d, TransitionKind2d, pillow_ellipse_rows_2d,
+    Camera2d, FLASH_MIN_ONSET_INTERVAL_NS_2D, FlashLimiter2d, FogSettings2d, FogState2d,
+    GRADE_LUT_DEFAULT_SIZE_2D, GradeLut2d, GradeLutHandle2d, GradeSettings2d, IndexedImage2d,
+    IndexedShadowCaster2d, IndexedSprite2d, Layer2d, NineSlice2d, Palette2d, PaletteStrip2d,
+    RenderLayer2d, Renderer2d, Renderer2dConfig, ScreenTransition2d, ShadowCaster2d,
+    ShadowSettings2d, SliceMode2d, Sprite2d, SpriteShadowCaster2d, TransitionDirection2d,
+    TransitionKind2d, VignetteSettings2d, fog_noise_value_2d, pillow_ellipse_rows_2d,
 };
 
 const W: u32 = 160;
@@ -79,6 +80,65 @@ fn verify_deterministic_invariants(meadow_lut: &GradeLut2d) -> Result<(), String
     if !(ok1 && ok2 && ok3 && blocked4) {
         return Err(format!(
             "WCAG FlashLimiter2d invariant failed: ({ok1}, {ok2}, {ok3}, {blocked4})"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_fog_and_vignette_pass(
+    gpu: &mut GpuDevice,
+    scene: &mut LookShadowScene,
+) -> Result<(), String> {
+    let (nw, nh, noise_rgba) = fog_noise_value_2d(32, 8, 0x51c2_2601);
+    let noise_slot = scene
+        .renderer
+        .register_rgba8_texture(gpu, "look_fog_noise_32", nw, nh, &noise_rgba)
+        .map_err(|e| e.to_string())?;
+    let fog_cfg = FogSettings2d {
+        enabled: true,
+        color_rgb: [0.84, 0.91, 0.98],
+        opacity: 0.48,
+        noise: Some(noise_slot),
+        noise_world_px: 4.0,
+        drift_px_per_sec: [12.0, -8.0],
+    };
+    let mut fog_state = FogState2d::new();
+    fog_state.advance(&fog_cfg, [nw, nh], 1.25, false);
+    let snapped = fog_state.snapped_offset(2);
+    let vig_cfg = VignetteSettings2d {
+        enabled: true,
+        color_rgb: [0.05, 0.03, 0.12],
+        edge_opacity: 0.65,
+        width_px: 18.0,
+    };
+    let (_, fstats) = scene
+        .renderer
+        .render_with_look_and_fog(
+            gpu,
+            &scene.camera,
+            &[],
+            &[],
+            &scene.sprites,
+            &scene.indexed_sprites,
+            &scene.shadow_casters,
+            &scene.indexed_shadow_casters,
+            None,
+            None,
+            Some((&fog_cfg, snapped)),
+            Some(&vig_cfg),
+            None,
+            0,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    scene
+        .renderer
+        .unregister_rgba8_texture(gpu, noise_slot)
+        .map_err(|e| e.to_string())?;
+    if !fstats.fog_active || !fstats.vignette_active {
+        return Err(format!(
+            "expected fog_active && vignette_active, got fog={} vig={}",
+            fstats.fog_active, fstats.vignette_active
         ));
     }
     Ok(())
@@ -224,6 +284,7 @@ fn main() {
     println!("{}", gpu.diagnostic_report());
     let mut scene = build_scene(&mut gpu).expect("build_scene");
     verify_deterministic_invariants(&scene.grade_lut).expect("deterministic invariants");
+    verify_fog_and_vignette_pass(&mut gpu, &mut scene).expect("fog_and_vignette_pass");
 
     let grade = GradeSettings2d {
         enabled: true,
@@ -360,6 +421,11 @@ fn main() {
             return;
         }
 
+        if let Err(err) = verify_fog_and_vignette_pass(&mut gpu, &mut scene) {
+            let _ = canvas.set_attribute("data-patina-gpu-error", &err);
+            return;
+        }
+
         let grade = GradeSettings2d {
             enabled: true,
             lut_a: Some(scene.grade_handle),
@@ -398,8 +464,9 @@ fn main() {
         }
 
         let ptr_bits = usize::BITS;
-        let golden =
-            format!("ptr_bits={ptr_bits}:meadow_lut32={PINNED_MEADOW_LUT32_SUM}:wcag_flash_ok=1");
+        let golden = format!(
+            "ptr_bits={ptr_bits}:meadow_lut32={PINNED_MEADOW_LUT32_SUM}:wcag_flash_ok=1:fog_vignette_ok=1"
+        );
         let report_json = serde_json::to_string(gpu.diagnostic_report()).unwrap_or_default();
         let stats_json = serde_json::to_string(&stats).unwrap_or_default();
         let _ = canvas.set_attribute("data-patina-32bit-golden", &golden);

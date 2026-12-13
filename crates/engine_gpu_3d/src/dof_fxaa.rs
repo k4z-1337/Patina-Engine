@@ -133,24 +133,39 @@ impl DepthOfField3dSettings {
         far_plane: f32,
         hdr_decode_scale: f32,
     ) -> DofUniform3d {
-        let wf = f32::from(u16::try_from(width.max(1)).unwrap_or(1));
-        let hf = f32::from(u16::try_from(height.max(1)).unwrap_or(1));
+        #[allow(clippy::cast_possible_truncation)]
+        let wf = (f64::from(width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let hf = (f64::from(height.max(1)) as f32).max(1.0);
+        let clean = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        let def = Self::default();
         DofUniform3d {
             inv_wh_far_focus: [
                 1.0 / wf,
                 1.0 / hf,
-                far_plane.max(1.0),
-                self.focus_distance.max(0.1),
+                clean(far_plane, 1.0, 1.0e8, 80.0),
+                clean(self.focus_distance, 0.1, 1.0e7, def.focus_distance),
             ],
             range_blur_near_far: [
-                self.focus_range.max(0.05),
-                self.aperture_blur_px.clamp(0.0, 16.0),
-                self.near_blur_scale.clamp(0.0, 4.0),
-                self.far_blur_scale.clamp(0.0, 4.0),
+                clean(self.focus_range, 0.05, 1.0e6, def.focus_range),
+                clean(self.aperture_blur_px, 0.0, 16.0, def.aperture_blur_px),
+                clean(self.near_blur_scale, 0.0, 4.0, def.near_blur_scale),
+                clean(self.far_blur_scale, 0.0, 4.0, def.far_blur_scale),
             ],
             bokeh_hdr_pad: [
-                self.bokeh_highlight_boost.clamp(0.0, 4.0),
-                hdr_decode_scale.max(0.25),
+                clean(
+                    self.bokeh_highlight_boost,
+                    0.0,
+                    4.0,
+                    def.bokeh_highlight_boost,
+                ),
+                clean(hdr_decode_scale, 0.25, 1.0e4, 1.0),
                 0.0,
                 0.0,
             ],
@@ -228,16 +243,31 @@ impl Fxaa3dSettings {
     /// Packs this configuration into the 32-byte GPU uniform for [`FXAA_3D_WGSL`].
     #[must_use]
     pub fn to_uniform(&self, width: u32, height: u32) -> FxaaUniform3d {
-        let wf = f32::from(u16::try_from(width.max(1)).unwrap_or(1));
-        let hf = f32::from(u16::try_from(height.max(1)).unwrap_or(1));
+        #[allow(clippy::cast_possible_truncation)]
+        let wf = (f64::from(width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let hf = (f64::from(height.max(1)) as f32).max(1.0);
+        let clean = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        let def = Self::high_quality();
         FxaaUniform3d {
             inv_wh_thresh_min: [
                 1.0 / wf,
                 1.0 / hf,
-                self.edge_threshold.clamp(0.02, 0.5),
-                self.edge_threshold_min.clamp(0.005, 0.25),
+                clean(self.edge_threshold, 0.02, 0.5, def.edge_threshold),
+                clean(self.edge_threshold_min, 0.005, 0.25, def.edge_threshold_min),
             ],
-            subpix_pad: [self.subpix_quality.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+            subpix_pad: [
+                clean(self.subpix_quality, 0.0, 1.0, def.subpix_quality),
+                0.0,
+                0.0,
+                0.0,
+            ],
         }
     }
 

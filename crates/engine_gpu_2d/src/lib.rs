@@ -112,11 +112,13 @@ pub use lighting::{
     segment_penumbra_occlusion_2d, spot_cone_attenuation_2d,
 };
 pub use look2d::{
-    FLASH_MIN_ONSET_INTERVAL_NS_2D, FlashLimiter2d, GRADE_2D_WGSL, GRADE_LUT_DEFAULT_SIZE_2D,
+    FLASH_MIN_ONSET_INTERVAL_NS_2D, FOG_VIGNETTE_2D_WGSL, FlashLimiter2d, FogCpuInput2d,
+    FogSettings2d, FogState2d, FogVignetteUniform2d, GRADE_2D_WGSL, GRADE_LUT_DEFAULT_SIZE_2D,
     GRADE_LUT_MAX_SIZE_2D, GradeLut2d, GradeLutHandle2d, GradeSettings2d, LookQuality2d,
     MAX_FOG_NOISE_DIM_2D, SCREEN_TRANSITION_2D_WGSL, ScreenTransition2d, TransitionDirection2d,
-    TransitionKind2d, fog_noise_value_2d, grade_apply_buffer_cpu_2d, grade_apply_cpu_2d,
-    grade_lut_lookup_2d, grade_lut_node_2d, meadow_day_rgb_2d, screen_transition_cpu_2d,
+    TransitionKind2d, VignetteSettings2d, fog_density_cpu_2d, fog_noise_value_2d,
+    fog_vignette_apply_cpu_2d, grade_apply_buffer_cpu_2d, grade_apply_cpu_2d, grade_lut_lookup_2d,
+    grade_lut_node_2d, meadow_day_rgb_2d, screen_transition_cpu_2d,
 };
 pub use mesh2d::{
     LightningArc2d, MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, RibbonTrail2d,

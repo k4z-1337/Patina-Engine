@@ -172,7 +172,15 @@ impl BillboardBatch3d {
             match bb.blend {
                 BillboardBlend3d::Alpha => {
                     let rel = camera.relative_position(bb.position_world);
-                    alpha_order.push((i, rel.length_squared()));
+                    let planar_depth = rel.dot(cam_fwd);
+                    alpha_order.push((
+                        i,
+                        if planar_depth.is_finite() {
+                            planar_depth
+                        } else {
+                            0.0
+                        },
+                    ));
                 }
                 BillboardBlend3d::Additive => additive_indices.push(i),
             }
@@ -199,16 +207,52 @@ impl BillboardBatch3d {
                     (right_xz, Vec3::Y)
                 }
             };
-            let (s, c) = bb.rotation_rad.sin_cos();
-            let axis_r = (base_r * c + base_u * s) * (bb.size[0].max(0.001) * 0.5);
-            let axis_u = (-base_r * s + base_u * c) * (bb.size[1].max(0.001) * 0.5);
+            let rot = if bb.rotation_rad.is_finite() {
+                bb.rotation_rad
+            } else {
+                0.0
+            };
+            let (s, c) = rot.sin_cos();
+            let sx = if bb.size[0].is_finite() {
+                bb.size[0].clamp(0.001, 1.0e5)
+            } else {
+                0.1
+            };
+            let sy = if bb.size[1].is_finite() {
+                bb.size[1].clamp(0.001, 1.0e5)
+            } else {
+                0.1
+            };
+            let axis_r = (base_r * c + base_u * s) * (sx * 0.5);
+            let axis_u = (-base_r * s + base_u * c) * (sy * 0.5);
 
             let p00 = center - axis_r - axis_u;
             let p10 = center + axis_r - axis_u;
             let p11 = center + axis_r + axis_u;
             let p01 = center - axis_r + axis_u;
             let shape = bb.shape.as_f32();
-            let col = bb.color_hdr;
+            let col = [
+                if bb.color_hdr[0].is_finite() {
+                    bb.color_hdr[0].clamp(0.0, 1.0e5)
+                } else {
+                    0.0
+                },
+                if bb.color_hdr[1].is_finite() {
+                    bb.color_hdr[1].clamp(0.0, 1.0e5)
+                } else {
+                    0.0
+                },
+                if bb.color_hdr[2].is_finite() {
+                    bb.color_hdr[2].clamp(0.0, 1.0e5)
+                } else {
+                    0.0
+                },
+                if bb.color_hdr[3].is_finite() {
+                    bb.color_hdr[3].clamp(0.0, 1.0)
+                } else {
+                    1.0
+                },
+            ];
 
             let v00 = BillboardVertex3d {
                 position: p00.to_array(),
@@ -264,7 +308,8 @@ impl BillboardBatch3d {
                 .map(|p| camera.relative_position(p.position_world))
                 .collect();
             let seg_total = trail.points.len() - 1;
-            let inv_segs = 1.0 / f32::from(u16::try_from(seg_total).unwrap_or(1)).max(1.0);
+            #[allow(clippy::cast_precision_loss)]
+            let inv_segs = 1.0 / (seg_total.max(1) as f64);
             let mut side_offsets = Vec::with_capacity(rel_pts.len());
             for i in 0..rel_pts.len() {
                 let tangent = if i == 0 {
@@ -280,15 +325,22 @@ impl BillboardBatch3d {
                     .cross(to_cam)
                     .try_normalize()
                     .unwrap_or_else(|| t_dir.cross(cam_up).normalize_or(cam_right));
-                side_offsets.push(side * (trail.points[i].width.max(0.002) * 0.5));
+                let pw = if trail.points[i].width.is_finite() {
+                    trail.points[i].width.clamp(0.002, 1.0e5)
+                } else {
+                    0.05
+                };
+                side_offsets.push(side * (pw * 0.5));
             }
 
             for i in 0..seg_total {
                 if emitted_quads >= max_quads {
                     break;
                 }
-                let u0 = f32::from(u16::try_from(i).unwrap_or(0)) * inv_segs;
-                let u1 = f32::from(u16::try_from(i + 1).unwrap_or(1)) * inv_segs;
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let u0 = ((i as f64) * inv_segs) as f32;
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let u1 = (((i + 1) as f64) * inv_segs) as f32;
                 let p0_l = rel_pts[i] - side_offsets[i];
                 let p0_r = rel_pts[i] + side_offsets[i];
                 let p1_l = rel_pts[i + 1] - side_offsets[i + 1];
@@ -691,12 +743,39 @@ impl ParticlePool3d {
 
     /// Emits all currently active particles into `out` as [`Billboard3d`] quads.
     pub fn emit_billboards(&self, out: &mut BillboardBatch3d) {
-        let s0 = self.config.size_range[0].max(0.005);
-        let s1 = self.config.size_range[1].max(0.005);
-        let c0 = self.config.start_color_hdr;
-        let c1 = self.config.end_color_hdr;
+        let clean = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        let s0 = clean(self.config.size_range[0], 0.005, 1.0e4, 0.2);
+        let s1 = clean(self.config.size_range[1], 0.005, 1.0e4, s0);
+        let c0 = [
+            clean(self.config.start_color_hdr[0], 0.0, 1.0e4, 1.0),
+            clean(self.config.start_color_hdr[1], 0.0, 1.0e4, 1.0),
+            clean(self.config.start_color_hdr[2], 0.0, 1.0e4, 1.0),
+            clean(self.config.start_color_hdr[3], 0.0, 1.0, 1.0),
+        ];
+        let c1 = [
+            clean(self.config.end_color_hdr[0], 0.0, 1.0e4, 0.0),
+            clean(self.config.end_color_hdr[1], 0.0, 1.0e4, 0.0),
+            clean(self.config.end_color_hdr[2], 0.0, 1.0e4, 0.0),
+            clean(self.config.end_color_hdr[3], 0.0, 1.0, 0.0),
+        ];
         for p in &self.particles {
-            let t = (p.age_s / p.lifetime_s.max(1e-5)).clamp(0.0, 1.0);
+            let life = if p.lifetime_s.is_finite() {
+                p.lifetime_s.max(1e-5)
+            } else {
+                1.0
+            };
+            let age = if p.age_s.is_finite() {
+                p.age_s.max(0.0)
+            } else {
+                0.0
+            };
+            let t = (age / life).clamp(0.0, 1.0);
             let sz = s0 + (s1 - s0) * t;
             let color_hdr = [
                 c0[0] + (c1[0] - c0[0]) * t,
@@ -707,7 +786,11 @@ impl ParticlePool3d {
             out.push_billboard(Billboard3d {
                 position_world: p.position_world,
                 size: [sz, sz],
-                rotation_rad: p.rotation_rad,
+                rotation_rad: if p.rotation_rad.is_finite() {
+                    p.rotation_rad
+                } else {
+                    0.0
+                },
                 color_hdr,
                 orientation: BillboardOrientation3d::Spherical,
                 shape: self.config.shape,
@@ -734,7 +817,15 @@ impl ParticlePool3d {
                 let bits = if coord == 0.0 { 0u64 } else { coord.to_bits() };
                 mix_bytes(&mut h, &bits.to_le_bytes());
             }
-            for f in [p.age_s, p.lifetime_s, p.rotation_rad] {
+            for f in [
+                p.velocity[0],
+                p.velocity[1],
+                p.velocity[2],
+                p.age_s,
+                p.lifetime_s,
+                p.rotation_rad,
+                p.spin_rad_s,
+            ] {
                 let bits = if f == 0.0 { 0u32 } else { f.to_bits() };
                 mix_bytes(&mut h, &bits.to_le_bytes());
             }

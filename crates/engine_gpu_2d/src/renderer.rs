@@ -27,8 +27,9 @@ use crate::lighting::{
     pack_raw_lights_with_normal_height, preprocess_lights_cpu,
 };
 use crate::look2d::{
-    FlashLimiter2d, GradeLut2d, GradeLutHandle2d, GradeLutSlot2d, GradeSettings2d, GradeUniformGpu,
-    Look2dGpuResources, ScreenTransition2d, TransitionKind2d, TransitionUniformGpu,
+    FlashLimiter2d, FogSettings2d, FogVignetteUniform2d, GradeLut2d, GradeLutHandle2d,
+    GradeLutSlot2d, GradeSettings2d, GradeUniformGpu, Look2dGpuResources, ScreenTransition2d,
+    TransitionKind2d, TransitionUniformGpu, VignetteSettings2d,
 };
 use crate::mesh2d::{MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, Vertex2d};
 use crate::oblique::{
@@ -1418,6 +1419,12 @@ pub struct FrameStats2d {
     /// Whether the lazy arbitrary-`N` (`2..=45`) dual-LUT color-grading pass executed this frame.
     #[serde(default)]
     pub grade_active: bool,
+    /// Whether the lazy 2D world-locked drifting fog pass executed this frame (`false` when unused).
+    #[serde(default)]
+    pub fog_active: bool,
+    /// Whether the lazy 2D rectangular edge vignette pass executed this frame (`false` when unused).
+    #[serde(default)]
+    pub vignette_active: bool,
     /// Whether the lazy 2D screen transition pass (`Fade`, `Wipe`, `Mosaic`, `Flash`) executed this frame.
     #[serde(default)]
     pub transition_active: bool,
@@ -4955,6 +4962,7 @@ pub struct Renderer2d {
     features: RenderFeatureRegistry,
     table: TextureTable,
     slot_textures: std::collections::BTreeMap<u32, TextureHandle>,
+    slot_texture_dims: std::collections::BTreeMap<u32, [u32; 2]>,
     quad_ib: BufferHandle,
     camera_ubo: BufferHandle,
     camera_bgl: BindGroupLayoutHandle,
@@ -5329,6 +5337,7 @@ impl Renderer2d {
             features,
             table,
             slot_textures: std::collections::BTreeMap::new(),
+            slot_texture_dims: std::collections::BTreeMap::new(),
             quad_ib,
             camera_ubo,
             camera_bgl,
@@ -5653,6 +5662,8 @@ impl Renderer2d {
             }
         };
         self.slot_textures.insert(slot.index(), tex);
+        self.slot_texture_dims
+            .insert(slot.index(), [width.max(1), height.max(1)]);
         Ok(slot)
     }
 
@@ -5741,6 +5752,11 @@ impl Renderer2d {
         if let Some(oblique) = self.oblique.as_mut() {
             oblique.invalidate_slot(gpu, slot.index())?;
         }
+        if let Some(look) = self.look.as_mut() {
+            look.invalidate_fog_noise_slot(gpu, slot.index());
+        }
+        self.slot_texture_dims
+            .insert(slot.index(), [width.max(1), height.max(1)]);
         if let Some(old_tex) = self.slot_textures.insert(slot.index(), new_tex) {
             gpu.destroy_texture(old_tex)?;
         }
@@ -5761,6 +5777,10 @@ impl Renderer2d {
         if let Some(oblique) = self.oblique.as_mut() {
             oblique.invalidate_slot(gpu, slot.index())?;
         }
+        if let Some(look) = self.look.as_mut() {
+            look.invalidate_fog_noise_slot(gpu, slot.index());
+        }
+        self.slot_texture_dims.remove(&slot.index());
         if let Some(old_tex) = self.slot_textures.remove(&slot.index()) {
             gpu.destroy_texture(old_tex)?;
         }
@@ -6893,7 +6913,7 @@ impl Renderer2d {
         now_ns: u64,
         flash_enabled: bool,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
-        self.render_internal_ex(
+        self.render_internal_look(
             gpu,
             camera.to_uniform(),
             masks,
@@ -6913,6 +6933,59 @@ impl Renderer2d {
             indexed_shadow_casters,
             shadow_settings,
             grade_settings,
+            None,
+            None,
+            transition,
+            now_ns,
+            flash_enabled,
+        )
+    }
+
+    /// Renders a 2D scene with full Look-stack support including world-locked drifting value-noise
+    /// [`FogSettings2d`] (paired with `fog_state.snapped_offset(zoom)`) and rectangular logical-pixel
+    /// [`VignetteSettings2d`] (`ADR-0006` §7 parity; strict zero GPU allocations/passes when inactive,
+    /// keeping `Layer2d::UI` crisp and legible above grades, fog, vignette, and transitions).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_look_and_fog(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        masks: &[SpriteMask2d],
+        indexed_masks: &[IndexedSpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        shadow_casters: &[SpriteShadowCaster2d],
+        indexed_shadow_casters: &[IndexedShadowCaster2d],
+        shadow_settings: Option<&ShadowSettings2d>,
+        grade_settings: Option<&GradeSettings2d>,
+        fog: Option<(&FogSettings2d, [f32; 2])>,
+        vignette: Option<&VignetteSettings2d>,
+        transition: Option<&ScreenTransition2d>,
+        now_ns: u64,
+        flash_enabled: bool,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal_look(
+            gpu,
+            camera.to_uniform(),
+            masks,
+            indexed_masks,
+            sprites,
+            indexed_sprites,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            None,
+            shadow_casters,
+            indexed_shadow_casters,
+            shadow_settings,
+            grade_settings,
+            fog,
+            vignette,
             transition,
             now_ns,
             flash_enabled,
@@ -7076,7 +7149,11 @@ impl Renderer2d {
                     ];
                     #[allow(clippy::cast_possible_truncation)]
                     let foot_rel = [(foot[0] - ox) as f32, (foot[1] - oy) as f32];
-                    let slot_idx = sp.texture.index();
+                    let slot_idx = if self.table.resolve(sp.texture).is_ok() {
+                        sp.texture.index()
+                    } else {
+                        0
+                    };
                     let blend = match sp.blend {
                         BlendMode::Opaque => BlendMode::Opaque,
                         BlendMode::Additive => BlendMode::Additive,
@@ -7148,10 +7225,13 @@ impl Renderer2d {
             for (tex_opt, range) in ob_batches {
                 let bg = match tex_opt {
                     Some(slot) => {
-                        if let Some(&tex) = self.slot_textures.get(&slot.index()) {
+                        if self.table.resolve(slot).is_ok()
+                            && let Some(&tex) = self.slot_textures.get(&slot.index())
+                        {
                             ob.ensure_slot_bg(gpu, slot.index(), tex, self.nearest_sampler)?
                         } else {
-                            ob.white_bg
+                            let err_tex = self.table.texture_or_error(slot);
+                            ob.ensure_slot_bg(gpu, 0, err_tex, self.nearest_sampler)?
                         }
                     }
                     None => ob.white_bg,
@@ -7181,10 +7261,13 @@ impl Renderer2d {
             > {
                 let mut out = Vec::with_capacity(batches.len());
                 for (slot_idx, blend, range) in batches {
-                    let bg = if let Some(&tex) = self.slot_textures.get(&slot_idx) {
+                    let bg = if slot_idx != 0
+                        && let Some(&tex) = self.slot_textures.get(&slot_idx)
+                    {
                         ob.ensure_slot_bg(gpu, slot_idx, tex, self.nearest_sampler)?
                     } else {
-                        ob.white_bg
+                        let err_tex = self.table.texture_or_error(TextureSlotHandle::invalid());
+                        ob.ensure_slot_bg(gpu, 0, err_tex, self.nearest_sampler)?
                     };
                     let p_idx = match blend {
                         BlendMode::Opaque => 0,
@@ -7346,6 +7429,8 @@ impl Renderer2d {
                 shadow_quad_count: 0,
                 shadow_draw_calls: 0,
                 grade_active: false,
+                fog_active: false,
+                vignette_active: false,
                 transition_active: false,
                 oblique_mesh_count: drawn_meshes,
                 oblique_triangle_count: oblique_tris,
@@ -7547,6 +7632,62 @@ impl Renderer2d {
         now_ns: u64,
         flash_enabled: bool,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal_look(
+            gpu,
+            cam_ubo,
+            masks,
+            indexed_masks,
+            sprites,
+            indexed_sprites,
+            shapes,
+            sdf_glyphs,
+            meshes,
+            water_regions,
+            distortions,
+            lighting_settings,
+            post_fx,
+            fog_of_war,
+            weather,
+            shadow_casters,
+            indexed_shadow_casters,
+            shadow_settings,
+            grade_settings,
+            None,
+            None,
+            transition,
+            now_ns,
+            flash_enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_internal_look(
+        &mut self,
+        gpu: &mut GpuDevice,
+        cam_ubo: Camera2dUniform,
+        masks: &[SpriteMask2d],
+        indexed_masks: &[IndexedSpriteMask2d],
+        sprites: &[Sprite2d],
+        indexed_sprites: &[IndexedSprite2d],
+        shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
+        meshes: &[Mesh2d],
+        water_regions: &[Water2dRegion],
+        distortions: &[Distortion2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+        fog_of_war: Option<&FogOfWar2dPass<'_>>,
+        weather: Option<&Weather2dSettings>,
+        shadow_casters: &[SpriteShadowCaster2d],
+        indexed_shadow_casters: &[IndexedShadowCaster2d],
+        shadow_settings: Option<&ShadowSettings2d>,
+        grade_settings: Option<&GradeSettings2d>,
+        fog: Option<(&FogSettings2d, [f32; 2])>,
+        vignette: Option<&VignetteSettings2d>,
+        transition: Option<&ScreenTransition2d>,
+        now_ns: u64,
+        flash_enabled: bool,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
         enum DrawItem<'a> {
             Sprite(&'a Sprite2d),
             IndexedSprite(&'a IndexedSprite2d),
@@ -7737,6 +7878,8 @@ impl Renderer2d {
             }
         };
         let transition_active = resolved_transition.is_some();
+        let fog_active = fog.is_some_and(|(fs, _)| fs.is_active());
+        let vignette_active = vignette.is_some_and(VignetteSettings2d::is_active);
 
         let defer_ui_overlay = lighting_active
             || !water_regions.is_empty()
@@ -7744,6 +7887,8 @@ impl Renderer2d {
             || fog_of_war_active
             || weather_active
             || grade_active
+            || fog_active
+            || vignette_active
             || transition_active
             || (postfx_active && post_fx.is_some_and(|p| !p.affect_ui));
 
@@ -9116,9 +9261,11 @@ impl Renderer2d {
 
         let mut look_grade_plan: Option<(TextureHandle, RenderPipelineHandle, BindGroupHandle)> =
             None;
+        let mut look_fog_plan: Option<(TextureHandle, RenderPipelineHandle, BindGroupHandle)> =
+            None;
         let mut look_trans_plan: Option<(TextureHandle, RenderPipelineHandle, BindGroupHandle)> =
             None;
-        if grade_active || transition_active {
+        if grade_active || fog_active || vignette_active || transition_active {
             if self.look.is_none() {
                 self.look = Some(Look2dGpuResources::new(
                     gpu,
@@ -9126,6 +9273,46 @@ impl Renderer2d {
                     self.config.height,
                 )?);
             }
+            let resolved_fog_input = if fog_active && let Some((fs, snapped_off)) = fog {
+                let nwp = if fs.noise_world_px.is_finite() {
+                    fs.noise_world_px.max(1e-4)
+                } else {
+                    8.0
+                };
+                if let Some(nslot) = fs.noise
+                    && self.table.resolve(nslot).is_ok()
+                    && let Some(&ntex) = self.slot_textures.get(&nslot.index())
+                {
+                    let dims = self
+                        .slot_texture_dims
+                        .get(&nslot.index())
+                        .copied()
+                        .unwrap_or([1, 1]);
+                    Some((
+                        2.0_f32,
+                        nslot.index(),
+                        Some(ntex),
+                        dims,
+                        nwp,
+                        snapped_off,
+                        fs.color_rgb,
+                        fs.opacity,
+                    ))
+                } else {
+                    Some((
+                        1.0_f32,
+                        0u32,
+                        None,
+                        [1u32, 1u32],
+                        nwp,
+                        snapped_off,
+                        fs.color_rgb,
+                        fs.opacity,
+                    ))
+                }
+            } else {
+                None
+            };
             if let Some(look) = self.look.as_mut() {
                 if let Some((pair_key, tex_a, tex_b, blend_c, strength_c, cube_n)) = resolved_grade
                 {
@@ -9137,6 +9324,113 @@ impl Renderer2d {
                     gpu.write_buffer(look.grade_ubo, 0, bytemuck::bytes_of(&gu))?;
                     let gbg = look.grade_bind_group_for_pair(gpu, pair_key, tex_a, tex_b)?;
                     look_grade_plan = Some((look.snapshot_tex, look.grade_pipe, gbg));
+                }
+                if fog_active || vignette_active {
+                    let clean_unit = |v: f32| -> f32 {
+                        if v.is_finite() {
+                            v.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    };
+                    let ox = if cam_ubo.origin_inv_size[0].is_finite() {
+                        f64::from(cam_ubo.origin_inv_size[0])
+                    } else {
+                        0.0
+                    };
+                    let oy = if cam_ubo.origin_inv_size[1].is_finite() {
+                        f64::from(cam_ubo.origin_inv_size[1])
+                    } else {
+                        0.0
+                    };
+                    let inv_w = f64::from(cam_ubo.origin_inv_size[2]);
+                    let inv_h = f64::from(cam_ubo.origin_inv_size[3]);
+                    let view_world_w = if inv_w.is_finite() && inv_w > 0.0 {
+                        1.0 / inv_w
+                    } else {
+                        f64::from(self.config.width.max(1))
+                    };
+                    let view_world_h = if inv_h.is_finite() && inv_h > 0.0 {
+                        1.0 / inv_h
+                    } else {
+                        f64::from(self.config.height.max(1))
+                    };
+                    let step_x = view_world_w / f64::from(self.config.width.max(1));
+                    let step_y = view_world_h / f64::from(self.config.height.max(1));
+
+                    let (fog_mode, slot_key, noise_tex_opt, nwp, base_x, base_y, fog_rgba) =
+                        if let Some((mode, skey, ntex, [nw, nh], nwp_v, snapped_off, f_rgb, f_op)) =
+                            resolved_fog_input
+                        {
+                            let period_x = (f64::from(nw.max(1)) * f64::from(nwp_v)).max(1.0);
+                            let period_y = (f64::from(nh.max(1)) * f64::from(nwp_v)).max(1.0);
+                            let off_x = if snapped_off[0].is_finite() {
+                                f64::from(snapped_off[0])
+                            } else {
+                                0.0
+                            };
+                            let off_y = if snapped_off[1].is_finite() {
+                                f64::from(snapped_off[1])
+                            } else {
+                                0.0
+                            };
+                            let bx = (ox - off_x).rem_euclid(period_x);
+                            let by = (oy - off_y).rem_euclid(period_y);
+                            (
+                                mode,
+                                skey,
+                                ntex,
+                                nwp_v,
+                                bx,
+                                by,
+                                [
+                                    clean_unit(f_rgb[0]),
+                                    clean_unit(f_rgb[1]),
+                                    clean_unit(f_rgb[2]),
+                                    clean_unit(f_op),
+                                ],
+                            )
+                        } else {
+                            (0.0_f32, 0u32, None, 8.0_f32, 0.0_f64, 0.0_f64, [0.0; 4])
+                        };
+
+                    let (vig_flag, vig_width, vig_rgba) = if let Some(vs) = vignette
+                        && vs.is_active()
+                    {
+                        let vw = if vs.width_px.is_finite() {
+                            vs.width_px.max(1.0)
+                        } else {
+                            40.0
+                        };
+                        (
+                            1.0_f32,
+                            vw,
+                            [
+                                clean_unit(vs.color_rgb[0]),
+                                clean_unit(vs.color_rgb[1]),
+                                clean_unit(vs.color_rgb[2]),
+                                clean_unit(vs.edge_opacity),
+                            ],
+                        )
+                    } else {
+                        (0.0_f32, 40.0_f32, [0.0; 4])
+                    };
+
+                    #[allow(clippy::cast_possible_truncation)]
+                    let fu = FogVignetteUniform2d {
+                        flags_params: [fog_mode, vig_flag, nwp, vig_width],
+                        world_origin_step: [
+                            base_x as f32,
+                            base_y as f32,
+                            step_x as f32,
+                            step_y as f32,
+                        ],
+                        fog_color_opacity: fog_rgba,
+                        vig_color_opacity: vig_rgba,
+                    };
+                    gpu.write_buffer(look.fog_ubo, 0, bytemuck::bytes_of(&fu))?;
+                    let fbg = look.fog_bind_group_for_noise(gpu, slot_key, noise_tex_opt)?;
+                    look_fog_plan = Some((look.snapshot_tex, look.fog_pipe, fbg));
                 }
                 if let Some((kind, cov, color)) = resolved_transition {
                     let (mode_f, block_f) = match kind {
@@ -10026,6 +10320,38 @@ impl Renderer2d {
             )?;
         }
 
+        // Optional world-locked 2D drifting fog + rectangular edge vignette pass (`ADR-0006` §7;
+        // runs after `look_grade_2d` and before `screen_transition_2d` & `Layer2d::UI`).
+        if let Some((snap_tex, f_pipe, f_bg)) = look_fog_plan {
+            enc.copy_texture_to_texture_mip(
+                gpu,
+                output_tex,
+                0,
+                snap_tex,
+                0,
+                self.config.width,
+                self.config.height,
+            )?;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "fog_vignette_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        output_tex,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(f_pipe)?;
+                    pass.set_bind_group(0, f_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+        }
+
         // Optional WCAG-limited 2D screen transition pass (`Fade`, `Wipe`, `Mosaic`, `Flash`;
         // runs before `Layer2d::UI` so HUD stays legible during cuts).
         if let Some((snap_tex, t_pipe, t_bg)) = look_trans_plan {
@@ -10123,6 +10449,8 @@ impl Renderer2d {
                 shadow_quad_count,
                 shadow_draw_calls,
                 grade_active,
+                fog_active,
+                vignette_active,
                 transition_active,
                 oblique_mesh_count: 0,
                 oblique_triangle_count: 0,
@@ -10295,6 +10623,7 @@ impl Renderer2d {
         gpu.destroy_buffer(self.quad_ib)?;
 
         self.table.destroy(gpu)?;
+        self.slot_texture_dims.clear();
         for (_, tex) in std::mem::take(&mut self.slot_textures) {
             gpu.destroy_texture(tex)?;
         }

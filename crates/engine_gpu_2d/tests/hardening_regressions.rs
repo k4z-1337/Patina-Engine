@@ -956,3 +956,269 @@ fn water_2d_and_weather_2d_sanitize_non_finite_uniforms_and_canonicalize_signed_
         "Weather2dSettings::to_uniform must never emit NaN lanes: {u:?}"
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn repro_s26_bug1_render_with_oblique_rejects_stale_recycled_texture_slot_generations() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{
+        Camera2d, ObliqueGeometry2d, ObliqueMesh2d, ObliqueSprite2d, ObliqueVertex2d, Renderer2d,
+        Renderer2dConfig, Sprite2d,
+    };
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 16,
+            height: 16,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let cam = Camera2d {
+        center: [8.0, 8.0],
+        viewport_px: [16, 16],
+        snap_to_texels: true,
+    };
+
+    let red = [240u8, 20, 20, 255].repeat(16);
+    let green = [20u8, 240, 40, 255].repeat(16);
+    let slot_old = renderer
+        .register_rgba8_texture(&mut gpu, "old_red", 4, 4, &red)
+        .unwrap();
+    renderer
+        .unregister_rgba8_texture(&mut gpu, slot_old)
+        .unwrap();
+    // Advance TextureTable retirement frames so slot_old.index() is recycled with a new generation.
+    for _ in 0..3 {
+        let _ = renderer.render(&mut gpu, &cam, &[], None).unwrap();
+    }
+    let slot_new = renderer
+        .register_rgba8_texture(&mut gpu, "new_green", 4, 4, &green)
+        .unwrap();
+    assert_eq!(
+        slot_old.index(),
+        slot_new.index(),
+        "recycled slot must reuse index with incremented generation"
+    );
+    assert_ne!(slot_old.generation(), slot_new.generation());
+
+    let geom = std::sync::Arc::new(
+        ObliqueGeometry2d::new(
+            vec![
+                ObliqueVertex2d::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                ObliqueVertex2d::new([8.0, 0.0, 0.0], [1.0, 0.0]),
+                ObliqueVertex2d::new([8.0, 16.0, 0.0], [1.0, 1.0]),
+                ObliqueVertex2d::new([0.0, 16.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+        .unwrap(),
+    );
+    // Left half [0..8]: ObliqueMesh2d with STALE slot_old; Right half [8..16]: ObliqueSprite2d with STALE slot_old.
+    let stale_mesh = ObliqueMesh2d::new(geom, Some(slot_old));
+    let stale_sprite = ObliqueSprite2d::new(Sprite2d::new(slot_old, [8.0, 0.0], [8.0, 16.0]));
+
+    let (tex, _) = renderer
+        .render_with_oblique(&mut gpu, &cam, &[stale_mesh], &[stale_sprite])
+        .unwrap();
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 16 + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    assert_ne!(
+        px(2, 2),
+        [20, 240, 40, 255],
+        "ObliqueMesh2d with stale unregistered TextureSlotHandle must render error checker, never recycled slot_new green!"
+    );
+    assert_ne!(
+        px(10, 2),
+        [20, 240, 40, 255],
+        "ObliqueSprite2d with stale unregistered TextureSlotHandle must render error checker, never recycled slot_new green!"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn repro_s26_bug3_mosaic_screen_transition_cpu_matches_wgsl_round_ties_even_and_clamps_color() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{
+        Camera2d, RenderLayer2d, Renderer2d, Renderer2dConfig, ScreenTransition2d, Sprite2d,
+        TransitionDirection2d, TransitionKind2d, screen_transition_cpu_2d,
+    };
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    const W: u32 = 12;
+    const H: u32 = 12;
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut world_rgba = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let i = ((y * W + x) * 4) as usize;
+            world_rgba[i..i + 4].copy_from_slice(&[
+                (x * 20) as u8,
+                (y * 20) as u8,
+                ((x + y) * 10) as u8,
+                255,
+            ]);
+        }
+    }
+    let world_slot = renderer
+        .register_rgba8_texture(&mut gpu, "mosaic_tie_world", W, H, &world_rgba)
+        .unwrap();
+    let cam = Camera2d {
+        center: [6.0, 6.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let sp = Sprite2d::new(world_slot, [0.0, 0.0], [12.0, 12.0])
+        .with_render_layer(RenderLayer2d::GROUND);
+
+    // coverage = 0.25 with block_px = 10 -> strength * block_px = 2.5 exact half-tie!
+    // WGSL `round(2.5)` rounds ties-to-even (2.0), whereas `.round()` rounded to 3.0.
+    // Also pass out-of-range color `[2.0, -1.0, 0.5, 0.5]` to verify GPU clamps `effect.color.rgb` like CPU.
+    let kind = TransitionKind2d::Mosaic { block_px: 10 };
+    let mut tr = ScreenTransition2d::new_ms(
+        99,
+        kind,
+        [2.0, -1.0, 0.5, 0.5],
+        TransitionDirection2d::Cover,
+        1000,
+    );
+    tr.advance_ns(250_000_000);
+    assert_eq!(tr.coverage(), 0.25);
+
+    let (tex, _) = renderer
+        .render_with_look(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &[sp],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some(&tr),
+            1_000_000_000,
+            true,
+        )
+        .unwrap();
+    let gpu_px = gpu.readback_rgba8(tex).unwrap();
+    let mut cpu_px = world_rgba;
+    screen_transition_cpu_2d(&mut cpu_px, W, H, None, kind, tr.coverage(), tr.color_rgba);
+    let max_diff = gpu_px
+        .iter()
+        .zip(cpu_px.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "Mosaic transition at half-tie 2.5 and unclamped RGB must match between GPU WGSL and CPU (max_diff={max_diff})"
+    );
+}
+
+#[test]
+fn repro_s26_bug4_camera2d_and_rig_sanitize_nan_inf_subtexel_frac_and_signed_zero_digest() {
+    use engine_gpu_2d::{Camera2d, Camera2dRig};
+
+    // 1. Camera2d::resolve sub_texel_frac must stay strictly in [0, 1) even at 1.0_f32.next_down().
+    let edge_cam = Camera2d {
+        center: [1.0_f32.next_down(), 1.0],
+        viewport_px: [2, 2],
+        snap_to_texels: true,
+    };
+    let resolved = edge_cam.resolve();
+    assert!(
+        resolved.sub_texel_frac[0] >= 0.0 && resolved.sub_texel_frac[0] < 1.0,
+        "Camera2d::resolve sub_texel_frac must remain strictly < 1.0, got {}",
+        resolved.sub_texel_frac[0]
+    );
+
+    // 2. Non-finite center / zoom must produce finite uniforms & oblique matrices.
+    let bad_cam = Camera2d {
+        center: [f32::INFINITY, f32::NAN],
+        viewport_px: [160, 90],
+        snap_to_texels: true,
+    };
+    assert!(
+        bad_cam
+            .to_uniform()
+            .origin_inv_size
+            .iter()
+            .all(|v| v.is_finite())
+    );
+    assert!(
+        bad_cam
+            .view_proj_oblique()
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+    );
+    assert!(
+        Camera2d::default()
+            .to_uniform_zoomed(f32::NAN)
+            .origin_inv_size
+            .iter()
+            .all(|v| v.is_finite())
+    );
+
+    // 3. Camera2dRig with NaN zoom + signed-zero state_digest_u64 canonicalization.
+    let mut rig = Camera2dRig {
+        zoom: f32::NAN,
+        ..Camera2dRig::default()
+    };
+    rig.step_follow([100.0, 50.0], 1.0 / 60.0);
+    assert!(
+        rig.zoom.is_finite()
+            && rig
+                .to_uniform()
+                .origin_inv_size
+                .iter()
+                .all(|v| v.is_finite()),
+        "Camera2dRig must repair NaN zoom and emit finite Camera2dUniform"
+    );
+    let rig_pos0 = Camera2dRig {
+        center: [0.0, 0.0],
+        trauma: 0.0,
+        ..Camera2dRig::default()
+    };
+    let rig_neg0 = Camera2dRig {
+        center: [-0.0, -0.0],
+        trauma: -0.0,
+        ..Camera2dRig::default()
+    };
+    assert_eq!(rig_pos0.state_digest_u64(), rig_neg0.state_digest_u64());
+}

@@ -1396,3 +1396,302 @@ fn orthographic_and_oblique2p5d_clustered_forward_plus_picking_and_100km_parity(
         "Oblique2p5d clustered Forward+ must be bit-identical at +100 km"
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn repro_s26_bug2_decal_invalid_texture_handle_does_not_poison_future_slot_or_leak_bind_groups() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_3d::{
+        Camera3d, Decal3d, DecalBatch3d, DecalShape3d, DirectionalLight3d, DrawItem3d,
+        MaterialTexturesHandle3d, PbrTextureSet, Renderer3d, Renderer3dConfig, Scene3d,
+        generate_ground_plane,
+    };
+
+    if !std::env::var("ENGINE_GPU_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            enable_shadows: false,
+            enable_bloom: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let floor = renderer
+        .upload_mesh(&mut gpu, "decal_floor", &generate_ground_plane(4.0, 4.0))
+        .unwrap();
+    let dark_floor_mat = Material3d::pbr([0.08, 0.08, 0.08], 0.0, 0.9);
+    let cam = Camera3d {
+        position_world: [0.0, 4.0, 0.01],
+        target_world: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, -1.0],
+        fov_y_radians: 45.0_f32.to_radians(),
+        near: 0.2,
+        far: 30.0,
+    };
+    let sun = DirectionalLight3d {
+        direction_to_light: [0.0, 1.0, 0.0],
+        intensity: 3.0,
+        ..DirectionalLight3d::default()
+    };
+
+    // Frame 1: deserialized future/invalid handle `1` BEFORE any PBR texture set is uploaded!
+    let bogus_handle: MaterialTexturesHandle3d = serde_json::from_str("1").unwrap();
+    let mut bogus_decals = DecalBatch3d::default();
+    bogus_decals.push(Decal3d {
+        position_world: [0.0, 0.0, 0.0],
+        half_extents: [1.5, 1.0, 1.5],
+        shape: DecalShape3d::Textured,
+        textures: bogus_handle,
+        color: [1.0, 1.0, 1.0, 1.0],
+        ..Decal3d::default()
+    });
+    let scene_bogus = Scene3d {
+        camera: cam,
+        sun,
+        decals: bogus_decals,
+        items: vec![DrawItem3d {
+            mesh: floor,
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            material: dark_floor_mat,
+            casts_shadow: false,
+            skin_joint_base: None,
+        }],
+        ..Scene3d::default()
+    };
+    renderer.render_frame(&mut gpu, &scene_bogus, None).unwrap();
+
+    // Now upload a real pure-RED texture set (which legitimately receives slot 1!).
+    let red_tex = renderer
+        .upload_pbr_texture_set(
+            &mut gpu,
+            "pure_red_decal",
+            &PbrTextureSet {
+                width: 4,
+                height: 4,
+                albedo_rgba8: [255u8, 0, 0, 255].repeat(16),
+                normal_rgba8: [128u8, 128, 255, 255].repeat(16),
+                orm_rgba8: [255u8, 200, 0, 255].repeat(16),
+            },
+        )
+        .unwrap();
+    assert_eq!(red_tex.index(), 1);
+
+    let mut real_decals = DecalBatch3d::default();
+    real_decals.push(Decal3d {
+        position_world: [0.0, 0.0, 0.0],
+        half_extents: [1.5, 1.0, 1.5],
+        shape: DecalShape3d::Textured,
+        textures: red_tex,
+        color: [1.0, 1.0, 1.0, 1.0],
+        ..Decal3d::default()
+    });
+    let scene_real = Scene3d {
+        decals: real_decals,
+        ..scene_bogus
+    };
+    renderer.render_frame(&mut gpu, &scene_real, None).unwrap();
+    let rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let c = (32 * 64 + 32) * 4;
+    let (r, g, b) = (rgba[c], rgba[c + 1], rgba[c + 2]);
+    assert!(
+        r > g.saturating_add(80) && r > b.saturating_add(80),
+        "valid uploaded Decal3d at slot 1 must sample its pure-RED texture instead of staying poisoned white (got RGB=({r}, {g}, {b}))"
+    );
+}
+
+#[test]
+fn repro_s26_bug5_dof_fxaa_and_volumetric_sanitize_nan_inf_and_wide_u32_viewports() {
+    use engine_gpu_3d::{
+        Camera3d, DepthOfField3dSettings, Fxaa3dSettings, VolumetricLight3dSettings,
+    };
+
+    let dof_u = DepthOfField3dSettings {
+        enabled: true,
+        focus_distance: f32::INFINITY,
+        focus_range: f32::NAN,
+        aperture_blur_px: f32::NAN,
+        near_blur_scale: f32::NAN,
+        far_blur_scale: f32::INFINITY,
+        bokeh_highlight_boost: f32::NAN,
+    }
+    .to_uniform(70_000, 32_768, f32::INFINITY, f32::INFINITY);
+    assert!(
+        dof_u.inv_wh_far_focus.iter().all(|v| v.is_finite())
+            && dof_u.range_blur_near_far.iter().all(|v| v.is_finite())
+            && dof_u.bokeh_hdr_pad.iter().all(|v| v.is_finite()),
+        "DepthOfField3dSettings::to_uniform must emit finite lanes: {dof_u:?}"
+    );
+    assert!((dof_u.inv_wh_far_focus[0] - 1.0 / 70_000.0).abs() < 1e-8);
+
+    let fxaa_u = Fxaa3dSettings {
+        enabled: true,
+        edge_threshold: f32::NAN,
+        edge_threshold_min: f32::NAN,
+        subpix_quality: f32::NAN,
+    }
+    .to_uniform(70_000, 32_768);
+    assert!(
+        fxaa_u.inv_wh_thresh_min.iter().all(|v| v.is_finite())
+            && fxaa_u.subpix_pad.iter().all(|v| v.is_finite()),
+        "Fxaa3dSettings::to_uniform must emit finite lanes: {fxaa_u:?}"
+    );
+    assert!((fxaa_u.inv_wh_thresh_min[0] - 1.0 / 70_000.0).abs() < 1e-8);
+
+    let mut vol = VolumetricLight3dSettings::golden_shafts();
+    vol.height_base_world = 0.0;
+    vol.height_falloff = f32::INFINITY;
+    assert!(
+        vol.evaluate_height_density(0.0).is_finite(),
+        "evaluate_height_density at dy=0 with height_falloff=Inf must not produce -0.0 * Inf = NaN"
+    );
+    vol.density = f32::NAN;
+    vol.intensity = f32::INFINITY;
+    vol.anisotropy = f32::NAN;
+    vol.ambient_scatter = f32::NAN;
+    let bad_cam = Camera3d {
+        fov_y_radians: f32::NAN,
+        near: f32::INFINITY,
+        far: f32::INFINITY,
+        ..Camera3d::default()
+    };
+    let vol_u = vol.to_raymarch_uniform(
+        &bad_cam,
+        70_000,
+        35_000,
+        35_000,
+        17_500,
+        [1.0, 1.0, 1.0],
+        f32::NAN,
+        true,
+    );
+    assert!(
+        vol_u.cam_right_tan_x.iter().all(|v| v.is_finite())
+            && vol_u.cam_up_tan_y.iter().all(|v| v.is_finite())
+            && vol_u.cam_forward_near.iter().all(|v| v.is_finite())
+            && vol_u.far_maxdist_camy_falloff.iter().all(|v| v.is_finite())
+            && vol_u.density_int_g_amb.iter().all(|v| v.is_finite())
+            && vol_u.tint_hdr_scale.iter().all(|v| v.is_finite())
+            && vol_u.inv_full_wh_pad.iter().all(|v| v.is_finite()),
+        "VolumetricLight3dSettings::to_raymarch_uniform must emit finite lanes: {vol_u:?}"
+    );
+    assert!((vol_u.inv_full_wh_pad[0] - 1.0 / 70_000.0).abs() < 1e-8);
+}
+
+#[test]
+fn repro_s26_bug6_billboard_planar_depth_sort_particle_pool_digest_and_terrain_extremes() {
+    use engine_gpu_3d::{
+        Billboard3d, BillboardBatch3d, BillboardBlend3d, Camera3d, Heightfield3d,
+        ParticleEmitter3dConfig, ParticlePool3d, TerrainChunkConfig3d,
+    };
+
+    // 1. Alpha billboards must sort back-to-front by planar view depth along cam_fwd, not radial length_squared():
+    // Camera at z = +10 looking along -Z toward origin:
+    // - Far billboard A at [0, 0, 0] has planar view depth = 10.0 (`len_sq = 100`).
+    // - Near peripheral billboard B at [8, 0, 3] has planar view depth = 7.0 (`len_sq = 113 > 100`, closer to camera plane!).
+    // Back-to-front MUST draw far A (`color_hdr[0] = 1.0`) BEFORE near B (`color_hdr[0] = 2.0`)!
+    let cam = Camera3d {
+        position_world: [0.0, 0.0, 10.0],
+        target_world: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_radians: 60.0_f32.to_radians(),
+        near: 0.1,
+        far: 100.0,
+    };
+    let mut batch = BillboardBatch3d::default();
+    batch.push_billboard(Billboard3d {
+        position_world: [0.0, 0.0, 0.0],
+        color_hdr: [1.0, 0.0, 0.0, 0.8],
+        blend: BillboardBlend3d::Alpha,
+        ..Billboard3d::default()
+    });
+    batch.push_billboard(Billboard3d {
+        position_world: [8.0, 0.0, 3.0],
+        color_hdr: [2.0, 0.0, 0.0, 0.8],
+        blend: BillboardBlend3d::Alpha,
+        ..Billboard3d::default()
+    });
+    let (alpha_verts, _) = batch.build_vertices(&cam, 16);
+    assert_eq!(alpha_verts.len(), 12);
+    assert_eq!(
+        alpha_verts[0].color_hdr[0], 1.0,
+        "back-to-front alpha sort must emit farther planar-depth billboard A (depth=10) before nearer peripheral billboard B (depth=7)"
+    );
+    assert_eq!(alpha_verts[6].color_hdr[0], 2.0);
+
+    // 2. ParticlePool3d::emit_billboards must guard `(Inf - start) * 0.0 = NaN`, and state_digest_u64 must hash velocity!
+    let mut pool_slow = ParticlePool3d::new(
+        ParticleEmitter3dConfig {
+            spawn_radius: 0.0,
+            speed_range: [1.0, 1.0],
+            size_range: [0.2, f32::INFINITY],
+            end_color_hdr: [f32::INFINITY; 4],
+            ..ParticleEmitter3dConfig::default()
+        },
+        16,
+        7,
+    );
+    let mut pool_fast = ParticlePool3d::new(
+        ParticleEmitter3dConfig {
+            spawn_radius: 0.0,
+            speed_range: [100.0, 100.0],
+            ..ParticleEmitter3dConfig::default()
+        },
+        16,
+        7,
+    );
+    pool_slow.step_tick(0.016, 1);
+    pool_fast.step_tick(0.016, 1);
+    let mut emitted = BillboardBatch3d::default();
+    pool_slow.emit_billboards(&mut emitted);
+    let (p_verts, _) = emitted.build_vertices(&cam, 16);
+    assert!(
+        p_verts
+            .iter()
+            .all(|v| v.position.iter().all(|x| x.is_finite())
+                && v.color_hdr.iter().all(|c| c.is_finite())),
+        "ParticlePool3d::emit_billboards must never emit NaN vertices on non-finite end size/color"
+    );
+    assert_ne!(
+        pool_slow.state_digest_u64(),
+        pool_fast.state_digest_u64(),
+        "ParticlePool3d::state_digest_u64 must include particle velocity so distinct simulation states never collide"
+    );
+
+    // 3. Heightfield3d::build_mesh & generate_biome_pbr_textures must guard infinite config & extreme finite cliffs!
+    let hf =
+        Heightfield3d::new(2, 2, 1.0, [0.0; 3], vec![-2.0e38, 2.0e38, -2.0e38, 2.0e38]).unwrap();
+    let mesh = hf.build_mesh(TerrainChunkConfig3d {
+        stride: 1,
+        skirt_depth: f32::INFINITY,
+        uv_repeat: f32::INFINITY,
+    });
+    assert!(
+        mesh.vertices.iter().all(|v| {
+            v.position.iter().all(|x| x.is_finite())
+                && v.normal.iter().all(|x| x.is_finite())
+                && v.uv.iter().all(|x| x.is_finite())
+                && v.tangent.iter().all(|x| x.is_finite())
+                && {
+                    let n = glam::Vec3::from_array(v.normal);
+                    let t = glam::Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+                    n.dot(t).abs() < 0.1
+                }
+        }),
+        "Heightfield3d::build_mesh must produce finite positions/UVs and orthogonal TBN tangents even on vertical ±X cliffs"
+    );
+    let biome = hf.generate_biome_pbr_textures(16);
+    assert_eq!(biome.normal_rgba8.len(), 16 * 16 * 4);
+}

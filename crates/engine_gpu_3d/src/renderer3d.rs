@@ -13400,25 +13400,29 @@ impl Renderer3d {
                 let mut decal_table = DecalTable3d::default();
                 for (slot, (_, _, decal)) in visible_decals.iter().enumerate() {
                     decal_table.items[slot] = decal.to_gpu(&scene.camera, view);
-                    let mat_slot = if matches!(decal.shape, DecalShape3d::Textured) {
-                        decal.textures.index()
+                    let raw_slot = decal.textures.index();
+                    let mat_slot = if matches!(decal.shape, DecalShape3d::Textured)
+                        && raw_slot != 0
+                        && usize::try_from(raw_slot)
+                            .ok()
+                            .is_some_and(|idx| idx < self.material_sets.len())
+                    {
+                        raw_slot
                     } else {
                         0
                     };
                     prepared_decals.push((decal.blend, mat_slot));
                 }
-                // Pre-create any missing albedo bind groups for textured decals before recording passes.
+                // Pre-create any missing albedo bind groups for valid uploaded textured decals before recording passes.
                 if let Some(dres) = &mut self.decals {
                     for &(_, mat_slot) in &prepared_decals {
                         if mat_slot != 0
                             && !dres.material_albedo_bgs.iter().any(|(k, _)| *k == mat_slot)
+                            && let Some(entry) = usize::try_from(mat_slot)
+                                .ok()
+                                .and_then(|idx| self.material_sets.get(idx))
                         {
-                            let mat_tex = self
-                                .material_sets
-                                .get(usize::try_from(mat_slot).unwrap_or(0))
-                                .map_or(self.white_fallback_tex, |entry| {
-                                    self.texture_table.texture_or_error(entry.albedo_slot)
-                                });
+                            let mat_tex = self.texture_table.texture_or_error(entry.albedo_slot);
                             let bg = gpu.create_bind_group(&BindGroupDesc {
                                 label: format!("decal_albedo_mat{mat_slot}_bg_3d"),
                                 layout: dres.albedo_bgl,

@@ -439,8 +439,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
             if not (golden32 and "ptr_bits=32:sim_digest=0xdccd7abb058870b9" in golden32):
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm 2D sim digest, got {golden32!r}")
         if scene == "look_shadow_2d":
-            if golden32 != "ptr_bits=32:meadow_lut32=1483411827710:wcag_flash_ok=1":
-                raise RuntimeError(f"expected bit-exact 32-bit Wasm Look/WCAG golden proof, got {golden32!r}")
+            if golden32 != "ptr_bits=32:meadow_lut32=1483411827710:wcag_flash_ok=1:fog_vignette_ok=1":
+                raise RuntimeError(f"expected bit-exact 32-bit Wasm Look/WCAG/FogVignette golden proof, got {golden32!r}")
         if scene == "oblique_2d":
             if golden32 != "ptr_bits=32:ppm=32:oblique_tris=4:rig_passthrough=1":
                 raise RuntimeError(f"expected bit-exact 32-bit Wasm Oblique/WorldSpace golden proof, got {golden32!r}")

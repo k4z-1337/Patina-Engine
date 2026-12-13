@@ -12,7 +12,7 @@ use engine_gpu::{
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferDesc, BufferHandle,
     BufferUsage, ColorTargetState, CullMode, GpuDevice, GpuError, PrimitiveTopology,
     RenderPipelineDesc, RenderPipelineHandle, ShaderDesc, ShaderHandle, ShaderStages, TextureDesc,
-    TextureFormat, TextureHandle, TextureUsage,
+    TextureFormat, TextureHandle, TextureSlotHandle, TextureUsage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,13 @@ impl LookQuality2d {
         } else {
             self
         }
+    }
+
+    /// Returns `true` when this quality tier enables `Medium`+ Look passes (lights, fog, vignette;
+    /// `ADR-0006` §7 parity).
+    #[must_use]
+    pub fn allows_fog_and_vignette(self) -> bool {
+        self >= Self::Medium
     }
 }
 
@@ -627,7 +634,7 @@ pub fn screen_transition_cpu_2d(
                     #[allow(clippy::cast_precision_loss)]
                     let max_b = block_px.clamp(1, 1024) as f32;
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let cell = ((strength * max_b).round() as u32).max(1);
+                    let cell = ((strength * max_b).round_ties_even() as u32).max(1);
                     let sx = (rx + ((px - rx) / cell) * cell).min(rx + cw - 1);
                     let sy = (ry + ((py - ry) / cell) * cell).min(ry + ch - 1);
                     (sx, sy, strength)
@@ -700,6 +707,392 @@ pub fn fog_noise_value_2d(size: u32, cells: u32, seed: u32) -> (u32, u32, Vec<u8
         }
     }
     (dim, dim, rgba8)
+}
+
+/// World-locked 2D atmospheric fog configuration (`ADR-0006` §7, `engine_render::look::FogSettings` parity).
+///
+/// Requires `LookQuality2d::Medium` or higher when gated by [`LookQuality2d`]; `enabled: false` by
+/// default (strict zero GPU allocations or passes when inactive).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FogSettings2d {
+    /// Enables the 2D fog pass when `true` and `opacity > 0.0`.
+    pub enabled: bool,
+    /// Raw sRGB fog tint (`[0.0, 1.0]` per channel, `[1.0, 1.0, 1.0]` default).
+    pub color_rgb: [f32; 3],
+    /// Base fog opacity (`[0.0, 1.0]`, `0.0` default).
+    pub opacity: f32,
+    /// Optional tileable value-noise texture slot registered in [`crate::Renderer2d`] (e.g. uploaded
+    /// from [`fog_noise_value_2d`]); `None` applies uniform flat fog at `opacity`.
+    pub noise: Option<TextureSlotHandle>,
+    /// World pixels per noise texel (`8.0` default).
+    pub noise_world_px: f32,
+    /// World-space drift velocity in world pixels per second (`[0.0, 0.0]` default).
+    pub drift_px_per_sec: [f32; 2],
+}
+
+impl Default for FogSettings2d {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color_rgb: [1.0, 1.0, 1.0],
+            opacity: 0.0,
+            noise: None,
+            noise_world_px: 8.0,
+            drift_px_per_sec: [0.0, 0.0],
+        }
+    }
+}
+
+impl FogSettings2d {
+    /// Returns `true` when fog is enabled with a finite positive `opacity`.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.opacity.is_finite() && self.opacity > 0.0
+    }
+}
+
+/// Frame-rate independent drifting fog accumulator (`ADR-0006` §7, `engine_render::fog::FogState` parity).
+///
+/// Accumulates drift modulo the tileable noise period `(noise_size * noise_world_px)` so long-running
+/// sessions never lose precision or jump when shader clocks wrap, and freezes automatically under
+/// `reduced_motion`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FogState2d {
+    offset_px: [f32; 2],
+}
+
+impl FogState2d {
+    /// Creates a zero-offset fog drift state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            offset_px: [0.0, 0.0],
+        }
+    }
+
+    /// Raw accumulated world-pixel drift offset before texel snapping.
+    #[must_use]
+    pub const fn offset_px(&self) -> [f32; 2] {
+        self.offset_px
+    }
+
+    /// Resets accumulated drift back to `[0.0, 0.0]`.
+    pub fn reset(&mut self) {
+        self.offset_px = [0.0, 0.0];
+    }
+
+    /// Advances drift by `dt_sec` modulo `(noise_size_px * settings.noise_world_px)`, freezing
+    /// immediately when `reduced_motion` is `true` or `!settings.enabled`.
+    pub fn advance(
+        &mut self,
+        settings: &FogSettings2d,
+        noise_size_px: [u32; 2],
+        dt_sec: f32,
+        reduced_motion: bool,
+    ) {
+        if reduced_motion || !settings.enabled || !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        let nwp = if settings.noise_world_px.is_finite() {
+            f64::from(settings.noise_world_px.max(1e-4))
+        } else {
+            8.0
+        };
+        let period_x = (f64::from(noise_size_px[0].max(1)) * nwp).max(1.0);
+        let period_y = (f64::from(noise_size_px[1].max(1)) * nwp).max(1.0);
+        let ox = if self.offset_px[0].is_finite() {
+            f64::from(self.offset_px[0])
+        } else {
+            0.0
+        };
+        let oy = if self.offset_px[1].is_finite() {
+            f64::from(self.offset_px[1])
+        } else {
+            0.0
+        };
+        let dx = if settings.drift_px_per_sec[0].is_finite() {
+            f64::from(settings.drift_px_per_sec[0])
+        } else {
+            0.0
+        };
+        let dy = if settings.drift_px_per_sec[1].is_finite() {
+            f64::from(settings.drift_px_per_sec[1])
+        } else {
+            0.0
+        };
+        let dt = f64::from(dt_sec);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.offset_px[0] = (ox + dx * dt).rem_euclid(period_x) as f32;
+            self.offset_px[1] = (oy + dy * dt).rem_euclid(period_y) as f32;
+        }
+    }
+
+    /// Snaps the drift offset to whole scene texels at integer `zoom` (`>= 1`) so fog steps
+    /// texel-by-texel with pixel art (`FogState::snapped_offset` parity).
+    #[must_use]
+    pub fn snapped_offset(&self, zoom: u32) -> [f32; 2] {
+        let z = f64::from(zoom.max(1));
+        let ox = if self.offset_px[0].is_finite() {
+            f64::from(self.offset_px[0])
+        } else {
+            0.0
+        };
+        let oy = if self.offset_px[1].is_finite() {
+            f64::from(self.offset_px[1])
+        } else {
+            0.0
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        [((ox * z).round() / z) as f32, ((oy * z).round() / z) as f32]
+    }
+
+    /// Deterministic fixed-width `u64` FNV-1a digest canonicalizing `-0.0` for cross-width replay.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for c in self.offset_px {
+            let bits = if c == 0.0 { 0u32 } else { c.to_bits() };
+            for b in bits.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+}
+
+/// Rectangular logical-pixel edge vignette configuration (`ADR-0006` §7,
+/// `engine_render::look::VignetteSettings` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VignetteSettings2d {
+    /// Enables rectangular edge vignette when `true` and `edge_opacity > 0.0`.
+    pub enabled: bool,
+    /// Raw sRGB edge vignette color (`[0.0, 0.0, 0.0]` default).
+    pub color_rgb: [f32; 3],
+    /// Maximum vignette opacity at the outer screen edge (`[0.0, 1.0]`, `0.0` default).
+    pub edge_opacity: f32,
+    /// Linear ramp width inward from the nearest viewport edge in logical pixels (`40.0` default).
+    pub width_px: f32,
+}
+
+impl Default for VignetteSettings2d {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color_rgb: [0.0, 0.0, 0.0],
+            edge_opacity: 0.0,
+            width_px: 40.0,
+        }
+    }
+}
+
+impl VignetteSettings2d {
+    /// Returns `true` when vignette is enabled with a finite positive `edge_opacity`.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.edge_opacity.is_finite() && self.edge_opacity > 0.0
+    }
+}
+
+/// Wrapped manual-bilinear red-channel value-noise density lookup in `[0.0, 1.0]`
+/// (`engine_render::fog::fog_density_cpu` + [`FOG_VIGNETTE_2D_WGSL`] parity).
+#[must_use]
+pub fn fog_density_cpu_2d(
+    noise_width: u32,
+    noise_height: u32,
+    noise_rgba8: &[u8],
+    world_px: [f32; 2],
+    noise_world_px: f32,
+) -> f32 {
+    let w = noise_width.max(1);
+    let h = noise_height.max(1);
+    let expected = u64::from(w) * u64::from(h) * 4;
+    if u64::try_from(noise_rgba8.len()).unwrap_or(0) < expected {
+        return 1.0;
+    }
+    let nwp = if noise_world_px.is_finite() {
+        f64::from(noise_world_px.max(1e-4))
+    } else {
+        8.0
+    };
+    let wx = if world_px[0].is_finite() {
+        f64::from(world_px[0])
+    } else {
+        0.0
+    };
+    let wy = if world_px[1].is_finite() {
+        f64::from(world_px[1])
+    } else {
+        0.0
+    };
+    let sw = f64::from(w);
+    let sh = f64::from(h);
+    let nx = wx / nwp - 0.5;
+    let ny = wy / nwp - 0.5;
+    let wrap_x = (nx - sw * (nx / sw).floor()).max(0.0);
+    let wrap_y = (ny - sh * (ny / sh).floor()).max(0.0);
+    let bx = wrap_x.floor();
+    let by = wrap_y.floor();
+    #[allow(clippy::cast_possible_truncation)]
+    let fx = (wrap_x - bx) as f32;
+    #[allow(clippy::cast_possible_truncation)]
+    let fy = (wrap_y - by) as f32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let x0 = (bx as u32).min(w - 1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let y0 = (by as u32).min(h - 1);
+    let x1 = (x0 + 1) % w;
+    let y1 = (y0 + 1) % h;
+    let at = |x: u32, y: u32| -> f32 {
+        let idx = usize::try_from((u64::from(y) * u64::from(w) + u64::from(x)) * 4).unwrap_or(0);
+        f32::from(noise_rgba8.get(idx).copied().unwrap_or(255)) / 255.0
+    };
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    lerp(
+        lerp(at(x0, y0), at(x1, y0), fx),
+        lerp(at(x0, y1), at(x1, y1), fx),
+        fy,
+    )
+}
+
+/// Borrowed CPU fog oracle input `(settings, snapped_offset_px, optional (width, height, rgba8) noise)`.
+pub type FogCpuInput2d<'a> = (&'a FogSettings2d, [f32; 2], Option<(u32, u32, &'a [u8])>);
+
+/// Pure-Rust CPU reference oracle matching [`FOG_VIGNETTE_2D_WGSL`] across an `width × height`
+/// RGBA8 canvas (`ADR-0006` §7 `PostFog` + rectangular `Vignette` parity).
+#[allow(clippy::too_many_arguments)]
+pub fn fog_vignette_apply_cpu_2d(
+    canvas_rgba8: &mut [u8],
+    width: u32,
+    height: u32,
+    cam_origin_px: [f32; 2],
+    cam_texel_step_px: [f32; 2],
+    fog: Option<FogCpuInput2d<'_>>,
+    vignette: Option<&VignetteSettings2d>,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let expected = u64::from(width) * u64::from(height) * 4;
+    if u64::try_from(canvas_rgba8.len()).unwrap_or(0) < expected {
+        return;
+    }
+    let fog_active = fog.as_ref().is_some_and(|(f, _, _)| f.is_active());
+    let vig_active = vignette.is_some_and(VignetteSettings2d::is_active);
+    if !fog_active && !vig_active {
+        return;
+    }
+    let clean_unit = |v: f32| -> f32 {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let ox = if cam_origin_px[0].is_finite() {
+        f64::from(cam_origin_px[0])
+    } else {
+        0.0
+    };
+    let oy = if cam_origin_px[1].is_finite() {
+        f64::from(cam_origin_px[1])
+    } else {
+        0.0
+    };
+    let sx = if cam_texel_step_px[0].is_finite() && cam_texel_step_px[0] > 0.0 {
+        f64::from(cam_texel_step_px[0])
+    } else {
+        1.0
+    };
+    let sy = if cam_texel_step_px[1].is_finite() && cam_texel_step_px[1] > 0.0 {
+        f64::from(cam_texel_step_px[1])
+    } else {
+        1.0
+    };
+
+    for py in 0..height {
+        for px in 0..width {
+            let Ok(di) = usize::try_from((u64::from(py) * u64::from(width) + u64::from(px)) * 4)
+            else {
+                continue;
+            };
+            let mut r = f32::from(canvas_rgba8[di]) / 255.0;
+            let mut g = f32::from(canvas_rgba8[di + 1]) / 255.0;
+            let mut b = f32::from(canvas_rgba8[di + 2]) / 255.0;
+
+            if let Some((fs, snapped_off, noise_opt)) = fog
+                && fs.is_active()
+            {
+                let mut af = clean_unit(fs.opacity);
+                if let Some((nw, nh, nbytes)) = noise_opt {
+                    let nwp = if fs.noise_world_px.is_finite() {
+                        fs.noise_world_px.max(1e-4)
+                    } else {
+                        8.0
+                    };
+                    let period_x = (f64::from(nw.max(1)) * f64::from(nwp)).max(1.0);
+                    let period_y = (f64::from(nh.max(1)) * f64::from(nwp)).max(1.0);
+                    let off_x = if snapped_off[0].is_finite() {
+                        f64::from(snapped_off[0])
+                    } else {
+                        0.0
+                    };
+                    let off_y = if snapped_off[1].is_finite() {
+                        f64::from(snapped_off[1])
+                    } else {
+                        0.0
+                    };
+                    let base_x = (ox - off_x).rem_euclid(period_x);
+                    let base_y = (oy - off_y).rem_euclid(period_y);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let wx = (base_x + (f64::from(px) + 0.5) * sx) as f32;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let wy = (base_y + (f64::from(py) + 0.5) * sy) as f32;
+                    af *= fog_density_cpu_2d(nw, nh, nbytes, [wx, wy], nwp);
+                }
+                let t = af.clamp(0.0, 1.0);
+                let fr = clean_unit(fs.color_rgb[0]);
+                let fg = clean_unit(fs.color_rgb[1]);
+                let fb = clean_unit(fs.color_rgb[2]);
+                r += (fr - r) * t;
+                g += (fg - g) * t;
+                b += (fb - b) * t;
+            }
+
+            if let Some(vs) = vignette
+                && vs.is_active()
+            {
+                #[allow(clippy::cast_precision_loss)]
+                let ex = ((px as f32) + 0.5).min(((width - 1 - px) as f32) + 0.5);
+                #[allow(clippy::cast_precision_loss)]
+                let ey = ((py as f32) + 0.5).min(((height - 1 - py) as f32) + 0.5);
+                let edge = ex.min(ey);
+                let vw = if vs.width_px.is_finite() {
+                    vs.width_px.max(1.0)
+                } else {
+                    40.0
+                };
+                let av = (clean_unit(vs.edge_opacity) * (1.0 - edge / vw).max(0.0)).clamp(0.0, 1.0);
+                let vr = clean_unit(vs.color_rgb[0]);
+                let vg = clean_unit(vs.color_rgb[1]);
+                let vb = clean_unit(vs.color_rgb[2]);
+                r += (vr - r) * av;
+                g += (vg - g) * av;
+                b += (vb - b) * av;
+            }
+
+            let quant = |v: f32| -> u8 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8
+                }
+            };
+            canvas_rgba8[di] = quant(r);
+            canvas_rgba8[di + 1] = quant(g);
+            canvas_rgba8[di + 2] = quant(b);
+        }
+    }
 }
 
 /// WebGL2 (`GLSL ES 3.00`) and WebGPU portable arbitrary-`N` (`2 <= N <= 45`) dual-LUT trilinear
@@ -861,7 +1254,8 @@ fn fs_transition(in: VsOut) -> @location(0) vec4<f32> {
         src = source_pixel(snapped, lo, hi);
     }
     let t = amount * clamp(effect.color.a, 0.0, 1.0);
-    let mixed = src.rgb * (1.0 - t) + effect.color.rgb * t;
+    let c_rgb = clamp(effect.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let mixed = src.rgb * (1.0 - t) + c_rgb * t;
     let bytes = floor(clamp(mixed, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + vec3<f32>(0.5));
     return vec4<f32>(bytes / 255.0, original.a);
 }
@@ -881,6 +1275,109 @@ pub(crate) struct TransitionUniformGpu {
     pub(crate) rect: [f32; 4],
 }
 
+/// WebGL2 (`GLSL ES 3.00`) and WebGPU portable 2D world-locked drifting fog + rectangular
+/// logical-pixel edge vignette shader (`ADR-0006` §7, `engine_render` `post_resolve.wgsl` parity).
+pub const FOG_VIGNETTE_2D_WGSL: &str = r#"
+struct FogVignetteUniform {
+    flags_params: vec4<f32>,
+    world_origin_step: vec4<f32>,
+    fog_color_opacity: vec4<f32>,
+    vig_color_opacity: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> fog_u: FogVignetteUniform;
+@group(0) @binding(1) var src_scene: texture_2d<f32>;
+@group(0) @binding(2) var fog_noise: texture_2d<f32>;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_fog_vignette(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let p = pos[vid];
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+// Tileable 2D value noise via manual wrapped bilinear `textureLoad` (avoids negative integer `%`
+// which is undefined in GLSL ES 3.00).
+fn sample_fog_density(w: vec2<f32>, noise_world_px: f32) -> f32 {
+    let size = max(textureDimensions(fog_noise), vec2<u32>(1u));
+    let sizef = vec2<f32>(size);
+    let n = w / noise_world_px - vec2<f32>(0.5);
+    let wrapped = max(n - sizef * floor(n / sizef), vec2<f32>(0.0));
+    let base = floor(wrapped);
+    let f = wrapped - base;
+    let i0 = min(vec2<u32>(base), size - vec2<u32>(1u));
+    let i1 = (i0 + vec2<u32>(1u)) % size;
+    let a = textureLoad(fog_noise, vec2<i32>(i0), 0).r;
+    let b = textureLoad(fog_noise, vec2<i32>(i32(i1.x), i32(i0.y)), 0).r;
+    let c = textureLoad(fog_noise, vec2<i32>(i32(i0.x), i32(i1.y)), 0).r;
+    let d = textureLoad(fog_noise, vec2<i32>(i1), 0).r;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+@fragment
+fn fs_fog_vignette(in: VsOut) -> @location(0) vec4<f32> {
+    let dim = vec2<i32>(max(textureDimensions(src_scene), vec2<u32>(1u)));
+    let pixel = clamp(vec2<i32>(floor(in.uv * vec2<f32>(dim))), vec2<i32>(0), dim - vec2<i32>(1));
+    let src = textureLoad(src_scene, pixel, 0);
+    var c = src.rgb;
+
+    let fog_mode = i32(round(fog_u.flags_params.x));
+    if (fog_mode > 0) {
+        var af = clamp(fog_u.fog_color_opacity.a, 0.0, 1.0);
+        if (fog_mode == 2) {
+            let w = fog_u.world_origin_step.xy
+                + (vec2<f32>(pixel) + vec2<f32>(0.5)) * fog_u.world_origin_step.zw;
+            af = af * sample_fog_density(w, max(fog_u.flags_params.z, 1e-4));
+        }
+        let fog_rgb = clamp(fog_u.fog_color_opacity.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        c = mix(c, fog_rgb, clamp(af, 0.0, 1.0));
+    }
+
+    if (fog_u.flags_params.y > 0.5) {
+        let ex = min(f32(pixel.x) + 0.5, f32(dim.x - 1 - pixel.x) + 0.5);
+        let ey = min(f32(pixel.y) + 0.5, f32(dim.y - 1 - pixel.y) + 0.5);
+        let edge = min(ex, ey);
+        let vw = max(fog_u.flags_params.w, 1.0);
+        let av = clamp(fog_u.vig_color_opacity.a, 0.0, 1.0) * max(0.0, 1.0 - edge / vw);
+        let vig_rgb = clamp(fog_u.vig_color_opacity.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        c = mix(c, vig_rgb, clamp(av, 0.0, 1.0));
+    }
+
+    let bytes = floor(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + vec3<f32>(0.5));
+    return vec4<f32>(bytes / 255.0, src.a);
+}
+"#;
+
+/// GPU uniform layout for [`FOG_VIGNETTE_2D_WGSL`] (`64` bytes, std140-aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct FogVignetteUniform2d {
+    /// `[fog_mode, vig_enabled, noise_world_px, vig_width_px]`.
+    pub flags_params: [f32; 4],
+    /// `[base_world_mod_x, base_world_mod_y, texel_step_x, texel_step_y]`.
+    pub world_origin_step: [f32; 4],
+    /// `[fog_r, fog_g, fog_b, fog_opacity]`.
+    pub fog_color_opacity: [f32; 4],
+    /// `[vig_r, vig_g, vig_b, vig_edge_opacity]`.
+    pub vig_color_opacity: [f32; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<FogVignetteUniform2d>() == 64);
+};
+
 pub(crate) struct GradeLutSlot2d {
     pub(crate) generation: u32,
     pub(crate) live: Option<(TextureHandle, u32)>,
@@ -893,6 +1390,12 @@ pub(crate) struct Look2dGpuResources {
     pub(crate) grade_shader: ShaderHandle,
     pub(crate) grade_pipe: RenderPipelineHandle,
     pub(crate) grade_bgs: BTreeMap<(u32, u32), BindGroupHandle>,
+    pub(crate) fog_dummy_tex: TextureHandle,
+    pub(crate) fog_ubo: BufferHandle,
+    pub(crate) fog_bgl: BindGroupLayoutHandle,
+    pub(crate) fog_shader: ShaderHandle,
+    pub(crate) fog_pipe: RenderPipelineHandle,
+    pub(crate) fog_bgs: BTreeMap<u32, BindGroupHandle>,
     pub(crate) trans_ubo: BufferHandle,
     pub(crate) trans_bgl: BindGroupLayoutHandle,
     pub(crate) trans_bg: BindGroupHandle,
@@ -1107,6 +1610,125 @@ impl Look2dGpuResources {
             }
         };
 
+        let destroy_base = |gpu: &mut GpuDevice| {
+            let _ = gpu.destroy_render_pipeline(trans_pipe);
+            let _ = gpu.destroy_shader(trans_shader);
+            let _ = gpu.destroy_bind_group(trans_bg);
+            let _ = gpu.destroy_bind_group_layout(trans_bgl);
+            let _ = gpu.destroy_buffer(trans_ubo);
+            let _ = gpu.destroy_render_pipeline(grade_pipe);
+            let _ = gpu.destroy_shader(grade_shader);
+            let _ = gpu.destroy_bind_group_layout(grade_bgl);
+            let _ = gpu.destroy_buffer(grade_ubo);
+            let _ = gpu.destroy_texture(snapshot_tex);
+        };
+
+        let fog_dummy_tex = match gpu.create_texture(&TextureDesc {
+            label: "renderer2d_fog_dummy_tex".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                destroy_base(gpu);
+                return Err(e);
+            }
+        };
+        if let Err(e) = gpu.write_texture_2d(fog_dummy_tex, &[255, 255, 255, 255]) {
+            let _ = gpu.destroy_texture(fog_dummy_tex);
+            destroy_base(gpu);
+            return Err(e);
+        }
+
+        let fog_ubo = match gpu.create_buffer(&BufferDesc {
+            label: "renderer2d_fog_vignette_ubo".to_owned(),
+            size_bytes: 64,
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = gpu.destroy_texture(fog_dummy_tex);
+                destroy_base(gpu);
+                return Err(e);
+            }
+        };
+
+        let fog_bgl = match gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "renderer2d_fog_vignette_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2dUnfilterable,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2dUnfilterable,
+                    array_count: None,
+                },
+            ],
+        }) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = gpu.destroy_buffer(fog_ubo);
+                let _ = gpu.destroy_texture(fog_dummy_tex);
+                destroy_base(gpu);
+                return Err(e);
+            }
+        };
+
+        let fog_shader = match gpu.create_shader(&ShaderDesc {
+            label: "renderer2d_fog_vignette_wgsl".to_owned(),
+            wgsl: FOG_VIGNETTE_2D_WGSL.to_owned(),
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = gpu.destroy_bind_group_layout(fog_bgl);
+                let _ = gpu.destroy_buffer(fog_ubo);
+                let _ = gpu.destroy_texture(fog_dummy_tex);
+                destroy_base(gpu);
+                return Err(e);
+            }
+        };
+
+        let fog_pipe = match gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "renderer2d_fog_vignette_pipe".to_owned(),
+            shader: fog_shader,
+            vertex_entry: "vs_fog_vignette".to_owned(),
+            fragment_entry: Some("fs_fog_vignette".to_owned()),
+            bind_group_layouts: vec![fog_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = gpu.destroy_shader(fog_shader);
+                let _ = gpu.destroy_bind_group_layout(fog_bgl);
+                let _ = gpu.destroy_buffer(fog_ubo);
+                let _ = gpu.destroy_texture(fog_dummy_tex);
+                destroy_base(gpu);
+                return Err(e);
+            }
+        };
+
         Ok(Self {
             snapshot_tex,
             grade_ubo,
@@ -1114,6 +1736,12 @@ impl Look2dGpuResources {
             grade_shader,
             grade_pipe,
             grade_bgs: BTreeMap::new(),
+            fog_dummy_tex,
+            fog_ubo,
+            fog_bgl,
+            fog_shader,
+            fog_pipe,
+            fog_bgs: BTreeMap::new(),
             trans_ubo,
             trans_bgl,
             trans_bg,
@@ -1188,6 +1816,51 @@ impl Look2dGpuResources {
         Ok(bg)
     }
 
+    pub(crate) fn fog_bind_group_for_noise(
+        &mut self,
+        gpu: &mut GpuDevice,
+        slot_key: u32,
+        noise_tex: Option<TextureHandle>,
+    ) -> Result<BindGroupHandle, GpuError> {
+        let key = if noise_tex.is_some() { slot_key } else { 0 };
+        if let Some(&bg) = self.fog_bgs.get(&key) {
+            return Ok(bg);
+        }
+        let tex = noise_tex.unwrap_or(self.fog_dummy_tex);
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "renderer2d_fog_vignette_bg".to_owned(),
+            layout: self.fog_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: self.fog_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(self.snapshot_tex),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Texture(tex),
+                },
+            ],
+        })?;
+        self.fog_bgs.insert(key, bg);
+        Ok(bg)
+    }
+
+    pub(crate) fn invalidate_fog_noise_slot(&mut self, gpu: &mut GpuDevice, slot: u32) {
+        if slot != 0
+            && let Some(bg) = self.fog_bgs.remove(&slot)
+        {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+    }
+
     pub(crate) fn invalidate_lut_slot(&mut self, gpu: &mut GpuDevice, slot: u32) {
         let keys: Vec<(u32, u32)> = self
             .grade_bgs
@@ -1227,6 +1900,9 @@ impl Look2dGpuResources {
         for (_, bg) in std::mem::take(&mut self.grade_bgs) {
             gpu.destroy_bind_group(bg)?;
         }
+        for (_, bg) in std::mem::take(&mut self.fog_bgs) {
+            gpu.destroy_bind_group(bg)?;
+        }
         let old_trans_bg = std::mem::replace(&mut self.trans_bg, new_trans_bg);
         let old_tex = std::mem::replace(&mut self.snapshot_tex, new_tex);
         gpu.destroy_bind_group(old_trans_bg)?;
@@ -1238,6 +1914,14 @@ impl Look2dGpuResources {
         for (_, bg) in self.grade_bgs {
             gpu.destroy_bind_group(bg)?;
         }
+        for (_, bg) in self.fog_bgs {
+            gpu.destroy_bind_group(bg)?;
+        }
+        gpu.destroy_render_pipeline(self.fog_pipe)?;
+        gpu.destroy_shader(self.fog_shader)?;
+        gpu.destroy_bind_group_layout(self.fog_bgl)?;
+        gpu.destroy_buffer(self.fog_ubo)?;
+        gpu.destroy_texture(self.fog_dummy_tex)?;
         gpu.destroy_render_pipeline(self.trans_pipe)?;
         gpu.destroy_shader(self.trans_shader)?;
         gpu.destroy_bind_group(self.trans_bg)?;

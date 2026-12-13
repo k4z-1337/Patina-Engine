@@ -10437,3 +10437,562 @@ fn live_2d_oblique_mesh_ysort_and_light_proxy_depth_crossing_and_100km_parity() 
     assert_eq!(rec_stats.oblique_mesh_count, 0);
     renderer.destroy(&mut gpu).unwrap();
 }
+
+#[test]
+fn look2d_fog_and_vignette_glsl_es300_contract_and_drift_math() {
+    use engine_gpu_2d::{
+        FOG_VIGNETTE_2D_WGSL, FogSettings2d, FogState2d, FogVignetteUniform2d, LookQuality2d,
+        VignetteSettings2d, fog_density_cpu_2d, fog_noise_value_2d,
+    };
+
+    assert!(!FOG_VIGNETTE_2D_WGSL.is_empty());
+    // 1. ShaderContract validation at `ShaderTier::WebGl2Compat` (GLSL ES 3.00).
+    #[cfg(feature = "naga-validate")]
+    {
+        use engine_gpu::{
+            EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract,
+        };
+        validate_contract(&ShaderContract {
+            name: "fog_vignette_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: FOG_VIGNETTE_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fog_vignette"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_fog_vignette"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("FOG_VIGNETTE_2D_WGSL must compile cleanly to WebGL2 GLSL ES 3.00");
+    }
+    assert_eq!(std::mem::size_of::<FogVignetteUniform2d>(), 64);
+    assert!(LookQuality2d::Medium.allows_fog_and_vignette());
+    assert!(!LookQuality2d::Low.allows_fog_and_vignette());
+
+    // 2. FogState2d modulo wrap, integer-zoom snapping, reduced_motion freeze, and -0.0 digest.
+    let fs = FogSettings2d {
+        enabled: true,
+        color_rgb: [0.8, 0.9, 1.0],
+        opacity: 0.4,
+        noise: None,
+        noise_world_px: 4.0,
+        drift_px_per_sec: [10.0, -6.0],
+    };
+    let mut state = FogState2d::new();
+    // Period = 16 * 4.0 = 64.0 px. Advancing 7.0s -> [70.0, -42.0] mod 64.0 -> [6.0, 22.0].
+    state.advance(&fs, [16, 16], 7.0, false);
+    assert!((state.offset_px()[0] - 6.0).abs() < 1e-5);
+    assert!((state.offset_px()[1] - 22.0).abs() < 1e-5);
+
+    // Sub-texel advance + integer zoom snapping (`zoom = 2` snaps to 0.5 world-px increments).
+    state.advance(&fs, [16, 16], 0.037, false); // +0.37 -> 6.37, -0.222 -> 21.778
+    let snapped_z1 = state.snapped_offset(1);
+    let snapped_z2 = state.snapped_offset(2);
+    assert_eq!(snapped_z1, [6.0, 22.0]);
+    assert_eq!(snapped_z2, [6.5, 22.0]);
+
+    // `reduced_motion = true` and `enabled = false` both freeze drift accumulation.
+    let before = state.offset_px();
+    state.advance(&fs, [16, 16], 5.0, true);
+    assert_eq!(state.offset_px(), before);
+    let mut disabled = fs;
+    disabled.enabled = false;
+    state.advance(&disabled, [16, 16], 5.0, false);
+    assert_eq!(state.offset_px(), before);
+
+    // `-0.0` canonicalization in `state_digest_u64`.
+    let mut s_pos = FogState2d::new();
+    let mut s_neg: FogState2d = serde_json::from_str(r#"{"offset_px":[-0.0,-0.0]}"#).unwrap();
+    assert_eq!(s_pos.state_digest_u64(), s_neg.state_digest_u64());
+    s_pos.reset();
+    s_neg.reset();
+    assert_eq!(s_pos.state_digest_u64(), s_neg.state_digest_u64());
+
+    // 3. Tileable value-noise continuity across positive/negative period wraps.
+    let (nw, nh, nbytes) = fog_noise_value_2d(32, 8, 0x2600_cafe);
+    let period = (nw as f32) * 4.0;
+    for sample in [[-19.25_f32, -7.75_f32], [0.0, 0.0], [31.5, 63.25]] {
+        let d0 = fog_density_cpu_2d(nw, nh, &nbytes, sample, 4.0);
+        let d1 = fog_density_cpu_2d(
+            nw,
+            nh,
+            &nbytes,
+            [sample[0] + period * 3.0, sample[1] - period * 2.0],
+            4.0,
+        );
+        assert!(
+            (d0 - d1).abs() < 1e-5,
+            "fog_density_cpu_2d must wrap seamlessly across tile periods: {d0} vs {d1}"
+        );
+    }
+    assert!(!VignetteSettings2d::default().is_active());
+    assert!(!FogSettings2d::default().is_active());
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D renderer proof"
+)]
+fn live_2d_look_fog_and_vignette_gpu_cpu_parity_large_origin_and_recovery() {
+    use engine_gpu_2d::{
+        FogCpuInput2d, FogSettings2d, FogState2d, GradeLut2d, GradeSettings2d, ScreenTransition2d,
+        TransitionDirection2d, TransitionKind2d, VignetteSettings2d, fog_noise_value_2d,
+        fog_vignette_apply_cpu_2d, grade_apply_buffer_cpu_2d, rasterize_masked_sprites_2d,
+        screen_transition_cpu_2d,
+    };
+
+    const W: u32 = 80;
+    const H: u32 = 48;
+    const CLEAR: [u8; 4] = [36, 58, 92, 255];
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: CLEAR,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let red_bytes = make_solid([220, 68, 52, 255]);
+    let gold_bytes = make_solid([236, 188, 64, 255]);
+    let ui_bytes = make_solid([250, 250, 250, 255]);
+    let red_tex = renderer
+        .register_rgba8_texture(&mut gpu, "fog_red", 2, 2, &red_bytes)
+        .unwrap();
+    let gold_tex = renderer
+        .register_rgba8_texture(&mut gpu, "fog_gold", 2, 2, &gold_bytes)
+        .unwrap();
+    let ui_tex = renderer
+        .register_rgba8_texture(&mut gpu, "fog_ui", 2, 2, &ui_bytes)
+        .unwrap();
+    let (nw, nh, noise_bytes) = fog_noise_value_2d(32, 8, 0x51c2_2601);
+    let noise_slot = renderer
+        .register_rgba8_texture(&mut gpu, "fog_value_noise", nw, nh, &noise_bytes)
+        .unwrap();
+
+    let build_sprites = |off_x: f32, off_y: f32| -> [Sprite2d; 3] {
+        let mut s0 = Sprite2d::new(red_tex, [off_x + 8.0, off_y + 10.0], [28.0, 26.0]);
+        s0.layer = Layer2d::GROUND;
+        s0.stable_id = 1;
+        let mut s1 = Sprite2d::new(gold_tex, [off_x + 42.0, off_y + 12.0], [30.0, 24.0]);
+        s1.layer = Layer2d::ACTORS;
+        s1.stable_id = 2;
+        let mut ui = Sprite2d::new(ui_tex, [off_x + 30.0, off_y + 3.0], [20.0, 8.0]);
+        ui.layer = Layer2d::UI;
+        ui.stable_id = 3;
+        [s0, s1, ui]
+    };
+
+    // 1. Strict zero-cost bypass when fog & vignette are disabled (`Look2dGpuResources` stays unallocated).
+    let base_cam = Camera2d {
+        center: [40.0, 24.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let base_sprites = build_sprites(0.0, 0.0);
+    let res_before_idle = gpu.resource_stats();
+    let (_, idle_stats) = renderer
+        .render_with_look_and_fog(
+            &mut gpu,
+            &base_cam,
+            &[],
+            &[],
+            &base_sprites,
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some((&FogSettings2d::default(), [0.0, 0.0])),
+            Some(&VignetteSettings2d::default()),
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+    assert!(!idle_stats.fog_active);
+    assert!(!idle_stats.vignette_active);
+    let res_after_idle = gpu.resource_stats();
+    assert_eq!(
+        res_before_idle.render_pipelines, res_after_idle.render_pipelines,
+        "disabled fog/vignette must allocate zero Look2dGpuResources pipelines"
+    );
+
+    let assert_close = |label: &str, gpu_buf: &[u8], cpu_buf: &[u8]| {
+        let mut max_diff = 0u8;
+        for (i, (&g, &c)) in gpu_buf.iter().zip(cpu_buf.iter()).enumerate() {
+            let d = g.abs_diff(c);
+            if d > max_diff {
+                max_diff = d;
+            }
+            assert!(
+                d <= 1,
+                "{label}: byte {i} (px {}, ch {}) differed by {d}: gpu={g} cpu={c}",
+                i / 4,
+                i % 4
+            );
+        }
+        max_diff
+    };
+
+    let cpu_world_and_ui = |cam: &Camera2d,
+                            world_sprites: &[Sprite2d],
+                            ui_sprites: &[Sprite2d],
+                            grade: Option<(&GradeLut2d, f32)>,
+                            fog_opt: Option<FogCpuInput2d<'_>>,
+                            vig_opt: Option<&VignetteSettings2d>,
+                            trans_opt: Option<&ScreenTransition2d>|
+     -> Vec<u8> {
+        let mut canvas = vec![0u8; usize::try_from(W * H * 4).unwrap()];
+        rasterize_masked_sprites_2d(
+            cam,
+            CLEAR,
+            &[],
+            world_sprites,
+            |slot| {
+                if slot == red_tex {
+                    Some((2, 2, &red_bytes))
+                } else if slot == gold_tex {
+                    Some((2, 2, &gold_bytes))
+                } else if slot == ui_tex {
+                    Some((2, 2, &ui_bytes))
+                } else {
+                    None
+                }
+            },
+            &mut canvas,
+            W,
+            H,
+        );
+        if let Some((lut, strength)) = grade {
+            grade_apply_buffer_cpu_2d(&mut canvas, lut, None, 0.0, strength);
+        }
+        let resolved_cam = cam.resolve();
+        fog_vignette_apply_cpu_2d(
+            &mut canvas,
+            W,
+            H,
+            resolved_cam.origin,
+            [1.0, 1.0],
+            fog_opt,
+            vig_opt,
+        );
+        if let Some(tr) = trans_opt {
+            screen_transition_cpu_2d(
+                &mut canvas,
+                W,
+                H,
+                Some([0, 0, W, H]),
+                tr.kind,
+                tr.coverage(),
+                tr.color_rgba,
+            );
+        }
+        // Overlay crisp Layer2d::UI above look passes.
+        if !ui_sprites.is_empty() {
+            let mut ui_buf = vec![0u8; usize::try_from(W * H * 4).unwrap()];
+            rasterize_masked_sprites_2d(
+                cam,
+                [0, 0, 0, 0],
+                &[],
+                ui_sprites,
+                |slot| {
+                    if slot == ui_tex {
+                        Some((2, 2, &ui_bytes))
+                    } else {
+                        None
+                    }
+                },
+                &mut ui_buf,
+                W,
+                H,
+            );
+            for (dst, src) in canvas
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(ui_buf.as_chunks::<4>().0.iter())
+            {
+                if src[3] == 255 {
+                    *dst = *src;
+                }
+            }
+        }
+        canvas
+    };
+
+    // 2. Drifting value-noise fog at BOTH near origin AND large world origin (+100,000 px),
+    //    proving f64 modulo wrapping prevents f32 precision drift and keeps Layer2d::UI crisp.
+    let mut fog_state = FogState2d::new();
+    let fog_noisy = FogSettings2d {
+        enabled: true,
+        color_rgb: [0.82, 0.91, 0.98],
+        opacity: 0.62,
+        noise: Some(noise_slot),
+        noise_world_px: 4.0,
+        drift_px_per_sec: [14.0, -9.0],
+    };
+    fog_state.advance(&fog_noisy, [nw, nh], 1.35, false);
+    let snapped = fog_state.snapped_offset(2);
+
+    for (off_x, off_y) in [(0.0_f32, 0.0_f32), (100_000.0_f32, -100_000.0_f32)] {
+        let cam = Camera2d {
+            center: [off_x + 40.0, off_y + 24.0],
+            viewport_px: [W, H],
+            snap_to_texels: true,
+        };
+        let sprites = build_sprites(off_x, off_y);
+        let (tex, stats) = renderer
+            .render_with_look_and_fog(
+                &mut gpu,
+                &cam,
+                &[],
+                &[],
+                &sprites,
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                Some((&fog_noisy, snapped)),
+                None,
+                None,
+                0,
+                true,
+            )
+            .unwrap();
+        assert!(stats.fog_active);
+        assert!(!stats.vignette_active);
+        let gpu_rgba = gpu.readback_rgba8(tex).unwrap();
+        let cpu_rgba = cpu_world_and_ui(
+            &cam,
+            &sprites[..2],
+            &sprites[2..],
+            None,
+            Some((&fog_noisy, snapped, Some((nw, nh, &noise_bytes)))),
+            None,
+            None,
+        );
+        assert_close(
+            &format!("drifting_value_noise_fog_at_{off_x}_{off_y}"),
+            &gpu_rgba,
+            &cpu_rgba,
+        );
+        // Layer2d::UI badge center at (40, 6) stays pure crisp [250, 250, 250, 255].
+        let ui_idx = usize::try_from((6 * W + 40) * 4).unwrap();
+        assert_eq!(
+            &gpu_rgba[ui_idx..ui_idx + 4],
+            &[250, 250, 250, 255],
+            "Layer2d::UI must stay crisp and unfogged"
+        );
+    }
+
+    // 3. Combined full Look stack: Dual-LUT Grade + Drifting Value-Noise Fog + Rectangular Vignette
+    //    + Fade ScreenTransition + Crisp Layer2d::UI!
+    let lut = GradeLut2d::meadow_day(17).unwrap();
+    let lut_h = renderer
+        .register_grade_lut(&mut gpu, "meadow_lut", &lut)
+        .unwrap();
+    let grade_cfg = GradeSettings2d {
+        enabled: true,
+        lut_a: Some(lut_h),
+        lut_b: None,
+        blend: 0.0,
+        strength: 0.85,
+    };
+    let vig_cfg = VignetteSettings2d {
+        enabled: true,
+        color_rgb: [0.05, 0.02, 0.12],
+        edge_opacity: 0.75,
+        width_px: 14.0,
+    };
+    let mut fade_cfg = ScreenTransition2d::new_ms(
+        7,
+        TransitionKind2d::Fade,
+        [0.04, 0.06, 0.10, 1.0],
+        TransitionDirection2d::Cover,
+        1000,
+    );
+    fade_cfg.advance_ns(250_000_000);
+    let (combo_tex, combo_stats) = renderer
+        .render_with_look_and_fog(
+            &mut gpu,
+            &base_cam,
+            &[],
+            &[],
+            &base_sprites,
+            &[],
+            &[],
+            &[],
+            None,
+            Some(&grade_cfg),
+            Some((&fog_noisy, snapped)),
+            Some(&vig_cfg),
+            Some(&fade_cfg),
+            1_000_000_000,
+            true,
+        )
+        .unwrap();
+    assert!(combo_stats.grade_active);
+    assert!(combo_stats.fog_active);
+    assert!(combo_stats.vignette_active);
+    assert!(combo_stats.transition_active);
+    let combo_gpu = gpu.readback_rgba8(combo_tex).unwrap();
+    let combo_cpu = cpu_world_and_ui(
+        &base_cam,
+        &base_sprites[..2],
+        &base_sprites[2..],
+        Some((&lut, 0.85)),
+        Some((&fog_noisy, snapped, Some((nw, nh, &noise_bytes)))),
+        Some(&vig_cfg),
+        Some(&fade_cfg),
+    );
+    let max_combo_diff = assert_close(
+        "combined_look_grade_fog_vignette_fade_ui",
+        &combo_gpu,
+        &combo_cpu,
+    );
+
+    // 4. Stale `FogSettings2d::noise` slot safety: unregistering `noise_slot` and recycling its slot
+    //    index for an unrelated black texture `[0, 0, 0, 255]` must NOT sample the recycled texture;
+    //    it must safely fall back to flat fog (`noise = None`).
+    renderer
+        .unregister_rgba8_texture(&mut gpu, noise_slot)
+        .unwrap();
+    for _ in 0..3 {
+        let _ = renderer.render(&mut gpu, &base_cam, &[], None).unwrap();
+    }
+    let recycled_black = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "recycled_black",
+            2,
+            2,
+            &make_solid([0, 0, 0, 255]),
+        )
+        .unwrap();
+    assert_eq!(recycled_black.index(), noise_slot.index());
+    assert_ne!(recycled_black.generation(), noise_slot.generation());
+
+    let (stale_tex, _) = renderer
+        .render_with_look_and_fog(
+            &mut gpu,
+            &base_cam,
+            &[],
+            &[],
+            &base_sprites,
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            Some((&fog_noisy, snapped)), // holds stale `noise_slot`!
+            None,
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+    let stale_gpu = gpu.readback_rgba8(stale_tex).unwrap();
+    let mut flat_expected = fog_noisy;
+    flat_expected.noise = None;
+    let flat_cpu = cpu_world_and_ui(
+        &base_cam,
+        &base_sprites[..2],
+        &base_sprites[2..],
+        None,
+        Some((&flat_expected, snapped, None)),
+        None,
+        None,
+    );
+    assert_close(
+        "stale_fog_noise_slot_falls_back_to_flat_fog",
+        &stale_gpu,
+        &flat_cpu,
+    );
+
+    // 5. Resize + simulated device-loss recovery + clean destroy with zero leaked GPU handles.
+    let mut fog_recycled_valid = fog_noisy;
+    let (_, _, fresh_noise) = fog_noise_value_2d(16, 4, 0x9988_7766);
+    renderer
+        .replace_rgba8_texture(
+            &mut gpu,
+            recycled_black,
+            "fresh_fog_noise",
+            16,
+            16,
+            &fresh_noise,
+        )
+        .unwrap();
+    fog_recycled_valid.noise = Some(recycled_black);
+
+    renderer.resize(&mut gpu, 96, 56).unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (pre_loss_tex, _) = renderer
+        .render_with_look_and_fog(
+            &mut gpu,
+            &base_cam,
+            &[],
+            &[],
+            &base_sprites,
+            &[],
+            &[],
+            &[],
+            None,
+            Some(&grade_cfg),
+            Some((&fog_recycled_valid, snapped)),
+            Some(&vig_cfg),
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+    let pre_loss_rgba = gpu.readback_rgba8(pre_loss_tex).unwrap();
+
+    gpu.simulate_device_loss();
+    gpu.recreate_device_blocking().unwrap();
+    let (post_loss_tex, _) = renderer
+        .render_with_look_and_fog(
+            &mut gpu,
+            &base_cam,
+            &[],
+            &[],
+            &base_sprites,
+            &[],
+            &[],
+            &[],
+            None,
+            Some(&grade_cfg),
+            Some((&fog_recycled_valid, snapped)),
+            Some(&vig_cfg),
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        pre_loss_rgba,
+        gpu.readback_rgba8(post_loss_tex).unwrap(),
+        "Look2d fog + vignette + grade must survive simulated device-loss recovery bit-identically"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] look2d_fog_vignette_ok: backend={:?} max_combo_diff={max_combo_diff} stale_safe=true recovery_exact=true",
+        gpu.capabilities().backend,
+    );
+
+    renderer.unregister_grade_lut(&mut gpu, lut_h).unwrap();
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

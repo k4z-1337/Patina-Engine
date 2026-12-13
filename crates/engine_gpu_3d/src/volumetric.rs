@@ -85,20 +85,41 @@ impl VolumetricLight3dSettings {
     /// Evaluates the normalized Henyey–Greenstein Mie scattering phase function (CPU mirror of WGSL).
     #[must_use]
     pub fn evaluate_phase_hg(cos_theta: f32, anisotropy_g: f32) -> f32 {
-        let g = anisotropy_g.clamp(0.0, 0.92);
+        let g = if anisotropy_g.is_finite() {
+            anisotropy_g.clamp(0.0, 0.92)
+        } else {
+            0.0
+        };
+        let ct = if cos_theta.is_finite() {
+            cos_theta.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
         let g2 = g * g;
-        let denom = (1.0 + g2 - 2.0 * g * cos_theta.clamp(-1.0, 1.0)).max(0.03);
+        let denom = (1.0 + g2 - 2.0 * g * ct).max(0.03);
         ((1.0 - g2) / (4.0 * std::f32::consts::PI * denom * denom.sqrt())).min(4.0)
     }
 
     /// Evaluates camera-relative `f64` exponential height density multiplier at `world_y`.
     #[must_use]
     pub fn evaluate_height_density(&self, world_y: f64) -> f32 {
-        let falloff = self.height_falloff.max(0.0);
+        if !world_y.is_finite() || !self.height_base_world.is_finite() {
+            return 1.0;
+        }
+        let falloff = if self.height_falloff.is_finite() {
+            self.height_falloff.clamp(0.0, 1.0e4)
+        } else if self.height_falloff > 0.0 {
+            1.0e4
+        } else {
+            0.0
+        };
         if falloff <= 1e-6 {
             return 1.0;
         }
         let dy = f64_to_f32_camera_rel((world_y - self.height_base_world).max(0.0));
+        if dy <= 0.0 {
+            return 1.0;
+        }
         (-dy * falloff).exp()
     }
 
@@ -116,43 +137,62 @@ impl VolumetricLight3dSettings {
         hdr_encode_scale: f32,
         shadows_enabled: bool,
     ) -> VolumetricRaymarchUniform3d {
+        #[allow(clippy::cast_possible_truncation)]
+        let full_w_f = (f64::from(full_width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let full_h_f = (f64::from(full_height.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let half_w_f = (f64::from(half_width.max(1)) as f32).max(1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let half_h_f = (f64::from(half_height.max(1)) as f32).max(1.0);
         let (cam_right, cam_up, cam_fwd) = camera.basis_vectors();
-        let aspect = f32::from(u16::try_from(full_width.max(1)).unwrap_or(1))
-            / f32::from(u16::try_from(full_height.max(1)).unwrap_or(1));
-        let tan_y = (camera.fov_y_radians * 0.5).tan();
-        let tan_x = tan_y * aspect;
-        let cam_y_rel_base =
-            f64_to_f32_camera_rel(camera.position_world[1] - self.height_base_world);
+        let (near, far) = camera.safe_clip_planes();
+        let (tan_x, tan_y) = camera.frustum_tangents(full_w_f / full_h_f);
+        let cam_y_rel_base = if self.height_base_world.is_finite() {
+            f64_to_f32_camera_rel(camera.position_world[1] - self.height_base_world)
+        } else {
+            0.0
+        };
         let steps = self
             .sample_count
             .clamp(MIN_VOLUMETRIC_STEPS_3D, MAX_VOLUMETRIC_STEPS_3D);
         let steps_f = f32::from(u16::try_from(steps).unwrap_or(24));
-        let half_w_f = f32::from(u16::try_from(half_width.max(1)).unwrap_or(1));
-        let half_h_f = f32::from(u16::try_from(half_height.max(1)).unwrap_or(1));
-        let full_w_f = f32::from(u16::try_from(full_width.max(1)).unwrap_or(1));
-        let full_h_f = f32::from(u16::try_from(full_height.max(1)).unwrap_or(1));
+        let clean = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        let def = Self::golden_shafts();
+        let t0 = clean(self.tint[0], 0.0, 1.0e4, def.tint[0]);
+        let t1 = clean(self.tint[1], 0.0, 1.0e4, def.tint[1]);
+        let t2 = clean(self.tint[2], 0.0, 1.0e4, def.tint[2]);
+        let sc0 = clean(sun_color[0], 0.0, 1.0e4, 1.0);
+        let sc1 = clean(sun_color[1], 0.0, 1.0e4, 1.0);
+        let sc2 = clean(sun_color[2], 0.0, 1.0e4, 1.0);
 
         VolumetricRaymarchUniform3d {
             cam_right_tan_x: [cam_right.x, cam_right.y, cam_right.z, tan_x],
             cam_up_tan_y: [cam_up.x, cam_up.y, cam_up.z, tan_y],
-            cam_forward_near: [cam_fwd.x, cam_fwd.y, cam_fwd.z, camera.near.max(0.01)],
+            cam_forward_near: [cam_fwd.x, cam_fwd.y, cam_fwd.z, near],
             far_maxdist_camy_falloff: [
-                camera.far.max(camera.near + 1.0),
-                self.max_distance.max(1.0),
+                far,
+                clean(self.max_distance, 1.0, 1.0e7, def.max_distance),
                 cam_y_rel_base,
-                self.height_falloff.max(0.0),
+                clean(self.height_falloff, 0.0, 1.0e4, def.height_falloff),
             ],
             density_int_g_amb: [
-                self.density.clamp(0.0, 2.0),
-                self.intensity.max(0.0),
-                self.anisotropy.clamp(0.0, 0.92),
-                self.ambient_scatter.clamp(0.0, 1.0),
+                clean(self.density, 0.0, 2.0, def.density),
+                clean(self.intensity, 0.0, 1.0e4, def.intensity),
+                clean(self.anisotropy, 0.0, 0.92, def.anisotropy),
+                clean(self.ambient_scatter, 0.0, 1.0, def.ambient_scatter),
             ],
             tint_hdr_scale: [
-                (self.tint[0] * sun_color[0]).max(0.0),
-                (self.tint[1] * sun_color[1]).max(0.0),
-                (self.tint[2] * sun_color[2]).max(0.0),
-                hdr_encode_scale,
+                (t0 * sc0).clamp(0.0, 1.0e6),
+                (t1 * sc1).clamp(0.0, 1.0e6),
+                (t2 * sc2).clamp(0.0, 1.0e6),
+                clean(hdr_encode_scale, 1.0e-4, 1.0e4, 1.0),
             ],
             half_res_steps_shadows: [
                 half_w_f,
