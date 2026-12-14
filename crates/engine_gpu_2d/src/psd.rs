@@ -406,7 +406,7 @@ pub fn emit_psd_layer_sprites(
             mask_interaction: crate::renderer::SpriteMaskInteraction::NONE,
             clip_rect_px: None,
             render_layer: Some(outer_layer),
-            ysort: None,
+            ysort: Some(crate::sort_key::YSort2d::new(0.0, 0.0, order_i16)),
             sorting_group: Some(crate::sort_key::SortingGroup2d::new(outer_layer, order_i16)),
             stable_id: stable_id_base.saturating_add(idx_u64),
         });

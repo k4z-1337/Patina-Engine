@@ -1,5 +1,5 @@
 //! `64 MiB`-budgeted GPU `Stage::Surface` shaded sprite-frame cache (`SurfaceCache2d`) with
-//! deterministic LRU eviction and physical caster separation (`origin/main:engine_render::material::surface`
+//! deterministic LRU eviction and physical caster separation (`engine_render::material::surface`
 //! & `dye_house` parity, `#![forbid(unsafe_code)]`, pointer-width clean).
 //!
 //! Applying a dye, tint, or dissolve `Stage::Surface` material repaints only the displayed
@@ -33,7 +33,7 @@ impl Default for SurfaceBudget2d {
     }
 }
 
-/// Serializable `Stage::Surface` material binding (`origin/main` `SurfaceMaterialBinding` parity).
+/// Serializable `Stage::Surface` material binding (`engine_render::material::surface::SurfaceBinding` parity).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceBinding2d {
     /// Registered `Stage::Surface` material ID in [`MaterialLibrary2d`].

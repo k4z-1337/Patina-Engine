@@ -1,4 +1,4 @@
-//! GPU 2.5D forward `Lit2dPass` (`ADR-0007` §§2–7 & `origin/main:engine_render::lighting::lit_pass`
+//! GPU 2.5D forward `Lit2dPass` (`ADR-0007` §§2–7 & `engine_render::lighting::lit_pass`
 //! parity across WebGPU, WebGL2, Vulkan, and OpenGL; `#![forbid(unsafe_code)]`, pointer-width
 //! clean, `+100 km` invariant).
 //!
@@ -332,7 +332,7 @@ fn normalize_dir_f64_checked(raw: [f32; 3]) -> Option<[f32; 3]> {
 }
 
 /// `4,304`-byte (`(13 + 256) × 16` B, `<= 16 KiB` WebGL2 UBO cap) uniform block bound at
-/// `@group(2) @binding(0)` (`origin/main:engine_render::lighting::lit_pass::Rig` byte-layout parity).
+/// `@group(2) @binding(0)` (`engine_render::lighting::lit_pass::Rig` byte-layout parity).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct RigUniform2d {
@@ -404,7 +404,7 @@ const _: () = {
 };
 
 /// `64`-byte per-sprite quad vertex-instance stream (`slot 0`, `@location(0..=5)`), matching
-/// `origin/main:engine_render::instance::SpriteInstance` layout.
+/// `engine_render::instance::SpriteInstance` layout.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct LitQuadInstance2d {
@@ -470,7 +470,7 @@ impl LitQuadInstance2d {
 }
 
 /// `32`-byte per-sprite material stream (`slot 1`, `@location(6..=7)`), matching
-/// `origin/main:engine_render::lighting::lit_pass::Instance` byte layout.
+/// `engine_render::lighting::lit_pass::Instance` byte layout.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct LitMaterialInstance2d {
@@ -937,7 +937,7 @@ pub struct LitFrame2d<'a> {
     /// Global local-lamp & emissive intensity multiplier `g` (`look.lights.intensity.max(0.0)`, `1.0` default).
     pub lamp_intensity_scale: f32,
     /// Whether `LightingTier2d::Lit` shading is active (`true` default; `false` runs unlit oblique
-    /// `(Y + H)` depth-crossing mode matching `origin/main` when `oblique_meshes` are present on an unlit frame).
+    /// `(Y + H)` depth-crossing mode matching `engine_render::oblique` when `oblique_meshes` are present on an unlit frame).
     pub lighting_enabled: bool,
     /// Active 2.5D lighting settings.
     pub settings: &'a LightingSettings2d,
@@ -2262,7 +2262,7 @@ fn fs_mask_write_palette_graded(p: LitVertex) -> GradedSprite {
 "#;
 
 /// Forward 2.5D `Absolute`-mode lit oblique mesh WGSL shader (`vs_oblique_mesh`, `fs_lit_mesh`,
-/// `fs_graded_mesh`; `ADR-0007` + `ADR-0008` & `origin/main:oblique/lit_mesh.wgsl` parity,
+/// `fs_graded_mesh`; `ADR-0007` + `ADR-0008` & `crates/engine_render/src/oblique/lit_mesh.wgsl` parity,
 /// `ShaderTier::WebGl2Compat` GLSL ES 3.00 clean).
 pub const LIT_OBLIQUE_MESH_2D_WGSL: &str = r#"
 struct ObliqueMeshCamera2d {
@@ -2574,7 +2574,7 @@ fn stencil_state_for_mask_2d(mask: SpriteMaskInteraction) -> (u8, u8, StencilSta
     }
 }
 
-/// Standalone GPU forward 2.5D `Lit2dPass` (`ADR-0007` §§2–7 & `origin/main` `LitPass` parity).
+/// Standalone GPU forward 2.5D `Lit2dPass` (`ADR-0007` §§2–7 & `engine_render::lighting::lit_pass::LitPass` parity).
 #[derive(Debug)]
 pub struct Lit2dPass {
     view_ubo: BufferHandle,
@@ -3931,7 +3931,7 @@ impl Lit2dPass {
         }
 
         // Expand optional 2.5D `(X, Y, H)` oblique meshes and append per-mesh `[lamp_start, lamp_count, wrap, 0]`
-        // material rows (`origin/main:lit_pass.rs:601-609` parity):
+        // material rows (`engine_render::lighting::lit_pass` parity):
         self.mesh_verts.clear();
         self.mesh_batches.clear();
         self.mesh_infos.clear();

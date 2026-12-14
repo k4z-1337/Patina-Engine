@@ -2189,6 +2189,7 @@ fn repro_s28_bug6_skinning_pack_weights_overflow_ik_1e20_signed_zero_digest_and_
             ],
             scale_times: vec![f32::NAN, 1.0],
             scales: vec![[1.0; 3], [2.0; 3]],
+            ..JointChannel3d::default()
         }],
     };
     let sp = bad_clip.sample_pose(&skel, 0.5, true);
@@ -2271,6 +2272,7 @@ fn repro_s28_bug7_gltf_glb_roundtrips_translation_scale_channels_sanitizes_nan_a
             ],
             scale_times: vec![0.0, 1.0],
             scales: vec![[1.0, 1.0, 1.0], [1.5, 2.0, 0.75]],
+            ..JointChannel3d::default()
         }],
     };
     let nan_mat = Material3d {
@@ -7862,4 +7864,571 @@ fn repro_s47_bug10_skinned_root_motion_culling_perspective_near_plane_project_an
     );
 
     r.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
+fn repro_hardening1_rgba16f_external_target_outputs_linear_hdr() {
+    use engine_gpu::{
+        ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_3d::{
+        DrawItem3d, ExternalTarget3d, Material3d, Renderer3d, Renderer3dConfig, Scene3d,
+        ShadingStyle3d, TargetLoadOp3d, TonemapMode, generate_box,
+    };
+
+    fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits >> 15) << 31;
+        let exp = u32::from((bits >> 10) & 0x1f);
+        let mant = u32::from(bits & 0x03ff);
+        let f32_bits = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = 127_u32 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x03ff;
+                sign | (e << 23) | (m << 13)
+            }
+        } else if exp == 0x1f {
+            sign | (0xff << 23) | (mant << 13)
+        } else {
+            sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+        };
+        f32::from_bits(f32_bits)
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            enable_cel_outlines: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let wall_mesh = r
+        .upload_mesh(&mut gpu, "hardening1_wall", &generate_box([4.0, 4.0, 0.2]))
+        .unwrap();
+
+    let make_unlit_scene = |rgb: [f32; 3], z_pos: f64| -> Scene3d {
+        let mut mat = Material3d::pbr(rgb, 0.0, 1.0);
+        mat.style = ShadingStyle3d::Unlit;
+        let mut s = Scene3d {
+            sky_zenith: [0.0, 0.0, 0.0],
+            sky_horizon: [0.0, 0.0, 0.0],
+            ground_ambient: [0.0, 0.0, 0.0],
+            tonemap_mode: TonemapMode::None,
+            exposure: 1.0,
+            items: vec![DrawItem3d {
+                mesh: wall_mesh,
+                position_world: [0.0, 0.0, z_pos],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        };
+        s.sun.intensity = 0.0;
+        s.camera.position_world = [0.0, 0.0, z_pos + 3.0];
+        s.camera.target_world = [0.0, 0.0, z_pos];
+        s
+    };
+
+    // 1.Linear-light `TextureFormat::Rgba16Float` external target must receive linear `0.5`
+    //   (not double-gamma sRGB `~0.735`) when rendering unlit `[0.5, 0.5, 0.5]` with `TonemapMode::None`.
+    if gpu.capabilities().has_hdr_render_targets {
+        let hdr_ext = gpu
+            .create_texture(&TextureDesc {
+                label: "hardening1_rgba16f_ext".to_owned(),
+                width: 32,
+                height: 32,
+                format: TextureFormat::Rgba16Float,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let scene_half = make_unlit_scene([0.5, 0.5, 0.5], 0.0);
+        let mut enc_hdr = gpu.create_encoder("hardening1_rgba16f_enc");
+        r.encode_to_target(
+            &mut gpu,
+            &mut enc_hdr,
+            &scene_half,
+            ExternalTarget3d {
+                texture: hdr_ext,
+                format: TextureFormat::Rgba16Float,
+                target_size_px: [32, 32],
+                viewport_rect_px: [0, 0, 32, 32],
+                load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+            },
+        )
+        .unwrap();
+        gpu.try_submit(enc_hdr).unwrap();
+        let raw = gpu.readback_texture_bytes(hdr_ext).unwrap();
+        let c_off = (16 * 32 + 16) * 8;
+        let r_f32 = f16_bits_to_f32(u16::from_le_bytes([raw[c_off], raw[c_off + 1]]));
+        let g_f32 = f16_bits_to_f32(u16::from_le_bytes([raw[c_off + 2], raw[c_off + 3]]));
+        let b_f32 = f16_bits_to_f32(u16::from_le_bytes([raw[c_off + 4], raw[c_off + 5]]));
+        assert!(
+            (r_f32 - 0.5).abs() < 0.02 && (g_f32 - 0.5).abs() < 0.02 && (b_f32 - 0.5).abs() < 0.02,
+            "Rgba16Float external target received gamma-encoded ({r_f32:.4}, {g_f32:.4}, {b_f32:.4}) instead of linear 0.5000!"
+        );
+        gpu.destroy_texture(hdr_ext).unwrap();
+    }
+
+    r.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
+fn repro_hardening1_multi_viewport_encode_to_target_preserves_inflight_ubos_and_resizes_safely() {
+    use engine_gpu::{
+        ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_3d::{
+        DrawItem3d, ExternalTarget3d, Material3d, Renderer3d, Renderer3dConfig, Scene3d,
+        ShadingStyle3d, TargetLoadOp3d, TonemapMode, generate_box,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            enable_cel_outlines: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let wall_mesh = r
+        .upload_mesh(
+            &mut gpu,
+            "hardening1_mv_wall",
+            &generate_box([4.0, 4.0, 0.2]),
+        )
+        .unwrap();
+
+    let make_unlit_scene = |rgb: [f32; 3], z_pos: f64| -> Scene3d {
+        let mut mat = Material3d::pbr(rgb, 0.0, 1.0);
+        mat.style = ShadingStyle3d::Unlit;
+        let mut s = Scene3d {
+            sky_zenith: [0.0, 0.0, 0.0],
+            sky_horizon: [0.0, 0.0, 0.0],
+            ground_ambient: [0.0, 0.0, 0.0],
+            tonemap_mode: TonemapMode::None,
+            exposure: 1.0,
+            items: vec![DrawItem3d {
+                mesh: wall_mesh,
+                position_world: [0.0, 0.0, z_pos],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        };
+        s.sun.intensity = 0.0;
+        s.camera.position_world = [0.0, 0.0, z_pos + 3.0];
+        s.camera.target_world = [0.0, 0.0, z_pos];
+        s
+    };
+
+    // Multi-viewport `encode_to_target` on ONE `FrameEncoder` before `try_submit`:
+    // Left `[0, 0, 64, 64]` (Red), Middle `[64, 0, 64, 64]` (Blue, same size), and
+    // Right PIP `[128, 16, 32, 32]` (Green, distinct size triggering mid-encoder `resize`!).
+    let composite_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "hardening1_split_target".to_owned(),
+            width: 160,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let scene_red = make_unlit_scene([1.0, 0.0, 0.0], 0.0);
+    let scene_blue = make_unlit_scene([0.0, 0.0, 1.0], 50.0);
+    let scene_green = make_unlit_scene([0.0, 1.0, 0.0], -50.0);
+
+    let mut enc = gpu.create_encoder("hardening1_multi_viewport_enc");
+    r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene_red,
+        ExternalTarget3d {
+            texture: composite_tex,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [160, 64],
+            viewport_rect_px: [0, 0, 64, 64],
+            load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+        },
+    )
+    .unwrap();
+    r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene_blue,
+        ExternalTarget3d {
+            texture: composite_tex,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [160, 64],
+            viewport_rect_px: [64, 0, 64, 64],
+            load_op: TargetLoadOp3d::Load,
+        },
+    )
+    .unwrap();
+    r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene_green,
+        ExternalTarget3d {
+            texture: composite_tex,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [160, 64],
+            viewport_rect_px: [128, 16, 32, 32],
+            load_op: TargetLoadOp3d::Load,
+        },
+    )
+    .unwrap();
+    gpu.try_submit(enc)
+        .expect("multi-viewport encode_to_target on one FrameEncoder must submit cleanly");
+
+    let px = gpu.readback_rgba8(composite_tex).unwrap();
+    let sample = |x: usize, y: usize| -> [u8; 4] {
+        let o = (y * 160 + x) * 4;
+        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+    };
+    let left_rgb = sample(32, 32);
+    let mid_rgb = sample(96, 32);
+    let pip_rgb = sample(144, 32);
+    assert!(
+        left_rgb[0] > 230 && left_rgb[1] < 15 && left_rgb[2] < 15,
+        "Viewport 1 (left [0..64]) UBO/offscreen state was clobbered by later viewports: got {left_rgb:?}"
+    );
+    assert!(
+        mid_rgb[2] > 230 && mid_rgb[0] < 15 && mid_rgb[1] < 15,
+        "Viewport 2 (middle [64..128]) expected pure blue, got {mid_rgb:?}"
+    );
+    assert!(
+        pip_rgb[1] > 230 && pip_rgb[0] < 15 && pip_rgb[2] < 15,
+        "Viewport 3 (PIP [128..160, 16..48]) expected pure green, got {pip_rgb:?}"
+    );
+
+    // Subsequent frame reclaims deferred-retired mid-encoder resize targets, and destroy leaves 0 leaks.
+    let pre_reclaim = gpu.resource_stats();
+    r.render_frame(&mut gpu, &scene_red, None).unwrap();
+    let post_reclaim = gpu.resource_stats();
+    assert!(
+        post_reclaim.textures < pre_reclaim.textures
+            && post_reclaim.bind_groups < pre_reclaim.bind_groups,
+        "deferred mid-encoder resize targets must be reclaimed on next frame: pre={pre_reclaim:?} post={post_reclaim:?}"
+    );
+
+    gpu.destroy_texture(composite_tex).unwrap();
+    r.destroy(&mut gpu).unwrap();
+    let final_stats = gpu.resource_stats();
+    assert_eq!(
+        (
+            final_stats.buffers,
+            final_stats.textures,
+            final_stats.bind_groups
+        ),
+        (0, 0, 0),
+        "Renderer3d::destroy must leave 0 leaked buffers/textures/bind_groups: {final_stats:?}"
+    );
+}
+
+#[test]
+fn repro_hardening2_glb_quantized_byte_and_short_rotations_decode_per_gltf_spec() {
+    use engine_gpu_3d::parse_glb;
+
+    // Build a valid 2-joint `.glb` whose animation rotation channels use glTF 2.0 core quantized
+    // signed normalized `BYTE` (`5120`, with custom `byteStride: 8`) and `SHORT` (`5122`, including
+    // `i16::MIN = -32768` clamped to `-1.0` per glTF 2.0 §3.11.2 / §3.6.2.2).
+    let mut bin = Vec::new();
+    // bv 0: 3 VEC3 positions (36 bytes, offset 0)
+    for p in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // bv 1: 3 SCALAR timestamps [0.0, 0.5, 1.0] (12 bytes, offset 36)
+    for t in [0.0_f32, 0.5, 1.0] {
+        bin.extend_from_slice(&t.to_le_bytes());
+    }
+    // bv 2: 3 VEC4 BYTE normalized rotations with byteStride = 8 (24 bytes, offset 48)
+    //   k0: [0, 0, 0, 127] -> identity [0, 0, 0, 1]
+    //   k1: [0, -90, 0, 90] -> -90 deg Y [0, -0.70710677, 0, 0.70710677]
+    //   k2: [-128, 0, 0, 0] -> i8::MIN clamped to -1.0 -> [-1, 0, 0, 0]
+    for q in [[0_i8, 0, 0, 127], [0, -90, 0, 90], [-128, 0, 0, 0]] {
+        for c in q {
+            bin.push(c.to_le_bytes()[0]);
+        }
+        bin.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]); // stride padding
+    }
+    // bv 3: 3 VEC4 SHORT normalized rotations (24 bytes, offset 72)
+    //   k0: [0, 0, 0, 32767] -> identity [0, 0, 0, 1]
+    //   k1: [0, 23170, 0, 23170] -> +90 deg Y [0, 0.70710677, 0, 0.70710677]
+    //   k2: [0, 0, -32768, 0] -> i16::MIN clamped to -1.0 -> [0, 0, -1, 0]
+    for q in [
+        [0_i16, 0, 0, 32_767],
+        [0, 23_170, 0, 23_170],
+        [0, 0, i16::MIN, 0],
+    ] {
+        for c in q {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    assert_eq!(bin.len(), 96);
+
+    let json = r#"{
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 96}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 24, "byteStride": 8},
+            {"buffer": 0, "byteOffset": 72, "byteLength": 24}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "SCALAR"},
+            {"bufferView": 2, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5122, "normalized": true, "count": 3, "type": "VEC4"}
+        ],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "skins": [{"joints": [0, 1]}],
+        "nodes": [
+            {"name": "joint0", "children": [1]},
+            {"name": "joint1"},
+            {"name": "mesh_node", "mesh": 0, "skin": 0}
+        ],
+        "scenes": [{"nodes": [0, 2]}],
+        "scene": 0,
+        "animations": [{
+            "name": "quant_rot",
+            "samplers": [
+                {"input": 1, "output": 2, "interpolation": "LINEAR"},
+                {"input": 1, "output": 3, "interpolation": "LINEAR"}
+            ],
+            "channels": [
+                {"sampler": 0, "target": {"node": 0, "path": "rotation"}},
+                {"sampler": 1, "target": {"node": 1, "path": "rotation"}}
+            ]
+        }]
+    }"#;
+
+    let glb = pack_raw_glb(json, &bin);
+    let asset = parse_glb(&glb).expect(
+        "parse_glb must decode glTF 2.0 normalized BYTE (5120) and SHORT (5122) rotation accessors",
+    );
+    let skel = asset.skeleton.as_ref().expect("skeleton missing");
+    assert_eq!(asset.animations.len(), 1);
+    let clip = &asset.animations[0];
+
+    let pose0 = clip.sample_pose(skel, 0.0, false);
+    assert!((pose0[0].rotation[3] - 1.0).abs() < 1e-4);
+    assert!((pose0[1].rotation[3] - 1.0).abs() < 1e-4);
+
+    let s2 = core::f32::consts::FRAC_1_SQRT_2;
+    let pose_half = clip.sample_pose(skel, 0.5, false);
+    assert!(
+        (pose_half[0].rotation[1] + s2).abs() < 1e-2
+            && (pose_half[0].rotation[3] - s2).abs() < 1e-2,
+        "BYTE (5120) rotation at t=0.5 should be ~[0, -0.7071, 0, 0.7071], got {:?}",
+        pose_half[0].rotation
+    );
+    assert!(
+        (pose_half[1].rotation[1] - s2).abs() < 1e-4
+            && (pose_half[1].rotation[3] - s2).abs() < 1e-4,
+        "SHORT (5122) rotation at t=0.5 should be ~[0, +0.7071, 0, 0.7071], got {:?}",
+        pose_half[1].rotation
+    );
+
+    let pose_end = clip.sample_pose(skel, 1.0, false);
+    assert!(
+        (pose_end[0].rotation[0].abs() - 1.0).abs() < 1e-4,
+        "BYTE i8::MIN (-128) must clamp to -1.0 and normalize cleanly, got {:?}",
+        pose_end[0].rotation
+    );
+    assert!(
+        (pose_end[1].rotation[2].abs() - 1.0).abs() < 1e-4,
+        "SHORT i16::MIN (-32768) must clamp to -1.0 and normalize cleanly, got {:?}",
+        pose_end[1].rotation
+    );
+}
+
+#[test]
+fn repro_hardening2_glb_step_tracks_hold_without_interpolation_and_roundtrip() {
+    use engine_gpu_3d::{Material3d, encode_glb, generate_box, parse_glb};
+
+    // Build a valid `.glb` with `FLOAT` (`5126`) `"STEP"` tracks on `translation`, `rotation`, and `scale`
+    // at timestamps `[0.0, 0.5, 1.0]`. Per glTF 2.0 §3.11 / Appendix C:
+    // - `t in [0.0, 0.5)` holds keyframe 0 (NO LERP/SLERP)
+    // - `t == 0.5` jumps immediately to keyframe 1
+    // - `t in [0.5, 1.0)` holds keyframe 1
+    // - `t >= 1.0` holds keyframe 2
+    let mut bin = Vec::new();
+    // bv 0: 3 VEC3 positions (36 bytes, offset 0)
+    for p in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // bv 1: 3 SCALAR timestamps [0.0, 0.5, 1.0] (12 bytes, offset 36)
+    for t in [0.0_f32, 0.5, 1.0] {
+        bin.extend_from_slice(&t.to_le_bytes());
+    }
+    // bv 2: 3 VEC3 translations [[0,0,0], [4,0,0], [9,0,0]] (36 bytes, offset 48)
+    for tr in [[0.0_f32, 0.0, 0.0], [4.0, 0.0, 0.0], [9.0, 0.0, 0.0]] {
+        for c in tr {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // bv 3: 3 VEC4 rotations [identity, +90 deg Y, 180 deg Y] (48 bytes, offset 84)
+    let s2 = core::f32::consts::FRAC_1_SQRT_2;
+    for rot in [
+        [0.0_f32, 0.0, 0.0, 1.0],
+        [0.0, s2, 0.0, s2],
+        [0.0, 1.0, 0.0, 0.0],
+    ] {
+        for c in rot {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // bv 4: 3 VEC3 scales [[1,1,1], [2,2,2], [3,3,3]] (36 bytes, offset 132)
+    for sc in [[1.0_f32, 1.0, 1.0], [2.0, 2.0, 2.0], [3.0, 3.0, 3.0]] {
+        for c in sc {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    assert_eq!(bin.len(), 168);
+
+    let json = r#"{
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 168}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 84, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 132, "byteLength": 36}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "SCALAR"},
+            {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"},
+            {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3"}
+        ],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "skins": [{"joints": [0]}],
+        "nodes": [
+            {"name": "joint0"},
+            {"name": "mesh_node", "mesh": 0, "skin": 0}
+        ],
+        "scenes": [{"nodes": [0, 1]}],
+        "scene": 0,
+        "animations": [{
+            "name": "step_trs",
+            "samplers": [
+                {"input": 1, "output": 2, "interpolation": "STEP"},
+                {"input": 1, "output": 3, "interpolation": "STEP"},
+                {"input": 1, "output": 4, "interpolation": "STEP"}
+            ],
+            "channels": [
+                {"sampler": 0, "target": {"node": 0, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 0, "path": "rotation"}},
+                {"sampler": 2, "target": {"node": 0, "path": "scale"}}
+            ]
+        }]
+    }"#;
+
+    let glb = pack_raw_glb(json, &bin);
+    let asset = parse_glb(&glb).expect("parse_glb failed on STEP animation");
+    let skel = asset.skeleton.as_ref().expect("skeleton missing");
+    let clip = &asset.animations[0];
+
+    let check_step_clip = |c: &engine_gpu_3d::AnimationClip3d, label: &str| {
+        // Mid-interval t = 0.25 must HOLD keyframe 0 (never LERP to 2.0 / 1.5 or SLERP to 45 deg).
+        let p_quarter = c.sample_pose(skel, 0.25, false);
+        assert_eq!(
+            p_quarter[0].translation,
+            [0.0, 0.0, 0.0],
+            "{label}: STEP translation at t=0.25 interpolated instead of holding keyframe 0"
+        );
+        assert!(
+            (p_quarter[0].rotation[3] - 1.0).abs() < 1e-5,
+            "{label}: STEP rotation at t=0.25 SLERPed instead of holding keyframe 0: {:?}",
+            p_quarter[0].rotation
+        );
+        assert_eq!(
+            p_quarter[0].scale,
+            [1.0, 1.0, 1.0],
+            "{label}: STEP scale at t=0.25 interpolated instead of holding keyframe 0"
+        );
+
+        // Exact boundary t = 0.5 must JUMP immediately to keyframe 1!
+        let p_half = c.sample_pose(skel, 0.5, false);
+        assert_eq!(
+            p_half[0].translation,
+            [4.0, 0.0, 0.0],
+            "{label}: STEP translation at exact boundary t=0.5 failed to jump to keyframe 1"
+        );
+        assert!(
+            (p_half[0].rotation[1] - s2).abs() < 1e-5 && (p_half[0].rotation[3] - s2).abs() < 1e-5,
+            "{label}: STEP rotation at exact boundary t=0.5 failed to jump to keyframe 1: {:?}",
+            p_half[0].rotation
+        );
+        assert_eq!(p_half[0].scale, [2.0, 2.0, 2.0]);
+
+        // Mid-interval t = 0.75 must HOLD keyframe 1.
+        let p_three_quarter = c.sample_pose(skel, 0.75, false);
+        assert_eq!(p_three_quarter[0].translation, [4.0, 0.0, 0.0]);
+        assert!((p_three_quarter[0].rotation[1] - s2).abs() < 1e-5);
+        assert_eq!(p_three_quarter[0].scale, [2.0, 2.0, 2.0]);
+
+        // End t = 1.0 must reach keyframe 2.
+        let p_end = c.sample_pose(skel, 1.0, false);
+        assert_eq!(p_end[0].translation, [9.0, 0.0, 0.0]);
+        assert!((p_end[0].rotation[1].abs() - 1.0).abs() < 1e-5);
+        assert_eq!(p_end[0].scale, [3.0, 3.0, 3.0]);
+    };
+
+    check_step_clip(clip, "parsed_glb");
+
+    // Round-trip through `encode_glb` -> `parse_glb` must preserve `"STEP"` interpolation!
+    let reencoded = encode_glb(
+        "step_roundtrip",
+        &generate_box([1.0, 1.0, 1.0]),
+        &Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.5),
+        Some(skel),
+        Some(clip),
+    );
+    let reparsed = parse_glb(&reencoded).expect("parse_glb failed on re-encoded STEP glb");
+    check_step_clip(&reparsed.animations[0], "roundtrip_glb");
 }

@@ -608,7 +608,7 @@ struct BloomChainGpu2d {
 }
 
 /// Prepared level-0 glow output returned by [`WorldBloom2dPass::encode_glow`] for fused
-/// native-resolution [`crate::PostResolve2dPass`] consumption (`origin/main:LookPasses` parity).
+/// native-resolution [`crate::PostResolve2dPass`] consumption (`engine_render::look_passes::LookPasses` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BloomGlowPrepared2d {
     /// Level-0 bloom pyramid texture containing the reconstructed multi-level Kawase glow.
@@ -1262,7 +1262,7 @@ impl WorldBloom2dPass {
     /// Builds the world-anchored Dual-Filter Kawase bloom pyramid from `scene_tex` (`Rgba8Unorm`)
     /// into internal `L0` without resolving over `scene_tex`, returning
     /// `Some(`[`BloomGlowPrepared2d`]`)` for fused native-resolution
-    /// [`crate::PostResolve2dPass`] consumption (`origin/main:LookPasses` parity).
+    /// [`crate::PostResolve2dPass`] consumption (`engine_render::look_passes::LookPasses` parity).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_glow(
         &mut self,

@@ -1,6 +1,6 @@
 //! GPU 2.5D `ProxyMask2dPass` (`R8Unorm`, `BlendComponent::MAX`) and `OcclusionMap2dPass`
 //! (`Rgba8Unorm` `1/16`-px height + `16`-bit caster group ID, `Depth16Unorm` strict
-//! `CompareOp::Greater` tie-breaking) achieving `ADR-0007` §4 & `origin/main`
+//! `CompareOp::Greater` tie-breaking) achieving `ADR-0007` §4 &
 //! `engine_render::lighting::{gpu_proxy, occlusion_pass}` parity across WebGPU, WebGL2,
 //! Vulkan, and OpenGL (`#![forbid(unsafe_code)]`, pointer-width clean, `+100 km` invariant).
 
@@ -521,7 +521,7 @@ pub struct ProxyCasterInput2d {
     pub pivot_px: [f32; 2],
     /// Horizontal mirror flag (negates proxy X scale while keeping authored `pivot_px` in `art.xy`).
     pub flip_x: bool,
-    /// Vertical mirror flag (`true` skips 2.5D proxy casting, matching `origin/main`).
+    /// Vertical mirror flag (`true` skips 2.5D proxy casting, matching `engine_render::lighting::occlusion_pass`).
     pub flip_y: bool,
     /// Sprite tint alpha (`<= 0.0` skips casting and contact ellipses).
     pub tint_alpha: f32,
@@ -2775,7 +2775,7 @@ impl OcclusionMap2dPass {
                 },
                 |rp| {
                     // Draw oblique 2.5D mesh shadow casters FIRST (`0xffff` group ID), so equal-height
-                    // ties under strict `CompareOp::Greater` retain `0xffff` (`origin/main` parity):
+                    // ties under strict `CompareOp::Greater` retain `0xffff` (`engine_render::lighting::occlusion_pass` parity):
                     if !prepared_meshes.is_empty() {
                         rp.set_pipeline(mesh_caster_pipe)?;
                         rp.set_bind_group(0, mesh_cam_bg)?;

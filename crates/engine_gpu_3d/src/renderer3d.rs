@@ -404,7 +404,7 @@ pub enum TonemapMode {
     PbrNeutral,
     /// Soft stylized shoulder curve preserving cel saturation.
     StylizedCel,
-    /// Clamped `[0, 1]` linear-to-sRGB bypass without highlight compression (`origin/main` `Tonemap3d::None` parity).
+    /// Clamped `[0, 1]` linear-to-sRGB bypass without highlight compression (`engine_render::mesh3d::Tonemap3d::None` parity).
     None,
 }
 
@@ -5023,8 +5023,226 @@ pub struct Renderer3d {
     debris3d: Option<Debris3dResources>,
     shared_depth_ldr: Vec<SharedDepthLdrPipelineSet3d>,
     shared_depth_cached: Option<SharedDepthCachedFrame3d>,
+    multi_encode: MultiEncodeState3d,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
+}
+
+#[derive(Default)]
+struct MultiEncodeState3d {
+    active_encoder_id: u64,
+    active_token: Option<engine_gpu::EncoderLifecycleToken>,
+    encodes_on_active: u32,
+    staging_ring: Option<DynamicBufferRing>,
+    retired_rings: Vec<(Option<engine_gpu::EncoderLifecycleToken>, DynamicBufferRing)>,
+    retired_textures: Vec<(Option<engine_gpu::EncoderLifecycleToken>, TextureHandle)>,
+    retired_bgs: Vec<(Option<engine_gpu::EncoderLifecycleToken>, BindGroupHandle)>,
+}
+
+impl MultiEncodeState3d {
+    fn reclaim_finished(&mut self, gpu: &mut GpuDevice) {
+        let mut keep_bgs = Vec::new();
+        for (tok, bg) in self.retired_bgs.drain(..) {
+            if tok
+                .as_ref()
+                .is_none_or(engine_gpu::EncoderLifecycleToken::is_finished)
+            {
+                let _ = gpu.destroy_bind_group(bg);
+            } else {
+                keep_bgs.push((tok, bg));
+            }
+        }
+        self.retired_bgs = keep_bgs;
+
+        let mut keep_tex = Vec::new();
+        for (tok, tex) in self.retired_textures.drain(..) {
+            if tok
+                .as_ref()
+                .is_none_or(engine_gpu::EncoderLifecycleToken::is_finished)
+            {
+                let _ = gpu.destroy_texture(tex);
+            } else {
+                keep_tex.push((tok, tex));
+            }
+        }
+        self.retired_textures = keep_tex;
+
+        let mut keep_rings = Vec::new();
+        for (tok, ring) in self.retired_rings.drain(..) {
+            if tok
+                .as_ref()
+                .is_none_or(engine_gpu::EncoderLifecycleToken::is_finished)
+            {
+                let _ = ring.destroy(gpu);
+            } else {
+                keep_rings.push((tok, ring));
+            }
+        }
+        self.retired_rings = keep_rings;
+    }
+
+    fn in_flight_token(&self) -> Option<engine_gpu::EncoderLifecycleToken> {
+        self.active_token
+            .as_ref()
+            .filter(|t| !t.is_finished())
+            .cloned()
+    }
+
+    fn is_same_open_encoder(&self, enc: &FrameEncoder) -> bool {
+        self.active_encoder_id == enc.encoder_id()
+            && self.active_token.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    fn begin_encode(&mut self, gpu: &mut GpuDevice, enc: &FrameEncoder) -> bool {
+        self.reclaim_finished(gpu);
+        if self.is_same_open_encoder(enc) {
+            self.encodes_on_active = self.encodes_on_active.saturating_add(1);
+            true
+        } else {
+            self.active_encoder_id = enc.encoder_id();
+            self.active_token = Some(enc.lifecycle_token());
+            self.encodes_on_active = 1;
+            if let Some(ring) = &mut self.staging_ring {
+                ring.begin_frame();
+            }
+            false
+        }
+    }
+
+    fn retire_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        defer_token: Option<&engine_gpu::EncoderLifecycleToken>,
+        bg: BindGroupHandle,
+    ) {
+        if let Some(tok) = defer_token {
+            self.retired_bgs.push((Some(tok.clone()), bg));
+        } else {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+    }
+
+    fn retire_tex(
+        &mut self,
+        gpu: &mut GpuDevice,
+        defer_token: Option<&engine_gpu::EncoderLifecycleToken>,
+        tex: TextureHandle,
+    ) {
+        if let Some(tok) = defer_token {
+            self.retired_textures.push((Some(tok.clone()), tex));
+        } else {
+            let _ = gpu.destroy_texture(tex);
+        }
+    }
+
+    fn write_or_stage(
+        &mut self,
+        gpu: &mut GpuDevice,
+        enc: Option<&mut FrameEncoder>,
+        stage_on_timeline: bool,
+        dst_buf: BufferHandle,
+        bytes: &[u8],
+    ) -> Result<(), GpuError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let Some(enc) = enc.filter(|_| stage_on_timeline) else {
+            return gpu.write_buffer(dst_buf, 0, bytes);
+        };
+        let needed = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let needs_grow = match &self.staging_ring {
+            Some(r) => {
+                r.used_in_frame().saturating_add(needed).saturating_add(16) > r.bytes_per_frame()
+            }
+            None => true,
+        };
+        if needs_grow {
+            let next_bpf = needed
+                .saturating_add(16)
+                .next_power_of_two()
+                .max(128 * 1024);
+            let new_ring = DynamicBufferRing::new(
+                gpu,
+                &BufferRingDesc {
+                    label: "renderer3d_multi_encode_staging_ring".to_owned(),
+                    bytes_per_frame: next_bpf,
+                    frames_in_flight: 3,
+                    usage: BufferUsage::COPY_SRC,
+                },
+            )?;
+            if let Some(old_ring) = self.staging_ring.replace(new_ring) {
+                self.retired_rings.push((self.in_flight_token(), old_ring));
+            }
+        }
+        let ring = self
+            .staging_ring
+            .as_mut()
+            .expect("multi-encode staging ring initialized");
+        let slice = ring.write_bytes(gpu, bytes)?;
+        enc.copy_buffer_to_buffer(
+            gpu,
+            slice.buffer,
+            slice.offset,
+            dst_buf,
+            0,
+            slice.size_bytes,
+        )
+    }
+
+    fn write_vertex_ring_growing(
+        &mut self,
+        gpu: &mut GpuDevice,
+        ring: &mut DynamicBufferRing,
+        label: &str,
+        bytes: &[u8],
+    ) -> Result<engine_gpu::RingSlice, GpuError> {
+        let needed = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if ring
+            .used_in_frame()
+            .saturating_add(needed)
+            .saturating_add(16)
+            > ring.bytes_per_frame()
+        {
+            let next_bpf = ring
+                .used_in_frame()
+                .saturating_add(needed)
+                .saturating_add(16)
+                .next_power_of_two()
+                .max(64 * 1024);
+            let new_ring = DynamicBufferRing::new(
+                gpu,
+                &BufferRingDesc {
+                    label: label.to_owned(),
+                    bytes_per_frame: next_bpf,
+                    frames_in_flight: 3,
+                    usage: BufferUsage::VERTEX,
+                },
+            )?;
+            let old_ring = std::mem::replace(ring, new_ring);
+            self.retired_rings.push((self.in_flight_token(), old_ring));
+        }
+        ring.write_bytes(gpu, bytes)
+    }
+
+    fn destroy_all(&mut self, gpu: &mut GpuDevice) {
+        if let Some(ring) = self.staging_ring.take() {
+            let _ = ring.destroy(gpu);
+        }
+        for (_, bg) in self.retired_bgs.drain(..) {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+        for (_, tex) in self.retired_textures.drain(..) {
+            let _ = gpu.destroy_texture(tex);
+        }
+        for (_, ring) in self.retired_rings.drain(..) {
+            let _ = ring.destroy(gpu);
+        }
+    }
+}
+
+#[inline]
+const fn target_expects_linear_output_3d(format: TextureFormat) -> bool {
+    format.is_srgb() || matches!(format, TextureFormat::Rgba16Float)
 }
 
 impl Renderer3d {
@@ -7847,7 +8065,7 @@ impl Renderer3d {
             sample_count: 1,
         })?;
         let tonemap_present_pipeline = if let Some(surface_fmt) = config.present_format {
-            let frag_entry = if surface_fmt.is_srgb() {
+            let frag_entry = if target_expects_linear_output_3d(surface_fmt) {
                 "fs_tonemap_srgb_target"
             } else {
                 "fs_tonemap"
@@ -8289,6 +8507,7 @@ impl Renderer3d {
             debris3d: None,
             shared_depth_ldr: Vec::new(),
             shared_depth_cached: None,
+            multi_encode: MultiEncodeState3d::default(),
             probe_capture,
             meshes: Vec::new(),
         })
@@ -8857,6 +9076,20 @@ impl Renderer3d {
     /// Resizes viewport-dependent render targets (HDR, MSAA, scene depth, bloom, and LDR)
     /// without reloading meshes, material textures, or pipelines, destroying old target handles cleanly.
     pub fn resize(&mut self, gpu: &mut GpuDevice, width: u32, height: u32) -> Result<(), GpuError> {
+        self.multi_encode.reclaim_finished(gpu);
+        let defer = self.multi_encode.in_flight_token();
+        self.resize_internal(gpu, width, height, defer.as_ref(), None, false)
+    }
+
+    fn resize_internal(
+        &mut self,
+        gpu: &mut GpuDevice,
+        width: u32,
+        height: u32,
+        defer_retire: Option<&engine_gpu::EncoderLifecycleToken>,
+        mut stage_enc: Option<&mut FrameEncoder>,
+        stage_on_timeline: bool,
+    ) -> Result<(), GpuError> {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDescriptor {
                 field: if width == 0 {
@@ -9787,9 +10020,13 @@ impl Renderer3d {
             if let (Some(bloom), Some((bw, bh, _, _, _, _, _))) = (&self.bloom, &staged_bloom) {
                 let bw_f = f32::from(u16::try_from(*bw).unwrap_or(160));
                 let bh_f = f32::from(u16::try_from(*bh).unwrap_or(90));
-                gpu.write_buffer(
-                    bloom.blur_h_uniform_buf,
-                    0,
+                let blur_h_buf = bloom.blur_h_uniform_buf;
+                let blur_v_buf = bloom.blur_v_uniform_buf;
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    stage_enc.as_deref_mut(),
+                    stage_on_timeline,
+                    blur_h_buf,
                     bytemuck::bytes_of(&BloomUniform3d {
                         param0: 1.0,
                         param1: 0.0,
@@ -9797,9 +10034,11 @@ impl Renderer3d {
                         param3: 1.0 / bh_f,
                     }),
                 )?;
-                gpu.write_buffer(
-                    bloom.blur_v_uniform_buf,
-                    0,
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    stage_enc.as_deref_mut(),
+                    stage_on_timeline,
+                    blur_v_buf,
                     bytemuck::bytes_of(&BloomUniform3d {
                         param0: 0.0,
                         param1: 1.0,
@@ -9812,16 +10051,22 @@ impl Renderer3d {
             {
                 let sw_f = f32::from(u16::try_from(*sw).unwrap_or(160));
                 let sh_f = f32::from(u16::try_from(*sh).unwrap_or(90));
-                gpu.write_buffer(
-                    ssao.blur_h_uniform_buf,
-                    0,
+                let blur_h_buf = ssao.blur_h_uniform_buf;
+                let blur_v_buf = ssao.blur_v_uniform_buf;
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    stage_enc.as_deref_mut(),
+                    stage_on_timeline,
+                    blur_h_buf,
                     bytemuck::bytes_of(&SsaoBlurUniform3d {
                         dir_thresh: [1.0 / sw_f, 0.0, 0.006, 0.0],
                     }),
                 )?;
-                gpu.write_buffer(
-                    ssao.blur_v_uniform_buf,
-                    0,
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    stage_enc.as_deref_mut(),
+                    stage_on_timeline,
+                    blur_v_buf,
                     bytemuck::bytes_of(&SsaoBlurUniform3d {
                         dir_thresh: [0.0, 1.0 / sh_f, 0.006, 0.0],
                     }),
@@ -9887,11 +10132,14 @@ impl Renderer3d {
             let old_pong = std::mem::replace(&mut bloom.pong_tex, new_pong);
             bloom.width = bw;
             bloom.height = bh;
-            let _ = gpu.destroy_bind_group(old_blur_v_bg);
-            let _ = gpu.destroy_bind_group(old_blur_h_bg);
-            let _ = gpu.destroy_bind_group(old_extract_bg);
-            let _ = gpu.destroy_texture(old_pong);
-            let _ = gpu.destroy_texture(old_ping);
+            self.multi_encode
+                .retire_bg(gpu, defer_retire, old_blur_v_bg);
+            self.multi_encode
+                .retire_bg(gpu, defer_retire, old_blur_h_bg);
+            self.multi_encode
+                .retire_bg(gpu, defer_retire, old_extract_bg);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_pong);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_ping);
         }
         if let (
             Some(ssao),
@@ -9921,14 +10169,18 @@ impl Renderer3d {
             let old_pong = std::mem::replace(&mut ssao.pong_tex, new_pong);
             ssao.width = sw;
             ssao.height = sh;
-            let _ = gpu.destroy_bind_group(old_forward_bg);
-            let _ = gpu.destroy_bind_group(old_blur_v_bg);
-            let _ = gpu.destroy_bind_group(old_blur_h_bg);
-            let _ = gpu.destroy_bind_group(old_occ_bg);
-            let _ = gpu.destroy_texture(old_pong);
-            let _ = gpu.destroy_texture(old_ping);
-            let _ = gpu.destroy_texture(old_prepass_depth);
-            let _ = gpu.destroy_texture(old_prepass);
+            self.multi_encode
+                .retire_bg(gpu, defer_retire, old_forward_bg);
+            self.multi_encode
+                .retire_bg(gpu, defer_retire, old_blur_v_bg);
+            self.multi_encode
+                .retire_bg(gpu, defer_retire, old_blur_h_bg);
+            self.multi_encode.retire_bg(gpu, defer_retire, old_occ_bg);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_pong);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_ping);
+            self.multi_encode
+                .retire_tex(gpu, defer_retire, old_prepass_depth);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_prepass);
         }
         if let (
             Some(ssr),
@@ -9942,11 +10194,11 @@ impl Renderer3d {
             let old_color = std::mem::replace(&mut ssr.color_tex, new_color);
             ssr.width = sw;
             ssr.height = sh;
-            let _ = gpu.destroy_bind_group(old_trace_bg);
-            let _ = gpu.destroy_texture(old_color);
-            let _ = gpu.destroy_texture(old_depth);
-            let _ = gpu.destroy_texture(old_mat);
-            let _ = gpu.destroy_texture(old_nd);
+            self.multi_encode.retire_bg(gpu, defer_retire, old_trace_bg);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_color);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_depth);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_mat);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_nd);
         }
         if let (Some(decals), Some((new_decal_prepass, new_decal_depth, new_decal_pass_bg))) =
             (&mut self.decals, staged_decals)
@@ -9954,9 +10206,9 @@ impl Renderer3d {
             let old_bg = std::mem::replace(&mut decals.pass_bg, new_decal_pass_bg);
             let old_pre = std::mem::replace(&mut decals.prepass_tex, new_decal_prepass);
             let old_dep = std::mem::replace(&mut decals.prepass_depth_tex, new_decal_depth);
-            let _ = gpu.destroy_bind_group(old_bg);
-            let _ = gpu.destroy_texture(old_dep);
-            let _ = gpu.destroy_texture(old_pre);
+            self.multi_encode.retire_bg(gpu, defer_retire, old_bg);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_dep);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_pre);
         }
         if let (Some(w3d), Some((new_water_prepass, new_water_depth, new_bgs))) =
             (&mut self.water3d, staged_water)
@@ -9965,10 +10217,10 @@ impl Renderer3d {
             let old_pre = std::mem::replace(&mut w3d.prepass_tex, new_water_prepass);
             let old_dep = std::mem::replace(&mut w3d.prepass_depth_tex, new_water_depth);
             for bg in old_bgs {
-                let _ = gpu.destroy_bind_group(bg);
+                self.multi_encode.retire_bg(gpu, defer_retire, bg);
             }
-            let _ = gpu.destroy_texture(old_dep);
-            let _ = gpu.destroy_texture(old_pre);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_dep);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_pre);
         }
         if let (
             Some(vol),
@@ -9982,11 +10234,11 @@ impl Renderer3d {
             let old_vol = std::mem::replace(&mut vol.vol_tex, new_vol);
             vol.half_width = new_hw;
             vol.half_height = new_hh;
-            let _ = gpu.destroy_bind_group(old_comp_bg);
-            let _ = gpu.destroy_bind_group(old_ray_bg);
-            let _ = gpu.destroy_texture(old_vol);
-            let _ = gpu.destroy_texture(old_dep);
-            let _ = gpu.destroy_texture(old_pre);
+            self.multi_encode.retire_bg(gpu, defer_retire, old_comp_bg);
+            self.multi_encode.retire_bg(gpu, defer_retire, old_ray_bg);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_vol);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_dep);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_pre);
         }
         if let (Some(dof), Some((new_prepass, new_depth, new_snap, new_bg))) =
             (&mut self.dof, staged_dof)
@@ -9995,16 +10247,16 @@ impl Renderer3d {
             let old_snap = std::mem::replace(&mut dof.hdr_snapshot_tex, new_snap);
             let old_dep = std::mem::replace(&mut dof.prepass_depth_tex, new_depth);
             let old_pre = std::mem::replace(&mut dof.prepass_tex, new_prepass);
-            let _ = gpu.destroy_bind_group(old_bg);
-            let _ = gpu.destroy_texture(old_snap);
-            let _ = gpu.destroy_texture(old_dep);
-            let _ = gpu.destroy_texture(old_pre);
+            self.multi_encode.retire_bg(gpu, defer_retire, old_bg);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_snap);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_dep);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_pre);
         }
         if let (Some(fxaa), Some((new_snap, new_bg))) = (&mut self.fxaa, staged_fxaa) {
             let old_bg = std::mem::replace(&mut fxaa.fxaa_bg, new_bg);
             let old_snap = std::mem::replace(&mut fxaa.ldr_snapshot_tex, new_snap);
-            let _ = gpu.destroy_bind_group(old_bg);
-            let _ = gpu.destroy_texture(old_snap);
+            self.multi_encode.retire_bg(gpu, defer_retire, old_bg);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_snap);
         }
         if let (Some(sel), Some((new_id_tex, new_id_depth, new_snap, new_bg))) =
             (&mut self.selection_id, staged_sel)
@@ -10013,14 +10265,14 @@ impl Renderer3d {
             let old_snap = std::mem::replace(&mut sel.ldr_snapshot_tex, new_snap);
             let old_dep = std::mem::replace(&mut sel.object_id_depth_tex, new_id_depth);
             let old_id = std::mem::replace(&mut sel.object_id_tex, new_id_tex);
-            let _ = gpu.destroy_bind_group(old_bg);
-            let _ = gpu.destroy_texture(old_snap);
-            let _ = gpu.destroy_texture(old_dep);
-            let _ = gpu.destroy_texture(old_id);
+            self.multi_encode.retire_bg(gpu, defer_retire, old_bg);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_snap);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_dep);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_id);
         }
         if let (Some(dp), Some(new_dp_tex)) = (&mut self.depth_pin, staged_depth_pin) {
             let old_dp_tex = std::mem::replace(&mut dp.depth_rgba8_tex, new_dp_tex);
-            let _ = gpu.destroy_texture(old_dp_tex);
+            self.multi_encode.retire_tex(gpu, defer_retire, old_dp_tex);
         }
 
         let old_probe_stitch_bg =
@@ -10033,13 +10285,18 @@ impl Renderer3d {
         self.config.width = new_w;
         self.config.height = new_h;
 
-        let _ = gpu.destroy_bind_group(old_probe_stitch_bg);
-        let _ = gpu.destroy_bind_group(old_tonemap_bg);
-        let _ = gpu.destroy_texture(old_ldr_color);
-        let _ = gpu.destroy_texture(old_scene_depth);
-        let _ = gpu.destroy_texture(old_hdr_color);
+        self.multi_encode
+            .retire_bg(gpu, defer_retire, old_probe_stitch_bg);
+        self.multi_encode
+            .retire_bg(gpu, defer_retire, old_tonemap_bg);
+        self.multi_encode
+            .retire_tex(gpu, defer_retire, old_ldr_color);
+        self.multi_encode
+            .retire_tex(gpu, defer_retire, old_scene_depth);
+        self.multi_encode
+            .retire_tex(gpu, defer_retire, old_hdr_color);
         if let Some(msaa) = old_hdr_msaa {
-            let _ = gpu.destroy_texture(msaa);
+            self.multi_encode.retire_tex(gpu, defer_retire, msaa);
         }
         Ok(())
     }
@@ -12093,7 +12350,7 @@ impl Renderer3d {
                 sample_count: 1,
             })?);
             let fxaa_present_pipeline = if let Some(surface_fmt) = present_format {
-                let frag_entry = if surface_fmt.is_srgb() {
+                let frag_entry = if target_expects_linear_output_3d(surface_fmt) {
                     "fs_fxaa_srgb_target"
                 } else {
                     "fs_fxaa"
@@ -12457,7 +12714,7 @@ impl Renderer3d {
                     sample_count: 1,
                 })?);
             let outline_present_pipeline = if let Some(surface_fmt) = present_fmt {
-                let frag_entry = if surface_fmt.is_srgb() {
+                let frag_entry = if target_expects_linear_output_3d(surface_fmt) {
                     "fs_selection_outline_srgb_target"
                 } else {
                     "fs_selection_outline"
@@ -16491,7 +16748,7 @@ impl Renderer3d {
         {
             return Ok(p);
         }
-        let frag_entry = if format.is_srgb() {
+        let frag_entry = if target_expects_linear_output_3d(format) {
             "fs_tonemap_srgb_target"
         } else {
             "fs_tonemap"
@@ -16535,7 +16792,7 @@ impl Renderer3d {
         if let Some(&(_, p)) = fxaa.fxaa_ext_pipelines.iter().find(|&&(f, _)| f == format) {
             return Ok(p);
         }
-        let frag_entry = if format.is_srgb() {
+        let frag_entry = if target_expects_linear_output_3d(format) {
             "fs_fxaa_srgb_target"
         } else {
             "fs_fxaa"
@@ -16586,7 +16843,7 @@ impl Renderer3d {
         {
             return Ok(p);
         }
-        let frag_entry = if format.is_srgb() {
+        let frag_entry = if target_expects_linear_output_3d(format) {
             "fs_selection_outline_srgb_target"
         } else {
             "fs_selection_outline"
@@ -16625,8 +16882,25 @@ impl Renderer3d {
         )>,
     ) -> Result<Frame3dStats, GpuError> {
         let (vp_w, vp_h) = Self::validate_external_target(gpu, target)?;
-        self.resize(gpu, vp_w, vp_h)?;
-        self.encode_frame_passes_internal(gpu, encoder, scene, None, Some(target), debris)
+        let stage_on_timeline = self.multi_encode.begin_encode(gpu, encoder);
+        let defer = stage_on_timeline.then(|| encoder.lifecycle_token());
+        self.resize_internal(
+            gpu,
+            vp_w,
+            vp_h,
+            defer.as_ref(),
+            Some(encoder),
+            stage_on_timeline,
+        )?;
+        self.encode_frame_passes_internal(
+            gpu,
+            encoder,
+            scene,
+            None,
+            Some(target),
+            debris,
+            stage_on_timeline,
+        )
     }
 
     fn render_frame_internal(
@@ -16642,8 +16916,16 @@ impl Renderer3d {
         )>,
     ) -> Result<(Frame3dStats, Option<FrameTimings>), GpuError> {
         let mut enc = gpu.create_encoder("renderer3d_frame");
-        let stats =
-            self.encode_frame_passes_internal(gpu, &mut enc, scene, surface, None, debris)?;
+        let stage_on_timeline = self.multi_encode.begin_encode(gpu, &enc);
+        let stats = self.encode_frame_passes_internal(
+            gpu,
+            &mut enc,
+            scene,
+            surface,
+            None,
+            debris,
+            stage_on_timeline,
+        )?;
         let ts_sub = enc.resolve_timestamps(gpu);
         gpu.try_submit(enc)?;
 
@@ -16657,6 +16939,7 @@ impl Renderer3d {
         Ok((stats, timings))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_frame_passes_internal(
         &mut self,
         gpu: &mut GpuDevice,
@@ -16670,6 +16953,7 @@ impl Renderer3d {
             &[DebrisChunkInput3d],
             &DebrisBudget3d,
         )>,
+        stage_on_timeline: bool,
     ) -> Result<Frame3dStats, GpuError> {
         self.shared_depth_cached = None;
         #[allow(clippy::cast_possible_truncation)]
@@ -16728,9 +17012,12 @@ impl Renderer3d {
                     let face_u = PointShadowFaceUniform3d {
                         view_proj: vp.to_cols_array_2d(),
                     };
-                    gpu.write_buffer(
-                        self.point_shadow_face_bufs[tile_idx],
-                        0,
+                    let face_buf = self.point_shadow_face_bufs[tile_idx];
+                    self.multi_encode.write_or_stage(
+                        gpu,
+                        Some(enc),
+                        stage_on_timeline,
+                        face_buf,
                         bytemuck::bytes_of(&face_u),
                     )?;
                 }
@@ -16742,9 +17029,11 @@ impl Renderer3d {
             light_cursor += 1;
         }
         let point_shadow_lights_active = u32::try_from(point_shadow_slots_used).unwrap_or(0);
-        gpu.write_buffer(
+        self.multi_encode.write_or_stage(
+            gpu,
+            Some(enc),
+            stage_on_timeline,
             self.point_shadow_table_buf,
-            0,
             bytemuck::bytes_of(&point_shadow_table),
         )?;
         let mut spot_shadow_table = SpotShadowTable3d::default();
@@ -16784,14 +17073,22 @@ impl Renderer3d {
             light_cursor += 1;
         }
         let spot_shadow_lights_active = u32::try_from(spot_shadow_slots_used).unwrap_or(0);
-        gpu.write_buffer(
+        self.multi_encode.write_or_stage(
+            gpu,
+            Some(enc),
+            stage_on_timeline,
             self.spot_shadow_table_buf,
-            0,
             bytemuck::bytes_of(&spot_shadow_table),
         )?;
         let active_light_usize = light_cursor;
         let active_point_lights = u32::try_from(active_light_usize).unwrap_or(0);
-        gpu.write_buffer(self.light_table_buf, 0, bytemuck::bytes_of(&light_table))?;
+        self.multi_encode.write_or_stage(
+            gpu,
+            Some(enc),
+            stage_on_timeline,
+            self.light_table_buf,
+            bytemuck::bytes_of(&light_table),
+        )?;
 
         // 2. Pack camera-relative ObjectTable3d + CullObjectTable3d + DynamicBufferRing instance records
         //    for both regular DrawItem3d items and hardware-instanced InstancedBatch3d batches.
@@ -16846,12 +17143,16 @@ impl Renderer3d {
             visible_count: u32,
         }
 
-        self.instance_ring.begin_frame();
+        if !stage_on_timeline {
+            self.instance_ring.begin_frame();
+        }
         let instance_slice = if !regular_instances.is_empty() {
-            Some(
-                self.instance_ring
-                    .write_bytes(gpu, bytemuck::cast_slice(&regular_instances))?,
-            )
+            Some(self.multi_encode.write_vertex_ring_growing(
+                gpu,
+                &mut self.instance_ring,
+                "renderer3d_instance_idx_ring_grown",
+                bytemuck::cast_slice(&regular_instances),
+            )?)
         } else {
             None
         };
@@ -16960,24 +17261,31 @@ impl Renderer3d {
                     && shd_recs.len() == visible_records.len()
                     && !visible_records.is_empty()
                 {
-                    let shared = self
-                        .instance_ring
-                        .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?;
+                    let shared = self.multi_encode.write_vertex_ring_growing(
+                        gpu,
+                        &mut self.instance_ring,
+                        "renderer3d_instance_idx_ring_grown",
+                        bytemuck::cast_slice(&visible_records),
+                    )?;
                     (Some(shared), Some(shared))
                 } else {
                     let vis = if !visible_records.is_empty() {
-                        Some(
-                            self.instance_ring
-                                .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?,
-                        )
+                        Some(self.multi_encode.write_vertex_ring_growing(
+                            gpu,
+                            &mut self.instance_ring,
+                            "renderer3d_instance_idx_ring_grown",
+                            bytemuck::cast_slice(&visible_records),
+                        )?)
                     } else {
                         None
                     };
                     let shd = if batch.casts_shadow && !shd_recs.is_empty() {
-                        Some(
-                            self.instance_ring
-                                .write_bytes(gpu, bytemuck::cast_slice(&shd_recs))?,
-                        )
+                        Some(self.multi_encode.write_vertex_ring_growing(
+                            gpu,
+                            &mut self.instance_ring,
+                            "renderer3d_instance_idx_ring_grown",
+                            bytemuck::cast_slice(&shd_recs),
+                        )?)
                     } else {
                         None
                     };
@@ -17066,21 +17374,28 @@ impl Renderer3d {
                 );
                 if !pool.visible_instances().is_empty() || !pool.shadow_instances().is_empty() {
                     self.ensure_debris_resources(gpu)?;
-                    let deb = self
-                        .debris3d
-                        .as_ref()
-                        .expect("debris3d persistent GPU buffers initialized");
+                    let (vis_buf, shd_buf) = {
+                        let deb = self
+                            .debris3d
+                            .as_ref()
+                            .expect("debris3d persistent GPU buffers initialized");
+                        (deb.visible_instance_buf, deb.shadow_instance_buf)
+                    };
                     if !pool.visible_instances().is_empty() {
-                        gpu.write_buffer(
-                            deb.visible_instance_buf,
-                            0,
+                        self.multi_encode.write_or_stage(
+                            gpu,
+                            Some(enc),
+                            stage_on_timeline,
+                            vis_buf,
                             bytemuck::cast_slice(pool.visible_instances()),
                         )?;
                     }
                     if !pool.shadow_instances().is_empty() {
-                        gpu.write_buffer(
-                            deb.shadow_instance_buf,
-                            0,
+                        self.multi_encode.write_or_stage(
+                            gpu,
+                            Some(enc),
+                            stage_on_timeline,
+                            shd_buf,
                             bytemuck::cast_slice(pool.shadow_instances()),
                         )?;
                     }
@@ -17093,22 +17408,32 @@ impl Renderer3d {
                         mat_count,
                         shadow_cascade_count: usize::try_from(budget.shadow_cascade_count.min(4))
                             .unwrap_or(0),
-                        visible_buf: deb.visible_instance_buf,
-                        shadow_buf: deb.shadow_instance_buf,
+                        visible_buf: vis_buf,
+                        shadow_buf: shd_buf,
                     });
                 }
             }
         }
 
-        gpu.write_buffer(self.object_table_buf, 0, bytemuck::bytes_of(&object_table))?;
-        gpu.write_buffer(
+        self.multi_encode.write_or_stage(
+            gpu,
+            Some(enc),
+            stage_on_timeline,
+            self.object_table_buf,
+            bytemuck::bytes_of(&object_table),
+        )?;
+        self.multi_encode.write_or_stage(
+            gpu,
+            Some(enc),
+            stage_on_timeline,
             self.skin_palette_buf,
-            0,
             bytemuck::bytes_of(&scene.skin_palette),
         )?;
 
         // 2b. Upload camera-relative f64 debug line segments (depth-tested + X-ray overlay).
-        self.debug_line_ring.begin_frame();
+        if !stage_on_timeline {
+            self.debug_line_ring.begin_frame();
+        }
         let max_line_segs = usize::try_from(MAX_DEBUG_LINE_SEGMENTS).unwrap_or(4096);
         let depth_line_verts = DebugLines3d::build_vertices(
             &scene.debug_lines.depth_tested,
@@ -17120,8 +17445,12 @@ impl Renderer3d {
             DebugLines3d::build_vertices(&scene.debug_lines.overlay, &scene.camera, remaining_segs);
         let debug_depth_slice = if !depth_line_verts.is_empty() {
             Some((
-                self.debug_line_ring
-                    .write_bytes(gpu, bytemuck::cast_slice(&depth_line_verts))?,
+                self.multi_encode.write_vertex_ring_growing(
+                    gpu,
+                    &mut self.debug_line_ring,
+                    "renderer3d_debug_line_ring_grown",
+                    bytemuck::cast_slice(&depth_line_verts),
+                )?,
                 u32::try_from(depth_line_verts.len()).unwrap_or(0),
             ))
         } else {
@@ -17129,8 +17458,12 @@ impl Renderer3d {
         };
         let debug_overlay_slice = if !overlay_line_verts.is_empty() {
             Some((
-                self.debug_line_ring
-                    .write_bytes(gpu, bytemuck::cast_slice(&overlay_line_verts))?,
+                self.multi_encode.write_vertex_ring_growing(
+                    gpu,
+                    &mut self.debug_line_ring,
+                    "renderer3d_debug_line_ring_grown",
+                    bytemuck::cast_slice(&overlay_line_verts),
+                )?,
                 u32::try_from(overlay_line_verts.len()).unwrap_or(0),
             ))
         } else {
@@ -17142,7 +17475,9 @@ impl Renderer3d {
         .unwrap_or(0);
 
         // 2c. Upload camera-relative f64 3D billboards & ribbon trails (alpha + additive).
-        self.billboard_ring.begin_frame();
+        if !stage_on_timeline {
+            self.billboard_ring.begin_frame();
+        }
         let max_bb_quads = usize::try_from(MAX_BILLBOARD_QUADS_3D).unwrap_or(1024);
         let (bb_alpha_verts, bb_add_verts) = if scene.billboards.is_empty() {
             (Vec::new(), Vec::new())
@@ -17155,8 +17490,12 @@ impl Renderer3d {
         };
         let bb_alpha_slice = if !bb_alpha_verts.is_empty() {
             Some((
-                self.billboard_ring
-                    .write_bytes(gpu, bytemuck::cast_slice(&bb_alpha_verts))?,
+                self.multi_encode.write_vertex_ring_growing(
+                    gpu,
+                    &mut self.billboard_ring,
+                    "renderer3d_billboard_ring_grown",
+                    bytemuck::cast_slice(&bb_alpha_verts),
+                )?,
                 u32::try_from(bb_alpha_verts.len()).unwrap_or(0),
             ))
         } else {
@@ -17164,8 +17503,12 @@ impl Renderer3d {
         };
         let bb_add_slice = if !bb_add_verts.is_empty() {
             Some((
-                self.billboard_ring
-                    .write_bytes(gpu, bytemuck::cast_slice(&bb_add_verts))?,
+                self.multi_encode.write_vertex_ring_growing(
+                    gpu,
+                    &mut self.billboard_ring,
+                    "renderer3d_billboard_ring_grown",
+                    bytemuck::cast_slice(&bb_add_verts),
+                )?,
                 u32::try_from(bb_add_verts.len()).unwrap_or(0),
             ))
         } else {
@@ -17307,7 +17650,13 @@ impl Renderer3d {
                 clean_f32_3d(scene.fog.sun_inscatter_strength, 0.0, 0.0, 64.0),
             ],
         };
-        gpu.write_buffer(self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_u))?;
+        self.multi_encode.write_or_stage(
+            gpu,
+            Some(enc),
+            stage_on_timeline,
+            self.frame_uniform_buf,
+            bytemuck::bytes_of(&frame_u),
+        )?;
 
         if let Some(ssao) = &self.ssao {
             let sw_f = dim_u32_to_f32_3d(ssao.width);
@@ -17326,7 +17675,14 @@ impl Renderer3d {
                     1.0 / sh_f,
                 ],
             };
-            gpu.write_buffer(ssao.ssao_uniform_buf, 0, bytemuck::bytes_of(&ssao_u))?;
+            let ssao_ubo = ssao.ssao_uniform_buf;
+            self.multi_encode.write_or_stage(
+                gpu,
+                Some(enc),
+                stage_on_timeline,
+                ssao_ubo,
+                bytemuck::bytes_of(&ssao_u),
+            )?;
         }
 
         if let Some(ssr) = &self.ssr {
@@ -17345,7 +17701,14 @@ impl Renderer3d {
                     1.0 / sw_f,
                 ],
             };
-            gpu.write_buffer(ssr.ssr_uniform_buf, 0, bytemuck::bytes_of(&ssr_u))?;
+            let ssr_ubo = ssr.ssr_uniform_buf;
+            self.multi_encode.write_or_stage(
+                gpu,
+                Some(enc),
+                stage_on_timeline,
+                ssr_ubo,
+                bytemuck::bytes_of(&ssr_u),
+            )?;
         }
 
         if let Some(bloom) = &self.bloom {
@@ -17356,7 +17719,14 @@ impl Renderer3d {
                 param2: self.hdr_decode_scale,
                 param3: self.hdr_encode_scale,
             };
-            gpu.write_buffer(bloom.extract_uniform_buf, 0, bytemuck::bytes_of(&extract_u))?;
+            let extract_ubo = bloom.extract_uniform_buf;
+            self.multi_encode.write_or_stage(
+                gpu,
+                Some(enc),
+                stage_on_timeline,
+                extract_ubo,
+                bytemuck::bytes_of(&extract_u),
+            )?;
         }
 
         let (cam_right, cam_up, cam_fwd) = scene.camera.basis_vectors();
@@ -17449,7 +17819,13 @@ impl Renderer3d {
             ],
             atmo_sun_dir: [atmo_sun.x, atmo_sun.y, atmo_sun.z, 0.0],
         };
-        gpu.write_buffer(self.sky_uniform_buf, 0, bytemuck::bytes_of(&sky_u))?;
+        self.multi_encode.write_or_stage(
+            gpu,
+            Some(enc),
+            stage_on_timeline,
+            self.sky_uniform_buf,
+            bytemuck::bytes_of(&sky_u),
+        )?;
 
         let ssr_debug = matches!(scene.debug_view, DebugView3d::Ssr);
         let fxaa_enabled = scene.fxaa.enabled && !scene.debug_view.is_diagnostic();
@@ -17502,7 +17878,13 @@ impl Renderer3d {
                 0.0,
             ],
         };
-        gpu.write_buffer(self.tonemap_uniform_buf, 0, bytemuck::bytes_of(&tm_u))?;
+        self.multi_encode.write_or_stage(
+            gpu,
+            Some(enc),
+            stage_on_timeline,
+            self.tonemap_uniform_buf,
+            bytemuck::bytes_of(&tm_u),
+        )?;
 
         // 4. Cluster culling inputs (Tier1+ upload cull uniform; Tier0 run CPU assignment & upload).
         if let Some(compute) = &self.compute_clusters {
@@ -17519,7 +17901,14 @@ impl Renderer3d {
                     CLUSTER_Z,
                 ],
             };
-            gpu.write_buffer(compute.cull_uniform_buf, 0, bytemuck::bytes_of(&cull_u))?;
+            let cull_ubo = compute.cull_uniform_buf;
+            self.multi_encode.write_or_stage(
+                gpu,
+                Some(enc),
+                stage_on_timeline,
+                cull_ubo,
+                bytemuck::bytes_of(&cull_u),
+            )?;
         } else {
             let masks = if is_perspective {
                 assign_clusters_cpu(
@@ -17538,7 +17927,13 @@ impl Renderer3d {
                     &light_table.items[..active_light_usize],
                 )
             };
-            gpu.write_buffer(self.cluster_masks_buf, 0, bytemuck::bytes_of(&masks))?;
+            self.multi_encode.write_or_stage(
+                gpu,
+                Some(enc),
+                stage_on_timeline,
+                self.cluster_masks_buf,
+                bytemuck::bytes_of(&masks),
+            )?;
         }
 
         // 4b. Frustum + optional Hi-Z occlusion culling inputs (Tier1+ GPU @compute; Tier0 CPU fallback).
@@ -17554,8 +17949,22 @@ impl Renderer3d {
                 hiz_bias: DEFAULT_HIZ_DEPTH_BIAS,
                 _pad0: 0,
             };
-            gpu.write_buffer(fcull.cull_uniform_buf, 0, bytemuck::bytes_of(&fcull_u))?;
-            gpu.write_buffer(fcull.cull_objects_buf, 0, bytemuck::bytes_of(&cull_objects))?;
+            let fc_ubo = fcull.cull_uniform_buf;
+            let fc_obj_buf = fcull.cull_objects_buf;
+            self.multi_encode.write_or_stage(
+                gpu,
+                Some(enc),
+                stage_on_timeline,
+                fc_ubo,
+                bytemuck::bytes_of(&fcull_u),
+            )?;
+            self.multi_encode.write_or_stage(
+                gpu,
+                Some(enc),
+                stage_on_timeline,
+                fc_obj_buf,
+                bytemuck::bytes_of(&cull_objects),
+            )?;
             None
         } else {
             Some(cull_objects_cpu(
@@ -17667,8 +18076,22 @@ impl Renderer3d {
                             scene.ground_ambient[1],
                         ],
                     };
-                    gpu.write_buffer(dres.pass_ubo, 0, bytemuck::bytes_of(&pass_u))?;
-                    gpu.write_buffer(dres.table_ubo, 0, bytemuck::bytes_of(&decal_table))?;
+                    let pass_ubo = dres.pass_ubo;
+                    let table_ubo = dres.table_ubo;
+                    self.multi_encode.write_or_stage(
+                        gpu,
+                        Some(enc),
+                        stage_on_timeline,
+                        pass_ubo,
+                        bytemuck::bytes_of(&pass_u),
+                    )?;
+                    self.multi_encode.write_or_stage(
+                        gpu,
+                        Some(enc),
+                        stage_on_timeline,
+                        table_ubo,
+                        bytemuck::bytes_of(&decal_table),
+                    )?;
                 }
             }
         }
@@ -17681,6 +18104,7 @@ impl Renderer3d {
                 let count = scene.water_planes.len().min(water_cap);
                 self.ensure_water3d_resources(gpu)?;
                 if let Some(w3d) = &self.water3d {
+                    let ubos = w3d.plane_ubos;
                     for (slot, wp) in scene.water_planes[..count].iter().enumerate() {
                         let wu = wp.to_uniform_with_projection(
                             &scene.camera,
@@ -17690,7 +18114,13 @@ impl Renderer3d {
                             far,
                             self.hdr_encode_scale,
                         );
-                        gpu.write_buffer(w3d.plane_ubos[slot], 0, bytemuck::bytes_of(&wu))?;
+                        self.multi_encode.write_or_stage(
+                            gpu,
+                            Some(enc),
+                            stage_on_timeline,
+                            ubos[slot],
+                            bytemuck::bytes_of(&wu),
+                        )?;
                     }
                 }
                 u32::try_from(count).unwrap_or(0)
@@ -17726,8 +18156,22 @@ impl Renderer3d {
                     ],
                     params_pad: [1.0, 0.0, 0.0, 0.0],
                 };
-                gpu.write_buffer(vol.raymarch_ubo, 0, bytemuck::bytes_of(&ray_u))?;
-                gpu.write_buffer(vol.composite_ubo, 0, bytemuck::bytes_of(&comp_u))?;
+                let ray_ubo = vol.raymarch_ubo;
+                let comp_ubo = vol.composite_ubo;
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    Some(enc),
+                    stage_on_timeline,
+                    ray_ubo,
+                    bytemuck::bytes_of(&ray_u),
+                )?;
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    Some(enc),
+                    stage_on_timeline,
+                    comp_ubo,
+                    bytemuck::bytes_of(&comp_u),
+                )?;
             }
         }
 
@@ -17742,14 +18186,28 @@ impl Renderer3d {
                     far,
                     self.hdr_decode_scale,
                 );
-                gpu.write_buffer(dof.dof_ubo, 0, bytemuck::bytes_of(&dof_u))?;
+                let dof_ubo = dof.dof_ubo;
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    Some(enc),
+                    stage_on_timeline,
+                    dof_ubo,
+                    bytemuck::bytes_of(&dof_u),
+                )?;
             }
         }
         if fxaa_enabled {
             self.ensure_fxaa_resources(gpu)?;
             if let Some(fxaa) = &self.fxaa {
                 let fxaa_u = scene.fxaa.to_uniform(self.config.width, self.config.height);
-                gpu.write_buffer(fxaa.fxaa_ubo, 0, bytemuck::bytes_of(&fxaa_u))?;
+                let fxaa_ubo = fxaa.fxaa_ubo;
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    Some(enc),
+                    stage_on_timeline,
+                    fxaa_ubo,
+                    bytemuck::bytes_of(&fxaa_u),
+                )?;
             }
         }
         if selection_outline_enabled {
@@ -17759,8 +18217,22 @@ impl Renderer3d {
                 let out_u = scene
                     .selection
                     .to_outline_uniform(self.config.width, self.config.height);
-                gpu.write_buffer(sel.id_pass_ubo, 0, bytemuck::bytes_of(&id_u))?;
-                gpu.write_buffer(sel.outline_ubo, 0, bytemuck::bytes_of(&out_u))?;
+                let id_ubo = sel.id_pass_ubo;
+                let out_ubo = sel.outline_ubo;
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    Some(enc),
+                    stage_on_timeline,
+                    id_ubo,
+                    bytemuck::bytes_of(&id_u),
+                )?;
+                self.multi_encode.write_or_stage(
+                    gpu,
+                    Some(enc),
+                    stage_on_timeline,
+                    out_ubo,
+                    bytemuck::bytes_of(&out_u),
+                )?;
             }
         }
         let _ = ext_is_srgb;
@@ -17838,7 +18310,15 @@ impl Renderer3d {
             if !packed_fol.is_empty() {
                 self.ensure_foliage_resources(gpu)?;
                 if let Some(fol) = &self.foliage {
-                    gpu.write_buffer(fol.inst_buf, 0, bytemuck::cast_slice(&packed_fol))?;
+                    let inst_buf = fol.inst_buf;
+                    let field_ubos = fol.field_ubos;
+                    self.multi_encode.write_or_stage(
+                        gpu,
+                        Some(enc),
+                        stage_on_timeline,
+                        inst_buf,
+                        bytemuck::cast_slice(&packed_fol),
+                    )?;
                     for &(slot, _, _) in &foliage_ranges {
                         let fu = scene.foliage_fields[slot].to_uniform(
                             &scene.camera,
@@ -17846,7 +18326,13 @@ impl Renderer3d {
                             shadows_enabled,
                             scene.fog.height_base_world,
                         );
-                        gpu.write_buffer(fol.field_ubos[slot], 0, bytemuck::bytes_of(&fu))?;
+                        self.multi_encode.write_or_stage(
+                            gpu,
+                            Some(enc),
+                            stage_on_timeline,
+                            field_ubos[slot],
+                            bytemuck::bytes_of(&fu),
+                        )?;
                     }
                 }
                 foliage_instances_drawn = u32::try_from(packed_fol.len()).unwrap_or(0);
@@ -21050,6 +21536,7 @@ impl Renderer3d {
 
     /// Destroys all GPU handles owned by this renderer cleanly.
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        self.multi_encode.destroy_all(gpu);
         for m in self.meshes.drain(..) {
             gpu.destroy_buffer(m.vertex_buf)?;
             gpu.destroy_buffer(m.index_buf)?;

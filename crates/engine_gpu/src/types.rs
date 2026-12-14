@@ -1928,7 +1928,7 @@ pub const MAX_MIP_CHAIN_DIM_2D: u32 = 16_384;
 /// down to `1 x 1` using `filter`.
 ///
 /// - [`MipFilterMode::SrgbColor`] uses alpha-weighted linear-light sRGB averaging (matching
-///   `origin/main` cutout fringe immunity: transparent `[0, 0, 0, 0]` neighbors never darken
+///   `engine_render::mesh3d::build_cpu_mipmap_chain` cutout fringe immunity: transparent `[0, 0, 0, 0]` neighbors never darken
 ///   opaque cutout texels, while all-zero-alpha footprints fall back to unweighted linear mean).
 /// - Non-power-of-two / odd dimensions use proportional `u64` box footprints so trailing odd
 ///   rows and columns are never dropped.

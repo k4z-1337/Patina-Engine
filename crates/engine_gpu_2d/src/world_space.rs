@@ -16,11 +16,11 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-/// Flat 2D z-order depth span (`origin/main` `DEPTH_RANGE`).
+/// Flat 2D z-order depth span (`engine_render::DEPTH_RANGE`).
 pub const DEPTH_RANGE_2D: f32 = 65_536.0;
 
 /// Maximum oblique world height above or below the view (`4096.0` world pixels = `16`-bit height
-/// range at `1/16` px; `origin/main` `OBLIQUE_HEIGHT_RANGE`).
+/// range at `1/16` px; `engine_render::OBLIQUE_HEIGHT_RANGE`).
 pub const OBLIQUE_HEIGHT_RANGE_2D: f32 = 4096.0;
 
 /// Symmetric axis-swap reflection matrix `P` (column-major `[[f32; 3]; 3]`) between left-handed
@@ -61,7 +61,7 @@ pub const fn depth_key_2d(p: [f32; 3]) -> f32 {
 
 /// Places a 2D world-plane point `plane_px` into `(X, Y, H)` so it projects to `plane_px`
 /// (`Y - H == plane_px[1]`) while sorting at exact `depth_target` (`Y + H == depth_target`)
-/// (`origin/main` `oblique_sync` parity).
+/// (`engine_render::oblique_sync` parity).
 #[inline]
 #[must_use]
 pub fn oblique_point_for_order_2d(plane_px: [f32; 2], depth_target: f32) -> [f32; 3] {

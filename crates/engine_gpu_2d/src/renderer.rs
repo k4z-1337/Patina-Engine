@@ -726,7 +726,7 @@ impl Sprite2d {
     }
 }
 
-/// Whole-texel foliage sway clock mirroring `engine_render::sway::SwayClock` on `origin/main`.
+/// Whole-texel foliage sway clock mirroring `engine_render::sway::SwayClock`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SwayClock2d {
     /// Elapsed wind simulation time in seconds.
@@ -7984,6 +7984,7 @@ impl Renderer2d {
                     let p_idx = match blend {
                         BlendMode::Opaque => 0,
                         BlendMode::Additive => 2,
+                        BlendMode::PremultipliedAlpha => 3,
                         _ => 1,
                     };
                     out.push((bg, p_idx, range));
@@ -12868,7 +12869,7 @@ mod mask_tests {
 
     #[test]
     fn sprite_mask_wire_serde_and_cpu_eight_channel_stencil_reference() {
-        // Wire parity with origin/main engine_core::render_types.
+        // Wire parity with engine_core::render_types.
         let inside: MaskInteraction = serde_json::from_str(r#""visible_inside_mask""#).unwrap();
         let outside: MaskInteraction = serde_json::from_str(r#""visible_outside_mask""#).unwrap();
         let none: MaskInteraction = serde_json::from_str(r#""none""#).unwrap();

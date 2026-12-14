@@ -6529,7 +6529,7 @@ fn live_2d_destruction_atlas_subframe_binding_presets_and_pdj1_wire_parity() {
         pack_sprite_atlas_webgl2_first,
     };
 
-    // 1. Verify 2D preset wire names, active-body caps, and blast push parity with origin/main.
+    // 1. Verify 2D preset wire names, active-body caps, and blast push parity with engine_destruction::preset.
     for p in DestructionPreset2d::ALL {
         let val = serde_json::to_value(p).unwrap();
         assert_eq!(val, p.as_str());
@@ -7716,7 +7716,7 @@ fn sway_2d_contracts_and_live_gpu_vs_cpu_and_picking_parity() {
         rasterize_masked_sprites_2d, strip_sway_shear_2d, sway_offset_2d, sway_row_shift_texels_2d,
     };
 
-    // 1. Exact `origin/main` sway math & golden tables.
+    // 1. Exact `engine_render::sway` math & golden tables.
     let clock = SwayClock2d {
         time_secs: 1.0,
         frequency: 1.3,
@@ -7923,7 +7923,7 @@ fn tile_palette_cycle_2d_golden_ticks_and_live_gpu_single_batch_tilemap() {
         whole_ticks_per_frame_2d,
     };
 
-    // 1. Exact `origin/main` golden tick schedule (`TilePaletteCycle::new(1, 4, 7.5)` @ 60 Hz -> 8 ticks/row).
+    // 1. Exact `engine_tilemap::TilePaletteCycle` golden tick schedule (`TilePaletteCycle::new(1, 4, 7.5)` @ 60 Hz -> 8 ticks/row).
     assert_eq!(whole_ticks_per_frame_2d(7.5, 60.0), 8);
     assert_eq!(whole_ticks_per_frame_2d(0.0, 60.0), 1);
     assert_eq!(whole_ticks_per_frame_2d(f32::NAN, 60.0), 1);
@@ -8162,7 +8162,7 @@ fn live_2d_r8unorm_max_blend_cast_and_contact_shadows_parity_resize_and_device_r
         .unwrap();
     }
 
-    // 2. Exact Pillow 12.3 `pillow_ellipse_rows_2d` golden tables from `origin/main` `shadow.rs`.
+    // 2. Exact Pillow 12.3 `pillow_ellipse_rows_2d` golden tables from `engine_render::shadow::pillow_ellipse_rows`.
     assert!(pillow_ellipse_rows_2d(0, 8).is_empty());
     assert_eq!(pillow_ellipse_rows_2d(1, 1), vec![(0, 0)]);
     assert_eq!(
@@ -8870,7 +8870,7 @@ fn grade_lut_2d_meadow_day_pinned_checksum_dual_lut_crossfade_and_live_gpu_parit
         .unwrap();
     }
 
-    // 1. Exact `origin/main` `meadow_day_rgb` golden samples + pinned 32^3 strip checksum.
+    // 1. Exact `engine_render::grade::meadow_day_rgb` golden samples + pinned 32^3 strip checksum.
     let samples: &[([u8; 3], [u8; 3])] = &[
         ([0, 0, 0], [0, 0, 0]),
         ([255, 255, 255], [255, 255, 253]),
@@ -9137,7 +9137,7 @@ fn screen_transition_2d_wcag_flash_limiter_wipe_mosaic_fade_and_live_gpu_ui_legi
         .unwrap();
     }
 
-    // 1. Exact `origin/main` WCAG 2.3.1 `FlashLimiter2d` sliding-window & anti-bypass contracts.
+    // 1. Exact `engine_render::transitions::FlashLimiter` WCAG 2.3.1 sliding-window & anti-bypass contracts.
     let ms = |t: u64| t * 1_000_000;
     let mut gate = FlashLimiter2d::new();
     let mut accepted = Vec::new();

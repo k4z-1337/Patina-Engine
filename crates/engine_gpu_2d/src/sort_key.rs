@@ -1,4 +1,4 @@
-//! Deterministic 2D draw sort keys supporting both `Layer2d` (`u8`) and `origin/main` signed
+//! Deterministic 2D draw sort keys supporting both `Layer2d` (`u8`) and `engine_core::RenderLayer`-compatible signed
 //! `RenderLayer2d(i16)` + `YSort2d` (`foot_offset_y`, `elevation`, `z_bias`) + `SortingGroup2d`.
 
 use engine_gpu::BlendMode;
@@ -21,7 +21,7 @@ impl Layer2d {
     pub const UI: Self = Self(224);
 }
 
-/// Signed 2D / 2.5D coarse render layer (`i16`) mirroring `engine_core::RenderLayer` on `origin/main`.
+/// Signed 2D / 2.5D coarse render layer (`i16`) mirroring `engine_core::RenderLayer`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -49,7 +49,7 @@ impl From<Layer2d> for RenderLayer2d {
     }
 }
 
-/// Top-down 2.5D depth and Y-sorting parameters mirroring `engine_core::YSort` on `origin/main`.
+/// Top-down 2.5D depth and Y-sorting parameters mirroring `engine_core::YSort`.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct YSort2d {
@@ -106,7 +106,7 @@ impl YSort2d {
     }
 }
 
-/// Atomic multi-sprite sorting group mirroring `engine_core::SortingGroup` on `origin/main`.
+/// Atomic multi-sprite sorting group mirroring `engine_core::SortingGroup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SortingGroup2d {
@@ -194,17 +194,22 @@ pub fn ordered_f64_bits(value: f64) -> u64 {
 const fn blend_bucket(blend: BlendMode) -> u8 {
     match blend {
         BlendMode::Opaque => 0,
-        BlendMode::Additive => 2,
+        BlendMode::PremultipliedAlpha => 2,
+        BlendMode::Additive => 3,
         _ => 1,
     }
 }
 
 /// Deterministic 2D sort key supporting legacy `Layer2d` painter keys, `RenderLayer2d` + `YSort2d`,
 /// and two-level atomic `SortingGroup2d` ordering.
+///
+/// Spatial and group keys (`outer_layer -> outer_elevation -> outer_foot_y -> outer_z_bias -> group_token`
+/// and `inner_layer -> inner_elevation -> inner_foot_y -> inner_z_bias -> sequence`) always take
+/// precedence over blend mode so mixed-blend PSD layers and `SortingGroup2d` assemblies never reorder
+/// lower `Additive` / `AlphaBlend` layers above upper occluding layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SortKey2d {
     outer_layer: i16,
-    outer_blend: u8,
     outer_elevation: u32,
     outer_foot_y: u64,
     outer_z_bias: i16,
@@ -213,9 +218,9 @@ pub struct SortKey2d {
     inner_elevation: u32,
     inner_foot_y: u64,
     inner_z_bias: i16,
-    inner_blend: u8,
-    texture_bucket: u16,
     sequence: u16,
+    blend_tie: u8,
+    texture_bucket: u16,
     raw_legacy: u64,
 }
 
@@ -244,10 +249,10 @@ impl SortKey2d {
         let blend_bits = u64::from(blend_bucket(blend));
         let quantized = quantize_sort_y(sort_y);
         key.raw_legacy = (u64::from(layer.0) << 56)
-            | (blend_bits << 53)
-            | (u64::from(quantized) << 32)
-            | (u64::from(texture_bucket) << 16)
-            | u64::from(sequence);
+            | (u64::from(quantized) << 35)
+            | (blend_bits << 32)
+            | (u64::from(sequence) << 16)
+            | u64::from(texture_bucket);
         key
     }
 
@@ -278,13 +283,12 @@ impl SortKey2d {
         let u8_layer = u8::try_from((i32::from(layer.0) + 96).clamp(0, 255)).unwrap_or(96);
         let quantized = quantize_sort_y(foot_y_f32);
         let raw_legacy = (u64::from(u8_layer) << 56)
-            | (u64::from(b_bucket) << 53)
-            | (u64::from(quantized) << 32)
-            | (u64::from(texture_bucket) << 16)
-            | u64::from(sequence);
+            | (u64::from(quantized) << 35)
+            | (u64::from(b_bucket) << 32)
+            | (u64::from(sequence) << 16)
+            | u64::from(texture_bucket);
         Self {
             outer_layer: layer.0,
-            outer_blend: b_bucket,
             outer_elevation: ordered_f32_bits(elev),
             outer_foot_y: ordered_f64_bits(foot_y_f64),
             outer_z_bias: z_bias,
@@ -293,9 +297,9 @@ impl SortKey2d {
             inner_elevation: 0,
             inner_foot_y: 0,
             inner_z_bias: 0,
-            inner_blend: 0,
-            texture_bucket,
             sequence,
+            blend_tie: b_bucket,
+            texture_bucket,
             raw_legacy,
         }
     }
@@ -305,7 +309,6 @@ impl SortKey2d {
     pub fn in_group(outer: Self, group_token: u64, inner: Self) -> Self {
         Self {
             outer_layer: outer.outer_layer,
-            outer_blend: outer.outer_blend,
             outer_elevation: outer.outer_elevation,
             outer_foot_y: outer.outer_foot_y,
             outer_z_bias: outer.outer_z_bias,
@@ -314,9 +317,9 @@ impl SortKey2d {
             inner_elevation: inner.outer_elevation,
             inner_foot_y: inner.outer_foot_y,
             inner_z_bias: inner.outer_z_bias,
-            inner_blend: inner.outer_blend,
-            texture_bucket: inner.texture_bucket,
             sequence: inner.sequence,
+            blend_tie: inner.blend_tie,
+            texture_bucket: inner.texture_bucket,
             raw_legacy: outer.raw_legacy,
         }
     }
@@ -350,17 +353,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sort_keys_order_layer_then_blend_then_y_then_sequence() {
+    fn sort_keys_order_layer_then_y_then_sequence_across_mixed_blends() {
         let ground = SortKey2d::new(Layer2d::GROUND, BlendMode::Opaque, 100.0, 2, 0);
         let actor_back = SortKey2d::new(Layer2d::ACTORS, BlendMode::AlphaBlend, 20.0, 1, 5);
+        let actor_add_mid = SortKey2d::new(Layer2d::ACTORS, BlendMode::Additive, 25.0, 0, 0);
         let actor_front = SortKey2d::new(Layer2d::ACTORS, BlendMode::AlphaBlend, 30.0, 1, 1);
-        let actor_tie_a = SortKey2d::new(Layer2d::ACTORS, BlendMode::AlphaBlend, 30.0, 1, 2);
+        let actor_tie_a = SortKey2d::new(Layer2d::ACTORS, BlendMode::Additive, 30.0, 0, 2);
+        let actor_tie_b = SortKey2d::new(Layer2d::ACTORS, BlendMode::AlphaBlend, 30.0, 3, 3);
         let fx_add = SortKey2d::new(Layer2d::FX, BlendMode::Additive, 0.0, 0, 0);
 
         assert!(ground < actor_back);
-        assert!(actor_back < actor_front);
+        assert!(actor_back < actor_add_mid);
+        assert!(actor_add_mid < actor_front);
         assert!(actor_front < actor_tie_a);
-        assert!(actor_tie_a < fx_add);
+        assert!(actor_tie_a < actor_tie_b);
+        assert!(actor_tie_b < fx_add);
+        assert!(actor_add_mid.raw() < actor_front.raw());
     }
 
     #[test]

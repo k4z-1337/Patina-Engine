@@ -1,6 +1,6 @@
 //! Retained integer-scaled UI canvas & premultiplied sRGB-aware composite pass
 //! ([`UiTarget2d`], [`UiQuad2d`], [`ExtractedUi2d`], [`UiLayer2dPass`], `RenderPhase2d::Ui`,
-//! `ADR-0004` & `ADR-0009` §10, `origin/main:engine_render::ui_pass` parity).
+//! `ADR-0004` & `ADR-0009` §10, `engine_render::ui_pass` parity).
 //!
 //! Renders crisp HUD/UI panels, 9-slices ([`crate::NineSlice2d::emit_ui_quads`]), icons, and bars
 //! into a lazy `(ui_w + 2) × (ui_h + 2)` `Rgba8Unorm` canvas (`+1` transparent border margin) at
@@ -36,7 +36,7 @@ use crate::composite::{ViewportConfig2d, ViewportLayout2d};
 pub const MAX_UI_QUADS_PER_FRAME_2D: u32 = 65_536;
 
 /// Resolved integer-scaled UI canvas dimensions (`ADR-0004` & `ADR-0009` §10;
-/// `origin/main:engine_render::UiTarget` parity).
+/// `engine_render::UiTarget` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiTarget2d {
     /// Physical output target dimensions `[width, height]` in pixels (`>= 1`).
@@ -111,7 +111,7 @@ impl UiTarget2d {
 
 /// Pure CPU coordinate mapper: maps physical output pixel `[px, py]` to logical UI canvas pixel
 /// `[ux, uy]`, returning `None` for negative coordinates or trailing remainder bands
-/// (`px >= ui_w * scale` or `py >= ui_h * scale`; `origin/main:engine_render::ui_pass::ui_source_pixel` parity).
+/// (`px >= ui_w * scale` or `py >= ui_h * scale`; `engine_render::ui_pass::ui_source_pixel` parity).
 #[must_use]
 pub fn ui_source_pixel_2d(target: &UiTarget2d, surface_px: [i32; 2]) -> Option<[i32; 2]> {
     if surface_px[0] < 0 || surface_px[1] < 0 {
@@ -234,7 +234,7 @@ pub struct UiQuadInstance2d {
     pub tint: [f32; 4],
 }
 
-/// 32-byte composite uniform for [`UI_COMPOSITE_2D_WGSL`] (`origin/main:UiCompositeUniform` parity).
+/// 32-byte composite uniform for [`UI_COMPOSITE_2D_WGSL`] (`engine_render::ui_pass::UiCompositeUniform` parity).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct UiCompositeUniform2d {
@@ -343,7 +343,7 @@ fn fs_ui_quad(in: UiQuadVsOut) -> @location(0) vec4<f32> {
 "#;
 
 /// `ShaderTier::WebGl2Compat` (`#version 300 es`) premultiplied-alpha integer UI composite shader
-/// (`origin/main:crates/engine_render/src/shaders/ui_composite.wgsl` parity).
+/// (`crates/engine_render/src/shaders/ui_composite.wgsl` parity).
 pub const UI_COMPOSITE_2D_WGSL: &str = r#"
 struct UiCompositeUniform2d {
     surface_size: vec2<f32>,
@@ -720,7 +720,7 @@ pub fn ui_composite_cpu_2d(
     }
 }
 
-/// GPU pass for `RenderPhase2d::Ui` (`ADR-0004` & `ADR-0009` §10; `origin/main:engine_render::ui_pass` parity).
+/// GPU pass for `RenderPhase2d::Ui` (`ADR-0004` & `ADR-0009` §10; `engine_render::ui_pass` parity).
 ///
 /// Allocates **zero** `Rgba8Unorm` canvas texture until a frame submits at least 1 visible UI quad.
 pub struct UiLayer2dPass {

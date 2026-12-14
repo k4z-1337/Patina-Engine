@@ -995,7 +995,7 @@ impl CaptureRing {
 }
 
 /// Allow-listed file names permitted inside an `ADR-0011` deterministic `.zip` capture bundle
-/// (`origin/main:engine_debug::debug_pins::zip_export` parity).
+/// (`engine_debug::debug_pins::zip_export` parity).
 pub const ALLOWED_CAPTURE_BUNDLE_FILENAMES: &[&str] = &[
     "comment.json",
     "frame_clean.png",

@@ -55,9 +55,9 @@ pub use device::RawWgpuRefs;
 #[cfg(feature = "hot-reload")]
 pub use device::ReloadReport;
 pub use device::{
-    AsyncTimestampRing, ComputePassEncoder, FrameEncoder, GpuDevice, RecoveryReport,
-    RenderPassEncoder, ResourceMemoryStats, ResourceStats, SurfaceContext, SurfaceFrame,
-    TimestampSubmission, validate_expected_backend,
+    AsyncTimestampRing, ComputePassEncoder, EncoderLifecycleToken, FrameEncoder, GpuDevice,
+    RecoveryReport, RenderPassEncoder, ResourceMemoryStats, ResourceStats, SurfaceContext,
+    SurfaceFrame, TimestampSubmission, validate_expected_backend,
 };
 pub use error::GpuError;
 pub use feature::{

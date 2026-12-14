@@ -16,7 +16,7 @@ use engine_gpu::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Pixel-art viewport scaling policy mirroring `engine_core::ScalingMode` on `origin/main`.
+/// Pixel-art viewport scaling policy mirroring `engine_core::ScalingMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScalingMode2d {
@@ -472,7 +472,7 @@ impl ZoomFrame2d {
 }
 
 /// Computes the zoomed [`ViewportLayout2d`] (`zoom_steps` composite steps) together with its
-/// unzoomed [`ZoomFrame2d`] scissor and bar-clear contract (`origin/main:zoomed_layout` parity).
+/// unzoomed [`ZoomFrame2d`] scissor and bar-clear contract (`engine_render::renderer::zoomed_layout` parity).
 #[must_use]
 pub fn zoomed_layout_2d(
     config: &ViewportConfig2d,

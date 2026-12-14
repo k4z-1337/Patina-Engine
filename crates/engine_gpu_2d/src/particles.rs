@@ -782,7 +782,7 @@ pub struct ParticlePassStats2d {
 
 /// Instanced 2D particle shader with single-target (`fs_particle`) and dual-target `lamp_share` MRT
 /// (`fs_particle_graded`) entry points (`ShaderTier::WebGl2Compat`, GLSL ES 3.00 clean,
-/// `origin/main:engine_render::particles` parity).
+/// `engine_render::particles` parity).
 pub const PARTICLES_2D_WGSL: &str = r#"
 struct ParticleViewUniform {
     zoom_inv_target: vec4<f32>,
@@ -900,7 +900,7 @@ struct ParticleDrawRun2d {
 }
 
 /// Composable GPU instanced 2D particle renderer with lazy dual-target `fs_particle_graded`
-/// `lamp_share = 0.0` MRT support (`origin/main:engine_render::particles::ParticlePass` parity).
+/// `lamp_share = 0.0` MRT support (`engine_render::particles::ParticlePass` parity).
 #[derive(Debug)]
 pub struct Particle2dPass {
     view_ubo: BufferHandle,
