@@ -5447,3 +5447,365 @@ fn fs_two() -> MrtOut {
     );
     gpu.try_submit(enc6).unwrap();
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+)]
+fn repro_hardening3_pass_encoders_reject_multimip_attachments_and_invalid_draw_dispatch_state_without_panic()
+ {
+    use engine_gpu::{
+        BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind,
+        BindingResource, BlendMode, BufferDesc, BufferUsage, ClearColor, ColorAttachment,
+        ColorTargetState, ComputePipelineDesc, GpuDevice, GpuError, IndexFormat, NegotiationPolicy,
+        PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, ShaderDesc, ShaderStages,
+        TextureDesc, TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout,
+        VertexFormat, VertexStepMode,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let rt = gpu
+        .create_texture(&TextureDesc {
+            label: "h3_guard_rt".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let rt_mip2 = gpu
+        .create_texture(&TextureDesc {
+            label: "h3_guard_rt_mip2".to_owned(),
+            width: 16,
+            height: 16,
+            mip_levels: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    // 0. Multi-mip (`mip_levels: 2`) render target must return structured `Err(InvalidDescriptor)`,
+    //    never panic `wgpu` with `mip_level_count (2) > 1`!
+    let mip2_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut enc_m = gpu.create_encoder("h3_mip2_enc");
+        let res = enc_m.render_pass(
+            &gpu,
+            None,
+            &RenderPassDesc {
+                label: "h3_mip2_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(rt_mip2, ClearColor::BLACK)],
+                depth_attachment: None,
+            },
+            |_| Ok(()),
+        );
+        if res.is_ok() {
+            let _ = gpu.try_submit(enc_m);
+        }
+        res
+    }));
+    assert!(
+        matches!(mip2_res, Ok(Err(GpuError::InvalidDescriptor { .. }))),
+        "multi-mip color attachment must return structured InvalidDescriptor without panicking, got {mip2_res:?}"
+    );
+
+    let shader = gpu
+        .create_shader(&ShaderDesc {
+            label: "h3_guard_wgsl".to_owned(),
+            wgsl: r#"
+@group(0) @binding(0) var<uniform> tint: vec4<f32>;
+
+@vertex
+fn vs_no_vb(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+
+@vertex
+fn vs_vb(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(pos, 0.0, 1.0);
+}
+
+@fragment
+fn fs_plain() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
+
+@fragment
+fn fs_ubo() -> @location(0) vec4<f32> {
+    return tint;
+}
+"#
+            .to_owned(),
+        })
+        .unwrap();
+
+    let pipe_plain = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "h3_pipe_plain".to_owned(),
+            shader,
+            vertex_entry: "vs_no_vb".to_owned(),
+            fragment_entry: Some("fs_plain".to_owned()),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        })
+        .unwrap();
+    let pipe_strip = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "h3_pipe_strip".to_owned(),
+            shader,
+            vertex_entry: "vs_no_vb".to_owned(),
+            fragment_entry: Some("fs_plain".to_owned()),
+            topology: PrimitiveTopology::TriangleStrip,
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        })
+        .unwrap();
+    let pipe_vb = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "h3_pipe_vb".to_owned(),
+            shader,
+            vertex_entry: "vs_vb".to_owned(),
+            fragment_entry: Some("fs_plain".to_owned()),
+            vertex_buffers: vec![VertexBufferLayout {
+                array_stride: 8,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x2,
+                }],
+            }],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        })
+        .unwrap();
+    let bgl_ubo = gpu
+        .create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "h3_bgl_ubo".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })
+        .unwrap();
+    let bgl_empty = gpu
+        .create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "h3_bgl_empty".to_owned(),
+            entries: Vec::new(),
+        })
+        .unwrap();
+    let bg_empty = gpu
+        .create_bind_group(&BindGroupDesc {
+            label: "h3_bg_empty".to_owned(),
+            layout: bgl_empty,
+            entries: Vec::new(),
+        })
+        .unwrap();
+    let pipe_ubo = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "h3_pipe_ubo".to_owned(),
+            shader,
+            vertex_entry: "vs_no_vb".to_owned(),
+            fragment_entry: Some("fs_ubo".to_owned()),
+            bind_group_layouts: vec![bgl_ubo],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            ..RenderPipelineDesc::default()
+        })
+        .unwrap();
+    let ib_3_u16 = gpu
+        .create_buffer(&BufferDesc {
+            label: "h3_ib_3_u16".to_owned(),
+            size_bytes: 6,
+            usage: BufferUsage::INDEX,
+        })
+        .unwrap();
+    let vb_2_verts = gpu
+        .create_buffer(&BufferDesc {
+            label: "h3_vb_2_verts".to_owned(),
+            size_bytes: 16,
+            usage: BufferUsage::VERTEX,
+        })
+        .unwrap();
+
+    let pass_desc = RenderPassDesc {
+        label: "h3_guard_pass".to_owned(),
+        color_attachments: vec![ColorAttachment::clear_texture(rt, ClearColor::BLACK)],
+        depth_attachment: None,
+    };
+    let mut enc = gpu.create_encoder("h3_guard_enc");
+
+    // 1. Inverted vertex range `3..1` (must return Err, never panic in Rust u32 subtraction).
+    let inv_start = core::hint::black_box(3_u32);
+    let inv_end = core::hint::black_box(1_u32);
+    let inv_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_pipeline(pipe_plain)?;
+            rp.draw(inv_start..inv_end, 0..1);
+            Ok(())
+        })
+    }));
+    assert!(
+        matches!(inv_res, Ok(Err(GpuError::InvalidDescriptor { .. }))),
+        "inverted draw range 3..1 must return Err(InvalidDescriptor) without panicking, got {inv_res:?}"
+    );
+
+    // 2. `draw_indexed` without `set_index_buffer`, OOB `0..6` on 3-index buffer, and TriangleStrip indexed draw.
+    assert!(
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_pipeline(pipe_plain)?;
+            rp.draw_indexed(0..3, 0, 0..1);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_pipeline(pipe_plain)?;
+            rp.set_index_buffer(ib_3_u16, IndexFormat::Uint16)?;
+            rp.draw_indexed(0..6, 0, 0..1);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_pipeline(pipe_strip)?;
+            rp.set_index_buffer(ib_3_u16, IndexFormat::Uint16)?;
+            rp.draw_indexed(0..3, 0, 0..1);
+            Ok(())
+        })
+        .is_err()
+    );
+
+    // 3. Missing vertex buffer slot & OOB vertex count (`0..3` on 2-vertex buffer).
+    assert!(
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_pipeline(pipe_vb)?;
+            rp.draw(0..2, 0..1);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_pipeline(pipe_vb)?;
+            rp.set_vertex_buffer(0, vb_2_verts)?;
+            rp.draw(0..3, 0..1);
+            Ok(())
+        })
+        .is_err()
+    );
+
+    // 4. Missing / incompatible `@group(0)` bind group + destroyed underlying buffer in bind group.
+    assert!(
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_pipeline(pipe_ubo)?;
+            rp.draw(0..3, 0..1);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_pipeline(pipe_ubo)?;
+            rp.set_bind_group(0, bg_empty)?;
+            rp.draw(0..3, 0..1);
+            Ok(())
+        })
+        .is_err()
+    );
+    let doomed_ubo = gpu
+        .create_buffer(&BufferDesc {
+            label: "h3_doomed_ubo".to_owned(),
+            size_bytes: 16,
+            usage: BufferUsage::UNIFORM,
+        })
+        .unwrap();
+    let bg_doomed = gpu
+        .create_bind_group(&BindGroupDesc {
+            label: "h3_bg_doomed".to_owned(),
+            layout: bgl_ubo,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: doomed_ubo,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })
+        .unwrap();
+    gpu.destroy_buffer(doomed_ubo).unwrap();
+    assert!(matches!(
+        enc.render_pass(&gpu, None, &pass_desc, |rp| {
+            rp.set_bind_group(0, bg_doomed)
+        }),
+        Err(GpuError::InvalidHandle { kind: "buffer", .. })
+    ));
+
+    // 5. Compute `dispatch` without `set_pipeline` and with missing/incompatible bind group.
+    if gpu.capabilities().has_compute {
+        let cs = gpu
+            .create_shader(&ShaderDesc {
+                label: "h3_guard_cs".to_owned(),
+                wgsl: "@group(0) @binding(0) var<uniform> u: vec4<f32>;
+                       @compute @workgroup_size(1) fn cs_main() { _ = u; }"
+                    .to_owned(),
+            })
+            .unwrap();
+        let bgl_cs = gpu
+            .create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "h3_bgl_cs".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::COMPUTE,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                }],
+            })
+            .unwrap();
+        let cpipe = gpu
+            .create_compute_pipeline(&ComputePipelineDesc {
+                label: "h3_cpipe".to_owned(),
+                shader: cs,
+                entry_point: "cs_main".to_owned(),
+                bind_group_layouts: vec![bgl_cs],
+            })
+            .unwrap();
+        assert!(
+            enc.compute_pass(&gpu, "h3_unbound_cs", |cp| cp.dispatch(1, 1, 1))
+                .is_err()
+        );
+        assert!(
+            enc.compute_pass(&gpu, "h3_mismatch_bg_cs", |cp| {
+                cp.set_pipeline(cpipe)?;
+                cp.set_bind_group(0, bg_empty)?;
+                cp.dispatch(1, 1, 1)
+            })
+            .is_err()
+        );
+    }
+
+    gpu.try_submit(enc).unwrap();
+    gpu.destroy_buffer(ib_3_u16).unwrap();
+    gpu.destroy_buffer(vb_2_verts).unwrap();
+    gpu.destroy_texture(rt_mip2).unwrap();
+    gpu.destroy_texture(rt).unwrap();
+}

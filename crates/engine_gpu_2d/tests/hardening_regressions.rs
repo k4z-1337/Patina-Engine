@@ -8223,3 +8223,90 @@ fn repro_hardening2_sorting_group_mixed_blend_psd_and_shared_group_ordering() {
         (0, 0, 0)
     );
 }
+
+#[test]
+fn repro_hardening3_parse_aseprite_enforces_total_cel_bytes_before_single_frame_decompression() {
+    use engine_gpu_2d::{
+        AseBlendMode, AseCel2d, AseColorDepth, AseError, AseFrame2d, AseLayer2d, AsepriteDoc2d,
+        MAX_ASE_TOTAL_CEL_BYTES, encode_aseprite, parse_aseprite,
+    };
+
+    // Encode 1 compressed 16 MiB zero buffer (2048x2048x4 == 4096x4096x1 = 16,777,216 bytes -> ~16.3 KiB).
+    let base = AsepriteDoc2d {
+        width: 2048,
+        height: 2048,
+        color_depth: AseColorDepth::Rgba32,
+        transparent_index: 0,
+        palette: Vec::new(),
+        layers: vec![AseLayer2d {
+            index: 0,
+            name: "bg".to_owned(),
+            visible: true,
+            is_group: false,
+            blend_mode: AseBlendMode::Normal,
+            opacity: 255,
+        }],
+        frames: vec![AseFrame2d {
+            duration_ms: 100,
+            cels: vec![AseCel2d {
+                layer_index: 0,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                z_index: 0,
+                width: 2048,
+                height: 2048,
+                rgba8: vec![0u8; 2048 * 2048 * 4],
+            }],
+        }],
+        tags: Vec::new(),
+        slices: Vec::new(),
+    };
+    let mut bytes = encode_aseprite(&base, true);
+
+    // Re-tag header + Cel 0 as 4096x4096 Indexed8 (16 MiB raw indexed == 64 MiB expanded RGBA8 == MAX_ASE_TOTAL_CEL_BYTES).
+    bytes[8..10].copy_from_slice(&4096u16.to_le_bytes());
+    bytes[10..12].copy_from_slice(&4096u16.to_le_bytes());
+    bytes[12..14].copy_from_slice(&8u16.to_le_bytes());
+    let layer_chunk_len =
+        usize::try_from(u32::from_le_bytes(bytes[144..148].try_into().unwrap())).unwrap();
+    let cel0 = 144 + layer_chunk_len;
+    bytes[cel0 + 22..cel0 + 24].copy_from_slice(&4096u16.to_le_bytes());
+    bytes[cel0 + 24..cel0 + 26].copy_from_slice(&4096u16.to_le_bytes());
+
+    // Append a 2nd compressed cel (1x1 -> +4 RGBA8 bytes = 64 MiB + 4 > MAX_ASE_TOTAL_CEL_BYTES)
+    // in the SAME Frame 0 with invalid zlib bytes `[0xFF, 0xFF]`.
+    // Pre-fix: fails to check MAX_ASE_TOTAL_CEL_BYTES before allocating/decompressing into
+    // `raw_cels_deferred` and attempts decompression (returning DecompressionFailed instead of TooLarge).
+    let mut cel1 = Vec::with_capacity(28);
+    cel1.extend_from_slice(&28u32.to_le_bytes());
+    cel1.extend_from_slice(&0x2005u16.to_le_bytes());
+    cel1.extend_from_slice(&0u16.to_le_bytes());
+    cel1.extend_from_slice(&0i16.to_le_bytes());
+    cel1.extend_from_slice(&0i16.to_le_bytes());
+    cel1.push(255);
+    cel1.extend_from_slice(&2u16.to_le_bytes());
+    cel1.extend_from_slice(&0i16.to_le_bytes());
+    cel1.extend_from_slice(&[0u8; 5]);
+    cel1.extend_from_slice(&1u16.to_le_bytes());
+    cel1.extend_from_slice(&1u16.to_le_bytes());
+    cel1.extend_from_slice(&[0xFF, 0xFF]);
+    bytes.extend_from_slice(&cel1);
+
+    let total_len = u32::try_from(bytes.len()).unwrap();
+    let frame0_len = u32::try_from(bytes.len() - 128).unwrap();
+    bytes[0..4].copy_from_slice(&total_len.to_le_bytes());
+    bytes[128..132].copy_from_slice(&frame0_len.to_le_bytes());
+    bytes[134..136].copy_from_slice(&3u16.to_le_bytes());
+    bytes[140..144].copy_from_slice(&3u32.to_le_bytes());
+
+    assert_eq!(
+        parse_aseprite(&bytes),
+        Err(AseError::TooLarge {
+            context: "total_cel_bytes",
+            actual: MAX_ASE_TOTAL_CEL_BYTES + 4,
+            limit: MAX_ASE_TOTAL_CEL_BYTES,
+        }),
+        "CHUNK_CEL must enforce MAX_ASE_TOTAL_CEL_BYTES before allocating/decompressing into raw_cels_deferred"
+    );
+}

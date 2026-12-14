@@ -49,8 +49,14 @@ pub const MAX_GLB_NODES: u32 = 4096;
 pub const MAX_GLB_SCENE_DEPTH: u32 = 64;
 /// Explicit policy cap on expanded scene instances emitted by [`GlbAsset3d::resolve_scene_instances`].
 pub const MAX_GLB_SCENE_INSTANCES: u32 = 4096;
+/// Explicit policy cap on animation clips per `.glb` file.
+pub const MAX_GLB_ANIMATIONS: u32 = 64;
+/// Explicit policy cap on sampler channels per animation clip.
+pub const MAX_GLB_ANIM_CHANNELS: u32 = 512;
 /// Explicit policy cap on keyframes per animation sampler channel.
 pub const MAX_GLB_ANIM_KEYFRAMES: u32 = 65_536;
+/// Explicit policy cap on cumulative animation keyframes across all clips and channels per `.glb` file.
+pub const MAX_GLB_TOTAL_ANIM_KEYFRAMES: u64 = 262_144;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION: u32 = 2;
@@ -2497,8 +2503,25 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
     };
 
     // Parse animations referencing mapped skeleton joints
+    let anim_count_u64 = u64::try_from(root.animations.len()).unwrap_or(u64::MAX);
+    if anim_count_u64 > u64::from(MAX_GLB_ANIMATIONS) {
+        return Err(GlbError::TooLarge {
+            context: "glb_animations",
+            actual: anim_count_u64,
+            limit: u64::from(MAX_GLB_ANIMATIONS),
+        });
+    }
+    let mut cumulative_anim_keyframes: u64 = 0;
     let mut animations = Vec::new();
     for (anim_i, anim) in root.animations.iter().enumerate() {
+        let ch_count_u64 = u64::try_from(anim.channels.len()).unwrap_or(u64::MAX);
+        if ch_count_u64 > u64::from(MAX_GLB_ANIM_CHANNELS) {
+            return Err(GlbError::TooLarge {
+                context: "animation_channels",
+                actual: ch_count_u64,
+                limit: u64::from(MAX_GLB_ANIM_CHANNELS),
+            });
+        }
         let mut by_joint = std::collections::BTreeMap::<u32, JointChannel3d>::new();
         let mut duration = 0.0f32;
         for ch in &anim.channels {
@@ -2523,6 +2546,15 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     context: "animation_keyframes",
                     actual: u64::from(times_slice.count),
                     limit: u64::from(MAX_GLB_ANIM_KEYFRAMES),
+                });
+            }
+            cumulative_anim_keyframes =
+                cumulative_anim_keyframes.saturating_add(u64::from(times_slice.count));
+            if cumulative_anim_keyframes > MAX_GLB_TOTAL_ANIM_KEYFRAMES {
+                return Err(GlbError::TooLarge {
+                    context: "total_animation_keyframes",
+                    actual: cumulative_anim_keyframes,
+                    limit: MAX_GLB_TOTAL_ANIM_KEYFRAMES,
                 });
             }
             let times = read_scalars_f32(&times_slice)?;

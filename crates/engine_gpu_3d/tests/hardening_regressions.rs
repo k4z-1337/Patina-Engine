@@ -8432,3 +8432,250 @@ fn repro_hardening2_glb_step_tracks_hold_without_interpolation_and_roundtrip() {
     let reparsed = parse_glb(&reencoded).expect("parse_glb failed on re-encoded STEP glb");
     check_step_clip(&reparsed.animations[0], "roundtrip_glb");
 }
+
+#[test]
+fn repro_hardening4_parse_glb_caps_cumulative_animation_keyframes_and_channels() {
+    use engine_gpu_3d::{GlbError, parse_glb};
+
+    // One 50,000-sample SCALAR timestamp buffer (200 KiB) + one 50,000-sample normalized BYTE
+    // VEC4 rotation buffer (200 KiB) aliased across 16 animation clips (= 800,000 cumulative
+    // keyframes from a ~400 KiB `.glb`). Must be rejected by explicit cumulative policy cap!
+    let k_per_ch: u32 = 50_000;
+    let k_usize = usize::try_from(k_per_ch).unwrap();
+    let mut bin = vec![0_u8; 36 + k_usize * 4];
+    bin.extend([0_u8, 0, 0, 127].repeat(k_usize));
+    let total_bin = bin.len();
+    let anims_json = (0..16)
+        .map(|_| {
+            r#"{"samplers":[{"input":1,"output":2}],"channels":[{"sampler":0,"target":{"node":0,"path":"rotation"}}]}"#
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{total_bin}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":200000}},{{"buffer":0,"byteOffset":200036,"byteLength":200000}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":{k_per_ch},"type":"SCALAR"}},{{"bufferView":2,"componentType":5120,"normalized":true,"count":{k_per_ch},"type":"VEC4"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"skins":[{{"joints":[0]}}],"nodes":[{{"name":"joint0"}},{{"name":"mesh","mesh":0,"skin":0}}],"scenes":[{{"nodes":[0,1]}}],"scene":0,"animations":[{anims_json}]}}"#
+    );
+    let res = parse_glb(&pack_raw_glb(&json, &bin));
+    assert!(
+        matches!(res, Err(GlbError::TooLarge { .. })),
+        "aliased animation samplers exceeding cumulative keyframe cap must return GlbError::TooLarge, got ok={}",
+        res.is_ok()
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
+fn repro_hardening4_validate_external_target_rejects_non_attachment_msaa_multimip_before_resizing()
+{
+    use engine_gpu::{
+        ClearColor, GpuDevice, GpuError, NegotiationPolicy, TextureDesc, TextureFormat,
+        TextureUsage,
+    };
+    use engine_gpu_3d::{
+        ExternalTarget3d, Renderer3d, Renderer3dConfig, Scene3d, SharedDepthPhase3d,
+        SharedDepthTarget3d, TargetLoadOp3d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            enable_cel_outlines: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let scene = Scene3d::default();
+
+    // 1. 128x128 non-RENDER_ATTACHMENT target must fail upfront in `validate_external_target`
+    //    BEFORE `encode_to_target` resizes `Renderer3d` from 64x64 to 128x128 or records passes!
+    let sampled_only_128 = gpu
+        .create_texture(&TextureDesc {
+            label: "h4_sampled_only_128".to_owned(),
+            width: 128,
+            height: 128,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let mut enc = gpu.create_encoder("h4_ext_guard_enc");
+    let bad_usage_res = r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene,
+        ExternalTarget3d {
+            texture: sampled_only_128,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [128, 128],
+            viewport_rect_px: [0, 0, 128, 128],
+            load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+        },
+    );
+    assert!(matches!(
+        bad_usage_res,
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert_eq!(
+        r.dimensions(),
+        (64, 64),
+        "rejected ExternalTarget3d lacking RENDER_ATTACHMENT must NOT resize Renderer3d before failing"
+    );
+
+    // 2. 128x128 multi-mip (`mip_levels: 2`) target must also fail upfront before resizing `r`!
+    let mip2_128 = gpu
+        .create_texture(&TextureDesc {
+            label: "h4_mip2_128".to_owned(),
+            width: 128,
+            height: 128,
+            mip_levels: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let bad_mip_res = r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene,
+        ExternalTarget3d {
+            texture: mip2_128,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [128, 128],
+            viewport_rect_px: [0, 0, 128, 128],
+            load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+        },
+    );
+    assert!(matches!(
+        bad_mip_res,
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert_eq!(
+        r.dimensions(),
+        (64, 64),
+        "rejected multi-mip ExternalTarget3d must NOT resize Renderer3d before failing"
+    );
+
+    // 3. 128x128 multisampled (`sample_count: 4`) target must fail upfront before resizing `r`!
+    let mut msaa_tex_opt = None;
+    if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+        let msaa4_128 = gpu
+            .create_texture(&TextureDesc {
+                label: "h4_msaa4_128".to_owned(),
+                width: 128,
+                height: 128,
+                sample_count: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let bad_msaa_res = r.encode_to_target(
+            &mut gpu,
+            &mut enc,
+            &scene,
+            ExternalTarget3d {
+                texture: msaa4_128,
+                format: TextureFormat::Rgba8Unorm,
+                target_size_px: [128, 128],
+                viewport_rect_px: [0, 0, 128, 128],
+                load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+            },
+        );
+        assert!(matches!(
+            bad_msaa_res,
+            Err(GpuError::InvalidDescriptor { .. })
+        ));
+        assert_eq!(
+            r.dimensions(),
+            (64, 64),
+            "rejected multisampled ExternalTarget3d must NOT resize Renderer3d before failing"
+        );
+        msaa_tex_opt = Some(msaa4_128);
+    }
+
+    // 4. Non-finite ClearColor on a valid 128x128 1x attachment must also fail upfront before resizing `r`!
+    let valid_128 = gpu
+        .create_texture(&TextureDesc {
+            label: "h4_valid_128".to_owned(),
+            width: 128,
+            height: 128,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let bad_clear_res = r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene,
+        ExternalTarget3d {
+            texture: valid_128,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [128, 128],
+            viewport_rect_px: [0, 0, 128, 128],
+            load_op: TargetLoadOp3d::Clear(ClearColor {
+                r: f64::NAN,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            }),
+        },
+    );
+    assert!(matches!(
+        bad_clear_res,
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert_eq!(r.dimensions(), (64, 64));
+
+    // 5. SharedDepthTarget3d lacking RENDER_ATTACHMENT must also fail upfront even on Transparent phase.
+    let depth_128 = gpu
+        .create_texture(&TextureDesc {
+            label: "h4_depth_128".to_owned(),
+            width: 128,
+            height: 128,
+            format: TextureFormat::Depth24PlusStencil8,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let bad_sd_res = r.encode_oblique_shared_depth(
+        &mut gpu,
+        &mut enc,
+        &scene,
+        SharedDepthTarget3d {
+            color: sampled_only_128,
+            lamp_share: None,
+            depth_stencil: depth_128,
+            target_size_px: [128, 128],
+            viewport_rect_px: None,
+            scissor_rect_px: None,
+            clear_color: None,
+            clear_depth: None,
+        },
+        SharedDepthPhase3d::Transparent,
+    );
+    assert!(matches!(
+        bad_sd_res,
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert_eq!(r.dimensions(), (64, 64));
+
+    gpu.try_submit(enc).unwrap();
+    if let Some(t) = msaa_tex_opt {
+        gpu.destroy_texture(t).unwrap();
+    }
+    gpu.destroy_texture(depth_128).unwrap();
+    gpu.destroy_texture(valid_128).unwrap();
+    gpu.destroy_texture(mip2_128).unwrap();
+    gpu.destroy_texture(sampled_only_128).unwrap();
+    r.destroy(&mut gpu).unwrap();
+}

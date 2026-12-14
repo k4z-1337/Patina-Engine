@@ -136,12 +136,13 @@ pub use foliage3d::{
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
 pub use gltf_glb::{
     GlbAsset3d, GlbError, GlbImageRgba8, GlbMaterialTextures3d, GlbNode3d, GlbPrimitive3d,
-    GlbSceneInstance3d, GlbSceneMeshInput, GlbSceneNodeInput, MAX_GLB_ANIM_KEYFRAMES,
-    MAX_GLB_BYTES, MAX_GLB_IMAGE_BYTES, MAX_GLB_IMAGE_DIM, MAX_GLB_IMAGES, MAX_GLB_INDICES,
-    MAX_GLB_JSON_BYTES, MAX_GLB_NODES, MAX_GLB_PRIMITIVES, MAX_GLB_SCENE_DEPTH,
-    MAX_GLB_SCENE_INSTANCES, MAX_GLB_TOTAL_IMAGE_BYTES, MAX_GLB_TOTAL_INDICES,
-    MAX_GLB_TOTAL_MORPH_DELTAS, MAX_GLB_TOTAL_VERTICES, MAX_GLB_VERTICES, encode_glb,
-    encode_glb_scene, encode_glb_with_morph_targets, encode_glb_with_pbr_and_emissive_textures,
+    GlbSceneInstance3d, GlbSceneMeshInput, GlbSceneNodeInput, MAX_GLB_ANIM_CHANNELS,
+    MAX_GLB_ANIM_KEYFRAMES, MAX_GLB_ANIMATIONS, MAX_GLB_BYTES, MAX_GLB_IMAGE_BYTES,
+    MAX_GLB_IMAGE_DIM, MAX_GLB_IMAGES, MAX_GLB_INDICES, MAX_GLB_JSON_BYTES, MAX_GLB_NODES,
+    MAX_GLB_PRIMITIVES, MAX_GLB_SCENE_DEPTH, MAX_GLB_SCENE_INSTANCES, MAX_GLB_TOTAL_ANIM_KEYFRAMES,
+    MAX_GLB_TOTAL_IMAGE_BYTES, MAX_GLB_TOTAL_INDICES, MAX_GLB_TOTAL_MORPH_DELTAS,
+    MAX_GLB_TOTAL_VERTICES, MAX_GLB_VERTICES, encode_glb, encode_glb_scene,
+    encode_glb_with_morph_targets, encode_glb_with_pbr_and_emissive_textures,
     encode_glb_with_textures, is_mirrored_winding, parse_glb,
 };
 pub use ibl::{
