@@ -3423,16 +3423,9 @@ impl StudioState {
     /// On failure, surfaces `last_error_banner` and keeps any open `SaveSceneAs` modal open (`#195`)!
     #[cfg(not(target_family = "wasm"))]
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
-        // Spelled before the write, which may create the map's folder.
-        let spelled = self.in_project_spelling(path);
-        // A map held in another tab is refused through folders the write creates too.
-        let checked = self.ensure_map_target_available(&spelled).and_then(|()| {
-            match self.held_map_through_created_folders(path) {
-                Some(held) => self.ensure_map_target_available(&held),
-                None => Ok(()),
-            }
-        });
-        if let Err(err) = checked {
+        // Spelled before the write, with the folders it makes judged as they will resolve.
+        let spelled = self.save_as_spelling(path);
+        if let Err(err) = self.ensure_map_target_available(&spelled) {
             self.last_error_banner = Some(err.to_string());
             return Err(err);
         }
@@ -5352,62 +5345,6 @@ end
             .replace('\\', "/")
     }
 
-    /// The spelling of the map that a Save Scene As to `path` writes over through folders the
-    /// save creates (`newdir/../scenes/…`), which do not resolve before the write: the folder is
-    /// judged as it resolves once they exist ([`folder_once_created`]). The map shown or a map
-    /// held in another tab is matched as [`Self::in_project_spelling`] matches one for a folder
-    /// that exists: under a spelling inside the project, the map shown first. `None` when
-    /// `path` is not written inside the project folder, when its folder exists (that spelling
-    /// judges both), when `path` is already the key of the map shown, of a held map or of a map
-    /// tab (judged as written, as that spelling judges it), or when it leads out of the project
-    /// or to no such map.
-    ///
-    /// Only where a `..` after a link is taken from where the link leads (Unix). Elsewhere
-    /// (Windows) a `..` is taken by its spelling before any link, so the folder resolves before
-    /// the write and that spelling judges it.
-    #[cfg(not(target_family = "wasm"))]
-    fn held_map_through_created_folders(&self, path: &Path) -> Option<PathBuf> {
-        if !cfg!(unix) {
-            return None;
-        }
-        let root = self.files.project_root.as_ref()?;
-        path.strip_prefix(root).ok()?;
-        let key = self.written_map_key(path);
-        let tab = |tab: &OpenTabKind| matches!(tab, OpenTabKind::MapScene { rel_path } if *rel_path == key);
-        if key == self.current_map_path()
-            || self.parked_maps.contains_key(&key)
-            || self.files.open_tabs.iter().any(tab)
-        {
-            return None;
-        }
-        let (folder, name) = (path.parent()?, path.file_name()?);
-        let resolve = |p: &Path| {
-            if p.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                p
-            }
-            .canonicalize()
-        };
-        if resolve(folder).is_ok() {
-            return None;
-        }
-        let real_folder = folder_once_created(folder)?;
-        if !real_folder.starts_with(resolve(root).ok()?) {
-            return None;
-        }
-        std::iter::once(&self.scene_path)
-            .chain(self.parked_maps.values().map(|map| &map.scene_path))
-            .find(|spelled| {
-                spelled.starts_with(root)
-                    && spelled.file_name() == Some(name)
-                    && spelled
-                        .parent()
-                        .and_then(|f| resolve(f).ok())
-                        .is_some_and(|f| f == real_folder)
-            })
-            .cloned()
-    }
     /// The spelling a map of the current project is held under, so that one map has one tab
     /// key, held copy and save target however its folder is spelled (through `..` or a link),
     /// as reopening a project compares folders. Studio works it out once for each path it is
@@ -5429,8 +5366,32 @@ end
     /// holds (through a link inside the project, it keeps the link's spelling, as before). A
     /// map file that is itself a link is never resolved, so it keeps its own name; its recovery
     /// copy sits beside it.
+    ///
+    /// Open Scene takes this spelling: a path through a folder that does not exist names no
+    /// file. Save Scene As takes [`Self::save_as_spelling`].
     #[cfg(not(target_family = "wasm"))]
     fn in_project_spelling(&self, path: &Path) -> PathBuf {
+        self.map_spelling(path, false)
+    }
+
+    /// The spelling a Save Scene As to `path` holds the map under, and checks for unsaved edits
+    /// in another tab, before anything is written: [`Self::in_project_spelling`]'s, with a
+    /// folder the save makes (`newdir/../scenes/…`, `newdir/sub/..`) judged as it resolves once
+    /// made ([`folder_once_created`]), so the path is spelled as its twin through an existing
+    /// folder is (that map's spelling, or Files').
+    ///
+    /// Only where a `..` after a link is taken from where the link leads (Unix). Elsewhere
+    /// (Windows) a `..` is taken by its spelling before any link: such a folder resolves before
+    /// the write when the folder it climbs back to exists, and is otherwise kept as written.
+    #[cfg(not(target_family = "wasm"))]
+    fn save_as_spelling(&self, path: &Path) -> PathBuf {
+        self.map_spelling(path, cfg!(unix))
+    }
+
+    /// [`Self::in_project_spelling`], judging a folder that does not resolve as it resolves once
+    /// a save has made it when `folders_made`.
+    #[cfg(not(target_family = "wasm"))]
+    fn map_spelling(&self, path: &Path, folders_made: bool) -> PathBuf {
         let written = || path.to_path_buf();
         let Some(root) = &self.files.project_root else {
             return written();
@@ -5456,7 +5417,12 @@ end
             }
             .canonicalize()
         };
-        let (Ok(real_folder), Ok(real_root)) = (resolve(folder), resolve(root)) else {
+        let real_folder = match resolve(folder) {
+            Ok(real) => Some(real),
+            Err(_) if folders_made => folder_once_created(folder),
+            Err(_) => None,
+        };
+        let (Some(real_folder), Ok(real_root)) = (real_folder, resolve(root)) else {
             return written();
         };
         let Ok(real_rel) = real_folder.strip_prefix(&real_root) else {
@@ -5495,7 +5461,7 @@ end
     }
 
     /// Refuses a map target that a map with unsaved edits in another tab is held under: Save
-    /// Scene As's, spelled as [`StudioState::in_project_spelling`] gives it, or a new or sample
+    /// Scene As's, spelled as [`StudioState::save_as_spelling`] gives it, or a new or sample
     /// map's, as written.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn ensure_map_target_available(
@@ -5552,9 +5518,9 @@ end
     }
 
     /// A map's project-relative identity also stays valid while a script or preview is selected.
-    /// Open Scene and saving store `scene_path` as [`StudioState::in_project_spelling`] gives it,
-    /// and the other ways a map is shown store it as its tab names it, so its key as written is
-    /// the map's key.
+    /// Open Scene and Save Scene As store `scene_path` as [`StudioState::in_project_spelling`]
+    /// and [`StudioState::save_as_spelling`] give it, and the other ways a map is shown store it
+    /// as its tab names it, so its key as written is the map's key.
     pub(crate) fn current_map_path(&self) -> String {
         #[cfg(not(target_family = "wasm"))]
         {
@@ -6693,12 +6659,14 @@ mod same_folder_tests {
 }
 
 /// The folder `path` names once a save has created the folders it lacks, as
-/// `std::fs::create_dir_all` makes them on Unix: `None` when that cannot be told. Each step that exists
-/// is resolved by the file system, so a link is followed before a `..` after it is taken. A step
-/// that does not exist (nothing at all is there, not even a broken link) is a real folder the
-/// save creates, so a `..` after it returns to the folder it is made in. A `..` is never taken
-/// across a step that exists by its spelling alone. A step that exists but cannot be resolved (a
-/// broken link, a file, an unreadable folder) gives `None`, as the save would fail there.
+/// `std::fs::create_dir_all` makes them on Unix: `None` when that cannot be told. Each step
+/// that exists is resolved by the file system, so a link is followed before a `..` after it is
+/// taken. A step that does not exist (nothing at all is there, not even a broken link) is a
+/// real folder the save creates, so a `..` after it returns to the folder it is made in. A `..`
+/// is never taken across a step that exists by its spelling alone. A step that exists but is
+/// not a folder that resolves (a broken link, a file, an unreadable folder) gives `None`: the
+/// save fails there, unless an earlier step of the same path makes a broken link's target
+/// (`newdir/../lv` with `lv` leading to `newdir`), which is judged as written (item 166).
 #[cfg(not(target_family = "wasm"))]
 fn folder_once_created(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
@@ -6721,7 +6689,8 @@ fn folder_once_created(path: &Path) -> Option<PathBuf> {
             Component::Normal(name) => {
                 let next = folder.join(name);
                 match next.canonicalize() {
-                    Ok(real) => folder = real,
+                    Ok(real) if real.is_dir() => folder = real,
+                    Ok(_) => return None,
                     Err(_)
                         if std::fs::symlink_metadata(&next)
                             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
@@ -6779,8 +6748,14 @@ mod folder_once_created_tests {
             judged("newdir/../../outside"),
             Some(root.parent().unwrap().join("outside"))
         );
-        // A broken link, or a step through a file, is not a folder the save creates.
-        for spelled in ["broken/..", "broken/x/..", "file/x/.."] {
+        // A broken link, a file, or a step through a file, is not a folder the save creates.
+        for spelled in [
+            "broken/..",
+            "broken/x/..",
+            "file/x/..",
+            "newdir/../file",
+            "newdir/../scenes/../file",
+        ] {
             assert_eq!(judged(spelled), None, "{spelled}");
         }
     }
