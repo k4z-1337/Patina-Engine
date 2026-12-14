@@ -98,17 +98,24 @@ pub(crate) fn literal_token_span(source: &str, expr: &Expr) -> Option<Span> {
     if !expression.starts_with('(') {
         return Some(span);
     }
-    // Grouped expressions in this grammar occupy one line. Reuse the lexer so quoted
-    // parentheses, escape sequences and Unicode columns keep their original meaning.
+    // Reuse the lexer so quoted parentheses, escape sequences and Unicode columns keep their
+    // original meaning. The token starts on the group's first line (after its `(`); a text can
+    // end on a later one, past a line break taken by a backslash, at that line's own column.
     let token = lex(expression, 0, &mut Vec::new())
         .into_iter()
         .find(|t| matches!(&t.kind, TokKind::Str(_) | TokKind::Ident(_)))?
         .span;
+    let end_line = span.line + (token.end_line - 1);
     Some(Span {
         start: span.start + token.start,
         end: span.start + token.end,
         col: span.col + token.col - 1,
-        end_col: span.col + token.end_col - 1,
+        end_col: if token.end_line == 1 {
+            span.col + token.end_col - 1
+        } else {
+            token.end_col
+        },
+        end_line,
         ..span
     })
 }
@@ -187,7 +194,15 @@ fn lex(source: &str, start: usize, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Tok
                         if i < len {
                             let esc = source[i..].chars().next().unwrap_or('\0');
                             i += esc.len_utf8();
-                            col += 1;
+                            if esc == '\n' {
+                                // A line break taken by a backslash (its meaning unchanged: the
+                                // text goes on) is still a line break: what follows is on the
+                                // next line, from its first column, as its bytes are.
+                                line += 1;
+                                col = 1;
+                            } else {
+                                col += 1;
+                            }
                             match esc {
                                 '"' => val.push('"'),
                                 '\\' => val.push('\\'),

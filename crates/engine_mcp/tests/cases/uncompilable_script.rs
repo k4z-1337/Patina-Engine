@@ -6567,6 +6567,118 @@ fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
     }
 }
 
+/// Guide whose welcome text goes on below a line break taken by a backslash, with an unknown name
+/// on the continued line or below it: Studio's validation, MCP's `scene_validate` and Studio's
+/// script editor all tell it on the line and column its bytes are on. They used to tell it a line
+/// too low, and on the continued line at a column counted from the line above (item 181). The
+/// continued text alone compiles, as before, and the guide keeps its bytes.
+#[test]
+fn a_diagnostic_after_an_escaped_line_break_is_told_where_its_bytes_are_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+    let (welcome, care) = ("Meadowbrook! The old bridge", "to player\n    end\n  end");
+    assert!(own.contains(welcome) && own.contains(care));
+    let continued = own.replacen(welcome, "Meadowbrook!\\\nThe old bridge", 1);
+    // (place in the text, the name told)
+    let unknown = |text: &str, at: &str, name: &str| -> (String, usize) {
+        let text = text.replacen(at, &at.replacen("player", name, 1), 1);
+        let byte = text.find(name).unwrap();
+        (text, byte)
+    };
+    let (on_it, on_it_at) = unknown(&continued, "here.\" to player", "playr");
+    let (below, below_at) = unknown(&continued, care, "playz");
+    for (text, refused) in [
+        (on_it.clone(), Some((8, 37, on_it_at, "playr"))),
+        (below.clone(), Some((11, 65, below_at, "playz"))),
+        (continued.clone(), None),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32, u32, u32)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    format!("{} {}", d.code, d.title),
+                    d.span.line,
+                    d.span.col,
+                    d.span.start,
+                    d.span.end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the guide keeps its bytes"
+        );
+        let Some((line, column, byte, name)) = refused else {
+            assert_eq!(in_studio, as_own, "{text:?}");
+            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            continue;
+        };
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0102", "title": format!("Unknown name `{name}`"), "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+        assert_eq!(editor.len(), 1, "{text:?}: {editor:?}");
+        let (title, l, c, start, end) = editor[0].clone();
+        assert_eq!(
+            (title.as_str(), l, c),
+            (
+                format!("PS0102 Unknown name `{name}`").as_str(),
+                line,
+                column
+            ),
+            "{text:?}"
+        );
+        let bytes = &text[usize::try_from(start).unwrap()..usize::try_from(end).unwrap()];
+        assert_eq!(
+            (bytes, usize::try_from(start).unwrap()),
+            (name, byte),
+            "{text:?}"
+        );
+        // The line and column, counted from the text itself.
+        let before = &text[..byte];
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let counted = (
+            before.matches('\n').count() + 1,
+            before[line_start..].chars().count() + 1,
+        );
+        assert_eq!(
+            (
+                usize::try_from(line).unwrap(),
+                usize::try_from(column).unwrap()
+            ),
+            counted,
+            "{text:?}"
+        );
+    }
+}
+
 /// Guide with an asset type left without its `>` (`Asset<Item`), on a param or a signal's
 /// parameter, is refused alike by Studio's validation, MCP's `scene_validate` and Studio's script
 /// editor, with PS0001 "Expected `>`" where the `>` was expected; it used to compile as if closed
