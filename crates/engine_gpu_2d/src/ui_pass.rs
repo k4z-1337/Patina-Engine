@@ -21,10 +21,10 @@ use std::collections::BTreeMap;
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
-    BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferDesc, BufferHandle,
-    BufferRingDesc, BufferUsage, ClearColor, ColorAttachment, ColorTarget, ColorTargetState,
-    CullMode, DynamicBufferRing, FrameEncoder, GpuDevice, GpuError, LoadOp, PrimitiveTopology,
-    RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, ShaderDesc, ShaderHandle,
+    BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode, BufferRingDesc, BufferUsage,
+    ClearColor, ColorAttachment, ColorTarget, ColorTargetState, CullMode, DynamicBufferRing,
+    EncoderLifecycleToken, FrameEncoder, GpuDevice, GpuError, LoadOp, PrimitiveTopology,
+    RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, RingSlice, ShaderDesc, ShaderHandle,
     ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
@@ -725,8 +725,6 @@ pub fn ui_composite_cpu_2d(
 /// Allocates **zero** `Rgba8Unorm` canvas texture until a frame submits at least 1 visible UI quad.
 pub struct UiLayer2dPass {
     white_tex: TextureHandle,
-    canvas_ubo: BufferHandle,
-    composite_ubo: BufferHandle,
     quad_bgl: BindGroupLayoutHandle,
     composite_bgl: BindGroupLayoutHandle,
     quad_shader: ShaderHandle,
@@ -734,12 +732,12 @@ pub struct UiLayer2dPass {
     quad_pipeline: RenderPipelineHandle,
     composite_pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
     inst_ring: DynamicBufferRing,
+    ubo_ring: DynamicBufferRing,
+    active_encoder_token: Option<EncoderLifecycleToken>,
     canvas_tex: Option<(TextureHandle, [u32; 2])>,
-    composite_bg: Option<(TextureHandle, BindGroupHandle)>,
-    quad_bgs: Vec<(TextureHandle, BindGroupHandle)>,
-    retired_bgs: Vec<BindGroupHandle>,
-    retired_rings: Vec<DynamicBufferRing>,
-    retired_canvases: Vec<TextureHandle>,
+    retired_bgs: Vec<(u8, Option<EncoderLifecycleToken>, BindGroupHandle)>,
+    retired_rings: Vec<(u8, Option<EncoderLifecycleToken>, DynamicBufferRing)>,
+    retired_canvases: Vec<(u8, Option<EncoderLifecycleToken>, TextureHandle)>,
     scratch_batches: Vec<(TextureHandle, u32, u32)>,
     scratch_instances: Vec<UiQuadInstance2d>,
 }
@@ -767,31 +765,6 @@ impl UiLayer2dPass {
             return Err(err);
         }
 
-        let canvas_ubo = match gpu.create_buffer(&BufferDesc {
-            label: "ui_layer_2d_canvas_ubo".to_owned(),
-            size_bytes: u64::try_from(std::mem::size_of::<UiCanvasUniform2d>()).unwrap_or(16),
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        }) {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = gpu.destroy_texture(white_tex);
-                return Err(err);
-            }
-        };
-
-        let composite_ubo = match gpu.create_buffer(&BufferDesc {
-            label: "ui_layer_2d_composite_ubo".to_owned(),
-            size_bytes: u64::try_from(std::mem::size_of::<UiCompositeUniform2d>()).unwrap_or(32),
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        }) {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = gpu.destroy_buffer(canvas_ubo);
-                let _ = gpu.destroy_texture(white_tex);
-                return Err(err);
-            }
-        };
-
         let entries = vec![
             BindGroupLayoutEntry {
                 binding: 0,
@@ -813,8 +786,6 @@ impl UiLayer2dPass {
         }) {
             Ok(l) => l,
             Err(err) => {
-                let _ = gpu.destroy_buffer(composite_ubo);
-                let _ = gpu.destroy_buffer(canvas_ubo);
                 let _ = gpu.destroy_texture(white_tex);
                 return Err(err);
             }
@@ -827,8 +798,6 @@ impl UiLayer2dPass {
             Ok(l) => l,
             Err(err) => {
                 let _ = gpu.destroy_bind_group_layout(quad_bgl);
-                let _ = gpu.destroy_buffer(composite_ubo);
-                let _ = gpu.destroy_buffer(canvas_ubo);
                 let _ = gpu.destroy_texture(white_tex);
                 return Err(err);
             }
@@ -842,8 +811,6 @@ impl UiLayer2dPass {
             Err(err) => {
                 let _ = gpu.destroy_bind_group_layout(composite_bgl);
                 let _ = gpu.destroy_bind_group_layout(quad_bgl);
-                let _ = gpu.destroy_buffer(composite_ubo);
-                let _ = gpu.destroy_buffer(canvas_ubo);
                 let _ = gpu.destroy_texture(white_tex);
                 return Err(err);
             }
@@ -858,8 +825,6 @@ impl UiLayer2dPass {
                 let _ = gpu.destroy_shader(quad_shader);
                 let _ = gpu.destroy_bind_group_layout(composite_bgl);
                 let _ = gpu.destroy_bind_group_layout(quad_bgl);
-                let _ = gpu.destroy_buffer(composite_ubo);
-                let _ = gpu.destroy_buffer(canvas_ubo);
                 let _ = gpu.destroy_texture(white_tex);
                 return Err(err);
             }
@@ -907,8 +872,6 @@ impl UiLayer2dPass {
                 let _ = gpu.destroy_shader(quad_shader);
                 let _ = gpu.destroy_bind_group_layout(composite_bgl);
                 let _ = gpu.destroy_bind_group_layout(quad_bgl);
-                let _ = gpu.destroy_buffer(composite_ubo);
-                let _ = gpu.destroy_buffer(canvas_ubo);
                 let _ = gpu.destroy_texture(white_tex);
                 return Err(err);
             }
@@ -930,8 +893,28 @@ impl UiLayer2dPass {
                 let _ = gpu.destroy_shader(quad_shader);
                 let _ = gpu.destroy_bind_group_layout(composite_bgl);
                 let _ = gpu.destroy_bind_group_layout(quad_bgl);
-                let _ = gpu.destroy_buffer(composite_ubo);
-                let _ = gpu.destroy_buffer(canvas_ubo);
+                let _ = gpu.destroy_texture(white_tex);
+                return Err(err);
+            }
+        };
+
+        let ubo_ring = match DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "ui_layer_2d_ubo_ring".to_owned(),
+                bytes_per_frame: 4096,
+                frames_in_flight: 3,
+                usage: BufferUsage::UNIFORM,
+            },
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = inst_ring.destroy(gpu);
+                let _ = gpu.destroy_render_pipeline(quad_pipeline);
+                let _ = gpu.destroy_shader(composite_shader);
+                let _ = gpu.destroy_shader(quad_shader);
+                let _ = gpu.destroy_bind_group_layout(composite_bgl);
+                let _ = gpu.destroy_bind_group_layout(quad_bgl);
                 let _ = gpu.destroy_texture(white_tex);
                 return Err(err);
             }
@@ -939,8 +922,6 @@ impl UiLayer2dPass {
 
         Ok(Self {
             white_tex,
-            canvas_ubo,
-            composite_ubo,
             quad_bgl,
             composite_bgl,
             quad_shader,
@@ -948,9 +929,9 @@ impl UiLayer2dPass {
             quad_pipeline,
             composite_pipelines: Vec::new(),
             inst_ring,
+            ubo_ring,
+            active_encoder_token: None,
             canvas_tex: None,
-            composite_bg: None,
-            quad_bgs: Vec::new(),
             retired_bgs: Vec::new(),
             retired_rings: Vec::new(),
             retired_canvases: Vec::new(),
@@ -959,26 +940,49 @@ impl UiLayer2dPass {
         })
     }
 
-    /// Advances the per-frame instance buffer ring and reclaims retired resources from prior frames.
+    /// Advances per-frame instance/uniform buffer rings (once no open encoder is still recording)
+    /// and reclaims 3-frame-retired resources from completed frames.
     pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
-        self.inst_ring.begin_frame();
-        for bg in self.retired_bgs.drain(..) {
-            let _ = gpu.destroy_bind_group(bg);
+        let encoder_open = self
+            .active_encoder_token
+            .as_ref()
+            .is_some_and(|tok| !tok.is_finished());
+        if !encoder_open {
+            self.active_encoder_token = None;
+            self.inst_ring.begin_frame();
+            self.ubo_ring.begin_frame();
         }
-        for ring in self.retired_rings.drain(..) {
-            let _ = ring.destroy(gpu);
-        }
-        for tex in self.retired_canvases.drain(..) {
-            let _ = gpu.destroy_texture(tex);
-        }
-        // Prune cached quad bind groups whose caller-owned texture was destroyed.
-        self.quad_bgs.retain(|&(th, bg)| {
-            if th == self.white_tex || gpu.texture_format(th).is_ok() {
-                true
-            } else {
-                let _ = gpu.destroy_bind_group(bg);
-                false
+        self.retired_bgs.retain_mut(|(left, tok, bg)| {
+            if tok.as_ref().is_none_or(EncoderLifecycleToken::is_finished) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    let _ = gpu.destroy_bind_group(*bg);
+                    return false;
+                }
             }
+            true
+        });
+        let mut kept_rings = Vec::with_capacity(self.retired_rings.len());
+        for (mut left, tok, ring) in self.retired_rings.drain(..) {
+            if tok.as_ref().is_none_or(EncoderLifecycleToken::is_finished) {
+                left = left.saturating_sub(1);
+                if left == 0 {
+                    let _ = ring.destroy(gpu);
+                    continue;
+                }
+            }
+            kept_rings.push((left, tok, ring));
+        }
+        self.retired_rings = kept_rings;
+        self.retired_canvases.retain_mut(|(left, tok, tex)| {
+            if tok.as_ref().is_none_or(EncoderLifecycleToken::is_finished) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    let _ = gpu.destroy_texture(*tex);
+                    return false;
+                }
+            }
+            true
         });
     }
 
@@ -1002,33 +1006,81 @@ impl UiLayer2dPass {
         })
     }
 
-    /// Releases the lazy `(ui_w + 2) × (ui_h + 2)` UI canvas texture when UI transitions back to empty.
+    /// Releases the lazy `(ui_w + 2) × (ui_h + 2)` UI canvas texture when UI transitions back to empty,
+    /// retiring in-flight textures safely when an encoder is still open or frames are in flight.
     pub fn release_canvas(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        if let Some((_, bg)) = self.composite_bg.take() {
-            let _ = gpu.destroy_bind_group(bg);
-        }
-        for tex in self.retired_canvases.drain(..) {
-            let _ = gpu.destroy_texture(tex);
-        }
         if let Some((tex, _)) = self.canvas_tex.take() {
-            gpu.destroy_texture(tex)?;
+            let encoder_open = self
+                .active_encoder_token
+                .as_ref()
+                .is_some_and(|tok| !tok.is_finished());
+            if encoder_open {
+                self.retired_canvases
+                    .push((3, self.active_encoder_token.clone(), tex));
+            } else {
+                gpu.destroy_texture(tex)?;
+            }
         }
+        self.retired_canvases.retain_mut(|(left, tok, tex)| {
+            if tok.as_ref().is_none_or(EncoderLifecycleToken::is_finished) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    let _ = gpu.destroy_texture(*tex);
+                    return false;
+                }
+            }
+            true
+        });
         Ok(())
+    }
+
+    fn alloc_ubo_slice(
+        &mut self,
+        gpu: &mut GpuDevice,
+        bytes: &[u8],
+        enc_tok: &EncoderLifecycleToken,
+    ) -> Result<RingSlice, GpuError> {
+        let needed = u64::try_from(bytes.len()).unwrap_or(64);
+        let align = u64::from(
+            gpu.capabilities()
+                .min_uniform_buffer_offset_alignment
+                .max(256),
+        );
+        let step = needed.div_ceil(align).saturating_mul(align).max(256);
+        if self.ubo_ring.used_in_frame().saturating_add(step) > self.ubo_ring.bytes_per_frame() {
+            let next_bpf = self
+                .ubo_ring
+                .bytes_per_frame()
+                .saturating_mul(2)
+                .max(step.saturating_mul(16));
+            let new_ring = DynamicBufferRing::new(
+                gpu,
+                &BufferRingDesc {
+                    label: "ui_layer_2d_ubo_ring_grown".to_owned(),
+                    bytes_per_frame: next_bpf,
+                    frames_in_flight: 3,
+                    usage: BufferUsage::UNIFORM,
+                },
+            )?;
+            let old_ring = std::mem::replace(&mut self.ubo_ring, new_ring);
+            self.retired_rings
+                .push((3, Some(enc_tok.clone()), old_ring));
+        }
+        self.ubo_ring.write_bytes(gpu, bytes)
     }
 
     fn ensure_canvas(
         &mut self,
         gpu: &mut GpuDevice,
         canvas_size: [u32; 2],
-    ) -> Result<(TextureHandle, BindGroupHandle), GpuError> {
+        enc_tok: &EncoderLifecycleToken,
+    ) -> Result<TextureHandle, GpuError> {
         let cw = canvas_size[0].max(3);
         let ch = canvas_size[1].max(3);
         if let Some((tex, sz)) = self.canvas_tex
             && sz == [cw, ch]
-            && let Some((bg_tex, bg)) = self.composite_bg
-            && bg_tex == tex
         {
-            return Ok((tex, bg));
+            return Ok(tex);
         }
 
         let tex = gpu.create_texture(&TextureDesc {
@@ -1039,63 +1091,36 @@ impl UiLayer2dPass {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
-        let bg = match gpu.create_bind_group(&BindGroupDesc {
-            label: "ui_layer_2d_composite_bg".to_owned(),
-            layout: self.composite_bgl,
-            entries: vec![
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::Buffer {
-                        buffer: self.composite_ubo,
-                        offset: 0,
-                        size: None,
-                    },
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Texture(tex),
-                },
-            ],
-        }) {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = gpu.destroy_texture(tex);
-                return Err(err);
-            }
-        };
-
-        if let Some((_, old_bg)) = self.composite_bg.replace((tex, bg)) {
-            self.retired_bgs.push(old_bg);
-        }
         if let Some((old_tex, _)) = self.canvas_tex.replace((tex, [cw, ch])) {
-            self.retired_canvases.push(old_tex);
+            self.retired_canvases
+                .push((3, Some(enc_tok.clone()), old_tex));
         }
-        Ok((tex, bg))
+        Ok(tex)
     }
 
-    fn ensure_quad_bg(
+    fn build_transient_quad_bg(
         &mut self,
         gpu: &mut GpuDevice,
+        canvas_ubo_slice: RingSlice,
         tex: TextureHandle,
-    ) -> Result<BindGroupHandle, GpuError> {
+        enc_tok: &EncoderLifecycleToken,
+    ) -> Result<(TextureHandle, BindGroupHandle), GpuError> {
         let eff_tex = if tex == self.white_tex || gpu.texture_format(tex).is_ok() {
             tex
         } else {
             self.white_tex
         };
-        if let Some(&(_, bg)) = self.quad_bgs.iter().find(|&&(t, _)| t == eff_tex) {
-            return Ok(bg);
-        }
+        let ubo_sz = u64::try_from(std::mem::size_of::<UiCanvasUniform2d>()).unwrap_or(16);
         let bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "ui_layer_2d_quad_bg".to_owned(),
+            label: "ui_layer_2d_quad_transient_bg".to_owned(),
             layout: self.quad_bgl,
             entries: vec![
                 BindGroupEntry {
                     binding: 0,
                     resource: BindingResource::Buffer {
-                        buffer: self.canvas_ubo,
-                        offset: 0,
-                        size: None,
+                        buffer: canvas_ubo_slice.buffer,
+                        offset: canvas_ubo_slice.offset,
+                        size: Some(ubo_sz),
                     },
                 },
                 BindGroupEntry {
@@ -1104,7 +1129,37 @@ impl UiLayer2dPass {
                 },
             ],
         })?;
-        self.quad_bgs.push((eff_tex, bg));
+        self.retired_bgs.push((3, Some(enc_tok.clone()), bg));
+        Ok((eff_tex, bg))
+    }
+
+    fn build_transient_composite_bg(
+        &mut self,
+        gpu: &mut GpuDevice,
+        comp_ubo_slice: RingSlice,
+        canvas_tex: TextureHandle,
+        enc_tok: &EncoderLifecycleToken,
+    ) -> Result<BindGroupHandle, GpuError> {
+        let ubo_sz = u64::try_from(std::mem::size_of::<UiCompositeUniform2d>()).unwrap_or(32);
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "ui_layer_2d_composite_transient_bg".to_owned(),
+            layout: self.composite_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: comp_ubo_slice.buffer,
+                        offset: comp_ubo_slice.offset,
+                        size: Some(ubo_sz),
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(canvas_tex),
+                },
+            ],
+        })?;
+        self.retired_bgs.push((3, Some(enc_tok.clone()), bg));
         Ok(bg)
     }
 
@@ -1172,6 +1227,9 @@ impl UiLayer2dPass {
             return Ok(None);
         }
 
+        let enc_tok = enc.lifecycle_token();
+        self.active_encoder_token = Some(enc_tok.clone());
+
         let inst_bytes = bytemuck::cast_slice(&self.scratch_instances);
         let needed_bytes = u64::try_from(inst_bytes.len()).unwrap_or(u64::MAX);
         if self
@@ -1181,7 +1239,10 @@ impl UiLayer2dPass {
             .saturating_add(16)
             > self.inst_ring.bytes_per_frame()
         {
-            let next_bpf = needed_bytes
+            let next_bpf = self
+                .inst_ring
+                .used_in_frame()
+                .saturating_add(needed_bytes)
                 .saturating_add(16)
                 .next_power_of_two()
                 .max(64 * 48);
@@ -1195,11 +1256,12 @@ impl UiLayer2dPass {
                 },
             )?;
             let old_ring = std::mem::replace(&mut self.inst_ring, new_ring);
-            self.retired_rings.push(old_ring);
+            self.retired_rings
+                .push((3, Some(enc_tok.clone()), old_ring));
         }
         let slice = self.inst_ring.write_bytes(gpu, inst_bytes)?;
 
-        let (canvas_tex, comp_bg) = self.ensure_canvas(gpu, target.canvas_size_texels)?;
+        let canvas_tex = self.ensure_canvas(gpu, target.canvas_size_texels, &enc_tok)?;
         let comp_pipe = self.ensure_composite_pipeline(gpu, dst_format)?;
 
         #[allow(clippy::cast_precision_loss)]
@@ -1211,7 +1273,8 @@ impl UiLayer2dPass {
                 0.0,
             ],
         };
-        gpu.write_buffer(self.canvas_ubo, 0, bytemuck::bytes_of(&canvas_u))?;
+        let canvas_ubo_slice =
+            self.alloc_ubo_slice(gpu, bytemuck::bytes_of(&canvas_u), &enc_tok)?;
 
         #[allow(clippy::cast_precision_loss)]
         let comp_u = UiCompositeUniform2d {
@@ -1227,12 +1290,28 @@ impl UiLayer2dPass {
             srgb_output: u32::from(dst_format.is_srgb()),
             _pad: [0, 0],
         };
-        gpu.write_buffer(self.composite_ubo, 0, bytemuck::bytes_of(&comp_u))?;
+        let comp_ubo_slice = self.alloc_ubo_slice(gpu, bytemuck::bytes_of(&comp_u), &enc_tok)?;
+        let comp_bg =
+            self.build_transient_composite_bg(gpu, comp_ubo_slice, canvas_tex, &enc_tok)?;
 
+        let mut pass_quad_bgs: Vec<(TextureHandle, BindGroupHandle)> = Vec::new();
         let mut resolved_batches = Vec::with_capacity(self.scratch_batches.len());
         let raw_batches: Vec<(TextureHandle, u32, u32)> = self.scratch_batches.clone();
         for (tex, start_idx, count) in raw_batches {
-            let bg = self.ensure_quad_bg(gpu, tex)?;
+            let eff_tex = if tex == self.white_tex || gpu.texture_format(tex).is_ok() {
+                tex
+            } else {
+                self.white_tex
+            };
+            let bg =
+                if let Some(&(_, existing)) = pass_quad_bgs.iter().find(|&&(t, _)| t == eff_tex) {
+                    existing
+                } else {
+                    let (et, created) =
+                        self.build_transient_quad_bg(gpu, canvas_ubo_slice, eff_tex, &enc_tok)?;
+                    pass_quad_bgs.push((et, created));
+                    created
+                };
             resolved_batches.push((bg, start_idx, count));
         }
 
@@ -1404,17 +1483,20 @@ impl UiLayer2dPass {
 
     /// Destroys every GPU buffer, texture, bind group, pipeline, and shader owned by this pass.
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        let _ = self.release_canvas(gpu);
-        for (_, bg) in self.quad_bgs.drain(..) {
+        if let Some((tex, _)) = self.canvas_tex.take() {
+            let _ = gpu.destroy_texture(tex);
+        }
+        for (_, _, tex) in self.retired_canvases.drain(..) {
+            let _ = gpu.destroy_texture(tex);
+        }
+        for (_, _, bg) in self.retired_bgs.drain(..) {
             let _ = gpu.destroy_bind_group(bg);
         }
-        for bg in self.retired_bgs.drain(..) {
-            let _ = gpu.destroy_bind_group(bg);
-        }
-        for ring in self.retired_rings.drain(..) {
+        for (_, _, ring) in self.retired_rings.drain(..) {
             let _ = ring.destroy(gpu);
         }
         self.inst_ring.destroy(gpu)?;
+        self.ubo_ring.destroy(gpu)?;
         for (_, pipe) in self.composite_pipelines.drain(..) {
             let _ = gpu.destroy_render_pipeline(pipe);
         }
@@ -1423,8 +1505,6 @@ impl UiLayer2dPass {
         let _ = gpu.destroy_shader(self.quad_shader);
         let _ = gpu.destroy_bind_group_layout(self.composite_bgl);
         let _ = gpu.destroy_bind_group_layout(self.quad_bgl);
-        let _ = gpu.destroy_buffer(self.composite_ubo);
-        let _ = gpu.destroy_buffer(self.canvas_ubo);
         let _ = gpu.destroy_texture(self.white_tex);
         Ok(())
     }
