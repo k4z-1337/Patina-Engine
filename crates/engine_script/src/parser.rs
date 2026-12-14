@@ -151,20 +151,15 @@ fn lex(source: &str, start: usize, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Tok
                 col = 1;
             }
             b'#' => {
-                // A comment runs to the line break. Where the file ends inside it, the end is
-                // placed after it, its columns counted as other text's are (one per character,
-                // none for `\r`). A line break after a comment keeps the comment's column, as
-                // diagnostics at the end of such a line have always been placed.
-                let mut end_col = col;
+                // A comment runs to the line break, its columns counted as other text's are (one
+                // per character, none for `\r`), so the line break after it, or the end of the
+                // file inside it, is placed where it is: at the end of the line, as its bytes are.
                 while i < len && bytes[i] != b'\n' {
                     let ch = source[i..].chars().next().unwrap_or('\0');
                     i += ch.len_utf8();
                     if ch != '\r' {
-                        end_col += 1;
+                        col += 1;
                     }
-                }
-                if i == len {
-                    col = end_col;
                 }
             }
             b'"' => {

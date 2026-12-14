@@ -6473,6 +6473,94 @@ fn an_uncompilable_script_refuses_nothing() {
     );
 }
 
+/// A diagnostic at the end of a line that ends in a comment is told alike by Studio's validation,
+/// MCP's `scene_validate` and Studio's script editor at that line's break, where its bytes are,
+/// not at the comment's `#` (Peter's decision, item 175); the same line at the end of the file is
+/// told at the same place. Guide with a comment after every line compiles as before, and every
+/// file keeps its bytes.
+#[test]
+fn a_diagnostic_at_the_end_of_a_commented_line_is_told_at_its_break_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+    let commented: String = own
+        .lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                format!("{l}\n")
+            } else {
+                format!("{l}  # note \u{e9}\t\n")
+            }
+        })
+        .collect();
+
+    for (text, refused) in [
+        (
+            "object # note\nend\n".to_owned(),
+            Some(("Expected object name", 1, 14)),
+        ),
+        (
+            "object Guide\r\n  state greeted: #\t\u{e9}\r\nend\r\n".to_owned(),
+            Some(("Expected type name", 2, 21)),
+        ),
+        (
+            "object Guide\n  state greeted: # c".to_owned(),
+            Some(("Expected type name", 2, 21)),
+        ),
+        (commented.clone(), None),
+        (commented.replace('\n', "\r\n"), None),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| (format!("{} {}", d.code, d.title), d.span.line, d.span.col))
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the file keeps its bytes"
+        );
+        let Some((title, line, column)) = refused else {
+            assert_eq!(in_studio, as_own, "{text:?}");
+            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            continue;
+        };
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": title, "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            editor.first(),
+            Some(&(format!("PS0001 {title}"), line, column)),
+            "{text:?}: {editor:?}"
+        );
+    }
+}
+
 /// Guide ending inside a comment, with no line break after it, is told alike by Studio's
 /// validation, MCP's `scene_validate` and Studio's script editor where the file ends, after the
 /// comment (item 174); it used to be told at the comment's `#`. A whole script ending in a

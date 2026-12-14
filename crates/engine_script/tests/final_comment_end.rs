@@ -1,8 +1,9 @@
 //! The end of a `.pscript` file that ends inside a comment (no line break after it) is placed
 //! where the file ends: after the comment, its columns counted as other text's are (one per
 //! character, so a tab or `é` is one, and none for `\r`). It used to be placed at the comment's
-//! `#` (item 174). Byte spans, wording, codes and every other diagnostic are as before, including
-//! one at a line break after a comment, which keeps the comment's column.
+//! `#` (item 174). Byte spans, wording, codes and every other diagnostic are as before. (A
+//! diagnostic at a line break after a comment is placed at that line break: item 175,
+//! `commented_line_end.rs`.)
 #![forbid(unsafe_code)]
 
 use engine_script::{BehaviorRegistry, CompileResult, compile_pscript};
@@ -152,44 +153,21 @@ fn other_diagnostics_at_the_end_are_told_after_the_final_comment() {
     }
 }
 
-/// A diagnostic at a line break after a comment keeps the comment's column, and errors on lines
-/// after a comment are where they were. Each is as `126136e` placed it.
+/// An error on the line after a comment is where it was, as `126136e` placed it.
 #[test]
-fn diagnostics_at_or_after_a_commented_line_are_as_before() {
-    let p = |t: &str, l, c, s, e, el, ec| (t.to_owned(), l, c, s, e, el, ec);
-    for (source, expected) in [
-        (
-            "object A\n  on interact(player)\n    say ( # c\n  end\nend\n".to_owned(),
-            vec![p("Expected expression", 3, 11, 44, 45, 3, 12)],
-        ),
-        (
-            "object A\n  state s: Int = 0\n  on interact(player)\n    set s = # c\n  end\nend\n"
-                .to_owned(),
-            vec![p("Expected expression", 4, 13, 65, 66, 4, 14)],
-        ),
-        (
-            "object A\n  state s: # c\nend\n".to_owned(),
-            vec![p("Expected type name", 2, 12, 23, 24, 2, 13)],
-        ),
-        (
-            "object # c\nend\n".to_owned(),
-            vec![p("Expected object name", 1, 8, 10, 11, 1, 9)],
-        ),
-        (
-            format!("{GUIDE}# c\nXYZ ("),
-            vec![p(
-                "Unexpected text after `object Guide`",
-                14,
-                1,
-                236,
-                239,
-                14,
-                4,
-            )],
-        ),
-    ] {
-        assert_eq!(placed(&compile(&source)), expected, "{source:?}");
-    }
+fn diagnostics_after_a_commented_line_are_as_before() {
+    assert_eq!(
+        placed(&compile(&format!("{GUIDE}# c\nXYZ ("))),
+        [(
+            "Unexpected text after `object Guide`".to_owned(),
+            14,
+            1,
+            236,
+            239,
+            14,
+            4
+        )]
+    );
 }
 
 /// Scripts with comments, a final one with no line break included, compile as before.
