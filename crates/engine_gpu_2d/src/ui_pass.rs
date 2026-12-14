@@ -722,6 +722,11 @@ pub fn ui_composite_cpu_2d(
 
 /// GPU pass for `RenderPhase2d::Ui` (`ADR-0004` & `ADR-0009` §10; `engine_render::ui_pass` parity).
 ///
+/// Whether every encoder in `users` has been submitted or dropped.
+fn all_finished(users: &[EncoderLifecycleToken]) -> bool {
+    users.iter().all(EncoderLifecycleToken::is_finished)
+}
+
 /// Allocates **zero** `Rgba8Unorm` canvas texture until a frame submits at least 1 visible UI quad.
 pub struct UiLayer2dPass {
     white_tex: TextureHandle,
@@ -733,11 +738,16 @@ pub struct UiLayer2dPass {
     composite_pipelines: Vec<(TextureFormat, RenderPipelineHandle)>,
     inst_ring: DynamicBufferRing,
     ubo_ring: DynamicBufferRing,
-    active_encoder_token: Option<EncoderLifecycleToken>,
+    /// Every encoder this pass recorded into that may still be open: more than one can be open
+    /// at once (say a viewport and an offscreen capture), and each may use the canvas and ring
+    /// slots. Finished ones are dropped whenever the list is read.
+    open_encoders: Vec<EncoderLifecycleToken>,
     canvas_tex: Option<(TextureHandle, [u32; 2])>,
-    retired_bgs: Vec<(u8, Option<EncoderLifecycleToken>, BindGroupHandle)>,
-    retired_rings: Vec<(u8, Option<EncoderLifecycleToken>, DynamicBufferRing)>,
-    retired_canvases: Vec<(u8, Option<EncoderLifecycleToken>, TextureHandle)>,
+    /// Retired resources: frames left, and the encoders that were open (and so may use them)
+    /// when they were retired. The countdown starts once all of those have finished.
+    retired_bgs: Vec<(u8, Vec<EncoderLifecycleToken>, BindGroupHandle)>,
+    retired_rings: Vec<(u8, Vec<EncoderLifecycleToken>, DynamicBufferRing)>,
+    retired_canvases: Vec<(u8, Vec<EncoderLifecycleToken>, TextureHandle)>,
     scratch_batches: Vec<(TextureHandle, u32, u32)>,
     scratch_instances: Vec<UiQuadInstance2d>,
 }
@@ -930,7 +940,7 @@ impl UiLayer2dPass {
             composite_pipelines: Vec::new(),
             inst_ring,
             ubo_ring,
-            active_encoder_token: None,
+            open_encoders: Vec::new(),
             canvas_tex: None,
             retired_bgs: Vec::new(),
             retired_rings: Vec::new(),
@@ -940,20 +950,33 @@ impl UiLayer2dPass {
         })
     }
 
+    /// The encoders this pass recorded into that are still open.
+    fn open_encoders(&mut self) -> Vec<EncoderLifecycleToken> {
+        self.open_encoders.retain(|t| !t.is_finished());
+        self.open_encoders.clone()
+    }
+
+    /// The open encoders, with `current` (the one recording now) among them.
+    fn open_encoders_with(
+        &mut self,
+        current: &EncoderLifecycleToken,
+    ) -> Vec<EncoderLifecycleToken> {
+        let mut open = self.open_encoders();
+        if !open.iter().any(|t| t.same_encoder(current)) {
+            open.push(current.clone());
+        }
+        open
+    }
+
     /// Advances per-frame instance/uniform buffer rings (once no open encoder is still recording)
     /// and reclaims 3-frame-retired resources from completed frames.
     pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
-        let encoder_open = self
-            .active_encoder_token
-            .as_ref()
-            .is_some_and(|tok| !tok.is_finished());
-        if !encoder_open {
-            self.active_encoder_token = None;
+        if self.open_encoders().is_empty() {
             self.inst_ring.begin_frame();
             self.ubo_ring.begin_frame();
         }
         self.retired_bgs.retain_mut(|(left, tok, bg)| {
-            if tok.as_ref().is_none_or(EncoderLifecycleToken::is_finished) {
+            if all_finished(tok) {
                 *left = left.saturating_sub(1);
                 if *left == 0 {
                     let _ = gpu.destroy_bind_group(*bg);
@@ -964,7 +987,7 @@ impl UiLayer2dPass {
         });
         let mut kept_rings = Vec::with_capacity(self.retired_rings.len());
         for (mut left, tok, ring) in self.retired_rings.drain(..) {
-            if tok.as_ref().is_none_or(EncoderLifecycleToken::is_finished) {
+            if all_finished(&tok) {
                 left = left.saturating_sub(1);
                 if left == 0 {
                     let _ = ring.destroy(gpu);
@@ -975,7 +998,7 @@ impl UiLayer2dPass {
         }
         self.retired_rings = kept_rings;
         self.retired_canvases.retain_mut(|(left, tok, tex)| {
-            if tok.as_ref().is_none_or(EncoderLifecycleToken::is_finished) {
+            if all_finished(tok) {
                 *left = left.saturating_sub(1);
                 if *left == 0 {
                     let _ = gpu.destroy_texture(*tex);
@@ -1010,19 +1033,15 @@ impl UiLayer2dPass {
     /// retiring in-flight textures safely when an encoder is still open or frames are in flight.
     pub fn release_canvas(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
         if let Some((tex, _)) = self.canvas_tex.take() {
-            let encoder_open = self
-                .active_encoder_token
-                .as_ref()
-                .is_some_and(|tok| !tok.is_finished());
-            if encoder_open {
-                self.retired_canvases
-                    .push((3, self.active_encoder_token.clone(), tex));
-            } else {
+            let open = self.open_encoders();
+            if open.is_empty() {
                 gpu.destroy_texture(tex)?;
+            } else {
+                self.retired_canvases.push((3, open, tex));
             }
         }
         self.retired_canvases.retain_mut(|(left, tok, tex)| {
-            if tok.as_ref().is_none_or(EncoderLifecycleToken::is_finished) {
+            if all_finished(tok) {
                 *left = left.saturating_sub(1);
                 if *left == 0 {
                     let _ = gpu.destroy_texture(*tex);
@@ -1063,8 +1082,8 @@ impl UiLayer2dPass {
                 },
             )?;
             let old_ring = std::mem::replace(&mut self.ubo_ring, new_ring);
-            self.retired_rings
-                .push((3, Some(enc_tok.clone()), old_ring));
+            let users = self.open_encoders_with(enc_tok);
+            self.retired_rings.push((3, users, old_ring));
         }
         self.ubo_ring.write_bytes(gpu, bytes)
     }
@@ -1092,8 +1111,8 @@ impl UiLayer2dPass {
             ..TextureDesc::default()
         })?;
         if let Some((old_tex, _)) = self.canvas_tex.replace((tex, [cw, ch])) {
-            self.retired_canvases
-                .push((3, Some(enc_tok.clone()), old_tex));
+            let users = self.open_encoders_with(enc_tok);
+            self.retired_canvases.push((3, users, old_tex));
         }
         Ok(tex)
     }
@@ -1129,7 +1148,8 @@ impl UiLayer2dPass {
                 },
             ],
         })?;
-        self.retired_bgs.push((3, Some(enc_tok.clone()), bg));
+        let users = self.open_encoders_with(enc_tok);
+        self.retired_bgs.push((3, users, bg));
         Ok((eff_tex, bg))
     }
 
@@ -1159,7 +1179,8 @@ impl UiLayer2dPass {
                 },
             ],
         })?;
-        self.retired_bgs.push((3, Some(enc_tok.clone()), bg));
+        let users = self.open_encoders_with(enc_tok);
+        self.retired_bgs.push((3, users, bg));
         Ok(bg)
     }
 
@@ -1228,7 +1249,10 @@ impl UiLayer2dPass {
         }
 
         let enc_tok = enc.lifecycle_token();
-        self.active_encoder_token = Some(enc_tok.clone());
+        if !self.open_encoders.iter().any(|t| t.same_encoder(&enc_tok)) {
+            self.open_encoders.push(enc_tok.clone());
+        }
+        let users = self.open_encoders();
 
         let inst_bytes = bytemuck::cast_slice(&self.scratch_instances);
         let needed_bytes = u64::try_from(inst_bytes.len()).unwrap_or(u64::MAX);
@@ -1256,8 +1280,7 @@ impl UiLayer2dPass {
                 },
             )?;
             let old_ring = std::mem::replace(&mut self.inst_ring, new_ring);
-            self.retired_rings
-                .push((3, Some(enc_tok.clone()), old_ring));
+            self.retired_rings.push((3, users, old_ring));
         }
         let slice = self.inst_ring.write_bytes(gpu, inst_bytes)?;
 

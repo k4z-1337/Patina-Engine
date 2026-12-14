@@ -8418,3 +8418,100 @@ fn repro_hardening5_ui_layer_2d_pass_multi_encode_ubo_ring_and_inflight_release_
         "UiLayer2dPass::destroy must leave 0 leaked buffers/textures/bind_groups"
     );
 }
+
+/// Two encoders open at once (say a viewport and an offscreen capture) both use the pass's
+/// canvas and ring slots. Submitting the newer one must not let `begin_frame` advance the rings
+/// or `release_canvas` destroy the canvas while the older one is still recording: the older
+/// encoder then submits and draws its own colour. (Before the pass tracked every open encoder,
+/// only the newest was remembered, so the canvas was destroyed under the older one.)
+#[test]
+fn ui_layer_2d_pass_keeps_resources_for_every_open_encoder() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{ExtractedUi2d, UiLayer2dPass, UiQuad2d, UiTarget2d};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut ui_pass = UiLayer2dPass::new(&mut gpu).unwrap();
+    let mk_dst = |gpu: &mut GpuDevice, label: &str| {
+        let t = gpu
+            .create_texture(&TextureDesc {
+                label: label.to_owned(),
+                width: 16,
+                height: 16,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT
+                    | TextureUsage::COPY_SRC
+                    | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        gpu.write_texture_2d(t, &[0, 0, 0, 255].repeat(256))
+            .unwrap();
+        t
+    };
+    let solid = |rgb: [f32; 3]| {
+        let mut ui = ExtractedUi2d::new();
+        ui.push(UiQuad2d::solid(
+            [0.0, 0.0, 16.0, 16.0],
+            [rgb[0], rgb[1], rgb[2], 1.0],
+        ));
+        ui
+    };
+    let target = UiTarget2d::from_scale([16, 16], 1, 4096);
+    let dst_a = mk_dst(&mut gpu, "open_a");
+    let dst_b = mk_dst(&mut gpu, "open_b");
+
+    ui_pass.begin_frame(&mut gpu);
+    let mut enc_a = gpu.create_encoder("open_encoder_a");
+    ui_pass
+        .encode_to_texture(
+            &mut gpu,
+            &mut enc_a,
+            &target,
+            &solid([1.0, 0.0, 0.0]),
+            dst_a,
+            TextureFormat::Rgba8Unorm,
+        )
+        .unwrap();
+    // Newer encoders use the same canvas and are submitted, frame after frame, while A records.
+    for _ in 0..4 {
+        ui_pass.begin_frame(&mut gpu);
+        let mut enc_b = gpu.create_encoder("open_encoder_b");
+        ui_pass
+            .encode_to_texture(
+                &mut gpu,
+                &mut enc_b,
+                &target,
+                &solid([0.0, 1.0, 0.0]),
+                dst_b,
+                TextureFormat::Rgba8Unorm,
+            )
+            .unwrap();
+        gpu.try_submit(enc_b).unwrap();
+    }
+    ui_pass.release_canvas(&mut gpu).unwrap();
+    gpu.try_submit(enc_a)
+        .expect("the canvas an open encoder uses must outlive a newer encoder's submit");
+
+    let px = gpu.readback_rgba8(dst_a).unwrap();
+    let a = &px[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4];
+    assert!(
+        a[0] >= 253 && a[1] == 0 && a[2] == 0,
+        "encoder A drew {a:?}, not its own red"
+    );
+    let px = gpu.readback_rgba8(dst_b).unwrap();
+    let b = &px[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4];
+    assert!(
+        b[0] == 0 && b[1] >= 253 && b[2] == 0,
+        "encoder B drew {b:?}"
+    );
+
+    for _ in 0..4 {
+        ui_pass.begin_frame(&mut gpu);
+    }
+    gpu.destroy_texture(dst_a).unwrap();
+    gpu.destroy_texture(dst_b).unwrap();
+    ui_pass.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}

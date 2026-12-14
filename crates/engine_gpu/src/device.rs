@@ -5000,6 +5000,12 @@ impl EncoderLifecycleToken {
     pub fn is_finished(&self) -> bool {
         self.0.load(Ordering::Acquire) != ENCODER_STATE_OPEN
     }
+
+    /// Returns `true` when both tokens report on the same [`FrameEncoder`].
+    #[must_use]
+    pub fn same_encoder(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Command recorder created by [`GpuDevice::create_encoder`].
