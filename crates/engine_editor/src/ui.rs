@@ -80,6 +80,7 @@ pub struct StudioUiInteraction {
     export_panel: export_panel::Panel,
     destruction: destruction_panel::Panel,
     new_project: new_project::Panel,
+    project_upgrade: crate::project_upgrade::Panel,
     ai_preview: ai_preview::Panel,
     animator_panel: animator_panel::Panel,
     menu_access: menu_access::Panel,
@@ -297,6 +298,7 @@ fn draw_studio_ui_frame(
         .show(&ctx, studio, dt_secs, drop_world);
 
     ui_state.new_project.show(&ctx, studio);
+    ui_state.project_upgrade.show(&ctx, studio);
     ui_state.export_panel.show(&ctx, studio);
     ui_state.materials.show(&ctx, studio);
     ui_state
@@ -734,6 +736,10 @@ fn draw_title_menu_bar(
                         }
                         if ui.button("Open project directory…").clicked() {
                             ui_state.new_project.begin(false);
+                            ui.close();
+                        }
+                        if ui.button("Project upgrade…").clicked() {
+                            ui_state.project_upgrade.open(studio);
                             ui.close();
                         }
                         if ui.button("2D materials…").clicked() {

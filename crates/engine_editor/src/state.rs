@@ -1068,6 +1068,12 @@ pub struct StudioState {
     /// what was on disk when it was judged.
     #[cfg(not(target_family = "wasm"))]
     recovery_offer: std::cell::RefCell<Option<(RecoveryStamp, Result<(), String>)>>,
+    /// The open project's upgrade offer, judged when it opened ([`crate::project_upgrade`]).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) upgrade_offer: Option<engine_upgrade::fs::Inspection>,
+    /// Whether the Project upgrade window should open on its own for a fresh offer.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) upgrade_prompt: bool,
     /// Optional modal dialog (closing via `cancel_modal` preserves `doc` & `undo`).
     pub modal: Option<StudioModal>,
     /// Whether the `Ctrl+P` searchable Command Palette is open.
@@ -1215,6 +1221,10 @@ impl StudioState {
             draft_autosave_timer_secs: 0.0,
             #[cfg(not(target_family = "wasm"))]
             recovery_offer: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            upgrade_offer: None,
+            #[cfg(not(target_family = "wasm"))]
+            upgrade_prompt: false,
             modal: None,
             command_palette_open: false,
             command_palette_just_opened: false,
@@ -6168,6 +6178,8 @@ end
             self.files.project_name.clone(),
             project_dir.display().to_string(),
         );
+        #[cfg(not(target_family = "wasm"))]
+        self.refresh_project_upgrade_offer();
         Ok(())
     }
 

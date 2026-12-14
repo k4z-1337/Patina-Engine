@@ -44,7 +44,21 @@ Other durable data is not covered yet:
 4. **Interrupted.** If the process stops part-way, the record stays `applying`. The next inspection reports it, and no new upgrade is applied until it is restored. Restoring an upgrade that stopped before placing any file closes it as `abandoned` and touches nothing.
 5. **Restore (undo).** Restore puts every original back from the backup and removes the files the upgrade created. It refuses, changing nothing, if any upgraded file was edited since, so later work is never overwritten.
 
-Studio and MCP commands for these steps are not wired yet. Today the upgrade runs through the `engine_upgrade` API, and its tests run it on the Preview 1 fixtures.
+## In Studio and over MCP
+
+Studio and the MCP server run the same `engine_upgrade` operations with the same registry, so they write the same bytes and read each other's records. Both refuse to apply or restore while anything is unsaved, then read the project again from disk.
+
+- **Studio.** Opening a project that needs an upgrade, or has one that stopped part-way, opens the Project upgrade window. It shows what would change, with Review report (the dry run), Upgrade, Check again and Not now. Earlier upgrades are listed, each applied one with Restore. File > Project upgrade… opens the same window at any time. Studio's records name the actor `studio`.
+- **MCP.** The `project_upgrade` tool takes an `operation`:
+  - `status`: the plan's status, counts, `plan_id` and any interrupted upgrade;
+  - `dry_run`: the full report, as JSON and as `report_text`, with the registered formats;
+  - `apply` with the reviewed `plan_id` (needs `--write`);
+  - `restore` with a `record` ID (needs `--write`);
+  - `history`, and `report` with a `record` ID.
+
+  Failures carry the upgrade's own codes (such as `upgrade.stale_plan` or `upgrade.changed_since_upgrade`) with a hint, and `unsaved_changes` or `permission_denied` from the session.
+- **An older project without `--scene`.** If an older project has no manifest (as in Preview 1), or its manifest names no map, the server starts with only `project_upgrade` and `docs_search`. A writable one holds the project's writer lock, as a scene session does. Applying the upgrade opens the map the new manifest names and announces the full tool list. If the manifest still names no map, the result says why in `scene_error`. A manifest that names a bad map is refused at start as before, since upgrading would not fix it. With `--scene`, the map opens as before and `project_upgrade` is one of its tools.
+- **If reopening fails.** The files have changed by then. MCP returns `reopen_failed` with what was done in `result`, keeps the session's archive and takes its writer lock back if it can. Studio keeps the project open as it was, so the upgrade can still be restored from the window.
 
 ## Adding a format or a version
 

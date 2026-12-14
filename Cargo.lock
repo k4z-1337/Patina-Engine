@@ -1489,6 +1489,7 @@ dependencies = [
  "engine_sprite",
  "engine_sprite_import",
  "engine_ui",
+ "engine_upgrade",
  "glam 0.34.3",
  "png",
  "serde",

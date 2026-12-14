@@ -133,7 +133,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "animator_sample",
-            description: "Replay a selected sprite animator using its project source, tick-scheduled parameters and the real AnimationPlayer. Read the state, transition, frame events and pixel digest.",
+            description: "Replay a sprite animator from its project source with tick-scheduled parameters. Read the state, transition, frame events and pixel digest.",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"definition":{"type":"object","description":"Optional validated draft animator definition."},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0},"description":"Optional [x,y,width,height] crop. At most 65536 pixels."},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
@@ -148,7 +148,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export",
-            description: "Export the authored scene and validated project assets as a standalone web, linux, windows or macos build. dry_run returns its plan without writing, also in read-only sessions.",
+            description: "Export the scene and validated assets as a standalone web, linux, windows or macos build. dry_run plans without writing, even read-only.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({
@@ -188,7 +188,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_file_edit",
-            description: "Studio's Files-panel operations: create a script, rename, move, move to the project's Trash (recoverable, never deleted) and Undo File Action. A renamed or moved script is re-pointed in every map, prefab and recovery copy (open ones unsaved, others on disk). Paths stay inside the project. Supports dry_run.",
+            description: "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable) and Undo File Action. A moved script is re-pointed in every map, prefab and recovery copy. Paths stay inside the project. Supports dry_run.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo"]},"path":string(),"new_name":string(),"folder":string()}),
@@ -230,7 +230,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "timeline_sample",
-            description: "Silently scrub the selected authored cutscene to an absolute fixed tick and read its camera, actors, animation, weather and localized subtitle.",
+            description: "Scrub the selected cutscene to a fixed tick and read its camera, actors, animation, weather and localized subtitle.",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"tick":{"type":"integer","minimum":0,"maximum":36000}}),
@@ -321,5 +321,6 @@ pub fn tools() -> Vec<Tool> {
     tools.extend(crate::material::tools());
     tools.extend(crate::sprite::tools());
     tools.extend(crate::sound_loop::tools());
+    tools.push(crate::upgrade::tool());
     tools
 }

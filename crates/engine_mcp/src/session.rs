@@ -21,6 +21,24 @@ pub type ToolResult = Result<Value, Value>;
 pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str) -> Value {
     json!({"code":code,"message":message.to_string(),"path":path,"hint":hint})
 }
+/// Takes the project's single-writer lock, `.patina-mcp.lock`, held by every writable host on
+/// the project for as long as it may write.
+pub(crate) fn take_writer_lock(root: &Path) -> Result<File, String> {
+    let lock_path = root.join(".patina-mcp.lock");
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err("project lock must be a regular file".into());
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("could not acquire project writer lock: {e}"))?;
+    Ok(lock)
+}
 /// An export refusal, pointed at the entity it names when it names one.
 fn export_failure(message: String) -> Value {
     let entity = message
@@ -213,19 +231,7 @@ impl Session {
             return Err("scene resolves outside the project".into());
         }
         let writer = if permissions.write {
-            let lock_path = root.join(".patina-mcp.lock");
-            if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
-                return Err("project lock must be a regular file".into());
-            }
-            let lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(lock_path)?;
-            lock.try_lock()
-                .map_err(|e| format!("could not acquire project writer lock: {e}"))?;
-            Some(lock)
+            Some(take_writer_lock(&root)?)
         } else {
             None
         };
@@ -300,6 +306,51 @@ impl Session {
     }
     pub fn set_actor(&mut self, name: &str) {
         self.actor = format!("stdio:{}", name.chars().take(100).collect::<String>());
+    }
+    /// The project folder, canonical.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    /// Who the session's audit names, `stdio:<client>`.
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+    /// What this session holds unsaved, which a project upgrade would leave out of date: the
+    /// map's edits and any unsaved material or sprite drafts. `None` when everything is saved.
+    pub fn unsaved_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.history.is_dirty() {
+            parts.push("the map's unsaved edits".to_owned());
+        }
+        let drafts = self.materials.unsaved().len() + self.sprites.unsaved().len();
+        if drafts > 0 {
+            parts.push(format!("{drafts} unsaved draft(s)"));
+        }
+        if self.archive.as_ref().is_some_and(|a| a.is_dirty()) {
+            parts.push("the save archive's unsaved edits".to_owned());
+        }
+        (!parts.is_empty()).then(|| parts.join(" and "))
+    }
+    /// Gives up the session's writer lock and returns what a fresh session on the same map
+    /// needs: the map's project path, the selected archive, and whether it held the lock.
+    pub fn release_for_reopen(
+        &mut self,
+    ) -> (PathBuf, Option<crate::progress::ArchiveSession>, bool) {
+        let held = self.writer.take().is_some();
+        (self.relative.clone(), self.archive.take(), held)
+    }
+    /// Takes back what [`Self::release_for_reopen`] gave up when no fresh session opened.
+    /// Returns whether the session can write again (another host may have taken the lock).
+    pub fn restore_after_failed_reopen(
+        &mut self,
+        archive: Option<crate::progress::ArchiveSession>,
+        held: bool,
+    ) -> bool {
+        self.archive = archive;
+        if held {
+            self.writer = take_writer_lock(&self.root).ok();
+        }
+        self.writer.is_some() || !held
     }
     fn require_writer(&self) -> Result<(), Value> {
         if self.writable() {

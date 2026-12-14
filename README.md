@@ -10,17 +10,17 @@ Patina is built for people and AI agents to work on the same project. You work i
 
 Preview 1 (10 December 2026) is the only release so far. It includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download Preview 1](https://github.com/mclol0/Patina-Engine/releases/tag/v0.1.0-preview.1)
 
-Much of what follows landed on `main` after Preview 1, so the download does not include it. That covers game export, scripts in exported games, destruction, the sprite animator, native Aseprite and layered PSD import, 2D rigging, spline terrain, QUIC and WebTransport networking, new empty projects and crash recovery for unsaved drafts. Preview 1's MCP server covers tile and property edits, materials, bot playtests and scene undo and save; the other agent tools below are also on `main` only. Run from source to use them.
+Much of what follows landed on `main` after Preview 1, so the download does not include it. That covers game export, scripts in exported games, destruction, the sprite animator, native Aseprite and layered PSD import, 2D rigging, spline terrain, QUIC and WebTransport networking, new empty projects, crash recovery for unsaved drafts and upgrading Preview 1 projects. Preview 1's MCP server covers tile and property edits, materials, bot playtests and scene undo and save; the other agent tools below are also on `main` only. Run from source to use them.
 
 ## What you can make
 
-- **Studio.** Paint tilemaps, place prefabs, import sprites and set up their animation states, author 2D materials and sound loops, and attach behaviours to characters. Projects open in a Files panel with tabs, a Problems list and crash recovery for unsaved maps and drafts. Play runs the scene inside Studio, where a debug pin saves a moment to inspect and replay.
+- **Studio.** Paint tilemaps, place prefabs, import sprites and set up their animation states, author 2D materials and sound loops, and attach behaviours to characters. Projects open in a Files panel with tabs, a Problems list and crash recovery for unsaved maps and drafts. A project made with Preview 1 opens with an offer to upgrade it (File > Project upgrade…), with a report first, a backup and restore. Play runs the scene inside Studio, where a debug pin saves a moment to inspect and replay.
 - **Scripting.** Behaviours are written in Patina's `.pscript` language. You can edit them as Cards or as Text, and they run in Studio's Play and in exported games.
 - **Export.** Export a scene from Studio (File > Export game…) or over MCP. Web exports work from any OS. Windows, macOS and Linux exports each need Studio running on that same OS. Export packages authored scenes — sprites, tilemaps, scripts, point lights, particles, audio, rigs, spline terrain and 2D destructibles — into a prebuilt player. A scene feature the player cannot run yet, such as a spot light or a dynamic body, is refused with the reason. From a source checkout, build the player first ([Sprite import & export](docs/sprite-import.md) has the commands). Games written in Rust build with Cargo.
 - **2D runtime.** Fixed-tick collision, area streaming, positional audio, weather, particles and sprite lighting, plus optional navigation, save slots and in-game accessibility (`nav`, `save` and `accessibility` features).
 - **Destruction (built into Studio and MCP; the `destruction-2d` feature for Rust games, off by default).** Make 2D structures destructible, then check and preview them in Studio or over MCP. They break when a script hits them in Play and in exported games, and an agent can hit them in a debug session. 3D destruction is groundwork only, with no Studio or MCP surface yet.
 - **3D rendering (optional `mesh3d` feature).** Binary glTF (`.glb`) models, PBR and cel-banded materials, directional cascaded shadows, point and spot lights, a sky dome and height fog. Studio has no 3D view, and MCP has no 3D tools yet.
-- **Agents.** Over MCP, an agent can create a project and edit scenes as transactions with dry-run, undo and save. It can import and place sprites, author materials and sound loops, validate a scene, playtest it with a bot, drive a fixed-tick debug session, inspect crashes and export the game.
+- **Agents.** Over MCP, an agent can create a project and edit scenes as transactions with dry-run, undo and save. It can import and place sprites, author materials and sound loops, validate a scene, playtest it with a bot, drive a fixed-tick debug session, inspect crashes, export the game and upgrade a project made with an older Patina.
 
 ## Run from source
 
@@ -44,7 +44,7 @@ rustup target add wasm32-unknown-unknown
 cargo xtask web-serve --example overworld --release
 ```
 
-To let an agent start a project in a new, empty directory, build the MCP server and have your MCP client launch it over stdio with an absolute project path. Leave out `--write` for a session that can only read and preview, and add `--execute` for bot playtests and debug sessions.
+To let an agent start a project in a new, empty directory, build the MCP server and have your MCP client launch it over stdio with an absolute project path. Leave out `--write` for a session that can only read and preview, and add `--execute` for bot playtests and debug sessions. Pointed at a Preview 1 project, the server first offers only its upgrade, then opens the map.
 
 ```sh
 cargo build --locked -p engine_mcp

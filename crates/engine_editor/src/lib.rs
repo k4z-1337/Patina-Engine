@@ -34,6 +34,8 @@ mod media_editor;
 #[cfg(not(target_family = "wasm"))]
 mod physics_gizmos;
 #[cfg(not(target_family = "wasm"))]
+pub mod project_upgrade;
+#[cfg(not(target_family = "wasm"))]
 pub mod replay;
 #[cfg(not(target_family = "wasm"))]
 mod rig_gizmos;

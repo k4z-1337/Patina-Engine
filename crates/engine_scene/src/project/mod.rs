@@ -148,7 +148,7 @@ struct Manifest {
 }
 
 /// The manifest as JSON, if the project has one: a regular file of at most 1 MiB.
-fn read_manifest_value(root: &Path) -> io::Result<Option<Value>> {
+pub fn read_manifest_value(root: &Path) -> io::Result<Option<Value>> {
     use std::io::Read;
     let p = root.join(MANIFEST);
     let meta = match fs::symlink_metadata(&p) {

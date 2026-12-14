@@ -20,6 +20,7 @@ mod session;
 mod sound_loop;
 mod sprite;
 mod timeline;
+mod upgrade;
 mod validate;
 
 use engine_scene::ComponentRegistry;

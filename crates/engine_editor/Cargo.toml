@@ -38,6 +38,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 engine_audio.workspace = true
 engine_debug.workspace = true
 engine_destruction.workspace = true
+engine_upgrade.workspace = true
 engine_assets.workspace = true
 engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import", "destruction", "sound-loop"] }
 engine_sprite_import.workspace = true
@@ -60,7 +61,6 @@ engine_scene = { workspace = true, features = ["save"] }
 engine_save.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-engine_upgrade.workspace = true
 tempfile = "3"
 pollster.workspace = true
 

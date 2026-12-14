@@ -18,12 +18,22 @@ pub(crate) struct Host {
     permissions: Permissions,
     actor: String,
     tools: Vec<Tool>,
+    /// The registry the host was started with, before a scene session adds the starter pack:
+    /// what a session reopened after an upgrade starts from.
+    registry: ComponentRegistry,
 }
 enum Workspace {
     Cold {
         root: PathBuf,
         registry: ComponentRegistry,
         draft: ProjectDraft,
+    },
+    /// An older project with no map to open yet (no manifest, or one naming no map): only its
+    /// upgrade can run. Applying it opens the map the upgraded manifest names. A writable one
+    /// holds the project's writer lock, as a writable scene session does.
+    Upgrade {
+        root: PathBuf,
+        writer: Option<std::fs::File>,
     },
     Scene(Box<Session>),
 }
@@ -38,14 +48,29 @@ impl Host {
         // A newer Patina's project is refused plainly, with or without --scene.
         project::refuse_newer_project(root)?;
         let relative = match scene {
-            Some(s) => Some(s.to_owned()),
-            None => project::manifest_scene(root)?,
+            Some(s) => Ok(Some(s.to_owned())),
+            None => project::manifest_scene(root),
         };
-        let state = if let Some(scene) = relative {
-            let mut s = Session::open(root, &scene, permissions, registry)?;
+        let base = registry.clone();
+        let state = if let Ok(Some(scene)) = &relative {
+            let mut s = Session::open(root, scene, permissions, registry)?;
             s.archive = archive.map(|p| ArchiveSession::open(root, p)).transpose()?;
             Workspace::Scene(Box::new(s))
+        } else if scene.is_none() && names_no_map(root) && crate::upgrade::offers_upgrade(root) {
+            if archive.is_some() {
+                return Err("Upgrade the project before selecting an archive.".into());
+            }
+            let writer = if permissions.write {
+                Some(crate::session::take_writer_lock(root)?)
+            } else {
+                None
+            };
+            Workspace::Upgrade {
+                root: root.to_owned(),
+                writer,
+            }
         } else {
+            relative?;
             if archive.is_some() {
                 return Err("Open a saved project before selecting an archive.".into());
             }
@@ -58,6 +83,7 @@ impl Host {
         };
         let tools = match &state {
             Workspace::Cold { .. } => cold_tools(),
+            Workspace::Upgrade { .. } => upgrade_tools(),
             Workspace::Scene(s) => scene_tools(s.archive.is_some()),
         };
         Ok(Self {
@@ -65,6 +91,7 @@ impl Host {
             permissions,
             actor: "batch".into(),
             tools,
+            registry: base,
         })
     }
     pub fn writable(&self) -> bool {
@@ -72,7 +99,7 @@ impl Host {
     }
     pub fn executable(&self) -> bool {
         match &self.state {
-            Workspace::Cold { .. } => false,
+            Workspace::Cold { .. } | Workspace::Upgrade { .. } => false,
             Workspace::Scene(s) => s.executable(),
         }
     }
@@ -83,18 +110,22 @@ impl Host {
         }
     }
     pub fn is_cold(&self) -> bool {
-        matches!(self.state, Workspace::Cold { .. })
+        matches!(self.state, Workspace::Cold { .. } | Workspace::Upgrade { .. })
     }
     pub fn tools(&self) -> &[Tool] {
         &self.tools
     }
     pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
+        if name == "project_upgrade" {
+            return self.upgrade(args);
+        }
         let (root, registry, draft) = match &mut self.state {
             Workspace::Cold {
                 root,
                 registry,
                 draft,
             } => (root, registry, draft),
+            Workspace::Upgrade { .. } => return upgrade_workspace_call(name, args),
             Workspace::Scene(s) => return s.call(name, access, args),
         };
         let fail = |e: String| {
@@ -187,6 +218,130 @@ impl Host {
         }
     }
 }
+impl Host {
+    /// `project_upgrade` in any workspace. After an apply or restore, a scene session reopens
+    /// its map from disk (its edits were saved first), and an upgrade-only workspace opens the
+    /// map the upgraded manifest names.
+    fn upgrade(&mut self, args: Value) -> ToolResult {
+        let writable = self.permissions.write;
+        let (root, unsaved) = match &self.state {
+            Workspace::Scene(s) => (s.root().to_owned(), s.unsaved_summary()),
+            Workspace::Upgrade { root, .. } => (root.clone(), None),
+            Workspace::Cold { root, .. } => (root.clone(), None),
+        };
+        let actor = match &self.state {
+            Workspace::Scene(s) => s.actor().to_owned(),
+            _ => format!("stdio:{}", self.actor),
+        };
+        let (mut value, effect) =
+            crate::upgrade::call(&root, args, writable, &actor, unsaved)?;
+        if effect != crate::upgrade::Effect::FilesChanged {
+            return Ok(value);
+        }
+        // The files changed on disk either way; a failure here carries what was done.
+        let reopen_failed = |e: String, done: &Value, writable: bool| {
+            let mut f = failure(
+                "reopen_failed",
+                format!(
+                    "The project files changed, but the project could not be reopened: {e}{}",
+                    if writable { "" } else { " This session can no longer write." }
+                ),
+                "project",
+                "This session still shows the project as it was before. Read `result` for what changed, then restart the MCP server on the project.",
+            );
+            f["result"] = done.clone();
+            f
+        };
+        let open = |scene: &Path| {
+            Session::open(&root, scene, self.permissions, self.registry.clone()).map(|mut s| {
+                s.set_actor(&self.actor);
+                s
+            })
+        };
+        let fresh = match &mut self.state {
+            Workspace::Scene(s) => {
+                let (relative, archive, held) = s.release_for_reopen();
+                match open(&relative) {
+                    Ok(mut fresh) => {
+                        fresh.archive = archive;
+                        value["scene"] = json!(relative.to_string_lossy().replace('\\', "/"));
+                        fresh
+                    }
+                    Err(e) => {
+                        let writable = s.restore_after_failed_reopen(archive, held);
+                        return Err(reopen_failed(e.to_string(), &value, writable));
+                    }
+                }
+            }
+            Workspace::Upgrade { writer, .. } => match project::manifest_scene(&root) {
+                Ok(Some(scene)) => {
+                    let held = writer.take().is_some();
+                    match open(&scene) {
+                        Ok(fresh) => {
+                            self.tools = scene_tools(false);
+                            value["scene"] = json!(scene.to_string_lossy().replace('\\', "/"));
+                            fresh
+                        }
+                        Err(e) => {
+                            if held {
+                                *writer = crate::session::take_writer_lock(&root).ok();
+                            }
+                            let writable = !held || writer.is_some();
+                            return Err(reopen_failed(e.to_string(), &value, writable));
+                        }
+                    }
+                }
+                other => {
+                    // Still no map to open: say why, rather than leave the agent guessing.
+                    value["workspace"] = json!("upgrade");
+                    value["scene_error"] = json!({
+                        "message": match other {
+                            Err(e) => e.to_string(),
+                            Ok(_) => "The project has no patina.project.json naming a map.".to_owned(),
+                        },
+                        "hint": "Start the MCP server with --scene <map>.",
+                    });
+                    return Ok(value);
+                }
+            },
+            Workspace::Cold { .. } => return Ok(value),
+        };
+        self.state = Workspace::Scene(Box::new(fresh));
+        value["workspace"] = json!("scene");
+        Ok(value)
+    }
+}
+
+/// Whether the project at `root` names no map to open: no manifest, or one without a
+/// `default_scene`. A manifest naming a map, even a bad one, is opened (or refused) as before.
+fn names_no_map(root: &Path) -> bool {
+    match project::read_manifest_value(root) {
+        Ok(None) => true,
+        Ok(Some(v)) => v.get("default_scene").is_none_or(Value::is_null),
+        Err(_) => false,
+    }
+}
+
+/// Every call but `project_upgrade` in an upgrade-only workspace.
+fn upgrade_workspace_call(name: &str, args: Value) -> ToolResult {
+    if name == "docs_search" {
+        let Search { query } = arguments(args)?;
+        let query = query.to_lowercase();
+        let hits = upgrade_tools()
+            .into_iter()
+            .filter(|t| t.name.contains(&query) || t.description.to_lowercase().contains(&query))
+            .map(|t| json!({"tool":t.name,"description":t.description}))
+            .collect::<Vec<_>>();
+        return Ok(json!({"hits":hits}));
+    }
+    Err(failure(
+        "upgrade_required",
+        "This project was made with an older Patina and has no map to open until it is upgraded.",
+        "project",
+        "Read project_upgrade with operation dry_run, then apply its plan_id; or start the server with --scene.",
+    ))
+}
+
 fn revision(s: &str) -> Result<u64, Value> {
     s.parse::<u64>()
         .ok()
@@ -227,6 +382,17 @@ enum Operation {
     Undo,
     Redo,
     Persist,
+}
+fn upgrade_tools() -> Vec<Tool> {
+    vec![
+        crate::upgrade::tool(),
+        Tool {
+            name: "docs_search",
+            description: "Search the tools of this upgrade-only session.",
+            access: Access::Read,
+            input: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
+        },
+    ]
 }
 fn scene_tools(archive: bool) -> Vec<Tool> {
     let mut tools = schema::tools();

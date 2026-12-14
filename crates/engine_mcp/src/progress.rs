@@ -88,6 +88,10 @@ pub struct ArchiveSession {
     actions: VecDeque<Value>,
 }
 impl ArchiveSession {
+    /// Whether the archive has edits not yet saved.
+    pub fn is_dirty(&self) -> bool {
+        self.history.is_dirty()
+    }
     pub fn open(root: &Path, relative: &Path) -> Result<Self, String> {
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let path = checked_path(&root, relative)?;
