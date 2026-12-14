@@ -279,6 +279,24 @@ impl Skeleton3d {
     }
 }
 
+/// Keyframe track interpolation mode for [`JointChannel3d`] (glTF 2.0 `LINEAR` vs `STEP`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrackInterpolation3d {
+    /// Continuous linear (`VEC3`) or shortest-path quaternion SLERP (`VEC4`) interpolation.
+    #[default]
+    Linear,
+    /// Constant step hold on `[t_k, t_{k+1})` jumping instantaneously to `v_{k+1}` at `t == t_{k+1}`.
+    Step,
+}
+
+impl TrackInterpolation3d {
+    /// Returns `true` when `self` is [`Self::Linear`].
+    #[must_use]
+    pub const fn is_linear(&self) -> bool {
+        matches!(self, Self::Linear)
+    }
+}
+
 /// Keyframe channel animating one joint's translation, rotation, and/or scale.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JointChannel3d {
@@ -288,14 +306,23 @@ pub struct JointChannel3d {
     pub translation_times: Vec<f32>,
     /// Translation values matching `translation_times`.
     pub translations: Vec<[f32; 3]>,
+    /// Interpolation mode for `translations` (defaults to [`TrackInterpolation3d::Linear`]).
+    #[serde(default, skip_serializing_if = "TrackInterpolation3d::is_linear")]
+    pub translation_interpolation: TrackInterpolation3d,
     /// Monotonically non-decreasing rotation keyframe timestamps (seconds).
     pub rotation_times: Vec<f32>,
     /// Unit quaternion `[x, y, z, w]` values matching `rotation_times`.
     pub rotations: Vec<[f32; 4]>,
+    /// Interpolation mode for `rotations` (defaults to [`TrackInterpolation3d::Linear`]).
+    #[serde(default, skip_serializing_if = "TrackInterpolation3d::is_linear")]
+    pub rotation_interpolation: TrackInterpolation3d,
     /// Monotonically non-decreasing scale keyframe timestamps (seconds).
     pub scale_times: Vec<f32>,
     /// Scale values matching `scale_times`.
     pub scales: Vec<[f32; 3]>,
+    /// Interpolation mode for `scales` (defaults to [`TrackInterpolation3d::Linear`]).
+    #[serde(default, skip_serializing_if = "TrackInterpolation3d::is_linear")]
+    pub scale_interpolation: TrackInterpolation3d,
 }
 
 /// Deterministic keyframe skeletal animation clip with linear + quaternion SLERP sampling.
@@ -325,6 +352,23 @@ fn lerp_vec3_f64(a: Vec3, b: Vec3, weight: f32, default: f32) -> [f32; 3] {
         }
     });
     clean_vec3(out, default).to_array()
+}
+
+fn find_step_keyframe_index(times: &[f32], t: f32) -> Option<usize> {
+    if times.is_empty() || !t.is_finite() {
+        return None;
+    }
+    let mut valid: Vec<(f32, usize)> = times
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &ts)| ts.is_finite().then_some((ts, idx)))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let pos = valid.partition_point(|&(ts, _)| ts <= t);
+    Some(valid[pos.saturating_sub(1)].1)
 }
 
 fn find_keyframe_segment(times: &[f32], t: f32) -> Option<(usize, usize, f32)> {
@@ -412,29 +456,59 @@ impl AnimationClip3d {
             };
             if !ch.translation_times.is_empty()
                 && ch.translation_times.len() == ch.translations.len()
-                && let Some((i0, i1, alpha)) = find_keyframe_segment(&ch.translation_times, t)
             {
-                let a = clean_vec3(ch.translations[i0], 0.0);
-                let b = clean_vec3(ch.translations[i1], 0.0);
-                joint_trs.translation = lerp_vec3_f64(a, b, alpha, 0.0);
+                match ch.translation_interpolation {
+                    TrackInterpolation3d::Step => {
+                        if let Some(k) = find_step_keyframe_index(&ch.translation_times, t) {
+                            joint_trs.translation = clean_vec3(ch.translations[k], 0.0).to_array();
+                        }
+                    }
+                    TrackInterpolation3d::Linear => {
+                        if let Some((i0, i1, alpha)) =
+                            find_keyframe_segment(&ch.translation_times, t)
+                        {
+                            let a = clean_vec3(ch.translations[i0], 0.0);
+                            let b = clean_vec3(ch.translations[i1], 0.0);
+                            joint_trs.translation = lerp_vec3_f64(a, b, alpha, 0.0);
+                        }
+                    }
+                }
             }
-            if !ch.rotation_times.is_empty()
-                && ch.rotation_times.len() == ch.rotations.len()
-                && let Some((i0, i1, alpha)) = find_keyframe_segment(&ch.rotation_times, t)
-            {
-                let a = norm_quat(Quat::from_array(ch.rotations[i0]));
-                let b = norm_quat(Quat::from_array(ch.rotations[i1]));
-                // Shortest-path SLERP avoids 360-degree flip when dot < 0.
-                let b_aligned = if a.dot(b) < 0.0 { -b } else { b };
-                joint_trs.rotation = norm_quat(a.slerp(b_aligned, alpha)).to_array();
+            if !ch.rotation_times.is_empty() && ch.rotation_times.len() == ch.rotations.len() {
+                match ch.rotation_interpolation {
+                    TrackInterpolation3d::Step => {
+                        if let Some(k) = find_step_keyframe_index(&ch.rotation_times, t) {
+                            joint_trs.rotation =
+                                norm_quat(Quat::from_array(ch.rotations[k])).to_array();
+                        }
+                    }
+                    TrackInterpolation3d::Linear => {
+                        if let Some((i0, i1, alpha)) = find_keyframe_segment(&ch.rotation_times, t)
+                        {
+                            let a = norm_quat(Quat::from_array(ch.rotations[i0]));
+                            let b = norm_quat(Quat::from_array(ch.rotations[i1]));
+                            // Shortest-path SLERP avoids 360-degree flip when dot < 0.
+                            let b_aligned = if a.dot(b) < 0.0 { -b } else { b };
+                            joint_trs.rotation = norm_quat(a.slerp(b_aligned, alpha)).to_array();
+                        }
+                    }
+                }
             }
-            if !ch.scale_times.is_empty()
-                && ch.scale_times.len() == ch.scales.len()
-                && let Some((i0, i1, alpha)) = find_keyframe_segment(&ch.scale_times, t)
-            {
-                let a = clean_vec3(ch.scales[i0], 1.0);
-                let b = clean_vec3(ch.scales[i1], 1.0);
-                joint_trs.scale = lerp_vec3_f64(a, b, alpha, 1.0);
+            if !ch.scale_times.is_empty() && ch.scale_times.len() == ch.scales.len() {
+                match ch.scale_interpolation {
+                    TrackInterpolation3d::Step => {
+                        if let Some(k) = find_step_keyframe_index(&ch.scale_times, t) {
+                            joint_trs.scale = clean_vec3(ch.scales[k], 1.0).to_array();
+                        }
+                    }
+                    TrackInterpolation3d::Linear => {
+                        if let Some((i0, i1, alpha)) = find_keyframe_segment(&ch.scale_times, t) {
+                            let a = clean_vec3(ch.scales[i0], 1.0);
+                            let b = clean_vec3(ch.scales[i1], 1.0);
+                            joint_trs.scale = lerp_vec3_f64(a, b, alpha, 1.0);
+                        }
+                    }
+                }
             }
         }
         pose

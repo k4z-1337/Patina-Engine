@@ -57,7 +57,9 @@ const GLB_VERSION: u32 = 2;
 const CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
 
+const COMP_BYTE: u32 = 5120;
 const COMP_UNSIGNED_BYTE: u32 = 5121;
+const COMP_SHORT: u32 = 5122;
 const COMP_UNSIGNED_SHORT: u32 = 5123;
 const COMP_UNSIGNED_INT: u32 = 5125;
 const COMP_FLOAT: u32 = 5126;
@@ -963,7 +965,28 @@ fn compute_vec3_min_max(iter: impl Iterator<Item = [f32; 3]>) -> Option<(Vec<f32
 }
 
 fn read_rotation_quats_glb(slice: &AccessorSlice<'_>) -> Result<Vec<[f32; 4]>, GlbError> {
-    let count = usize::try_from(slice.count).unwrap_or(0);
+    let count = usize::try_from(slice.count).map_err(|_| GlbError::OutOfBounds {
+        context: "rotation_quat_count",
+        requested: u64::from(slice.count),
+        available: u64::try_from(slice.data.len()).unwrap_or(0),
+    })?;
+    let elem_slice = |i: usize, width: usize| -> Result<&[u8], GlbError> {
+        let b = i.checked_mul(slice.stride).ok_or(GlbError::OutOfBounds {
+            context: "rotation_quat_offset",
+            requested: u64::MAX,
+            available: u64::try_from(slice.data.len()).unwrap_or(0),
+        })?;
+        let end = b.checked_add(width).ok_or(GlbError::OutOfBounds {
+            context: "rotation_quat_end",
+            requested: u64::MAX,
+            available: u64::try_from(slice.data.len()).unwrap_or(0),
+        })?;
+        slice.data.get(b..end).ok_or(GlbError::OutOfBounds {
+            context: "rotation_quat_slice",
+            requested: u64::try_from(end).unwrap_or(u64::MAX),
+            available: u64::try_from(slice.data.len()).unwrap_or(0),
+        })
+    };
     let mut out = Vec::with_capacity(count);
     match (slice.component_type, slice.normalized) {
         (COMP_FLOAT, false) => {
@@ -971,37 +994,37 @@ fn read_rotation_quats_glb(slice: &AccessorSlice<'_>) -> Result<Vec<[f32; 4]>, G
                 out.push(safe_norm_quat_glb(q).to_array());
             }
         }
-        (5120, true) => {
+        (COMP_BYTE, true) => {
             for i in 0..count {
-                let b = i * slice.stride;
+                let bytes = elem_slice(i, 4)?;
                 let q = [
-                    (f32::from(i8::from_le_bytes([slice.data[b]])) / 127.0).max(-1.0),
-                    (f32::from(i8::from_le_bytes([slice.data[b + 1]])) / 127.0).max(-1.0),
-                    (f32::from(i8::from_le_bytes([slice.data[b + 2]])) / 127.0).max(-1.0),
-                    (f32::from(i8::from_le_bytes([slice.data[b + 3]])) / 127.0).max(-1.0),
+                    (f32::from(i8::from_le_bytes([bytes[0]])) / 127.0).max(-1.0),
+                    (f32::from(i8::from_le_bytes([bytes[1]])) / 127.0).max(-1.0),
+                    (f32::from(i8::from_le_bytes([bytes[2]])) / 127.0).max(-1.0),
+                    (f32::from(i8::from_le_bytes([bytes[3]])) / 127.0).max(-1.0),
                 ];
                 out.push(safe_norm_quat_glb(q).to_array());
             }
         }
         (COMP_UNSIGNED_BYTE, true) => {
             for i in 0..count {
-                let b = i * slice.stride;
+                let bytes = elem_slice(i, 4)?;
                 let q = [
-                    f32::from(slice.data[b]) / 255.0,
-                    f32::from(slice.data[b + 1]) / 255.0,
-                    f32::from(slice.data[b + 2]) / 255.0,
-                    f32::from(slice.data[b + 3]) / 255.0,
+                    f32::from(bytes[0]) / 255.0,
+                    f32::from(bytes[1]) / 255.0,
+                    f32::from(bytes[2]) / 255.0,
+                    f32::from(bytes[3]) / 255.0,
                 ];
                 out.push(safe_norm_quat_glb(q).to_array());
             }
         }
-        (5122, true) => {
+        (COMP_SHORT, true) => {
             for i in 0..count {
-                let b = i * slice.stride;
-                let c0 = i16::from_le_bytes([slice.data[b], slice.data[b + 1]]);
-                let c1 = i16::from_le_bytes([slice.data[b + 2], slice.data[b + 3]]);
-                let c2 = i16::from_le_bytes([slice.data[b + 4], slice.data[b + 5]]);
-                let c3 = i16::from_le_bytes([slice.data[b + 6], slice.data[b + 7]]);
+                let bytes = elem_slice(i, 8)?;
+                let c0 = i16::from_le_bytes([bytes[0], bytes[1]]);
+                let c1 = i16::from_le_bytes([bytes[2], bytes[3]]);
+                let c2 = i16::from_le_bytes([bytes[4], bytes[5]]);
+                let c3 = i16::from_le_bytes([bytes[6], bytes[7]]);
                 let q = [
                     (f32::from(c0) / 32_767.0).max(-1.0),
                     (f32::from(c1) / 32_767.0).max(-1.0),
@@ -1013,11 +1036,11 @@ fn read_rotation_quats_glb(slice: &AccessorSlice<'_>) -> Result<Vec<[f32; 4]>, G
         }
         (COMP_UNSIGNED_SHORT, true) => {
             for i in 0..count {
-                let b = i * slice.stride;
-                let c0 = u16::from_le_bytes([slice.data[b], slice.data[b + 1]]);
-                let c1 = u16::from_le_bytes([slice.data[b + 2], slice.data[b + 3]]);
-                let c2 = u16::from_le_bytes([slice.data[b + 4], slice.data[b + 5]]);
-                let c3 = u16::from_le_bytes([slice.data[b + 6], slice.data[b + 7]]);
+                let bytes = elem_slice(i, 8)?;
+                let c0 = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let c1 = u16::from_le_bytes([bytes[2], bytes[3]]);
+                let c2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+                let c3 = u16::from_le_bytes([bytes[6], bytes[7]]);
                 let q = [
                     f32::from(c0) / 65_535.0,
                     f32::from(c1) / 65_535.0,
@@ -1063,8 +1086,8 @@ fn accessor_components(ty: &str) -> Result<u64, GlbError> {
 
 fn component_byte_size(comp: u32) -> Result<u64, GlbError> {
     match comp {
-        COMP_UNSIGNED_BYTE => Ok(1),
-        COMP_UNSIGNED_SHORT => Ok(2),
+        COMP_BYTE | COMP_UNSIGNED_BYTE => Ok(1),
+        COMP_SHORT | COMP_UNSIGNED_SHORT => Ok(2),
         COMP_UNSIGNED_INT | COMP_FLOAT => Ok(4),
         other => Err(GlbError::UnsupportedFormat {
             detail: format!("unsupported glTF componentType {other}"),
@@ -2508,9 +2531,10 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                     duration = ts;
                 }
             }
-            let is_cubicspline = match sampler.interpolation.as_deref() {
-                None | Some("LINEAR") | Some("STEP") => false,
-                Some("CUBICSPLINE") => true,
+            let (interp, is_cubicspline) = match sampler.interpolation.as_deref() {
+                None | Some("LINEAR") => (crate::skinning::TrackInterpolation3d::Linear, false),
+                Some("STEP") => (crate::skinning::TrackInterpolation3d::Step, false),
+                Some("CUBICSPLINE") => (crate::skinning::TrackInterpolation3d::Linear, true),
                 Some(other) => {
                     return Err(GlbError::UnsupportedFormat {
                         detail: format!("unsupported animation interpolation `{other}`"),
@@ -2559,6 +2583,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                         vals
                     };
                     entry.translation_times = times;
+                    entry.translation_interpolation = interp;
                 }
                 "rotation" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC4")?;
@@ -2585,6 +2610,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                         vals
                     };
                     entry.rotation_times = times;
+                    entry.rotation_interpolation = interp;
                 }
                 "scale" => {
                     let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC3")?;
@@ -2611,6 +2637,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                         vals
                     };
                     entry.scale_times = times;
+                    entry.scale_interpolation = interp;
                 }
                 _ => {}
             }
@@ -2982,7 +3009,9 @@ fn encode_glb_internal(
                     samplers.push(GltfAnimSampler {
                         input: in_acc,
                         output: out_acc,
-                        interpolation: None,
+                        interpolation: (ch.translation_interpolation
+                            == crate::skinning::TrackInterpolation3d::Step)
+                            .then(|| "STEP".to_owned()),
                     });
                     channels.push(GltfAnimChannel {
                         sampler: samp_idx,
@@ -3033,7 +3062,9 @@ fn encode_glb_internal(
                     samplers.push(GltfAnimSampler {
                         input: in_acc,
                         output: out_acc,
-                        interpolation: None,
+                        interpolation: (ch.rotation_interpolation
+                            == crate::skinning::TrackInterpolation3d::Step)
+                            .then(|| "STEP".to_owned()),
                     });
                     channels.push(GltfAnimChannel {
                         sampler: samp_idx,
@@ -3079,7 +3110,9 @@ fn encode_glb_internal(
                     samplers.push(GltfAnimSampler {
                         input: in_acc,
                         output: out_acc,
-                        interpolation: None,
+                        interpolation: (ch.scale_interpolation
+                            == crate::skinning::TrackInterpolation3d::Step)
+                            .then(|| "STEP".to_owned()),
                     });
                     channels.push(GltfAnimChannel {
                         sampler: samp_idx,

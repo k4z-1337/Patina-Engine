@@ -2189,6 +2189,7 @@ fn repro_s28_bug6_skinning_pack_weights_overflow_ik_1e20_signed_zero_digest_and_
             ],
             scale_times: vec![f32::NAN, 1.0],
             scales: vec![[1.0; 3], [2.0; 3]],
+            ..JointChannel3d::default()
         }],
     };
     let sp = bad_clip.sample_pose(&skel, 0.5, true);
@@ -2271,6 +2272,7 @@ fn repro_s28_bug7_gltf_glb_roundtrips_translation_scale_channels_sanitizes_nan_a
             ],
             scale_times: vec![0.0, 1.0],
             scales: vec![[1.0, 1.0, 1.0], [1.5, 2.0, 0.75]],
+            ..JointChannel3d::default()
         }],
     };
     let nan_mat = Material3d {
@@ -8158,4 +8160,275 @@ fn repro_hardening1_multi_viewport_encode_to_target_preserves_inflight_ubos_and_
         (0, 0, 0),
         "Renderer3d::destroy must leave 0 leaked buffers/textures/bind_groups: {final_stats:?}"
     );
+}
+
+#[test]
+fn repro_hardening2_glb_quantized_byte_and_short_rotations_decode_per_gltf_spec() {
+    use engine_gpu_3d::parse_glb;
+
+    // Build a valid 2-joint `.glb` whose animation rotation channels use glTF 2.0 core quantized
+    // signed normalized `BYTE` (`5120`, with custom `byteStride: 8`) and `SHORT` (`5122`, including
+    // `i16::MIN = -32768` clamped to `-1.0` per glTF 2.0 §3.11.2 / §3.6.2.2).
+    let mut bin = Vec::new();
+    // bv 0: 3 VEC3 positions (36 bytes, offset 0)
+    for p in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // bv 1: 3 SCALAR timestamps [0.0, 0.5, 1.0] (12 bytes, offset 36)
+    for t in [0.0_f32, 0.5, 1.0] {
+        bin.extend_from_slice(&t.to_le_bytes());
+    }
+    // bv 2: 3 VEC4 BYTE normalized rotations with byteStride = 8 (24 bytes, offset 48)
+    //   k0: [0, 0, 0, 127] -> identity [0, 0, 0, 1]
+    //   k1: [0, -90, 0, 90] -> -90 deg Y [0, -0.70710677, 0, 0.70710677]
+    //   k2: [-128, 0, 0, 0] -> i8::MIN clamped to -1.0 -> [-1, 0, 0, 0]
+    for q in [[0_i8, 0, 0, 127], [0, -90, 0, 90], [-128, 0, 0, 0]] {
+        for c in q {
+            bin.push(c.to_le_bytes()[0]);
+        }
+        bin.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]); // stride padding
+    }
+    // bv 3: 3 VEC4 SHORT normalized rotations (24 bytes, offset 72)
+    //   k0: [0, 0, 0, 32767] -> identity [0, 0, 0, 1]
+    //   k1: [0, 23170, 0, 23170] -> +90 deg Y [0, 0.70710677, 0, 0.70710677]
+    //   k2: [0, 0, -32768, 0] -> i16::MIN clamped to -1.0 -> [0, 0, -1, 0]
+    for q in [
+        [0_i16, 0, 0, 32_767],
+        [0, 23_170, 0, 23_170],
+        [0, 0, i16::MIN, 0],
+    ] {
+        for c in q {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    assert_eq!(bin.len(), 96);
+
+    let json = r#"{
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 96}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 24, "byteStride": 8},
+            {"buffer": 0, "byteOffset": 72, "byteLength": 24}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "SCALAR"},
+            {"bufferView": 2, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5122, "normalized": true, "count": 3, "type": "VEC4"}
+        ],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "skins": [{"joints": [0, 1]}],
+        "nodes": [
+            {"name": "joint0", "children": [1]},
+            {"name": "joint1"},
+            {"name": "mesh_node", "mesh": 0, "skin": 0}
+        ],
+        "scenes": [{"nodes": [0, 2]}],
+        "scene": 0,
+        "animations": [{
+            "name": "quant_rot",
+            "samplers": [
+                {"input": 1, "output": 2, "interpolation": "LINEAR"},
+                {"input": 1, "output": 3, "interpolation": "LINEAR"}
+            ],
+            "channels": [
+                {"sampler": 0, "target": {"node": 0, "path": "rotation"}},
+                {"sampler": 1, "target": {"node": 1, "path": "rotation"}}
+            ]
+        }]
+    }"#;
+
+    let glb = pack_raw_glb(json, &bin);
+    let asset = parse_glb(&glb).expect(
+        "parse_glb must decode glTF 2.0 normalized BYTE (5120) and SHORT (5122) rotation accessors",
+    );
+    let skel = asset.skeleton.as_ref().expect("skeleton missing");
+    assert_eq!(asset.animations.len(), 1);
+    let clip = &asset.animations[0];
+
+    let pose0 = clip.sample_pose(skel, 0.0, false);
+    assert!((pose0[0].rotation[3] - 1.0).abs() < 1e-4);
+    assert!((pose0[1].rotation[3] - 1.0).abs() < 1e-4);
+
+    let s2 = core::f32::consts::FRAC_1_SQRT_2;
+    let pose_half = clip.sample_pose(skel, 0.5, false);
+    assert!(
+        (pose_half[0].rotation[1] + s2).abs() < 1e-2
+            && (pose_half[0].rotation[3] - s2).abs() < 1e-2,
+        "BYTE (5120) rotation at t=0.5 should be ~[0, -0.7071, 0, 0.7071], got {:?}",
+        pose_half[0].rotation
+    );
+    assert!(
+        (pose_half[1].rotation[1] - s2).abs() < 1e-4
+            && (pose_half[1].rotation[3] - s2).abs() < 1e-4,
+        "SHORT (5122) rotation at t=0.5 should be ~[0, +0.7071, 0, 0.7071], got {:?}",
+        pose_half[1].rotation
+    );
+
+    let pose_end = clip.sample_pose(skel, 1.0, false);
+    assert!(
+        (pose_end[0].rotation[0].abs() - 1.0).abs() < 1e-4,
+        "BYTE i8::MIN (-128) must clamp to -1.0 and normalize cleanly, got {:?}",
+        pose_end[0].rotation
+    );
+    assert!(
+        (pose_end[1].rotation[2].abs() - 1.0).abs() < 1e-4,
+        "SHORT i16::MIN (-32768) must clamp to -1.0 and normalize cleanly, got {:?}",
+        pose_end[1].rotation
+    );
+}
+
+#[test]
+fn repro_hardening2_glb_step_tracks_hold_without_interpolation_and_roundtrip() {
+    use engine_gpu_3d::{Material3d, encode_glb, generate_box, parse_glb};
+
+    // Build a valid `.glb` with `FLOAT` (`5126`) `"STEP"` tracks on `translation`, `rotation`, and `scale`
+    // at timestamps `[0.0, 0.5, 1.0]`. Per glTF 2.0 §3.11 / Appendix C:
+    // - `t in [0.0, 0.5)` holds keyframe 0 (NO LERP/SLERP)
+    // - `t == 0.5` jumps immediately to keyframe 1
+    // - `t in [0.5, 1.0)` holds keyframe 1
+    // - `t >= 1.0` holds keyframe 2
+    let mut bin = Vec::new();
+    // bv 0: 3 VEC3 positions (36 bytes, offset 0)
+    for p in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // bv 1: 3 SCALAR timestamps [0.0, 0.5, 1.0] (12 bytes, offset 36)
+    for t in [0.0_f32, 0.5, 1.0] {
+        bin.extend_from_slice(&t.to_le_bytes());
+    }
+    // bv 2: 3 VEC3 translations [[0,0,0], [4,0,0], [9,0,0]] (36 bytes, offset 48)
+    for tr in [[0.0_f32, 0.0, 0.0], [4.0, 0.0, 0.0], [9.0, 0.0, 0.0]] {
+        for c in tr {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // bv 3: 3 VEC4 rotations [identity, +90 deg Y, 180 deg Y] (48 bytes, offset 84)
+    let s2 = core::f32::consts::FRAC_1_SQRT_2;
+    for rot in [
+        [0.0_f32, 0.0, 0.0, 1.0],
+        [0.0, s2, 0.0, s2],
+        [0.0, 1.0, 0.0, 0.0],
+    ] {
+        for c in rot {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    // bv 4: 3 VEC3 scales [[1,1,1], [2,2,2], [3,3,3]] (36 bytes, offset 132)
+    for sc in [[1.0_f32, 1.0, 1.0], [2.0, 2.0, 2.0], [3.0, 3.0, 3.0]] {
+        for c in sc {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    assert_eq!(bin.len(), 168);
+
+    let json = r#"{
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 168}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 84, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 132, "byteLength": 36}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "SCALAR"},
+            {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"},
+            {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3"}
+        ],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "skins": [{"joints": [0]}],
+        "nodes": [
+            {"name": "joint0"},
+            {"name": "mesh_node", "mesh": 0, "skin": 0}
+        ],
+        "scenes": [{"nodes": [0, 1]}],
+        "scene": 0,
+        "animations": [{
+            "name": "step_trs",
+            "samplers": [
+                {"input": 1, "output": 2, "interpolation": "STEP"},
+                {"input": 1, "output": 3, "interpolation": "STEP"},
+                {"input": 1, "output": 4, "interpolation": "STEP"}
+            ],
+            "channels": [
+                {"sampler": 0, "target": {"node": 0, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 0, "path": "rotation"}},
+                {"sampler": 2, "target": {"node": 0, "path": "scale"}}
+            ]
+        }]
+    }"#;
+
+    let glb = pack_raw_glb(json, &bin);
+    let asset = parse_glb(&glb).expect("parse_glb failed on STEP animation");
+    let skel = asset.skeleton.as_ref().expect("skeleton missing");
+    let clip = &asset.animations[0];
+
+    let check_step_clip = |c: &engine_gpu_3d::AnimationClip3d, label: &str| {
+        // Mid-interval t = 0.25 must HOLD keyframe 0 (never LERP to 2.0 / 1.5 or SLERP to 45 deg).
+        let p_quarter = c.sample_pose(skel, 0.25, false);
+        assert_eq!(
+            p_quarter[0].translation,
+            [0.0, 0.0, 0.0],
+            "{label}: STEP translation at t=0.25 interpolated instead of holding keyframe 0"
+        );
+        assert!(
+            (p_quarter[0].rotation[3] - 1.0).abs() < 1e-5,
+            "{label}: STEP rotation at t=0.25 SLERPed instead of holding keyframe 0: {:?}",
+            p_quarter[0].rotation
+        );
+        assert_eq!(
+            p_quarter[0].scale,
+            [1.0, 1.0, 1.0],
+            "{label}: STEP scale at t=0.25 interpolated instead of holding keyframe 0"
+        );
+
+        // Exact boundary t = 0.5 must JUMP immediately to keyframe 1!
+        let p_half = c.sample_pose(skel, 0.5, false);
+        assert_eq!(
+            p_half[0].translation,
+            [4.0, 0.0, 0.0],
+            "{label}: STEP translation at exact boundary t=0.5 failed to jump to keyframe 1"
+        );
+        assert!(
+            (p_half[0].rotation[1] - s2).abs() < 1e-5 && (p_half[0].rotation[3] - s2).abs() < 1e-5,
+            "{label}: STEP rotation at exact boundary t=0.5 failed to jump to keyframe 1: {:?}",
+            p_half[0].rotation
+        );
+        assert_eq!(p_half[0].scale, [2.0, 2.0, 2.0]);
+
+        // Mid-interval t = 0.75 must HOLD keyframe 1.
+        let p_three_quarter = c.sample_pose(skel, 0.75, false);
+        assert_eq!(p_three_quarter[0].translation, [4.0, 0.0, 0.0]);
+        assert!((p_three_quarter[0].rotation[1] - s2).abs() < 1e-5);
+        assert_eq!(p_three_quarter[0].scale, [2.0, 2.0, 2.0]);
+
+        // End t = 1.0 must reach keyframe 2.
+        let p_end = c.sample_pose(skel, 1.0, false);
+        assert_eq!(p_end[0].translation, [9.0, 0.0, 0.0]);
+        assert!((p_end[0].rotation[1].abs() - 1.0).abs() < 1e-5);
+        assert_eq!(p_end[0].scale, [3.0, 3.0, 3.0]);
+    };
+
+    check_step_clip(clip, "parsed_glb");
+
+    // Round-trip through `encode_glb` -> `parse_glb` must preserve `"STEP"` interpolation!
+    let reencoded = encode_glb(
+        "step_roundtrip",
+        &generate_box([1.0, 1.0, 1.0]),
+        &Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.5),
+        Some(skel),
+        Some(clip),
+    );
+    let reparsed = parse_glb(&reencoded).expect("parse_glb failed on re-encoded STEP glb");
+    check_step_clip(&reparsed.animations[0], "roundtrip_glb");
 }

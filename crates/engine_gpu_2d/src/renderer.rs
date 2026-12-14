@@ -7984,6 +7984,7 @@ impl Renderer2d {
                     let p_idx = match blend {
                         BlendMode::Opaque => 0,
                         BlendMode::Additive => 2,
+                        BlendMode::PremultipliedAlpha => 3,
                         _ => 1,
                     };
                     out.push((bg, p_idx, range));

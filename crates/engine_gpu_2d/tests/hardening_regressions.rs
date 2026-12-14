@@ -8050,3 +8050,176 @@ fn repro_s47_bug6_100km_gpu_particle_exact_pos_zoomed_camera_crlf_pixel_font_and
         "decode_indexed_png_2d must reject trailing garbage bytes after IEND"
     );
 }
+
+#[test]
+fn repro_hardening2_sorting_group_mixed_blend_psd_and_shared_group_ordering() {
+    use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{
+        Camera2d, Layer2d, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d, RenderLayer2d,
+        Renderer2d, Renderer2dConfig, SortingGroup2d, Sprite2d, emit_psd_layer_sprites, encode_psd,
+        parse_psd, pick_top_sprite_2d,
+    };
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    let px = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * W + x) * 4).unwrap();
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    // 3-layer sandwiched PSD:
+    // Layer 0 (Normal -> AlphaBlend): 32x32 opaque dark navy [20, 30, 60, 255]
+    // Layer 1 (LinearDodgeAdd -> Additive): 24x24 at (4, 4) bright amber [220, 160, 20, 255]
+    // Layer 2 (Normal -> AlphaBlend): 12x12 at (10, 10) opaque teal occluder [16, 140, 200, 255]
+    let doc = PsdDocument2d {
+        width: W,
+        height: H,
+        layers: vec![
+            PsdLayer2d {
+                name: "base".to_owned(),
+                left: 0,
+                top: 0,
+                width: W,
+                height: H,
+                opacity: 255,
+                visible: true,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: [20, 30, 60, 255].repeat(32 * 32),
+            },
+            PsdLayer2d {
+                name: "core_glow".to_owned(),
+                left: 4,
+                top: 4,
+                width: 24,
+                height: 24,
+                opacity: 255,
+                visible: true,
+                blend_mode: PsdBlendMode::LinearDodgeAdd,
+                rgba8: [220, 160, 20, 255].repeat(24 * 24),
+            },
+            PsdLayer2d {
+                name: "armor_occluder".to_owned(),
+                left: 10,
+                top: 10,
+                width: 12,
+                height: 12,
+                opacity: 255,
+                visible: true,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: [16, 140, 200, 255].repeat(12 * 12),
+            },
+        ],
+    };
+
+    let psd_bytes = encode_psd(&doc, PsdCompression::PackBitsRle);
+    let parsed = parse_psd(&psd_bytes).expect("PSD parse failed");
+    let uploaded = parsed
+        .upload_visible_layers(&mut renderer, &mut gpu, "hardening2_psd")
+        .expect("upload_visible_layers failed");
+
+    let mut sprites = Vec::new();
+    emit_psd_layer_sprites(
+        &uploaded,
+        [0.0, 0.0],
+        Layer2d::ACTORS,
+        40.0,
+        100,
+        &mut sprites,
+    );
+    assert_eq!(sprites.len(), 3);
+
+    let cam = Camera2d {
+        center: [16.0, 16.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // Case 1: Direct `emit_psd_layer_sprites` (`SortingGroup2d::new`) must render Layer 1 (Additive)
+    // UNDERNEATH Layer 2 (Normal opaque occluder) at (16, 16), while still glowing at (6, 6).
+    let (tex1, _) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    let rgba1 = gpu.readback_rgba8(tex1).unwrap();
+    assert_eq!(
+        px(&rgba1, 6, 6),
+        [240, 190, 80, 255],
+        "unoccluded glow ring at (6, 6) must add [220, 160, 20] onto [20, 30, 60]"
+    );
+    assert_eq!(
+        px(&rgba1, 16, 16),
+        [16, 140, 200, 255],
+        "top Normal PSD layer at (16, 16) must occlude sandwiched LinearDodgeAdd layer below it"
+    );
+    assert_eq!(
+        pick_top_sprite_2d([16.0, 16.0], &sprites).map(|h| h.stable_id),
+        Some(102),
+        "pick_top_sprite_2d at (16, 16) must pick top Normal layer (102), not sandwiched Additive layer (101)"
+    );
+
+    // Case 2: Wrapping the PSD into a shared `SortingGroup2d::shared(7, RenderLayer2d::ACTORS, 0)`
+    // at `sort_y = 40.0` alongside a foreground `AlphaBlend` occluder at `sort_y = 80.0` covering (0..16, 0..16).
+    let fg_tex = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "hardening2_fg_occluder",
+            16,
+            16,
+            &[90, 20, 140, 255].repeat(16 * 16),
+        )
+        .unwrap();
+    let mut shared_scene: Vec<Sprite2d> = sprites
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            s.sorting_group = Some(SortingGroup2d::shared(7, RenderLayer2d::ACTORS, 0));
+            s
+        })
+        .collect();
+    let mut fg = Sprite2d::new(fg_tex, [0.0, 0.0], [16.0, 16.0]);
+    fg.pivot_uv = [0.0, 0.0];
+    fg.layer = Layer2d::ACTORS;
+    fg.render_layer = Some(RenderLayer2d::ACTORS);
+    fg.blend = BlendMode::AlphaBlend;
+    fg.sort_y = 80.0;
+    fg.stable_id = 200;
+    shared_scene.push(fg);
+
+    let (tex2, _) = renderer
+        .render(&mut gpu, &cam, &shared_scene, None)
+        .unwrap();
+    let rgba2 = gpu.readback_rgba8(tex2).unwrap();
+    assert_eq!(
+        px(&rgba2, 18, 18),
+        [16, 140, 200, 255],
+        "inside shared SortingGroup2d, top Normal layer must still occlude sandwiched Additive layer at (18, 18)"
+    );
+    assert_eq!(
+        px(&rgba2, 6, 6),
+        [90, 20, 140, 255],
+        "foreground AlphaBlend actor at sort_y=80 must occlude background SortingGroup2d Additive glow at sort_y=40"
+    );
+    assert_eq!(
+        pick_top_sprite_2d([6.0, 6.0], &shared_scene).map(|h| h.stable_id),
+        Some(200),
+        "pick_top_sprite_2d at (6, 6) must pick foreground actor (200) at sort_y=80"
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(
+        (leaked.buffers, leaked.textures, leaked.bind_groups),
+        (0, 0, 0)
+    );
+}
