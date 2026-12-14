@@ -8821,3 +8821,563 @@ fn lit_2d_pass_resize_keeps_the_depth_an_open_encoder_uses() {
     lit.destroy(&mut gpu);
     assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
 }
+
+/// Shared setup for the overlapping-encode tests of the passes below: a headless device and
+/// 16x16 (or `side`) black `Rgba8Unorm` targets those passes can load, sample and read back.
+fn overlap_target(gpu: &mut engine_gpu::GpuDevice, side: u32) -> engine_gpu::TextureHandle {
+    use engine_gpu::{TextureDesc, TextureFormat, TextureUsage};
+    let t = gpu
+        .create_texture(&TextureDesc {
+            label: "overlap_target".to_owned(),
+            width: side,
+            height: side,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT
+                | TextureUsage::SAMPLED
+                | TextureUsage::COPY_SRC
+                | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let n = usize::try_from(side * side).unwrap();
+    gpu.write_texture_2d(t, &[0, 0, 0, 255].repeat(n)).unwrap();
+    t
+}
+
+/// The RGBA texel at (`x`, `y`) of a `side`-wide target.
+fn overlap_texel(
+    gpu: &mut engine_gpu::GpuDevice,
+    t: engine_gpu::TextureHandle,
+    side: usize,
+    x: usize,
+    y: usize,
+) -> [u8; 4] {
+    let px = gpu.readback_rgba8(t).unwrap();
+    let i = (y * side + x) * 4;
+    [px[i], px[i + 1], px[i + 2], px[i + 3]]
+}
+
+/// Two `Particle2dPass` encodes before one submit, on one encoder or on two submitted out of
+/// order, each draw their own particles: every encode used to queue-write its instances and view
+/// into the same buffers, so the first target drew the second encode's particles. Copies made for
+/// overlapping encodes are kept for reuse, so a repeat of the pattern allocates nothing.
+#[test]
+fn particle_2d_pass_overlapping_encodes_keep_their_own_instances() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureHandle};
+    use engine_gpu_2d::{
+        GpuParticleBatch2d, GpuParticleInput2d, Particle2dPass, ParticleBlend2d, ParticleFrame2d,
+    };
+
+    fn batch(rgb: [f32; 3], n: usize) -> GpuParticleBatch2d {
+        GpuParticleBatch2d {
+            texture: None,
+            blend: ParticleBlend2d::Alpha,
+            pixel_snap: false,
+            particles: vec![
+                GpuParticleInput2d::stationary_quad(
+                    [8.0, 8.0],
+                    16.0,
+                    [rgb[0], rgb[1], rgb[2], 1.0]
+                );
+                n
+            ],
+        }
+    }
+    fn frame(t: TextureHandle, batches: &[GpuParticleBatch2d]) -> ParticleFrame2d<'_> {
+        ParticleFrame2d {
+            color_target: t,
+            lamp_share_target: None,
+            target_size: [16, 16],
+            target_origin_texels: [0, 0],
+            art_zoom: 1,
+            density: 1,
+            wind_accel_px_per_sec2: [0.0, 0.0],
+            batches,
+        }
+    }
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut pp = Particle2dPass::new(&mut gpu).unwrap();
+    let dst_a = overlap_target(&mut gpu, 16);
+    let dst_b = overlap_target(&mut gpu, 16);
+    let red = [batch([1.0, 0.0, 0.0], 1)];
+    let green = [batch([0.0, 1.0, 0.0], 1)];
+
+    let round = |gpu: &mut GpuDevice, pp: &mut Particle2dPass| {
+        let mut enc = gpu.create_encoder("p_overlap_one");
+        pp.encode(gpu, &mut enc, &frame(dst_a, &red)).unwrap();
+        pp.encode(gpu, &mut enc, &frame(dst_b, &green)).unwrap();
+        gpu.try_submit(enc).unwrap();
+        assert_eq!(
+            overlap_texel(gpu, dst_a, 16, 8, 8),
+            RED,
+            "first encode on a shared encoder"
+        );
+        assert_eq!(
+            overlap_texel(gpu, dst_b, 16, 8, 8),
+            GREEN,
+            "second encode on a shared encoder"
+        );
+
+        let mut first = gpu.create_encoder("p_overlap_first");
+        pp.encode(gpu, &mut first, &frame(dst_b, &red)).unwrap();
+        let mut second = gpu.create_encoder("p_overlap_second");
+        pp.encode(gpu, &mut second, &frame(dst_a, &green)).unwrap();
+        gpu.try_submit(second).unwrap();
+        gpu.try_submit(first).unwrap();
+        assert_eq!(
+            overlap_texel(gpu, dst_b, 16, 8, 8),
+            RED,
+            "older encoder submitted last"
+        );
+        assert_eq!(
+            overlap_texel(gpu, dst_a, 16, 8, 8),
+            GREEN,
+            "newer encoder submitted first"
+        );
+    };
+    round(&mut gpu, &mut pp);
+    let after_first = gpu.resource_stats();
+    round(&mut gpu, &mut pp);
+    assert_eq!(
+        gpu.resource_stats(),
+        after_first,
+        "a repeat reuses the kept copies"
+    );
+
+    for t in [dst_a, dst_b] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    pp.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Growing `Particle2dPass`'s instance buffer while an open encoder still draws from the old one
+/// used to destroy it, so that encoder's submit failed.
+#[test]
+fn particle_2d_pass_growth_keeps_the_instance_buffer_an_open_encoder_uses() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{
+        GpuParticleBatch2d, GpuParticleInput2d, Particle2dPass, ParticleBlend2d, ParticleFrame2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut pp = Particle2dPass::new(&mut gpu).unwrap();
+    let dst_a = overlap_target(&mut gpu, 16);
+    let dst_b = overlap_target(&mut gpu, 16);
+    let batch = |rgb: [f32; 3], n: usize| GpuParticleBatch2d {
+        texture: None,
+        blend: ParticleBlend2d::Alpha,
+        pixel_snap: false,
+        particles: vec![
+            GpuParticleInput2d::stationary_quad(
+                [8.0, 8.0],
+                16.0,
+                [rgb[0], rgb[1], rgb[2], 1.0]
+            );
+            n
+        ],
+    };
+    let frame = |t, batches| ParticleFrame2d {
+        color_target: t,
+        lamp_share_target: None,
+        target_size: [16, 16],
+        target_origin_texels: [0, 0],
+        art_zoom: 1,
+        density: 1,
+        wind_accel_px_per_sec2: [0.0, 0.0],
+        batches,
+    };
+    let one = [batch([1.0, 0.0, 0.0], 1)];
+    // More than the 32 instances the pass starts with.
+    let many = [batch([0.0, 1.0, 0.0], 40)];
+    let mut first = gpu.create_encoder("p_growth_first");
+    pp.encode(&mut gpu, &mut first, &frame(dst_a, &one))
+        .unwrap();
+    let mut second = gpu.create_encoder("p_growth_second");
+    pp.encode(&mut gpu, &mut second, &frame(dst_b, &many))
+        .unwrap();
+    gpu.try_submit(second).unwrap();
+    gpu.try_submit(first)
+        .expect("growing the instance buffer must not destroy one an open encoder uses");
+    assert_eq!(overlap_texel(&mut gpu, dst_a, 16, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(overlap_texel(&mut gpu, dst_b, 16, 8, 8), [0, 255, 0, 255]);
+
+    for t in [dst_a, dst_b] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    pp.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Two `PostLights2dPass` draws before one submit, on one encoder or on two submitted out of
+/// order, each use their own lights and view: both used to queue-write into one instance buffer
+/// and one view uniform, so the first target was lit by the second draw's lights.
+#[test]
+fn post_lights_2d_pass_overlapping_encodes_keep_their_own_lights() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{LightInstance2d, PostLights2dPass, PostViewUniform2d};
+
+    let view = PostViewUniform2d {
+        surface_size: [16.0, 16.0],
+        px_per_logical: [1.0, 1.0],
+        dst_origin: [0, 0],
+        dst_size: [16, 16],
+        shift: [0, 0],
+        texel_upscale: 1,
+        zoom: 1.0,
+        scene_origin: [0.0, 0.0],
+        sub_texel_frac: [0.0, 0.0],
+        scene_size: [16.0, 16.0],
+        _pad: [0.0, 0.0],
+        globals: [0.0; 4],
+    };
+    let light = |color: [f32; 4]| {
+        [LightInstance2d {
+            center: [8.0, 8.0],
+            radius: 32.0,
+            bands: 1.0,
+            color,
+        }]
+    };
+    let red = light([1.0, 0.0, 0.0, 1.0]);
+    let green = light([0.0, 1.0, 0.0, 1.0]);
+    let is_red = |p: [u8; 4]| p[0] > 200 && p[1] < 50;
+    let is_green = |p: [u8; 4]| p[1] > 200 && p[0] < 50;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut pl = PostLights2dPass::new(&mut gpu).unwrap();
+    let round = |gpu: &mut GpuDevice, pl: &mut PostLights2dPass| {
+        let dst_a = overlap_target(gpu, 16);
+        let dst_b = overlap_target(gpu, 16);
+        let mut enc = gpu.create_encoder("pl_overlap_one");
+        pl.apply(gpu, &mut enc, dst_a, &view, &red).unwrap();
+        pl.apply(gpu, &mut enc, dst_b, &view, &green).unwrap();
+        gpu.try_submit(enc).unwrap();
+        let (a, b) = (
+            overlap_texel(gpu, dst_a, 16, 8, 8),
+            overlap_texel(gpu, dst_b, 16, 8, 8),
+        );
+        assert!(is_red(a), "first draw on a shared encoder: {a:?}");
+        assert!(is_green(b), "second draw on a shared encoder: {b:?}");
+        for t in [dst_a, dst_b] {
+            gpu.write_texture_2d(t, &[0, 0, 0, 255].repeat(256))
+                .unwrap();
+        }
+
+        let mut first = gpu.create_encoder("pl_overlap_first");
+        pl.apply(gpu, &mut first, dst_a, &view, &red).unwrap();
+        let mut second = gpu.create_encoder("pl_overlap_second");
+        pl.apply(gpu, &mut second, dst_b, &view, &green).unwrap();
+        gpu.try_submit(second).unwrap();
+        gpu.try_submit(first).unwrap();
+        let (a, b) = (
+            overlap_texel(gpu, dst_a, 16, 8, 8),
+            overlap_texel(gpu, dst_b, 16, 8, 8),
+        );
+        assert!(is_red(a), "older encoder submitted last: {a:?}");
+        assert!(is_green(b), "newer encoder submitted first: {b:?}");
+        for t in [dst_a, dst_b] {
+            gpu.destroy_texture(t).unwrap();
+        }
+    };
+    round(&mut gpu, &mut pl);
+    let after_first = gpu.resource_stats();
+    round(&mut gpu, &mut pl);
+    assert_eq!(
+        gpu.resource_stats(),
+        after_first,
+        "a repeat reuses the kept copies"
+    );
+    pl.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// `PostResolve2dPass::begin_frame` used to count frames, not finished encoders: after three
+/// calls with an encoder still open, a later encode reused that encoder's uniform slots (so it
+/// resolved with the later uniforms), and a ring grown while it was open was destroyed under it.
+#[test]
+fn post_resolve_2d_pass_keeps_uniforms_an_open_encoder_uses_across_frames() {
+    use bytemuck::Zeroable;
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureFormat};
+    use engine_gpu_2d::{FOG_FLAT_2D, PostResolve2dPass, PostResolveUniform2d, PostViewUniform2d};
+
+    let view = PostViewUniform2d {
+        surface_size: [8.0, 8.0],
+        px_per_logical: [1.0, 1.0],
+        dst_origin: [0, 0],
+        dst_size: [8, 8],
+        shift: [0, 0],
+        texel_upscale: 1,
+        zoom: 1.0,
+        scene_origin: [0.0, 0.0],
+        sub_texel_frac: [0.0, 0.0],
+        scene_size: [8.0, 8.0],
+        _pad: [0.0, 0.0],
+        globals: [0.0; 4],
+    };
+    // Dense warm fog (red far above the source's 40), and a pass-through.
+    let foggy = PostResolveUniform2d {
+        flags: [0, 0, FOG_FLAT_2D, 0],
+        fog_color_opacity: [0.9, 0.2, 0.1, 1.0],
+        ..PostResolveUniform2d::zeroed()
+    };
+    let identity = PostResolveUniform2d::zeroed();
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut pr = PostResolve2dPass::new(&mut gpu).unwrap();
+    let src = overlap_target(&mut gpu, 8);
+    gpu.write_texture_2d(src, &[40, 40, 40, 255].repeat(64))
+        .unwrap();
+    let dst_a = overlap_target(&mut gpu, 8);
+    let dst_b = overlap_target(&mut gpu, 8);
+    let rgba = TextureFormat::Rgba8Unorm;
+
+    // Slot reuse: A stays open across three frames while B encodes and submits.
+    let mut enc_a = gpu.create_encoder("pr_open_a");
+    pr.encode(
+        &mut gpu, &mut enc_a, src, dst_a, rgba, &view, &foggy, None, None,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        pr.begin_frame(&mut gpu);
+    }
+    let mut enc_b = gpu.create_encoder("pr_open_b");
+    pr.encode(
+        &mut gpu, &mut enc_b, src, dst_b, rgba, &view, &identity, None, None,
+    )
+    .unwrap();
+    gpu.try_submit(enc_b).unwrap();
+    gpu.try_submit(enc_a).unwrap();
+    let a = overlap_texel(&mut gpu, dst_a, 8, 4, 4);
+    assert!(a[0] > 180, "the open encoder keeps its fog: {a:?}");
+    assert_eq!(
+        overlap_texel(&mut gpu, dst_b, 8, 4, 4)[0],
+        40,
+        "pass-through"
+    );
+
+    // Growth: enough encodes into one open encoder to outgrow the ring, then three frames.
+    let mut enc = gpu.create_encoder("pr_grow");
+    for _ in 0..40 {
+        pr.encode(
+            &mut gpu, &mut enc, src, dst_a, rgba, &view, &foggy, None, None,
+        )
+        .unwrap();
+    }
+    for _ in 0..3 {
+        pr.begin_frame(&mut gpu);
+    }
+    gpu.try_submit(enc)
+        .expect("a ring grown while an encoder was open must outlive that encoder");
+    assert!(overlap_texel(&mut gpu, dst_a, 8, 4, 4)[0] > 180);
+
+    for t in [src, dst_a, dst_b] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    pr.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Shared setup for the `Shadow2dPass` overlap tests: a contact shadow whose core is fully
+/// covered, resolved onto white 32x32 targets.
+mod shadow_overlap {
+    use engine_gpu::{GpuDevice, TextureHandle};
+    use engine_gpu_2d::{
+        ShadowCaster2d, ShadowCasterInput2d, ShadowFrame2d, ShadowResolveFrame2d, ShadowSettings2d,
+    };
+
+    pub fn caster(at: [f64; 2]) -> ShadowCasterInput2d {
+        ShadowCasterInput2d::contact_only(1, at, [16.0, 16.0], ShadowCaster2d::contact_only())
+    }
+    pub fn frame<'a>(
+        size: u32,
+        art_zoom: u32,
+        settings: &'a ShadowSettings2d,
+        casters: &'a [ShadowCasterInput2d],
+    ) -> ShadowFrame2d<'a> {
+        ShadowFrame2d {
+            camera_origin_world_px: [0.0, 0.0],
+            target_size_texels: [size, size],
+            art_zoom,
+            scene_density: 1,
+            settings,
+            casters,
+        }
+    }
+    pub fn resolve(target: TextureHandle, rgb: f32) -> ShadowResolveFrame2d {
+        ShadowResolveFrame2d {
+            target_color: target,
+            target_size_px: [32, 32],
+            color_rgb: [rgb; 3],
+            opacity: 1.0,
+        }
+    }
+    pub fn white(gpu: &mut GpuDevice, t: TextureHandle) {
+        gpu.write_texture_2d(t, &[255; 4].repeat(32 * 32)).unwrap();
+    }
+    pub fn pixels(gpu: &mut GpuDevice, t: TextureHandle) -> Vec<u8> {
+        gpu.readback_rgba8(t).unwrap()
+    }
+    pub fn darkest(gpu: &mut GpuDevice, t: TextureHandle) -> u8 {
+        pixels(gpu, t).chunks(4).map(|p| p[0]).min().unwrap()
+    }
+}
+
+/// Two `Shadow2dPass` masks or resolves before one submit, on one encoder or on two submitted
+/// out of order, each use their own uniforms: both used to queue-write into one mask uniform and
+/// one resolve uniform, so the first view's shadow took the second view's zoom and colour. Its
+/// vertex ring also used to be reused two frames on while an encoder that drew from it was open.
+#[test]
+fn shadow_2d_pass_overlapping_encodes_keep_their_own_uniforms() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{Shadow2dPass, ShadowSettings2d};
+    use shadow_overlap::{caster, darkest, frame, pixels, resolve, white};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut pass = Shadow2dPass::new(&mut gpu, 32, 32).unwrap();
+    let settings = ShadowSettings2d::enabled_default();
+    let here = [caster([8.0, 8.0])];
+    let elsewhere = [caster([12.0, 0.0])];
+    let dst_a = overlap_target(&mut gpu, 32);
+    let dst_b = overlap_target(&mut gpu, 32);
+
+    // The reference: one mask and a black resolve, alone.
+    white(&mut gpu, dst_a);
+    let mut enc = gpu.create_encoder("sh_reference");
+    pass.encode_mask(&mut gpu, &mut enc, &frame(32, 1, &settings, &here))
+        .unwrap();
+    pass.encode_resolve(&mut gpu, &mut enc, resolve(dst_a, 0.0))
+        .unwrap();
+    gpu.try_submit(enc).unwrap();
+    let reference = pixels(&mut gpu, dst_a);
+    assert_eq!(
+        darkest(&mut gpu, dst_a),
+        0,
+        "the reference has a black core"
+    );
+
+    let round = |gpu: &mut GpuDevice, pass: &mut Shadow2dPass| {
+        // Resolve colour: black onto A, then white onto B, from one mask on one encoder.
+        white(gpu, dst_a);
+        white(gpu, dst_b);
+        let mut enc = gpu.create_encoder("sh_overlap_resolve");
+        pass.encode_mask(gpu, &mut enc, &frame(32, 1, &settings, &here))
+            .unwrap();
+        pass.encode_resolve(gpu, &mut enc, resolve(dst_a, 0.0))
+            .unwrap();
+        pass.encode_resolve(gpu, &mut enc, resolve(dst_b, 1.0))
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        assert_eq!(
+            pixels(gpu, dst_a),
+            reference,
+            "first resolve keeps its colour"
+        );
+        assert_eq!(darkest(gpu, dst_b), 255, "second resolve is white");
+
+        // Mask zoom: A at zoom 1, then B at zoom 2, on one encoder.
+        white(gpu, dst_a);
+        white(gpu, dst_b);
+        let mut enc = gpu.create_encoder("sh_overlap_mask");
+        pass.encode_mask(gpu, &mut enc, &frame(32, 1, &settings, &here))
+            .unwrap();
+        pass.encode_resolve(gpu, &mut enc, resolve(dst_a, 0.0))
+            .unwrap();
+        pass.encode_mask(gpu, &mut enc, &frame(32, 2, &settings, &here))
+            .unwrap();
+        pass.encode_resolve(gpu, &mut enc, resolve(dst_b, 0.0))
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        assert_eq!(pixels(gpu, dst_a), reference, "first mask keeps its zoom");
+
+        // Two encoders, the newer submitted first, two frames apart, the newer casting elsewhere.
+        white(gpu, dst_a);
+        white(gpu, dst_b);
+        pass.begin_frame(gpu);
+        let mut first = gpu.create_encoder("sh_overlap_first");
+        pass.encode_mask(gpu, &mut first, &frame(32, 1, &settings, &here))
+            .unwrap();
+        pass.encode_resolve(gpu, &mut first, resolve(dst_a, 0.0))
+            .unwrap();
+        pass.begin_frame(gpu);
+        pass.begin_frame(gpu);
+        let mut second = gpu.create_encoder("sh_overlap_second");
+        pass.encode_mask(gpu, &mut second, &frame(32, 1, &settings, &elsewhere))
+            .unwrap();
+        pass.encode_resolve(gpu, &mut second, resolve(dst_b, 1.0))
+            .unwrap();
+        gpu.try_submit(second).unwrap();
+        gpu.try_submit(first).unwrap();
+        assert_eq!(
+            pixels(gpu, dst_a),
+            reference,
+            "older encoder submitted last"
+        );
+    };
+    round(&mut gpu, &mut pass);
+    let after_first = gpu.resource_stats();
+    round(&mut gpu, &mut pass);
+    assert_eq!(
+        gpu.resource_stats(),
+        after_first,
+        "a repeat reuses the kept copies"
+    );
+
+    for t in [dst_a, dst_b] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    pass.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Resizing `Shadow2dPass`'s mask (a mask encode at another size) while an open encoder still
+/// draws into and resolves the old one used to destroy it, so that encoder's submit failed.
+#[test]
+fn shadow_2d_pass_resize_keeps_the_mask_an_open_encoder_uses() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{Shadow2dPass, ShadowSettings2d};
+    use shadow_overlap::{caster, darkest, frame, resolve, white};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut pass = Shadow2dPass::new(&mut gpu, 32, 32).unwrap();
+    let settings = ShadowSettings2d::enabled_default();
+    let here = [caster([8.0, 8.0])];
+    let dst = overlap_target(&mut gpu, 32);
+    white(&mut gpu, dst);
+
+    let mut enc = gpu.create_encoder("sh_resize");
+    pass.encode_mask(&mut gpu, &mut enc, &frame(32, 1, &settings, &here))
+        .unwrap();
+    pass.encode_resolve(&mut gpu, &mut enc, resolve(dst, 0.0))
+        .unwrap();
+    pass.encode_mask(&mut gpu, &mut enc, &frame(16, 1, &settings, &here))
+        .unwrap();
+    gpu.try_submit(enc)
+        .expect("a resize must not destroy the mask an open encoder uses");
+    assert_eq!(
+        darkest(&mut gpu, dst),
+        0,
+        "the first view's shadow is drawn"
+    );
+
+    // Once that encoder has finished, the next frame frees the old mask.
+    pass.begin_frame(&mut gpu);
+    gpu.destroy_texture(dst).unwrap();
+    pass.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}

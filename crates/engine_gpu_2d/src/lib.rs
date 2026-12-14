@@ -26,6 +26,7 @@ pub mod destruction2d;
 pub mod destruction_fx2d;
 pub mod diagnostics_hud2d;
 pub mod distortion;
+pub(crate) mod encode_copies;
 pub mod light_proxy2d;
 pub mod lighting;
 pub mod lighting_25d;

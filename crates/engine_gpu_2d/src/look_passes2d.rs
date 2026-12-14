@@ -1331,6 +1331,7 @@ impl LookPasses2d {
                     let mask_tex = sp_pass.mask_texture();
                     in_pass_shadow_resolve = sp_pass.prepare_in_pass_resolve(
                         gpu,
+                        enc,
                         mask_tex,
                         frame.settings.shadows.color_rgb,
                         frame.settings.shadows.opacity,
@@ -1390,6 +1391,7 @@ impl LookPasses2d {
                 let sp_pass = self.shadow_pass.as_mut().expect("shadow_pass ensured");
                 in_pass_shadow_resolve = sp_pass.prepare_in_pass_resolve(
                     gpu,
+                    enc,
                     pm_mask_tex,
                     frame.settings.shadows.color_rgb,
                     frame.settings.shadows.opacity,

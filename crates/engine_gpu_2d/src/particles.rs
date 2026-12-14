@@ -19,6 +19,7 @@ use engine_gpu::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::encode_copies::{EncodeCopies, EncodeSet};
 use crate::renderer::Sprite2d;
 use crate::sort_key::Layer2d;
 
@@ -903,9 +904,11 @@ struct ParticleDrawRun2d {
 /// `lamp_share = 0.0` MRT support (`engine_render::particles::ParticlePass` parity).
 #[derive(Debug)]
 pub struct Particle2dPass {
-    view_ubo: BufferHandle,
+    /// The view uniform and instance buffer the next encode writes.
+    set: ParticleEncodeSet2d,
+    /// Copies of `set` for encodes that overlap an open encoder's.
+    copies: EncodeCopies<ParticleEncodeSet2d>,
     view_bgl: BindGroupLayoutHandle,
-    view_bg: BindGroupHandle,
     tex_bgl: BindGroupLayoutHandle,
     nearest_sampler: SamplerHandle,
     white_1x1_tex: TextureHandle,
@@ -914,12 +917,65 @@ pub struct Particle2dPass {
     alpha_pipe: RenderPipelineHandle,
     additive_pipe: RenderPipelineHandle,
     graded_pipes: Option<(RenderPipelineHandle, RenderPipelineHandle)>,
-    inst_vbo: BufferHandle,
-    inst_cap: usize,
     tex_bg_cache: HashMap<TextureHandle, BindGroupHandle>,
     retired_bgs: Vec<BindGroupHandle>,
     scratch_instances: Vec<GpuParticleInstance2d>,
     scratch_runs: Vec<ParticleDrawRun2d>,
+}
+
+/// The resources one [`Particle2dPass::encode`] writes and records with.
+#[derive(Debug)]
+struct ParticleEncodeSet2d {
+    view_ubo: BufferHandle,
+    view_bg: BindGroupHandle,
+    inst_vbo: BufferHandle,
+    inst_cap: usize,
+}
+
+impl ParticleEncodeSet2d {
+    const INITIAL_CAP: usize = 32;
+
+    fn create(gpu: &mut GpuDevice, view_bgl: BindGroupLayoutHandle) -> Result<Self, GpuError> {
+        let view_ubo = gpu.create_buffer(&BufferDesc {
+            label: "particles_2d_view_ubo".to_owned(),
+            size_bytes: u64::try_from(std::mem::size_of::<ParticleViewUniform2d>()).unwrap_or(32),
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        })?;
+        let view_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "particles_2d_view_bg".to_owned(),
+            layout: view_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: view_ubo,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let inst_vbo = gpu.create_buffer(&BufferDesc {
+            label: "particles_2d_inst_vbo".to_owned(),
+            size_bytes: u64::try_from(
+                Self::INITIAL_CAP * std::mem::size_of::<GpuParticleInstance2d>(),
+            )
+            .unwrap_or(4096),
+            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        })?;
+        Ok(Self {
+            view_ubo,
+            view_bg,
+            inst_vbo,
+            inst_cap: Self::INITIAL_CAP,
+        })
+    }
+}
+
+impl EncodeSet for ParticleEncodeSet2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        let _ = gpu.destroy_bind_group(self.view_bg);
+        let _ = gpu.destroy_buffer(self.view_ubo);
+        let _ = gpu.destroy_buffer(self.inst_vbo);
+    }
 }
 
 impl Particle2dPass {
@@ -968,11 +1024,6 @@ impl Particle2dPass {
     }
 
     fn new_inner(gpu: &mut GpuDevice) -> Result<Self, GpuError> {
-        let view_ubo = gpu.create_buffer(&BufferDesc {
-            label: "particles_2d_view_ubo".to_owned(),
-            size_bytes: u64::try_from(std::mem::size_of::<ParticleViewUniform2d>()).unwrap_or(32),
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        })?;
         let view_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "particles_2d_view_bgl".to_owned(),
             entries: vec![BindGroupLayoutEntry {
@@ -982,18 +1033,7 @@ impl Particle2dPass {
                 array_count: None,
             }],
         })?;
-        let view_bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "particles_2d_view_bg".to_owned(),
-            layout: view_bgl,
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer {
-                    buffer: view_ubo,
-                    offset: 0,
-                    size: None,
-                },
-            }],
-        })?;
+        let set = ParticleEncodeSet2d::create(gpu, view_bgl)?;
         let tex_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "particles_2d_tex_bgl".to_owned(),
             entries: vec![
@@ -1081,18 +1121,10 @@ impl Particle2dPass {
             sample_count: 1,
         })?;
 
-        let init_cap = 32_usize;
-        let inst_vbo = gpu.create_buffer(&BufferDesc {
-            label: "particles_2d_inst_vbo".to_owned(),
-            size_bytes: u64::try_from(init_cap * std::mem::size_of::<GpuParticleInstance2d>())
-                .unwrap_or(4096),
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
-
         Ok(Self {
-            view_ubo,
+            set,
+            copies: EncodeCopies::default(),
             view_bgl,
-            view_bg,
             tex_bgl,
             nearest_sampler,
             white_1x1_tex,
@@ -1101,11 +1133,9 @@ impl Particle2dPass {
             alpha_pipe,
             additive_pipe,
             graded_pipes: None,
-            inst_vbo,
-            inst_cap: init_cap,
             tex_bg_cache: HashMap::new(),
             retired_bgs: Vec::new(),
-            scratch_instances: Vec::with_capacity(init_cap),
+            scratch_instances: Vec::with_capacity(ParticleEncodeSet2d::INITIAL_CAP),
             scratch_runs: Vec::new(),
         })
     }
@@ -1371,7 +1401,12 @@ impl Particle2dPass {
             });
         }
 
-        if self.scratch_instances.len() > self.inst_cap {
+        // An open encoder that recorded with the current set gets to keep it.
+        let view_bgl = self.view_bgl;
+        self.copies.claim(gpu, enc, &mut self.set, |gpu| {
+            ParticleEncodeSet2d::create(gpu, view_bgl)
+        })?;
+        if self.scratch_instances.len() > self.set.inst_cap {
             let new_cap = self
                 .scratch_instances
                 .len()
@@ -1383,9 +1418,10 @@ impl Particle2dPass {
                     .unwrap_or(4096),
                 usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
             })?;
-            let old_vbo = std::mem::replace(&mut self.inst_vbo, new_vbo);
+            // No open encoder recorded with the set this encode claimed.
+            let old_vbo = std::mem::replace(&mut self.set.inst_vbo, new_vbo);
             let _ = gpu.destroy_buffer(old_vbo);
-            self.inst_cap = new_cap;
+            self.set.inst_cap = new_cap;
         }
 
         let (alpha_pipe, additive_pipe) = if graded_mrt {
@@ -1416,9 +1452,9 @@ impl Particle2dPass {
                 finite_or_2d(frame.wind_accel_px_per_sec2[1], 0.0),
             ],
         };
-        gpu.write_buffer(self.view_ubo, 0, bytemuck::bytes_of(&view_u))?;
+        gpu.write_buffer(self.set.view_ubo, 0, bytemuck::bytes_of(&view_u))?;
         gpu.write_buffer(
-            self.inst_vbo,
+            self.set.inst_vbo,
             0,
             bytemuck::cast_slice(&self.scratch_instances),
         )?;
@@ -1438,8 +1474,8 @@ impl Particle2dPass {
             });
         }
 
-        let view_bg = self.view_bg;
-        let inst_vbo = self.inst_vbo;
+        let view_bg = self.set.view_bg;
+        let inst_vbo = self.set.inst_vbo;
         let inst_bytes =
             u64::try_from(std::mem::size_of_val(self.scratch_instances.as_slice())).unwrap_or(0);
 
@@ -1488,7 +1524,8 @@ impl Particle2dPass {
             let _ = gpu.destroy_render_pipeline(adg);
             let _ = gpu.destroy_render_pipeline(ag);
         }
-        gpu.destroy_buffer(self.inst_vbo)?;
+        self.copies.destroy(gpu);
+        self.set.destroy(gpu);
         gpu.destroy_render_pipeline(self.additive_pipe)?;
         gpu.destroy_render_pipeline(self.alpha_pipe)?;
         gpu.destroy_shader(self.shader)?;
@@ -1496,9 +1533,7 @@ impl Particle2dPass {
         gpu.destroy_texture(self.white_1x1_tex)?;
         gpu.destroy_sampler(self.nearest_sampler)?;
         gpu.destroy_bind_group_layout(self.tex_bgl)?;
-        gpu.destroy_bind_group(self.view_bg)?;
         gpu.destroy_bind_group_layout(self.view_bgl)?;
-        gpu.destroy_buffer(self.view_ubo)?;
         Ok(())
     }
 }

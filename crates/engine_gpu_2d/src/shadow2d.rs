@@ -16,14 +16,15 @@ use engine_gpu::{
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendComponent, BlendMode, BlendState,
     BufferDesc, BufferHandle, BufferRingDesc, BufferUsage, ClearColor, ColorAttachment,
     ColorTarget, ColorTargetState, CompareOp, CullMode, DepthState, DynamicBufferRing,
-    FrameEncoder, GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc,
-    RenderPipelineDesc, RenderPipelineHandle, ResourceTableMode, ShaderDesc, ShaderHandle,
-    ShaderStages, StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
+    EncoderLifecycleToken, FrameEncoder, GpuDevice, GpuError, LoadOp, PrimitiveTopology,
+    RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, ResourceTableMode, ShaderDesc,
+    ShaderHandle, ShaderStages, StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::camera::Camera2d;
+use crate::encode_copies::{EncodeCopies, EncodeSet};
 use crate::renderer::{IndexedSprite2d, Sprite2d};
 use crate::sort_key::RenderLayer2d;
 use crate::ui::{IndexedImage2d, PaletteStrip2d};
@@ -2802,22 +2803,100 @@ pub fn shadow_mask_standalone_cpu_2d<'a>(
 }
 
 /// Public standalone composable GPU executor for 2D `R8Unorm` `Max`-blend cast-silhouette &
+/// The mask uniform one [`Shadow2dPass::encode_mask`] writes, with the bind group that reads it.
+#[derive(Debug)]
+struct ShadowPassSet2d {
+    ubo: BufferHandle,
+    bg: BindGroupHandle,
+}
+
+impl ShadowPassSet2d {
+    fn create(gpu: &mut GpuDevice, pass_bgl: BindGroupLayoutHandle) -> Result<Self, GpuError> {
+        let ubo = gpu.create_buffer(&BufferDesc {
+            label: "shadow2d_standalone_pass_ubo".to_owned(),
+            size_bytes: 32,
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        })?;
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "shadow2d_standalone_pass_bg".to_owned(),
+            layout: pass_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: ubo,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        Ok(Self { ubo, bg })
+    }
+}
+
+impl EncodeSet for ShadowPassSet2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        let _ = gpu.destroy_bind_group(self.bg);
+        let _ = gpu.destroy_buffer(self.ubo);
+    }
+}
+
+/// The resolve uniform one [`Shadow2dPass`] resolve writes, with the bind groups that read it
+/// (one per mask texture resolved, the pass's own mask among them).
+#[derive(Debug)]
+struct ShadowResolveSet2d {
+    ubo: BufferHandle,
+    bgs: Vec<(TextureHandle, BindGroupHandle)>,
+}
+
+impl ShadowResolveSet2d {
+    fn create(gpu: &mut GpuDevice) -> Result<Self, GpuError> {
+        let ubo = gpu.create_buffer(&BufferDesc {
+            label: "shadow2d_standalone_resolve_ubo".to_owned(),
+            size_bytes: 16,
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        })?;
+        Ok(Self {
+            ubo,
+            bgs: Vec::new(),
+        })
+    }
+}
+
+impl EncodeSet for ShadowResolveSet2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        for (_, bg) in self.bgs {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+        let _ = gpu.destroy_buffer(self.ubo);
+    }
+}
+
 /// Pillow-exact contact-ellipse shadows and `Rgba8Unorm` alpha-over shadow resolve
 /// (`engine_render::shadow::ShadowPass` parity, `+100 km` `0-LSB` invariant,
 /// `ShaderTier::WebGl2Compat` clean with zero samplers).
 pub struct Shadow2dPass {
     mask_tex: TextureHandle,
+    /// Encoders that drew into or resolved the mask, or drew from the ring, that may still be
+    /// open. While any is, [`Self::begin_frame`] keeps the ring's partition and a resize keeps the
+    /// old mask.
+    mask_users: Vec<EncoderLifecycleToken>,
+    /// Masks replaced by a resize, with the encoders that may still use them.
+    retired_masks: Vec<(Vec<EncoderLifecycleToken>, TextureHandle)>,
     width: u32,
     height: u32,
     ring: DynamicBufferRing,
-    pass_ubo: BufferHandle,
-    resolve_ubo: BufferHandle,
+    /// The mask uniform and bind group the next mask encode writes and uses.
+    pass: ShadowPassSet2d,
+    /// Copies of `pass` for mask encodes that overlap an open encoder's.
+    pass_copies: EncodeCopies<ShadowPassSet2d>,
+    /// The resolve uniform and bind groups the next resolve writes and uses.
+    resolve: ShadowResolveSet2d,
+    /// Copies of `resolve` for resolves that overlap an open encoder's.
+    resolve_copies: EncodeCopies<ShadowResolveSet2d>,
     pass_bgl: BindGroupLayoutHandle,
-    pass_bg: BindGroupHandle,
     rgba_tex_bgl: BindGroupLayoutHandle,
     palette_tex_bgl: BindGroupLayoutHandle,
     resolve_bgl: BindGroupLayoutHandle,
-    resolve_own_bg: BindGroupHandle,
     contact_shader: ShaderHandle,
     contact_pipe: RenderPipelineHandle,
     rgba_shader: ShaderHandle,
@@ -2829,7 +2908,6 @@ pub struct Shadow2dPass {
     resolve_depth_pipes: Vec<(TextureFormat, RenderPipelineHandle)>,
     rgba_bg_cache: Vec<(TextureHandle, BindGroupHandle)>,
     palette_bg_cache: Vec<(TextureHandle, TextureHandle, BindGroupHandle)>,
-    ext_resolve_bg_cache: Vec<(TextureHandle, BindGroupHandle)>,
     contact_scratch: Vec<ShadowQuadGpu>,
     rgba_scratch: Vec<(TextureHandle, ShadowQuadGpu)>,
     palette_scratch: Vec<(TextureHandle, TextureHandle, ShadowQuadGpu)>,
@@ -2946,16 +3024,6 @@ impl Shadow2dPass {
                 usage: BufferUsage::VERTEX,
             },
         )?;
-        let pass_ubo = gpu.create_buffer(&BufferDesc {
-            label: "shadow2d_standalone_pass_ubo".to_owned(),
-            size_bytes: 32,
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        })?;
-        let resolve_ubo = gpu.create_buffer(&BufferDesc {
-            label: "shadow2d_standalone_resolve_ubo".to_owned(),
-            size_bytes: 16,
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        })?;
         let pass_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "shadow2d_standalone_pass_bgl".to_owned(),
             entries: vec![BindGroupLayoutEntry {
@@ -2965,18 +3033,7 @@ impl Shadow2dPass {
                 array_count: None,
             }],
         })?;
-        let pass_bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "shadow2d_standalone_pass_bg".to_owned(),
-            layout: pass_bgl,
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer {
-                    buffer: pass_ubo,
-                    offset: 0,
-                    size: None,
-                },
-            }],
-        })?;
+        let pass = ShadowPassSet2d::create(gpu, pass_bgl)?;
         let rgba_tex_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "shadow2d_standalone_rgba_tex_bgl".to_owned(),
             entries: vec![BindGroupLayoutEntry {
@@ -3020,8 +3077,7 @@ impl Shadow2dPass {
                 },
             ],
         })?;
-        let resolve_own_bg =
-            Shadow2dGpuResources::build_resolve_bg(gpu, resolve_bgl, resolve_ubo, mask_tex)?;
+        let resolve = ShadowResolveSet2d::create(gpu)?;
 
         let contact_shader = gpu.create_shader(&ShaderDesc {
             label: "shadow2d_standalone_contact_shader".to_owned(),
@@ -3112,14 +3168,16 @@ impl Shadow2dPass {
             width,
             height,
             ring,
-            pass_ubo,
-            resolve_ubo,
+            mask_users: Vec::new(),
+            retired_masks: Vec::new(),
+            pass,
+            pass_copies: EncodeCopies::default(),
+            resolve,
+            resolve_copies: EncodeCopies::default(),
             pass_bgl,
-            pass_bg,
             rgba_tex_bgl,
             palette_tex_bgl,
             resolve_bgl,
-            resolve_own_bg,
             contact_shader,
             contact_pipe,
             rgba_shader,
@@ -3131,7 +3189,6 @@ impl Shadow2dPass {
             resolve_depth_pipes: Vec::new(),
             rgba_bg_cache: Vec::new(),
             palette_bg_cache: Vec::new(),
-            ext_resolve_bg_cache: Vec::new(),
             contact_scratch: Vec::new(),
             rgba_scratch: Vec::new(),
             palette_scratch: Vec::new(),
@@ -3141,7 +3198,10 @@ impl Shadow2dPass {
 
     /// Advances the per-frame dynamic vertex buffer ring and evicts stale cached texture bind groups.
     pub fn begin_frame(&mut self, gpu: &mut GpuDevice) {
-        self.ring.begin_frame();
+        self.free_retired_masks(gpu);
+        if self.open_mask_users().is_empty() {
+            self.ring.begin_frame();
+        }
         self.rgba_bg_cache.retain(|&(tex, bg)| {
             if gpu.texture_format(tex).is_ok() {
                 true
@@ -3158,7 +3218,7 @@ impl Shadow2dPass {
                 false
             }
         });
-        self.ext_resolve_bg_cache.retain(|&(mtex, bg)| {
+        self.resolve.bgs.retain(|&(mtex, bg)| {
             if gpu.texture_format(mtex).is_ok() {
                 true
             } else {
@@ -3202,26 +3262,44 @@ impl Shadow2dPass {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
-        let new_bg = match Shadow2dGpuResources::build_resolve_bg(
-            gpu,
-            self.resolve_bgl,
-            self.resolve_ubo,
-            new_tex,
-        ) {
-            Ok(bg) => bg,
-            Err(err) => {
-                let _ = gpu.destroy_texture(new_tex);
-                return Err(err);
-            }
-        };
-        let old_bg = std::mem::replace(&mut self.resolve_own_bg, new_bg);
         let old_tex = std::mem::replace(&mut self.mask_tex, new_tex);
-        let _ = gpu.destroy_bind_group(old_bg);
-        let _ = gpu.destroy_texture(old_tex);
+        let users = self.open_mask_users().clone();
+        if users.is_empty() {
+            let _ = gpu.destroy_texture(old_tex);
+        } else {
+            self.retired_masks.push((users, old_tex));
+        }
         self.width = width;
         self.height = height;
         self.mask_has_content = false;
         Ok(())
+    }
+
+    /// The encoders that used the mask or ring and are still open.
+    fn open_mask_users(&mut self) -> &Vec<EncoderLifecycleToken> {
+        self.mask_users.retain(|t| !t.is_finished());
+        &self.mask_users
+    }
+
+    /// Records that `enc` uses the mask or ring.
+    fn note_mask_user(&mut self, enc: &FrameEncoder) {
+        let token = enc.lifecycle_token();
+        if !self.mask_users.iter().any(|t| t.same_encoder(&token)) {
+            self.mask_users.push(token);
+        }
+    }
+
+    /// Destroys retired masks no open encoder uses any more.
+    fn free_retired_masks(&mut self, gpu: &mut GpuDevice) {
+        self.retired_masks.retain_mut(|(users, tex)| {
+            users.retain(|t| !t.is_finished());
+            if users.is_empty() {
+                let _ = gpu.destroy_texture(*tex);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn ensure_rgba_bg(
@@ -3280,23 +3358,16 @@ impl Shadow2dPass {
         gpu: &mut GpuDevice,
         mask_tex: TextureHandle,
     ) -> Result<BindGroupHandle, GpuError> {
-        if mask_tex == self.mask_tex {
-            return Ok(self.resolve_own_bg);
-        }
-        if let Some(&(_, bg)) = self
-            .ext_resolve_bg_cache
-            .iter()
-            .find(|&&(t, _)| t == mask_tex)
-        {
+        if let Some(&(_, bg)) = self.resolve.bgs.iter().find(|&&(t, _)| t == mask_tex) {
             return Ok(bg);
         }
         let bg = Shadow2dGpuResources::build_resolve_bg(
             gpu,
             self.resolve_bgl,
-            self.resolve_ubo,
+            self.resolve.ubo,
             mask_tex,
         )?;
-        self.ext_resolve_bg_cache.push((mask_tex, bg));
+        self.resolve.bgs.push((mask_tex, bg));
         Ok(bg)
     }
 
@@ -3377,7 +3448,9 @@ impl Shadow2dPass {
         frame: &ShadowFrame2d<'_>,
     ) -> Result<ShadowPassStats2d, GpuError> {
         let [tw, th] = frame.target_size_texels;
+        self.free_retired_masks(gpu);
         self.resize(gpu, tw, th)?;
+        self.note_mask_user(enc);
         if !frame.settings.is_active()
             || frame.casters.is_empty()
             || !frame.camera_origin_world_px[0].is_finite()
@@ -3492,7 +3565,12 @@ impl Shadow2dPass {
                 pad_world,
             ],
         };
-        gpu.write_buffer(self.pass_ubo, 0, bytemuck::bytes_of(&ubo))?;
+        // An open encoder that recorded with the current mask set gets to keep it.
+        let pass_bgl = self.pass_bgl;
+        self.pass_copies.claim(gpu, enc, &mut self.pass, |gpu| {
+            ShadowPassSet2d::create(gpu, pass_bgl)
+        })?;
+        gpu.write_buffer(self.pass.ubo, 0, bytemuck::bytes_of(&ubo))?;
 
         let contact_slice = if self.contact_scratch.is_empty() {
             None
@@ -3559,7 +3637,7 @@ impl Shadow2dPass {
         }
 
         let mask_tex = self.mask_tex;
-        let pass_bg = self.pass_bg;
+        let pass_bg = self.pass.bg;
         let contact_pipe = self.contact_pipe;
         let rgba_pipe = self.rgba_pipe;
         let palette_pipe = self.palette_pipe;
@@ -3622,6 +3700,14 @@ impl Shadow2dPass {
         })
     }
 
+    /// Before a resolve into `enc` writes the resolve uniform: an open encoder that recorded with
+    /// the current resolve set gets to keep it.
+    fn claim_resolve(&mut self, gpu: &mut GpuDevice, enc: &FrameEncoder) -> Result<(), GpuError> {
+        self.note_mask_user(enc);
+        self.resolve_copies
+            .claim(gpu, enc, &mut self.resolve, ShadowResolveSet2d::create)
+    }
+
     fn write_resolve_uniform(
         &self,
         gpu: &mut GpuDevice,
@@ -3646,22 +3732,27 @@ impl Shadow2dPass {
                 opacity.clamp(0.0, 1.0),
             ],
         };
-        gpu.write_buffer(self.resolve_ubo, 0, bytemuck::bytes_of(&ubo))?;
+        gpu.write_buffer(self.resolve.ubo, 0, bytemuck::bytes_of(&ubo))?;
         Ok(true)
     }
 
     /// Prepares an [`InPassShadowResolve2d`] handle pair for executing `SHADOW_RESOLVE_2D_WGSL`
     /// inside [`crate::Lit2dPass::prepare_and_encode_with_shadow_resolve`] between ground and
     /// foreground layers.
+    ///
+    /// `enc` is the encoder the caller records the resolve into.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_in_pass_resolve(
         &mut self,
         gpu: &mut GpuDevice,
+        enc: &FrameEncoder,
         mask_tex: TextureHandle,
         color_rgb: [f32; 3],
         opacity: f32,
         receivers_below: RenderLayer2d,
         with_oblique_depth24s8: bool,
     ) -> Result<Option<InPassShadowResolve2d>, GpuError> {
+        self.claim_resolve(gpu, enc)?;
         if !self.write_resolve_uniform(gpu, color_rgb, opacity)? {
             return Ok(None);
         }
@@ -3703,10 +3794,11 @@ impl Shadow2dPass {
         mask_tex: TextureHandle,
         resolve: ShadowResolveFrame2d,
     ) -> Result<bool, GpuError> {
-        if resolve.target_size_px[0] == 0
-            || resolve.target_size_px[1] == 0
-            || !self.write_resolve_uniform(gpu, resolve.color_rgb, resolve.opacity)?
-        {
+        if resolve.target_size_px[0] == 0 || resolve.target_size_px[1] == 0 {
+            return Ok(false);
+        }
+        self.claim_resolve(gpu, enc)?;
+        if !self.write_resolve_uniform(gpu, resolve.color_rgb, resolve.opacity)? {
             return Ok(false);
         }
         let bg = self.ensure_resolve_bg(gpu, mask_tex)?;
@@ -3735,10 +3827,9 @@ impl Shadow2dPass {
     }
 
     /// Releases all GPU resources owned by this [`Shadow2dPass`].
-    pub fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        for (_, bg) in self.ext_resolve_bg_cache {
-            let _ = gpu.destroy_bind_group(bg);
-        }
+    pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        self.resolve_copies.destroy(gpu);
+        self.resolve.destroy(gpu);
         for (_, _, bg) in self.palette_bg_cache {
             let _ = gpu.destroy_bind_group(bg);
         }
@@ -3756,16 +3847,17 @@ impl Shadow2dPass {
         let _ = gpu.destroy_shader(self.rgba_shader);
         let _ = gpu.destroy_render_pipeline(self.contact_pipe);
         let _ = gpu.destroy_shader(self.contact_shader);
-        let _ = gpu.destroy_bind_group(self.resolve_own_bg);
         let _ = gpu.destroy_bind_group_layout(self.resolve_bgl);
         let _ = gpu.destroy_bind_group_layout(self.palette_tex_bgl);
         let _ = gpu.destroy_bind_group_layout(self.rgba_tex_bgl);
-        let _ = gpu.destroy_bind_group(self.pass_bg);
         let _ = gpu.destroy_bind_group_layout(self.pass_bgl);
-        let _ = gpu.destroy_buffer(self.resolve_ubo);
-        let _ = gpu.destroy_buffer(self.pass_ubo);
+        self.pass_copies.destroy(gpu);
+        self.pass.destroy(gpu);
         self.ring.destroy(gpu)?;
         let _ = gpu.destroy_texture(self.mask_tex);
+        for (_, tex) in self.retired_masks {
+            let _ = gpu.destroy_texture(tex);
+        }
         Ok(())
     }
 }

@@ -9,15 +9,16 @@ use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode,
     BufferDesc, BufferHandle, BufferRingDesc, BufferUsage, ClearColor, ColorAttachment,
-    ColorTarget, ColorTargetState, CullMode, DynamicBufferRing, FilterMode, FrameEncoder,
-    GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc,
-    RenderPipelineHandle, RingSlice, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
-    ShaderStages, StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
+    ColorTarget, ColorTargetState, CullMode, DynamicBufferRing, EncoderLifecycleToken, FilterMode,
+    FrameEncoder, GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, RenderPipelineHandle, RingSlice, SamplerDesc, SamplerHandle, ShaderDesc,
+    ShaderHandle, ShaderStages, StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::bloom_post2d::bloom_sample_cpu_2d;
+use crate::encode_copies::{EncodeCopies, EncodeSet};
 
 /// Fog resolve mode `0`: disabled (`engine_render::post::FOG_OFF` parity).
 pub const FOG_OFF_2D: u32 = 0;
@@ -640,20 +641,16 @@ fn fs_post_light(in: LightOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Lazy GPU executor for `ADR-0006` §8 native-resolution additive banded `PostLights`.
+/// The view uniform, instance buffer and bind group one [`PostLights2dPass`] draw writes and uses.
 #[derive(Debug)]
-pub struct PostLights2dPass {
+struct PostLightsEncodeSet2d {
     view_ubo: BufferHandle,
     inst_buf: BufferHandle,
-    bgl: BindGroupLayoutHandle,
     bg: BindGroupHandle,
-    shader: ShaderHandle,
-    pipe: RenderPipelineHandle,
 }
 
-impl PostLights2dPass {
-    /// Initializes the `POST_LIGHTS_2D_WGSL` pipeline and pre-sized instance buffer.
-    pub fn new(gpu: &mut GpuDevice) -> Result<Self, GpuError> {
+impl PostLightsEncodeSet2d {
+    fn create(gpu: &mut GpuDevice, bgl: BindGroupLayoutHandle) -> Result<Self, GpuError> {
         let view_ubo = gpu.create_buffer(&BufferDesc {
             label: "post_lights_2d_view_ubo".to_owned(),
             size_bytes: u64::try_from(std::mem::size_of::<PostViewUniform2d>()).unwrap_or(96),
@@ -663,34 +660,12 @@ impl PostLights2dPass {
             MAX_POST_LIGHTS_2D.saturating_mul(std::mem::size_of::<LightInstance2d>()),
         )
         .unwrap_or(8192);
-        let inst_buf = match gpu.create_buffer(&BufferDesc {
+        let inst_buf = gpu.create_buffer(&BufferDesc {
             label: "post_lights_2d_instances".to_owned(),
             size_bytes: inst_bytes,
             usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        }) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = gpu.destroy_buffer(view_ubo);
-                return Err(e);
-            }
-        };
-        let bgl = match gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-            label: "post_lights_2d_bgl".to_owned(),
-            entries: vec![BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
-                kind: BindingKind::UniformBuffer,
-                array_count: None,
-            }],
-        }) {
-            Ok(l) => l,
-            Err(e) => {
-                let _ = gpu.destroy_buffer(inst_buf);
-                let _ = gpu.destroy_buffer(view_ubo);
-                return Err(e);
-            }
-        };
-        let bg = match gpu.create_bind_group(&BindGroupDesc {
+        })?;
+        let bg = gpu.create_bind_group(&BindGroupDesc {
             label: "post_lights_2d_bg".to_owned(),
             layout: bgl,
             entries: vec![BindGroupEntry {
@@ -701,82 +676,97 @@ impl PostLights2dPass {
                     size: None,
                 },
             }],
-        }) {
-            Ok(bg) => bg,
-            Err(e) => {
-                let _ = gpu.destroy_bind_group_layout(bgl);
-                let _ = gpu.destroy_buffer(inst_buf);
-                let _ = gpu.destroy_buffer(view_ubo);
-                return Err(e);
-            }
-        };
-        let shader = match gpu.create_shader(&ShaderDesc {
-            label: "post_lights_2d_wgsl".to_owned(),
-            wgsl: POST_LIGHTS_2D_WGSL.to_owned(),
-        }) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = gpu.destroy_bind_group(bg);
-                let _ = gpu.destroy_bind_group_layout(bgl);
-                let _ = gpu.destroy_buffer(inst_buf);
-                let _ = gpu.destroy_buffer(view_ubo);
-                return Err(e);
-            }
-        };
-        let inst_layout = VertexBufferLayout {
-            array_stride: u64::try_from(std::mem::size_of::<LightInstance2d>()).unwrap_or(32),
-            step_mode: VertexStepMode::Instance,
-            attributes: vec![
-                VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: VertexFormat::Float32x2,
-                },
-                VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: VertexFormat::Float32x2,
-                },
-                VertexAttribute {
-                    offset: 16,
-                    shader_location: 2,
-                    format: VertexFormat::Float32x4,
-                },
-            ],
-        };
-        let pipe = match gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "post_lights_2d_pipe".to_owned(),
-            shader,
-            vertex_entry: "vs_post_light".to_owned(),
-            fragment_entry: Some("fs_post_light".to_owned()),
-            bind_group_layouts: vec![bgl],
-            vertex_buffers: vec![inst_layout],
-            color_targets: vec![ColorTargetState {
-                format: TextureFormat::Rgba8Unorm,
-                blend: BlendMode::Additive,
-            }],
-            depth: None,
-            topology: PrimitiveTopology::TriangleList,
-            cull_mode: CullMode::None,
-            sample_count: 1,
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = gpu.destroy_shader(shader);
-                let _ = gpu.destroy_bind_group(bg);
-                let _ = gpu.destroy_bind_group_layout(bgl);
-                let _ = gpu.destroy_buffer(inst_buf);
-                let _ = gpu.destroy_buffer(view_ubo);
-                return Err(e);
-            }
-        };
+        })?;
         Ok(Self {
             view_ubo,
             inst_buf,
-            bgl,
             bg,
-            shader,
-            pipe,
+        })
+    }
+}
+
+impl EncodeSet for PostLightsEncodeSet2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        let _ = gpu.destroy_bind_group(self.bg);
+        let _ = gpu.destroy_buffer(self.inst_buf);
+        let _ = gpu.destroy_buffer(self.view_ubo);
+    }
+}
+
+/// Lazy GPU executor for `ADR-0006` §8 native-resolution additive banded `PostLights`.
+#[derive(Debug)]
+pub struct PostLights2dPass {
+    /// The resources the next draw writes.
+    set: PostLightsEncodeSet2d,
+    /// Copies of `set` for draws that overlap an open encoder's.
+    copies: EncodeCopies<PostLightsEncodeSet2d>,
+    bgl: BindGroupLayoutHandle,
+    shader: ShaderHandle,
+    pipe: RenderPipelineHandle,
+}
+
+impl PostLights2dPass {
+    /// Initializes the `POST_LIGHTS_2D_WGSL` pipeline and pre-sized instance buffer.
+    pub fn new(gpu: &mut GpuDevice) -> Result<Self, GpuError> {
+        gpu.run_transactional(|gpu| {
+            let bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "post_lights_2d_bgl".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                }],
+            })?;
+            let set = PostLightsEncodeSet2d::create(gpu, bgl)?;
+            let shader = gpu.create_shader(&ShaderDesc {
+                label: "post_lights_2d_wgsl".to_owned(),
+                wgsl: POST_LIGHTS_2D_WGSL.to_owned(),
+            })?;
+            let inst_layout = VertexBufferLayout {
+                array_stride: u64::try_from(std::mem::size_of::<LightInstance2d>()).unwrap_or(32),
+                step_mode: VertexStepMode::Instance,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x2,
+                    },
+                    VertexAttribute {
+                        offset: 8,
+                        shader_location: 1,
+                        format: VertexFormat::Float32x2,
+                    },
+                    VertexAttribute {
+                        offset: 16,
+                        shader_location: 2,
+                        format: VertexFormat::Float32x4,
+                    },
+                ],
+            };
+            let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "post_lights_2d_pipe".to_owned(),
+                shader,
+                vertex_entry: "vs_post_light".to_owned(),
+                fragment_entry: Some("fs_post_light".to_owned()),
+                bind_group_layouts: vec![bgl],
+                vertex_buffers: vec![inst_layout],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Additive,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            Ok(Self {
+                set,
+                copies: EncodeCopies::default(),
+                bgl,
+                shader,
+                pipe,
+            })
         })
     }
 
@@ -831,12 +821,17 @@ impl PostLights2dPass {
 
         let capped = &instances[..instances.len().min(MAX_POST_LIGHTS_2D)];
         let count = u32::try_from(capped.len()).unwrap_or(0);
-        gpu.write_buffer(self.view_ubo, 0, bytemuck::bytes_of(view))?;
-        gpu.write_buffer(self.inst_buf, 0, bytemuck::cast_slice(capped))?;
+        // An open encoder that recorded with the current set gets to keep it.
+        let bgl = self.bgl;
+        self.copies.claim(gpu, enc, &mut self.set, |gpu| {
+            PostLightsEncodeSet2d::create(gpu, bgl)
+        })?;
+        gpu.write_buffer(self.set.view_ubo, 0, bytemuck::bytes_of(view))?;
+        gpu.write_buffer(self.set.inst_buf, 0, bytemuck::cast_slice(capped))?;
 
         let pipe = self.pipe;
-        let bg = self.bg;
-        let inst_buf = self.inst_buf;
+        let bg = self.set.bg;
+        let inst_buf = self.set.inst_buf;
         let inst_bytes = u64::try_from(std::mem::size_of_val(capped)).unwrap_or(0);
         enc.render_pass(
             gpu,
@@ -864,13 +859,12 @@ impl PostLights2dPass {
     }
 
     /// Releases all GPU resources owned by this pass.
-    pub fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+    pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
         let _ = gpu.destroy_render_pipeline(self.pipe);
         let _ = gpu.destroy_shader(self.shader);
-        let _ = gpu.destroy_bind_group(self.bg);
+        self.copies.destroy(gpu);
+        self.set.destroy(gpu);
         let _ = gpu.destroy_bind_group_layout(self.bgl);
-        let _ = gpu.destroy_buffer(self.inst_buf);
-        let _ = gpu.destroy_buffer(self.view_ubo);
         Ok(())
     }
 }
@@ -1342,9 +1336,14 @@ pub struct PostResolve2dPass {
     view_ubo: BufferHandle,
     resolve_ubo: BufferHandle,
     ubo_ring: DynamicBufferRing,
-    in_flight_rings: [Vec<DynamicBufferRing>; 3],
+    /// Rings replaced by a grown one, with the encoders that may still read them. A ring is
+    /// destroyed when its slot comes round again and all of those encoders have finished.
+    in_flight_rings: [Vec<(Vec<EncoderLifecycleToken>, DynamicBufferRing)>; 3],
     in_flight_bgs: [Vec<BindGroupHandle>; 3],
     frame_slot: usize,
+    /// Encoders [`Self::encode_with_clear_and_scissor`] recorded into that may still be open. While
+    /// any is, [`Self::begin_frame`] keeps the ring's partition, whose slots those encoders read.
+    open_encoders: Vec<EncoderLifecycleToken>,
     linear_sampler: SamplerHandle,
     dummy_black_tex: TextureHandle,
     dummy_white_tex: TextureHandle,
@@ -1499,6 +1498,7 @@ impl PostResolve2dPass {
                 in_flight_rings: [Vec::new(), Vec::new(), Vec::new()],
                 in_flight_bgs: [Vec::new(), Vec::new(), Vec::new()],
                 frame_slot: 0,
+                open_encoders: Vec::new(),
                 linear_sampler,
                 dummy_black_tex,
                 dummy_white_tex,
@@ -1619,10 +1619,19 @@ impl PostResolve2dPass {
         for bg in self.in_flight_bgs[self.frame_slot].drain(..) {
             let _ = gpu.destroy_bind_group(bg);
         }
-        for ring in self.in_flight_rings[self.frame_slot].drain(..) {
-            let _ = ring.destroy(gpu);
+        let slot = std::mem::take(&mut self.in_flight_rings[self.frame_slot]);
+        for (mut users, ring) in slot {
+            users.retain(|t| !t.is_finished());
+            if users.is_empty() {
+                let _ = ring.destroy(gpu);
+            } else {
+                self.in_flight_rings[self.frame_slot].push((users, ring));
+            }
         }
-        self.ubo_ring.begin_frame();
+        self.open_encoders.retain(|t| !t.is_finished());
+        if self.open_encoders.is_empty() {
+            self.ubo_ring.begin_frame();
+        }
     }
 
     fn alloc_uniform_slice(
@@ -1653,7 +1662,9 @@ impl PostResolve2dPass {
                 },
             )?;
             let old_ring = std::mem::replace(&mut self.ubo_ring, new_ring);
-            self.in_flight_rings[self.frame_slot].push(old_ring);
+            self.open_encoders.retain(|t| !t.is_finished());
+            let users = self.open_encoders.clone();
+            self.in_flight_rings[self.frame_slot].push((users, old_ring));
         }
         self.ubo_ring.write_bytes(gpu, bytes)
     }
@@ -1760,6 +1771,10 @@ impl PostResolve2dPass {
         scissor_rect_px: Option<[u32; 4]>,
     ) -> Result<(), GpuError> {
         let pipe = self.ensure_pipeline(gpu, dst_format)?;
+        let token = enc.lifecycle_token();
+        if !self.open_encoders.iter().any(|t| t.same_encoder(&token)) {
+            self.open_encoders.push(token);
+        }
         let view_slice = self.alloc_uniform_slice(gpu, bytemuck::bytes_of(view))?;
         let resolve_slice = self.alloc_uniform_slice(gpu, bytemuck::bytes_of(resolve))?;
         let bloom_tex = bloom_glow_tex.unwrap_or(self.dummy_black_tex);
@@ -1901,7 +1916,7 @@ impl PostResolve2dPass {
             }
         }
         for slot in &mut self.in_flight_rings {
-            for ring in slot.drain(..) {
+            for (_, ring) in slot.drain(..) {
                 let _ = ring.destroy(gpu);
             }
         }
