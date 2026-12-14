@@ -4,8 +4,9 @@
 //! `)` is (items 176 and 177), and read on as if it were there. An asset type with a kind is
 //! written `Asset<Kind>` (the compiler's own messages and type text; `Asset` alone, read as
 //! `Asset<Any>`, still compiles, filed). It used to compile as if closed (item 180). One
-//! diagnostic per type left open; a missing kind, and a `>` written against its `=` (read as one
-//! `>=`, filed), are told as before, and every closed type compiles as before.
+//! diagnostic per type left open; a missing kind is told as before, and every closed type compiles
+//! as before; a `>` written against its `=`, once refused, now compiles as its spaced twin does
+//! (item 184, in `glued_asset_type.rs`).
 #![forbid(unsafe_code)]
 
 use engine_script::ast::MemberDecl;
@@ -219,8 +220,9 @@ fn an_asset_type_left_open_beside_other_errors() {
     }
 }
 
-/// A missing kind, a `>` against its `=`, an extra `>` and another type's `>` are told as
-/// `307c9bb` told them; `Asset` with no kind compiles as before (filed, not decided).
+/// A missing kind, an extra `>` and another type's `>` are told as `307c9bb` told them; `Asset`
+/// with no kind compiles as before (filed, not decided). A `>` against its `=`, told there as a
+/// missing `=`, compiles as its spaced twin does (item 184).
 #[test]
 fn other_type_errors_are_as_before() {
     let no_kind = |col, at: &str| {
@@ -241,10 +243,7 @@ fn other_type_errors_are_as_before() {
             object(&format!("  param k: Asset<> = {KEY}")),
             vec![no_kind(18, ">")],
         ),
-        (
-            object(&format!("  param k: Asset<Key>= {KEY}")),
-            vec![no_equals(2, 21, ">=")],
-        ),
+        (object(&format!("  param k: Asset<Key>= {KEY}")), vec![]),
         (
             object(&format!("  param k: Asset<Key>> = {KEY}")),
             vec![no_equals(2, 22, ">")],

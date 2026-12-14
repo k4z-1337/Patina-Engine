@@ -896,6 +896,78 @@ impl Parser {
         }
     }
 
+    /// Where an asset type's `>` is expected and the lexer read it with an `=` as one `>=`
+    /// (`Asset<Key>= …`, or `Asset<Key >= …`), reads that `>` apart, as if written with a space
+    /// after it: the run of `=` written against it is paired again from its first `=`, as the
+    /// lexer pairs them (`>=` is `>` `=`, `>==` is `>` `==`, `>===` is `>` `==` `=`). A `>=`
+    /// anywhere else (a comparison) is left as it is.
+    ///
+    /// The tokens are rewritten in place: their number grows by at most one, which takes the slot
+    /// of the token just read (the `<` or the kind), so no tokens are shifted and many glued
+    /// types parse in time linear in the file.
+    fn split_closing_angle(&mut self) {
+        let Some(gt) = self.tokens.get(self.pos) else {
+            return;
+        };
+        if !matches!(gt.kind, TokKind::GtEq) {
+            return;
+        }
+        let sp = gt.span;
+        // The `=` bytes written on from the `>=`'s, each one column on the `>`'s line, and the
+        // last token they were lexed into.
+        let mut equals: u32 = 1;
+        let mut last = self.pos;
+        while let Some(next) = self.tokens.get(last + 1) {
+            let width = match next.kind {
+                TokKind::Assign => 1,
+                TokKind::EqEq => 2,
+                _ => break,
+            };
+            if next.span.start != self.tokens[last].span.end {
+                break;
+            }
+            equals += width;
+            last += 1;
+        }
+        let byte = |at: u32, width: u32, kind: TokKind| Token {
+            kind,
+            span: Span {
+                start: sp.start + at,
+                end: sp.start + at + width,
+                line: sp.line,
+                col: sp.col + at,
+                end_line: sp.line,
+                end_col: sp.col + at + width,
+            },
+        };
+        let mut read = vec![byte(0, 1, TokKind::RAngle)];
+        let mut at = 1;
+        while at <= equals {
+            if equals - at >= 1 {
+                read.push(byte(at, 2, TokKind::EqEq));
+                at += 2;
+            } else {
+                read.push(byte(at, 1, TokKind::Assign));
+                at += 1;
+            }
+        }
+        let lexed = last - self.pos + 1;
+        // One more token than were lexed: it takes the slot before, already read. (There is
+        // always one, the `<`; were there none, the `>=` would be left as it was told.)
+        let first = if read.len() > lexed {
+            let Some(before) = self.pos.checked_sub(1) else {
+                return;
+            };
+            before
+        } else {
+            self.pos
+        };
+        self.pos = first;
+        for (offset, token) in read.into_iter().enumerate() {
+            self.tokens[first + offset] = token;
+        }
+    }
+
     fn parse_type(&mut self) -> Option<ScriptType> {
         let (tname, sp) = self.expect_ident("type name")?;
         match tname.as_str() {
@@ -907,13 +979,14 @@ impl Parser {
             "Asset" => {
                 if matches!(self.peek().kind, TokKind::LAngle) {
                     self.bump();
+                    self.split_closing_angle();
                     let (kind, _) = self.expect_ident("asset kind inside `Asset<...>`")?;
+                    self.split_closing_angle();
                     if matches!(self.peek().kind, TokKind::RAngle) {
                         self.bump();
-                    } else if !matches!(self.peek().kind, TokKind::GtEq) {
+                    } else {
                         // Its kind was written, its `>` not: told where the `>` was expected, as a
-                        // list's `)` is, and read on. (A missing kind is told on its own, as before,
-                        // and so is a `>` written against its `=`, read as one `>=`.)
+                        // list's `)` is, and read on. (A missing kind is told on its own, as before.)
                         let sp = self.peek().span;
                         self.error(sp, "Expected `>`", "Close asset type with `>`.");
                     }

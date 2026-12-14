@@ -6567,6 +6567,111 @@ fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
     }
 }
 
+/// Guide with an asset type written against its `=` (`param bridge: Asset<Item>= asset(…)`, or
+/// `Asset<Item >= …`) reports as with `Asset<Item> = …`, alike in Studio's validation, MCP's
+/// `scene_validate` and Studio's script editor: it was refused with "Expected `=`" at the `>=`
+/// (item 184). A malformed glued form (`==`, or `=` in a signal's list) is told where its own
+/// text is, pinned here alike in all three; that it is told as its spaced twin is, is proven in
+/// `engine_script`'s `glued_asset_type.rs`. The guide keeps its bytes.
+#[test]
+fn a_glued_asset_type_compiles_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let state = "  state greeted: Bool = false\n";
+    assert!(own.contains(state));
+    let after_state = |member: &str| own.replacen(state, &format!("{state}  {member}\n"), 1);
+    let param = |ty: &str| after_state(&format!("param bridge: {ty} asset(\"items/bridge.item\")"));
+    // What Studio, MCP and the editor report for `text`, the guide's bytes kept.
+    let report = |text: &str| {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32, String)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    format!("{} {}", d.code, d.title),
+                    d.span.line,
+                    d.span.col,
+                    text[usize::try_from(d.span.start).unwrap()
+                        ..usize::try_from(d.span.end).unwrap()]
+                        .to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the guide keeps its bytes"
+        );
+        (in_studio, editor)
+    };
+    let (spaced, spaced_editor) = report(&param("Asset<Item> ="));
+    assert!(spaced_editor.is_empty(), "{spaced_editor:?}");
+    for glued in [
+        param("Asset<Item>="),
+        param("Asset<Item >="),
+        param("Asset<Item>=").replace('\n', "\r\n"),
+    ] {
+        let (in_studio, editor) = report(&glued);
+        assert!(editor.is_empty(), "{glued:?}: {editor:?}");
+        assert_eq!(in_studio, spaced, "{glued:?}");
+    }
+    // The line and column of byte `at`, counted from the text itself.
+    let place = |text: &str, at: usize| -> (u32, u32) {
+        let before = &text[..at];
+        let start = before.rfind('\n').map_or(0, |i| i + 1);
+        (
+            u32::try_from(before.matches('\n').count() + 1).unwrap(),
+            u32::try_from(before[start..].chars().count() + 1).unwrap(),
+        )
+    };
+    // (text, its first diagnostic's title and text, how many the editor tells: the list's `=` is
+    // also told as the line's end)
+    for (text, title, at, count) in [
+        (param("Asset<Item>=="), "Expected `=`", "==", 1),
+        (
+            after_state("signal crossed(bridge: Asset<Item>=)"),
+            "Expected `)`",
+            "=",
+            2,
+        ),
+    ] {
+        let (in_studio, editor) = report(&text);
+        assert_eq!(editor.len(), count, "{text:?}: {editor:?}");
+        let byte = text.find(&format!("Item>{at}")).unwrap() + 5;
+        let (line, column) = place(&text, byte);
+        assert_eq!(
+            editor[0],
+            (format!("PS0001 {title}"), line, column, at.to_owned()),
+            "{text:?}: {editor:?}"
+        );
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": title, "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+    }
+}
+
 /// Guide with a bare `@`, an annotation with no name, above its `end` or a member: Studio's
 /// validation, MCP's `scene_validate` and Studio's script editor all tell it once, PS0001
 /// "Expected annotation name" where the name was expected. It was told twice there, the second as
