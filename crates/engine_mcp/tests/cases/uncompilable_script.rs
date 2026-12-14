@@ -6567,6 +6567,110 @@ fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
     }
 }
 
+/// Guide with an annotation and no member after it, on the line above the object's `end`: Studio's
+/// validation, MCP's `scene_validate` and Studio's script editor all tell it once, PS0001
+/// "Expected declaration after annotation" at that `end`, with no "Unclosed `object Guide`". It
+/// was told as an unexpected declaration, and the object as unclosed at the file's end (item 182).
+/// Where the file ends after it, the object is still told unclosed. The annotation on its member
+/// compiles, as before, and the guide keeps its bytes.
+#[test]
+fn a_dangling_annotation_is_told_once_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    const DANGLING: &str = "PS0001 Expected declaration after annotation";
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+    let (close, state) = ("  end\nend\n", "  state greeted: Bool = false\n");
+    assert!(own.ends_with(close) && own.contains(state));
+    let before_end = own.replacen(close, "  end\n  @id(\"greeted_before\")\nend\n", 1);
+    let at_file_end = own.replacen(close, "  end\n  @id(\"greeted_before\")\n", 1);
+    let on_its_member = own.replacen(state, &format!("  @id(\"greeted_before\")\n{state}"), 1);
+    // The line and column of byte `at`, counted from the text itself.
+    let place = |text: &str, at: usize| -> (u32, u32) {
+        let before = &text[..at];
+        let start = before.rfind('\n').map_or(0, |i| i + 1);
+        (
+            u32::try_from(before.matches('\n').count() + 1).unwrap(),
+            u32::try_from(before[start..].chars().count() + 1).unwrap(),
+        )
+    };
+    let end_at = before_end.rfind("end\n").unwrap();
+    let (end_line, end_col) = place(&before_end, end_at);
+    let (eof_line, eof_col) = place(&at_file_end, at_file_end.len());
+    assert_eq!((end_col, eof_col), (1, 1));
+    for (text, editor_told) in [
+        (
+            before_end.clone(),
+            vec![(DANGLING.to_owned(), end_line, end_col, "end")],
+        ),
+        (
+            at_file_end.clone(),
+            vec![
+                (DANGLING.to_owned(), eof_line, eof_col, ""),
+                (
+                    "PS0001 Unclosed `object Guide`".to_owned(),
+                    eof_line,
+                    eof_col,
+                    "",
+                ),
+            ],
+        ),
+        (on_its_member.clone(), vec![]),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32, &str)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    format!("{} {}", d.code, d.title),
+                    d.span.line,
+                    d.span.col,
+                    &text[usize::try_from(d.span.start).unwrap()
+                        ..usize::try_from(d.span.end).unwrap()],
+                )
+            })
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the guide keeps its bytes"
+        );
+        assert_eq!(editor, editor_told, "{text:?}");
+        if editor_told.is_empty() {
+            assert_eq!(in_studio, as_own, "{text:?}");
+            continue;
+        }
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        let (_, line, column, _) = &editor_told[0];
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": "Expected declaration after annotation", "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+    }
+}
+
 /// Guide whose welcome text goes on below a line break taken by a backslash, with an unknown name
 /// on the continued line or below it: Studio's validation, MCP's `scene_validate` and Studio's
 /// script editor all tell it on the line and column its bytes are on. They used to tell it a line

@@ -80,10 +80,13 @@ fn end_of_line(line: u32, col: u32, at: &str) -> Told {
     )
 }
 
-fn unexpected(line: u32, col: u32, at: &str) -> Told {
+/// An annotation with no member after it, told where the member was expected (item 182; it was
+/// told as an unexpected declaration, and at an `end` with a false "Unclosed `object A`").
+fn dangling(line: u32, col: u32, at: &str) -> Told {
     syntax(
-        "Unexpected declaration inside `object`",
-        "Expected `state`, `param`, `signal`, `on`, `proc`, `verb`, or `end`.",
+        "Expected declaration after annotation",
+        "Write the declaration this annotation is for on the line below it, or remove the \
+         annotation.",
         line,
         col,
         at,
@@ -220,7 +223,7 @@ fn an_empty_stable_id_beside_other_errors() {
         ),
         (
             "object A\n  @id(\"\")".to_owned(),
-            vec![empty(2, 7), unexpected(2, 10, ""), unclosed_object(2, 10)],
+            vec![empty(2, 7), dangling(2, 10, ""), unclosed_object(2, 10)],
         ),
         // Text after the object is told only where its body had no error (item 168).
         (
@@ -234,7 +237,7 @@ fn an_empty_stable_id_beside_other_errors() {
 
 /// An unterminated string (its own error, told by the lexer; `"\` at the file's end has an empty
 /// value too), an unknown annotation and a stable ID that is not empty are told as `6a29643` told
-/// them.
+/// them, but for an annotation with no member after it, told as item 182 tells it.
 #[test]
 fn other_strings_and_annotations_are_as_before() {
     for (source, expected) in [
@@ -251,7 +254,7 @@ fn other_strings_and_annotations_are_as_before() {
             vec![
                 unterminated(2, 7, "\"\\"),
                 unclosed(2, 9, ""),
-                unexpected(2, 9, ""),
+                dangling(2, 9, ""),
                 unclosed_object(2, 9),
             ],
         ),
@@ -260,7 +263,7 @@ fn other_strings_and_annotations_are_as_before() {
             vec![
                 unterminated(2, 7, "\"\\"),
                 unopened(2, 7, "\"\\"),
-                unexpected(2, 9, ""),
+                dangling(2, 9, ""),
                 unclosed_object(2, 9),
             ],
         ),

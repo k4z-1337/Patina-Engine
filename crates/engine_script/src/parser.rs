@@ -388,6 +388,9 @@ pub const MAX_NESTING_DEPTH: u32 = 128;
 /// The lexer's one error on a string token, at the token's span.
 const UNTERMINATED_STRING: &str = "Unterminated string literal";
 
+/// Told where an annotation's member was expected and the object's `end` or the file's end came.
+const DANGLING_ANNOTATION: &str = "Expected declaration after annotation";
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -570,6 +573,14 @@ impl Parser {
         while !self.is_kw("end") && !matches!(self.peek().kind, TokKind::Eof) {
             if let Some(m) = self.parse_member() {
                 members.push(m);
+            } else if self.is_kw("end")
+                && self
+                    .diags
+                    .last()
+                    .is_some_and(|d| d.title == DANGLING_ANNOTATION && d.span == self.peek().span)
+            {
+                // An annotation with no member after it, told at the `end` below it: that `end`
+                // is left to close the object, which is not unclosed.
             } else {
                 // Recover to next line so remaining handlers/declarations still parse cleanly!
                 while !matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
@@ -698,6 +709,7 @@ impl Parser {
 
     fn parse_member(&mut self) -> Option<MemberDecl> {
         self.skip_newlines();
+        let annotated = matches!(self.peek().kind, TokKind::At);
         let stable_id_attr = self.parse_optional_id_annotation();
         let start_sp = self.peek().span;
         let is_override = self.eat_kw("override").is_some();
@@ -831,6 +843,20 @@ impl Parser {
                 body,
                 span: start_sp.cover(end_sp),
             }))
+        } else if annotated
+            && !is_override
+            && (self.is_kw("end") || matches!(self.peek().kind, TokKind::Eof))
+        {
+            // An annotation is written on the line above its member: here the object's `end`, or
+            // the file's end, came instead. Told there, once; the `end` is not taken.
+            let sp = self.peek().span;
+            self.error(
+                sp,
+                DANGLING_ANNOTATION,
+                "Write the declaration this annotation is for on the line below it, or remove \
+                 the annotation.",
+            );
+            None
         } else {
             let sp = self.peek().span;
             self.error(

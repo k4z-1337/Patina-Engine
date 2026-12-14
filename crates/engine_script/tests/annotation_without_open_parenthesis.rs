@@ -90,6 +90,19 @@ fn unexpected(line: u32, col: u32, at: &str) -> Told {
     )
 }
 
+/// An annotation with no member after it, told where the member was expected (item 182; it was
+/// told as an unexpected declaration, and at an `end` with a false "Unclosed `object A`").
+fn dangling(line: u32, col: u32, at: &str) -> Told {
+    syntax(
+        "Expected declaration after annotation",
+        "Write the declaration this annotation is for on the line below it, or remove the \
+         annotation.",
+        line,
+        col,
+        at,
+    )
+}
+
 fn unclosed_object(line: u32, col: u32) -> Told {
     syntax(
         "Unclosed `object A`",
@@ -162,7 +175,8 @@ fn an_annotation_with_no_open_parenthesis_is_refused_at_its_string() {
     }
 }
 
-/// Each `(` left out is told once, and the other errors are told as before.
+/// Each `(` left out is told once, and the other errors are told as before (an annotation with no
+/// member after it as item 182 tells it).
 #[test]
 fn an_annotation_with_no_open_parenthesis_beside_other_errors() {
     for (source, expected) in [
@@ -175,8 +189,7 @@ fn an_annotation_with_no_open_parenthesis_beside_other_errors() {
             vec![
                 unopened(2, 7, "\"x\""),
                 end_of_line(2, 11, "state"),
-                unexpected(3, 1, "end"),
-                unclosed_object(4, 1),
+                dangling(3, 1, "end"),
             ],
         ),
         (
@@ -196,7 +209,7 @@ fn an_annotation_with_no_open_parenthesis_beside_other_errors() {
             "object A\n  @id \"x\"".to_owned(),
             vec![
                 unopened(2, 7, "\"x\""),
-                unexpected(2, 10, ""),
+                dangling(2, 10, ""),
                 unclosed_object(2, 10),
             ],
         ),
@@ -204,7 +217,7 @@ fn an_annotation_with_no_open_parenthesis_beside_other_errors() {
             "object A\n  @id \"x\")".to_owned(),
             vec![
                 unopened(2, 7, "\"x\""),
-                unexpected(2, 11, ""),
+                dangling(2, 11, ""),
                 unclosed_object(2, 11),
             ],
         ),

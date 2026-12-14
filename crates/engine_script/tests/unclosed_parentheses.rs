@@ -83,6 +83,19 @@ fn end_of_line(line: u32, col: u32, at: &str) -> Told {
     )
 }
 
+/// An annotation with no member after it, told where the member was expected (item 182; it was
+/// told as an unexpected declaration, and at an `end` with a false "Unclosed `object A`").
+fn dangling(line: u32, col: u32, at: &str) -> Told {
+    syntax(
+        "Expected declaration after annotation",
+        "Write the declaration this annotation is for on the line below it, or remove the \
+         annotation.",
+        line,
+        col,
+        at,
+    )
+}
+
 fn unclosed_object(line: u32, col: u32) -> Told {
     syntax(
         "Unclosed `object A`",
@@ -203,7 +216,8 @@ fn each_left_open_is_refused_where_its_closing_parenthesis_was_expected() {
     }
 }
 
-/// Each `)` left out is told once, and the other errors at the same place are told as before.
+/// Each `)` left out is told once, and the other errors at the same place are told as before (an
+/// annotation with no member after it as item 182 tells it).
 #[test]
 fn each_left_open_beside_other_errors() {
     for (source, expected) in [
@@ -231,13 +245,7 @@ fn each_left_open_beside_other_errors() {
             "object A\n  @id(\"x\"".to_owned(),
             vec![
                 unclosed(ANNOTATION, 2, 10, ""),
-                syntax(
-                    "Unexpected declaration inside `object`",
-                    "Expected `state`, `param`, `signal`, `on`, `proc`, `verb`, or `end`.",
-                    2,
-                    10,
-                    "",
-                ),
+                dangling(2, 10, ""),
                 unclosed_object(2, 10),
             ],
         ),
