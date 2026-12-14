@@ -1387,9 +1387,17 @@ impl Parser {
             TokKind::LParen => {
                 let open = self.bump().span;
                 let inner = self.parse_expr()?;
+                // A group is closed by `)`; anything else, the line's end included, is told where
+                // the `)` was expected, as an argument list's is, and parsing goes on after it.
                 let close = if matches!(self.peek().kind, TokKind::RParen) {
                     self.bump().span
                 } else {
+                    let sp = self.peek().span;
+                    self.error(
+                        sp,
+                        "Expected `)`",
+                        "Close parenthesized expression with `)`.",
+                    );
                     inner.span
                 };
                 Some(Expr {
