@@ -1360,6 +1360,7 @@ dependencies = [
  "engine_sprite",
  "engine_sprite_import",
  "engine_ui",
+ "engine_upgrade",
  "env_logger",
  "glam 0.34.3",
  "log",
@@ -1650,6 +1651,7 @@ dependencies = [
  "engine_save",
  "engine_terrain",
  "engine_timeline",
+ "engine_upgrade",
  "glam 0.34.3",
  "png",
  "serde",
@@ -1782,6 +1784,16 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "engine_upgrade"
+version = "0.1.0"
+dependencies = [
+ "engine_core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

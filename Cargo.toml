@@ -43,6 +43,7 @@ engine_material = { version = "0.1.0", path = "crates/engine_material" }
 engine_nav = { version = "0.1.0", path = "crates/engine_nav" }
 engine_net = { version = "0.1.0", path = "crates/engine_net" }
 engine_save = { version = "0.1.0", path = "crates/engine_save" }
+engine_upgrade = { version = "0.1.0", path = "crates/engine_upgrade" }
 engine_scene = { version = "0.1.0", path = "crates/engine_scene" }
 engine_script = { version = "0.1.0", path = "crates/engine_script" }
 engine_editor = { version = "0.1.0", path = "crates/engine_editor" }
