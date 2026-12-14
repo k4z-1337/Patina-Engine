@@ -6461,7 +6461,7 @@ mod place_browser_tests {
     }
 
     /// Draws one Studio panel into a window.
-    type DrawPanel = fn(&mut egui::Ui, &egui::Context, &mut StudioState, &StudioUiInteraction);
+    type DrawPanel = fn(&mut egui::Ui, &egui::Context, &mut StudioState, &mut StudioUiInteraction);
 
     /// Drives one Studio panel headless, frame by frame, with pointer and key events and a
     /// clock, and reads what it shows by accessible names. Only that panel is drawn (not
@@ -6511,7 +6511,7 @@ mod place_browser_tests {
                 ..Default::default()
             };
             let ctx = self.ctx.clone();
-            let ui_state = &self.ui_state;
+            let ui_state = &mut self.ui_state;
             let draw = self.draw;
             let mut out = ctx.run_ui(input, |ui| draw(ui, &ctx, studio, ui_state));
             out.textures_delta.clear();
@@ -6909,7 +6909,7 @@ mod place_browser_tests {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         studio: &mut StudioState,
-        ui_state: &StudioUiInteraction,
+        ui_state: &mut StudioUiInteraction,
     ) {
         crate::script_ui::draw_script_workspace(
             ui,
@@ -6926,7 +6926,7 @@ mod place_browser_tests {
         ui: &mut egui::Ui,
         _: &egui::Context,
         studio: &mut StudioState,
-        ui_state: &StudioUiInteraction,
+        ui_state: &mut StudioUiInteraction,
     ) {
         crate::files_ui::draw_side_by_side_script_pane(ui, studio, ui_state);
     }
@@ -7706,8 +7706,8 @@ mod place_browser_tests {
                 matches!(studio.modal, Some(StudioModal::UnsavedChangesPrompt { .. })),
                 "{how}: prompted"
             );
-            w.draw = |_, ctx, studio, _| {
-                draw_active_modal(ctx, studio, &mut StudioUiInteraction::new());
+            w.draw = |_, ctx, studio, ui_state| {
+                draw_active_modal(ctx, studio, ui_state);
             };
             w.wait(studio, 2);
             w.click(studio, "Discard Unsaved Changes");
@@ -7973,6 +7973,340 @@ mod place_browser_tests {
                 (GUIDE.to_owned(), original, true),
                 "{case}: undo to before the save"
             );
+        }
+    }
+
+    /// Opens Studio's "Open project" dialog as the Start screen's "Open project directory" does,
+    /// clicks into its directory box, types `typed` and clicks "Open project": every accessible
+    /// name and value the dialog then shows (none once it has closed, its error and the typed
+    /// path otherwise).
+    fn open_by_dialog(studio: &mut StudioState, typed: &str) -> Vec<String> {
+        let mut w = Window::new(
+            |_, ctx, studio, ui_state| ui_state.new_project.show(ctx, studio),
+            egui::vec2(1200.0, 800.0),
+        );
+        w.ui_state.new_project.begin(false);
+        w.wait(studio, 2);
+        let at = w.rect_where("directory box", |_, _, input| input).center();
+        w.click_at(studio, at, egui::PointerButton::Primary);
+        w.type_text(studio, typed);
+        w.wait(studio, 1);
+        // The window's title reads "Open project" too; the button is below it.
+        let button = w
+            .nodes
+            .iter()
+            .filter(|n| n.0 == "Open project")
+            .max_by(|a, b| a.3.min.y.total_cmp(&b.3.min.y))
+            .map(|n| n.3.center())
+            .expect("the Open project button");
+        w.click_at(studio, button, egui::PointerButton::Primary);
+        w.wait(studio, 1);
+        w.nodes
+            .iter()
+            .map(|n| format!("{} {}", n.0, n.1.as_deref().unwrap_or_default()))
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+
+    /// What reopening keeps and a different project's open resets, with each held script's copy
+    /// told apart only by whether it is the one held before (`before`) and the project folder
+    /// `root` written as `<root>` (and its name, the project's name, as `<name>`), so sessions on
+    /// two copies of a project compare.
+    fn project_session(
+        s: &StudioState,
+        before: &[(String, u64)],
+        root: &std::path::Path,
+    ) -> String {
+        // What clearing the Files filter would restore (the folders and row it saved).
+        let cleared_filter = {
+            let mut files = s.files.clone();
+            files.set_filter(String::new());
+            (files.expanded_folders, files.selected_row_key)
+        };
+        let scripts: Vec<_> = s
+            .scripts
+            .documents
+            .iter()
+            .map(|(rel, d)| {
+                let kept = before.contains(&(rel.clone(), d.copy_id()));
+                (rel.clone(), kept, d.source.clone(), d.is_dirty())
+            })
+            .collect();
+        format!(
+            "{:#?}",
+            (
+                (
+                    &s.files.project_root,
+                    &s.files.open_tabs,
+                    s.files.active_tab,
+                    &s.files.selected_row_key,
+                    &s.files.filter_query,
+                    s.files.split_script_beside_map,
+                    s.files.file_undo_stack.len(),
+                ),
+                (&s.files.expanded_folders, cleared_filter),
+                (&s.scripts.active_script, scripts),
+                (&s.scene_path, s.undo.is_dirty(), &s.last_error_banner),
+                &s.recent_projects,
+            )
+        )
+        .replace(&root.display().to_string(), "<root>")
+        .replace(root.file_name().unwrap().to_str().unwrap(), "<name>")
+    }
+
+    fn held_copies(s: &StudioState) -> Vec<(String, u64)> {
+        s.scripts
+            .documents
+            .iter()
+            .map(|(rel, d)| (rel.clone(), d.copy_id()))
+            .collect()
+    }
+
+    /// A Studio session on `root` (opened as written) with what a reopen keeps and another
+    /// project's open resets: a script shown beside the map (its tab and the split), the Files
+    /// filter as its box sets it, a renamed script that Undo File Action can put back, and,
+    /// with `unsaved`, an unsaved edit to guide.
+    fn session_on(root: &std::path::Path, unsaved: bool) -> StudioState {
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(root).unwrap();
+        studio
+            .rename_project_file(A_ONLY, "renamed.pscript")
+            .unwrap();
+        studio.open_project_file_beside_map(GUIDE);
+        studio.files.set_filter("guide".to_owned());
+        if unsaved {
+            let text = format!("{}# edited\n", shown(&studio).1);
+            studio.update_active_script_source(text);
+            assert!(studio.has_any_unsaved_changes(), "unsaved");
+        }
+        studio
+    }
+
+    /// The spellings of the current project's folder that the "Open project" dialog's directory
+    /// box takes (it trims what is typed), each with the folder `root` (as Studio opened it).
+    fn spellings(root: &std::path::Path, link: &std::path::Path) -> Vec<(&'static str, String)> {
+        let text = root.display().to_string();
+        let name = root.file_name().unwrap().to_str().unwrap();
+        let parent = root.parent().unwrap().display().to_string();
+        let cwd = std::env::current_dir().unwrap();
+        let ups = "../".repeat(cwd.components().count() - 1);
+        let relative = format!("{ups}{}", text.trim_start_matches('/'));
+        vec![
+            ("as written", text.clone()),
+            ("with spaces around it", format!("  {text}  ")),
+            ("with a trailing separator", format!("{text}/")),
+            ("with a . segment", format!("{text}/.")),
+            ("with a doubled separator", format!("{parent}//{name}")),
+            ("with a .. segment", format!("{text}/../{name}")),
+            ("through a symlink", link.display().to_string()),
+            ("relative to Studio's working folder", relative),
+        ]
+    }
+
+    /// The same project folder reached through another spelling in the "Open project" dialog
+    /// reopens the current project, as its own spelling does: Studio keeps its tabs, split, Files
+    /// filter, Undo File Action history, held scripts and unsaved edits, and records no new
+    /// recent entry. It used to compare the folder only as written, so a `..` segment, a symlink
+    /// or a relative path opened it as another project: refused with unsaved edits ("Save or
+    /// discard the current project's edits before opening another project."), and otherwise
+    /// opened afresh, dropping all of that.
+    #[cfg(unix)]
+    #[test]
+    fn the_current_project_reached_through_another_spelling_reopens_as_its_own_spelling_does() {
+        let count = spellings(std::path::Path::new("/p/q"), std::path::Path::new("/l")).len();
+        let mut diverged = Vec::new();
+        for unsaved in [false, true] {
+            for index in 0..count {
+                // Reopened by its own spelling, in a copy of its own (each session renames a
+                // script on disk).
+                let mine = two_scripts();
+                let own_root = mine.path().canonicalize().unwrap();
+                let mut own = session_on(&own_root, unsaved);
+                let own_before = held_copies(&own);
+                let own_shown = open_by_dialog(&mut own, &own_root.display().to_string());
+                assert!(own_shown.is_empty(), "own spelling reopens: {own_shown:?}");
+                let expected = project_session(&own, &own_before, &own_root);
+
+                let project = two_scripts();
+                let root = project.path().canonicalize().unwrap();
+                let links = tempfile::tempdir().unwrap();
+                let link = links.path().join("linked");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let (spelling, typed) = spellings(&root, &link).swap_remove(index);
+                let case = format!("unsaved {unsaved}, {spelling}");
+                let mut studio = session_on(&root, unsaved);
+                let before = held_copies(&studio);
+                let shown_after = open_by_dialog(&mut studio, &typed);
+                let got = project_session(&studio, &before, &root);
+                if (&shown_after, &got) != (&own_shown, &expected) {
+                    diverged.push(format!(
+                        "{case}: dialog {shown_after:?}, root {:?}, split {}, undo file actions {}, filter {:?}",
+                        studio.files.project_root,
+                        studio.files.split_script_beside_map,
+                        studio.files.file_undo_stack.len(),
+                        studio.files.filter_query,
+                    ));
+                }
+            }
+        }
+        assert!(
+            diverged.is_empty(),
+            "opened as another project:\n{}",
+            diverged.join("\n")
+        );
+    }
+
+    /// The neighbours of a reopen keep their results. Another project's folder, typed as written,
+    /// with a `..` segment or through a symlink, still opens as another project: afresh (its own
+    /// root as typed, no split, filter or Undo File Action history, no script held over), or,
+    /// with unsaved edits, refused in the same words (in the dialog and Studio's banner). A folder
+    /// that does not exist, a symlink to
+    /// nothing and a folder with no map fail as a fresh session's open of them fails (refused for
+    /// the unsaved edits first, when there are some), and leave the session as it was.
+    #[cfg(unix)]
+    #[test]
+    fn another_folder_still_opens_as_another_project_and_an_unloadable_one_fails_as_before() {
+        const REFUSED: &str =
+            "Save or discard the current project's edits before opening another project.";
+        for (unsaved, index) in [false, true]
+            .into_iter()
+            .flat_map(|u| (0..7).map(move |i| (u, i)))
+        {
+            let project = two_scripts();
+            let root = project.path().canonicalize().unwrap();
+            let other = two_scripts();
+            let other_root = other.path().canonicalize().unwrap();
+            let empty = tempfile::tempdir().unwrap();
+            let links = tempfile::tempdir().unwrap();
+            let link = |name: &str, to: &std::path::Path| {
+                let at = links.path().join(name);
+                std::os::unix::fs::symlink(to, &at).unwrap();
+                at.display().to_string()
+            };
+            let other_name = other_root.file_name().unwrap().to_str().unwrap();
+            let cases = [
+                ("another project", other_root.display().to_string()),
+                (
+                    "another project with a .. segment",
+                    format!("{}/../{other_name}", other_root.display()),
+                ),
+                (
+                    "another project through a symlink",
+                    link("other", &other_root),
+                ),
+                ("a missing folder", format!("{}-missing", root.display())),
+                (
+                    "a symlink to nothing",
+                    link("gone", &links.path().join("nowhere")),
+                ),
+                ("a folder with no map", empty.path().display().to_string()),
+                (
+                    "a folder with no map through a symlink",
+                    link("empty", empty.path()),
+                ),
+            ];
+            {
+                let (what, typed) = cases[index].clone();
+                let case = format!("unsaved {unsaved}, {what}");
+                let mut studio = session_on(&root, unsaved);
+                let before = held_copies(&studio);
+                let session = project_session(&studio, &before, &root);
+                let shown = open_by_dialog(&mut studio, &typed);
+                if unsaved {
+                    assert!(
+                        shown.iter().any(|t| t.contains(REFUSED)),
+                        "{case}: refused: {shown:?}"
+                    );
+                    // The refusal shows in Studio's banner too; nothing else changes.
+                    let banner = studio.last_error_banner.take().unwrap_or_default();
+                    assert!(banner.contains(REFUSED), "{case}: {banner}");
+                    assert_eq!(
+                        project_session(&studio, &before, &root),
+                        session,
+                        "{case}: kept"
+                    );
+                } else if what.starts_with("another project") {
+                    assert!(shown.is_empty(), "{case}: opened: {shown:?}");
+                    assert_eq!(
+                        studio.files.project_root.as_deref(),
+                        Some(std::path::Path::new(&typed)),
+                        "{case}"
+                    );
+                    assert!(
+                        !studio.files.split_script_beside_map
+                            && studio.files.file_undo_stack.is_empty()
+                            && studio.files.filter_query.is_empty(),
+                        "{case}: afresh"
+                    );
+                    assert!(
+                        held_copies(&studio).iter().all(|c| !before.contains(c)),
+                        "{case}: no script held over"
+                    );
+                    assert_eq!(
+                        studio.recent_projects.first().map(|r| r.path.as_str()),
+                        Some(typed.as_str()),
+                        "{case}: recorded as typed"
+                    );
+                } else {
+                    let mut fresh = StudioState::new_with_sample();
+                    let fresh_shown = open_by_dialog(&mut fresh, &typed);
+                    assert!(!fresh_shown.is_empty(), "{case}: fails");
+                    assert_eq!(shown, fresh_shown, "{case}: as a fresh session's");
+                    assert_eq!(
+                        project_session(&studio, &before, &root),
+                        session,
+                        "{case}: kept"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A project Studio opened through another spelling (a symlink, or a path relative to its
+    /// working folder, as `--project` or Locate… may give one) reopens when its real folder is
+    /// typed, as when that spelling is typed again: the stored spelling is resolved too, not only
+    /// the typed one.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_opened_through_another_spelling_reopens_through_its_real_folder() {
+        for (stored, unsaved) in [
+            ("a symlink", false),
+            ("a symlink", true),
+            ("a relative path", false),
+            ("a relative path", true),
+        ] {
+            let session = |typed_real: bool| {
+                let project = two_scripts();
+                let root = project.path().canonicalize().unwrap();
+                let links = tempfile::tempdir().unwrap();
+                let link = links.path().join("linked");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let spelled = if stored == "a symlink" {
+                    link.clone()
+                } else {
+                    let cwd = std::env::current_dir().unwrap();
+                    let ups = "../".repeat(cwd.components().count() - 1);
+                    std::path::PathBuf::from(format!(
+                        "{ups}{}",
+                        root.display().to_string().trim_start_matches('/')
+                    ))
+                };
+                let mut studio = session_on(&spelled, unsaved);
+                let before = held_copies(&studio);
+                let typed = if typed_real { &root } else { &spelled };
+                let shown = open_by_dialog(&mut studio, &typed.display().to_string());
+                (
+                    shown,
+                    project_session(&studio, &before, &spelled).replace(
+                        &root.file_name().unwrap().to_string_lossy().into_owned(),
+                        "<real>",
+                    ),
+                )
+            };
+            let own = session(false);
+            let case = format!("{stored}, unsaved {unsaved}");
+            assert!(own.0.is_empty(), "{case}: reopens: {own:?}");
+            assert_eq!(session(true), own, "{case}");
         }
     }
 }

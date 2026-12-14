@@ -6120,7 +6120,14 @@ end
             .strip_prefix(project_dir)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| "scenes/meadowbrook.scene.json".to_owned());
-        if self.files.project_root.as_deref() == Some(project_dir) {
+        // The current project's folder reached through any spelling (as written, or another
+        // that resolves to it: a `..` segment, a symlink, a relative path) reopens it.
+        if self
+            .files
+            .project_root
+            .as_deref()
+            .is_some_and(|root| same_folder(root, project_dir))
+        {
             self.activate_map_document(&rel_scene)?;
             self.files.open_or_focus_tab(OpenTabKind::MapScene {
                 rel_path: rel_scene,

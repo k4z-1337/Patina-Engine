@@ -2834,6 +2834,43 @@ fn a_script_edit_discarded_in_studio_reports_as_a_fresh_project_in_studio_and_mc
     assert_eq!(std::fs::read_to_string(a.join(GUIDE)).unwrap(), own);
 }
 
+/// MCP has no current project to reopen and no verb that opens another: each session opens the
+/// one project its `--project` names, resolved once. Through another spelling of the same folder
+/// (a `..` segment, a symlink, a path relative to its working folder), it reports what it reports
+/// through the folder as written: the same problems (here the broken script's) and the same
+/// project files.
+#[cfg(unix)]
+#[test]
+fn mcp_reports_a_project_alike_through_any_spelling_of_its_folder() {
+    use super::meadowbrook::meadowbrook_copy;
+    let q = meadowbrook_copy();
+    let root = q.path().canonicalize().unwrap();
+    std::fs::write(root.join(GUIDE), BROKEN).unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("linked");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let name = root.file_name().unwrap().to_str().unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let ups = "../".repeat(cwd.components().count() - 1);
+    let text = root.display().to_string();
+    let report = |project: &Path| {
+        let mut c = open(project, false);
+        (
+            mcp_problems(&mut c),
+            c.call("project_files", json!({}), true)["entries"].clone(),
+        )
+    };
+    let own = report(&root);
+    assert!(!uncompilable(&own.0).is_empty(), "{own:?}");
+    for spelling in [
+        format!("{text}/../{name}"),
+        link.display().to_string(),
+        format!("{ups}{}", text.trim_start_matches('/')),
+    ] {
+        assert_eq!(report(Path::new(&spelling)), own, "{spelling}");
+    }
+}
+
 /// Opening a sample-assets project after another project leaves Files exactly as a fresh
 /// session opening it does. After a sample-assets project, Studio used to keep the previous
 /// project's prefab, sprite and sound entries (only maps and scripts were dropped), listed as
