@@ -45,7 +45,16 @@ struct Token {
 /// source must fit them; this is far beyond any hand-written script. A policy limit.
 pub const MAX_SOURCE_BYTES: u32 = 16 * 1024 * 1024;
 
+/// The UTF-8 byte order mark some editors write at the start of a text file.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
 /// Parses `source` into a `ScriptFile` AST plus any syntax diagnostics (`PS0001`).
+///
+/// One byte order mark at the very start of `source`, as some editors save one, is not part of
+/// the script: it is skipped as if absent. Spans stay byte offsets into `source` as given (so
+/// they still index the text that holds the mark), and the mark takes no column, as an editor
+/// that hides it shows the line. A mark anywhere else, or a second one, is refused as any
+/// unexpected character is.
 pub fn parse_pscript(source: &str) -> (Option<ScriptFile>, Vec<ScriptDiagnostic>) {
     if u32::try_from(source.len()).is_ok_and(|n| n > MAX_SOURCE_BYTES)
         || u32::try_from(source.len()).is_err()
@@ -65,7 +74,12 @@ pub fn parse_pscript(source: &str) -> (Option<ScriptFile>, Vec<ScriptDiagnostic>
         return (None, vec![diag]);
     }
     let mut diags = Vec::new();
-    let tokens = lex(source, &mut diags);
+    let start = if source.starts_with(BYTE_ORDER_MARK) {
+        BYTE_ORDER_MARK.len_utf8()
+    } else {
+        0
+    };
+    let tokens = lex(source, start, &mut diags);
     let mut parser = Parser {
         tokens,
         pos: 0,
@@ -86,7 +100,7 @@ pub(crate) fn literal_token_span(source: &str, expr: &Expr) -> Option<Span> {
     }
     // Grouped expressions in this grammar occupy one line. Reuse the lexer so quoted
     // parentheses, escape sequences and Unicode columns keep their original meaning.
-    let token = lex(expression, &mut Vec::new())
+    let token = lex(expression, 0, &mut Vec::new())
         .into_iter()
         .find(|t| matches!(&t.kind, TokKind::Str(_) | TokKind::Ident(_)))?
         .span;
@@ -99,11 +113,14 @@ pub(crate) fn literal_token_span(source: &str, expr: &Expr) -> Option<Span> {
     })
 }
 
-fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
+/// Lexes `source` from byte `start`: `0`, or past a leading byte order mark, which takes no
+/// column (as a `\r` takes none).
+fn lex(source: &str, start: usize, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
+    debug_assert!(start == 0 || source.get(..start) == Some("\u{feff}"));
     let mut out = Vec::new();
     let bytes = source.as_bytes();
     let len = bytes.len();
-    let mut i = 0usize;
+    let mut i = start;
     let mut line = 1u32;
     let mut col = 1u32;
 

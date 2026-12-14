@@ -1097,6 +1097,12 @@ pub fn apply_card_bool_toggle(source: &str, value_span: Span, new_val: bool) -> 
 
 fn indentation_at(source: &str, pos: usize) -> &str {
     let line = source[..pos].rsplit('\n').next().unwrap_or_default();
+    // The first line after a leading byte order mark, which is not part of the script.
+    let line = if line.len() == pos {
+        line.strip_prefix('\u{feff}').unwrap_or(line)
+    } else {
+        line
+    };
     &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
