@@ -8310,3 +8310,111 @@ fn repro_hardening3_parse_aseprite_enforces_total_cel_bytes_before_single_frame_
         "CHUNK_CEL must enforce MAX_ASE_TOTAL_CEL_BYTES before allocating/decompressing into raw_cels_deferred"
     );
 }
+
+#[test]
+fn repro_hardening5_ui_layer_2d_pass_multi_encode_ubo_ring_and_inflight_release_canvas() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
+    use engine_gpu_2d::{ExtractedUi2d, UiLayer2dPass, UiQuad2d, UiTarget2d};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut ui_pass = UiLayer2dPass::new(&mut gpu).unwrap();
+
+    let mk_dst = |gpu: &mut GpuDevice, label: &str, dim: u32, fmt: TextureFormat| {
+        let t = gpu
+            .create_texture(&TextureDesc {
+                label: label.to_owned(),
+                width: dim,
+                height: dim,
+                format: fmt,
+                usage: TextureUsage::RENDER_ATTACHMENT
+                    | TextureUsage::COPY_SRC
+                    | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let px_count = usize::try_from(dim * dim).unwrap();
+        gpu.write_texture_2d(t, &[0, 0, 0, 255].repeat(px_count))
+            .unwrap();
+        t
+    };
+
+    let dst_a = mk_dst(&mut gpu, "h5_ui_16_unorm", 16, TextureFormat::Rgba8Unorm);
+    let dst_b = mk_dst(&mut gpu, "h5_ui_64_srgb", 64, TextureFormat::Rgba8UnormSrgb);
+
+    let target_a = UiTarget2d::from_scale([16, 16], 1, 4096);
+    let mut ui_a = ExtractedUi2d::new();
+    ui_a.push(UiQuad2d::solid(
+        [0.0, 0.0, 16.0, 16.0],
+        [200.0 / 255.0, 0.0, 0.0, 1.0],
+    ));
+
+    let target_b = UiTarget2d::from_scale([64, 64], 1, 4096);
+    let mut ui_b = ExtractedUi2d::new();
+    ui_b.push(UiQuad2d::solid(
+        [0.0, 0.0, 64.0, 64.0],
+        [0.0, 0.0, 1.0, 1.0],
+    ));
+
+    let mut enc = gpu.create_encoder("h5_ui_layer_2d_multi_enc");
+    ui_pass.begin_frame(&mut gpu);
+    ui_pass
+        .encode_to_texture(
+            &mut gpu,
+            &mut enc,
+            &target_a,
+            &ui_a,
+            dst_a,
+            TextureFormat::Rgba8Unorm,
+        )
+        .unwrap();
+
+    // Simulate `LookPasses2d::encode_frame` encoding a 2nd viewport on the same open `FrameEncoder`
+    // (which calls `ui_pass.begin_frame` mid-encoder and resizes the UI canvas from 18x18 to 66x66),
+    // followed by a 3rd UI-less viewport calling `ui_pass.release_canvas` before `enc` submits!
+    ui_pass.begin_frame(&mut gpu);
+    ui_pass
+        .encode_to_texture(
+            &mut gpu,
+            &mut enc,
+            &target_b,
+            &ui_b,
+            dst_b,
+            TextureFormat::Rgba8UnormSrgb,
+        )
+        .unwrap();
+    ui_pass.release_canvas(&mut gpu).unwrap();
+    assert!(!ui_pass.canvas_allocated() && ui_pass.canvas_texture_bytes() == 0);
+
+    gpu.try_submit(enc).expect(
+        "UiLayer2dPass must not destroy in-flight canvas textures before FrameEncoder submits",
+    );
+
+    let px_a = gpu.readback_rgba8(dst_a).unwrap();
+    let sample_a = &px_a[(12 * 16 + 12) * 4..(12 * 16 + 12) * 4 + 4];
+    assert!(
+        (i32::from(sample_a[0]) - 200).abs() <= 2 && sample_a[1] == 0 && sample_a[2] == 0,
+        "Pass 1 (16x16 Rgba8Unorm) UBO was clobbered by Pass 2 (64x64 Srgb): pixel(12,12)={sample_a:?}"
+    );
+
+    let px_b = gpu.readback_rgba8(dst_b).unwrap();
+    let sample_b = &px_b[(48 * 64 + 48) * 4..(48 * 64 + 48) * 4 + 4];
+    assert!(
+        sample_b[0] == 0 && sample_b[1] == 0 && sample_b[2] >= 253,
+        "Pass 2 (64x64 Rgba8UnormSrgb) expected blue at (48,48), got {sample_b:?}"
+    );
+
+    for _ in 0..3 {
+        ui_pass.begin_frame(&mut gpu);
+    }
+
+    gpu.destroy_texture(dst_a).unwrap();
+    gpu.destroy_texture(dst_b).unwrap();
+    ui_pass.destroy(&mut gpu).unwrap();
+    assert_eq!(
+        gpu.resource_stats(),
+        baseline,
+        "UiLayer2dPass::destroy must leave 0 leaked buffers/textures/bind_groups"
+    );
+}
