@@ -80,16 +80,6 @@ fn end_of_line(line: u32, col: u32, at: &str) -> Told {
     )
 }
 
-fn unexpected(line: u32, col: u32, at: &str) -> Told {
-    syntax(
-        "Unexpected declaration inside `object`",
-        "Expected `state`, `param`, `signal`, `on`, `proc`, `verb`, or `end`.",
-        line,
-        col,
-        at,
-    )
-}
-
 /// An annotation with no member after it, told where the member was expected (item 182; it was
 /// told as an unexpected declaration, and at an `end` with a false "Unclosed `object A`").
 fn dangling(line: u32, col: u32, at: &str) -> Told {
@@ -255,7 +245,7 @@ fn an_annotation_with_no_open_parenthesis_beside_other_errors() {
 }
 
 /// A missing or invalid string, a missing annotation name, and an annotation whose `(` was
-/// written, are told as `558fb4f` told them.
+/// written, are told as `558fb4f` told them (a missing name once, as item 183 tells it).
 #[test]
 fn a_missing_string_and_a_written_parenthesis_are_as_before() {
     let no_string = |col, at: &str| {
@@ -283,16 +273,13 @@ fn a_missing_string_and_a_written_parenthesis_are_as_before() {
         ),
         (
             annotated("  @ \"x\""),
-            vec![
-                syntax(
-                    "Expected annotation name",
-                    "Provide a valid annotation name identifier here.",
-                    2,
-                    5,
-                    "\"x\"",
-                ),
-                unexpected(2, 5, "\"x\""),
-            ],
+            vec![syntax(
+                "Expected annotation name",
+                "Provide a valid annotation name identifier here.",
+                2,
+                5,
+                "\"x\"",
+            )],
         ),
         (
             annotated("  @id(\"x\""),

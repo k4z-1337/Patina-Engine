@@ -204,9 +204,9 @@ fn the_end_it_met_closes_the_object_with_its_members() {
 }
 
 /// An annotation followed by something other than a member, the object's `end` or the file's end,
-/// and a member's `override` alone, are told as `660d007` told them. An `end` on the annotation's
-/// own line is too, but for the title where the member was expected (filed: the annotation's line
-/// end takes that `end`).
+/// and a member's `override` alone, are told as `660d007` told them (a bare `@` once, as item 183
+/// tells it). An `end` on the annotation's own line is too, but for the title where the member
+/// was expected (filed: the annotation's line end takes that `end`).
 #[test]
 fn other_forms_are_told_as_before() {
     let unexpected = "Unexpected declaration inside `object`";
@@ -237,12 +237,10 @@ fn other_forms_are_told_as_before() {
             format!("object A\n{STATE}  @id(\"x\")\n  override end\nend\n"),
             vec![one(unexpected, "end", 4, 12)],
         ),
+        // A bare `@`: its missing name, told once (item 183).
         (
             format!("object A\n{STATE}  @\nend\n"),
-            vec![
-                one("Expected annotation name", "\n", 3, 4),
-                one(unexpected, "\n", 3, 4),
-            ],
+            vec![one("Expected annotation name", "\n", 3, 4)],
         ),
         // The annotation's line end takes the `end` written on its line: the file's end is then
         // where the member was expected, and the object is told unclosed (filed).

@@ -6567,6 +6567,118 @@ fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
     }
 }
 
+/// Guide with a bare `@`, an annotation with no name, above its `end` or a member: Studio's
+/// validation, MCP's `scene_validate` and Studio's script editor all tell it once, PS0001
+/// "Expected annotation name" where the name was expected. It was told twice there, the second as
+/// an unexpected declaration naming `end` as expected (item 183). Where the file ends after it, the
+/// object is still told unclosed. With a comment in its place the guide reports as before, and the
+/// guide keeps its bytes.
+#[test]
+fn a_bare_at_is_told_once_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    const NO_NAME: &str = "PS0001 Expected annotation name";
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+    let (close, state) = ("  end\nend\n", "  state greeted: Bool = false\n");
+    assert!(own.ends_with(close) && own.contains(state));
+    let before_end = own.replacen(close, "  end\n  @\nend\n", 1);
+    let above_member = own.replacen(state, &format!("  @\n{state}"), 1);
+    let at_file_end = own.replacen(close, "  end\n  @\n", 1);
+    let commented = own.replacen(state, &format!("  # @\n{state}"), 1);
+    // The line and column of byte `at`, counted from the text itself.
+    let place = |text: &str, at: usize| -> (u32, u32) {
+        let before = &text[..at];
+        let start = before.rfind('\n').map_or(0, |i| i + 1);
+        (
+            u32::try_from(before.matches('\n').count() + 1).unwrap(),
+            u32::try_from(before[start..].chars().count() + 1).unwrap(),
+        )
+    };
+    // Where the name was expected: the line break after the `@`.
+    let after_at = |text: &str| text.find("  @\n").unwrap() + 3;
+    let (b_line, b_col) = place(&before_end, after_at(&before_end));
+    let (m_line, m_col) = place(&above_member, after_at(&above_member));
+    let (f_line, f_col) = place(&at_file_end, after_at(&at_file_end));
+    let (e_line, e_col) = place(&at_file_end, at_file_end.len());
+    assert_eq!((b_col, m_col, f_col, e_col), (4, 4, 4, 1));
+    for (text, editor_told) in [
+        (
+            before_end.clone(),
+            vec![(NO_NAME.to_owned(), b_line, b_col, "\n")],
+        ),
+        (
+            above_member.clone(),
+            vec![(NO_NAME.to_owned(), m_line, m_col, "\n")],
+        ),
+        (
+            at_file_end.clone(),
+            vec![
+                (NO_NAME.to_owned(), f_line, f_col, "\n"),
+                (
+                    "PS0001 Unclosed `object Guide`".to_owned(),
+                    e_line,
+                    e_col,
+                    "",
+                ),
+            ],
+        ),
+        (commented.clone(), vec![]),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32, &str)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    format!("{} {}", d.code, d.title),
+                    d.span.line,
+                    d.span.col,
+                    &text[usize::try_from(d.span.start).unwrap()
+                        ..usize::try_from(d.span.end).unwrap()],
+                )
+            })
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the guide keeps its bytes"
+        );
+        assert_eq!(editor, editor_told, "{text:?}");
+        if editor_told.is_empty() {
+            assert_eq!(in_studio, as_own, "{text:?}");
+            continue;
+        }
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        let (_, line, column, _) = &editor_told[0];
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": "Expected annotation name", "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+    }
+}
+
 /// Guide with an annotation and no member after it, on the line above the object's `end`: Studio's
 /// validation, MCP's `scene_validate` and Studio's script editor all tell it once, PS0001
 /// "Expected declaration after annotation" at that `end`, with no "Unclosed `object Guide`". It

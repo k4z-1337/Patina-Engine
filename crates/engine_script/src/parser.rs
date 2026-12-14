@@ -636,12 +636,17 @@ impl Parser {
         })
     }
 
-    fn parse_optional_id_annotation(&mut self) -> Option<String> {
+    /// Reads an annotation, if one is written: its stable ID, if it has one. `Err` where its name
+    /// is missing (a bare `@`), told as that alone: the annotation's line is then left to the
+    /// object's recovery, with no member expected after it.
+    fn parse_optional_id_annotation(&mut self) -> Result<Option<String>, ()> {
         if !matches!(self.peek().kind, TokKind::At) {
-            return None;
+            return Ok(None);
         }
         self.bump();
-        let (attr, sp) = self.expect_ident("annotation name")?;
+        let Some((attr, sp)) = self.expect_ident("annotation name") else {
+            return Err(());
+        };
         if attr != "id" {
             self.error(
                 sp,
@@ -704,13 +709,14 @@ impl Parser {
             self.error(sp, "Expected `)`", "Close annotation with `)`.");
         }
         self.expect_line_end();
-        stable
+        Ok(stable)
     }
 
     fn parse_member(&mut self) -> Option<MemberDecl> {
         self.skip_newlines();
         let annotated = matches!(self.peek().kind, TokKind::At);
-        let stable_id_attr = self.parse_optional_id_annotation();
+        // An annotation with no name is told once, as that; no member is read on its line.
+        let stable_id_attr = self.parse_optional_id_annotation().ok()?;
         let start_sp = self.peek().span;
         let is_override = self.eat_kw("override").is_some();
 
