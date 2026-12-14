@@ -477,3 +477,170 @@ fn a_newer_sprite_file_blocks_the_upgrade_in_mcp_and_studio() {
     assert_eq!(offer.plan.status, engine_upgrade::PlanStatus::Blocked);
     assert_eq!(offer.plan.plan_id, plan.as_str().unwrap());
 }
+
+/// The constructed map whose guide script path uses `\` (`testdata/upgrade/constructed/
+/// backslash-asset-path`), laid over Preview 1's Meadowbrook.
+fn preview_with_backslash_path() -> tempfile::TempDir {
+    let project = preview_meadowbrook();
+    fs::copy(
+        fixture("../constructed/backslash-asset-path/scenes/meadowbrook.scene.json"),
+        project.path().join("scenes/meadowbrook.scene.json"),
+    )
+    .unwrap();
+    project
+}
+
+/// A map whose own asset path uses `\`: the upgrade leaves it at version 1 and points at the
+/// fix; MCP discovers the fix on the problem, dry-runs it, applies it as one audited undo step,
+/// refuses it read-only and when nothing is left, and undoes it; Studio's command does the same
+/// and saves the same map.
+#[test]
+fn a_backslash_asset_path_is_fixed_by_one_shared_command_in_mcp_and_studio() {
+    let project = preview_with_backslash_path();
+    let root = project.path();
+    let map = root.join("scenes/meadowbrook.scene.json");
+    let original = fs::read(&map).unwrap();
+    let mut c = on_folder(root, true, false, None);
+
+    // The upgrade adds the manifest, keeps the map as it is and says how to fix it.
+    let dry = upgrade(&mut c, json!({"operation": "dry_run"}), true);
+    let file = dry["plan"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "scenes/meadowbrook.scene.json")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (file["status"].as_str(), file["found"].as_u64()),
+        (Some("current"), Some(1))
+    );
+    let warning = file["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.starts_with("1 asset path(s) use `\\` between folders")
+            && warning.contains("\"Use / in asset paths\"")
+            && warning.contains("asset_paths.use_slash"),
+        "{warning}"
+    );
+    assert!(dry["report_text"].as_str().unwrap().contains(warning));
+    let plan = dry["plan"]["plan_id"].clone();
+    upgrade(&mut c, json!({"operation": "apply", "plan_id": plan}), true);
+    tools_changed(&mut c);
+    assert_eq!(
+        fs::read(&map).unwrap(),
+        original,
+        "the upgrade leaves the map alone"
+    );
+    let after = upgrade(&mut c, json!({"operation": "status"}), true);
+    assert_eq!(after["status"], "current");
+
+    // Discover: the problem names the path and carries the call that fixes it.
+    let coded = |c: &mut Client| -> Vec<Value> {
+        c.call("scene_validate", json!({}), true)["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["code"] == "scene.asset_path_backslash")
+            .cloned()
+            .collect()
+    };
+    let problems = coded(&mut c);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0]["asset_ref"], "behaviors\\guide.pscript");
+    assert_eq!(
+        problems[0]["fix"],
+        json!({"tool": "transaction_apply", "label": "Use / in asset paths",
+            "edits": [{"op": "asset_paths.use_slash"}]})
+    );
+    let entity = problems[0]["entity"].clone();
+    let hits = c.call("docs_search", json!({"query": "use_slash"}), true)["matches"].clone();
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["tool"] == "transaction_apply"),
+        "{hits}"
+    );
+    let fix = |revision: &str, dry_run: bool| {
+        json!({"expected_revision": revision, "label": "Use / in asset paths",
+            "dry_run": dry_run, "edits": [{"op": "asset_paths.use_slash"}]})
+    };
+
+    // Read-only: a dry run is allowed, applying is not.
+    let mut reader = on_folder(root, false, false, None);
+    let preview = reader.call("transaction_apply", fix("0", true), true);
+    assert_eq!(
+        preview["changes"][0]["before"],
+        json!({"fixes": [{"entity": entity, "component": "patina.behavior", "field": "asset",
+            "from": "behaviors\\guide.pscript", "to": "behaviors/guide.pscript"}], "left": []})
+    );
+    let denied = reader.call("transaction_apply", fix("0", false), false);
+    assert_eq!(denied["code"], "permission_denied");
+    drop(reader);
+
+    // Dry run, then write: one audited undo step that clears the problem.
+    assert_eq!(c.call("transaction_apply", fix("0", true), true), preview);
+    let applied = c.call("transaction_apply", fix("0", false), true);
+    assert_eq!(
+        (applied["applied"].as_u64(), applied["revision"].as_str()),
+        (Some(1), Some("1"))
+    );
+    assert!(coded(&mut c).is_empty());
+    let refused = c.call("transaction_apply", fix("1", false), false);
+    assert_eq!(refused["code"], "nothing_to_change");
+    let history = c.call("history_list", json!({}), true);
+    assert_eq!(history["undo_count"], 1);
+    let audit = history["actions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (audit["tool"].as_str(), audit["label"].as_str()),
+        (Some("transaction_apply"), Some("Use / in asset paths"))
+    );
+    assert!(audit["actor"].as_str().unwrap().starts_with("stdio"));
+
+    // Undo restores the path and the problem; redo fixes it again; saving writes `/`.
+    c.call("undo", json!({"expected_revision": "1"}), true);
+    assert_eq!(coded(&mut c).len(), 1);
+    c.call("redo", json!({"expected_revision": "2"}), true);
+    assert!(coded(&mut c).is_empty());
+    c.call("scene_save", json!({"expected_revision": "3"}), true);
+    drop(c);
+    let saved_by_mcp = fs::read_to_string(&map).unwrap();
+    assert!(saved_by_mcp.contains("\"asset\": \"behaviors/guide.pscript\""));
+    assert!(!saved_by_mcp.contains("guide.pscript\\"));
+    assert!(
+        saved_by_mcp.contains("\"schema_version\": 1"),
+        "the map keeps its version"
+    );
+
+    // Studio: the same problem, the same command, one undo step, the same saved map.
+    fs::write(&map, &original).unwrap();
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let studio_coded = |s: &engine_editor::StudioState| {
+        s.problems
+            .iter()
+            .filter(|p| p.code == Some(engine_scene::preview::ASSET_PATH_BACKSLASH))
+            .count()
+    };
+    assert_eq!(studio_coded(&studio), 1);
+    assert!(studio.can_use_slash_in_asset_paths());
+    assert_eq!(studio.use_slash_in_asset_paths(), Ok(1));
+    assert_eq!(studio_coded(&studio), 0);
+    assert_eq!(studio.undo.history_labels(), ["Use / in asset paths"]);
+    assert!(
+        studio
+            .use_slash_in_asset_paths()
+            .unwrap_err()
+            .contains("nothing to change")
+    );
+    studio.undo().unwrap();
+    assert_eq!(studio_coded(&studio), 1);
+    studio.redo().unwrap();
+    studio.save_scene().unwrap();
+    assert_eq!(fs::read_to_string(&map).unwrap(), saved_by_mcp);
+}

@@ -78,6 +78,11 @@ pub enum SceneEdit {
         field: String,
         value: Value,
     },
+    /// Rewrites every asset path an entity holds with `\` between folders to its `/` form,
+    /// where that form is valid ([`crate::asset_paths`]). Its dry-run `before` is the plan:
+    /// the paths it rewrites and the ones it leaves, with why.
+    #[serde(rename = "asset_paths.use_slash")]
+    UseSlashInAssetPaths {},
 }
 
 pub(crate) mod entity_string {
@@ -237,9 +242,17 @@ impl SceneEdit {
                 value.clone(),
                 gesture,
             )),
+            Self::UseSlashInAssetPaths {} => {
+                Box::new(crate::asset_paths::UseSlashInAssetPathsCommand::default())
+            }
         }
     }
-    fn before(&self, doc: &SceneDocument) -> Option<Value> {
+    fn before(
+        &self,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Option<Value> {
         match self {
             #[cfg(feature = "sprite-source")]
             Self::PlaceSprite { .. } | Self::PlaceTilemap { .. } => None,
@@ -269,6 +282,9 @@ impl SceneEdit {
                 .and_then(|e| e.components.get(component))
                 .and_then(|v| v.get(field))
                 .cloned(),
+            Self::UseSlashInAssetPaths {} => {
+                Some(json!(crate::asset_paths::plan(doc, registry, prefabs)))
+            }
         }
     }
     /// Single interactive edit. The existing brush/drag gesture identifier preserves coalescing.
@@ -307,7 +323,8 @@ pub enum TransactionError {
 #[derive(Serialize)]
 pub struct PlannedChange<'a> {
     pub edit: &'a SceneEdit,
-    /// Absent for a new override. An explicit JSON null is preserved.
+    /// Absent for a new override. An explicit JSON null is preserved. For
+    /// `asset_paths.use_slash`, the plan: `fixes` and `left`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<Value>,
     /// Decimal string ID allocated by an entity-creating edit (`entity.spawn`, `sprite.place`, `tilemap.place`).
@@ -391,7 +408,7 @@ impl SceneTransaction<'_> {
         let mut commands = Vec::with_capacity(self.edits.len());
         let mut changes = Vec::with_capacity(self.edits.len());
         for (index, edit) in self.edits.iter().enumerate() {
-            let before = edit.before(&staged);
+            let before = edit.before(&staged, registry, prefabs);
             if let SceneEdit::Paint { tile, .. } = edit
                 && before.as_ref().and_then(Value::as_i64) == Some(i64::from(*tile))
             {

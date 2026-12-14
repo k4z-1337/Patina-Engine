@@ -1,8 +1,13 @@
 use engine_scene::{ComponentDescriptor, FieldKind, command_bus::MAX_BATCH_EDITS};
 use serde_json::{Value, json};
 
+/// An object schema. An empty `required` is left out, as JSON Schema reads it the same.
 fn object(properties: Value, required: &[&str]) -> Value {
-    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+    let mut schema = json!({"type":"object","properties":properties,"additionalProperties":false});
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    schema
 }
 fn integer() -> Value {
     json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX})
@@ -120,7 +125,8 @@ pub fn tools() -> Vec<Tool> {
         json!({"op":{"const":"tilemap.place"},"position":position,"tilemap":object(json!({"source":string(),"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"}}),&["source","frame","include_hidden"])}),
         &["op", "position", "tilemap"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap]}});
+    let use_slash = object(json!({"op":{"const":"asset_paths.use_slash"}}), &["op"]);
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash]}});
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
@@ -254,7 +260,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "transaction_apply",
-            description: "Preview or commit a labeled, atomic group of Studio edits. An idempotency key retries the original commit within this session.",
+            description: "Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. asset_paths.use_slash fixes \\ in asset paths.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),

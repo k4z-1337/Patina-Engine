@@ -269,6 +269,12 @@ pub const SCRIPT_PARAM_UNKNOWN: &str = "scene.script_param_unknown";
 /// a `params` that is not an object, with no `parameter`. `asset_ref` is the script.
 pub const SCRIPT_PARAM_INVALID: &str = "scene.script_param_invalid";
 
+/// Problem code: an entity's own asset path uses `\` between folders and its `/` form is a
+/// valid project path, so "Use / in asset paths" ([`crate::asset_paths`]) fixes it. Play and
+/// export refuse the scene until then. `asset_ref` is the path as written. A `\` path the fix
+/// cannot change (still refused with `/`, or inherited from a prefab) has no code.
+pub const ASSET_PATH_BACKSLASH: &str = "scene.asset_path_backslash";
+
 /// One problem for each entity whose behavior script, resolved through its prefab as Play
 /// resolves it, `check` reports missing ([`SCRIPT_MISSING`]) or failing to compile
 /// ([`SCRIPT_UNCOMPILABLE`]). `check` is asked once, for every script the scene uses; the host
@@ -402,7 +408,38 @@ impl SceneValidator for BuiltInSceneValidator {
         out: &mut Vec<ValidationProblem>,
     ) {
         let mut scratch = World::new();
+        // Every own asset path "Use / in asset paths" fixes, from the planner the command uses,
+        // so each one carries the code whatever else is wrong with its entity or component.
+        let mut slash_fixes: std::collections::BTreeMap<SceneEntityId, Vec<_>> =
+            std::collections::BTreeMap::new();
+        for fix in crate::asset_paths::plan(doc, registry, prefabs).fixes {
+            slash_fixes.entry(fix.entity).or_default().push(fix);
+        }
         for (&id, rec) in &doc.entities {
+            let own_fixes = slash_fixes.remove(&id).unwrap_or_default();
+            for fix in &own_fixes {
+                let reason = crate::project_path::validate_rel(&fix.from)
+                    .err()
+                    .unwrap_or_default();
+                out.push(ValidationProblem {
+                    code: Some(ASSET_PATH_BACKSLASH),
+                    diagnostic: None,
+                    asset_kind: None,
+                    parameter: None,
+                    material: None,
+                    size: None,
+                    finding: None,
+                    severity: ProblemSeverity::Error,
+                    message: crate::SceneSdkError::ValidationFailed {
+                        component: fix.component.clone(),
+                        field: fix.field.clone(),
+                        reason,
+                    }
+                    .to_string(),
+                    entity: Some(id),
+                    asset_ref: Some(fix.from.clone()),
+                });
+            }
             if let Some(pid) = &rec.prefab
                 && prefabs.get(pid).is_none()
             {
@@ -437,6 +474,13 @@ impl SceneValidator for BuiltInSceneValidator {
                                     let params = matches!(&err,
                                         crate::SceneSdkError::ValidationFailed { component, field, .. }
                                             if component == "patina.behavior" && field == "params");
+                                    // Already reported, with its code, from the planner.
+                                    let slash_fix = matches!(&err,
+                                        crate::SceneSdkError::ValidationFailed { component, field, .. }
+                                            if own_fixes.iter().any(|f| &f.component == component && &f.field == field));
+                                    if slash_fix {
+                                        continue;
+                                    }
                                     out.push(ValidationProblem {
                                         code: params.then_some(SCRIPT_PARAM_INVALID),
                                         diagnostic: None,

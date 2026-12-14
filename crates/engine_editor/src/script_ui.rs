@@ -1393,6 +1393,9 @@ fn draw_script_problems_tab(ui: &mut Ui, studio: &mut StudioState) {
                     studio.scripts.surface = WorkspaceSurface::Map;
                     studio.focus_problem(pidx);
                 }
+                if crate::ui::use_slash_button(ui, prob) {
+                    crate::ui::apply_use_slash(studio);
+                }
             });
         ui.add_space(3.0);
     }

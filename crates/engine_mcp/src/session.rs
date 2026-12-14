@@ -949,6 +949,12 @@ impl Session {
             &mut self.doc, &mut self.history, &self.registry, &self.prefabs, a.dry_run,
         ).map_err(|e| match e {
             TransactionError::Conflict {expected, actual} => conflict(expected, actual),
+            TransactionError::InvalidEdit {index, source: source @ SceneSdkError::NothingToChange(_)} => {
+                let mut error = failure("nothing_to_change", &source, &format!("edits[{index}]"),
+                    "Run scene_validate to see what remains, and drop this edit.");
+                error["index"] = json!(index);
+                error
+            }
             TransactionError::InvalidEdit {index, source} => {
                 let mut error = failure("invalid_edit", &source, &format!("edits[{index}]"),
                     "Inspect the layer, entity and its reflected field schema, then preview again.");

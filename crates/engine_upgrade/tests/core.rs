@@ -59,6 +59,13 @@ impl Format for Notes {
             },
         ]
     }
+    fn advise(&self, doc: &Value) -> Vec<String> {
+        if doc.get("body").is_some_and(|b| b == "ADVISE") {
+            vec!["This note asks for advice.".into()]
+        } else {
+            Vec::new()
+        }
+    }
     fn finish(&self, doc: Value) -> Result<String, String> {
         if doc.get("body").is_some_and(|b| b == "INVALID") {
             return Err("body is invalid".into());
@@ -761,4 +768,39 @@ fn the_scan_reads_art_folders_and_notes_what_it_cannot_read() {
         assert_eq!(inspection.skipped_count, 1);
         assert!(inspection.skipped[0].reason.contains("not UTF-8"));
     }
+}
+
+#[test]
+fn advice_is_reported_without_changing_a_file_status_or_version() {
+    let current = r#"{"version": 3, "body": "ADVISE", "tags": []}"#;
+    let plan = plan_of(&[("game.json", r#"{"v": 1}"#), ("a.note.json", current)]);
+    assert_eq!(
+        plan.status,
+        PlanStatus::Current,
+        "advice never makes anything to apply"
+    );
+    let note = plan.files.iter().find(|f| f.path == "a.note.json").unwrap();
+    assert_eq!(note.status, FileStatus::Current);
+    assert_eq!(note.warnings, ["This note asks for advice."]);
+    let text = plan.to_text();
+    assert!(
+        text.contains(
+            "a.note.json (Note): version 3 [current]\n  Warning: This note asks for advice."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Already current: game.json\n"), "{text}");
+
+    // Advice on what an upgrade produces joins the step's report.
+    let older = plan_of(&[
+        ("game.json", r#"{"v": 1}"#),
+        ("b.note.json", r#"{"text": "ADVISE"}"#),
+    ]);
+    let note = older
+        .files
+        .iter()
+        .find(|f| f.path == "b.note.json")
+        .unwrap();
+    assert_eq!(note.status, FileStatus::Upgrade);
+    assert_eq!(note.warnings, ["This note asks for advice."]);
 }

@@ -6,6 +6,7 @@
 //! nothing in this module or in `engine_upgrade` changes for it.
 
 use crate::document::{PrefabDocument, SCENE_SCHEMA_VERSION, SceneDocument};
+use crate::{ComponentRegistry, PrefabRegistry};
 use engine_upgrade::{
     Format, FormatInfo, Registry, RegistryError, Step, StepContext, StepNotes, pretty_json,
     version_field,
@@ -20,18 +21,35 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 /// The map Preview 1's Meadowbrook starter opens, which Studio still opens first.
 const PREVIEW_DEFAULT_SCENE: &str = "scenes/meadowbrook.scene.json";
 
-/// Every format `engine_scene` owns, added to `registry`.
+/// Every format `engine_scene` owns, added to `registry`; maps are judged against the engine's
+/// own components.
 pub fn register(registry: &mut Registry) -> Result<(), RegistryError> {
+    register_with(registry, ComponentRegistry::with_engine_defaults)
+}
+
+/// [`register`], judging maps against the components `components` builds (a host adds its own,
+/// such as scripted behaviors), so the report can point at map data this build refuses.
+pub fn register_with(
+    registry: &mut Registry,
+    components: fn() -> ComponentRegistry,
+) -> Result<(), RegistryError> {
     registry.register(Box::new(ManifestFormat))?;
-    registry.register(Box::new(SceneFormat))?;
+    registry.register(Box::new(SceneFormat { components }))?;
     registry.register(Box::new(PrefabFormat))
 }
 
 /// The formats `engine_scene` owns: manifest, maps and prefabs. Studio and the MCP server use
 /// `engine_sprite::upgrade::project_registry()`, which adds the sprite formats to these.
 pub fn project_registry() -> Result<Registry, RegistryError> {
+    project_registry_with(ComponentRegistry::with_engine_defaults)
+}
+
+/// [`project_registry`], judging maps against the components `components` builds.
+pub fn project_registry_with(
+    components: fn() -> ComponentRegistry,
+) -> Result<Registry, RegistryError> {
     let mut registry = Registry::new();
-    register(&mut registry)?;
+    register_with(&mut registry, components)?;
     Ok(registry)
 }
 
@@ -169,8 +187,10 @@ fn manifest_v0_to_v1(doc: &mut Value, ctx: &StepContext<'_>) -> Result<StepNotes
     Ok(notes)
 }
 
-/// `*.scene.json` maps.
-pub struct SceneFormat;
+/// `*.scene.json` maps, judged against the components `components` builds.
+pub struct SceneFormat {
+    components: fn() -> ComponentRegistry,
+}
 
 impl Format for SceneFormat {
     fn info(&self) -> FormatInfo {
@@ -202,6 +222,37 @@ impl Format for SceneFormat {
             summary: "Version 0 maps have version 1's layout; only the version changes.",
             apply: scene_v0_to_v1,
         }]
+    }
+    /// Asset paths with `\\` between folders: this build refuses the map until they change, and
+    /// "Use / in asset paths" changes them without a new map version.
+    fn advise(&self, doc: &Value) -> Vec<String> {
+        let Some(map) = serde_json::to_string(doc)
+            .ok()
+            .and_then(|t| SceneDocument::from_json(&t).ok())
+        else {
+            return Vec::new();
+        };
+        let plan = crate::asset_paths::plan(&map, &(self.components)(), &PrefabRegistry::new());
+        let mut out = Vec::new();
+        if !plan.fixes.is_empty() {
+            out.push(format!(
+                "{} asset path(s) use `\\` between folders, so this build refuses the map in Play \
+                 and export. Open the map and choose \"{label}\" on the problem in Studio's \
+                 Problems list, or apply {{\"op\": \"asset_paths.use_slash\"}} with MCP's \
+                 transaction_apply. The map keeps its version.",
+                plan.fixes.len(),
+                label = crate::asset_paths::LABEL,
+            ));
+        }
+        if !plan.left.is_empty() {
+            out.push(format!(
+                "{} asset path(s) use `\\` and are still refused with `/`, so the fix leaves \
+                 them: {}. Change them by hand.",
+                plan.left.len(),
+                crate::asset_paths::describe_left(&plan.left)
+            ));
+        }
+        out
     }
     /// The text a map save writes, after the map reader accepts it.
     fn finish(&self, doc: Value) -> Result<String, String> {

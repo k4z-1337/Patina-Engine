@@ -58,6 +58,9 @@ pub enum SceneSdkError {
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(String),
+    /// A command that would change nothing refused, saying why; nothing was changed.
+    #[error("{0}")]
+    NothingToChange(String),
     /// A map's tile layer holds a chunk that is not [`crate::TILE_CHUNK_SIDE`] squared cells
     /// ([`crate::document::check_tile_chunks`], [`crate::TileLayerDoc::check_chunk_at`]); the
     /// layer is named. Nothing was opened, recovered or written.

@@ -3397,6 +3397,7 @@ fn draw_problems_panel(ui: &mut Ui, studio: &mut StudioState) {
     }
 
     let mut clicked_idx: Option<usize> = None;
+    let mut use_slash = false;
     for (idx, prob) in studio.problems.iter().enumerate() {
         let (tag, col) = match prob.severity {
             ProblemSeverity::Error => ("[ERROR]", ALERT_CORAL),
@@ -3411,11 +3412,32 @@ fn draw_problems_panel(ui: &mut Ui, studio: &mut StudioState) {
             {
                 clicked_idx = Some(idx);
             }
+            use_slash |= use_slash_button(ui, prob);
         });
     }
     if let Some(i) = clicked_idx {
         studio.focus_problem(i);
     }
+    if use_slash {
+        apply_use_slash(studio);
+    }
+}
+
+/// The "Use / in asset paths" fix on a problem it applies to; `true` when clicked.
+pub(crate) fn use_slash_button(ui: &mut Ui, prob: &engine_scene::ValidationProblem) -> bool {
+    prob.code == Some(engine_scene::preview::ASSET_PATH_BACKSLASH)
+        && ui
+            .small_button(engine_scene::asset_paths::LABEL)
+            .on_hover_text(
+                "Rewrite every asset path in this map that uses \\ between folders to use /. \
+                 One undo step; paths it cannot change stay listed.",
+            )
+            .clicked()
+}
+
+/// Runs "Use / in asset paths", reporting a refusal in the error banner.
+pub(crate) fn apply_use_slash(studio: &mut StudioState) {
+    studio.last_error_banner = studio.use_slash_in_asset_paths().err();
 }
 
 fn draw_undo_history_panel(ui: &mut Ui, studio: &mut StudioState) {

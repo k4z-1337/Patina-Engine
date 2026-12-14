@@ -3141,6 +3141,53 @@ impl StudioState {
         }
     }
 
+    /// Whether "Use / in asset paths" would rewrite anything in the open map.
+    #[must_use]
+    pub fn can_use_slash_in_asset_paths(&self) -> bool {
+        !engine_scene::asset_paths::plan(&self.doc, &self.registry, &self.prefabs)
+            .fixes
+            .is_empty()
+    }
+
+    /// "Use / in asset paths": the shared `asset_paths.use_slash` command on the open map as one
+    /// undoable entry, as MCP's `transaction_apply` runs it. Returns how many paths it rewrote;
+    /// paths it cannot change stay in the Problems list.
+    pub fn use_slash_in_asset_paths(&mut self) -> Result<usize, String> {
+        self.guard_not_playing(engine_scene::asset_paths::LABEL)
+            .map_err(|e| e.to_string())?;
+        let edits = [SceneEdit::UseSlashInAssetPaths {}];
+        let transaction = engine_scene::command_bus::SceneTransaction {
+            expected_revision: self.undo.revision(),
+            label: engine_scene::asset_paths::LABEL,
+            edits: &edits,
+        };
+        let changes = transaction
+            .run(
+                &mut self.doc,
+                &mut self.undo,
+                &self.registry,
+                &self.prefabs,
+                false,
+            )
+            .map_err(|e| match e {
+                engine_scene::command_bus::TransactionError::InvalidEdit { source, .. } => {
+                    source.to_string()
+                }
+                other => other.to_string(),
+            })?;
+        let fixed = changes
+            .first()
+            .and_then(|c| c.before.as_ref())
+            .and_then(|plan| plan["fixes"].as_array())
+            .map_or(0, Vec::len);
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            format!("Use / in asset paths: rewrote {fixed} path(s)."),
+        );
+        Ok(fixed)
+    }
+
     /// Edits optional document metadata through the same command bus as MCP.
     pub fn set_scene_property(
         &mut self,

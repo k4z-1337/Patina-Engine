@@ -107,6 +107,12 @@ pub trait Format: Send + Sync {
     /// The adjacent steps. Together they must cover every version from the oldest one this
     /// build can upgrade to `current - 1`, once each.
     fn steps(&self) -> Vec<Step>;
+    /// Advice about a document at the current version (as found, or once upgraded) that no
+    /// step changes but the user should act on, such as data this build refuses that a shared
+    /// command fixes. Reported as warnings; it never changes the file, its version or its status.
+    fn advise(&self, _doc: &Value) -> Vec<String> {
+        Vec::new()
+    }
     /// Checks a document at the current version with this build's own reader and returns the
     /// text to write.
     fn finish(&self, doc: Value) -> Result<String, String> {
@@ -457,6 +463,7 @@ fn upgrade_one(
         return (report, None);
     }
     if found == info.current {
+        report.warnings = r.format.advise(&doc);
         return (report, None);
     }
     if found < r.oldest {
@@ -500,6 +507,7 @@ fn upgrade_one(
             }
         }
     }
+    report.warnings.extend(r.format.advise(&doc));
     let text = match r.format.finish(doc) {
         Ok(t) => t,
         Err(e) => {
@@ -721,6 +729,15 @@ impl UpgradePlan {
         out.push_str(&format!("Project upgrade report\n\n{headline}\n"));
         for f in &self.files {
             if f.status == FileStatus::Current {
+                if !f.warnings.is_empty() {
+                    out.push_str(&format!(
+                        "\n{} ({}): version {} [current]\n",
+                        f.path, f.format_name, f.current
+                    ));
+                    for w in &f.warnings {
+                        out.push_str(&format!("  Warning: {w}\n"));
+                    }
+                }
                 continue;
             }
             let found = f
@@ -752,7 +769,7 @@ impl UpgradePlan {
         let current: Vec<&str> = self
             .files
             .iter()
-            .filter(|f| f.status == FileStatus::Current)
+            .filter(|f| f.status == FileStatus::Current && f.warnings.is_empty())
             .map(|f| f.path.as_str())
             .collect();
         if !current.is_empty() {

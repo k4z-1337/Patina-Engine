@@ -55,6 +55,11 @@ fn as_json(p: &ValidationProblem) -> Value {
     if let Some(code) = p.code {
         out["code"] = json!(code);
     }
+    // Studio offers the same fix on this problem, as its Problems-list button.
+    if p.code == Some(engine_scene::preview::ASSET_PATH_BACKSLASH) {
+        out["fix"] = json!({"tool": "transaction_apply", "label": engine_scene::asset_paths::LABEL,
+            "edits": [{"op": "asset_paths.use_slash"}]});
+    }
     if let Some(d) = &p.diagnostic {
         out["diagnostic"] =
             json!({"code": d.code, "title": d.title, "line": d.line, "column": d.column});

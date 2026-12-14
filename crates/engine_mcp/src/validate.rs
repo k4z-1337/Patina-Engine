@@ -31,7 +31,8 @@ pub(crate) fn scene_problems(
 
 /// One problem as JSON: entity IDs are decimal strings, as in every other tool.
 /// A problem with a stable code (`engine_scene::preview::SCRIPT_MISSING`) carries it as `code`,
-/// and one with a compiler diagnostic (`SCRIPT_UNCOMPILABLE`) carries it as `diagnostic`.
+/// and one with a compiler diagnostic (`SCRIPT_UNCOMPILABLE`) carries it as `diagnostic`. One
+/// a shared command fixes (`ASSET_PATH_BACKSLASH`) carries the call as `fix`.
 pub(crate) fn problem_json(p: &ValidationProblem) -> Value {
     let mut out = json!({
         "severity": p.severity.as_str(),
@@ -41,6 +42,10 @@ pub(crate) fn problem_json(p: &ValidationProblem) -> Value {
     });
     if let Some(code) = p.code {
         out["code"] = json!(code);
+    }
+    if p.code == Some(engine_scene::preview::ASSET_PATH_BACKSLASH) {
+        out["fix"] = json!({"tool": "transaction_apply", "label": engine_scene::asset_paths::LABEL,
+            "edits": [{"op": "asset_paths.use_slash"}]});
     }
     if let Some(d) = &p.diagnostic {
         out["diagnostic"] = json!({"code": d.code, "title": d.title, "line": d.line,
