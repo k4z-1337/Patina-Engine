@@ -427,10 +427,13 @@ mod tests {
     /// The loop tab reads a track's metadata as export reads it: bounded by export's limit and
     /// refused where export refuses it, in export's words, so the tab and export agree. Missing,
     /// good and at-limit metadata load as before; metadata that does not parse or is not UTF-8
-    /// is refused as before.
+    /// is refused as before. The symlinked and unreadable metadata are Unix only: `std` makes a
+    /// file unreadable only through Unix mode bits, and a link elsewhere needs a privilege a test
+    /// cannot count on.
     #[test]
     fn the_loop_tab_reads_metadata_as_export_does() {
         use engine_sprite::project::export::sound_sidecar_refusal;
+        #[cfg(unix)]
         use std::os::unix::fs::{PermissionsExt, symlink};
         let side = "sounds/bell.wav.meta.json";
         let loads: [(&str, Option<Make>, f32); 3] = [
@@ -449,10 +452,15 @@ mod tests {
             assert!((panel.sound.gain - gain).abs() < 1e-6, "{what}");
             assert_eq!(sound_sidecar_refusal(dir.path(), rel), None, "{what}");
         }
+        #[cfg(unix)]
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         let real = dir.path().join("loop.json");
+        #[cfg(unix)]
         fs::write(&real, r#"{"volume_db":-2}"#).unwrap();
-        let refused: [(&str, Make, String, bool); 6] = [
+        #[cfg(unix)]
+        let link = |p: &Path| symlink(&real, p).unwrap();
+        let refused: Vec<(&str, Make, String, bool)> = vec![
             (
                 "malformed",
                 &|p| fs::write(p, "{ x").unwrap(),
@@ -477,12 +485,14 @@ mod tests {
                 format!("missing or invalid sprite file: {side}"),
                 true,
             ),
+            #[cfg(unix)]
             (
                 "a symlink",
-                &|p| symlink(&real, p).unwrap(),
+                &link,
                 format!("sprite project paths may not contain symlinks: {side}"),
                 true,
             ),
+            #[cfg(unix)]
             (
                 "unreadable",
                 &|p| {
@@ -508,9 +518,12 @@ mod tests {
                 export_refuses.then_some(words),
                 "{what}"
             );
-            let p = dir.path().join(side);
-            if p.is_file() && !p.is_symlink() {
-                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            #[cfg(unix)]
+            {
+                let p = dir.path().join(side);
+                if p.is_file() && !p.is_symlink() {
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+                }
             }
         }
     }
@@ -562,10 +575,13 @@ mod tests {
     /// The loop tab reads the track itself as export reads it: bounded by export's 64 MiB limit
     /// and refused where export refuses it, in export's words (`export::over_cap` and
     /// `export::unreadable`, which preflight and validation report). A good track loads as
-    /// before, and a track at the limit is judged by its decoder as before.
+    /// before, and a track at the limit is judged by its decoder as before. The symlinked and
+    /// unreadable tracks are Unix only, for the reason given on
+    /// `the_loop_tab_reads_metadata_as_export_does`.
     #[test]
     fn the_loop_tab_reads_the_track_as_export_does() {
         use engine_sprite::project::export::{AUDIO_ASSET, over_cap, unreadable};
+        #[cfg(unix)]
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = tempfile::tempdir().unwrap();
         let rel = track(dir.path(), None);
@@ -599,7 +615,7 @@ mod tests {
             );
         }
 
-        let refused: [(&str, Make, String); 4] = [
+        let refused: Vec<(&str, Make, String)> = vec![
             (
                 "missing",
                 &|p| fs::remove_file(p).unwrap(),
@@ -613,6 +629,7 @@ mod tests {
                 },
                 format!("missing or invalid sprite file: {rel}"),
             ),
+            #[cfg(unix)]
             (
                 "a symlink",
                 &|p| {
@@ -622,6 +639,7 @@ mod tests {
                 },
                 format!("sprite project paths may not contain symlinks: {rel}"),
             ),
+            #[cfg(unix)]
             (
                 "unreadable",
                 &|p| fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap(),
@@ -643,6 +661,7 @@ mod tests {
                 Some(words),
                 "{what}: export's words"
             );
+            #[cfg(unix)]
             if p.is_file() && !p.is_symlink() {
                 fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
             }

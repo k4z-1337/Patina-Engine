@@ -388,7 +388,8 @@ mod tests {
     }
 
     /// A prefab recovery copy Studio would not read whole, or reaches through a symlink, is not
-    /// offered and is left byte-identical, as is the prefab; a good copy is still offered.
+    /// offered and is left byte-identical, as is the prefab; a good copy is still offered. The
+    /// symlink is Unix only: a link elsewhere needs a privilege a test cannot count on.
     #[test]
     fn a_prefab_recovery_copy_over_the_limit_or_linked_is_not_offered_and_left_alone() {
         let path = "prefabs/villager.prefab.json";
@@ -397,7 +398,12 @@ mod tests {
             doc.components.get_mut("sample.npc").unwrap()["display_name"] = json!("Unsaved");
             doc
         };
-        for case in ["over the limit", "a symlink", "good"] {
+        for case in [
+            "over the limit",
+            #[cfg(unix)]
+            "a symlink",
+            "good",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -413,12 +419,14 @@ mod tests {
             let copy = engine_scene::document::autosave_path_for(&file);
             match case {
                 "over the limit" => crate::draft_recovery::over_limit_copy(&copy, &draft),
+                #[cfg(unix)]
                 "a symlink" => {
                     let real = dir.path().join("real.json");
                     fs::write(&real, &draft).unwrap();
                     std::os::unix::fs::symlink(real, &copy).unwrap();
                 }
-                _ => fs::write(&copy, &draft).unwrap(),
+                "good" => fs::write(&copy, &draft).unwrap(),
+                _ => unreachable!("{case}"),
             }
             let (prefab, kept) = (fs::read(&file).unwrap(), fs::read(&copy).unwrap());
             let mut next = studio_with_prefab_file(dir.path(), path);

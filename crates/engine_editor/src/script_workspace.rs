@@ -1202,6 +1202,8 @@ mod recovery_tests {
     }
 
     /// A script draft never recovers a copy swapped in after its check: only the checked one.
+    /// Unix only, as the swap makes a link.
+    #[cfg(unix)]
     #[test]
     fn a_script_draft_never_recovers_a_copy_swapped_in_after_its_check() {
         let dir = project();

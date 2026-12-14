@@ -36,15 +36,16 @@ pub(crate) fn read(file: &Path, reference: &Path) -> Option<String> {
 }
 
 /// Keeps swapping a recovery copy between a regular file and a symlink to an over-limit
-/// copy until dropped, so a check and the read after it can see different files.
-#[cfg(test)]
+/// copy until dropped, so a check and the read after it can see different files. Unix only:
+/// it makes a link, which elsewhere needs a privilege a test cannot count on.
+#[cfg(all(test, unix))]
 pub(crate) struct Swapper {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Starts swapping `copy` between a regular file holding `checked` and a symlink to `big`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn swap_after_check(copy: &Path, checked: &str, big: &Path) -> Swapper {
     use std::sync::atomic::{AtomicBool, Ordering};
     let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -70,7 +71,7 @@ pub(crate) fn swap_after_check(copy: &Path, checked: &str, big: &Path) -> Swappe
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for Swapper {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -117,6 +118,8 @@ mod tests {
     }
 
     /// A loop draft never recovers a copy swapped in after its check: only the checked one.
+    /// Unix only, as the swap makes a link.
+    #[cfg(unix)]
     #[test]
     fn a_loop_draft_never_recovers_a_copy_swapped_in_after_its_check() {
         let dir = tempfile::tempdir().unwrap();
