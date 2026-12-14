@@ -704,6 +704,47 @@ pub(crate) fn start_script_box_for(ctx: &egui::Context, box_id: Id, doc: &Script
     });
 }
 
+/// The full Script Workspace's Cards view, whose Say and Dialogue line boxes start afresh
+/// together (see [`start_line_boxes_for`]).
+pub(crate) fn cards_line_boxes_id() -> Id {
+    Id::unique("patina_cards_line_boxes")
+}
+
+/// The split pane's Cards view beside the map, as [`cards_line_boxes_id`].
+pub(crate) fn split_cards_line_boxes_id() -> Id {
+    Id::unique("patina_split_cards_line_boxes")
+}
+
+/// Starts the Cards-view line boxes of `group` (the Say and Dialogue boxes it drew, as
+/// [`note_line_box`] recorded them) as a fresh session's when the group is about to show another
+/// copy of a script than it last showed, as [`start_script_box_for`] does for a script text box.
+/// Those boxes take their egui ids from their place in the layout or the line's byte offset, so
+/// without this Ctrl+Z in one could put a line of the script shown before into this one, as an
+/// unsaved draft. While it shows the same copy, their edits keep their undo and redo.
+pub(crate) fn start_line_boxes_for(ctx: &egui::Context, group: Id, doc: &ScriptDocument) {
+    let shown = group.with("patina_shown_script_copy");
+    let drawn = group.with("patina_drawn_line_boxes");
+    ctx.data_mut(|d| {
+        if d.get_temp::<u64>(shown) != Some(doc.copy_id()) {
+            for id in d.get_temp::<Vec<Id>>(drawn).unwrap_or_default() {
+                d.remove::<egui::text_edit::TextEditState>(id);
+            }
+            d.insert_temp(drawn, Vec::<Id>::new());
+            d.insert_temp(shown, doc.copy_id());
+        }
+    });
+}
+
+/// Records that `group` drew the line box `id`, for [`start_line_boxes_for`].
+pub(crate) fn note_line_box(ctx: &egui::Context, group: Id, id: Id) {
+    ctx.data_mut(|d| {
+        let drawn = d.get_temp_mut_or_default::<Vec<Id>>(group.with("patina_drawn_line_boxes"));
+        if !drawn.contains(&id) {
+            drawn.push(id);
+        }
+    });
+}
+
 fn remember_editor_focus(response: &egui::Response) {
     if response.has_focus() {
         response
@@ -1954,6 +1995,7 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
             }
 
             draw_trigger_controls(ui, studio, &doc_snap.cards, doc_snap.cards_stale);
+            start_line_boxes_for(ui.ctx(), cards_line_boxes_id(), &doc_snap);
             let mut mutation = None;
             draw_dialogue_panel(ui, &doc_snap.cards, doc_snap.cards_stale, &mut mutation);
 
@@ -2072,14 +2114,13 @@ fn draw_dialogue_panel(
                 ui.label(format!("{} → {}", line.branch, line.recipient));
                 if let Some(span) = line.literal {
                     let mut edit = line.text.to_owned();
-                    if ui
-                        .add_enabled(
-                            !stale,
-                            egui::TextEdit::singleline(&mut edit)
-                                .id(egui::Id::unique(("dialogue_line", span.start))),
-                        )
-                        .changed()
-                    {
+                    let resp = ui.add_enabled(
+                        !stale,
+                        egui::TextEdit::singleline(&mut edit)
+                            .id(egui::Id::unique(("dialogue_line", span.start))),
+                    );
+                    note_line_box(ui.ctx(), cards_line_boxes_id(), resp.id);
+                    if resp.changed() {
                         *mutation = Some(PendingCardMutation::EditSay { span, text: edit });
                     }
                 } else {
@@ -2241,6 +2282,7 @@ fn draw_single_script_card(
                                 .desired_width(f32::INFINITY),
                         );
                         remember_editor_focus(&resp);
+                        note_line_box(ui.ctx(), cards_line_boxes_id(), resp.id);
                         resp.widget_info(|| {
                             WidgetInfo::labeled(Role::TextInput, true, "Dialogue line text")
                         });

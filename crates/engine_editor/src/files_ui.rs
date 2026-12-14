@@ -1195,6 +1195,8 @@ pub fn draw_side_by_side_script_pane(
                     crate::script_workspace::ScriptViewMode::Cards => {
                         let mut edit_say: Option<(engine_script::Span, String)> = None;
                         let mut jump_span: Option<engine_script::Span> = None;
+                        let boxes = crate::script_ui::split_cards_line_boxes_id();
+                        crate::script_ui::start_line_boxes_for(ui.ctx(), boxes, &doc_snap);
                         ScrollArea::vertical().show(ui, |ui| {
                             for grp in &doc_snap.cards {
                                 Frame::NONE
@@ -1299,10 +1301,13 @@ fn draw_compact_card_recursive(
             let mut buf = text.clone();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Say:").size(12.0).strong());
-                if ui
-                    .add(TextEdit::singleline(&mut buf).desired_width(f32::INFINITY))
-                    .changed()
-                {
+                let resp = ui.add(TextEdit::singleline(&mut buf).desired_width(f32::INFINITY));
+                crate::script_ui::note_line_box(
+                    ui.ctx(),
+                    crate::script_ui::split_cards_line_boxes_id(),
+                    resp.id,
+                );
+                if resp.changed() {
                     *edit_say = Some((*sp, buf));
                 }
             });

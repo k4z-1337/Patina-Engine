@@ -7181,6 +7181,348 @@ mod place_browser_tests {
         }
     }
 
+    /// The Cards-view boxes that edit a Say line: the full workspace's event-card box, the full
+    /// workspace's Dialogue panel box (in its collapsed "Dialogue" section) and the split pane's
+    /// compact card box.
+    #[derive(Clone, Copy, Debug)]
+    enum SayBox {
+        Card,
+        Dialogue,
+        Compact,
+    }
+
+    impl SayBox {
+        fn split(self) -> bool {
+            matches!(self, Self::Compact)
+        }
+
+        /// Whether the text input labelled `label` is this kind of box.
+        fn is(self, label: &str) -> bool {
+            match self {
+                Self::Card => label == "Dialogue line text",
+                Self::Dialogue | Self::Compact => label != "Dialogue line text",
+            }
+        }
+    }
+
+    /// The text of the first Say line of the shown script (its first string literal).
+    fn first_say(studio: &StudioState) -> String {
+        let source = shown(studio).1;
+        let start = source.find("say \"").unwrap() + 5;
+        let len = source[start..].find('"').unwrap();
+        source[start..start + len].to_owned()
+    }
+
+    /// Opens `rel` in the Cards view (as its toggle sets it) the way `say` is reached, expanding
+    /// the Dialogue section for the Dialogue box when it is collapsed.
+    fn show_cards(w: &mut Window, studio: &mut StudioState, say: SayBox, rel: &str) {
+        if say.split() {
+            studio.open_project_file_beside_map(rel);
+        } else {
+            studio.open_project_file(rel);
+        }
+        studio.scripts.view_mode = crate::script_workspace::ScriptViewMode::Cards;
+        w.frame(studio, Vec::new());
+        assert_eq!(shown(studio).0, rel, "shown");
+        if matches!(say, SayBox::Dialogue) && !w.has_say_box(studio, say) {
+            w.click(studio, "Dialogue");
+        }
+        assert!(w.has_say_box(studio, say), "{say:?} drawn");
+    }
+
+    impl Window {
+        fn has_say_box(&self, studio: &StudioState, say: SayBox) -> bool {
+            let text = first_say(studio);
+            self.nodes
+                .iter()
+                .any(|(l, v, input, _)| *input && say.is(l) && v.as_deref() == Some(&text))
+        }
+
+        /// Clicks into the `say` box showing the shown script's first Say line.
+        fn focus_say(&mut self, studio: &mut StudioState, say: SayBox) {
+            let text = first_say(studio);
+            let at = self
+                .rect_where("say box", |l, v, input| {
+                    input && say.is(l) && v == Some(text.as_str())
+                })
+                .center();
+            self.click_at(studio, at, egui::PointerButton::Primary);
+        }
+    }
+
+    /// Clicks into the shown script's first `say` box and presses Ctrl+Z twice: the script after.
+    fn undone_in_say(
+        w: &mut Window,
+        studio: &mut StudioState,
+        say: SayBox,
+    ) -> (String, String, bool) {
+        w.focus_say(studio, say);
+        for _ in 0..2 {
+            w.key(studio, egui::Key::Z, egui::Modifiers::COMMAND);
+        }
+        shown(studio)
+    }
+
+    /// Two projects whose `guide.pscript`s differ only in the first Say line's text, each with an
+    /// `a_only.pscript` that differs from its guide the same way: the first Say line starts at the
+    /// same byte in all four, and the cards are laid out alike.
+    fn say_projects() -> (tempfile::TempDir, tempfile::TempDir) {
+        let first = "Welcome to Meadowbrook! The old bridge is east of here.";
+        let reword = |path: std::path::PathBuf, line: &str| {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(first));
+            std::fs::write(&path, text.replace(first, line)).unwrap();
+        };
+        let a = two_scripts();
+        let b = two_scripts();
+        reword(
+            b.path().join(GUIDE),
+            "Project b says hello at its own gate.",
+        );
+        reword(a.path().join(A_ONLY), "A second script says hello here.");
+        reword(b.path().join(A_ONLY), "A second script says hello here.");
+        (a, b)
+    }
+
+    /// A script shown in a Cards-view Say box after another undoes as a fresh session's does:
+    /// Ctrl+Z in it brings back no other script's line.
+    #[test]
+    fn a_script_shown_in_a_say_box_after_another_undoes_as_a_fresh_session_does() {
+        let mut diverged = Vec::new();
+        for say in [SayBox::Card, SayBox::Dialogue, SayBox::Compact] {
+            for between in [
+                "another script of the project",
+                "another project opened",
+                "a scene of another project opened",
+                "the project opened again after another",
+            ] {
+                let case = format!("{say:?}, {between}");
+                let (a, b) = say_projects();
+                let scene_b = b.path().join("scenes/meadowbrook.scene.json");
+                let later = if between.starts_with("another script") {
+                    A_ONLY
+                } else {
+                    GUIDE
+                };
+
+                let mut studio = StudioState::new_with_sample();
+                studio.open_project_directory(a.path()).unwrap();
+                let mut w = script_window(say.split());
+                show_cards(&mut w, &mut studio, say, GUIDE);
+                w.focus_say(&mut studio, say);
+                type_into_box(&mut w, &mut studio, "XYZ");
+                match between {
+                    "another script of the project" => {}
+                    "a scene of another project opened" => {
+                        studio
+                            .request_open_scene(scene_b.display().to_string())
+                            .unwrap();
+                        studio.confirm_discard_and_continue().unwrap();
+                    }
+                    _ => {
+                        studio.execute_command_action(crate::state::CommandAction::SaveAll);
+                        studio.open_project_directory(b.path()).unwrap();
+                        if between.starts_with("the project opened again") {
+                            w.frame(&mut studio, Vec::new());
+                            studio.open_project_directory(a.path()).unwrap();
+                        }
+                    }
+                }
+                w.frame(&mut studio, Vec::new());
+
+                let mut fresh = StudioState::new_with_sample();
+                match between {
+                    "another project opened" => fresh.open_project_directory(b.path()),
+                    "a scene of another project opened" => fresh.open_scene_from(&scene_b),
+                    _ => fresh.open_project_directory(a.path()),
+                }
+                .unwrap();
+                let mut fresh_window = script_window(say.split());
+                show_cards(&mut fresh_window, &mut fresh, say, later);
+                let own = shown(&fresh);
+                let fresh_undo = undone_in_say(&mut fresh_window, &mut fresh, say);
+                assert_eq!(fresh_undo, own, "{case}: fresh, unchanged");
+
+                show_cards(&mut w, &mut studio, say, later);
+                assert_eq!(shown(&studio), own, "{case}: shown as fresh");
+                let undone = undone_in_say(&mut w, &mut studio, say);
+                if undone != fresh_undo {
+                    diverged.push(format!(
+                        "{case}: {} first line {:?}, unsaved {}",
+                        undone.0,
+                        first_say(&studio),
+                        undone.2
+                    ));
+                }
+            }
+        }
+        assert!(
+            diverged.is_empty(),
+            "diverged from a fresh session:\n{}",
+            diverged.join("\n")
+        );
+    }
+
+    /// A Cards-view Say box keeps its own undo and redo and the neighbours keep their results:
+    /// across an open refused for unsaved edits, reopening the current project, an open that
+    /// fails to load a map, saving, and renaming the script, the box's Ctrl+Z and Ctrl+Shift+Z
+    /// still undo and redo its own typing, with the draft unsaved or not as before.
+    #[test]
+    fn a_say_box_keeps_its_own_undo_and_its_results() {
+        for say in [SayBox::Card, SayBox::Dialogue, SayBox::Compact] {
+            let (a, b) = say_projects();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(a.path()).unwrap();
+            let mut w = script_window(say.split());
+            show_cards(&mut w, &mut studio, say, GUIDE);
+            let original = shown(&studio).1;
+            w.focus_say(&mut studio, say);
+            type_into_box(&mut w, &mut studio, "XYZ");
+            let typed = shown(&studio).1;
+            let undo = |w: &mut Window, s: &mut StudioState| {
+                w.key(s, egui::Key::Z, egui::Modifiers::COMMAND);
+                shown(s)
+            };
+            let redo = |w: &mut Window, s: &mut StudioState| {
+                w.key(
+                    s,
+                    egui::Key::Z,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                );
+                shown(s)
+            };
+            let at = |text: &String, dirty| (GUIDE.to_owned(), text.clone(), dirty);
+
+            assert_eq!(
+                undo(&mut w, &mut studio),
+                at(&original, false),
+                "{say:?}: undo"
+            );
+            assert_eq!(redo(&mut w, &mut studio), at(&typed, true), "{say:?}: redo");
+
+            let refused = studio
+                .open_project_directory(b.path())
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("Save or discard"), "{say:?}: {refused}");
+            studio.open_project_directory(a.path()).unwrap();
+            // Reopening shows the map, where Studio draws no script workspace. Clicking back
+            // into the box moves its cursor, which egui records too, so undoing the typing
+            // takes a second Ctrl+Z.
+            w.draw = |_, _, _, _| {};
+            w.frame(&mut studio, Vec::new());
+            w.draw = script_panel(say.split());
+            show_cards(&mut w, &mut studio, say, GUIDE);
+            w.focus_say(&mut studio, say);
+            undo(&mut w, &mut studio);
+            assert_eq!(
+                undo(&mut w, &mut studio),
+                at(&original, false),
+                "{say:?}: after a refused open and reopening"
+            );
+
+            let empty = tempfile::tempdir().unwrap();
+            let failed = studio
+                .open_project_directory(empty.path())
+                .unwrap_err()
+                .to_string();
+            assert!(!failed.contains("Save or discard"), "{say:?}: {failed}");
+            w.frame(&mut studio, Vec::new());
+            assert_eq!(
+                redo(&mut w, &mut studio),
+                at(&typed, true),
+                "{say:?}: after a failed open"
+            );
+
+            studio.execute_command_action(crate::state::CommandAction::SaveAll);
+            assert_eq!(shown(&studio), at(&typed, false), "{say:?}: saved");
+            assert_eq!(
+                std::fs::read_to_string(a.path().join(GUIDE)).unwrap(),
+                typed
+            );
+            assert_eq!(
+                undo(&mut w, &mut studio),
+                at(&original, true),
+                "{say:?}: undo after saving"
+            );
+            assert_eq!(
+                redo(&mut w, &mut studio),
+                at(&typed, false),
+                "{say:?}: redo"
+            );
+
+            let renamed = studio
+                .rename_project_file(GUIDE, "renamed.pscript")
+                .unwrap();
+            assert_eq!(renamed, "behaviors/renamed.pscript");
+            w.frame(&mut studio, Vec::new());
+            assert_eq!(
+                undo(&mut w, &mut studio),
+                (renamed, original.clone(), true),
+                "{say:?}: undo after renaming"
+            );
+        }
+    }
+
+    /// The full workspace's and the split pane's Cards views each start their Say boxes afresh
+    /// by what they showed themselves: after a line was typed into one's Say box and the other
+    /// showed another script, the first showing that other script undoes as a fresh session's
+    /// does, and the first going back to the script it showed still undoes its own typing (the
+    /// other view's switch does not clear it). One window draws each in turn, sharing one egui
+    /// memory, as Studio's does.
+    #[test]
+    fn each_cards_view_starts_its_say_boxes_afresh_by_what_it_showed() {
+        for first in [SayBox::Card, SayBox::Compact] {
+            let other = if first.split() {
+                SayBox::Card
+            } else {
+                SayBox::Compact
+            };
+            let (a, _b) = say_projects();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(a.path()).unwrap();
+            let mut w = script_window(first.split());
+            show_cards(&mut w, &mut studio, first, GUIDE);
+            w.focus_say(&mut studio, first);
+            type_into_box(&mut w, &mut studio, "XYZ");
+
+            // Going to the full workspace is the split pane's "Full view" (split off).
+            let go = |w: &mut Window, studio: &mut StudioState, say: SayBox, rel: &str| {
+                w.draw = script_panel(say.split());
+                if !say.split() {
+                    studio.files.split_script_beside_map = false;
+                }
+                show_cards(w, studio, say, rel);
+            };
+            go(&mut w, &mut studio, other, A_ONLY);
+            go(&mut w, &mut studio, first, A_ONLY);
+            let own = shown(&studio);
+            assert_eq!(
+                undone_in_say(&mut w, &mut studio, first),
+                own,
+                "first {first:?}: unchanged"
+            );
+
+            // A fresh round: typed in the first view, the other shows another script, and the
+            // first goes back to the script it showed.
+            let (a, _b) = say_projects();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(a.path()).unwrap();
+            let mut w = script_window(first.split());
+            show_cards(&mut w, &mut studio, first, GUIDE);
+            let original = shown(&studio).1;
+            w.focus_say(&mut studio, first);
+            type_into_box(&mut w, &mut studio, "XYZ");
+            go(&mut w, &mut studio, other, A_ONLY);
+            go(&mut w, &mut studio, first, GUIDE);
+            assert_eq!(
+                undone_in_say(&mut w, &mut studio, first),
+                (GUIDE.to_owned(), original, false),
+                "first {first:?}: its own typing still undoes"
+            );
+        }
+    }
+
     /// Each script text box starts afresh by what it showed itself: after text was typed into one
     /// box's script and the other box showed another script, the first box showing that other
     /// script undoes as a fresh session's does (one window draws each box in turn, sharing one

@@ -2703,6 +2703,77 @@ fn a_project_opened_after_typing_in_another_reports_as_a_fresh_one_in_studio_and
     assert_eq!(std::fs::read_to_string(b.join(GUIDE)).unwrap(), own_b);
 }
 
+/// MCP has no Cards view, so no Say or Dialogue line box and no box undo history on its side
+/// either, and no tool that returns a script's text: a script's Say lines reach it only in the
+/// project file and in validation's problems. For a project Studio opened after another whose
+/// script's first Say line was edited (the edit the Cards view's boxes make) and saved, the
+/// script Studio shows is the project's own, clean; Studio's problems equal a fresh Studio's
+/// and MCP's problems for that project equal them too (the edit itself adds no problem, so
+/// these pin what both report); and the project's script file is its own.
+#[test]
+fn a_project_opened_after_a_say_line_edit_in_another_reports_as_a_fresh_one_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let qa = meadowbrook_copy();
+    let a = qa.path().canonicalize().unwrap();
+    let qb = meadowbrook_copy();
+    let b = qb.path().canonicalize().unwrap();
+    let first = "Welcome to Meadowbrook! The old bridge is east of here.";
+    let guide_b = std::fs::read_to_string(b.join(GUIDE)).unwrap();
+    assert!(guide_b.contains(first));
+    let own_b = guide_b.replace(first, "Project b says hello at its own gate.");
+    std::fs::write(b.join(GUIDE), &own_b).unwrap();
+    let mut fresh = StudioState::new_with_sample();
+    fresh.open_project_directory(&b).unwrap();
+
+    let mut s = StudioState::new_with_sample();
+    s.open_project_directory(&a).unwrap();
+    s.open_project_file(GUIDE);
+    let span = s
+        .scripts
+        .active_doc()
+        .unwrap()
+        .cards
+        .iter()
+        .flat_map(|g| &g.cards)
+        .find_map(|c| match &c.kind {
+            engine_script::ScriptCardKind::If { then_cards, .. } => {
+                then_cards.iter().find_map(|tc| match &tc.kind {
+                    engine_script::ScriptCardKind::Say { literal_span, .. } => *literal_span,
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("the first Say line");
+    s.edit_active_script_card_say(span, "Welcome XYZ");
+    let typed = s.scripts.active_doc().unwrap().source.clone();
+    assert!(typed.contains("say \"Welcome XYZ\""), "edited: {typed}");
+    s.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert!(!s.has_any_unsaved_changes(), "saved");
+    assert_eq!(std::fs::read_to_string(a.join(GUIDE)).unwrap(), typed);
+    s.open_project_directory(&b).unwrap();
+    s.open_project_file(GUIDE);
+    let doc = s.scripts.active_doc().unwrap();
+    assert_eq!(
+        (doc.source.as_str(), doc.is_dirty()),
+        (own_b.as_str(), false),
+        "the script shown is the project's own"
+    );
+    assert_eq!(
+        studio_problems(&s),
+        studio_problems(&fresh),
+        "Studio as fresh"
+    );
+
+    let mut c = open(&b, false);
+    assert_eq!(
+        mcp_problems(&mut c),
+        studio_problems(&fresh),
+        "MCP as fresh"
+    );
+    assert_eq!(std::fs::read_to_string(b.join(GUIDE)).unwrap(), own_b);
+}
+
 /// Opening a sample-assets project after another project leaves Files exactly as a fresh
 /// session opening it does. After a sample-assets project, Studio used to keep the previous
 /// project's prefab, sprite and sound entries (only maps and scripts were dropped), listed as
