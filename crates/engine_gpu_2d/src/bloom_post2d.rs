@@ -14,6 +14,7 @@ use engine_gpu::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::encode_copies::{EncodeCopies, EncodeSet};
 use crate::look2d::LookQuality2d;
 
 /// Maximum 2D normalized-aperture contact shadow ellipses drawn per frame (`engine_render::post_registry` parity).
@@ -621,6 +622,47 @@ pub struct BloomGlowPrepared2d {
     pub levels: u32,
 }
 
+/// The uniforms one [`WorldBloom2dPass`] bloom writes, with the pyramid whose bind groups read them.
+#[derive(Debug)]
+struct BloomSet2d {
+    bright_ubo: BufferHandle,
+    resolve_ubo: BufferHandle,
+    chain: Option<BloomChainGpu2d>,
+}
+
+impl BloomSet2d {
+    fn create(gpu: &mut GpuDevice) -> Result<Self, GpuError> {
+        gpu.run_transactional(|gpu| {
+            let bright_ubo = gpu.create_buffer(&BufferDesc {
+                label: "world_bloom_2d_bright_ubo".to_owned(),
+                size_bytes: u64::try_from(std::mem::size_of::<BloomUniform2d>()).unwrap_or(32),
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            })?;
+            let resolve_ubo = gpu.create_buffer(&BufferDesc {
+                label: "world_bloom_2d_resolve_ubo".to_owned(),
+                size_bytes: u64::try_from(std::mem::size_of::<BloomResolveUniform2d>())
+                    .unwrap_or(32),
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            })?;
+            Ok(Self {
+                bright_ubo,
+                resolve_ubo,
+                chain: None,
+            })
+        })
+    }
+}
+
+impl EncodeSet for BloomSet2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        if let Some(chain) = self.chain {
+            WorldBloom2dPass::destroy_chain(chain, gpu);
+        }
+        let _ = gpu.destroy_buffer(self.resolve_ubo);
+        let _ = gpu.destroy_buffer(self.bright_ubo);
+    }
+}
+
 /// Lazy GPU executor for world-anchored multi-level Dual-Filter Kawase 2D bloom (`ADR-0006` §2, D10).
 ///
 /// Allocates zero GPU resources until an active [`BloomSettings2d`] frame is rendered, and caches
@@ -628,8 +670,10 @@ pub struct BloomGlowPrepared2d {
 #[derive(Debug)]
 pub struct WorldBloom2dPass {
     linear_sampler: SamplerHandle,
-    bright_ubo: BufferHandle,
-    resolve_ubo: BufferHandle,
+    /// The uniforms and pyramid the next bloom writes and uses.
+    set: BloomSet2d,
+    /// Copies of `set` for blooms that overlap an open encoder's.
+    copies: EncodeCopies<BloomSet2d>,
     bright_bgl: BindGroupLayoutHandle,
     kawase_bgl: BindGroupLayoutHandle,
     resolve_bgl: BindGroupLayoutHandle,
@@ -640,7 +684,6 @@ pub struct WorldBloom2dPass {
     down_pipe: RenderPipelineHandle,
     up_pipe: RenderPipelineHandle,
     resolve_pipe: RenderPipelineHandle,
-    chain: Option<BloomChainGpu2d>,
     allocations: u64,
 }
 
@@ -667,20 +710,9 @@ impl WorldBloom2dPass {
             })?;
             samplers.push(linear_sampler);
 
-            let bright_ubo = gpu.create_buffer(&BufferDesc {
-                label: "world_bloom_2d_bright_ubo".to_owned(),
-                size_bytes: u64::try_from(std::mem::size_of::<BloomUniform2d>()).unwrap_or(32),
-                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-            })?;
-            buffers.push(bright_ubo);
-
-            let resolve_ubo = gpu.create_buffer(&BufferDesc {
-                label: "world_bloom_2d_resolve_ubo".to_owned(),
-                size_bytes: u64::try_from(std::mem::size_of::<BloomResolveUniform2d>())
-                    .unwrap_or(32),
-                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-            })?;
-            buffers.push(resolve_ubo);
+            let set = BloomSet2d::create(gpu)?;
+            buffers.push(set.bright_ubo);
+            buffers.push(set.resolve_ubo);
 
             let bright_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
                 label: "world_bloom_2d_bright_bgl".to_owned(),
@@ -843,8 +875,8 @@ impl WorldBloom2dPass {
             let _ = &mut textures;
             Ok(Self {
                 linear_sampler,
-                bright_ubo,
-                resolve_ubo,
+                set,
+                copies: EncodeCopies::default(),
                 bright_bgl,
                 kawase_bgl,
                 resolve_bgl,
@@ -855,7 +887,6 @@ impl WorldBloom2dPass {
                 down_pipe,
                 up_pipe,
                 resolve_pipe,
-                chain: None,
                 allocations: 0,
             })
         })();
@@ -910,7 +941,7 @@ impl WorldBloom2dPass {
         levels: u32,
     ) -> Result<(), GpuError> {
         let spec = (scene_size, density, levels);
-        if self.chain.as_ref().is_some_and(|c| c.spec == spec) {
+        if self.set.chain.as_ref().is_some_and(|c| c.spec == spec) {
             return Ok(());
         }
         let sizes = bloom_level_sizes_2d(scene_size, density, levels);
@@ -1015,7 +1046,7 @@ impl WorldBloom2dPass {
                     BindGroupEntry {
                         binding: 0,
                         resource: BindingResource::Buffer {
-                            buffer: self.bright_ubo,
+                            buffer: self.set.bright_ubo,
                             offset: 0,
                             size: None,
                         },
@@ -1035,7 +1066,7 @@ impl WorldBloom2dPass {
                     BindGroupEntry {
                         binding: 0,
                         resource: BindingResource::Buffer {
-                            buffer: self.resolve_ubo,
+                            buffer: self.set.resolve_ubo,
                             offset: 0,
                             size: None,
                         },
@@ -1067,7 +1098,7 @@ impl WorldBloom2dPass {
 
         match built {
             Ok(new_chain) => {
-                if let Some(old) = self.chain.replace(new_chain) {
+                if let Some(old) = self.set.chain.replace(new_chain) {
                     Self::destroy_chain(old, gpu);
                 }
                 self.allocations = self.allocations.saturating_add(1);
@@ -1108,16 +1139,19 @@ impl WorldBloom2dPass {
         let cfg = settings.sanitized();
         let d = density.clamp(1, MAX_BLOOM_DENSITY_2D);
         let n = cfg.levels;
+        // An open encoder that recorded with the current set gets to keep it.
+        self.copies
+            .claim(gpu, enc, &mut self.set, BloomSet2d::create)?;
         self.ensure_chain(gpu, scene_size, d, n)?;
 
         let anchor = bloom_anchor_2d(target_origin_texels, d, n);
-        let chain = self.chain.as_ref().expect("bloom chain ensured");
+        let chain = self.set.chain.as_ref().expect("bloom chain ensured");
         #[allow(clippy::cast_precision_loss)]
         let scene_sz_f = [scene_size[0] as f32, scene_size[1] as f32];
         let d_i32 = i32::try_from(d).unwrap_or(1);
 
         gpu.write_buffer(
-            self.bright_ubo,
+            self.set.bright_ubo,
             0,
             bytemuck::bytes_of(&BloomUniform2d {
                 anchor,
@@ -1150,7 +1184,7 @@ impl WorldBloom2dPass {
             anchor_density_pad: [anchor[0], anchor[1], d_i32, 0],
             l0_size_intensity_pad: [l0_sz[0] as f32, l0_sz[1] as f32, cfg.intensity, 0.0],
         };
-        gpu.write_buffer(self.resolve_ubo, 0, bytemuck::bytes_of(&resolve_u))?;
+        gpu.write_buffer(self.set.resolve_ubo, 0, bytemuck::bytes_of(&resolve_u))?;
 
         enc.copy_texture_to_texture_mip(
             gpu,
@@ -1281,16 +1315,19 @@ impl WorldBloom2dPass {
         let cfg = settings.sanitized();
         let d = density.clamp(1, MAX_BLOOM_DENSITY_2D);
         let n = cfg.levels;
+        // An open encoder that recorded with the current set gets to keep it.
+        self.copies
+            .claim(gpu, enc, &mut self.set, BloomSet2d::create)?;
         self.ensure_chain(gpu, scene_size, d, n)?;
 
         let anchor = bloom_anchor_i64_2d(target_origin_texels, d, n);
-        let chain = self.chain.as_ref().expect("bloom chain ensured");
+        let chain = self.set.chain.as_ref().expect("bloom chain ensured");
         #[allow(clippy::cast_precision_loss)]
         let scene_sz_f = [scene_size[0] as f32, scene_size[1] as f32];
         let d_i32 = i32::try_from(d).unwrap_or(1);
 
         gpu.write_buffer(
-            self.bright_ubo,
+            self.set.bright_ubo,
             0,
             bytemuck::bytes_of(&BloomUniform2d {
                 anchor,
@@ -1407,9 +1444,8 @@ impl WorldBloom2dPass {
 
     /// Releases all GPU resources owned by this bloom pass.
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        if let Some(chain) = self.chain.take() {
-            Self::destroy_chain(chain, gpu);
-        }
+        self.copies.destroy(gpu);
+        self.set.destroy(gpu);
         let _ = gpu.destroy_render_pipeline(self.resolve_pipe);
         let _ = gpu.destroy_render_pipeline(self.up_pipe);
         let _ = gpu.destroy_render_pipeline(self.down_pipe);
@@ -1420,8 +1456,6 @@ impl WorldBloom2dPass {
         let _ = gpu.destroy_bind_group_layout(self.resolve_bgl);
         let _ = gpu.destroy_bind_group_layout(self.kawase_bgl);
         let _ = gpu.destroy_bind_group_layout(self.bright_bgl);
-        let _ = gpu.destroy_buffer(self.resolve_ubo);
-        let _ = gpu.destroy_buffer(self.bright_ubo);
         let _ = gpu.destroy_sampler(self.linear_sampler);
         Ok(())
     }
@@ -1832,8 +1866,24 @@ pub struct PostScreenEffects2dPass {
     bgl: BindGroupLayoutHandle,
     shader: ShaderHandle,
     pipe: RenderPipelineHandle,
-    contact_slot: Option<ScreenEffectSlot2d>,
-    dof_slot: Option<ScreenEffectSlot2d>,
+    contact_slot: EffectSlotSet2d,
+    /// Copies of `contact_slot` for draws that overlap an open encoder's.
+    contact_copies: EncodeCopies<EffectSlotSet2d>,
+    dof_slot: EffectSlotSet2d,
+    /// Copies of `dof_slot` for draws that overlap an open encoder's.
+    dof_copies: EncodeCopies<EffectSlotSet2d>,
+}
+
+/// One stage's snapshot, uniform and bind group, made on first use at the target's size.
+#[derive(Debug, Default)]
+struct EffectSlotSet2d(Option<ScreenEffectSlot2d>);
+
+impl EncodeSet for EffectSlotSet2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        if let Some(slot) = self.0 {
+            PostScreenEffects2dPass::destroy_slot(slot, gpu);
+        }
+    }
 }
 
 impl PostScreenEffects2dPass {
@@ -1893,8 +1943,10 @@ impl PostScreenEffects2dPass {
             bgl,
             shader,
             pipe,
-            contact_slot: None,
-            dof_slot: None,
+            contact_slot: EffectSlotSet2d::default(),
+            contact_copies: EncodeCopies::default(),
+            dof_slot: EffectSlotSet2d::default(),
+            dof_copies: EncodeCopies::default(),
         })
     }
 
@@ -1995,9 +2047,14 @@ impl PostScreenEffects2dPass {
         let rect_f = [rx as f32, ry as f32, rw as f32, rh as f32];
         let pipe = self.pipe;
         let bgl = self.bgl;
+        // An open encoder that recorded with the current slot gets to keep it.
+        self.contact_copies
+            .claim(gpu, enc, &mut self.contact_slot, |_| {
+                Ok(EffectSlotSet2d::default())
+            })?;
         let slot = Self::ensure_slot(
             bgl,
-            &mut self.contact_slot,
+            &mut self.contact_slot.0,
             gpu,
             "post_contact_shadows_2d",
             target_size,
@@ -2080,9 +2137,13 @@ impl PostScreenEffects2dPass {
         let rect_f = [rx as f32, ry as f32, rw as f32, rh as f32];
         let pipe = self.pipe;
         let bgl = self.bgl;
+        // An open encoder that recorded with the current slot gets to keep it.
+        self.dof_copies.claim(gpu, enc, &mut self.dof_slot, |_| {
+            Ok(EffectSlotSet2d::default())
+        })?;
         let slot = Self::ensure_slot(
             bgl,
-            &mut self.dof_slot,
+            &mut self.dof_slot.0,
             gpu,
             "post_ground_focus_dof_2d",
             target_size,
@@ -2170,12 +2231,10 @@ impl PostScreenEffects2dPass {
 
     /// Releases all GPU resources owned by this screen-effects pass.
     pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
-        if let Some(s) = self.contact_slot.take() {
-            Self::destroy_slot(s, gpu);
-        }
-        if let Some(s) = self.dof_slot.take() {
-            Self::destroy_slot(s, gpu);
-        }
+        self.contact_copies.destroy(gpu);
+        std::mem::take(&mut self.contact_slot).destroy(gpu);
+        self.dof_copies.destroy(gpu);
+        std::mem::take(&mut self.dof_slot).destroy(gpu);
         let _ = gpu.destroy_render_pipeline(self.pipe);
         let _ = gpu.destroy_shader(self.shader);
         let _ = gpu.destroy_bind_group_layout(self.bgl);

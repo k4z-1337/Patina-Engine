@@ -19,6 +19,7 @@ use engine_gpu::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::encode_copies::{EncodeCopies, EncodeSet};
 use crate::light_proxy2d::{
     GableAxis2d, LightProxy2d, LightingSettings2d, PartShape2d, ProxyPart2d, luma709_2d,
     part_aabb_2d,
@@ -1414,15 +1415,101 @@ pub struct ProxyMaskFrame2d<'a> {
     pub casters: &'a [ProxyCasterInput2d],
 }
 
+/// The mask one [`ProxyMask2dPass`] encode draws into, with the uniform and instance buffers it
+/// writes.
+#[derive(Debug)]
+struct ProxyMaskSet2d {
+    mask_tex: TextureHandle,
+    mask_size: [u32; 2],
+    view_ubo: BufferHandle,
+    view_bg: BindGroupHandle,
+    proxy_vbo: BufferHandle,
+    proxy_vbo_cap: usize,
+    contact_vbo: BufferHandle,
+    contact_vbo_cap: usize,
+}
+
+impl ProxyMaskSet2d {
+    const INITIAL_CAP: usize = 16;
+
+    fn create(
+        gpu: &mut GpuDevice,
+        view_bgl: BindGroupLayoutHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuError> {
+        gpu.run_transactional(|gpu| {
+            let mask_tex = gpu.create_texture(&TextureDesc {
+                label: "proxy_mask_2d_r8".to_owned(),
+                width,
+                height,
+                format: TextureFormat::R8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })?;
+            let view_ubo = gpu.create_buffer(&BufferDesc {
+                label: "proxy_mask_2d_view_ubo".to_owned(),
+                size_bytes: std::mem::size_of::<ProxyViewUniform2d>() as u64,
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            })?;
+            let view_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "proxy_mask_2d_view_bg".to_owned(),
+                layout: view_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: view_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })?;
+            let proxy_vbo = gpu.create_buffer(&BufferDesc {
+                label: "proxy_mask_2d_vbo".to_owned(),
+                size_bytes: (Self::INITIAL_CAP * std::mem::size_of::<ProxyInstance2d>()) as u64,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            })?;
+            let contact_vbo = gpu.create_buffer(&BufferDesc {
+                label: "proxy_mask_2d_contact_vbo".to_owned(),
+                size_bytes: (Self::INITIAL_CAP * std::mem::size_of::<ProxyContactInstance2d>())
+                    as u64,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            })?;
+            Ok(Self {
+                mask_tex,
+                mask_size: [width, height],
+                view_ubo,
+                view_bg,
+                proxy_vbo,
+                proxy_vbo_cap: Self::INITIAL_CAP,
+                contact_vbo,
+                contact_vbo_cap: Self::INITIAL_CAP,
+            })
+        })
+    }
+}
+
+impl EncodeSet for ProxyMaskSet2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        let _ = gpu.destroy_bind_group(self.view_bg);
+        let _ = gpu.destroy_buffer(self.view_ubo);
+        let _ = gpu.destroy_buffer(self.proxy_vbo);
+        let _ = gpu.destroy_buffer(self.contact_vbo);
+        let _ = gpu.destroy_texture(self.mask_tex);
+    }
+}
+
 /// Standalone GPU `R8Unorm` (`BlendComponent::MAX`) 2.5D analytic proxy shadow & contact-ellipse pass
 /// (`ADR-0007` §4 `ProxyMaskPass` parity).
 #[derive(Debug)]
 pub struct ProxyMask2dPass {
-    mask_tex: TextureHandle,
-    mask_size: [u32; 2],
-    view_ubo: BufferHandle,
+    /// The mask, uniform and instance buffers the next encode draws with.
+    set: ProxyMaskSet2d,
+    /// Copies of `set` for encodes that overlap an open encoder's.
+    copies: EncodeCopies<ProxyMaskSet2d>,
     view_bgl: BindGroupLayoutHandle,
-    view_bg: BindGroupHandle,
     rgba_bgl: BindGroupLayoutHandle,
     palette_bgl: BindGroupLayoutHandle,
     rgba_shader: ShaderHandle,
@@ -1430,10 +1517,6 @@ pub struct ProxyMask2dPass {
     rgba_pipe: RenderPipelineHandle,
     palette_pipe: RenderPipelineHandle,
     contact_pipe: RenderPipelineHandle,
-    proxy_vbo: BufferHandle,
-    proxy_vbo_cap: usize,
-    contact_vbo: BufferHandle,
-    contact_vbo_cap: usize,
     instances: Vec<ProxyInstance2d>,
     batches: Vec<ProxyBatchRun2d>,
     contacts: Vec<ProxyContactInstance2d>,
@@ -1449,19 +1532,6 @@ impl ProxyMask2dPass {
     }
 
     fn new_inner(gpu: &mut GpuDevice, width: u32, height: u32) -> Result<Self, GpuError> {
-        let mask_tex = gpu.create_texture(&TextureDesc {
-            label: "proxy_mask_2d_r8".to_owned(),
-            width,
-            height,
-            format: TextureFormat::R8Unorm,
-            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
-            ..TextureDesc::default()
-        })?;
-        let view_ubo = gpu.create_buffer(&BufferDesc {
-            label: "proxy_mask_2d_view_ubo".to_owned(),
-            size_bytes: std::mem::size_of::<ProxyViewUniform2d>() as u64,
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        })?;
         let view_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "proxy_mask_2d_view_bgl".to_owned(),
             entries: vec![BindGroupLayoutEntry {
@@ -1469,18 +1539,6 @@ impl ProxyMask2dPass {
                 visibility: ShaderStages::VERTEX_FRAGMENT,
                 kind: BindingKind::UniformBuffer,
                 array_count: None,
-            }],
-        })?;
-        let view_bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "proxy_mask_2d_view_bg".to_owned(),
-            layout: view_bgl,
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer {
-                    buffer: view_ubo,
-                    offset: 0,
-                    size: None,
-                },
             }],
         })?;
         let rgba_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -1558,24 +1616,13 @@ impl ProxyMask2dPass {
             ..RenderPipelineDesc::default()
         })?;
 
-        let init_cap = 16_usize;
-        let proxy_vbo = gpu.create_buffer(&BufferDesc {
-            label: "proxy_mask_2d_vbo".to_owned(),
-            size_bytes: (init_cap * std::mem::size_of::<ProxyInstance2d>()) as u64,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
-        let contact_vbo = gpu.create_buffer(&BufferDesc {
-            label: "proxy_mask_2d_contact_vbo".to_owned(),
-            size_bytes: (init_cap * std::mem::size_of::<ProxyContactInstance2d>()) as u64,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
+        let set = ProxyMaskSet2d::create(gpu, view_bgl, width, height)?;
+        let init_cap = ProxyMaskSet2d::INITIAL_CAP;
 
         Ok(Self {
-            mask_tex,
-            mask_size: [width, height],
-            view_ubo,
+            set,
+            copies: EncodeCopies::default(),
             view_bgl,
-            view_bg,
             rgba_bgl,
             palette_bgl,
             rgba_shader,
@@ -1583,10 +1630,6 @@ impl ProxyMask2dPass {
             rgba_pipe,
             palette_pipe,
             contact_pipe,
-            proxy_vbo,
-            proxy_vbo_cap: init_cap,
-            contact_vbo,
-            contact_vbo_cap: init_cap,
             instances: Vec::with_capacity(init_cap),
             batches: Vec::new(),
             contacts: Vec::with_capacity(init_cap),
@@ -1596,13 +1639,13 @@ impl ProxyMask2dPass {
     /// Active `R8Unorm` shadow/contact mask texture handle.
     #[must_use]
     pub const fn mask_texture(&self) -> TextureHandle {
-        self.mask_tex
+        self.set.mask_tex
     }
 
     /// Current `[width, height]` of [`Self::mask_texture`].
     #[must_use]
     pub const fn mask_size(&self) -> [u32; 2] {
-        self.mask_size
+        self.set.mask_size
     }
 
     /// Prepares and encodes the `R8Unorm` `BlendComponent::MAX` proxy-mask and/or contact-ellipse
@@ -1615,7 +1658,12 @@ impl ProxyMask2dPass {
     ) -> Result<ProxyMaskStats2d, GpuError> {
         let target_w = frame.target_size[0].max(1);
         let target_h = frame.target_size[1].max(1);
-        if self.mask_size != [target_w, target_h] {
+        // An open encoder that recorded with the current set gets to keep it.
+        let view_bgl = self.view_bgl;
+        self.copies.claim(gpu, encoder, &mut self.set, |gpu| {
+            ProxyMaskSet2d::create(gpu, view_bgl, target_w, target_h)
+        })?;
+        if self.set.mask_size != [target_w, target_h] {
             let new_tex = gpu.create_texture(&TextureDesc {
                 label: "proxy_mask_2d_r8".to_owned(),
                 width: target_w,
@@ -1626,9 +1674,9 @@ impl ProxyMask2dPass {
                     | TextureUsage::COPY_SRC,
                 ..TextureDesc::default()
             })?;
-            let old = std::mem::replace(&mut self.mask_tex, new_tex);
+            let old = std::mem::replace(&mut self.set.mask_tex, new_tex);
             let _ = gpu.destroy_texture(old);
-            self.mask_size = [target_w, target_h];
+            self.set.mask_size = [target_w, target_h];
         }
 
         let art_zoom = frame.art_zoom.max(1);
@@ -1672,7 +1720,7 @@ impl ProxyMask2dPass {
             ],
             grid_meta: [rem_x, rem_y, i32::try_from(density).unwrap_or(i32::MAX), 0],
         };
-        gpu.write_buffer(self.view_ubo, 0, bytemuck::bytes_of(&view_uniform))?;
+        gpu.write_buffer(self.set.view_ubo, 0, bytemuck::bytes_of(&view_uniform))?;
 
         self.instances.clear();
         self.batches.clear();
@@ -1744,34 +1792,38 @@ impl ProxyMask2dPass {
             }
         }
 
-        if self.instances.len() > self.proxy_vbo_cap {
+        if self.instances.len() > self.set.proxy_vbo_cap {
             let new_cap = self.instances.len().next_power_of_two();
             let new_buf = gpu.create_buffer(&BufferDesc {
                 label: "proxy_mask_2d_vbo".to_owned(),
                 size_bytes: (new_cap * std::mem::size_of::<ProxyInstance2d>()) as u64,
                 usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
             })?;
-            let old = std::mem::replace(&mut self.proxy_vbo, new_buf);
+            let old = std::mem::replace(&mut self.set.proxy_vbo, new_buf);
             let _ = gpu.destroy_buffer(old);
-            self.proxy_vbo_cap = new_cap;
+            self.set.proxy_vbo_cap = new_cap;
         }
         if !self.instances.is_empty() {
-            gpu.write_buffer(self.proxy_vbo, 0, bytemuck::cast_slice(&self.instances))?;
+            gpu.write_buffer(self.set.proxy_vbo, 0, bytemuck::cast_slice(&self.instances))?;
         }
 
-        if self.contacts.len() > self.contact_vbo_cap {
+        if self.contacts.len() > self.set.contact_vbo_cap {
             let new_cap = self.contacts.len().next_power_of_two();
             let new_buf = gpu.create_buffer(&BufferDesc {
                 label: "proxy_mask_2d_contact_vbo".to_owned(),
                 size_bytes: (new_cap * std::mem::size_of::<ProxyContactInstance2d>()) as u64,
                 usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
             })?;
-            let old = std::mem::replace(&mut self.contact_vbo, new_buf);
+            let old = std::mem::replace(&mut self.set.contact_vbo, new_buf);
             let _ = gpu.destroy_buffer(old);
-            self.contact_vbo_cap = new_cap;
+            self.set.contact_vbo_cap = new_cap;
         }
         if !self.contacts.is_empty() {
-            gpu.write_buffer(self.contact_vbo, 0, bytemuck::cast_slice(&self.contacts))?;
+            gpu.write_buffer(
+                self.set.contact_vbo,
+                0,
+                bytemuck::cast_slice(&self.contacts),
+            )?;
         }
 
         let mut temp_bgs: Vec<BindGroupHandle> = Vec::with_capacity(self.batches.len());
@@ -1826,12 +1878,12 @@ impl ProxyMask2dPass {
             }
         }
 
-        let view_bg = self.view_bg;
+        let view_bg = self.set.view_bg;
         let rgba_pipe = self.rgba_pipe;
         let palette_pipe = self.palette_pipe;
         let contact_pipe = self.contact_pipe;
-        let proxy_vbo = self.proxy_vbo;
-        let contact_vbo = self.contact_vbo;
+        let proxy_vbo = self.set.proxy_vbo;
+        let contact_vbo = self.set.contact_vbo;
         let contact_count = u32::try_from(self.contacts.len()).unwrap_or(0);
         let mut draws = 0_u32;
 
@@ -1841,7 +1893,7 @@ impl ProxyMask2dPass {
             &RenderPassDesc {
                 label: "world2d_proxy_mask".to_owned(),
                 color_attachments: vec![ColorAttachment::clear_texture(
-                    self.mask_tex,
+                    self.set.mask_tex,
                     ClearColor::TRANSPARENT,
                 )],
                 depth_attachment: None,
@@ -1878,20 +1930,17 @@ impl ProxyMask2dPass {
     }
 
     /// Destroys all GPU resources owned by this [`ProxyMask2dPass`].
-    pub fn destroy(self, gpu: &mut GpuDevice) {
+    pub fn destroy(mut self, gpu: &mut GpuDevice) {
+        self.copies.destroy(gpu);
+        self.set.destroy(gpu);
         let _ = gpu.destroy_render_pipeline(self.rgba_pipe);
         let _ = gpu.destroy_render_pipeline(self.palette_pipe);
         let _ = gpu.destroy_render_pipeline(self.contact_pipe);
         let _ = gpu.destroy_shader(self.rgba_shader);
         let _ = gpu.destroy_shader(self.palette_shader);
-        let _ = gpu.destroy_bind_group(self.view_bg);
         let _ = gpu.destroy_bind_group_layout(self.view_bgl);
         let _ = gpu.destroy_bind_group_layout(self.rgba_bgl);
         let _ = gpu.destroy_bind_group_layout(self.palette_bgl);
-        let _ = gpu.destroy_buffer(self.view_ubo);
-        let _ = gpu.destroy_buffer(self.proxy_vbo);
-        let _ = gpu.destroy_buffer(self.contact_vbo);
-        let _ = gpu.destroy_texture(self.mask_tex);
     }
 }
 
@@ -2043,6 +2092,46 @@ struct DepthPoolEntry2d {
     texture: TextureHandle,
 }
 
+/// The maps one [`OcclusionMap2dPass`] encode draws, with their buffers and depth attachments.
+#[derive(Debug, Default)]
+struct OcclusionMapsSet2d {
+    maps: Vec<OcclusionMapSlot2d>,
+    depth_pool: Vec<DepthPoolEntry2d>,
+}
+
+impl OcclusionMapsSet2d {
+    fn texture_bytes(&self) -> u64 {
+        let color_bytes: u64 = self
+            .maps
+            .iter()
+            .map(|m| u64::from(m.size[0]) * u64::from(m.size[1]) * 4)
+            .sum();
+        let depth_bytes: u64 = self
+            .depth_pool
+            .iter()
+            .map(|d| u64::from(d.size[0]) * u64::from(d.size[1]) * 2)
+            .sum();
+        color_bytes + depth_bytes
+    }
+}
+
+impl EncodeSet for OcclusionMapsSet2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        for m in self.maps {
+            let _ = gpu.destroy_bind_group(m.view_bg);
+            let _ = gpu.destroy_buffer(m.view_ubo);
+            let _ = gpu.destroy_buffer(m.vbo);
+            let _ = gpu.destroy_bind_group(m.mesh_cam_bg);
+            let _ = gpu.destroy_buffer(m.mesh_cam_ubo);
+            let _ = gpu.destroy_buffer(m.mesh_vbo);
+            let _ = gpu.destroy_texture(m.entry.texture);
+        }
+        for d in self.depth_pool {
+            let _ = gpu.destroy_texture(d.texture);
+        }
+    }
+}
+
 /// Standalone GPU `Rgba8Unorm` + `Depth16Unorm` (`CompareOp::Greater`) 2.5D height & group
 /// occlusion-map pass (`ADR-0007` §4 `OcclusionPass` parity).
 #[derive(Debug)]
@@ -2061,8 +2150,10 @@ pub struct OcclusionMap2dPass {
     rgba_pipe: RenderPipelineHandle,
     palette_pipe: RenderPipelineHandle,
     mesh_caster_pipe: RenderPipelineHandle,
-    maps: Vec<OcclusionMapSlot2d>,
-    depth_pool: Vec<DepthPoolEntry2d>,
+    /// The maps and depth attachments the next encode draws with.
+    set: OcclusionMapsSet2d,
+    /// Copies of `set` for encodes that overlap an open encoder's.
+    copies: EncodeCopies<OcclusionMapsSet2d>,
     active: usize,
     groups: BTreeMap<CasterGroupKey2d, u16>,
     elevation_adjustments: u32,
@@ -2248,8 +2339,8 @@ impl OcclusionMap2dPass {
             rgba_pipe,
             palette_pipe,
             mesh_caster_pipe,
-            maps: Vec::new(),
-            depth_pool: Vec::new(),
+            set: OcclusionMapsSet2d::default(),
+            copies: EncodeCopies::default(),
             active: 0,
             groups: BTreeMap::new(),
             elevation_adjustments: 0,
@@ -2266,7 +2357,11 @@ impl OcclusionMap2dPass {
     /// Metadata and GPU texture handle for active map `index` (`0` or `1`).
     #[must_use]
     pub fn map_entry(&self, index: usize) -> Option<&GpuOcclusionMapEntry2d> {
-        self.maps.get(..self.active)?.get(index).map(|m| &m.entry)
+        self.set
+            .maps
+            .get(..self.active)?
+            .get(index)
+            .map(|m| &m.entry)
     }
 
     /// Dense 16-bit group ID assigned to `key` in the most recent frame (`None` if not a caster).
@@ -2279,17 +2374,10 @@ impl OcclusionMap2dPass {
     /// `Depth16Unorm` (`2` B/px) attachments.
     #[must_use]
     pub fn texture_bytes(&self) -> u64 {
-        let color_bytes: u64 = self
-            .maps
-            .iter()
-            .map(|m| u64::from(m.size[0]) * u64::from(m.size[1]) * 4)
-            .sum();
-        let depth_bytes: u64 = self
-            .depth_pool
-            .iter()
-            .map(|d| u64::from(d.size[0]) * u64::from(d.size[1]) * 2)
-            .sum();
-        color_bytes + depth_bytes
+        std::iter::once(&self.set)
+            .chain(self.copies.sets())
+            .map(OcclusionMapsSet2d::texture_bytes)
+            .sum()
     }
 
     /// Prepares dense 16-bit caster group IDs, sorts casters deterministically by `stable_id`,
@@ -2458,6 +2546,10 @@ impl OcclusionMap2dPass {
         let max_tex_dim = gpu.capabilities().max_texture_dimension_2d;
         let art_zoom = frame.art_zoom.max(1);
 
+        // An open encoder that recorded with the current maps gets to keep them.
+        self.copies.claim(gpu, encoder, &mut self.set, |_| {
+            Ok(OcclusionMapsSet2d::default())
+        })?;
         for (light_id, d) in frame.lights.into_iter().take(max_maps).flatten() {
             let Some((rect, eff_offset, adjusted)) =
                 fit_occlusion_map_2d(frame.view_rect, receiver_height, d, max_tex_dim)
@@ -2471,11 +2563,11 @@ impl OcclusionMap2dPass {
             let w = rect.width().max(1);
             let h = rect.height().max(1);
 
-            if self.active == self.maps.len() {
+            if self.active == self.set.maps.len() {
                 let slot = self.create_map_slot(gpu, rect, eff_offset, light_id, depth_range)?;
-                self.maps.push(slot);
+                self.set.maps.push(slot);
             }
-            let slot = &mut self.maps[self.active];
+            let slot = &mut self.set.maps[self.active];
             if slot.size != [w, h] {
                 let new_tex = gpu.create_texture(&TextureDesc {
                     label: "proxy_height_group_map_2d".to_owned(),
@@ -2609,9 +2701,12 @@ impl OcclusionMap2dPass {
         }
 
         // Reconcile render-only Depth16Unorm pool for the active map sizes:
-        let active_sizes: Vec<[u32; 2]> = self.maps[..self.active].iter().map(|m| m.size).collect();
+        let active_sizes: Vec<[u32; 2]> = self.set.maps[..self.active]
+            .iter()
+            .map(|m| m.size)
+            .collect();
         let mut stale_depths = Vec::new();
-        self.depth_pool.retain(|d| {
+        self.set.depth_pool.retain(|d| {
             if active_sizes.contains(&d.size) {
                 true
             } else {
@@ -2623,7 +2718,7 @@ impl OcclusionMap2dPass {
             let _ = gpu.destroy_texture(tex);
         }
         for sz in &active_sizes {
-            if !self.depth_pool.iter().any(|d| d.size == *sz) {
+            if !self.set.depth_pool.iter().any(|d| d.size == *sz) {
                 let depth_tex = gpu.create_texture(&TextureDesc {
                     label: "occlusion_map_2d_depth16".to_owned(),
                     width: sz[0],
@@ -2632,7 +2727,7 @@ impl OcclusionMap2dPass {
                     usage: TextureUsage::RENDER_ATTACHMENT,
                     ..TextureDesc::default()
                 })?;
-                self.depth_pool.push(DepthPoolEntry2d {
+                self.set.depth_pool.push(DepthPoolEntry2d {
                     size: *sz,
                     texture: depth_tex,
                 });
@@ -2648,13 +2743,14 @@ impl OcclusionMap2dPass {
         let white_1x1_bg = self.white_1x1_bg;
 
         for map_idx in 0..self.active {
-            let slot_size = self.maps[map_idx].size;
-            let color_tex = self.maps[map_idx].entry.texture;
-            let view_bg = self.maps[map_idx].view_bg;
-            let vbo = self.maps[map_idx].vbo;
-            let mesh_cam_bg = self.maps[map_idx].mesh_cam_bg;
-            let mesh_vbo = self.maps[map_idx].mesh_vbo;
+            let slot_size = self.set.maps[map_idx].size;
+            let color_tex = self.set.maps[map_idx].entry.texture;
+            let view_bg = self.set.maps[map_idx].view_bg;
+            let vbo = self.set.maps[map_idx].vbo;
+            let mesh_cam_bg = self.set.maps[map_idx].mesh_cam_bg;
+            let mesh_vbo = self.set.maps[map_idx].mesh_vbo;
             let depth_tex = self
+                .set
                 .depth_pool
                 .iter()
                 .find(|d| d.size == slot_size)
@@ -2665,16 +2761,17 @@ impl OcclusionMap2dPass {
                 })?;
 
             total_instances = total_instances
-                .saturating_add(u32::try_from(self.maps[map_idx].instances.len()).unwrap_or(0));
-            total_mesh_verts = total_mesh_verts
-                .saturating_add(u32::try_from(self.maps[map_idx].mesh_verts.len()).unwrap_or(0));
+                .saturating_add(u32::try_from(self.set.maps[map_idx].instances.len()).unwrap_or(0));
+            total_mesh_verts = total_mesh_verts.saturating_add(
+                u32::try_from(self.set.maps[map_idx].mesh_verts.len()).unwrap_or(0),
+            );
 
             let mut temp_bgs: Vec<BindGroupHandle> = Vec::with_capacity(
-                self.maps[map_idx].batches.len() + self.maps[map_idx].mesh_batches.len(),
+                self.set.maps[map_idx].batches.len() + self.set.maps[map_idx].mesh_batches.len(),
             );
             let mut prepared_meshes: Vec<(BindGroupHandle, std::ops::Range<u32>)> =
-                Vec::with_capacity(self.maps[map_idx].mesh_batches.len());
-            for mb in &self.maps[map_idx].mesh_batches {
+                Vec::with_capacity(self.set.maps[map_idx].mesh_batches.len());
+            for mb in &self.set.maps[map_idx].mesh_batches {
                 let bg = if let Some(tex) = mb.texture {
                     match gpu.create_bind_group(&BindGroupDesc {
                         label: "occlusion_map_2d_mesh_tex_bg".to_owned(),
@@ -2707,8 +2804,8 @@ impl OcclusionMap2dPass {
                 prepared_meshes.push((bg, mb.range.clone()));
             }
             let mut prepared: Vec<(bool, BindGroupHandle, u32, u32)> =
-                Vec::with_capacity(self.maps[map_idx].batches.len());
-            for run in &self.maps[map_idx].batches {
+                Vec::with_capacity(self.set.maps[map_idx].batches.len());
+            for run in &self.set.maps[map_idx].batches {
                 let (is_pal, bg_res) = match run.source {
                     ProxySpriteSource2d::Rgba { texture } => (
                         false,
@@ -2908,19 +3005,9 @@ impl OcclusionMap2dPass {
     }
 
     /// Destroys all GPU resources owned by this [`OcclusionMap2dPass`].
-    pub fn destroy(self, gpu: &mut GpuDevice) {
-        for m in self.maps {
-            let _ = gpu.destroy_bind_group(m.view_bg);
-            let _ = gpu.destroy_buffer(m.view_ubo);
-            let _ = gpu.destroy_buffer(m.vbo);
-            let _ = gpu.destroy_bind_group(m.mesh_cam_bg);
-            let _ = gpu.destroy_buffer(m.mesh_cam_ubo);
-            let _ = gpu.destroy_buffer(m.mesh_vbo);
-            let _ = gpu.destroy_texture(m.entry.texture);
-        }
-        for d in self.depth_pool {
-            let _ = gpu.destroy_texture(d.texture);
-        }
+    pub fn destroy(mut self, gpu: &mut GpuDevice) {
+        self.copies.destroy(gpu);
+        std::mem::take(&mut self.set).destroy(gpu);
         let _ = gpu.destroy_render_pipeline(self.rgba_pipe);
         let _ = gpu.destroy_render_pipeline(self.palette_pipe);
         let _ = gpu.destroy_render_pipeline(self.mesh_caster_pipe);

@@ -76,6 +76,11 @@ impl<S: EncodeSet> EncodeCopies<S> {
         Ok(())
     }
 
+    /// Every superseded and spare set (not the pass's current one), for memory accounting.
+    pub(crate) fn sets(&self) -> impl Iterator<Item = &S> {
+        self.in_flight.iter().map(|(_, set)| set).chain(&self.spare)
+    }
+
     /// Frees every superseded and spare set (not the pass's current one).
     pub(crate) fn destroy(&mut self, gpu: &mut GpuDevice) {
         self.users.clear();
@@ -86,4 +91,22 @@ impl<S: EncodeSet> EncodeCopies<S> {
             set.destroy(gpu);
         }
     }
+}
+
+/// Hands each retired item whose encoders have all finished to `free`, and keeps the rest with the
+/// encoders still open.
+pub(crate) fn free_finished<T>(
+    items: &mut Vec<(Vec<EncoderLifecycleToken>, T)>,
+    mut free: impl FnMut(T),
+) {
+    let mut kept = Vec::with_capacity(items.len());
+    for (mut users, item) in items.drain(..) {
+        users.retain(|t| !t.is_finished());
+        if users.is_empty() {
+            free(item);
+        } else {
+            kept.push((users, item));
+        }
+    }
+    *items = kept;
 }

@@ -5,15 +5,16 @@
 
 use std::collections::BTreeMap;
 
+use crate::encode_copies::free_finished;
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindGroupLayoutHandle, BindingKind, BindingResource, BlendComponent, BlendFactor, BlendMode,
     BlendOperation, BlendState, BufferDesc, BufferHandle, BufferRingDesc, BufferUsage,
-    ColorAttachment, ColorTargetState, CullMode, DynamicBufferRing, FrameEncoder, GpuDevice,
-    GpuError, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle,
-    RingSlice, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, TextureDesc, TextureFormat,
-    TextureHandle, TextureUsage,
+    ColorAttachment, ColorTargetState, CullMode, DynamicBufferRing, EncoderLifecycleToken,
+    FrameEncoder, GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, RenderPipelineHandle, RingSlice, ShaderDesc, ShaderHandle, ShaderStages,
+    StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureUsage,
 };
 pub use engine_material::{
     Blend, HookSource, MaterialDef, MaterialInstance2d, Parameter, Stage, TextureDef,
@@ -495,11 +496,18 @@ pub struct MaterialLibrary2d {
     surface_bgl: BindGroupLayoutHandle,
     effect_ubo: BufferHandle,
     ubo_ring: Option<DynamicBufferRing>,
-    in_flight_rings: [Vec<DynamicBufferRing>; 3],
+    /// Rings replaced by a grown one, with the encoders that may still read them (as for textures).
+    in_flight_rings: [Vec<(Vec<EncoderLifecycleToken>, DynamicBufferRing)>; 3],
     in_flight_bgs: [Vec<BindGroupHandle>; 3],
-    in_flight_textures: [Vec<TextureHandle>; 3],
-    in_flight_programs: [Vec<CompiledMaterial2d>; 3],
+    /// Retired scratch textures, with the encoders that may still use them: each is destroyed when
+    /// its slot comes round again and all of those encoders have finished.
+    in_flight_textures: [Vec<(Vec<EncoderLifecycleToken>, TextureHandle)>; 3],
+    /// Programs replaced or removed, with the encoders that may still use them (as for textures).
+    in_flight_programs: [Vec<(Vec<EncoderLifecycleToken>, CompiledMaterial2d)>; 3],
     frame_slot: usize,
+    /// Encoders a material was recorded into that may still be open. While any is,
+    /// [`Self::begin_frame`] keeps the uniform ring's partition, whose slots those encoders read.
+    open_encoders: Vec<EncoderLifecycleToken>,
     dummy_palette_tex: TextureHandle,
     scratch_tex: Option<(TextureHandle, u32, u32)>,
     post_scratch_pool: Vec<(TextureHandle, u32, u32, bool)>,
@@ -581,6 +589,7 @@ impl MaterialLibrary2d {
                 in_flight_textures: [Vec::new(), Vec::new(), Vec::new()],
                 in_flight_programs: [Vec::new(), Vec::new(), Vec::new()],
                 frame_slot: 0,
+                open_encoders: Vec::new(),
                 dummy_palette_tex,
                 scratch_tex: None,
                 post_scratch_pool: Vec::new(),
@@ -629,21 +638,39 @@ impl MaterialLibrary2d {
         for bg in self.in_flight_bgs[self.frame_slot].drain(..) {
             let _ = gpu.destroy_bind_group(bg);
         }
-        for ring in self.in_flight_rings[self.frame_slot].drain(..) {
+        free_finished(&mut self.in_flight_rings[self.frame_slot], |ring| {
             let _ = ring.destroy(gpu);
-        }
-        for tex in self.in_flight_textures[self.frame_slot].drain(..) {
+        });
+        free_finished(&mut self.in_flight_textures[self.frame_slot], |tex| {
             let _ = gpu.destroy_texture(tex);
-        }
-        for prog in self.in_flight_programs[self.frame_slot].drain(..) {
+        });
+        free_finished(&mut self.in_flight_programs[self.frame_slot], |prog| {
             prog.destroy(gpu);
-        }
-        if let Some(ring) = &mut self.ubo_ring {
+        });
+        self.open_encoders.retain(|t| !t.is_finished());
+        if self.open_encoders.is_empty()
+            && let Some(ring) = &mut self.ubo_ring
+        {
             ring.begin_frame();
         }
         for slot in &mut self.post_scratch_pool {
             slot.3 = false;
         }
+    }
+
+    /// Records that `enc` uses this library's ring, scratch textures and programs.
+    fn note_encoder(&mut self, enc: &FrameEncoder) {
+        let token = enc.lifecycle_token();
+        if !self.open_encoders.iter().any(|t| t.same_encoder(&token)) {
+            self.open_encoders.push(token);
+        }
+    }
+
+    /// The encoders a material was recorded into that are still open: what something retired now
+    /// must outlive.
+    fn open_users(&mut self) -> Vec<EncoderLifecycleToken> {
+        self.open_encoders.retain(|t| !t.is_finished());
+        self.open_encoders.clone()
     }
 
     fn write_effect_ring(
@@ -686,7 +713,8 @@ impl MaterialLibrary2d {
                 },
             )?;
             let old_ring = std::mem::replace(ring, new_ring);
-            self.in_flight_rings[self.frame_slot].push(old_ring);
+            let users = self.open_users();
+            self.in_flight_rings[self.frame_slot].push((users, old_ring));
         }
         self.ubo_ring
             .as_mut()
@@ -719,7 +747,8 @@ impl MaterialLibrary2d {
                 &mut self.post_scratch_pool[idx],
                 (new_tex, width, height, true),
             );
-            self.in_flight_textures[self.frame_slot].push(old.0);
+            let users = self.open_users();
+            self.in_flight_textures[self.frame_slot].push((users, old.0));
             return Ok(new_tex);
         }
         let idx = self.post_scratch_pool.len();
@@ -971,7 +1000,8 @@ impl MaterialLibrary2d {
             Ok(prog) => {
                 let id = prog.def.id.clone();
                 if let Some(old) = self.materials.insert(id, prog) {
-                    self.in_flight_programs[self.frame_slot].push(old);
+                    let users = self.open_users();
+                    self.in_flight_programs[self.frame_slot].push((users, old));
                 }
                 Ok(revision)
             }
@@ -985,7 +1015,8 @@ impl MaterialLibrary2d {
     /// Removes and retires a registered material by `id`. Returns `true` if `id` existed.
     pub fn unregister(&mut self, _gpu: &mut GpuDevice, id: &str) -> bool {
         if let Some(old) = self.materials.remove(id) {
-            self.in_flight_programs[self.frame_slot].push(old);
+            let users = self.open_users();
+            self.in_flight_programs[self.frame_slot].push((users, old));
             true
         } else {
             false
@@ -1013,7 +1044,8 @@ impl MaterialLibrary2d {
             ..TextureDesc::default()
         })?;
         if let Some((old_tex, _, _)) = self.scratch_tex.replace((new_tex, width, height)) {
-            self.in_flight_textures[self.frame_slot].push(old_tex);
+            let users = self.open_users();
+            self.in_flight_textures[self.frame_slot].push((users, old_tex));
         }
         Ok(new_tex)
     }
@@ -1179,6 +1211,7 @@ impl MaterialLibrary2d {
         rect_px: Option<[u32; 4]>,
         view: PostMaterialView2d,
     ) -> Result<Stage, GpuError> {
+        self.note_encoder(enc);
         let (target_w, target_h) = gpu.texture_dimensions(target_tex)?;
         let (pipeline, aux_bg, stage, values, color) = {
             let prog = self
@@ -1483,6 +1516,7 @@ impl MaterialLibrary2d {
         dst_origin_px: [u32; 2],
         out_tex: TextureHandle,
     ) -> Result<(), GpuError> {
+        self.note_encoder(enc);
         let [sx, sy, fw, fh] = source_rect_px;
         let [dx, dy] = dst_origin_px;
         if fw == 0 || fh == 0 {
@@ -1637,17 +1671,17 @@ impl MaterialLibrary2d {
             }
         }
         for slot in &mut self.in_flight_rings {
-            for ring in slot.drain(..) {
+            for (_, ring) in slot.drain(..) {
                 let _ = ring.destroy(gpu);
             }
         }
         for slot in &mut self.in_flight_textures {
-            for tex in slot.drain(..) {
+            for (_, tex) in slot.drain(..) {
                 let _ = gpu.destroy_texture(tex);
             }
         }
         for slot in &mut self.in_flight_programs {
-            for prog in slot.drain(..) {
+            for (_, prog) in slot.drain(..) {
                 prog.destroy(gpu);
             }
         }

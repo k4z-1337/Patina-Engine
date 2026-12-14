@@ -9381,3 +9381,599 @@ fn shadow_2d_pass_resize_keeps_the_mask_an_open_encoder_uses() {
     pass.destroy(&mut gpu).unwrap();
     assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
 }
+
+/// `MaterialLibrary2d::begin_frame` used to count frames, not finished encoders: after three calls
+/// with an encoder still open, a later post material reused that encoder's uniform slot, and a
+/// scratch texture, uniform ring or hot-reloaded program it had retired was destroyed under it.
+#[test]
+fn material_2d_library_keeps_what_an_open_encoder_uses_across_frames() {
+    use std::collections::BTreeMap;
+
+    use engine_gpu::{GpuDevice, NegotiationPolicy};
+    use engine_gpu_2d::{
+        MaterialBlend2d, MaterialDef, MaterialImage2d, MaterialLibrary2d, MaterialParameter2d,
+        MaterialStage2d, MaterialTextureDef2d, MaterialUniformDef2d,
+    };
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    let def = MaterialDef {
+        id: "tint".to_owned(),
+        shader: "materials/tint.wgsl".to_owned(),
+        stage: MaterialStage2d::PostFog,
+        blend: MaterialBlend2d::Replace,
+        vertex_hook: false,
+        uniforms: vec![MaterialUniformDef2d {
+            name: "tint".to_owned(),
+            default: MaterialParameter2d::Vec4([0.0, 0.0, 0.0, 1.0]),
+        }],
+        textures: vec![MaterialTextureDef2d {
+            name: "mask".to_owned(),
+            path: "textures/mask.png".to_owned(),
+        }],
+    };
+    let wgsl = "fn material_fragment(pixel: vec2<i32>, _uv: vec2<f32>, base: vec4<f32>) -> vec4<f32> {\n    return vec4<f32>(param_tint().rgb * tex_mask(vec2<i32>(0, 0)).r, 1.0);\n}\n";
+    let white = || [MaterialImage2d::new(1, 1, vec![255; 4])];
+    let tint = |rgb: [f32; 3]| {
+        BTreeMap::from([(
+            "tint".to_owned(),
+            MaterialParameter2d::Vec4([rgb[0], rgb[1], rgb[2], 1.0]),
+        )])
+    };
+    let (red, green) = (tint([1.0, 0.0, 0.0]), tint([0.0, 1.0, 0.0]));
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut lib = MaterialLibrary2d::new(&mut gpu).unwrap();
+    lib.register(&mut gpu, def.clone(), wgsl, &white()).unwrap();
+    let dst_a = overlap_target(&mut gpu, 16);
+    let dst_b = overlap_target(&mut gpu, 16);
+    let dst_c = overlap_target(&mut gpu, 32);
+
+    // Slot reuse: A stays open for three frames while B draws green and submits each frame.
+    lib.begin_frame(&mut gpu);
+    let mut enc_a = gpu.create_encoder("mat_open_a");
+    lib.encode_post_material(&mut gpu, &mut enc_a, "tint", &red, dst_a, None)
+        .unwrap();
+    for _ in 0..3 {
+        lib.begin_frame(&mut gpu);
+        let mut enc_b = gpu.create_encoder("mat_b");
+        lib.encode_post_material(&mut gpu, &mut enc_b, "tint", &green, dst_b, None)
+            .unwrap();
+        gpu.try_submit(enc_b).unwrap();
+    }
+    gpu.try_submit(enc_a).unwrap();
+    assert_eq!(
+        overlap_texel(&mut gpu, dst_a, 16, 8, 8),
+        RED,
+        "the open encoder keeps its tint"
+    );
+
+    // A scratch texture replaced at another size while A is open.
+    lib.begin_frame(&mut gpu);
+    let mut enc_a = gpu.create_encoder("mat_scratch_a");
+    lib.encode_post_material(&mut gpu, &mut enc_a, "tint", &red, dst_a, None)
+        .unwrap();
+    lib.begin_frame(&mut gpu);
+    let mut enc_b = gpu.create_encoder("mat_scratch_b");
+    lib.encode_post_material(&mut gpu, &mut enc_b, "tint", &green, dst_c, None)
+        .unwrap();
+    gpu.try_submit(enc_b).unwrap();
+    for _ in 0..3 {
+        lib.begin_frame(&mut gpu);
+    }
+    gpu.try_submit(enc_a)
+        .expect("a scratch replaced while an encoder was open must outlive it");
+
+    // A hot reload while A is open.
+    let mut enc_a = gpu.create_encoder("mat_reload_a");
+    lib.encode_post_material(&mut gpu, &mut enc_a, "tint", &red, dst_a, None)
+        .unwrap();
+    lib.register(&mut gpu, def.clone(), wgsl, &white()).unwrap();
+    for _ in 0..3 {
+        lib.begin_frame(&mut gpu);
+    }
+    gpu.try_submit(enc_a)
+        .expect("a program replaced while an encoder was open must outlive it");
+
+    // Enough materials on one open encoder to outgrow the uniform ring, then three frames.
+    // Each material takes 768 bytes of a 64 KiB frame partition.
+    let mut enc = gpu.create_encoder("mat_grow");
+    for _ in 0..120 {
+        lib.encode_post_material(&mut gpu, &mut enc, "tint", &red, dst_a, None)
+            .unwrap();
+    }
+    for _ in 0..3 {
+        lib.begin_frame(&mut gpu);
+    }
+    gpu.try_submit(enc)
+        .expect("a ring grown while an encoder was open must outlive it");
+    assert_eq!(overlap_texel(&mut gpu, dst_a, 16, 8, 8), RED);
+
+    for t in [dst_a, dst_b, dst_c] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    lib.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Two `WorldBloom2dPass` blooms before one submit, on one encoder or on two submitted out of
+/// order, each use their own settings: both used to queue-write into one set of uniforms, so the
+/// first target took the second bloom's intensity. A bloom at another scene size used to destroy
+/// the pyramid an open encoder still used. Copies are kept for reuse.
+#[test]
+fn world_bloom_2d_pass_overlapping_encodes_keep_their_own_settings_and_chain() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureHandle};
+    use engine_gpu_2d::{BloomSettings2d, LookQuality2d, WorldBloom2dPass};
+
+    let faint = BloomSettings2d {
+        enabled: true,
+        threshold: 0.0,
+        intensity: 0.01,
+        levels: 1,
+        down_offset: 2.0,
+        up_offset: 0.5625,
+    };
+    let strong = BloomSettings2d {
+        intensity: 2.0,
+        ..faint
+    };
+    let grey = |gpu: &mut GpuDevice, t: TextureHandle, side: usize| {
+        gpu.write_texture_2d(t, &[80, 80, 80, 255].repeat(side * side))
+            .unwrap();
+    };
+    let centre = |gpu: &mut GpuDevice, t: TextureHandle| overlap_texel(gpu, t, 16, 8, 8)[0];
+    let q = LookQuality2d::High;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut wb = WorldBloom2dPass::new(&mut gpu).unwrap();
+    let dst_a = overlap_target(&mut gpu, 16);
+    let dst_b = overlap_target(&mut gpu, 16);
+    let dst_c = overlap_target(&mut gpu, 32);
+
+    let round = |gpu: &mut GpuDevice, wb: &mut WorldBloom2dPass| {
+        grey(gpu, dst_a, 16);
+        grey(gpu, dst_b, 16);
+        let mut enc = gpu.create_encoder("bloom_overlap_one");
+        wb.apply(gpu, &mut enc, dst_a, [16, 16], [0, 0], 1, q, &faint)
+            .unwrap();
+        wb.apply(gpu, &mut enc, dst_b, [16, 16], [0, 0], 1, q, &strong)
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        let (a, b) = (centre(gpu, dst_a), centre(gpu, dst_b));
+        assert!(a <= 90, "first bloom on a shared encoder stays faint: {a}");
+        assert!(b >= 200, "second bloom on a shared encoder is strong: {b}");
+
+        grey(gpu, dst_a, 16);
+        grey(gpu, dst_b, 16);
+        let mut first = gpu.create_encoder("bloom_overlap_first");
+        wb.apply(gpu, &mut first, dst_a, [16, 16], [0, 0], 1, q, &faint)
+            .unwrap();
+        let mut second = gpu.create_encoder("bloom_overlap_second");
+        wb.apply(gpu, &mut second, dst_b, [16, 16], [0, 0], 1, q, &strong)
+            .unwrap();
+        gpu.try_submit(second).unwrap();
+        gpu.try_submit(first).unwrap();
+        let (a, b) = (centre(gpu, dst_a), centre(gpu, dst_b));
+        assert!(a <= 90, "older encoder submitted last stays faint: {a}");
+        assert!(b >= 200, "newer encoder submitted first is strong: {b}");
+    };
+    round(&mut gpu, &mut wb);
+    let after_first = gpu.resource_stats();
+    round(&mut gpu, &mut wb);
+    assert_eq!(
+        gpu.resource_stats(),
+        after_first,
+        "a repeat reuses the kept copies"
+    );
+
+    // Another scene size on the same open encoder.
+    grey(&mut gpu, dst_a, 16);
+    grey(&mut gpu, dst_c, 32);
+    let mut enc = gpu.create_encoder("bloom_resize");
+    wb.apply(&mut gpu, &mut enc, dst_a, [16, 16], [0, 0], 1, q, &faint)
+        .unwrap();
+    wb.apply(&mut gpu, &mut enc, dst_c, [32, 32], [0, 0], 1, q, &strong)
+        .unwrap();
+    gpu.try_submit(enc)
+        .expect("a bloom at another size must not destroy the chain an open encoder uses");
+
+    for t in [dst_a, dst_b, dst_c] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    wb.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Two `PostScreenEffects2dPass` contact-shadow draws before one submit each use their own
+/// colour: both used to queue-write into one uniform, so the first target took the second's
+/// colour. A draw at another target size used to destroy the snapshot and uniform an open
+/// encoder still used, for contacts and for ground-focus depth of field alike.
+#[test]
+fn post_screen_effects_2d_pass_overlapping_encodes_keep_their_own_slots() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureHandle};
+    use engine_gpu_2d::{GroundFocus2d, PostContact2d, PostScreenEffects2dPass};
+
+    let contacts = [PostContact2d {
+        center: [0.5, 0.5],
+        radius: [0.5, 0.5],
+    }];
+    let focus = GroundFocus2d {
+        center_y: 0.5,
+        half_width: 0.1,
+        max_radius_px: 4.0,
+    };
+    let white = |gpu: &mut GpuDevice, t: TextureHandle, side: usize| {
+        gpu.write_texture_2d(t, &[255; 4].repeat(side * side))
+            .unwrap();
+    };
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    let is_red = |p: [u8; 4]| p[0] > 200 && p[2] < 50;
+    let is_blue = |p: [u8; 4]| p[2] > 200 && p[0] < 50;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut se = PostScreenEffects2dPass::new(&mut gpu).unwrap();
+    let dst_a = overlap_target(&mut gpu, 16);
+    let dst_b = overlap_target(&mut gpu, 16);
+    let dst_c = overlap_target(&mut gpu, 32);
+    let full = [0, 0, 16, 16];
+
+    let round = |gpu: &mut GpuDevice, se: &mut PostScreenEffects2dPass| {
+        white(gpu, dst_a, 16);
+        white(gpu, dst_b, 16);
+        let mut enc = gpu.create_encoder("fx_overlap_one");
+        se.encode_contacts(gpu, &mut enc, dst_a, [16, 16], full, &contacts, RED)
+            .unwrap();
+        se.encode_contacts(gpu, &mut enc, dst_b, [16, 16], full, &contacts, BLUE)
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        let (a, b) = (
+            overlap_texel(gpu, dst_a, 16, 8, 8),
+            overlap_texel(gpu, dst_b, 16, 8, 8),
+        );
+        assert!(is_red(a), "first contacts on a shared encoder: {a:?}");
+        assert!(is_blue(b), "second contacts on a shared encoder: {b:?}");
+
+        white(gpu, dst_a, 16);
+        white(gpu, dst_b, 16);
+        let mut first = gpu.create_encoder("fx_overlap_first");
+        se.encode_contacts(gpu, &mut first, dst_a, [16, 16], full, &contacts, RED)
+            .unwrap();
+        let mut second = gpu.create_encoder("fx_overlap_second");
+        se.encode_contacts(gpu, &mut second, dst_b, [16, 16], full, &contacts, BLUE)
+            .unwrap();
+        gpu.try_submit(second).unwrap();
+        gpu.try_submit(first).unwrap();
+        let (a, b) = (
+            overlap_texel(gpu, dst_a, 16, 8, 8),
+            overlap_texel(gpu, dst_b, 16, 8, 8),
+        );
+        assert!(is_red(a), "older encoder submitted last: {a:?}");
+        assert!(is_blue(b), "newer encoder submitted first: {b:?}");
+    };
+    round(&mut gpu, &mut se);
+    let after_first = gpu.resource_stats();
+    round(&mut gpu, &mut se);
+    assert_eq!(
+        gpu.resource_stats(),
+        after_first,
+        "a repeat reuses the kept copies"
+    );
+
+    // Another target size on the same open encoder, for contacts and for depth of field.
+    let mut enc = gpu.create_encoder("fx_resize");
+    se.encode_contacts(&mut gpu, &mut enc, dst_a, [16, 16], full, &contacts, RED)
+        .unwrap();
+    se.encode_contacts(
+        &mut gpu,
+        &mut enc,
+        dst_c,
+        [32, 32],
+        [0, 0, 32, 32],
+        &contacts,
+        BLUE,
+    )
+    .unwrap();
+    se.encode_ground_focus_dof(&mut gpu, &mut enc, dst_a, [16, 16], full, focus)
+        .unwrap();
+    se.encode_ground_focus_dof(&mut gpu, &mut enc, dst_c, [32, 32], [0, 0, 32, 32], focus)
+        .unwrap();
+    gpu.try_submit(enc)
+        .expect("a draw at another size must not destroy what an open encoder uses");
+
+    for t in [dst_a, dst_b, dst_c] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    se.destroy(&mut gpu).unwrap();
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Shared setup for the `ProxyMask2dPass` / `OcclusionMap2dPass` overlap tests: box casters on a
+/// white 1x1 texture, lit from one direction.
+mod proxy_overlap {
+    use engine_gpu::{GpuDevice, TextureDesc, TextureFormat, TextureHandle, TextureUsage};
+    use engine_gpu_2d::{
+        IRect2d, LightProxy2d, LightingSettings2d, LookQuality2d, OcclusionFrame2d, PartShape2d,
+        ProxyCasterInput2d, ProxyMaskFrame2d, ProxyPart2d, ShadowSettings2d,
+    };
+
+    pub fn white_1x1(gpu: &mut GpuDevice) -> TextureHandle {
+        let t = gpu
+            .create_texture(&TextureDesc {
+                label: "proxy_overlap_1x1".to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        gpu.write_texture_2d(t, &[255; 4]).unwrap();
+        t
+    }
+    pub fn casters(tex: TextureHandle, n: u64) -> Vec<ProxyCasterInput2d> {
+        (1..=n)
+            .map(|id| {
+                ProxyCasterInput2d::rgba_proxy(
+                    id,
+                    tex,
+                    [1, 1],
+                    [0.0, 0.0],
+                    [8.0, 12.0],
+                    LightProxy2d::new(vec![ProxyPart2d::new(PartShape2d::Box {
+                        min: [-3.0, -3.0, 0.0],
+                        max: [3.0, 0.0, 10.0],
+                    })]),
+                )
+            })
+            .collect()
+    }
+    pub fn mask_frame<'a>(
+        size: u32,
+        origin_x: i64,
+        settings: &'a ShadowSettings2d,
+        casters: &'a [ProxyCasterInput2d],
+    ) -> ProxyMaskFrame2d<'a> {
+        ProxyMaskFrame2d {
+            target_size: [size, size],
+            target_origin_texels: [origin_x, 0],
+            art_zoom: 1,
+            density: 1,
+            direction: Some([0.5, 0.25]),
+            contact_strength: 1.0,
+            shadow_bias_px: 0.5,
+            shadow_settings: settings,
+            casters,
+        }
+    }
+    pub fn occ_frame<'a>(
+        view: IRect2d,
+        lighting: &'a LightingSettings2d,
+        shadows: &'a ShadowSettings2d,
+        casters: &'a [ProxyCasterInput2d],
+    ) -> OcclusionFrame2d<'a> {
+        OcclusionFrame2d {
+            view_rect: view,
+            art_zoom: 1,
+            quality: LookQuality2d::Medium,
+            lights: [Some((1, [0.5, 0.25])), None],
+            extra_receiver_and_caster_height: 0.0,
+            lighting_settings: lighting,
+            shadow_settings: shadows,
+            sprites: casters,
+            oblique_meshes: &[],
+        }
+    }
+    /// A copy target for a `side` texture of `format`.
+    pub fn snapshot(gpu: &mut GpuDevice, w: u32, h: u32, format: TextureFormat) -> TextureHandle {
+        gpu.create_texture(&TextureDesc {
+            label: "proxy_overlap_snapshot".to_owned(),
+            width: w,
+            height: h,
+            format,
+            usage: TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap()
+    }
+}
+
+/// Two `ProxyMask2dPass` masks before one submit each draw their own view: both used to
+/// queue-write their uniform and instances into the same buffers, so the first mask drew the
+/// second view's shadows. A mask at another size, or one that outgrew the instance buffer, used to
+/// destroy what an open encoder still drew into or from.
+#[test]
+fn proxy_mask_2d_pass_overlapping_encodes_keep_their_own_view() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureFormat};
+    use engine_gpu_2d::{ProxyMask2dPass, ShadowSettings2d};
+    use proxy_overlap::{casters, mask_frame, snapshot, white_1x1};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let tex = white_1x1(&mut gpu);
+    let mut pm = ProxyMask2dPass::new(&mut gpu, 16, 16).unwrap();
+    let ss = ShadowSettings2d::default();
+    let one = casters(tex, 1);
+    let many = casters(tex, 20);
+
+    // References: the mask seen from x = 0 and from x = 4, each alone.
+    let mut reference = Vec::new();
+    for origin in [0, 4] {
+        let mut enc = gpu.create_encoder("pm_reference");
+        pm.encode(&mut gpu, &mut enc, &mask_frame(16, origin, &ss, &one))
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        reference.push(gpu.readback_texture_bytes(pm.mask_texture()).unwrap());
+    }
+    assert!(
+        reference[0].iter().any(|&b| b > 0),
+        "the caster casts a shadow"
+    );
+    assert_ne!(reference[0], reference[1], "the two views differ");
+    let snap_a = snapshot(&mut gpu, 16, 16, TextureFormat::R8Unorm);
+    let snap_b = snapshot(&mut gpu, 16, 16, TextureFormat::R8Unorm);
+
+    let round = |gpu: &mut GpuDevice, pm: &mut ProxyMask2dPass| {
+        let mut enc = gpu.create_encoder("pm_overlap_one");
+        pm.encode(gpu, &mut enc, &mask_frame(16, 0, &ss, &one))
+            .unwrap();
+        enc.copy_texture_to_texture_mip(gpu, pm.mask_texture(), 0, snap_a, 0, 16, 16)
+            .unwrap();
+        pm.encode(gpu, &mut enc, &mask_frame(16, 4, &ss, &one))
+            .unwrap();
+        enc.copy_texture_to_texture_mip(gpu, pm.mask_texture(), 0, snap_b, 0, 16, 16)
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        assert_eq!(
+            gpu.readback_texture_bytes(snap_a).unwrap(),
+            reference[0],
+            "first mask"
+        );
+        assert_eq!(
+            gpu.readback_texture_bytes(snap_b).unwrap(),
+            reference[1],
+            "second mask"
+        );
+
+        let mut first = gpu.create_encoder("pm_overlap_first");
+        pm.encode(gpu, &mut first, &mask_frame(16, 0, &ss, &one))
+            .unwrap();
+        first
+            .copy_texture_to_texture_mip(gpu, pm.mask_texture(), 0, snap_a, 0, 16, 16)
+            .unwrap();
+        let mut second = gpu.create_encoder("pm_overlap_second");
+        pm.encode(gpu, &mut second, &mask_frame(16, 4, &ss, &one))
+            .unwrap();
+        gpu.try_submit(second).unwrap();
+        gpu.try_submit(first).unwrap();
+        assert_eq!(
+            gpu.readback_texture_bytes(snap_a).unwrap(),
+            reference[0],
+            "older encoder submitted last"
+        );
+    };
+    round(&mut gpu, &mut pm);
+    let after_first = gpu.resource_stats();
+    round(&mut gpu, &mut pm);
+    assert_eq!(
+        gpu.resource_stats(),
+        after_first,
+        "a repeat reuses the kept copies"
+    );
+
+    // Another size, then more casters than the instance buffer holds, on one open encoder.
+    let mut enc = gpu.create_encoder("pm_resize_grow");
+    pm.encode(&mut gpu, &mut enc, &mask_frame(16, 0, &ss, &one))
+        .unwrap();
+    pm.encode(&mut gpu, &mut enc, &mask_frame(32, 0, &ss, &one))
+        .unwrap();
+    pm.encode(&mut gpu, &mut enc, &mask_frame(32, 0, &ss, &many))
+        .unwrap();
+    gpu.try_submit(enc)
+        .expect("a resize or growth must not destroy what an open encoder uses");
+
+    for t in [tex, snap_a, snap_b] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    pm.destroy(&mut gpu);
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Two `OcclusionMap2dPass` maps before one submit each draw their own view: both used to
+/// queue-write their instances into the same buffer, so the first map drew the second view's
+/// casters. A map of another size used to destroy the map and depth an open encoder still drew.
+#[test]
+fn occlusion_map_2d_pass_overlapping_encodes_keep_their_own_maps() {
+    use engine_gpu::{GpuDevice, NegotiationPolicy, TextureFormat};
+    use engine_gpu_2d::{IRect2d, LightingSettings2d, OcclusionMap2dPass, ShadowSettings2d};
+    use proxy_overlap::{casters, occ_frame, snapshot, white_1x1};
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let tex = white_1x1(&mut gpu);
+    let mut occ = OcclusionMap2dPass::new(&mut gpu).unwrap();
+    let lighting = LightingSettings2d {
+        enabled: true,
+        ..LightingSettings2d::default()
+    };
+    let ss = ShadowSettings2d::default();
+    let one = casters(tex, 1);
+    let here = IRect2d::new(0, 0, 16, 16);
+    let shifted = IRect2d::new(4, 0, 20, 16);
+
+    // References: the map for each view alone (the same fitted size).
+    let mut reference = Vec::new();
+    let mut map_size = (0, 0);
+    for view in [here, shifted] {
+        let mut enc = gpu.create_encoder("occ_reference");
+        let stats = occ
+            .prepare_and_encode(&mut gpu, &mut enc, &occ_frame(view, &lighting, &ss, &one))
+            .unwrap();
+        assert_eq!(stats.active_maps, 1);
+        gpu.try_submit(enc).unwrap();
+        let map = occ.map_entry(0).unwrap().texture;
+        map_size = gpu.texture_dimensions(map).unwrap();
+        reference.push(gpu.readback_texture_bytes(map).unwrap());
+    }
+    assert_eq!(reference[0].len(), reference[1].len(), "one fitted size");
+    assert_ne!(reference[0], reference[1], "the two views differ");
+    let (w, h) = map_size;
+    let snap = snapshot(&mut gpu, w, h, TextureFormat::Rgba8Unorm);
+
+    let round = |gpu: &mut GpuDevice, occ: &mut OcclusionMap2dPass| {
+        let mut enc = gpu.create_encoder("occ_overlap_one");
+        occ.prepare_and_encode(gpu, &mut enc, &occ_frame(here, &lighting, &ss, &one))
+            .unwrap();
+        let map = occ.map_entry(0).unwrap().texture;
+        enc.copy_texture_to_texture_mip(gpu, map, 0, snap, 0, w, h)
+            .unwrap();
+        occ.prepare_and_encode(gpu, &mut enc, &occ_frame(shifted, &lighting, &ss, &one))
+            .unwrap();
+        gpu.try_submit(enc).unwrap();
+        assert_eq!(
+            gpu.readback_texture_bytes(snap).unwrap(),
+            reference[0],
+            "first map"
+        );
+        let map = occ.map_entry(0).unwrap().texture;
+        assert_eq!(
+            gpu.readback_texture_bytes(map).unwrap(),
+            reference[1],
+            "second map"
+        );
+    };
+    round(&mut gpu, &mut occ);
+    let after_first = gpu.resource_stats();
+    round(&mut gpu, &mut occ);
+    assert_eq!(
+        gpu.resource_stats(),
+        after_first,
+        "a repeat reuses the kept copies"
+    );
+
+    // A map of another size on the same open encoder.
+    let mut enc = gpu.create_encoder("occ_resize");
+    occ.prepare_and_encode(&mut gpu, &mut enc, &occ_frame(here, &lighting, &ss, &one))
+        .unwrap();
+    occ.prepare_and_encode(
+        &mut gpu,
+        &mut enc,
+        &occ_frame(IRect2d::new(0, 0, 32, 32), &lighting, &ss, &one),
+    )
+    .unwrap();
+    gpu.try_submit(enc)
+        .expect("a map of another size must not destroy the one an open encoder draws");
+
+    for t in [tex, snap] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    occ.destroy(&mut gpu);
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
