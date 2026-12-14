@@ -6567,6 +6567,99 @@ fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
     }
 }
 
+/// Guide with an asset type left without its `>` (`Asset<Item`), on a param or a signal's
+/// parameter, is refused alike by Studio's validation, MCP's `scene_validate` and Studio's script
+/// editor, with PS0001 "Expected `>`" where the `>` was expected; it used to compile as if closed
+/// (item 180). The closed type reports as the guide does, with no diagnostic in the editor, and
+/// the guide keeps its bytes.
+#[test]
+fn an_asset_type_left_open_is_refused_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+    let state = "  state greeted: Bool = false\n";
+    assert!(own.contains(state));
+    let after_state = |member: &str| own.replacen(state, &format!("{state}  {member}\n"), 1);
+    let param = |ty: &str| {
+        after_state(&format!(
+            "param bridge: {ty} = asset(\"items/bridge.item\")"
+        ))
+    };
+    let signal = |ty: &str| after_state(&format!("signal crossed(bridge: {ty}) # c"));
+
+    for (text, refused) in [
+        (param("Asset<Item"), Some((4, 28, "="))),
+        (
+            param("Asset<Item").replace('\n', "\r\n"),
+            Some((4, 28, "=")),
+        ),
+        (signal("Asset<Item"), Some((4, 36, ")"))),
+        (param("Asset<Item>"), None),
+        (signal("Asset < Item >"), None),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32, u32, u32)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    format!("{} {}", d.code, d.title),
+                    d.span.line,
+                    d.span.col,
+                    d.span.start,
+                    d.span.end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the guide keeps its bytes"
+        );
+        let Some((line, column, at)) = refused else {
+            assert_eq!(in_studio, as_own, "{text:?}");
+            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            continue;
+        };
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": "Expected `>`", "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+        assert_eq!(editor.len(), 1, "{text:?}: {editor:?}");
+        let (title, l, c, start, end) = editor[0].clone();
+        assert_eq!(
+            (title.as_str(), l, c),
+            ("PS0001 Expected `>`", line, column),
+            "{text:?}"
+        );
+        let bytes = &text[usize::try_from(start).unwrap()..usize::try_from(end).unwrap()];
+        assert_eq!(bytes, at, "{text:?}");
+    }
+}
+
 /// Guide with an empty stable ID, `@id("")`, is refused alike by Studio's validation, MCP's
 /// `scene_validate` and Studio's script editor, with PS0001 "Empty string in `@id(...)`" at its
 /// `""`; it used to compile, the state's saved under the key `""` (a handler's `@id` is not

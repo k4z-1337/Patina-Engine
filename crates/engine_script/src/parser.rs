@@ -863,6 +863,12 @@ impl Parser {
                     let (kind, _) = self.expect_ident("asset kind inside `Asset<...>`")?;
                     if matches!(self.peek().kind, TokKind::RAngle) {
                         self.bump();
+                    } else if !matches!(self.peek().kind, TokKind::GtEq) {
+                        // Its kind was written, its `>` not: told where the `>` was expected, as a
+                        // list's `)` is, and read on. (A missing kind is told on its own, as before,
+                        // and so is a `>` written against its `=`, read as one `>=`.)
+                        let sp = self.peek().span;
+                        self.error(sp, "Expected `>`", "Close asset type with `>`.");
                     }
                     Some(ScriptType::Asset(kind))
                 } else {
