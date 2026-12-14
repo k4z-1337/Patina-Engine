@@ -1,0 +1,4 @@
+[
+ {"file": "render-bench-current", "profile": "release", "features": "current", "target": "x86_64-unknown-linux-gnu", "bytes": 6603592},
+ {"file": "render-bench-lean", "profile": "release", "features": "lean", "target": "x86_64-unknown-linux-gnu", "bytes": 6810992}
+]

@@ -79,6 +79,8 @@ cargo run --locked -p engine_gpu_2d --example oblique_2d
 cargo run --locked -p engine_gpu_3d --example forward_plus_3d
 ```
 
+A head-to-head of `engine_gpu_2d` against the current renderer on the same scenes, Meadowbrook among them, has so far run only on software rasterizers. It makes no speed claim and lists what the lean renderer still refuses or drops. [Renderer head-to-head](docs/renderer-head-to-head.md)
+
 ## Project guides
 
 - Build, use and verify the combined Studio and SDK download. [Distribution guide](tools/distribution/README.md)

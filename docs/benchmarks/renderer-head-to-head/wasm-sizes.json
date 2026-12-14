@@ -1,0 +1,16 @@
+[
+ {
+  "bindgen_wasm_bytes": 3314192,
+  "brotli_bytes": 749135,
+  "cargo_wasm_bytes": 5522348,
+  "file": "render-bench-wasm-probe-current.wasm",
+  "wasm_opt": false
+ },
+ {
+  "bindgen_wasm_bytes": 3361222,
+  "brotli_bytes": 749480,
+  "cargo_wasm_bytes": 5339355,
+  "file": "render-bench-wasm-probe-lean.wasm",
+  "wasm_opt": false
+ }
+]
