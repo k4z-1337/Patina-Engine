@@ -27,7 +27,8 @@ pub fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register(Box::new(PrefabFormat))
 }
 
-/// The registry Studio and the MCP server share: every project format they know.
+/// The formats `engine_scene` owns: manifest, maps and prefabs. Studio and the MCP server use
+/// `engine_sprite::upgrade::project_registry()`, which adds the sprite formats to these.
 pub fn project_registry() -> Result<Registry, RegistryError> {
     let mut registry = Registry::new();
     register(&mut registry)?;

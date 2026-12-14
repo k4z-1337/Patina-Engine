@@ -39,6 +39,9 @@ pub enum Pivot {
     Pixels([i32; 2]),
 }
 
+/// The import settings version this build reads and writes.
+pub const IMPORT_SETTINGS_VERSION: u16 = 1;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImportSettings {
@@ -57,7 +60,7 @@ pub struct ImportSettings {
 impl Default for ImportSettings {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: IMPORT_SETTINGS_VERSION,
             hitboxes: Default::default(),
             layers: Layers::Merged,
             include_hidden: false,
@@ -76,7 +79,7 @@ impl ImportSettings {
     }
     pub fn validate(&self) -> Result<()> {
         self.hitboxes.validate().map_err(Error::new)?;
-        if self.schema_version != 1 {
+        if self.schema_version != IMPORT_SETTINGS_VERSION {
             return Err(Error::new("unsupported sprite import settings version"));
         }
         if self.padding > 64 {

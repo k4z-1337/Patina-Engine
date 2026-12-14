@@ -17,7 +17,7 @@ fn message(e: UpgradeError) -> String {
 }
 
 fn registry() -> Result<Registry, String> {
-    engine_scene::upgrade::project_registry().map_err(|e| e.to_string())
+    engine_sprite::upgrade::project_registry().map_err(|e| e.to_string())
 }
 
 impl StudioState {

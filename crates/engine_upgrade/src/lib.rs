@@ -89,6 +89,17 @@ pub trait Format: Send + Sync {
     fn required_path(&self) -> Option<&'static str> {
         None
     }
+    /// Whether a file of this format shows the folder is a Patina project, so a missing
+    /// required file (such as the manifest) is created. Assets that also live outside projects
+    /// (sprites, sidecars) say no: a folder of them alone is not offered an upgrade.
+    fn marks_project(&self) -> bool {
+        true
+    }
+    /// Whether this parsed document is really this format's, for a suffix other tools share. A
+    /// document it does not recognize is left out of the plan, untouched.
+    fn recognizes(&self, _doc: &Value) -> bool {
+        true
+    }
     /// The document's version. What a missing version means is the format's choice.
     fn version_of(&self, doc: &Value) -> Result<u32, String>;
     /// Writes `version` into the document.
@@ -295,6 +306,11 @@ impl Registry {
                             continue;
                         }
                     };
+                    if serde_json::from_slice::<Value>(&original)
+                        .is_ok_and(|doc| !one.format.recognizes(&doc))
+                    {
+                        continue;
+                    }
                     let (report, write) = upgrade_one(one, path, Some(original), &sorted);
                     if let Some(w) = write {
                         writes.insert(path.clone(), w);
@@ -317,7 +333,12 @@ impl Registry {
                 }
             }
         }
-        if !reports.is_empty() {
+        let marks_project = reports.iter().any(|rep| {
+            self.formats
+                .iter()
+                .any(|r| r.info.id == rep.format && r.format.marks_project())
+        });
+        if marks_project {
             for r in &self.formats {
                 if let Some(path) = r.format.required_path()
                     && !present.contains(path)

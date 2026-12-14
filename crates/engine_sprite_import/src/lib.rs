@@ -5,6 +5,7 @@
 mod cook;
 mod grid;
 pub mod psd;
+pub mod upgrade;
 pub use cook::{
     DecodedSource, catalog, catalog_with_images, catalog_with_sources, cook, cook_with_images,
     cook_with_sources, decode_png, decode_source,
@@ -36,6 +37,9 @@ pub const fn exceeds_webgl2_texture_side(width: u32, height: u32) -> bool {
 fn duration() -> u32 {
     100
 }
+
+/// The sprite recipe version this build reads and writes.
+pub const RECIPE_VERSION: u16 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,7 +224,7 @@ impl Recipe {
     }
     pub fn validate(&self) -> Result<(), String> {
         self.hitboxes.validate()?;
-        if self.version != 1 {
+        if self.version != RECIPE_VERSION {
             return Err(format!(
                 "unsupported sprite recipe version {}",
                 self.version

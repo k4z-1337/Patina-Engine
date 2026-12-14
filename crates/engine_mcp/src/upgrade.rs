@@ -1,5 +1,5 @@
 //! `project_upgrade`: Studio's project upgrade over MCP, through the same `engine_upgrade`
-//! operations and the same registry (`engine_scene::upgrade::project_registry`).
+//! operations and the same registry (`engine_sprite::upgrade::project_registry`).
 use crate::{
     schema::{Access, Tool},
     session::{arguments, failure},
@@ -54,7 +54,7 @@ fn upgrade_failure(e: UpgradeError) -> Value {
 }
 
 fn registry() -> Result<engine_upgrade::Registry, Value> {
-    engine_scene::upgrade::project_registry().map_err(|e| {
+    engine_sprite::upgrade::project_registry().map_err(|e| {
         failure(
             e.code,
             e.to_string(),
@@ -163,7 +163,7 @@ pub(crate) fn call(
 /// Whether the folder holds a project with something to upgrade (or an upgrade to restore).
 /// A new or empty folder, and a current project, offer none.
 pub(crate) fn offers_upgrade(root: &Path) -> bool {
-    let Ok(registry) = engine_scene::upgrade::project_registry() else {
+    let Ok(registry) = engine_sprite::upgrade::project_registry() else {
         return false;
     };
     fs::inspect(root, &registry).is_ok_and(|i| {

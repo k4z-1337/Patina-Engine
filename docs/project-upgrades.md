@@ -9,6 +9,11 @@ A Patina project made with an older Patina should open in a newer one. Each dura
 | Project manifest (`patina.project`) | `patina.project.json` | `format_version` (missing = 0) | 1 | 0, including no manifest at all |
 | Map (`patina.scene`) | `*.scene.json` | `schema_version` (missing = 1) | 1 | 0 |
 | Prefab (`patina.prefab`) | `prefabs/**/*.prefab.json` (any case) | `schema_version` (required) | 1 | 0 |
+| Sprite recipe (`patina.sprite_recipe`) | `*.sprite.json` | `version` (required) | 1 | (first version) |
+| Sprite import settings (`patina.sprite_import_settings`) | `*.ase.import.json`, `*.aseprite.import.json` | `schema_version` (missing = 1) | 1 | (first version) |
+| Lighting sidecar (`patina.lighting_sidecar`) | `*.lighting.json`, `*.proxy.json` | `version` (required) | 1 | (first version) |
+
+The sprite formats are at their first version, so they have no steps yet. Sprite files also live outside projects, so a folder holding only sprite files is not offered a manifest. An Aseprite sheet export saved under a `.sprite.json` name (top-level `frames` and `meta`, no `version`) is not a recipe, and is left out of the plan. Registering them means a newer file blocks the upgrade and is reported in the same place as every other format, and the next change to one of them adds its step beside it. They are registered by their owning crates (`engine_sprite_import`, `engine_aseprite`, `engine_sprite`), and `engine_sprite::upgrade::project_registry()` adds them to `engine_scene`'s formats. That combined registry is the one Studio and MCP use.
 
 A Preview 1 project has maps and scripts but no `patina.project.json`. Upgrading it creates the manifest. The manifest records:
 
@@ -24,11 +29,12 @@ Other durable data is not covered yet:
 
 - Scripts (`.pscript`) have no version, so their compiler reports anything it no longer accepts.
 - Save archives keep their own per-game migrations (`engine_save::Migrations`).
-- Sprite recipes, import settings, lighting sidecars, materials, destruction structures and debug bundles each still check, or skip, their own version. None of them registers upgrade steps yet.
+- Materials (`*.material.json`) and sound loop sidecars (`*.meta.json`) have no version field yet, so they cannot be registered until one is added.
+- Cooked destruction structures, replays and debug bundles each check their own version and are not registered yet.
 
 ## How an upgrade runs
 
-1. **Inspect, or dry-run.** The project folder is scanned. The scan skips links, dot folders (such as `.patina-upgrade`), the top-level `exports` and `target` folders, and the source-art folders Studio never lists (`art`, `art-tests`, `source`, `mannequin`, `masks`, `candidates`, `rejected`, `hd`). Names that are not UTF-8, folders deeper than 32 levels and unreadable entries are listed as skipped. A required file that exists as a link or folder blocks the upgrade rather than being created over. Each file is matched to the one format that owns it. The steps then run on a copy in memory, and the format's own reader checks the result. Nothing is written. The report lists every file with its version, its status, each step and change, warnings, anything that needs a person's decision, and a `plan_id`.
+1. **Inspect, or dry-run.** The project folder is scanned. The scan skips links, dot folders (such as `.patina-upgrade`) and the top-level `exports` and `target` folders. Source-art folders that Studio's Files panel hides, such as `art`, are scanned, because sprite files the engine loads live there. Names that are not UTF-8, folders deeper than 32 levels and unreadable entries are listed as skipped. A required file that exists as a link or folder blocks the upgrade rather than being created over. Each file is matched to the one format that owns it. The steps then run on a copy in memory, and the format's own reader checks the result. Nothing is written. The report lists every file with its version, its status, each step and change, warnings, anything that needs a person's decision, and a `plan_id`.
 2. **Blocking.** Any of the following blocks the whole upgrade, and nothing is written:
    - a file from a newer Patina (it is never rewritten);
    - a file older than the oldest version this build upgrades;
@@ -71,7 +77,7 @@ The owning crate implements `engine_upgrade::Format`. It supplies:
 - optionally `required_path`, for a file every current project has;
 - `finish`, which checks a document with the crate's own reader and returns the text to write.
 
-The host registers the format next to the others. Studio and MCP share `engine_scene::upgrade::project_registry()`. A crate `engine_scene` cannot depend on, such as a graphics crate, registers through the same trait from the host. Registration refuses duplicate IDs, steps at or past the current version, repeated steps and gaps in the chain.
+The format is registered next to the others. Studio and MCP share `engine_sprite::upgrade::project_registry()`, which starts from `engine_scene::upgrade::project_registry()`. A crate `engine_scene` cannot depend on registers through the same trait, as the sprite crates do. Registration refuses duplicate IDs, steps at or past the current version, repeated steps and gaps in the chain.
 
 Steps work on `serde_json::Value`, so keys a step does not know are kept. A format change ships its step, an old fixture and tests in the same change (see AGENTS.md).
 

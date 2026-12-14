@@ -40,19 +40,6 @@ pub const MAX_SCAN_DEPTH: u32 = 32;
 pub const MAX_HISTORY: usize = 256;
 /// Most skipped entries an inspection lists. A policy limit; the count is always exact.
 pub const MAX_SKIPPED_NOTES: usize = 64;
-/// Folders Studio's project scan never treats as project content, at any depth: source art and
-/// art review folders. The upgrade leaves them alone too.
-pub const SKIPPED_FOLDERS: [&str; 8] = [
-    "art",
-    "art-tests",
-    "source",
-    "mannequin",
-    "masks",
-    "candidates",
-    "rejected",
-    "hd",
-];
-
 const RECORD_FORMAT: &str = "patina.upgrade_record";
 const RECORD_VERSION: u32 = 1;
 const TMP_SUFFIX: &str = ".patina-upgrade-tmp";
@@ -135,8 +122,9 @@ pub fn scan(root: &Path) -> Result<Vec<String>, UpgradeError> {
 }
 
 /// Scans the project. Skips links, folders whose names start with a dot (such as
-/// [`UPGRADE_DIR`]), the top-level `exports` and `target` folders, and [`SKIPPED_FOLDERS`] at any
-/// depth. Names that are not UTF-8, folders deeper than [`MAX_SCAN_DEPTH`] and entries that
+/// [`UPGRADE_DIR`]), and the top-level `exports` and `target` folders. Source-art folders that
+/// Studio's Files panel hides are scanned, since sprite files the engine loads live there. Names
+/// that are not UTF-8, folders deeper than [`MAX_SCAN_DEPTH`] and entries that
 /// cannot be read are skipped with a note.
 pub fn scan_with_notes(root: &Path) -> Result<Scan, UpgradeError> {
     let mut scan = Scan::default();
@@ -200,7 +188,6 @@ pub fn scan_with_notes(root: &Path) -> Result<Scan, UpgradeError> {
             if kind.is_dir() {
                 let lower = name.to_ascii_lowercase();
                 let skipped = name.starts_with('.')
-                    || SKIPPED_FOLDERS.contains(&lower.as_str())
                     || (rel.is_empty() && matches!(lower.as_str(), "exports" | "target"));
                 if skipped {
                     continue;

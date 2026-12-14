@@ -712,3 +712,50 @@ impl Object {
 pub fn parse_presets(text: &str) -> Result<PresetTable, SidecarError> {
     serde_json::from_str(text).map_err(|e| SidecarError::Schema(format!("presets: {e}")))
 }
+
+/// Lighting sidecars (`*.lighting.json`, `*.proxy.json`) as an upgradeable project format.
+/// Version 1 is the first; a later version adds its step here.
+pub struct LightingSidecarFormat;
+
+impl engine_upgrade::Format for LightingSidecarFormat {
+    fn info(&self) -> engine_upgrade::FormatInfo {
+        engine_upgrade::FormatInfo {
+            id: "patina.lighting_sidecar",
+            name: "Lighting sidecar",
+            current: SIDECAR_VERSION,
+        }
+    }
+    fn owns(&self, path: &str) -> bool {
+        let lower = path.to_ascii_lowercase();
+        lower.ends_with(".lighting.json") || lower.ends_with(".proxy.json")
+    }
+    /// Sidecars also live outside projects.
+    fn marks_project(&self) -> bool {
+        false
+    }
+    /// The sidecar reader requires `version`, so a sidecar without one is refused.
+    fn version_of(&self, doc: &serde_json::Value) -> Result<u32, String> {
+        if !doc.is_object() {
+            return Err("The lighting sidecar is not a JSON object.".into());
+        }
+        if doc.get("version").is_none() {
+            return Err("The lighting sidecar has no `version`.".into());
+        }
+        engine_upgrade::version_field(doc, "version", 0)
+    }
+    fn set_version(&self, doc: &mut serde_json::Value, version: u32) {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("version".into(), serde_json::json!(version));
+        }
+    }
+    fn steps(&self) -> Vec<engine_upgrade::Step> {
+        Vec::new()
+    }
+    /// The sidecar reader must accept the result; the text is the sidecar's own.
+    fn finish(&self, doc: serde_json::Value) -> Result<String, String> {
+        let text = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+        Sidecar::from_json(&text)
+            .map(|s| s.to_json())
+            .map_err(|e| e.to_string())
+    }
+}

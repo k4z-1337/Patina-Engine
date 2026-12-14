@@ -1197,9 +1197,11 @@ name = "engine_aseprite"
 version = "0.1.0"
 dependencies = [
  "engine_core",
+ "engine_upgrade",
  "flate2",
  "png",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1688,6 +1690,7 @@ dependencies = [
  "engine_script",
  "engine_sprite_import",
  "engine_tilemap",
+ "engine_upgrade",
  "glam 0.34.3",
  "png",
  "serde",
@@ -1701,6 +1704,7 @@ version = "0.1.0"
 dependencies = [
  "engine_assets",
  "engine_core",
+ "engine_upgrade",
  "png",
  "serde",
  "serde_json",

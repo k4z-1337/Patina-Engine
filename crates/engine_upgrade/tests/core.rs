@@ -712,7 +712,7 @@ fn a_stopped_upgrade_that_placed_nothing_closes_without_touching_later_edits() {
 }
 
 #[test]
-fn the_scan_skips_art_folders_and_notes_what_it_cannot_read() {
+fn the_scan_reads_art_folders_and_notes_what_it_cannot_read() {
     let dir = old_project();
     let root = dir.path();
     write(root, "art/source.note.json", r#"{"version":9}"#);
@@ -724,15 +724,15 @@ fn the_scan_skips_art_folders_and_notes_what_it_cannot_read() {
         std::fs::write(root.join("notes").join(name), "{}").unwrap();
     }
     let inspection = fs::inspect(root, &registry()).unwrap();
-    assert!(
-        !inspection
-            .plan
-            .files
-            .iter()
-            .any(|f| f.path.contains("source") || f.path.contains("big")),
-        "folders Studio never treats as project content are left alone"
-    );
-    assert_eq!(inspection.plan.status, PlanStatus::Ready);
+    for path in ["art/source.note.json", "sprites/hd/big.note.json"] {
+        let f = inspection.plan.files.iter().find(|f| f.path == path);
+        assert_eq!(
+            f.map(|f| f.status),
+            Some(FileStatus::Future),
+            "files in source-art folders are read: {path}"
+        );
+    }
+    assert_eq!(inspection.plan.status, PlanStatus::Blocked);
     #[cfg(unix)]
     {
         assert_eq!(inspection.skipped_count, 1);

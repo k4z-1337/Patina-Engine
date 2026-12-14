@@ -273,3 +273,38 @@ fn an_upgrade_that_leaves_no_map_to_open_says_why() {
             .unwrap();
     assert_eq!((manifest["name"].as_str(), manifest["format_version"].as_u64()), (Some("Mapless"), Some(1)));
 }
+
+/// A sprite file from a newer Patina blocks the upgrade, read the same way by MCP and Studio
+/// through the shared registry, and nothing is written.
+#[test]
+fn a_newer_sprite_file_blocks_the_upgrade_in_mcp_and_studio() {
+    let project = preview_meadowbrook();
+    let root = project.path();
+    let recipe = r#"{"version": 2, "id": "hero", "name": "Hero", "sources": [], "layout": {"kind": "images"}}"#;
+    fs::create_dir_all(root.join("sprites")).unwrap();
+    fs::write(root.join("sprites/hero.sprite.json"), recipe).unwrap();
+    let mut c = on_folder(root, true, false, None);
+    let dry = upgrade(&mut c, json!({"operation": "dry_run"}), true);
+    assert_eq!(dry["plan"]["status"], "blocked");
+    let file = dry["plan"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "sprites/hero.sprite.json")
+        .unwrap()
+        .clone();
+    assert_eq!(file["format"], "patina.sprite_recipe");
+    assert_eq!(file["issue"]["code"], "upgrade.future_version");
+    let plan = dry["plan"]["plan_id"].clone();
+    let refused = upgrade(&mut c, json!({"operation": "apply", "plan_id": plan}), false);
+    assert_eq!(refused["code"], "upgrade.blocked");
+    drop(c);
+    assert!(!root.join("patina.project.json").exists());
+    assert_eq!(fs::read_to_string(root.join("sprites/hero.sprite.json")).unwrap(), recipe);
+
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let offer = studio.project_upgrade_offer().unwrap();
+    assert_eq!(offer.plan.status, engine_upgrade::PlanStatus::Blocked);
+    assert_eq!(offer.plan.plan_id, plan.as_str().unwrap());
+}

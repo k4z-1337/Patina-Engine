@@ -3,7 +3,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use engine_editor::StudioState;
-use engine_scene::upgrade::project_registry;
+use engine_sprite::upgrade::project_registry;
 use engine_upgrade::{PlanStatus, fs};
 
 #[test]
