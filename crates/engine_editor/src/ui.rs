@@ -7976,6 +7976,7 @@ mod place_browser_tests {
         }
     }
 
+    #[cfg(unix)]
     /// Opens Studio's "Open project" dialog as the Start screen's "Open project directory" does,
     /// clicks into its directory box, types `typed` and clicks "Open project": every accessible
     /// name and value the dialog then shows (none once it has closed, its error and the typed
@@ -8008,6 +8009,7 @@ mod place_browser_tests {
             .collect()
     }
 
+    #[cfg(unix)]
     /// What reopening keeps and a different project's open resets, with each held script's copy
     /// told apart only by whether it is the one held before (`before`) and the project folder
     /// `root` written as `<root>` (and its name, the project's name, as `<name>`), so sessions on
@@ -8054,6 +8056,7 @@ mod place_browser_tests {
         .replace(root.file_name().unwrap().to_str().unwrap(), "<name>")
     }
 
+    #[cfg(unix)]
     fn held_copies(s: &StudioState) -> Vec<(String, u64)> {
         s.scripts
             .documents
@@ -8062,6 +8065,7 @@ mod place_browser_tests {
             .collect()
     }
 
+    #[cfg(unix)]
     /// A Studio session on `root` (opened as written) with what a reopen keeps and another
     /// project's open resets: a script shown beside the map (its tab and the split), the Files
     /// filter as its box sets it, a renamed script that Undo File Action can put back, and,
@@ -8082,6 +8086,7 @@ mod place_browser_tests {
         studio
     }
 
+    #[cfg(unix)]
     /// The spellings of the current project's folder that the "Open project" dialog's directory
     /// box takes (it trims what is typed), each with the folder `root` (as Studio opened it).
     fn spellings(root: &std::path::Path, link: &std::path::Path) -> Vec<(&'static str, String)> {
