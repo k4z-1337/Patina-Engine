@@ -1,0 +1,66 @@
+# Project upgrades
+
+A Patina project made with an older Patina should open in a newer one. Each durable format a project keeps carries its own version. The module that owns a format registers small steps that each move it up one version (version 1 to 2, then 2 to 3). A thin orchestrator in `engine_upgrade` finds the old files, runs the right steps, checks the result and reports everything before anything is written.
+
+## What upgrades today
+
+| Format | Files | Version key | Current | Upgrades from |
+| --- | --- | --- | --- | --- |
+| Project manifest (`patina.project`) | `patina.project.json` | `format_version` (missing = 0) | 1 | 0, including no manifest at all |
+| Map (`patina.scene`) | `*.scene.json` | `schema_version` (missing = 1) | 1 | 0 |
+| Prefab (`patina.prefab`) | `prefabs/**/*.prefab.json` (any case) | `schema_version` (required) | 1 | 0 |
+
+A Preview 1 project has maps and scripts but no `patina.project.json`. Upgrading it creates the manifest. The manifest records:
+
+- the map Patina already opened first: Preview's `scenes/meadowbrook.scene.json`, or else the first map directly inside a top-level `maps` or `scenes` folder;
+- `include_sample_assets: true`, which keeps the sample catalog older projects show;
+- `format_version: 1`.
+
+An existing unversioned manifest keeps all of its keys, such as `name` and script `triggers`, and gains the same three. With the manifest in place, the MCP server opens the project without `--scene`. The real Preview 1 files used in the tests are in [`testdata/upgrade/preview1`](../testdata/upgrade/preview1/README.md).
+
+New projects start current. New empty projects, Studio's sample project and the distribution's Meadowbrook template all carry `format_version: 1`. A project whose manifest has a newer `format_version` (or one that is not a whole number) is refused when it is opened, by both Studio and the MCP server, with or without `--scene`. Nothing in it is read or written.
+
+Other durable data is not covered yet:
+
+- Scripts (`.pscript`) have no version, so their compiler reports anything it no longer accepts.
+- Save archives keep their own per-game migrations (`engine_save::Migrations`).
+- Sprite recipes, import settings, lighting sidecars, materials, destruction structures and debug bundles each still check, or skip, their own version. None of them registers upgrade steps yet.
+
+## How an upgrade runs
+
+1. **Inspect, or dry-run.** The project folder is scanned. The scan skips links, dot folders (such as `.patina-upgrade`), the top-level `exports` and `target` folders, and the source-art folders Studio never lists (`art`, `art-tests`, `source`, `mannequin`, `masks`, `candidates`, `rejected`, `hd`). Names that are not UTF-8, folders deeper than 32 levels and unreadable entries are listed as skipped. A required file that exists as a link or folder blocks the upgrade rather than being created over. Each file is matched to the one format that owns it. The steps then run on a copy in memory, and the format's own reader checks the result. Nothing is written. The report lists every file with its version, its status, each step and change, warnings, anything that needs a person's decision, and a `plan_id`.
+2. **Blocking.** Any of the following blocks the whole upgrade, and nothing is written:
+   - a file from a newer Patina (it is never rewritten);
+   - a file older than the oldest version this build upgrades;
+   - an unreadable file, or one that is not JSON;
+   - a failed step;
+   - an upgraded file that no longer loads;
+   - a decision that is still needed.
+3. **Apply.** Applying needs the `plan_id` of the dry run you reviewed. If the project changed since, the plan differs and the apply is refused. Only one upgrade or restore runs on a project at a time: each holds `.patina-upgrade/lock`, and a lock older than 10 minutes, left by a Patina that stopped, is taken over. Applying then:
+   - copies each original into `.patina-upgrade/<id>/before/` and writes `record.json` (actor, files, SHA-256 before and after, status, full report) and `report.txt`;
+   - writes each new file beside its target, checks the target's bytes again, and renames the new file into place;
+   - if any write, check or rename fails, puts every original back and removes created files. A file saved by someone else during the upgrade is never replaced.
+   Files already current are never rewritten. Running the upgrade again finds nothing to do.
+4. **Interrupted.** If the process stops part-way, the record stays `applying`. The next inspection reports it, and no new upgrade is applied until it is restored. Restoring an upgrade that stopped before placing any file closes it as `abandoned` and touches nothing.
+5. **Restore (undo).** Restore puts every original back from the backup and removes the files the upgrade created. It refuses, changing nothing, if any upgraded file was edited since, so later work is never overwritten.
+
+Studio and MCP commands for these steps are not wired yet. Today the upgrade runs through the `engine_upgrade` API, and its tests run it on the Preview 1 fixtures.
+
+## Adding a format or a version
+
+The owning crate implements `engine_upgrade::Format`. It supplies:
+
+- an ID, a name and the current version;
+- which paths the format owns;
+- where the version is kept, and what a missing version means;
+- its adjacent `Step`s;
+- optionally `required_path`, for a file every current project has;
+- `finish`, which checks a document with the crate's own reader and returns the text to write.
+
+The host registers the format next to the others. Studio and MCP share `engine_scene::upgrade::project_registry()`. A crate `engine_scene` cannot depend on, such as a graphics crate, registers through the same trait from the host. Registration refuses duplicate IDs, steps at or past the current version, repeated steps and gaps in the chain.
+
+Steps work on `serde_json::Value`, so keys a step does not know are kept. A format change ships its step, an old fixture and tests in the same change (see AGENTS.md).
+
+## Code and API compatibility
+
+This system upgrades project data, not Rust source. A game written in Rust against Patina's crates follows their changelogs and deprecation notes. Nothing rewrites source code automatically.

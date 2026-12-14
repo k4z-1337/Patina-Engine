@@ -227,6 +227,18 @@ Work that exists only in one checkout can be lost. Every agent working on Patina
 3. **Frequent never means broken.** Every push and merge keeps its gates honest. The README and HANDOFF rules still apply, commits stay attributed to Matthew with no AI boilerplate, and disk bookkeeping stays out of git. If a full merge is unsafe, merge the largest safe verified increment and name what remains.
 4. **Say what is not yet integrated.** Every check-in names any uncommitted, unpushed or unmerged work, and how long it has been outstanding.
 
+## HARD RULE — OLDER PROJECTS KEEP OPENING: FORMAT CHANGES SHIP THEIR MIGRATION (Matthew, 2026-12-13)
+
+Games made with an older Patina must upgrade to a newer one easily and safely. Every agent and human working on Patina keeps that true:
+
+1. **A format change ships its migration, old fixture and tests in the same slice.** Changing a durable project or game format means changing the meaning or shape of a project manifest, scene, prefab, script, asset or import metadata, material, animation or rig, terrain, destruction, networking schema, save, export setting, or any other file a project keeps. The same slice must bump that format's version, register the adjacent step in the owning module (`engine_upgrade::Format`), add a fixture of the old version, and add tests that upgrade it. Breaking older games without a migration is unfinished work.
+2. **Modular, not monolithic.** Each owning module registers its own small adjacent steps. The orchestrator in `engine_upgrade` stays thin. Adding a format never means editing a central converter.
+3. **Never silent, never destructive.** Opening an older project may read old versions in memory. Files are rewritten only through the reviewed upgrade, with a dry-run report first, a backup, all-or-nothing apply and restore. Studio and MCP use the same operations.
+4. **Newer files are refused plainly.** A file from a newer Patina is reported and left untouched, never rewritten, truncated or guessed at. Unknown keys are kept.
+5. **Real old data stays as evidence.** Fixtures from each release live under `testdata/upgrade/<release>/`, copied byte for byte with their source recorded, and are never edited.
+6. **Honest exceptions only.** When a conversion is genuinely impossible, the format must still detect the old version and report it plainly (a decision or a failed step that names why). Record the exception in the change.
+7. **Code and API compatibility is separate.** This rule covers project data. Rust source and API changes get changelog and deprecation guidance, never a promise of automatic source rewriting.
+
 ## Handoff and changes
 
 Keep [the living handoff](docs/HANDOFF.md) current when starting work, discovering a blocker, and before every push. Use short, focused commits. Preserve authorship and licenses. Finish the standalone 2D engine first.
