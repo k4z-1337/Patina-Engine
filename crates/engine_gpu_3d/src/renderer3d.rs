@@ -14350,11 +14350,50 @@ impl Renderer3d {
         )
     }
 
+    fn validate_1x_render_attachment_3d<'a>(
+        gpu: &'a GpuDevice,
+        tex: TextureHandle,
+        field: &'static str,
+    ) -> Result<&'a TextureDesc, GpuError> {
+        let desc = gpu.texture_desc(tex)?;
+        if !desc.usage.contains(TextureUsage::RENDER_ATTACHMENT) {
+            return Err(GpuError::InvalidDescriptor {
+                field,
+                detail: format!(
+                    "texture `{}` lacks TextureUsage::RENDER_ATTACHMENT",
+                    desc.label
+                ),
+            });
+        }
+        let samples = desc.sample_count.max(1);
+        if samples != 1 {
+            return Err(GpuError::InvalidDescriptor {
+                field,
+                detail: format!(
+                    "texture `{}` has sample_count={samples} (external 3D resolve targets must be single-sample 1x)",
+                    desc.label
+                ),
+            });
+        }
+        if desc.mip_levels != 1 {
+            return Err(GpuError::InvalidDescriptor {
+                field,
+                detail: format!(
+                    "texture `{}` has mip_levels={} (external 3D resolve targets must have mip_levels == 1)",
+                    desc.label, desc.mip_levels
+                ),
+            });
+        }
+        Ok(desc)
+    }
+
     fn validate_shared_depth_target(
         gpu: &GpuDevice,
         target: SharedDepthTarget3d,
     ) -> Result<(TextureFormat, TextureFormat, [u32; 4], [u32; 4]), GpuError> {
-        let color_fmt = gpu.texture_format(target.color)?;
+        let color_desc =
+            Self::validate_1x_render_attachment_3d(gpu, target.color, "SharedDepthTarget3d.color")?;
+        let color_fmt = color_desc.format;
         if !matches!(
             color_fmt,
             TextureFormat::Rgba8Unorm
@@ -14367,7 +14406,7 @@ impl Renderer3d {
                 detail: format!("requires 8-bit LDR renderable color format, got {color_fmt:?}"),
             });
         }
-        let (cw, ch) = gpu.texture_dimensions(target.color)?;
+        let (cw, ch) = (color_desc.width, color_desc.height);
         if [cw, ch] != target.target_size_px {
             return Err(GpuError::InvalidDescriptor {
                 field: "SharedDepthTarget3d.target_size_px",
@@ -14378,14 +14417,19 @@ impl Renderer3d {
             });
         }
         if let Some(share_tex) = target.lamp_share {
-            let s_fmt = gpu.texture_format(share_tex)?;
+            let share_desc = Self::validate_1x_render_attachment_3d(
+                gpu,
+                share_tex,
+                "SharedDepthTarget3d.lamp_share",
+            )?;
+            let s_fmt = share_desc.format;
             if s_fmt != TextureFormat::R8Unorm {
                 return Err(GpuError::InvalidDescriptor {
                     field: "SharedDepthTarget3d.lamp_share",
                     detail: format!("lamp_share MRT requires R8Unorm, got {s_fmt:?}"),
                 });
             }
-            let (sw, sh) = gpu.texture_dimensions(share_tex)?;
+            let (sw, sh) = (share_desc.width, share_desc.height);
             if [sw, sh] != target.target_size_px {
                 return Err(GpuError::InvalidDescriptor {
                     field: "SharedDepthTarget3d.lamp_share",
@@ -14393,7 +14437,12 @@ impl Renderer3d {
                 });
             }
         }
-        let depth_fmt = gpu.texture_format(target.depth_stencil)?;
+        let depth_desc = Self::validate_1x_render_attachment_3d(
+            gpu,
+            target.depth_stencil,
+            "SharedDepthTarget3d.depth_stencil",
+        )?;
+        let depth_fmt = depth_desc.format;
         if !matches!(
             depth_fmt,
             TextureFormat::Depth24PlusStencil8
@@ -14407,11 +14456,27 @@ impl Renderer3d {
                 ),
             });
         }
-        let (dw, dh) = gpu.texture_dimensions(target.depth_stencil)?;
+        let (dw, dh) = (depth_desc.width, depth_desc.height);
         if [dw, dh] != target.target_size_px {
             return Err(GpuError::InvalidDescriptor {
                 field: "SharedDepthTarget3d.depth_stencil",
                 detail: format!("depth_stencil {dw}x{dh} does not match target {cw}x{ch}"),
+            });
+        }
+        if let Some(c) = target.clear_color
+            && (!c.r.is_finite() || !c.g.is_finite() || !c.b.is_finite() || !c.a.is_finite())
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SharedDepthTarget3d.clear_color",
+                detail: format!("clear_color must be finite, got {c:?}"),
+            });
+        }
+        if let Some(d) = target.clear_depth
+            && (!d.is_finite() || !(0.0..=1.0).contains(&d))
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "SharedDepthTarget3d.clear_depth",
+                detail: format!("clear_depth must be finite in [0.0, 1.0], got {d}"),
             });
         }
         let vp = target.viewport_rect_px.unwrap_or([0, 0, cw, ch]);
@@ -16681,14 +16746,19 @@ impl Renderer3d {
                 ),
             });
         }
-        let actual_fmt = gpu.texture_format(target.texture)?;
+        let desc = Self::validate_1x_render_attachment_3d(
+            gpu,
+            target.texture,
+            "ExternalTarget3d.texture",
+        )?;
+        let actual_fmt = desc.format;
         if actual_fmt != target.format {
             return Err(GpuError::InvalidDescriptor {
                 field: "ExternalTarget3d.format",
                 detail: format!("expected {:?}, got {:?}", target.format, actual_fmt),
             });
         }
-        let (actual_w, actual_h) = gpu.texture_dimensions(target.texture)?;
+        let (actual_w, actual_h) = (desc.width, desc.height);
         if [actual_w, actual_h] != target.target_size_px {
             return Err(GpuError::InvalidDescriptor {
                 field: "ExternalTarget3d.target_size_px",
@@ -16696,6 +16766,14 @@ impl Renderer3d {
                     "expected {}x{}, got {}x{}",
                     target.target_size_px[0], target.target_size_px[1], actual_w, actual_h
                 ),
+            });
+        }
+        if let TargetLoadOp3d::Clear(c) = target.load_op
+            && (!c.r.is_finite() || !c.g.is_finite() || !c.b.is_finite() || !c.a.is_finite())
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "ExternalTarget3d.load_op",
+                detail: format!("clear color must be finite, got {c:?}"),
             });
         }
         let [vp_x, vp_y, vp_w, vp_h] = target.viewport_rect_px;
