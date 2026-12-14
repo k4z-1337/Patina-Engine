@@ -24,7 +24,9 @@
 use super::Client;
 use super::meadowbrook::open;
 use super::rename_prefab_references::{GUIDE, KIT, MAIN, with_prefabs};
-use engine_editor::{BehaviorTemplateKind, ProjectItemKind, StudioState};
+#[cfg(unix)]
+use engine_editor::ProjectItemKind;
+use engine_editor::{BehaviorTemplateKind, StudioState};
 use engine_scene::SceneEntityId;
 use engine_scene::preview::{SCRIPT_UNCOMPILABLE, ValidationProblem};
 use serde_json::{Value, json};
@@ -2305,6 +2307,7 @@ fn the_project_open_judges_a_refused_script_path_as_validation_does() {
     );
 }
 
+#[cfg(unix)]
 /// How MCP, opened on the project with no `--scene`, takes its manifest's default scene: `Ok`
 /// when it opens, or what it says when it does not.
 fn mcp_opens_default_scene(root: &Path) -> Result<(), String> {
@@ -3116,6 +3119,7 @@ fn a_sample_assets_project_opened_second_lists_only_its_own_files() {
     }
 }
 
+#[cfg(unix)]
 /// A prefab file `id` whose behavior is the script `asset`, named `name`.
 fn prefab_using(id: &str, name: &str, asset: &str) -> Vec<u8> {
     json!({
@@ -3130,6 +3134,7 @@ fn prefab_using(id: &str, name: &str, asset: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+#[cfg(unix)]
 /// Studio's prefab registry, every prefab as its file would be written.
 fn registered(s: &StudioState) -> Vec<String> {
     s.prefabs
@@ -3352,6 +3357,7 @@ fn a_project_opened_second_registers_only_its_own_prefabs() {
     );
 }
 
+#[cfg(unix)]
 /// The Files filter as Studio holds it: the text, the visible rows, the expanded folders and
 /// the selected row.
 fn filter_state(s: &StudioState) -> String {
@@ -3559,6 +3565,7 @@ fn a_project_opened_second_starts_with_no_files_filter() {
     );
 }
 
+#[cfg(unix)]
 /// Confirms the pending Files dialog as its Rename, Move or Move to Trash button does: the
 /// operation on the dialog's path, closing the dialog when it succeeds. `None` when no dialog is
 /// pending (nothing to confirm).
@@ -3583,6 +3590,7 @@ fn confirm_pending(s: &mut StudioState) -> Option<Result<String, String>> {
     Some(done)
 }
 
+#[cfg(unix)]
 /// What a confirmed (or refused) Files dialog can change: the dialog, entries, folders, tabs,
 /// scene, problems, banner, the last log line and the file undo stack.
 fn file_dialog_state(s: &StudioState) -> String {
@@ -3867,6 +3875,7 @@ fn answer_close_prompt(s: &mut StudioState, choice: &str) -> Option<String> {
     Some(format!("{} {done}", tab.canonical_path()))
 }
 
+#[cfg(unix)]
 /// The close prompt, every tab with its unsaved mark, the active tab, the held guide's text, the
 /// banner and the last log line.
 fn close_prompt_state(s: &StudioState) -> String {

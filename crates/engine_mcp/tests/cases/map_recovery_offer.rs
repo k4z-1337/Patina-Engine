@@ -1,12 +1,18 @@
 //! The open map's crash-recovery copy, as Studio offers it and as MCP's `session_info` reports
 //! it: one judgement (`engine_scene::document::map_recovery_offer`), so both say the same, in the
 //! same words, and neither touches the copy.
+#[cfg(unix)]
 use super::meadowbrook::{meadowbrook_copy, open};
+#[cfg(unix)]
 use engine_editor::StudioState;
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::fs;
 
+#[cfg(unix)]
 const MAIN: &str = "scenes/meadowbrook.scene.json";
+#[cfg(unix)]
 const COPY: &str = "scenes/meadowbrook.scene.json.autosave.json";
 
 /// No copy; a good one and one of exactly 32 MiB, offered; and each copy recovering would
