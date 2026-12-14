@@ -6472,3 +6472,70 @@ fn an_uncompilable_script_refuses_nothing() {
         ]
     );
 }
+
+/// Text after guide's `end` (`XYZ (`, a second object, `end XYZ` on its line) is reported alike
+/// by Studio's validation and MCP's `scene_validate`, as a script that does not compile, with the
+/// compiler's diagnostic at the text, and in Studio's script editor (item 168). It used to
+/// compile with no word in either host. Comments and blank lines after `end` are as before: the
+/// project reports as it does with guide's own text.
+#[test]
+fn text_after_a_scripts_object_is_reported_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+
+    let last_line = u64::try_from(own.lines().count()).unwrap();
+    let before_end = own.trim_end().strip_suffix("end").unwrap();
+    for (text, at) in [
+        (format!("{own}XYZ ("), Some((last_line + 1, 1))),
+        (
+            format!("{own}object Second\nend\n"),
+            Some((last_line + 1, 1)),
+        ),
+        (format!("{before_end}end XYZ\n"), Some((last_line, 5))),
+        (format!("{own}# done\n"), None),
+        (format!("{own}\n\n  \n"), None),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<String> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| format!("{} {}", d.code, d.title))
+            .collect();
+        let Some((line, column)) = at else {
+            assert_eq!(in_studio, as_own, "{text:?}");
+            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            continue;
+        };
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        let title = "Unexpected text after `object Guide`";
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": title, "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+        assert_eq!(editor, [format!("PS0001 {title}")], "{text:?}");
+        assert_eq!(std::fs::read_to_string(root.join(GUIDE)).unwrap(), text);
+    }
+}

@@ -519,6 +519,9 @@ impl Parser {
         } else {
             None
         };
+        // Diagnostics before the body, the lexer's for the whole file; the header line's end
+        // counts as the body's, as an error there skips what follows on its line.
+        let before_body = self.diags.len();
         self.expect_line_end();
 
         let mut members = Vec::new();
@@ -546,6 +549,26 @@ impl Parser {
             sp
         };
         self.skip_newlines();
+        // A file holds one object: only comments and blank lines (which the lexer drops) may
+        // follow its `end`. Anything else would be ignored without a word. Not told where the
+        // body did not parse, as its `end` may then be a member's, nor where the lexer already
+        // reported the text (an unterminated text, a stray character).
+        let sp = self.peek().span;
+        let body_parsed = self.diags.len() == before_body;
+        let lexed = self.diags[..before_body]
+            .iter()
+            .any(|d| (end_sp.end..=sp.start).contains(&d.span.start));
+        if !matches!(self.peek().kind, TokKind::Eof) && body_parsed && !lexed {
+            self.error(
+                sp,
+                format!("Unexpected text after `object {obj_name}`"),
+                format!(
+                    "A `.pscript` file holds one `object Name ... end`, and this one ends at the \
+                     `end` on line {}. Remove this text, or an extra `end` above it.",
+                    end_sp.line
+                ),
+            );
+        }
 
         Some(ScriptFile {
             module_name,
