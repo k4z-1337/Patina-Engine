@@ -3425,7 +3425,14 @@ impl StudioState {
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
         // Spelled before the write, which may create the map's folder.
         let spelled = self.in_project_spelling(path);
-        if let Err(err) = self.ensure_map_target_available(&spelled) {
+        // A map held in another tab is refused through folders the write creates too.
+        let checked = self.ensure_map_target_available(&spelled).and_then(|()| {
+            match self.held_map_through_created_folders(path) {
+                Some(held) => self.ensure_map_target_available(&held),
+                None => Ok(()),
+            }
+        });
+        if let Err(err) = checked {
             self.last_error_banner = Some(err.to_string());
             return Err(err);
         }
@@ -5345,6 +5352,62 @@ end
             .replace('\\', "/")
     }
 
+    /// The spelling of the map that a Save Scene As to `path` writes over through folders the
+    /// save creates (`newdir/../scenes/…`), which do not resolve before the write: the folder is
+    /// judged as it resolves once they exist ([`folder_once_created`]). The map shown or a map
+    /// held in another tab is matched as [`Self::in_project_spelling`] matches one for a folder
+    /// that exists: under a spelling inside the project, the map shown first. `None` when
+    /// `path` is not written inside the project folder, when its folder exists (that spelling
+    /// judges both), when `path` is already the key of the map shown, of a held map or of a map
+    /// tab (judged as written, as that spelling judges it), or when it leads out of the project
+    /// or to no such map.
+    ///
+    /// Only where a `..` after a link is taken from where the link leads (Unix). Elsewhere
+    /// (Windows) a `..` is taken by its spelling before any link, so the folder resolves before
+    /// the write and that spelling judges it.
+    #[cfg(not(target_family = "wasm"))]
+    fn held_map_through_created_folders(&self, path: &Path) -> Option<PathBuf> {
+        if !cfg!(unix) {
+            return None;
+        }
+        let root = self.files.project_root.as_ref()?;
+        path.strip_prefix(root).ok()?;
+        let key = self.written_map_key(path);
+        let tab = |tab: &OpenTabKind| matches!(tab, OpenTabKind::MapScene { rel_path } if *rel_path == key);
+        if key == self.current_map_path()
+            || self.parked_maps.contains_key(&key)
+            || self.files.open_tabs.iter().any(tab)
+        {
+            return None;
+        }
+        let (folder, name) = (path.parent()?, path.file_name()?);
+        let resolve = |p: &Path| {
+            if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            }
+            .canonicalize()
+        };
+        if resolve(folder).is_ok() {
+            return None;
+        }
+        let real_folder = folder_once_created(folder)?;
+        if !real_folder.starts_with(resolve(root).ok()?) {
+            return None;
+        }
+        std::iter::once(&self.scene_path)
+            .chain(self.parked_maps.values().map(|map| &map.scene_path))
+            .find(|spelled| {
+                spelled.starts_with(root)
+                    && spelled.file_name() == Some(name)
+                    && spelled
+                        .parent()
+                        .and_then(|f| resolve(f).ok())
+                        .is_some_and(|f| f == real_folder)
+            })
+            .cloned()
+    }
     /// The spelling a map of the current project is held under, so that one map has one tab
     /// key, held copy and save target however its folder is spelled (through `..` or a link),
     /// as reopening a project compares folders. Studio works it out once for each path it is
@@ -6626,6 +6689,100 @@ mod same_folder_tests {
         assert!(same_folder(&gone, &gone));
         assert!(!same_folder(&gone.join("../no-such-folder"), &gone));
         assert!(!same_folder(&gone, &cwd));
+    }
+}
+
+/// The folder `path` names once a save has created the folders it lacks, as
+/// `std::fs::create_dir_all` makes them on Unix: `None` when that cannot be told. Each step that exists
+/// is resolved by the file system, so a link is followed before a `..` after it is taken. A step
+/// that does not exist (nothing at all is there, not even a broken link) is a real folder the
+/// save creates, so a `..` after it returns to the folder it is made in. A `..` is never taken
+/// across a step that exists by its spelling alone. A step that exists but cannot be resolved (a
+/// broken link, a file, an unreadable folder) gives `None`, as the save would fail there.
+#[cfg(not(target_family = "wasm"))]
+fn folder_once_created(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut folder = PathBuf::new();
+    // How many of the last steps of `folder` the save creates.
+    let mut created = 0_usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => folder.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir if created > 0 => {
+                folder.pop();
+                created -= 1;
+            }
+            Component::ParentDir => folder = folder.join("..").canonicalize().ok()?,
+            Component::Normal(name) if created > 0 => {
+                folder.push(name);
+                created += 1;
+            }
+            Component::Normal(name) => {
+                let next = folder.join(name);
+                match next.canonicalize() {
+                    Ok(real) => folder = real,
+                    Err(_)
+                        if std::fs::symlink_metadata(&next)
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        folder = next;
+                        created = 1;
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    if folder.as_os_str().is_empty() {
+        folder = Path::new(".").canonicalize().ok()?;
+    }
+    Some(folder)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod folder_once_created_tests {
+    use super::folder_once_created;
+
+    #[test]
+    fn a_folder_is_judged_as_it_resolves_once_its_missing_folders_exist() {
+        let top = tempfile::tempdir().unwrap();
+        let root = top.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        std::fs::create_dir_all(root.join("other/deeper")).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("scenes"), root.join("levels")).unwrap();
+        std::os::unix::fs::symlink(root.join("other/deeper"), root.join("alt")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("broken")).unwrap();
+        let judged = |spelled: &str| folder_once_created(&root.join(spelled));
+        for (spelled, folder) in [
+            ("scenes", "scenes"),
+            ("scenes/../scenes", "scenes"),
+            ("newdir/../scenes", "scenes"),
+            ("newdir/a/../../scenes", "scenes"),
+            ("scenes/newdir/..", "scenes"),
+            ("./newdir/./..//scenes", "scenes"),
+            ("newdir", "newdir"),
+            ("newdir/sub/..", "newdir"),
+            ("newdir/../newdir2", "newdir2"),
+            // Through a link, a `..` is taken from where the link leads, never from its name.
+            ("levels", "scenes"),
+            ("levels/newdir/..", "scenes"),
+            ("newdir/../levels", "scenes"),
+            ("alt/newdir/../..", "other"),
+            ("alt/newdir/../../scenes", "other/scenes"),
+        ] {
+            assert_eq!(judged(spelled), Some(root.join(folder)), "{spelled}");
+        }
+        assert_eq!(
+            judged("newdir/../../outside"),
+            Some(root.parent().unwrap().join("outside"))
+        );
+        // A broken link, or a step through a file, is not a folder the save creates.
+        for spelled in ["broken/..", "broken/x/..", "file/x/.."] {
+            assert_eq!(judged(spelled), None, "{spelled}");
+        }
     }
 }
 

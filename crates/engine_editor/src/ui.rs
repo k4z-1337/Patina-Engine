@@ -7260,6 +7260,565 @@ mod place_browser_tests {
         );
     }
 
+    #[cfg(unix)]
+    /// Every file, folder and link under `root`, by its path inside it (a folder ends in `/`,
+    /// a link in `@`), with each file's length and a hash of its bytes.
+    fn files_under(root: &std::path::Path) -> Vec<(String, (u64, u64))> {
+        use std::hash::{Hash, Hasher};
+        let mut found = Vec::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path.strip_prefix(root).unwrap().display().to_string();
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                if kind.is_symlink() {
+                    found.push((format!("{rel}@"), (0, 0)));
+                } else if kind.is_dir() {
+                    found.push((format!("{rel}/"), (0, 0)));
+                    folders.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    bytes.hash(&mut hash);
+                    found.push((rel, (u64::try_from(bytes.len()).unwrap(), hash.finish())));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[cfg(unix)]
+    /// Save Scene As onto the map held in another tab with unsaved edits, through folders the
+    /// save would create (`newdir/../scenes/…`, `scenes/newdir/../…`, through a link inside the
+    /// project too), is refused in the same words as the map's own spelling, writes nothing and
+    /// creates no folder. It used to be written over: the save made `newdir`, replaced the map's
+    /// file with the map shown and held that under the path as written, while the held copy
+    /// kept its edits. The folder is judged as it resolves once made, so a `..` after a link is
+    /// taken from where the link leads: `alt/newdir/../../scenes/…` (`alt` leads to
+    /// `other/deeper`) is `other/scenes/…`, a new map, not the held one.
+    ///
+    /// The neighbours keep their results, as before: the map's own spelling, through an existing
+    /// folder's `..` and through a link are refused; the held map clean, the map shown (clean or
+    /// unsaved), new maps through folders the save makes, the map's file name in another new
+    /// folder, a path through a file, and paths that lead out of the project save, or fail, as
+    /// before (through a folder the save makes, still under the path as written).
+    #[test]
+    fn save_scene_as_through_folders_it_creates_is_refused_onto_a_map_with_unsaved_edits_in_another_tab()
+     {
+        const REFUSED: &str = "refused";
+        let refused_words = format!("I/O error: Map {MAIN_MAP} has unsaved edits in another tab.");
+        // (the path typed, inside the project; the main map held in another tab while the second
+        // map is shown, with an unsaved edit (one more entity)) -> REFUSED, or the key the map
+        // shown is saved under and the files the save adds (the main map's own file rewritten
+        // is named too)
+        let cases: &[(&str, bool, bool, &str, &[&str])] = &[
+            // Refused before, and still.
+            (MAIN_MAP, true, true, REFUSED, &[]),
+            (
+                "scenes/../scenes/meadowbrook.scene.json",
+                true,
+                true,
+                REFUSED,
+                &[],
+            ),
+            (
+                "behaviors/../scenes/meadowbrook.scene.json",
+                true,
+                true,
+                REFUSED,
+                &[],
+            ),
+            ("levels/meadowbrook.scene.json", true, true, REFUSED, &[]),
+            // Through folders the save would create: refused now.
+            (
+                "newdir/../scenes/meadowbrook.scene.json",
+                true,
+                true,
+                REFUSED,
+                &[],
+            ),
+            (
+                "newdir/a/../../scenes/meadowbrook.scene.json",
+                true,
+                true,
+                REFUSED,
+                &[],
+            ),
+            (
+                "scenes/newdir/../meadowbrook.scene.json",
+                true,
+                true,
+                REFUSED,
+                &[],
+            ),
+            (
+                "./newdir/./..//scenes/meadowbrook.scene.json",
+                true,
+                true,
+                REFUSED,
+                &[],
+            ),
+            (
+                "newdir/../levels/meadowbrook.scene.json",
+                true,
+                true,
+                REFUSED,
+                &[],
+            ),
+            (
+                "levels/newdir/../meadowbrook.scene.json",
+                true,
+                true,
+                REFUSED,
+                &[],
+            ),
+            // A `..` after a link is taken from where it leads: another folder's new map.
+            (
+                "alt/newdir/../../scenes/meadowbrook.scene.json",
+                true,
+                true,
+                "alt/newdir/../../scenes/meadowbrook.scene.json",
+                &[
+                    "other/deeper/newdir/",
+                    "other/scenes/",
+                    "other/scenes/meadowbrook.scene.json",
+                ],
+            ),
+            // The held map clean, and the map shown, through a folder the save makes: saved, as
+            // before, under the path as written.
+            (
+                "newdir/../scenes/meadowbrook.scene.json",
+                true,
+                false,
+                "newdir/../scenes/meadowbrook.scene.json",
+                &["newdir/", MAIN_MAP],
+            ),
+            (
+                "newdir/../scenes/meadowbrook.scene.json",
+                false,
+                false,
+                "newdir/../scenes/meadowbrook.scene.json",
+                &["newdir/", MAIN_MAP],
+            ),
+            (
+                "newdir/../scenes/meadowbrook.scene.json",
+                false,
+                true,
+                "newdir/../scenes/meadowbrook.scene.json",
+                &["newdir/", MAIN_MAP],
+            ),
+            // New maps through folders the save makes, beside the held map's unsaved edits.
+            (
+                "newdir/third.scene.json",
+                true,
+                true,
+                "newdir/third.scene.json",
+                &["newdir/", "newdir/third.scene.json"],
+            ),
+            (
+                "newdir/../scenes/third.scene.json",
+                true,
+                true,
+                "newdir/../scenes/third.scene.json",
+                &["newdir/", "scenes/third.scene.json"],
+            ),
+            (
+                "newdir/sub/../third.scene.json",
+                true,
+                true,
+                "newdir/sub/../third.scene.json",
+                &["newdir/", "newdir/sub/", "newdir/third.scene.json"],
+            ),
+            (
+                "newdir/../newdir2/meadowbrook.scene.json",
+                true,
+                true,
+                "newdir/../newdir2/meadowbrook.scene.json",
+                &["newdir/", "newdir2/", "newdir2/meadowbrook.scene.json"],
+            ),
+            // Through the link `out` that leads out of the project: written there.
+            (
+                "out/newdir/../meadowbrook.scene.json",
+                true,
+                true,
+                "out/newdir/../meadowbrook.scene.json",
+                &[],
+            ),
+        ];
+        let project = || {
+            let project = meadowbrook();
+            let root = project.path();
+            std::fs::copy(root.join(MAIN_MAP), root.join(SECOND_MAP)).unwrap();
+            std::os::unix::fs::symlink(root.join("scenes"), root.join("levels")).unwrap();
+            std::fs::create_dir_all(root.join("other/deeper")).unwrap();
+            std::os::unix::fs::symlink(root.join("other/deeper"), root.join("alt")).unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("out")).unwrap();
+            (project, outside)
+        };
+        for &(rel, in_another_tab, unsaved, saved_as, added) in cases {
+            let case = format!("{rel}, in another tab {in_another_tab}, unsaved {unsaved}");
+            let (project, outside) = project();
+            let root = project.path();
+            let before = files_under(root);
+            let mut studio = map_session_on(root, in_another_tab, unsaved);
+            let held_before = studio.parked_map_states();
+            let shown_before = (studio.current_map_path(), studio.doc.entities.len());
+            let typed = format!("{}/{rel}", root.display());
+            through_scene_dialog(
+                &mut studio,
+                crate::state::CommandAction::SaveSceneAsModal,
+                &typed,
+                "Save Scene",
+                "",
+            );
+            let after = files_under(root);
+            if saved_as == REFUSED {
+                assert_eq!(after, before, "{case}: nothing written");
+                assert_eq!(
+                    studio.last_error_banner.as_deref(),
+                    Some(refused_words.as_str()),
+                    "{case}"
+                );
+                assert_eq!(
+                    studio.modal,
+                    Some(StudioModal::SaveSceneAs {
+                        input_path: typed.clone()
+                    }),
+                    "{case}: the dialog stays open"
+                );
+                assert_eq!(
+                    (studio.current_map_path(), studio.doc.entities.len()),
+                    shown_before,
+                    "{case}"
+                );
+                assert_eq!(map_tabs(&studio), [MAIN_MAP, SECOND_MAP], "{case}");
+                assert_eq!(studio.parked_map_states(), held_before, "{case}");
+                assert!(
+                    held_before
+                        .iter()
+                        .any(|(key, _, dirty, _, entities)| key == MAIN_MAP
+                            && *dirty
+                            && *entities == 12),
+                    "{case}: {held_before:?}"
+                );
+                continue;
+            }
+            assert_eq!(studio.last_error_banner, None, "{case}");
+            assert_eq!(studio.modal, None, "{case}");
+            assert_eq!(studio.current_map_path(), saved_as, "{case}");
+            assert_eq!(studio.doc.entities.len(), shown_before.1, "{case}");
+            assert!(!studio.undo.is_dirty(), "{case}");
+            let mut tabs = vec![saved_as.to_owned()];
+            if in_another_tab {
+                tabs.insert(0, MAIN_MAP.to_owned());
+            }
+            assert_eq!(map_tabs(&studio), tabs, "{case}");
+            // The held copy is kept as it was (beside a second key for a map it holds, as
+            // before, when it is clean).
+            assert_eq!(studio.parked_map_states(), held_before, "{case}");
+            let changed: Vec<&str> = after
+                .iter()
+                .filter(|file| !before.contains(file))
+                .map(|(rel, _)| rel.as_str())
+                .collect();
+            assert_eq!(changed, added, "{case}");
+            assert!(
+                before
+                    .iter()
+                    .all(|(rel, _)| after.iter().any(|(r, _)| r == rel)),
+                "{case}: nothing removed"
+            );
+            if rel.starts_with("out/") {
+                assert_eq!(
+                    files_under(outside.path())
+                        .into_iter()
+                        .map(|(rel, _)| rel)
+                        .collect::<Vec<_>>(),
+                    ["meadowbrook.scene.json", "newdir/"],
+                    "{case}"
+                );
+            }
+        }
+
+        // A map already held, with unsaved edits, under a spelling through a folder since
+        // removed (saved as through `newdir/..` while the main map was held clean, edited, then
+        // left for another tab) is refused by that spelling, as before, while the main map is
+        // held clean too.
+        let (removed, _outside) = project();
+        let root = removed.path();
+        let mut studio = map_session_on(root, true, false);
+        let typed = format!("{}/newdir/../{MAIN_MAP}", root.display());
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &typed,
+            "Save Scene",
+            "",
+        );
+        studio
+            .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+            .unwrap();
+        std::fs::remove_dir(root.join("newdir")).unwrap();
+        studio.open_project_file(SECOND_MAP);
+        let held = format!("newdir/../{MAIN_MAP}");
+        assert_eq!(
+            studio
+                .parked_map_states()
+                .into_iter()
+                .map(|(key, _, dirty, _, _)| (key, dirty))
+                .collect::<Vec<_>>(),
+            [(held.clone(), true), (MAIN_MAP.to_owned(), false)]
+        );
+        let before = files_under(root);
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &typed,
+            "Save Scene",
+            "",
+        );
+        assert_eq!(files_under(root), before);
+        assert_eq!(
+            studio.last_error_banner.as_deref(),
+            Some(format!("I/O error: Map {held} has unsaved edits in another tab.").as_str())
+        );
+
+        // Where the twin through an existing folder's `..` is not refused, nor is the spelling
+        // through a folder the save makes, and both write the main map's file: the main map
+        // shown, with a copy of its file held with unsaved edits under a second key (saved as
+        // through `newdir/..` as before, edited, then left for the main map's Files row); and the
+        // main map held with unsaved edits under a spelling outside the project (saved as
+        // through a link from outside to the project folder, edited, then left for the second
+        // map). Studio matches neither held copy by a folder's spelling (the remains of item 165).
+        for state in ["a second key", "a spelling outside the project"] {
+            let mut outcomes = Vec::new();
+            for typed in [
+                "scenes/../scenes/meadowbrook.scene.json",
+                "newdir2/../scenes/meadowbrook.scene.json",
+            ] {
+                let (project, _outside) = project();
+                let root = project.path();
+                let away = tempfile::tempdir().unwrap();
+                let mut studio = map_session_on(root, false, false);
+                let held = if state == "a second key" {
+                    studio
+                        .save_scene_to(&root.join("newdir/..").join(MAIN_MAP))
+                        .unwrap();
+                    studio
+                        .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+                        .unwrap();
+                    studio.open_project_file(MAIN_MAP);
+                    format!("newdir/../{MAIN_MAP}")
+                } else {
+                    let alias = away.path().join("alias");
+                    std::os::unix::fs::symlink(root, &alias).unwrap();
+                    studio.save_scene_to(&alias.join(MAIN_MAP)).unwrap();
+                    studio
+                        .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+                        .unwrap();
+                    studio.open_project_file(SECOND_MAP);
+                    alias.join(MAIN_MAP).display().to_string()
+                };
+                assert_eq!(
+                    studio
+                        .parked_map_states()
+                        .into_iter()
+                        .map(|(key, _, dirty, _, _)| (key, dirty))
+                        .collect::<Vec<_>>(),
+                    [(held, true)],
+                    "{state}, {typed}"
+                );
+                // A trailing line break on disk, which a save does not write, tells a write.
+                let mut before = std::fs::read(root.join(MAIN_MAP)).unwrap();
+                before.push(b'\n');
+                std::fs::write(root.join(MAIN_MAP), &before).unwrap();
+                through_scene_dialog(
+                    &mut studio,
+                    crate::state::CommandAction::SaveSceneAsModal,
+                    &format!("{}/{typed}", root.display()),
+                    "Save Scene",
+                    "",
+                );
+                outcomes.push((
+                    studio.last_error_banner.clone(),
+                    std::fs::read(root.join(MAIN_MAP)).unwrap() != before,
+                ));
+            }
+            assert_eq!(outcomes, [(None, true), (None, true)], "{state}");
+        }
+
+        // A path not written inside the project folder is judged as written, as before, like
+        // its twin through an existing folder's `..`: through a link from outside to the project
+        // folder, and relative to Studio's working folder. Both spellings save over the main
+        // map's file (the outside link and relative path remain of item 165).
+        let cwd = std::env::current_dir().unwrap();
+        let ups = "../".repeat(cwd.components().count() - 1);
+        for how in [
+            "through a link from outside",
+            "relative to the working folder",
+        ] {
+            let mut outcomes = Vec::new();
+            for via in ["scenes/../", "newdir/../"] {
+                let (spelled, _outside) = project();
+                let root = spelled.path();
+                let away = tempfile::tempdir().unwrap();
+                let alias = away.path().join("alias");
+                std::os::unix::fs::symlink(root, &alias).unwrap();
+                let typed = if how == "through a link from outside" {
+                    format!("{}/{via}{MAIN_MAP}", alias.display())
+                } else {
+                    format!(
+                        "{ups}{}/{via}{MAIN_MAP}",
+                        root.display().to_string().trim_start_matches('/')
+                    )
+                };
+                let mut studio = map_session_on(root, true, true);
+                // A trailing line break on disk, which a save does not write, tells a write.
+                let mut before = std::fs::read(root.join(MAIN_MAP)).unwrap();
+                before.push(b'\n');
+                std::fs::write(root.join(MAIN_MAP), &before).unwrap();
+                through_scene_dialog(
+                    &mut studio,
+                    crate::state::CommandAction::SaveSceneAsModal,
+                    &typed,
+                    "Save Scene",
+                    "",
+                );
+                outcomes.push((
+                    studio.last_error_banner.clone(),
+                    std::fs::read(root.join(MAIN_MAP)).unwrap() != before,
+                ));
+            }
+            assert_eq!(outcomes, [(None, true), (None, true)], "{how}");
+        }
+
+        // A map keyed through a folder since removed (saved as through `newdir/..` as before)
+        // keeps that key as written, as while the folder exists, with a copy of its file held
+        // with unsaved edits under Files' key: Save Scene As to that spelling saves, from the map
+        // itself (shown) and from the second map (the `newdir/..` copy held clean in another tab).
+        for (from, removed) in [
+            ("the map itself", false),
+            ("the map itself", true),
+            ("the second map", false),
+            ("the second map", true),
+        ] {
+            let case = format!("from {from}, folder removed {removed}");
+            let (keyed, _outside) = project();
+            let root = keyed.path();
+            let mut studio = map_session_on(root, false, false);
+            let own = root.join("newdir/..").join(MAIN_MAP);
+            let key = format!("newdir/../{MAIN_MAP}");
+            studio.save_scene_to(&own).unwrap();
+            studio.open_project_file(MAIN_MAP);
+            studio
+                .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+                .unwrap();
+            studio.open_project_file(&key);
+            if from == "the second map" {
+                studio.open_project_file(SECOND_MAP);
+            }
+            assert!(
+                studio
+                    .parked_map_states()
+                    .iter()
+                    .any(|(k, _, dirty, _, _)| k == MAIN_MAP && *dirty),
+                "{case}: {:?}",
+                studio.parked_map_states()
+            );
+            if removed {
+                std::fs::remove_dir(root.join("newdir")).unwrap();
+            }
+            through_scene_dialog(
+                &mut studio,
+                crate::state::CommandAction::SaveSceneAsModal,
+                &own.display().to_string(),
+                "Save Scene",
+                "",
+            );
+            assert_eq!(studio.last_error_banner, None, "{case}");
+            assert_eq!(studio.current_map_path(), key, "{case}");
+        }
+
+        // The project opened through a link from outside to its folder: its folder is resolved
+        // to judge the map, so the save through a folder it would create is refused there too.
+        let (linked, _outside) = project();
+        let away = tempfile::tempdir().unwrap();
+        let alias = away.path().join("alias");
+        std::os::unix::fs::symlink(linked.path(), &alias).unwrap();
+        let before = files_under(linked.path());
+        let mut studio = map_session_on(&alias, true, true);
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &format!("{}/newdir/../{MAIN_MAP}", alias.display()),
+            "Save Scene",
+            "",
+        );
+        assert_eq!(
+            studio.last_error_banner.as_deref(),
+            Some(refused_words.as_str())
+        );
+        assert_eq!(files_under(linked.path()), before);
+
+        // A path through a file fails as before, writing nothing.
+        let (project, _outside) = project();
+        let root = project.path();
+        let before = files_under(root);
+        let mut studio = map_session_on(root, true, true);
+        let typed = format!("{}/{MAIN_MAP}/x/../y.scene.json", root.display());
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &typed,
+            "Save Scene",
+            "",
+        );
+        assert_eq!(files_under(root), before);
+        assert_eq!(studio.current_map_path(), SECOND_MAP);
+        assert!(
+            studio
+                .last_error_banner
+                .as_deref()
+                .is_some_and(|b| b.starts_with(&format!("Failed to save `{typed}`"))
+                    && b.contains("Not a directory")),
+            "{:?}",
+            studio.last_error_banner
+        );
+
+        // A `..` that climbs out of the project through a folder the save makes: written
+        // outside, as before, under the path as written (the save makes `newdir` inside).
+        let holder = tempfile::tempdir().unwrap();
+        let project = meadowbrook();
+        let root = holder.path().join("project");
+        // Both temporary folders are on one file system.
+        std::fs::rename(project.path(), &root).unwrap();
+        std::fs::copy(root.join(MAIN_MAP), root.join(SECOND_MAP)).unwrap();
+        let before = std::fs::read(root.join(MAIN_MAP)).unwrap();
+        let mut studio = map_session_on(&root, true, true);
+        let typed = format!(
+            "{}/newdir/../../away/meadowbrook.scene.json",
+            root.display()
+        );
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &typed,
+            "Save Scene",
+            "",
+        );
+        assert_eq!(studio.last_error_banner, None);
+        assert_eq!(
+            studio.current_map_path(),
+            "newdir/../../away/meadowbrook.scene.json"
+        );
+        assert!(holder.path().join("away/meadowbrook.scene.json").is_file());
+        assert!(root.join("newdir").is_dir());
+        assert_eq!(std::fs::read(root.join(MAIN_MAP)).unwrap(), before);
+    }
+
     /// The paths Open Scene and Save Scene As leave as written still behave as before: a
     /// missing map fails in the same words and leaves the session as it was;
     /// another project's map through a `..` segment that climbs out of the project is still
@@ -7270,7 +7829,8 @@ mod place_browser_tests {
     /// a project whose manifest names its map through a link inside it holds the map under
     /// that name until it is opened or saved as through Files' own spelling of it, as is a map
     /// held under a spelling outside the project; and Save Scene As through a folder the save
-    /// creates keeps a held copy's unsaved edits.
+    /// would create, onto a map held in another tab with unsaved edits, is refused as its own
+    /// spelling is (item 165).
     #[cfg(unix)]
     #[test]
     fn other_open_scene_paths_open_as_before() {
@@ -7369,8 +7929,9 @@ mod place_browser_tests {
         assert_eq!(studio.current_map_path(), MAIN_MAP);
 
         // Save Scene As through a folder that does not exist yet (`newdir/..`, which the save
-        // creates) onto the map held in another tab with unsaved edits: as before, not refused
-        // and held under the path as written, and the held copy keeps its unsaved edits.
+        // would create) onto the map held in another tab with unsaved edits is refused in the
+        // same words as the map's own spelling (item 165; it used to be written over), and
+        // creates no folder.
         let mut studio = map_session_on(root, true, true);
         let typed = format!("{at}/newdir/../{MAIN_MAP}");
         through_scene_dialog(
@@ -7380,17 +7941,12 @@ mod place_browser_tests {
             "Save Scene",
             "",
         );
-        let written = format!("newdir/../{MAIN_MAP}");
-        assert_eq!(studio.current_map_path(), written);
-        assert!(
-            studio
-                .parked_map_states()
-                .iter()
-                .any(|(key, _, dirty, _, _)| key == MAIN_MAP && *dirty),
-            "the held copy keeps its unsaved edits: {:?}",
-            studio.parked_map_states()
+        assert_eq!(studio.current_map_path(), SECOND_MAP);
+        assert_eq!(
+            studio.last_error_banner.as_deref(),
+            Some(format!("I/O error: Map {MAIN_MAP} has unsaved edits in another tab.").as_str())
         );
-        std::fs::remove_dir(root.join("newdir")).unwrap();
+        assert!(!root.join("newdir").exists());
 
         // A map no tab holds, through a link inside the project, keeps the link's spelling:
         // opened (the second map, through the link to the project folder or to `scenes`) or
