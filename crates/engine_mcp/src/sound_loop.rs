@@ -164,7 +164,7 @@ impl Loops {
 pub(crate) fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "sound_loop",
-        description: "Studio's loop tab: read a track's loop (sample frames) and revision, set it against that revision, or undo this session's last set. Supports dry_run.",
+        description: "Studio's loop tab: read a track's loop (sample frames) and revision, set it at that revision, or undo the last set. Supports dry_run.",
         access: Access::PreviewOrWrite,
         input: json!({"type":"object","properties":{"op":{"enum":["read","set","undo"]},"path":{"type":"string"},
             "loop":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},

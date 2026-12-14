@@ -159,7 +159,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "ai_simulate",
-            description: "Run the fixed-tick Town Day preview with its guard or resident. Pass a scene entity to use its authored engine.brain.definition. Returns action durations, perception, movement and a replay ID; report focuses the result.",
+            description: "Run the fixed-tick Town Day preview with its guard or resident, or a scene entity's engine.brain.definition. Returns actions, perception, movement and a replay ID.",
             access: Access::Read,
             input: json!({"type":"object","additionalProperties":false,"properties":{"role":{"enum":["guard","resident"]},"ticks":tick,"entity":id,"report":{"enum":["schedules","stuck","events"]}},"required":["role","ticks"]}),
         },

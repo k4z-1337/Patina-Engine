@@ -270,7 +270,7 @@ pub fn prepare(
 pub fn tool() -> Tool {
     Tool {
         name: "net_preset",
-        description: "List/apply game-type networking presets undoably to scene.properties.network_session, or run conformance, replication, rollback/shard modes, QUIC TLS 1.3, browser WebTransport and origin guards, UDP-dropped WebSocket fallback, fuzz/soak hardening, deployment preflight, replay bisection, Play x2, in-memory listen server, schema manifest, and dedicated server metrics checks. set_preset needs --write unless dry_run; quic_check, webtransport_check, fallback_check, play_x2 and dedicated_metrics open loopback sockets and need --execute.",
+        description: "Networking presets: list, or apply one undoably to scene.properties.network_session; or run checks: conformance, replication, rollback/shard, QUIC TLS 1.3, WebTransport, origin guards, WebSocket fallback, fuzz/soak, deployment preflight, replay bisection, Play x2, listen server, schema manifest, dedicated metrics. set_preset needs --write unless dry_run; socket checks need --execute.",
         access: Access::PreviewOrWrite,
         input: json!({
             "type": "object",
