@@ -48,6 +48,10 @@ pub enum SceneSdkError {
         /// Highest version supported by this build.
         max_supported: u32,
     },
+    /// The project's manifest was written by a newer Patina ([`crate::project::check_manifest_version`]).
+    /// Nothing was opened or written.
+    #[error("{0}")]
+    NewerProject(String),
     /// JSON serialization/deserialization error.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),

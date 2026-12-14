@@ -63,6 +63,7 @@ pub mod terrain;
 #[cfg(feature = "timeline")]
 pub mod timeline;
 pub mod tween;
+pub mod upgrade;
 pub use proxy::SceneProxySource;
 
 pub use commands::{

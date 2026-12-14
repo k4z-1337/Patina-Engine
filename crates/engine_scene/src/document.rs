@@ -620,6 +620,8 @@ impl SceneDocument {
                 max_supported: SCENE_SCHEMA_VERSION,
             });
         }
+        // The registered map step from version 0 (`upgrade::SceneFormat`) only changes the
+        // version, so opening a version 0 map without upgrading the file reads it the same way.
         if version == 0
             && let Some(obj) = raw.as_object_mut()
         {

@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "name": "Gatehouse",
+  "tile_size": 8,
+  "next_entity_id": 4,
+  "tile_layers": [],
+  "entities": {
+    "1": {
+      "id": 1,
+      "prefab": null,
+      "components": {
+        "engine.name": {"value": "Sliding gate"},
+        "engine.transform": {"xy": [67, 30]},
+        "patina.behavior": {"asset": "behaviors/gate.pscript"},
+        "engine.tweens": {
+          "clips": {
+            "open": {
+              "parallel": [
+                {"span": {
+                  "target": {"component": "engine.transform", "field": "xy"},
+                  "from": [67,30], "to": [67,0], "ticks": 32, "ease": {"in_out":"sine"}
+                }},
+                {"sequence": [
+                  {"delay": 6},
+                  {"span": {
+                    "target": {"entity": "2", "component": "engine.transform", "field": "xy"},
+                    "from": [-36,6], "to": [6,6], "ticks": 12,
+                    "ease": {"curve":[{"at":0,"value":0},{"at":21845,"value":43690},{"at":65535,"value":65535}]}
+                  }}
+                ]},
+                {"repeat": {"cycles": 2, "ping_pong": true, "clip": {"span": {
+                  "target": {"entity": "3", "component": "engine.transform", "field": "xy"},
+                  "from": [117,27], "to": [121,29], "ticks": 8, "ease": "smooth_step"
+                }}}}
+              ]
+            }
+          }
+        }
+      }
+    },
+    "2": {
+      "id": 2, "prefab": null,
+      "components": {"engine.name":{"value":"Indicator panel"},"engine.transform":{"xy":[-36,6]}}
+    },
+    "3": {
+      "id": 3, "prefab": null,
+      "components": {"engine.name":{"value":"Lantern"},"engine.transform":{"xy":[117,27]}}
+    }
+  }
+}

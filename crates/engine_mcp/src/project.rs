@@ -35,6 +35,8 @@ impl Host {
         permissions: Permissions,
         registry: ComponentRegistry,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // A newer Patina's project is refused plainly, with or without --scene.
+        project::refuse_newer_project(root)?;
         let relative = match scene {
             Some(s) => Some(s.to_owned()),
             None => project::manifest_scene(root)?,

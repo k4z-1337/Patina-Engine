@@ -199,3 +199,40 @@ fn selecting_a_linked_destination_does_not_initialize_its_target() {
     fs::copy(manifest, existing.join("patina.project.json")).unwrap();
     assert!(manifest_scene(&existing).is_err());
 }
+
+/// A project whose manifest a newer Patina wrote is refused at start, with or without
+/// `--scene`, and nothing in it is opened or written.
+#[test]
+fn a_project_from_a_newer_patina_is_refused_with_or_without_a_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("scenes")).unwrap();
+    let map = SceneDocument::new_template("Main", 16)
+        .to_json_pretty()
+        .unwrap();
+    fs::write(root.join("scenes/main.scene.json"), &map).unwrap();
+    let manifest = r#"{"format_version": 2, "default_scene": "scenes/main.scene.json"}"#;
+    fs::write(root.join("patina.project.json"), manifest).unwrap();
+    for scene in [None, Some("scenes/main.scene.json")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+        cmd.arg("--stdio").arg("--project").arg(root).arg("--write");
+        if let Some(s) = scene {
+            cmd.arg("--scene").arg(s);
+        }
+        let out = cmd.stdin(Stdio::null()).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{scene:?}");
+        assert!(
+            err.contains("made by a newer Patina (project format 2"),
+            "{scene:?}: {err}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("patina.project.json")).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("scenes/main.scene.json")).unwrap(),
+        map
+    );
+}

@@ -1,0 +1,265 @@
+//! The project formats `engine_scene` owns, registered with [`engine_upgrade`]: the project
+//! manifest, scenes and prefabs.
+//!
+//! Hosts build one registry with [`project_registry`]. A format another crate owns joins by
+//! implementing [`engine_upgrade::Format`] in that crate and being registered beside these;
+//! nothing in this module or in `engine_upgrade` changes for it.
+
+use crate::document::{PrefabDocument, SCENE_SCHEMA_VERSION, SceneDocument};
+use engine_upgrade::{
+    Format, FormatInfo, Registry, RegistryError, Step, StepContext, StepNotes, pretty_json,
+    version_field,
+};
+use serde_json::{Value, json};
+
+/// The project manifest file, at the project root.
+pub const MANIFEST_PATH: &str = "patina.project.json";
+/// The project manifest version this build writes. Version 0 is every manifest without a
+/// `format_version`, and a Preview 1 project with no manifest at all.
+pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+/// The map Preview 1's Meadowbrook starter opens, which Studio still opens first.
+const PREVIEW_DEFAULT_SCENE: &str = "scenes/meadowbrook.scene.json";
+
+/// Every format `engine_scene` owns, added to `registry`.
+pub fn register(registry: &mut Registry) -> Result<(), RegistryError> {
+    registry.register(Box::new(ManifestFormat))?;
+    registry.register(Box::new(SceneFormat))?;
+    registry.register(Box::new(PrefabFormat))
+}
+
+/// The registry Studio and the MCP server share: every project format they know.
+pub fn project_registry() -> Result<Registry, RegistryError> {
+    let mut registry = Registry::new();
+    register(&mut registry)?;
+    Ok(registry)
+}
+
+/// `patina.project.json`.
+pub struct ManifestFormat;
+
+impl Format for ManifestFormat {
+    fn info(&self) -> FormatInfo {
+        FormatInfo {
+            id: "patina.project",
+            name: "Project manifest",
+            current: MANIFEST_FORMAT_VERSION,
+        }
+    }
+    fn owns(&self, path: &str) -> bool {
+        path == MANIFEST_PATH
+    }
+    fn required_path(&self) -> Option<&'static str> {
+        Some(MANIFEST_PATH)
+    }
+    fn version_of(&self, doc: &Value) -> Result<u32, String> {
+        if !doc.is_object() {
+            return Err("The project manifest is not a JSON object.".into());
+        }
+        version_field(doc, "format_version", 0)
+    }
+    fn set_version(&self, doc: &mut Value, version: u32) {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("format_version".into(), json!(version));
+        }
+    }
+    fn steps(&self) -> Vec<Step> {
+        vec![Step {
+            from: 0,
+            summary: "Record the project format version, keeping how older Patina opened the project.",
+            apply: manifest_v0_to_v1,
+        }]
+    }
+    fn finish(&self, doc: Value) -> Result<String, String> {
+        check_manifest(&doc)?;
+        pretty_json(&doc)
+    }
+}
+
+/// Checks a manifest's known keys have the types this build reads.
+fn check_manifest(doc: &Value) -> Result<(), String> {
+    let obj = doc
+        .as_object()
+        .ok_or("The project manifest is not a JSON object.")?;
+    for key in ["name", "default_scene"] {
+        if obj.get(key).is_some_and(|v| !v.is_string() && !v.is_null()) {
+            return Err(format!("`{key}` must be text."));
+        }
+    }
+    if obj
+        .get("include_sample_assets")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err("`include_sample_assets` must be true or false.".into());
+    }
+    Ok(())
+}
+
+/// The map Studio opens in a project without a manifest scene: Preview's Meadowbrook map, else
+/// the first `*.scene.json` directly inside a top-level `maps` or `scenes` folder (any case),
+/// folders and files in sorted order. Also returns how many maps were candidates.
+pub fn fallback_scene(files: &[String]) -> (Option<String>, usize) {
+    let mut dirs: Vec<&str> = files
+        .iter()
+        .filter_map(|f| f.split_once('/').map(|(d, _)| d))
+        .filter(|d| matches!(d.to_ascii_lowercase().as_str(), "maps" | "scenes"))
+        .collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    let candidates: Vec<&String> = dirs
+        .iter()
+        .flat_map(|d| {
+            let mut in_dir: Vec<&String> = files
+                .iter()
+                .filter(|f| {
+                    f.strip_prefix(*d)
+                        .and_then(|r| r.strip_prefix('/'))
+                        .is_some_and(|name| !name.contains('/') && name.ends_with(".scene.json"))
+                })
+                .collect();
+            in_dir.sort();
+            in_dir
+        })
+        .collect();
+    let count = candidates.len();
+    if files.iter().any(|f| f == PREVIEW_DEFAULT_SCENE) {
+        return (Some(PREVIEW_DEFAULT_SCENE.to_owned()), count.max(1));
+    }
+    (candidates.first().map(|s| (*s).clone()), count)
+}
+
+fn manifest_v0_to_v1(doc: &mut Value, ctx: &StepContext<'_>) -> Result<StepNotes, String> {
+    let created = doc.as_object().is_some_and(serde_json::Map::is_empty)
+        && !ctx.project_files.iter().any(|f| f == MANIFEST_PATH);
+    let obj = doc
+        .as_object_mut()
+        .ok_or("The project manifest is not a JSON object.")?;
+    let mut notes = StepNotes::default();
+    if created {
+        notes.changes.push(
+            "Created patina.project.json: projects made with Preview 1 have none.".to_owned(),
+        );
+    }
+    if !obj.contains_key("include_sample_assets") {
+        obj.insert("include_sample_assets".into(), json!(true));
+        notes.changes.push(
+            "Kept the built-in sample catalog older projects show (include_sample_assets: true)."
+                .to_owned(),
+        );
+    }
+    if obj.get("default_scene").is_none_or(Value::is_null) {
+        match fallback_scene(ctx.project_files) {
+            (Some(scene), count) => {
+                notes.changes.push(format!(
+                    "Recorded {scene} as the default map, the one Patina already opened first."
+                ));
+                if count > 1 {
+                    notes.warnings.push(format!(
+                        "The project has {count} maps; change default_scene in patina.project.json to open another first."
+                    ));
+                }
+                obj.insert("default_scene".into(), json!(scene));
+            }
+            (None, _) => notes.warnings.push(
+                "No map was found under maps/ or scenes/, so no default map was recorded. The MCP server needs --scene until default_scene is set."
+                    .to_owned(),
+            ),
+        }
+    }
+    Ok(notes)
+}
+
+/// `*.scene.json` maps.
+pub struct SceneFormat;
+
+impl Format for SceneFormat {
+    fn info(&self) -> FormatInfo {
+        FormatInfo {
+            id: "patina.scene",
+            name: "Map",
+            current: SCENE_SCHEMA_VERSION,
+        }
+    }
+    /// Any case, as Studio's project scan lists maps.
+    fn owns(&self, path: &str) -> bool {
+        path.to_ascii_lowercase().ends_with(".scene.json")
+    }
+    /// A map without `schema_version` reads as version 1, as the map reader has always read it.
+    fn version_of(&self, doc: &Value) -> Result<u32, String> {
+        if !doc.is_object() {
+            return Err("The map is not a JSON object.".into());
+        }
+        version_field(doc, "schema_version", 1)
+    }
+    fn set_version(&self, doc: &mut Value, version: u32) {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("schema_version".into(), json!(version));
+        }
+    }
+    fn steps(&self) -> Vec<Step> {
+        vec![Step {
+            from: 0,
+            summary: "Version 0 maps have version 1's layout; only the version changes.",
+            apply: scene_v0_to_v1,
+        }]
+    }
+    /// The text a map save writes, after the map reader accepts it.
+    fn finish(&self, doc: Value) -> Result<String, String> {
+        let text = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+        SceneDocument::from_json(&text)
+            .and_then(|d| d.to_json_pretty())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The map step from version 0 to 1. The map reader reads a version 0 map the same way when it
+/// opens one without upgrading the file.
+fn scene_v0_to_v1(_doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
+    Ok(StepNotes::change("Marked the map as version 1."))
+}
+
+/// `*.prefab.json` files in a top-level `prefabs` folder (any case).
+pub struct PrefabFormat;
+
+impl Format for PrefabFormat {
+    fn info(&self) -> FormatInfo {
+        FormatInfo {
+            id: "patina.prefab",
+            name: "Prefab",
+            current: SCENE_SCHEMA_VERSION,
+        }
+    }
+    fn owns(&self, path: &str) -> bool {
+        path.split_once('/').is_some_and(|(top, _)| {
+            top.eq_ignore_ascii_case("prefabs")
+                && path.to_ascii_lowercase().ends_with(".prefab.json")
+        })
+    }
+    fn version_of(&self, doc: &Value) -> Result<u32, String> {
+        if !doc.is_object() {
+            return Err("The prefab is not a JSON object.".into());
+        }
+        if doc.get("schema_version").is_none() {
+            return Err("The prefab has no `schema_version`.".into());
+        }
+        version_field(doc, "schema_version", 0)
+    }
+    fn set_version(&self, doc: &mut Value, version: u32) {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("schema_version".into(), json!(version));
+        }
+    }
+    fn steps(&self) -> Vec<Step> {
+        vec![Step {
+            from: 0,
+            summary: "Version 0 prefabs have version 1's layout; only the version changes.",
+            apply: |_, _| Ok(StepNotes::change("Marked the prefab as version 1.")),
+        }]
+    }
+    /// The text a prefab save writes, after the prefab reader accepts it.
+    fn finish(&self, doc: Value) -> Result<String, String> {
+        let text = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+        PrefabDocument::from_json(&text)
+            .and_then(|d| d.to_json_pretty())
+            .map_err(|e| e.to_string())
+    }
+}

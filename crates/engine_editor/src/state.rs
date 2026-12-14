@@ -5979,6 +5979,13 @@ end
                 );
             }
             seed.save_scene_to(&scene_file)?;
+            // A new sample project is current: it gets the manifest upgrading a Preview 1
+            // Meadowbrook project writes, never left looking like an older project.
+            let manifest = project_dir.join(engine_scene::project::MANIFEST);
+            if !manifest.exists() {
+                std::fs::write(&manifest, engine_scene::project::sample_manifest_text())
+                    .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+            }
         }
         self.open_project_directory(project_dir)
     }
@@ -6000,6 +6007,8 @@ end
     /// `Behaviors/*.pscript` / `behaviors/*.pscript`, `Prefabs/*.prefab.json`, and optional `patina.project.json`).
     #[cfg(not(target_family = "wasm"))]
     pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
+        // A newer Patina's project is refused plainly, before anything is read or opened.
+        engine_scene::project::refuse_newer_project(project_dir)?;
         let manifest = crate::project_files::read_project_manifest(project_dir).and_then(|txt| {
             serde_json::from_str::<engine_script::ScriptProjectManifest>(&txt).ok()
         });

@@ -133,7 +133,8 @@ impl ProjectDraft {
             .to_json_pretty()
             .map_err(|e| e.to_string())?;
         let manifest = serde_json::to_string_pretty(
-            &json!({"name":project.name, "default_scene":FIRST_SCENE, "include_sample_assets":false}),
+            &json!({"name":project.name, "format_version":crate::upgrade::MANIFEST_FORMAT_VERSION,
+                "default_scene":FIRST_SCENE, "include_sample_assets":false}),
         )
         .map_err(|e| e.to_string())?;
         storage::publish(root, &manifest, &scene).map_err(|e| e.to_string())
@@ -146,7 +147,8 @@ struct Manifest {
     include_sample_assets: Option<bool>,
 }
 
-fn read_manifest(root: &Path) -> io::Result<Option<Manifest>> {
+/// The manifest as JSON, if the project has one: a regular file of at most 1 MiB.
+fn read_manifest_value(root: &Path) -> io::Result<Option<Value>> {
     use std::io::Read;
     let p = root.join(MANIFEST);
     let meta = match fs::symlink_metadata(&p) {
@@ -165,6 +167,51 @@ fn read_manifest(root: &Path) -> io::Result<Option<Manifest>> {
         return Err(io::Error::other("Project manifest exceeds 1 MiB."));
     }
     Ok(Some(serde_json::from_slice(&data)?))
+}
+
+fn read_manifest(root: &Path) -> io::Result<Option<Manifest>> {
+    let Some(raw) = read_manifest_value(root)? else {
+        return Ok(None);
+    };
+    check_manifest_version(&raw).map_err(io::Error::other)?;
+    Ok(Some(serde_json::from_value(raw)?))
+}
+
+/// Refuses a manifest from a newer Patina: a `format_version` above
+/// [`crate::upgrade::MANIFEST_FORMAT_VERSION`], or one that is not a whole number. Older and
+/// current manifests (and ones with no version, from before versions) pass.
+pub fn check_manifest_version(manifest: &Value) -> Result<(), String> {
+    let current = crate::upgrade::MANIFEST_FORMAT_VERSION;
+    match engine_upgrade::version_field(manifest, "format_version", 0) {
+        Ok(found) if found <= current => Ok(()),
+        Ok(found) => Err(format!(
+            "This project was made by a newer Patina (project format {}; this build reads up to {current}). Open it with that Patina or a newer one.",
+            manifest
+                .get("format_version")
+                .map_or_else(|| found.to_string(), Value::to_string)
+        )),
+        Err(_) => Err(format!(
+            "This project's format_version is not a whole number, so no Patina wrote it; this build reads up to {current}. Fix patina.project.json."
+        )),
+    }
+}
+
+/// Refuses to open a project whose manifest a newer Patina wrote ([`check_manifest_version`]).
+/// A project without a readable manifest passes; opening it reports anything else.
+pub fn refuse_newer_project(root: &Path) -> Result<(), crate::SceneSdkError> {
+    match read_manifest_value(root) {
+        Ok(Some(raw)) => check_manifest_version(&raw).map_err(crate::SceneSdkError::NewerProject),
+        _ => Ok(()),
+    }
+}
+
+/// The manifest a new copy of the Meadowbrook sample gets (Studio's sample project and the
+/// distribution's template): the map it opens, the sample catalog it shows, and this build's
+/// manifest version. It is what upgrading a Preview 1 Meadowbrook project writes.
+pub fn sample_manifest_text() -> String {
+    let manifest = json!({"default_scene": "scenes/meadowbrook.scene.json",
+        "format_version": crate::upgrade::MANIFEST_FORMAT_VERSION, "include_sample_assets": true});
+    engine_upgrade::pretty_json(&manifest).unwrap_or_default()
 }
 
 /// Older Studio projects provide the built-in sample catalog by default. A fresh empty

@@ -112,6 +112,7 @@ class ReleaseTests(unittest.TestCase):
                 required = {
                     "README.md", "VERSION", "LICENSE-MIT", "LICENSE-APACHE",
                     "templates/Meadowbrook/scenes/meadowbrook.scene.json",
+                    "templates/Meadowbrook/patina.project.json",
                     "examples/starter-replay/session_journal.jsonl",
                     *(name + suffix for name in bundle.TOOLS.values()),
                     *("player/" + name for name in bundle.PLAYER_FILES),

@@ -1,0 +1,8 @@
+{
+  "name": "The Floodgate",
+  "triggers": [
+    {"id":"warden.arrived","alias":"arrival","params":[],"label":"Warden arrives","help":"Marks the warden's arrival in the scene.","provider":"Floodgate","registered_by":"gate_intro"},
+    {"id":"gate.unlock","alias":"unlock","params":[],"label":"Unlock gate","help":"Opens the floodgate.","provider":"Floodgate","registered_by":"gate_intro"},
+    {"id":"intro.complete","alias":"finish_intro","params":[],"label":"Finish intro","help":"Hands control back to the ranger.","provider":"Floodgate","registered_by":"gate_intro"}
+  ]
+}
