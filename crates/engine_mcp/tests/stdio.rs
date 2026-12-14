@@ -436,3 +436,6 @@ mod scene_recover;
 mod scene_save_recovery;
 #[path = "cases/tile_chunks.rs"]
 mod tile_chunks;
+
+#[path = "cases/scene_spelling.rs"]
+mod scene_spelling;

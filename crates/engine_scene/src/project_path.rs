@@ -71,6 +71,24 @@ pub fn resolve_rel(base: &str, rel: &str) -> Result<String, String> {
     Ok(joined)
 }
 
+/// `path`, relative to the project folder, spelled by its names alone and `/`-separated: the
+/// one spelling of a project path that Files lists and a map is keyed by. An empty or `.`
+/// segment names no folder and is dropped, as the file system drops it, so
+/// `./scenes/a.scene.json`, `scenes/./a.scene.json` and `scenes//a.scene.json` are all
+/// `scenes/a.scene.json`. `None` for a path with a root, a drive or a `..` segment, a name that
+/// is not UTF-8, or no name at all. Nothing is resolved: a link keeps its own name.
+pub fn plain_rel(path: &Path) -> Option<String> {
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(name) => names.push(name.to_str()?),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!names.is_empty()).then(|| names.join("/"))
+}
+
 /// `root.join(rel)` once `rel` passes [`validate_rel`] and, where `root` exists on disk, once
 /// the deepest existing folder on the way is still inside `root` after following symlinks, so
 /// a link inside the project cannot lead a write outside it.
@@ -212,6 +230,27 @@ fn collect_files_by_name_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_rel_drops_empty_and_dot_segments_only() {
+        for (path, plain) in [
+            ("scenes/a.scene.json", Some("scenes/a.scene.json")),
+            ("./scenes/a.scene.json", Some("scenes/a.scene.json")),
+            ("scenes/./a.scene.json", Some("scenes/a.scene.json")),
+            ("scenes//a.scene.json", Some("scenes/a.scene.json")),
+            (".//scenes/.//a.scene.json/", Some("scenes/a.scene.json")),
+            ("a.scene.json", Some("a.scene.json")),
+            ("scenes/../a.scene.json", None),
+            ("../a.scene.json", None),
+            ("./..", None),
+            ("/scenes/a.scene.json", None),
+            ("", None),
+            (".", None),
+            ("./", None),
+        ] {
+            assert_eq!(plain_rel(Path::new(path)).as_deref(), plain, "{path:?}");
+        }
+    }
 
     #[test]
     fn only_paths_inside_the_project_pass() {

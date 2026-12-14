@@ -250,7 +250,8 @@ fn plain_names(path: &Path) -> bool {
         .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-/// Manifest default scene `rel` in the project at `root`, when a host may open it: named by
+/// Manifest default scene `rel` in the project at `root`, spelled by its plain names alone
+/// ([`crate::project_path::plain_rel`]), when a host may open it: named by
 /// plain names, as [`manifest_scene`] requires, and a regular file inside the project once links
 /// are followed, with its folder, as MCP's session requires before opening a scene. `None`
 /// otherwise (outside the project, through a link that leads out, a folder, or no such file),
@@ -267,7 +268,11 @@ pub fn default_scene_in(root: &Path, rel: &str) -> Option<PathBuf> {
     let real = path.canonicalize().ok()?;
     let folder = path.parent()?.canonicalize().ok()?;
     let inside = real.starts_with(&real_root) && folder.starts_with(&real_root);
-    (inside && real.is_file()).then_some(path)
+    // Checked as written; opened as Files spells it, so the map is keyed by the name Files lists.
+    if !(inside && real.is_file()) {
+        return None;
+    }
+    Some(root.join(crate::project_path::plain_rel(rel)?))
 }
 
 mod storage;

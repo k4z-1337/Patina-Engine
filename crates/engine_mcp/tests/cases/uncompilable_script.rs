@@ -2524,18 +2524,19 @@ fn the_project_open_never_picks_a_default_scene_outside_the_project() {
         );
     }
 
-    // The neighbours keep their results.
+    // The neighbours keep their results. An empty segment or a `.` between names opens the
+    // map as Files spells it (item 163).
     for (case, scene, opens) in [
         ("a default scene in the project", Some(OTHER_MAP), OTHER_MAP),
         (
             "an empty segment",
             Some("scenes//other.scene.json"),
-            "scenes//other.scene.json",
+            OTHER_MAP,
         ),
         (
             "a `.` between names",
             Some("scenes/./other.scene.json"),
-            "scenes/./other.scene.json",
+            OTHER_MAP,
         ),
         ("no default scene", None, MAIN),
         (

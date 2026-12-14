@@ -218,7 +218,14 @@ impl Session {
         {
             return Err("scene must be a relative *.scene.json inside the project".into());
         }
+        // The map's one key, the spelling `project_files` lists: an empty or `.` segment names
+        // no folder. Every use of the map's path in the session (its key, the path it is opened
+        // and saved through, its recovery copy) starts from this spelling.
+        let plain = engine_scene::project_path::plain_rel(relative)
+            .ok_or("scene must be a relative *.scene.json inside the project")?;
         let root = root.canonicalize()?;
+        // Checked as written, so a spelling the file system refuses (a separator after the file
+        // name) is refused as before.
         let path = root.join(relative).canonicalize()?;
         // The map's recovery copy sits beside the map as opened, so that folder must be in the
         // project too, not only the map a link leads to.
@@ -227,6 +234,7 @@ impl Session {
             .parent()
             .map(Path::canonicalize)
             .transpose()?;
+        let relative = Path::new(&plain);
         if !path.starts_with(&root) || !folder.is_some_and(|f| f.starts_with(&root)) {
             return Err("scene resolves outside the project".into());
         }
