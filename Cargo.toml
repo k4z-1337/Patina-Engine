@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/*",
     "tools/proxy_fit",
+    "tools/render_bench",
     "tools/debug_capture",
     "tools/xtask",
 ]
