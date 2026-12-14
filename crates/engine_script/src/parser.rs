@@ -623,6 +623,12 @@ impl Parser {
         let opened = matches!(self.peek().kind, TokKind::LParen);
         if opened {
             self.bump();
+        } else if matches!(self.peek().kind, TokKind::Str(_)) {
+            // Its string was written, its `(` not: told where the `(` was expected, as a
+            // parameter list's is, and read on as if it were there. (A missing string is told on
+            // its own, as before; with no `(`, no `)` is expected either.)
+            let sp = self.peek().span;
+            self.error(sp, "Expected `(`", "Open annotation with `(`.");
         }
         let stable = match &self.peek().kind {
             TokKind::Str(_) => {

@@ -6475,6 +6475,98 @@ fn an_uncompilable_script_refuses_nothing() {
     );
 }
 
+/// Guide with an `@id` annotation whose string has no `(` before it is refused alike by Studio's
+/// validation, MCP's `scene_validate` and Studio's script editor, with PS0001 "Expected `(`" at
+/// its string; it used to compile as if written `@id("…")` (item 178). The closed annotation
+/// reports as the guide does, with no diagnostic in the editor, and the guide keeps its bytes.
+#[test]
+fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+    let (state, handler) = ("  state greeted: Bool = false\n", "  on interact(player)\n");
+    assert!(own.contains(state) && own.contains(handler));
+    let before = |line: &str, id: &str| own.replacen(line, &format!("  {id}\n{line}"), 1);
+
+    for (text, refused) in [
+        (
+            before(state, "@id \"greeted\""),
+            Some((3, 7, "\"greeted\"")),
+        ),
+        (
+            before(state, "@id \"greeted\") # kept").replace('\n', "\r\n"),
+            Some((3, 7, "\"greeted\"")),
+        ),
+        (
+            before(handler, "@id \"interact\""),
+            Some((5, 7, "\"interact\"")),
+        ),
+        (before(state, "@id(\"greeted\")"), None),
+        (before(handler, "@id(\"interact\") # kept"), None),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32, u32, u32)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    format!("{} {}", d.code, d.title),
+                    d.span.line,
+                    d.span.col,
+                    d.span.start,
+                    d.span.end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the guide keeps its bytes"
+        );
+        let Some((line, column, at)) = refused else {
+            assert_eq!(in_studio, as_own, "{text:?}");
+            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            continue;
+        };
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": "Expected `(`", "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+        assert_eq!(editor.len(), 1, "{text:?}: {editor:?}");
+        let (title, l, c, start, end) = editor[0].clone();
+        assert_eq!(
+            (title.as_str(), l, c),
+            ("PS0001 Expected `(`", line, column),
+            "{text:?}"
+        );
+        let bytes = &text[usize::try_from(start).unwrap()..usize::try_from(end).unwrap()];
+        assert_eq!(bytes, at, "{text:?}");
+    }
+}
+
 /// Guide with an `@id("…")` annotation, its handler's names or an asset constant left without
 /// its `)` is refused alike by Studio's validation, MCP's `scene_validate` and Studio's script
 /// editor, with PS0001 "Expected `)`" where the `)` was expected; each used to compile as if

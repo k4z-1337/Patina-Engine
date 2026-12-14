@@ -3,7 +3,8 @@
 //! expected (the token there, the line break or the file's end), as an argument list's or a
 //! parameter list's is, and parsing goes on after it. Each used to compile as if closed
 //! (item 177; item 176 refused a group left open). A missing string, path or name is told on its
-//! own, as before, and every closed form compiles as before.
+//! own, as before, and every closed form compiles as before. (An annotation with no `(`, item
+//! 178, is covered in `annotation_without_open_parenthesis.rs`.)
 #![forbid(unsafe_code)]
 
 use engine_script::{BehaviorRegistry, CompileResult, compile_pscript};
@@ -275,10 +276,10 @@ fn each_left_open_beside_other_errors() {
     }
 }
 
-/// A missing string, path or name, and an annotation with no `(` (filed, not taken here), are
-/// told as `b8b1a50` told them.
+/// A missing string, path or name, and a bad name or type, are told as `b8b1a50` told them. (An
+/// annotation with no `(` is item 178's, covered in `annotation_without_open_parenthesis.rs`.)
 #[test]
-fn other_errors_and_an_annotation_with_no_open_parenthesis_are_as_before() {
+fn other_errors_are_as_before() {
     let no_string = |col, at: &str| {
         syntax(
             "Expected string in `@id(...)`",
@@ -323,8 +324,6 @@ fn other_errors_and_an_annotation_with_no_open_parenthesis_are_as_before() {
             annotated("  @id(x"),
             vec![no_string(7, "x"), end_of_line(2, 7, "x")],
         ),
-        (annotated("  @id \"x\""), vec![]),
-        (annotated("  @id \"x\")"), vec![]),
         (
             with_asset("param p: Asset<Key> = asset("),
             vec![no_path(31, "\n")],
