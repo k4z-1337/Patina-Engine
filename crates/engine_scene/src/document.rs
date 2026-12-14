@@ -1142,7 +1142,8 @@ mod disk_tests {
 
         // A path through a file fails as before, making no folder; so do a path whose folders
         // could be made but which is too long as a whole (over Linux's 4096-byte limit, only by
-        // its file name) and a file name with a NUL.
+        // its file name; on Linux only, as the limit and its error number are Linux's) and a
+        // file name with a NUL.
         let top = tempfile::tempdir().unwrap();
         let root = top.path();
         fs::write(root.join("file"), "old").unwrap();
@@ -1151,15 +1152,18 @@ mod disk_tests {
             assert_eq!(error.raw_os_error(), Some(20), "{path}: {error}");
             assert_eq!(entries(root), ["file: old"], "{path}");
         }
-        let mut long = root.join("newdir");
-        while long.as_os_str().len() < 3900 {
-            long.push("d".repeat(200));
+        #[cfg(target_os = "linux")]
+        {
+            let mut long = root.join("newdir");
+            while long.as_os_str().len() < 3900 {
+                long.push("d".repeat(200));
+            }
+            long.push(format!("{}.scene.json", "n".repeat(240)));
+            assert!(long.as_os_str().len() > 4096);
+            let error = write_replacement(&long, |f| f.write_all(b"new")).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(36), "{error}");
+            assert_eq!(entries(root), ["file: old"]);
         }
-        long.push(format!("{}.scene.json", "n".repeat(240)));
-        assert!(long.as_os_str().len() > 4096);
-        let error = write_replacement(&long, |f| f.write_all(b"new")).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(36), "{error}");
-        assert_eq!(entries(root), ["file: old"]);
         let error = write_replacement(&root.join("newdir/a\0b.scene.json"), |f| {
             f.write_all(b"new")
         })
