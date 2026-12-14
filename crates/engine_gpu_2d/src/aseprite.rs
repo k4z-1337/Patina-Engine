@@ -1311,6 +1311,23 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
                                     limit: MAX_ASE_UNCOMPRESSED_CEL_BYTES,
                                 });
                             }
+                            let expanded_bytes = u64::from(cw)
+                                .checked_mul(u64::from(ch))
+                                .and_then(|px| px.checked_mul(4))
+                                .ok_or(AseError::TooLarge {
+                                    context: "total_cel_bytes",
+                                    actual: u64::MAX,
+                                    limit: MAX_ASE_TOTAL_CEL_BYTES,
+                                })?;
+                            cumulative_cel_bytes =
+                                cumulative_cel_bytes.saturating_add(expanded_bytes);
+                            if cumulative_cel_bytes > MAX_ASE_TOTAL_CEL_BYTES {
+                                return Err(AseError::TooLarge {
+                                    context: "total_cel_bytes",
+                                    actual: cumulative_cel_bytes,
+                                    limit: MAX_ASE_TOTAL_CEL_BYTES,
+                                });
+                            }
                             let expected_usize =
                                 usize::try_from(expected_u64).map_err(|_| AseError::TooLarge {
                                     context: "cel_bytes_usize",
@@ -1388,15 +1405,6 @@ pub fn parse_aseprite(bytes: &[u8]) -> Result<AsepriteDoc2d, AseError> {
         // Expand raw/compressed cels after the frame's palette chunk has been parsed!
         let mut cur_indexed_raw: Vec<(u16, std::sync::Arc<[u8]>)> = Vec::new();
         for c in raw_cels_deferred {
-            let expanded_bytes = u64::from(c.width) * u64::from(c.height) * 4;
-            cumulative_cel_bytes = cumulative_cel_bytes.saturating_add(expanded_bytes);
-            if cumulative_cel_bytes > MAX_ASE_TOTAL_CEL_BYTES {
-                return Err(AseError::TooLarge {
-                    context: "total_cel_bytes",
-                    actual: cumulative_cel_bytes,
-                    limit: MAX_ASE_TOTAL_CEL_BYTES,
-                });
-            }
             let is_bg = layer_is_background
                 .get(usize::from(c.layer_index))
                 .copied()

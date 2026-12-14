@@ -5120,7 +5120,13 @@ impl FrameEncoder {
                 label: Some(label),
                 timestamp_writes,
             });
-        let mut wrapper = ComputePassEncoder { gpu, pass };
+        let max_bgs = usize::try_from(gpu.capabilities.max_bind_groups).unwrap_or(4);
+        let mut wrapper = ComputePassEncoder {
+            gpu,
+            pass,
+            bound_pipeline: None,
+            bound_bind_groups: vec![None; max_bgs],
+        };
         record(&mut wrapper)
     }
 
@@ -5199,6 +5205,15 @@ impl FrameEncoder {
                                 detail: format!(
                                     "texture `{}` lacks RENDER_ATTACHMENT usage",
                                     entry.desc.label
+                                ),
+                            });
+                        }
+                        if entry.desc.mip_levels > 1 {
+                            return Err(GpuError::InvalidDescriptor {
+                                field,
+                                detail: format!(
+                                    "texture `{}` has mip_levels={} (> 1) and cannot be bound directly as a single-level render attachment",
+                                    entry.desc.label, entry.desc.mip_levels
                                 ),
                             });
                         }
@@ -5334,6 +5349,15 @@ impl FrameEncoder {
                     ),
                 });
             }
+            if entry.desc.mip_levels > 1 {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "DepthAttachment.texture",
+                    detail: format!(
+                        "depth attachment `{}` has mip_levels={} (> 1) and cannot be bound directly as a single-level depth attachment",
+                        entry.desc.label, entry.desc.mip_levels
+                    ),
+                });
+            }
             let (dw, dh, ds) = (
                 entry.desc.width,
                 entry.desc.height,
@@ -5425,6 +5449,8 @@ impl FrameEncoder {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+        let max_bgs = usize::try_from(gpu.capabilities.max_bind_groups).unwrap_or(4);
+        let max_vbs = usize::try_from(gpu.device.limits().max_vertex_buffers.min(8)).unwrap_or(8);
         let mut wrapper = RenderPassEncoder {
             gpu,
             pass,
@@ -5433,7 +5459,10 @@ impl FrameEncoder {
             sample_count,
             color_formats,
             depth_format,
-            has_bound_pipeline: false,
+            bound_pipeline: None,
+            bound_bind_groups: vec![None; max_bgs],
+            bound_vertex_buffers: vec![None; max_vbs],
+            bound_index_buffer: None,
             validation_error: None,
         };
         record(&mut wrapper)?;
@@ -5950,6 +5979,46 @@ impl FrameEncoder {
     }
 }
 
+fn validate_bind_group_resources_alive(
+    gpu: &GpuDevice,
+    desc: &BindGroupDesc,
+) -> Result<(), GpuError> {
+    for entry in &desc.entries {
+        match &entry.resource {
+            BindingResource::Buffer { buffer, .. } => {
+                let _ = gpu.buffers.get(buffer.index(), buffer.generation())?;
+            }
+            BindingResource::Texture(tex) => {
+                let _ = gpu.textures.get(tex.index(), tex.generation())?;
+            }
+            BindingResource::TextureArray(texs) => {
+                for tex in texs {
+                    let _ = gpu.textures.get(tex.index(), tex.generation())?;
+                }
+            }
+            BindingResource::Sampler(sampler) => {
+                let _ = gpu.samplers.get(sampler.index(), sampler.generation())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bind_group_layouts_compatible(
+    expected: &BindGroupLayoutDesc,
+    assigned: &BindGroupLayoutDesc,
+) -> bool {
+    expected.entries.len() == assigned.entries.len()
+        && expected.entries.iter().all(|exp| {
+            assigned.entries.iter().any(|got| {
+                got.binding == exp.binding
+                    && got.visibility.to_wgpu() == exp.visibility.to_wgpu()
+                    && got.kind == exp.kind
+                    && got.array_count == exp.array_count
+            })
+        })
+}
+
 /// Scoped graphics render pass recorder operating purely on generational handles.
 pub struct RenderPassEncoder<'a> {
     gpu: &'a GpuDevice,
@@ -5959,11 +6028,112 @@ pub struct RenderPassEncoder<'a> {
     sample_count: u32,
     color_formats: Vec<wgpu::TextureFormat>,
     depth_format: Option<wgpu::TextureFormat>,
-    has_bound_pipeline: bool,
+    bound_pipeline: Option<RenderPipelineHandle>,
+    bound_bind_groups: Vec<Option<BindGroupHandle>>,
+    bound_vertex_buffers: Vec<Option<u64>>,
+    bound_index_buffer: Option<(IndexFormat, u64)>,
     validation_error: Option<GpuError>,
 }
 
 impl RenderPassEncoder<'_> {
+    fn validate_draw_state(
+        &self,
+        field: &'static str,
+        indexed: bool,
+    ) -> Result<(u64, u64, u64), GpuError> {
+        let Some(pipe_h) = self.bound_pipeline else {
+            return Err(GpuError::InvalidDescriptor {
+                field,
+                detail: format!("{field} called without an active bound render pipeline"),
+            });
+        };
+        let pipe = self
+            .gpu
+            .render_pipelines
+            .get(pipe_h.index(), pipe_h.generation())?;
+        for (group_idx, exp_bgl) in pipe.layout_descs.iter().enumerate() {
+            let Some(bg_h) = self.bound_bind_groups.get(group_idx).copied().flatten() else {
+                if exp_bgl.entries.is_empty() {
+                    continue;
+                }
+                return Err(GpuError::InvalidDescriptor {
+                    field,
+                    detail: format!(
+                        "pipeline `{}` requires @group({group_idx}) (`{}`), but no bind group is bound",
+                        pipe.desc.label, exp_bgl.label
+                    ),
+                });
+            };
+            let bg = self.gpu.bind_groups.get(bg_h.index(), bg_h.generation())?;
+            validate_bind_group_resources_alive(self.gpu, &bg.desc)?;
+            if !bind_group_layouts_compatible(exp_bgl, &bg.layout_desc) {
+                return Err(GpuError::InvalidDescriptor {
+                    field,
+                    detail: format!(
+                        "pipeline `{}` @group({group_idx}) expects layout `{}`, but bound bind group `{}` has incompatible layout `{}`",
+                        pipe.desc.label, exp_bgl.label, bg.desc.label, bg.layout_desc.label
+                    ),
+                });
+            }
+        }
+        let mut vertex_limit = u64::MAX;
+        let mut instance_limit = u64::MAX;
+        for (vb_slot, vb_layout) in pipe.desc.vertex_buffers.iter().enumerate() {
+            let Some(bound_bytes) = self.bound_vertex_buffers.get(vb_slot).copied().flatten()
+            else {
+                return Err(GpuError::InvalidDescriptor {
+                    field,
+                    detail: format!(
+                        "pipeline `{}` requires vertex buffer slot {vb_slot}, but none is bound",
+                        pipe.desc.label
+                    ),
+                });
+            };
+            if !vb_layout.attributes.is_empty() {
+                let last_stride = vb_layout
+                    .attributes
+                    .iter()
+                    .map(|a| a.offset.saturating_add(a.format.byte_size()))
+                    .max()
+                    .unwrap_or(0);
+                let limit = if bound_bytes < last_stride {
+                    0
+                } else {
+                    (bound_bytes - last_stride)
+                        .checked_div(vb_layout.array_stride)
+                        .map_or(u64::MAX, |q| q.saturating_add(1))
+                };
+                match vb_layout.step_mode {
+                    crate::VertexStepMode::Vertex => vertex_limit = vertex_limit.min(limit),
+                    crate::VertexStepMode::Instance => instance_limit = instance_limit.min(limit),
+                }
+            }
+        }
+        if indexed {
+            if pipe.desc.topology == crate::PrimitiveTopology::TriangleStrip {
+                return Err(GpuError::InvalidDescriptor {
+                    field,
+                    detail: format!(
+                        "pipeline `{}` uses PrimitiveTopology::TriangleStrip without strip_index_format and cannot execute indexed draws",
+                        pipe.desc.label
+                    ),
+                });
+            }
+            let Some((_, idx_limit)) = self.bound_index_buffer else {
+                return Err(GpuError::InvalidDescriptor {
+                    field,
+                    detail: format!(
+                        "indexed draw on pipeline `{}` requires set_index_buffer before drawing",
+                        pipe.desc.label
+                    ),
+                });
+            };
+            Ok((vertex_limit, instance_limit, idx_limit))
+        } else {
+            Ok((vertex_limit, instance_limit, 0))
+        }
+    }
+
     /// Binds a render pipeline handle after verifying attachment format, depth, and sample-count compatibility.
     pub fn set_pipeline(&mut self, pipeline: RenderPipelineHandle) -> Result<(), GpuError> {
         let entry = self
@@ -6025,7 +6195,7 @@ impl RenderPassEncoder<'_> {
             });
         }
         self.pass.set_pipeline(&entry.raw);
-        self.has_bound_pipeline = true;
+        self.bound_pipeline = Some(pipeline);
         Ok(())
     }
 
@@ -6046,7 +6216,13 @@ impl RenderPassEncoder<'_> {
             .gpu
             .bind_groups
             .get(bind_group.index(), bind_group.generation())?;
+        validate_bind_group_resources_alive(self.gpu, &entry.desc)?;
         self.pass.set_bind_group(slot, &entry.raw, &[]);
+        if let Ok(idx) = usize::try_from(slot)
+            && let Some(dst) = self.bound_bind_groups.get_mut(idx)
+        {
+            *dst = Some(bind_group);
+        }
         Ok(())
     }
 
@@ -6092,6 +6268,11 @@ impl RenderPassEncoder<'_> {
         let end = offset + len;
         self.pass
             .set_vertex_buffer(slot, entry.raw.slice(offset..end));
+        if let Ok(idx) = usize::try_from(slot)
+            && let Some(dst) = self.bound_vertex_buffers.get_mut(idx)
+        {
+            *dst = Some(len);
+        }
         Ok(())
     }
 
@@ -6136,6 +6317,7 @@ impl RenderPassEncoder<'_> {
         let end = offset + len;
         self.pass
             .set_index_buffer(entry.raw.slice(offset..end), format.to_wgpu());
+        self.bound_index_buffer = Some((format, len / align));
         Ok(())
     }
 
@@ -6209,11 +6391,32 @@ impl RenderPassEncoder<'_> {
 
     /// Issues a non-indexed draw call.
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
-        if !self.has_bound_pipeline {
+        if vertices.end < vertices.start || instances.end < instances.start {
             self.validation_error
                 .get_or_insert_with(|| GpuError::InvalidDescriptor {
                     field: "RenderPassEncoder::draw",
-                    detail: "draw called without an active bound render pipeline".to_owned(),
+                    detail: format!(
+                        "inverted draw range: vertices={vertices:?}, instances={instances:?}"
+                    ),
+                });
+            return;
+        }
+        let (vertex_limit, instance_limit, _) =
+            match self.validate_draw_state("RenderPassEncoder::draw", false) {
+                Ok(limits) => limits,
+                Err(err) => {
+                    self.validation_error.get_or_insert(err);
+                    return;
+                }
+            };
+        if u64::from(vertices.end) > vertex_limit || u64::from(instances.end) > instance_limit {
+            self.validation_error
+                .get_or_insert_with(|| GpuError::InvalidDescriptor {
+                    field: "RenderPassEncoder::draw",
+                    detail: format!(
+                        "draw range out of bounds: vertices.end={} (limit {vertex_limit}), instances.end={} (limit {instance_limit})",
+                        vertices.end, instances.end
+                    ),
                 });
             return;
         }
@@ -6222,12 +6425,35 @@ impl RenderPassEncoder<'_> {
 
     /// Issues an indexed draw call.
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        if !self.has_bound_pipeline {
+        if indices.end < indices.start || instances.end < instances.start {
             self.validation_error
                 .get_or_insert_with(|| GpuError::InvalidDescriptor {
                     field: "RenderPassEncoder::draw_indexed",
-                    detail: "draw_indexed called without an active bound render pipeline"
-                        .to_owned(),
+                    detail: format!(
+                        "inverted draw_indexed range: indices={indices:?}, instances={instances:?}"
+                    ),
+                });
+            return;
+        }
+        let (vertex_limit, instance_limit, index_limit) =
+            match self.validate_draw_state("RenderPassEncoder::draw_indexed", true) {
+                Ok(limits) => limits,
+                Err(err) => {
+                    self.validation_error.get_or_insert(err);
+                    return;
+                }
+            };
+        if u64::from(indices.end) > index_limit
+            || u64::from(instances.end) > instance_limit
+            || (indices.start < indices.end && instances.start < instances.end && vertex_limit == 0)
+        {
+            self.validation_error
+                .get_or_insert_with(|| GpuError::InvalidDescriptor {
+                    field: "RenderPassEncoder::draw_indexed",
+                    detail: format!(
+                        "draw_indexed range out of bounds: indices.end={} (limit {index_limit}), instances.end={} (limit {instance_limit}), vertex_limit={vertex_limit}",
+                        indices.end, instances.end
+                    ),
                 });
             return;
         }
@@ -6241,12 +6467,7 @@ impl RenderPassEncoder<'_> {
         indirect_buffer: BufferHandle,
         indirect_offset: u64,
     ) -> Result<(), GpuError> {
-        if !self.has_bound_pipeline {
-            return Err(GpuError::InvalidDescriptor {
-                field: "RenderPassEncoder::draw_indirect",
-                detail: "draw_indirect called without an active bound render pipeline".to_owned(),
-            });
-        }
+        let _ = self.validate_draw_state("RenderPassEncoder::draw_indirect", false)?;
         let entry = validate_indirect_arg(self.gpu, indirect_buffer, indirect_offset, 16)?;
         self.pass.draw_indirect(&entry.raw, indirect_offset);
         Ok(())
@@ -6259,13 +6480,7 @@ impl RenderPassEncoder<'_> {
         indirect_buffer: BufferHandle,
         indirect_offset: u64,
     ) -> Result<(), GpuError> {
-        if !self.has_bound_pipeline {
-            return Err(GpuError::InvalidDescriptor {
-                field: "RenderPassEncoder::draw_indexed_indirect",
-                detail: "draw_indexed_indirect called without an active bound render pipeline"
-                    .to_owned(),
-            });
-        }
+        let _ = self.validate_draw_state("RenderPassEncoder::draw_indexed_indirect", true)?;
         let entry = validate_indirect_arg(self.gpu, indirect_buffer, indirect_offset, 20)?;
         self.pass.draw_indexed_indirect(&entry.raw, indirect_offset);
         Ok(())
@@ -6313,9 +6528,50 @@ fn validate_indirect_arg(
 pub struct ComputePassEncoder<'a> {
     gpu: &'a GpuDevice,
     pass: wgpu::ComputePass<'a>,
+    bound_pipeline: Option<ComputePipelineHandle>,
+    bound_bind_groups: Vec<Option<BindGroupHandle>>,
 }
 
 impl ComputePassEncoder<'_> {
+    fn validate_dispatch_state(&self, field: &'static str) -> Result<(), GpuError> {
+        let Some(pipe_h) = self.bound_pipeline else {
+            return Err(GpuError::InvalidDescriptor {
+                field,
+                detail: format!("{field} called without an active bound compute pipeline"),
+            });
+        };
+        let pipe = self
+            .gpu
+            .compute_pipelines
+            .get(pipe_h.index(), pipe_h.generation())?;
+        for (group_idx, exp_bgl) in pipe.layout_descs.iter().enumerate() {
+            let Some(bg_h) = self.bound_bind_groups.get(group_idx).copied().flatten() else {
+                if exp_bgl.entries.is_empty() {
+                    continue;
+                }
+                return Err(GpuError::InvalidDescriptor {
+                    field,
+                    detail: format!(
+                        "compute pipeline `{}` requires @group({group_idx}) (`{}`), but no bind group is bound",
+                        pipe.desc.label, exp_bgl.label
+                    ),
+                });
+            };
+            let bg = self.gpu.bind_groups.get(bg_h.index(), bg_h.generation())?;
+            validate_bind_group_resources_alive(self.gpu, &bg.desc)?;
+            if !bind_group_layouts_compatible(exp_bgl, &bg.layout_desc) {
+                return Err(GpuError::InvalidDescriptor {
+                    field,
+                    detail: format!(
+                        "compute pipeline `{}` @group({group_idx}) expects layout `{}`, but bound bind group `{}` has incompatible layout `{}`",
+                        pipe.desc.label, exp_bgl.label, bg.desc.label, bg.layout_desc.label
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Binds a compute pipeline handle.
     pub fn set_pipeline(&mut self, pipeline: ComputePipelineHandle) -> Result<(), GpuError> {
         let entry = self
@@ -6323,6 +6579,7 @@ impl ComputePassEncoder<'_> {
             .compute_pipelines
             .get(pipeline.index(), pipeline.generation())?;
         self.pass.set_pipeline(&entry.raw);
+        self.bound_pipeline = Some(pipeline);
         Ok(())
     }
 
@@ -6343,12 +6600,19 @@ impl ComputePassEncoder<'_> {
             .gpu
             .bind_groups
             .get(bind_group.index(), bind_group.generation())?;
+        validate_bind_group_resources_alive(self.gpu, &entry.desc)?;
         self.pass.set_bind_group(slot, &entry.raw, &[]);
+        if let Ok(idx) = usize::try_from(slot)
+            && let Some(dst) = self.bound_bind_groups.get_mut(idx)
+        {
+            *dst = Some(bind_group);
+        }
         Ok(())
     }
 
     /// Dispatches `(x, y, z)` compute workgroups after checking queried workgroup limits.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) -> Result<(), GpuError> {
+        self.validate_dispatch_state("ComputePassEncoder::dispatch")?;
         let limit = self.gpu.capabilities.max_compute_workgroups_per_dim;
         for (axis, count) in [("x", x), ("y", y), ("z", z)] {
             if count > limit {
@@ -6370,6 +6634,7 @@ impl ComputePassEncoder<'_> {
         indirect_buffer: BufferHandle,
         indirect_offset: u64,
     ) -> Result<(), GpuError> {
+        self.validate_dispatch_state("ComputePassEncoder::dispatch_indirect")?;
         if !self.gpu.capabilities.has_indirect_draw {
             return Err(GpuError::UnsupportedCapability {
                 capability: "indirect_draw",
