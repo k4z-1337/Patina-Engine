@@ -2041,7 +2041,9 @@ mod tests {
     }
 
     /// A map swapped for a link to another map after its check is refused, never read as that
-    /// other map: every map the rename reads is the file it checked.
+    /// other map: every map the rename reads is the file it checked. Unix only: the file opened
+    /// is told from the one checked by device and inode only there (`document::same_file`).
+    #[cfg(unix)]
     #[test]
     fn a_map_swapped_after_its_check_is_never_read_as_another_file() {
         let text = map_text();
@@ -2075,15 +2077,19 @@ mod tests {
 
     /// A map the rename cannot read whole as a regular file refuses it before anything changes,
     /// as before, and is left byte-identical: over the limit, a folder, a symlink, a FIFO and
-    /// not UTF-8.
+    /// not UTF-8. The symlink and FIFO are Unix only: a link elsewhere needs a privilege a test
+    /// cannot count on, and a FIFO is made with Unix's `mkfifo`.
     #[test]
     fn a_map_that_cannot_be_read_whole_refuses_the_rename_and_is_left_alone() {
+        #[cfg(unix)]
         use std::os::unix::fs::symlink;
         let text = map_text();
-        let cases: [(&str, &str); 5] = [
+        let cases = [
             ("over the limit", "it is larger than 33554432 bytes"),
             ("a folder", "it is not a regular file"),
+            #[cfg(unix)]
             ("a symlink", "it is not a regular file"),
+            #[cfg(unix)]
             ("a FIFO", "it is not a regular file"),
             ("not UTF-8", "stream did not contain valid UTF-8"),
         ];
@@ -2099,19 +2105,22 @@ mod tests {
                     std::fs::write(&map, padded).unwrap();
                 }
                 "a folder" => std::fs::create_dir(&map).unwrap(),
+                #[cfg(unix)]
                 "a symlink" => {
                     std::fs::write(root.join("real.json"), &text).unwrap();
                     symlink(root.join("real.json"), &map).unwrap();
                 }
+                #[cfg(unix)]
                 "a FIFO" => {
                     let made = std::process::Command::new("mkfifo").arg(&map).status();
                     assert!(made.unwrap().success());
                 }
-                _ => {
+                "not UTF-8" => {
                     let mut bytes = text.clone().into_bytes();
                     bytes.push(0xff);
                     std::fs::write(&map, bytes).unwrap();
                 }
+                _ => unreachable!("{what}"),
             }
             let state = |p: &std::path::Path| {
                 let m = std::fs::symlink_metadata(p).unwrap();

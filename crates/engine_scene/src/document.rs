@@ -1203,7 +1203,9 @@ mod disk_tests {
     }
 
     /// A recovery copy swapped for a symlink to an over-limit file after its check is never
-    /// read back: every copy read is the regular one that was checked.
+    /// read back: every copy read is the regular one that was checked. Unix only: the swap
+    /// makes a link, which elsewhere needs a privilege a test cannot count on.
+    #[cfg(unix)]
     #[test]
     fn a_recovery_copy_swapped_after_its_check_is_never_read() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1250,13 +1252,16 @@ mod disk_tests {
 
     /// Copies Studio does not offer are refused and left exactly as they were, as is the file
     /// they recover: over the limit, a folder, a symlink, unreadable, a FIFO, not UTF-8 or
-    /// stale. A copy at the limit, and a good one, are read back whole.
+    /// stale. A copy at the limit, and a good one, are read back whole. The symlink, unreadable
+    /// and FIFO copies are Unix only: `std` sets permission bits only there, a link elsewhere
+    /// needs a privilege a test cannot count on, and a FIFO is made with Unix's `mkfifo`.
     #[test]
     fn refused_recovery_copies_are_left_byte_identical() {
+        #[cfg(unix)]
         use std::os::unix::fs::{PermissionsExt, symlink};
         use std::time::{Duration, SystemTime};
         type Make<'a> = &'a dyn Fn(&Path, &Path);
-        let cases: [(&str, Make); 7] = [
+        let cases: Vec<(&str, Make)> = vec![
             ("over the limit", &|copy, _| {
                 std::fs::File::create(copy)
                     .unwrap()
@@ -1264,15 +1269,18 @@ mod disk_tests {
                     .unwrap();
             }),
             ("a folder", &|copy, _| std::fs::create_dir(copy).unwrap()),
+            #[cfg(unix)]
             ("a symlink", &|copy, file| {
                 let real = file.with_file_name("real.json");
                 std::fs::write(&real, "draft").unwrap();
                 symlink(real, copy).unwrap();
             }),
+            #[cfg(unix)]
             ("unreadable", &|copy, _| {
                 std::fs::write(copy, "draft").unwrap();
                 std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o000)).unwrap();
             }),
+            #[cfg(unix)]
             ("a FIFO", &|copy, _| {
                 let made = std::process::Command::new("mkfifo").arg(copy).status();
                 assert!(made.unwrap().success());
@@ -1305,6 +1313,7 @@ mod disk_tests {
             assert_eq!(read_draft_recovery(&file, &file), None, "{what}");
             assert_eq!((state(&copy), state(&file)), (was_copy, was_file), "{what}");
             assert_eq!(std::fs::read(&file).unwrap(), b"{}", "{what}");
+            #[cfg(unix)]
             if copy.is_file() && !copy.is_symlink() {
                 std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
@@ -1330,12 +1339,14 @@ mod disk_tests {
     /// A map's recovery copy that is not a regular file Studio can read whole is refused, with
     /// why, and left exactly as it was, as is the map: over the limit, a folder, a symlink,
     /// unreadable, a FIFO (refused before it is opened, so the read never waits on it), and not
-    /// UTF-8. A copy at the limit, and a good one, read back whole; no copy reads as none.
+    /// UTF-8. A copy at the limit, and a good one, read back whole; no copy reads as none. The
+    /// symlink, unreadable and FIFO copies are Unix only, as above.
     #[test]
     fn refused_map_recovery_copies_are_left_byte_identical() {
+        #[cfg(unix)]
         use std::os::unix::fs::{PermissionsExt, symlink};
         type Make<'a> = &'a dyn Fn(&Path, &Path);
-        let cases: [(&str, Make, &str); 6] = [
+        let cases: Vec<(&str, Make, &str)> = vec![
             (
                 "over the limit",
                 &|copy, _| {
@@ -1351,6 +1362,7 @@ mod disk_tests {
                 &|copy, _| std::fs::create_dir(copy).unwrap(),
                 "it is not a regular file",
             ),
+            #[cfg(unix)]
             (
                 "a symlink",
                 &|copy, scene| {
@@ -1360,6 +1372,7 @@ mod disk_tests {
                 },
                 "it is not a regular file",
             ),
+            #[cfg(unix)]
             (
                 "unreadable",
                 &|copy, _| {
@@ -1368,6 +1381,7 @@ mod disk_tests {
                 },
                 "Permission denied (os error 13)",
             ),
+            #[cfg(unix)]
             (
                 "a FIFO",
                 &|copy, _| {
@@ -1425,7 +1439,9 @@ mod disk_tests {
     }
 
     /// A map's recovery copy swapped for a symlink to an over-limit file after its check is
-    /// never read back: every copy read is the regular one that was checked.
+    /// never read back: every copy read is the regular one that was checked. Unix only, as the
+    /// swap makes a link.
+    #[cfg(unix)]
     #[test]
     fn a_map_recovery_copy_swapped_after_its_check_is_never_read() {
         use std::sync::atomic::{AtomicBool, Ordering};
