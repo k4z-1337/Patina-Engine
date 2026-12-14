@@ -216,7 +216,7 @@ fn lex(source: &str, start: usize, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Tok
                     diags.push(ScriptDiagnostic {
                         code: "PS0001".to_owned(),
                         severity: DiagnosticSeverity::Error,
-                        title: "Unterminated string literal".to_owned(),
+                        title: UNTERMINATED_STRING.to_owned(),
                         message: "Add a closing `\"` at the end of this text.".to_owned(),
                         span: sp,
                         quick_fix: None,
@@ -369,6 +369,9 @@ fn lex(source: &str, start: usize, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Tok
 /// keeps a hostile or generated file from overflowing the stack (1 MiB on the web) in Studio,
 /// export or a game. A policy limit: raise it by decision, not to make a file fit.
 pub const MAX_NESTING_DEPTH: u32 = 128;
+
+/// The lexer's one error on a string token, at the token's span.
+const UNTERMINATED_STRING: &str = "Unterminated string literal";
 
 struct Parser {
     tokens: Vec<Token>,
@@ -632,7 +635,25 @@ impl Parser {
         }
         let stable = match &self.peek().kind {
             TokKind::Str(_) => {
-                if let TokKind::Str(s) = self.bump().kind {
+                let tok = self.bump();
+                // An `@id` names a member's stable ID, its old name (a name is never empty): an
+                // empty one, written `""`, is told at its bytes and read on. A string the lexer
+                // told unterminated, such as `"` or `"\` at the file's end, is told only as that,
+                // as before.
+                if attr == "id"
+                    && matches!(&tok.kind, TokKind::Str(s) if s.is_empty())
+                    && !self
+                        .diags
+                        .iter()
+                        .any(|d| d.span == tok.span && d.title == UNTERMINATED_STRING)
+                {
+                    self.error(
+                        tok.span,
+                        "Empty string in `@id(...)`",
+                        "Write `@id(\"old_field_name\")`.",
+                    );
+                }
+                if let TokKind::Str(s) = tok.kind {
                     Some(s)
                 } else {
                     None

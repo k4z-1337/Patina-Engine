@@ -3,7 +3,8 @@
 //! expected, as a parameter list's is, and read on as if the `(` were there. The grammar is
 //! `id_annotation = "@id" "(" string ")"`. It used to compile as if written `@id("x")` (item 178).
 //! One diagnostic per `(` left out: with none, no `)` is expected either. A missing string is
-//! told on its own, as before, and every closed annotation compiles as before.
+//! told on its own, as before, and every closed annotation compiles as before. (An empty ID,
+//! `@id ""` or `@id("")`, is item 179's, covered in `empty_stable_id.rs`.)
 #![forbid(unsafe_code)]
 
 use engine_script::ast::MemberDecl;
@@ -117,7 +118,6 @@ fn an_annotation_with_no_open_parenthesis_is_refused_at_its_string() {
             7,
             "\"x\"",
         ),
-        (annotated("  @id \"\""), 2, 7, "\"\""),
         (annotated("\t@id   \"\u{e9}\""), 2, 8, "\"\u{e9}\""),
         (
             "object A\n  @id \"x\"\n  param p: Int = 0\nend\n".to_owned(),
@@ -324,7 +324,6 @@ fn closed_annotations_compile_as_before() {
         ("  @id(\"x\")", "x"),
         ("  @id(\"x\") # c", "x"),
         ("  @id (\"x\")", "x"),
-        ("  @id(\"\")", ""),
         ("  @id(\"has space\")", "has space"),
     ] {
         for source in [
