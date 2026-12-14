@@ -6473,6 +6473,82 @@ fn an_uncompilable_script_refuses_nothing() {
     );
 }
 
+/// Guide ending inside a comment, with no line break after it, is told alike by Studio's
+/// validation, MCP's `scene_validate` and Studio's script editor where the file ends, after the
+/// comment (item 174); it used to be told at the comment's `#`. A whole script ending in a
+/// comment compiles as before, and the file keeps its bytes.
+#[test]
+fn a_script_ending_in_a_comment_is_told_where_it_ends_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+
+    for (text, refused) in [
+        (
+            "# only a comment".to_owned(),
+            Some(("Expected `object` declaration", 1, 17)),
+        ),
+        (
+            "\n  # only a comment\t\u{e9}".to_owned(),
+            Some(("Expected `object` declaration", 2, 21)),
+        ),
+        (
+            "object Guide\n  state greeted: Bool = false\n# tail".to_owned(),
+            Some(("Unclosed `object Guide`", 3, 7)),
+        ),
+        (format!("{own}# done"), None),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| (format!("{} {}", d.code, d.title), d.span.line, d.span.col))
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the file keeps its bytes"
+        );
+        let Some((title, line, column)) = refused else {
+            assert_eq!(in_studio, as_own, "{text:?}");
+            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            continue;
+        };
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": title, "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            editor,
+            [(format!("PS0001 {title}"), line, column)],
+            "{text:?}"
+        );
+    }
+}
+
 /// Guide saved with a UTF-8 byte order mark at its start, as some editors write one, compiles in
 /// Studio's validation, MCP's `scene_validate` and Studio's script editor as guide without it,
 /// and the file keeps its bytes (item 173). It used to be refused as an unexpected character in

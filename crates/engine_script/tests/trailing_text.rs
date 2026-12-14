@@ -143,9 +143,10 @@ fn what_was_already_reported_is_as_before() {
             "# nothing\n",
             vec![("PS0001", "Expected `object` declaration", 2, 1)],
         ),
+        // Where the file ends after its comment (item 174; it was at column 1).
         (
             "# nothing",
-            vec![("PS0001", "Expected `object` declaration", 1, 1)],
+            vec![("PS0001", "Expected `object` declaration", 1, 10)],
         ),
     ] {
         let result = compile(source);
