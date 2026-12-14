@@ -24,11 +24,12 @@ use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode,
     BufferDesc, BufferHandle, BufferUsage, ClearColor, ColorAttachment, ColorTargetState,
-    ColorWriteMask, CompareOp, CullMode, DepthAttachment, DepthState, FilterMode, FrameEncoder,
-    GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc,
-    RenderPipelineExt, RenderPipelineHandle, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
-    ShaderStages, StencilOps, StencilState, StoreOp, TextureDesc, TextureFormat, TextureHandle,
-    TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    ColorWriteMask, CompareOp, CullMode, DepthAttachment, DepthState, EncoderLifecycleToken,
+    FilterMode, FrameEncoder, GpuDevice, GpuError, LoadOp, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, RenderPipelineExt, RenderPipelineHandle, SamplerDesc, SamplerHandle,
+    ShaderDesc, ShaderHandle, ShaderStages, StencilOps, StencilState, StoreOp, TextureDesc,
+    TextureFormat, TextureHandle, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat,
+    VertexStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2574,6 +2575,161 @@ fn stencil_state_for_mask_2d(mask: SpriteMaskInteraction) -> (u8, u8, StencilSta
     }
 }
 
+/// The [`Lit2dPass`] resources every encode rewrites (view and rig uniforms, material table,
+/// instance and oblique-mesh vertex buffers, mesh camera uniform).
+#[derive(Debug)]
+struct LitEncodeResources2d {
+    view_ubo: BufferHandle,
+    view_bg: BindGroupHandle,
+    rig_ubo: BufferHandle,
+    table_tex: TextureHandle,
+    quad_vbo: BufferHandle,
+    mat_vbo: BufferHandle,
+    mesh_cam_ubo: BufferHandle,
+    mesh_cam_bg: BindGroupHandle,
+    mesh_vbo: BufferHandle,
+}
+
+impl LitEncodeResources2d {
+    /// Creates one set at the given material-table size and vertex-buffer capacities.
+    fn create(
+        gpu: &mut GpuDevice,
+        view_bgl: BindGroupLayoutHandle,
+        mesh_cam_bgl: BindGroupLayoutHandle,
+        table_size: [u32; 2],
+        vbo_cap: usize,
+        mesh_vbo_cap: usize,
+    ) -> Result<Self, GpuError> {
+        let uniform = |gpu: &mut GpuDevice, label: &str, size: usize| {
+            gpu.create_buffer(&BufferDesc {
+                label: label.to_owned(),
+                size_bytes: size as u64,
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            })
+        };
+        let vertex = |gpu: &mut GpuDevice, label: &str, count: usize, stride: usize| {
+            let size_bytes = count
+                .checked_mul(stride)
+                .and_then(|b| u64::try_from(b).ok())
+                .ok_or_else(|| GpuError::SizeOutOfBounds {
+                    label: label.to_owned(),
+                    // `count × stride` bytes, saturated: it overflowed the address space.
+                    requested: u64::try_from(count)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(u64::try_from(stride).unwrap_or(u64::MAX)),
+                    limit: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
+                })?;
+            gpu.create_buffer(&BufferDesc {
+                label: label.to_owned(),
+                size_bytes,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            })
+        };
+        let uniform_bg = |gpu: &mut GpuDevice, label: &str, layout, buffer| {
+            gpu.create_bind_group(&BindGroupDesc {
+                label: label.to_owned(),
+                layout,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+        };
+        let view_ubo = uniform(
+            gpu,
+            "lit_2d_view_ubo",
+            std::mem::size_of::<LitViewUniform2d>(),
+        )?;
+        let view_bg = uniform_bg(gpu, "lit_2d_view_bg", view_bgl, view_ubo)?;
+        let rig_ubo = uniform(gpu, "lit_2d_rig_ubo", std::mem::size_of::<RigUniform2d>())?;
+        let table_tex = gpu.create_texture(&TextureDesc {
+            label: "lit_2d_material_table_rgba32f".to_owned(),
+            width: table_size[0],
+            height: table_size[1],
+            format: TextureFormat::Rgba32Float,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        let quad_vbo = vertex(
+            gpu,
+            "lit_2d_quad_vbo",
+            vbo_cap,
+            std::mem::size_of::<LitQuadInstance2d>(),
+        )?;
+        let mat_vbo = vertex(
+            gpu,
+            "lit_2d_material_vbo",
+            vbo_cap,
+            std::mem::size_of::<LitMaterialInstance2d>(),
+        )?;
+        let mesh_cam_ubo = uniform(
+            gpu,
+            "lit_2d_oblique_mesh_cam_ubo",
+            std::mem::size_of::<ObliqueMeshCameraUniform2d>(),
+        )?;
+        let mesh_cam_bg = uniform_bg(
+            gpu,
+            "lit_2d_oblique_mesh_cam_bg",
+            mesh_cam_bgl,
+            mesh_cam_ubo,
+        )?;
+        let mesh_vbo = vertex(
+            gpu,
+            "lit_2d_oblique_mesh_vbo",
+            mesh_vbo_cap,
+            std::mem::size_of::<GpuObliqueVertex2d>(),
+        )?;
+        Ok(Self {
+            view_ubo,
+            view_bg,
+            rig_ubo,
+            table_tex,
+            quad_vbo,
+            mat_vbo,
+            mesh_cam_ubo,
+            mesh_cam_bg,
+            mesh_vbo,
+        })
+    }
+
+    fn destroy(self, gpu: &mut GpuDevice) {
+        let _ = gpu.destroy_bind_group(self.view_bg);
+        let _ = gpu.destroy_bind_group(self.mesh_cam_bg);
+        for buffer in [
+            self.view_ubo,
+            self.rig_ubo,
+            self.quad_vbo,
+            self.mat_vbo,
+            self.mesh_cam_ubo,
+            self.mesh_vbo,
+        ] {
+            let _ = gpu.destroy_buffer(buffer);
+        }
+        let _ = gpu.destroy_texture(self.table_tex);
+    }
+}
+
+/// Per-encode resources an open encoder may still use, kept until every such encoder finishes.
+#[derive(Debug)]
+struct RetiredLitResources2d {
+    users: Vec<EncoderLifecycleToken>,
+    resources: LitEncodeResources2d,
+    auto_depth: Option<TextureHandle>,
+}
+
+impl RetiredLitResources2d {
+    fn destroy(self, gpu: &mut GpuDevice) {
+        self.resources.destroy(gpu);
+        if let Some(depth) = self.auto_depth {
+            let _ = gpu.destroy_texture(depth);
+        }
+    }
+}
+
 /// Standalone GPU forward 2.5D `Lit2dPass` (`ADR-0007` §§2–7 & `engine_render::lighting::lit_pass::LitPass` parity).
 #[derive(Debug)]
 pub struct Lit2dPass {
@@ -2618,6 +2774,10 @@ pub struct Lit2dPass {
     materials: Vec<LitMaterialInstance2d>,
     batches: Vec<LitBatchRun2d>,
     mask_batches: Vec<LitMaskBatchRun2d>,
+    /// Encoders still open that recorded with the current per-encode resources.
+    encode_users: Vec<EncoderLifecycleToken>,
+    /// Superseded per-encode resources waiting for their encoders to finish.
+    retired: Vec<RetiredLitResources2d>,
 }
 
 impl Lit2dPass {
@@ -2629,11 +2789,6 @@ impl Lit2dPass {
     }
 
     fn new_inner(gpu: &mut GpuDevice) -> Result<Self, GpuError> {
-        let view_ubo = gpu.create_buffer(&BufferDesc {
-            label: "lit_2d_view_ubo".to_owned(),
-            size_bytes: std::mem::size_of::<LitViewUniform2d>() as u64,
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        })?;
         let view_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "lit_2d_view_bgl".to_owned(),
             entries: vec![BindGroupLayoutEntry {
@@ -2643,19 +2798,6 @@ impl Lit2dPass {
                 array_count: None,
             }],
         })?;
-        let view_bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "lit_2d_view_bg".to_owned(),
-            layout: view_bgl,
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer {
-                    buffer: view_ubo,
-                    offset: 0,
-                    size: None,
-                },
-            }],
-        })?;
-
         let rgba_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "lit_2d_rgba_bgl".to_owned(),
             entries: vec![
@@ -2761,20 +2903,7 @@ impl Lit2dPass {
             wgsl: LIT_WORLD_PALETTE_2D_WGSL.to_owned(),
         })?;
 
-        let rig_ubo = gpu.create_buffer(&BufferDesc {
-            label: "lit_2d_rig_ubo".to_owned(),
-            size_bytes: std::mem::size_of::<RigUniform2d>() as u64,
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        })?;
         let table_w = 256.min(gpu.capabilities().max_texture_dimension_2d.max(1));
-        let table_tex = gpu.create_texture(&TextureDesc {
-            label: "lit_2d_material_table_rgba32f".to_owned(),
-            width: table_w,
-            height: 1,
-            format: TextureFormat::Rgba32Float,
-            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ..TextureDesc::default()
-        })?;
         let zero_r8_tex = gpu.create_texture(&TextureDesc {
             label: "lit_2d_zero_r8".to_owned(),
             width: 1,
@@ -2827,22 +2956,6 @@ impl Lit2dPass {
         })?;
 
         let init_cap = 32_usize;
-        let quad_vbo = gpu.create_buffer(&BufferDesc {
-            label: "lit_2d_quad_vbo".to_owned(),
-            size_bytes: (init_cap * std::mem::size_of::<LitQuadInstance2d>()) as u64,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
-        let mat_vbo = gpu.create_buffer(&BufferDesc {
-            label: "lit_2d_material_vbo".to_owned(),
-            size_bytes: (init_cap * std::mem::size_of::<LitMaterialInstance2d>()) as u64,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
-
-        let mesh_cam_ubo = gpu.create_buffer(&BufferDesc {
-            label: "lit_2d_oblique_mesh_cam_ubo".to_owned(),
-            size_bytes: std::mem::size_of::<ObliqueMeshCameraUniform2d>() as u64,
-            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        })?;
         let mesh_cam_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "lit_2d_oblique_mesh_cam_bgl".to_owned(),
             entries: vec![BindGroupLayoutEntry {
@@ -2852,28 +2965,29 @@ impl Lit2dPass {
                 array_count: None,
             }],
         })?;
-        let mesh_cam_bg = gpu.create_bind_group(&BindGroupDesc {
-            label: "lit_2d_oblique_mesh_cam_bg".to_owned(),
-            layout: mesh_cam_bgl,
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer {
-                    buffer: mesh_cam_ubo,
-                    offset: 0,
-                    size: None,
-                },
-            }],
-        })?;
         let mesh_shader = gpu.create_shader(&ShaderDesc {
             label: "lit_oblique_mesh_2d".to_owned(),
             wgsl: LIT_OBLIQUE_MESH_2D_WGSL.to_owned(),
         })?;
         let init_mesh_cap = 32_usize;
-        let mesh_vbo = gpu.create_buffer(&BufferDesc {
-            label: "lit_2d_oblique_mesh_vbo".to_owned(),
-            size_bytes: (init_mesh_cap * std::mem::size_of::<GpuObliqueVertex2d>()) as u64,
-            usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        })?;
+        let LitEncodeResources2d {
+            view_ubo,
+            view_bg,
+            rig_ubo,
+            table_tex,
+            quad_vbo,
+            mat_vbo,
+            mesh_cam_ubo,
+            mesh_cam_bg,
+            mesh_vbo,
+        } = LitEncodeResources2d::create(
+            gpu,
+            view_bgl,
+            mesh_cam_bgl,
+            [table_w, 1],
+            init_cap,
+            init_mesh_cap,
+        )?;
 
         let mut pass = Self {
             view_ubo,
@@ -2917,6 +3031,8 @@ impl Lit2dPass {
             materials: Vec::with_capacity(init_cap),
             batches: Vec::new(),
             mask_batches: Vec::new(),
+            encode_users: Vec::new(),
+            retired: Vec::new(),
         };
 
         // Pre-warm baseline unmasked single-target RGBA & palette pipelines:
@@ -3256,6 +3372,7 @@ impl Lit2dPass {
         shadow_resolve: Option<InPassShadowResolve2d>,
         shared_3d: Option<ObliqueSharedDepthEncodeFn2d<'_>>,
     ) -> Result<LitPassStats2d, GpuError> {
+        self.claim_encode_resources(gpu, encoder)?;
         let target_w = frame.target_size[0].max(1);
         let target_h = frame.target_size[1].max(1);
         let art_zoom = frame.art_zoom.max(1);
@@ -4822,8 +4939,71 @@ impl Lit2dPass {
         })
     }
 
+    /// Gives this encode its own copy of the per-encode resources when an encoder that is still
+    /// open already recorded with the current ones. Queue writes land before that encoder submits,
+    /// and destroying a buffer it uses fails its submit, so the old copy waits until every such
+    /// encoder finishes. One encode per submitted encoder never allocates here.
+    fn claim_encode_resources(
+        &mut self,
+        gpu: &mut GpuDevice,
+        encoder: &FrameEncoder,
+    ) -> Result<(), GpuError> {
+        let mut kept = Vec::with_capacity(self.retired.len());
+        for mut retired in std::mem::take(&mut self.retired) {
+            retired.users.retain(|t| !t.is_finished());
+            if retired.users.is_empty() {
+                retired.destroy(gpu);
+            } else {
+                kept.push(retired);
+            }
+        }
+        self.retired = kept;
+        self.encode_users.retain(|t| !t.is_finished());
+        if !self.encode_users.is_empty() {
+            let (view_bgl, mesh_cam_bgl) = (self.view_bgl, self.mesh_cam_bgl);
+            let (table_size, vbo_cap, mesh_vbo_cap) =
+                (self.table_size, self.vbo_cap, self.mesh_vbo_cap);
+            let fresh = gpu.run_transactional(|gpu| {
+                LitEncodeResources2d::create(
+                    gpu,
+                    view_bgl,
+                    mesh_cam_bgl,
+                    table_size,
+                    vbo_cap,
+                    mesh_vbo_cap,
+                )
+            })?;
+            let old = self.swap_encode_resources(fresh);
+            self.retired.push(RetiredLitResources2d {
+                users: std::mem::take(&mut self.encode_users),
+                resources: old,
+                auto_depth: self.auto_depth.take().map(|(t, _)| t),
+            });
+        }
+        self.encode_users.push(encoder.lifecycle_token());
+        Ok(())
+    }
+
+    fn swap_encode_resources(&mut self, fresh: LitEncodeResources2d) -> LitEncodeResources2d {
+        use std::mem::replace;
+        LitEncodeResources2d {
+            view_ubo: replace(&mut self.view_ubo, fresh.view_ubo),
+            view_bg: replace(&mut self.view_bg, fresh.view_bg),
+            rig_ubo: replace(&mut self.rig_ubo, fresh.rig_ubo),
+            table_tex: replace(&mut self.table_tex, fresh.table_tex),
+            quad_vbo: replace(&mut self.quad_vbo, fresh.quad_vbo),
+            mat_vbo: replace(&mut self.mat_vbo, fresh.mat_vbo),
+            mesh_cam_ubo: replace(&mut self.mesh_cam_ubo, fresh.mesh_cam_ubo),
+            mesh_cam_bg: replace(&mut self.mesh_cam_bg, fresh.mesh_cam_bg),
+            mesh_vbo: replace(&mut self.mesh_vbo, fresh.mesh_vbo),
+        }
+    }
+
     /// Destroys all GPU resources owned by this [`Lit2dPass`].
     pub fn destroy(self, gpu: &mut GpuDevice) {
+        for retired in self.retired {
+            retired.destroy(gpu);
+        }
         for (_, pipe) in self.pipelines {
             let _ = gpu.destroy_render_pipeline(pipe);
         }

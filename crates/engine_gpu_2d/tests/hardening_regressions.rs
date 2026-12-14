@@ -8515,3 +8515,309 @@ fn ui_layer_2d_pass_keeps_resources_for_every_open_encoder() {
     ui_pass.destroy(&mut gpu).unwrap();
     assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
 }
+
+/// `Lit2dPass` encoded twice on one open encoder, the second time with more sprites than its
+/// vertex buffers hold (as `LookPasses2d` encodes a second, busier viewport): growing them must
+/// not destroy the buffers the first encode's draws still use before the encoder submits.
+#[test]
+fn lit_2d_pass_growth_keeps_buffers_an_open_encoder_uses() {
+    use engine_gpu::{
+        ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        ExtractedLighting2d, LightingSettings2d, Lit2dPass, LitFrame2d, LitSpriteInput2d,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut lit = Lit2dPass::new(&mut gpu).unwrap();
+    let mk = |gpu: &mut GpuDevice, label: &str, usage: TextureUsage| {
+        gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage,
+            ..TextureDesc::default()
+        })
+        .unwrap()
+    };
+    let art = mk(
+        &mut gpu,
+        "lit_growth_art",
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    gpu.write_texture_2d(art, &[200, 40, 40, 255].repeat(256))
+        .unwrap();
+    let target_usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC;
+    let dst_a = mk(&mut gpu, "lit_growth_a", target_usage);
+    let dst_b = mk(&mut gpu, "lit_growth_b", target_usage);
+    let settings = LightingSettings2d::default();
+    let rig = ExtractedLighting2d::default();
+    let sprites = |n: u64| -> Vec<LitSpriteInput2d> {
+        (0..n)
+            .map(|i| LitSpriteInput2d::ground_rgba(i + 1, art, [16, 16], [0.0, 0.0]))
+            .collect()
+    };
+    fn frame<'a>(
+        target: engine_gpu::TextureHandle,
+        sprites: &'a [LitSpriteInput2d],
+        settings: &'a LightingSettings2d,
+        rig: &'a ExtractedLighting2d,
+    ) -> LitFrame2d<'a> {
+        LitFrame2d {
+            color_target: target,
+            clear_color: Some(ClearColor::BLACK),
+            lamp_share_target: None,
+            depth_stencil_target: None,
+            target_size: [16, 16],
+            target_origin_texels: [0, 0],
+            art_zoom: 1,
+            density: 1,
+            lamp_intensity_scale: 1.0,
+            lighting_enabled: false,
+            settings,
+            rig,
+            occlusion_maps: None,
+            contacts_texture: None,
+            sprites,
+            oblique_meshes: &[],
+        }
+    }
+
+    let one = sprites(1);
+    let many = sprites(40);
+    let mut enc = gpu.create_encoder("lit_growth_enc");
+    lit.prepare_and_encode(&mut gpu, &mut enc, &frame(dst_a, &one, &settings, &rig))
+        .unwrap();
+    lit.prepare_and_encode(&mut gpu, &mut enc, &frame(dst_b, &many, &settings, &rig))
+        .unwrap();
+    gpu.try_submit(enc)
+        .expect("growing Lit2dPass buffers must not destroy ones an open encoder still uses");
+
+    for t in [art, dst_a, dst_b] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    lit.destroy(&mut gpu);
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// Two `Lit2dPass` encodes before their encoders submit, each with its own view: every encode must
+/// draw with its own uniforms, whether both share one encoder or the second uses another encoder
+/// submitted first. Copies made for overlapping encodes are freed once their encoders finish.
+#[test]
+fn lit_2d_pass_overlapping_encodes_keep_their_own_view() {
+    use engine_gpu::{
+        ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        ExtractedLighting2d, LightingSettings2d, Lit2dPass, LitFrame2d, LitSpriteInput2d,
+        SkyLight2d,
+    };
+
+    fn frame<'a>(
+        target: engine_gpu::TextureHandle,
+        origin_x: i64,
+        sprites: &'a [LitSpriteInput2d],
+        settings: &'a LightingSettings2d,
+        rig: &'a ExtractedLighting2d,
+    ) -> LitFrame2d<'a> {
+        LitFrame2d {
+            color_target: target,
+            clear_color: Some(ClearColor::BLACK),
+            lamp_share_target: None,
+            depth_stencil_target: None,
+            target_size: [16, 16],
+            target_origin_texels: [origin_x, 0],
+            art_zoom: 1,
+            density: 1,
+            lamp_intensity_scale: 1.0,
+            lighting_enabled: true,
+            settings,
+            rig,
+            occlusion_maps: None,
+            contacts_texture: None,
+            sprites,
+            oblique_meshes: &[],
+        }
+    }
+    // Red channel along the middle row: the 16 px sprite at x = 0 seen from `origin_x`.
+    fn row(gpu: &mut GpuDevice, target: engine_gpu::TextureHandle) -> Vec<u8> {
+        let px = gpu.readback_rgba8(target).unwrap();
+        (0..16).map(|x| px[(8 * 16 + x) * 4]).collect()
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut lit = Lit2dPass::new(&mut gpu).unwrap();
+    let steady = gpu.resource_stats();
+    let mk = |gpu: &mut GpuDevice, usage: TextureUsage| {
+        gpu.create_texture(&TextureDesc {
+            label: "lit_overlap".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage,
+            ..TextureDesc::default()
+        })
+        .unwrap()
+    };
+    let art = mk(&mut gpu, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    gpu.write_texture_2d(art, &[200, 40, 40, 255].repeat(256))
+        .unwrap();
+    let target_usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC;
+    let dst_a = mk(&mut gpu, target_usage);
+    let dst_b = mk(&mut gpu, target_usage);
+    let settings = LightingSettings2d::default();
+    let rig = ExtractedLighting2d {
+        sky: SkyLight2d::new([1.0; 3], [1.0; 3]),
+        ..ExtractedLighting2d::default()
+    };
+    let sprites = [LitSpriteInput2d::ground_rgba(1, art, [16, 16], [0.0, 0.0])];
+    let full = vec![200_u8; 16];
+    let half: Vec<u8> = [vec![200_u8; 8], vec![0_u8; 8]].concat();
+
+    // One encoder, two views.
+    let mut enc = gpu.create_encoder("lit_overlap_one");
+    lit.prepare_and_encode(
+        &mut gpu,
+        &mut enc,
+        &frame(dst_a, 0, &sprites, &settings, &rig),
+    )
+    .unwrap();
+    lit.prepare_and_encode(
+        &mut gpu,
+        &mut enc,
+        &frame(dst_b, 8, &sprites, &settings, &rig),
+    )
+    .unwrap();
+    gpu.try_submit(enc).unwrap();
+    assert_eq!(row(&mut gpu, dst_a), full, "first view on a shared encoder");
+    assert_eq!(
+        row(&mut gpu, dst_b),
+        half,
+        "second view on a shared encoder"
+    );
+
+    // Two encoders open at once; the later one submits first.
+    let mut first = gpu.create_encoder("lit_overlap_first");
+    lit.prepare_and_encode(
+        &mut gpu,
+        &mut first,
+        &frame(dst_a, 0, &sprites, &settings, &rig),
+    )
+    .unwrap();
+    let mut second = gpu.create_encoder("lit_overlap_second");
+    lit.prepare_and_encode(
+        &mut gpu,
+        &mut second,
+        &frame(dst_b, 8, &sprites, &settings, &rig),
+    )
+    .unwrap();
+    gpu.try_submit(second).unwrap();
+    gpu.try_submit(first).unwrap();
+    assert_eq!(row(&mut gpu, dst_a), full, "older encoder submitted last");
+    assert_eq!(row(&mut gpu, dst_b), half, "newer encoder submitted first");
+
+    // With nothing open, the next encode frees every superseded copy and allocates none.
+    let mut enc = gpu.create_encoder("lit_overlap_settle");
+    lit.prepare_and_encode(
+        &mut gpu,
+        &mut enc,
+        &frame(dst_a, 0, &sprites, &settings, &rig),
+    )
+    .unwrap();
+    gpu.try_submit(enc).unwrap();
+    let settled = gpu.resource_stats();
+    assert_eq!(
+        (settled.buffers, settled.bind_groups),
+        (steady.buffers, steady.bind_groups),
+        "superseded copies freed once their encoders finished"
+    );
+    assert_eq!(
+        settled.textures,
+        steady.textures + 3,
+        "only the test's own textures remain"
+    );
+
+    for t in [art, dst_a, dst_b] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    lit.destroy(&mut gpu);
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
+
+/// `Lit2dPass` with a stencil-masked sprite (so it manages its own depth-stencil texture) encoded
+/// at one size and then another on the same open encoder: replacing the depth texture for the
+/// second size must not destroy the one the first encode's pass still uses.
+#[test]
+fn lit_2d_pass_resize_keeps_the_depth_an_open_encoder_uses() {
+    use engine_gpu::{
+        ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_2d::{
+        ExtractedLighting2d, LightingSettings2d, Lit2dPass, LitFrame2d, LitSpriteInput2d,
+        MaskInteraction,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let baseline = gpu.resource_stats();
+    let mut lit = Lit2dPass::new(&mut gpu).unwrap();
+    let mk = |gpu: &mut GpuDevice, side: u32, usage: TextureUsage| {
+        gpu.create_texture(&TextureDesc {
+            label: "lit_resize".to_owned(),
+            width: side,
+            height: side,
+            format: TextureFormat::Rgba8Unorm,
+            usage,
+            ..TextureDesc::default()
+        })
+        .unwrap()
+    };
+    let art = mk(&mut gpu, 16, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    gpu.write_texture_2d(art, &[200, 40, 40, 255].repeat(256))
+        .unwrap();
+    let target_usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC;
+    let small = mk(&mut gpu, 16, target_usage);
+    let large = mk(&mut gpu, 32, target_usage);
+    let settings = LightingSettings2d::default();
+    let rig = ExtractedLighting2d::default();
+    let mut sprite = LitSpriteInput2d::ground_rgba(1, art, [16, 16], [0.0, 0.0]);
+    sprite.stencil_mask.mode = MaskInteraction::VisibleOutsideMask;
+    let sprites = [sprite];
+    let frame = |target, side: u32| LitFrame2d {
+        color_target: target,
+        clear_color: Some(ClearColor::BLACK),
+        lamp_share_target: None,
+        depth_stencil_target: None,
+        target_size: [side, side],
+        target_origin_texels: [0, 0],
+        art_zoom: 1,
+        density: 1,
+        lamp_intensity_scale: 1.0,
+        lighting_enabled: false,
+        settings: &settings,
+        rig: &rig,
+        occlusion_maps: None,
+        contacts_texture: None,
+        sprites: &sprites,
+        oblique_meshes: &[],
+    };
+
+    let mut enc = gpu.create_encoder("lit_resize_enc");
+    lit.prepare_and_encode(&mut gpu, &mut enc, &frame(small, 16))
+        .unwrap();
+    lit.prepare_and_encode(&mut gpu, &mut enc, &frame(large, 32))
+        .unwrap();
+    gpu.try_submit(enc)
+        .expect("a resize must not destroy the depth texture an open encoder still uses");
+
+    for t in [art, small, large] {
+        gpu.destroy_texture(t).unwrap();
+    }
+    lit.destroy(&mut gpu);
+    assert_eq!(gpu.resource_stats(), baseline, "no leaked resources");
+}
