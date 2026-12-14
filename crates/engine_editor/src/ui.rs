@@ -6642,6 +6642,816 @@ mod place_browser_tests {
         }
     }
 
+    #[cfg(unix)]
+    const MAIN_MAP: &str = "scenes/meadowbrook.scene.json";
+    #[cfg(unix)]
+    const SECOND_MAP: &str = "scenes/second.scene.json";
+    #[cfg(unix)]
+    const THIRD_MAP: &str = "scenes/third.scene.json";
+
+    /// How a test opens a [`linked_maps`] project: its folder as written, its folder through
+    /// the link from outside it (as `--project` or the "Open project" dialog may give it), or
+    /// as written with its manifest naming its map through the link inside it to `scenes`
+    /// (`levels/meadowbrook.scene.json`), so Studio holds the map under that spelling.
+    #[cfg(unix)]
+    const PROJECT_OPENS: [&str; 3] = [
+        "as written",
+        "through a link from outside",
+        "with its map named through a link",
+    ];
+
+    #[cfg(unix)]
+    /// A Meadowbrook copy with a second map, as Save Scene As leaves one, and two links inside
+    /// it: `inner` to the project folder and `levels` to its `scenes` folder; and a folder
+    /// outside it holding `alias`, a link to the project folder.
+    fn linked_maps() -> (tempfile::TempDir, tempfile::TempDir) {
+        let project = meadowbrook();
+        let root = project.path();
+        std::fs::copy(root.join(MAIN_MAP), root.join(SECOND_MAP)).unwrap();
+        std::os::unix::fs::symlink(root, root.join("inner")).unwrap();
+        std::os::unix::fs::symlink(root.join("scenes"), root.join("levels")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(root, outside.path().join("alias")).unwrap();
+        (project, outside)
+    }
+
+    #[cfg(unix)]
+    /// The project folder of a [`linked_maps`] project as Studio opens it `how`
+    /// ([`PROJECT_OPENS`]), with its manifest written for that.
+    fn opened_root(
+        (project, outside): &(tempfile::TempDir, tempfile::TempDir),
+        how: &str,
+    ) -> std::path::PathBuf {
+        if how == "with its map named through a link" {
+            let manifest = project.path().join("patina.project.json");
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            let named = text.replace(
+                "\"scenes/meadowbrook.scene.json\"",
+                "\"levels/meadowbrook.scene.json\"",
+            );
+            assert_ne!(named, text, "the manifest names the map");
+            std::fs::write(manifest, named).unwrap();
+        }
+        if how == "through a link from outside" {
+            outside.path().join("alias")
+        } else {
+            project.path().to_path_buf()
+        }
+    }
+
+    #[cfg(unix)]
+    /// The spellings of the map `rel` (in `scenes`) of the project Studio opened as `root`
+    /// `how` that the Open Scene and Save Scene As boxes take. The first is the one Studio
+    /// holds the map under (as written, or for the map a manifest names through a link, that
+    /// spelling). A map no tab holds is spelled with `..` segments only: through a link it keeps
+    /// the link's spelling, as before. Files' own spelling of a map held under a link's is left
+    /// out too: it takes that spelling, as before. Both are pinned in
+    /// [`other_open_scene_paths_open_as_before`].
+    fn map_spellings(root: &std::path::Path, rel: &str, how: &str) -> Vec<(&'static str, String)> {
+        let at = root.display();
+        // `..` climbs from the folder a link leads to, so the way back names the real folder.
+        let real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let name = real.file_name().unwrap().to_str().unwrap();
+        let file = rel.trim_start_matches("scenes/");
+        let mut spellings = vec![
+            ("as written", format!("{at}/{rel}")),
+            (
+                "with a .. segment out of the project and back",
+                format!("{at}/../{name}/{rel}"),
+            ),
+            (
+                "with a .. segment inside the project",
+                format!("{at}/scenes/../{rel}"),
+            ),
+            (
+                "through a link to the project folder",
+                format!("{at}/inner/{rel}"),
+            ),
+            (
+                "through a link to the map's folder",
+                format!("{at}/levels/{file}"),
+            ),
+        ];
+        if rel != MAIN_MAP {
+            spellings.truncate(3);
+        } else if how == "with its map named through a link" {
+            spellings.swap(0, 4);
+            spellings.truncate(4);
+        }
+        spellings
+    }
+
+    #[cfg(unix)]
+    /// Opens Studio's Open Scene or Save Scene As dialog as its menu item does (`action`), clicks
+    /// into its path box, selects what it holds, types `typed` and clicks `button`; then clicks
+    /// `answer` in the unsaved-changes prompt, which must be raised exactly when there is an
+    /// answer.
+    fn through_scene_dialog(
+        studio: &mut StudioState,
+        action: crate::state::CommandAction,
+        typed: &str,
+        button: &str,
+        answer: &str,
+    ) {
+        let mut w = Window::new(
+            |_, ctx, studio, ui_state| {
+                draw_active_modal(ctx, studio, ui_state);
+            },
+            egui::vec2(1200.0, 800.0),
+        );
+        studio.execute_command_action(action);
+        w.wait(studio, 2);
+        let shown = studio.scene_path.display().to_string();
+        w.focus_box(studio, &shown);
+        w.key(studio, egui::Key::A, egui::Modifiers::COMMAND);
+        w.type_text(studio, typed);
+        w.wait(studio, 1);
+        match &studio.modal {
+            Some(
+                StudioModal::OpenScene { input_path } | StudioModal::SaveSceneAs { input_path },
+            ) => assert_eq!(input_path, typed, "the box holds what was typed"),
+            other => panic!("no scene dialog: {other:?}"),
+        }
+        w.click(studio, button);
+        w.wait(studio, 1);
+        let prompted = matches!(studio.modal, Some(StudioModal::UnsavedChangesPrompt { .. }));
+        assert_eq!(prompted, !answer.is_empty(), "prompted for {answer:?}");
+        if prompted {
+            w.click(studio, answer);
+            w.wait(studio, 1);
+        }
+    }
+
+    #[cfg(unix)]
+    /// What one map's tab keys: the project, the tabs, the Files map rows, the map shown (its
+    /// key, the path it saves to, its unsaved state, undo history and entity count), each map
+    /// held in another tab (likewise), the banner, the dialog left open, and the `scenes`
+    /// folder's files (name and text) — with `root` written as `<root>`.
+    fn map_session(s: &StudioState, root: &std::path::Path) -> String {
+        let maps: Vec<_> = s
+            .files
+            .entries
+            .iter()
+            .filter(|(_, e)| e.kind == crate::ProjectItemKind::MapScene)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut files: Vec<_> = std::fs::read_dir(root.join("scenes"))
+            .unwrap()
+            .map(|e| {
+                let path = e.unwrap().path();
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&text, &mut hasher);
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::hash::Hasher::finish(&hasher))
+            })
+            .collect();
+        files.sort();
+        let modal = s.modal.as_ref().map(|m| {
+            format!("{m:?}")
+                .split([' ', '{'])
+                .next()
+                .unwrap()
+                .to_owned()
+        });
+        format!(
+            "{:#?}",
+            (
+                (
+                    &s.files.project_root,
+                    &s.files.open_tabs,
+                    s.files.active_tab,
+                    maps
+                ),
+                (
+                    s.current_map_path(),
+                    &s.scene_path,
+                    s.undo.is_dirty(),
+                    s.undo.undo_len(),
+                    s.doc.entities.len(),
+                ),
+                s.parked_map_states(),
+                (&s.last_error_banner, modal),
+                files,
+            )
+        )
+        .replace(&root.display().to_string(), "<root>")
+    }
+
+    #[cfg(unix)]
+    /// A Studio session on a [`linked_maps`] project opened as `root`, with its map shown or
+    /// (`in_another_tab`) held in another tab while the second map is shown, the map with an
+    /// unsaved edit (one more entity) when `unsaved`.
+    fn map_session_on(root: &std::path::Path, in_another_tab: bool, unsaved: bool) -> StudioState {
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(root).unwrap();
+        if unsaved {
+            studio
+                .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+                .unwrap();
+        }
+        if in_another_tab {
+            studio.open_project_file(SECOND_MAP);
+        }
+        studio
+    }
+
+    #[cfg(unix)]
+    /// The tabs' keys.
+    fn map_tabs(studio: &StudioState) -> Vec<String> {
+        studio
+            .files
+            .open_tabs
+            .iter()
+            .map(|t| t.canonical_path().to_owned())
+            .collect()
+    }
+
+    /// Open Scene of a map of the current project through another spelling of its path (a
+    /// `..` segment, or a link to the project folder or to the map's folder inside it) opens it
+    /// as the spelling it is held under does: one tab, Files row and held copy for the map, so its unsaved edits stay
+    /// in that copy and saving writes the map. It used to key the map by the path as written,
+    /// so the spelling became a second tab key: the tab was renamed (to
+    /// `../<folder>/scenes/meadowbrook.scene.json`, say), Files gained a row of that name, and a
+    /// map held in another tab was opened again beside its held copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_map_of_the_project_opened_through_another_spelling_opens_as_its_own_spelling_does() {
+        // `open_scene_from` with no prompt: the map in another tab is shown with its unsaved
+        // edit, as `--scene` at startup and a replay open a map. (The dialog always prompts
+        // while anything is unsaved.)
+        const DIRECTLY: &str = "(open_scene_from)";
+        const CANCEL: &str = "Cancel (Keep Editing)";
+        // (the map opened, whether the map is in another tab, whether it has an unsaved edit,
+        // the prompt's answer)
+        let cases = [
+            (MAIN_MAP, false, false, ""),
+            (MAIN_MAP, true, false, ""),
+            (MAIN_MAP, false, true, "Save & Continue"),
+            (MAIN_MAP, false, true, "Discard Unsaved Changes"),
+            (MAIN_MAP, false, true, CANCEL),
+            (MAIN_MAP, true, true, "Save & Continue"),
+            (MAIN_MAP, true, true, "Discard Unsaved Changes"),
+            (MAIN_MAP, true, true, CANCEL),
+            (MAIN_MAP, true, true, DIRECTLY),
+            // Another map of the project, while the map is shown.
+            (SECOND_MAP, false, false, ""),
+            (SECOND_MAP, false, true, "Save & Continue"),
+            (SECOND_MAP, false, true, "Discard Unsaved Changes"),
+        ];
+        let mut diverged = Vec::new();
+        for how in PROJECT_OPENS {
+            for (rel, in_another_tab, unsaved, answer) in cases {
+                let mut expected = None;
+                for index in 0..map_spellings(std::path::Path::new("/p/q"), rel, how).len() {
+                    let project = linked_maps();
+                    let root = &opened_root(&project, how);
+                    let (spelling, typed) = map_spellings(root, rel, how).swap_remove(index);
+                    let case = format!(
+                        "project opened {how}, {rel}, in another tab {in_another_tab}, unsaved {unsaved}, {answer:?}: {spelling}"
+                    );
+                    let mut studio = map_session_on(root, in_another_tab, unsaved);
+                    if answer == DIRECTLY {
+                        studio
+                            .open_scene_from(std::path::Path::new(&typed))
+                            .unwrap();
+                    } else {
+                        through_scene_dialog(
+                            &mut studio,
+                            crate::state::CommandAction::OpenSceneModal,
+                            &typed,
+                            "Open Scene",
+                            answer,
+                        );
+                    }
+                    let opened = map_session(&studio, root);
+                    let shown = (
+                        studio.current_map_path(),
+                        studio.undo.is_dirty(),
+                        studio.doc.entities.len(),
+                        studio.last_error_banner.clone(),
+                    );
+                    // Then an edit, saved with Save All: it writes the map, as its own spelling's.
+                    studio
+                        .place_prefab_at("npc.villager", Vec2::new(-128.0, 64.0))
+                        .unwrap();
+                    studio.execute_command_action(crate::state::CommandAction::SaveAll);
+                    let saved = map_session(&studio, root);
+                    let session = (opened, saved);
+                    if index == 0 {
+                        // The map's own spelling: the map opened (or, cancelled, the session
+                        // kept), one tab for it, and the edit saved.
+                        let key = map_spellings(root, rel, how)[0]
+                            .1
+                            .trim_start_matches(&format!("{}/", root.display()))
+                            .to_owned();
+                        let tabs = map_tabs(&studio);
+                        assert_eq!(
+                            tabs.iter().filter(|t| **t == key).count(),
+                            1,
+                            "{case}: one tab for {key}: {tabs:?}"
+                        );
+                        // Cancel keeps what was shown; otherwise the map is shown, with its
+                        // edit when it was saved first or shown with no prompt.
+                        let (map, dirty, entities) = if answer == CANCEL {
+                            let map = if in_another_tab { SECOND_MAP } else { &key };
+                            (
+                                map.to_owned(),
+                                !in_another_tab,
+                                if in_another_tab { 11 } else { 12 },
+                            )
+                        } else {
+                            let edit = rel == MAIN_MAP && unsaved && !answer.starts_with("Discard");
+                            (key.clone(), answer == DIRECTLY, if edit { 12 } else { 11 })
+                        };
+                        assert_eq!(shown, (map, dirty, entities, None), "{case}: shown");
+                        assert!(!studio.undo.is_dirty(), "{case}: saved");
+                        expected = Some(session);
+                    } else if expected.as_ref() != Some(&session) {
+                        if diverged.is_empty() {
+                            let expected = expected.as_ref().unwrap();
+                            eprintln!(
+                                "{case}\nexpected (as held):\n{}\n{}\ngot:\n{}\n{}",
+                                expected.0, expected.1, session.0, session.1
+                            );
+                        }
+                        diverged.push(case);
+                    }
+                }
+            }
+        }
+        assert!(
+            diverged.is_empty(),
+            "diverged from the map's own spelling: {diverged:#?}"
+        );
+    }
+
+    /// Save Scene As onto a map of the current project through another spelling of its path
+    /// saves as the spelling it is held under does: refused while that map has unsaved edits in
+    /// another tab ("Map scenes/meadowbrook.scene.json has unsaved edits in another tab."), and
+    /// otherwise one tab for it; and a new map saved through another spelling gets the tab
+    /// Files names it by. It used to key the target as written, so through a `..` segment or a
+    /// link the refusal was missed: the map shown was written over the other tab's map, whose
+    /// unsaved edits were then held for a file that no longer had them.
+    #[cfg(unix)]
+    #[test]
+    fn saving_as_a_map_of_the_project_through_another_spelling_saves_as_its_own_spelling_does() {
+        // (the map saved as, whether the map is in another tab with the second shown, whether
+        // it has an unsaved edit)
+        let cases = [
+            (MAIN_MAP, true, true),
+            (MAIN_MAP, true, false),
+            (MAIN_MAP, false, false),
+            (MAIN_MAP, false, true),
+            (THIRD_MAP, true, true),
+            (THIRD_MAP, false, false),
+        ];
+        let mut diverged = Vec::new();
+        for how in PROJECT_OPENS {
+            for (rel, in_another_tab, unsaved) in cases {
+                let mut expected = None;
+                for index in 0..map_spellings(std::path::Path::new("/p/q"), rel, how).len() {
+                    let project = linked_maps();
+                    let root = &opened_root(&project, how);
+                    let (spelling, typed) = map_spellings(root, rel, how).swap_remove(index);
+                    let case = format!(
+                        "project opened {how}, {rel}, in another tab {in_another_tab}, unsaved {unsaved}: {spelling}"
+                    );
+                    let mut studio = map_session_on(root, in_another_tab, unsaved);
+                    through_scene_dialog(
+                        &mut studio,
+                        crate::state::CommandAction::SaveSceneAsModal,
+                        &typed,
+                        "Save Scene",
+                        "",
+                    );
+                    let session = map_session(&studio, root);
+                    if index == 0 {
+                        let key = map_spellings(root, rel, how)[0]
+                            .1
+                            .trim_start_matches(&format!("{}/", root.display()))
+                            .to_owned();
+                        let refused = rel == MAIN_MAP && in_another_tab && unsaved;
+                        let banner = studio.last_error_banner.clone();
+                        if refused {
+                            assert_eq!(
+                                banner,
+                                Some(format!(
+                                    "I/O error: Map {key} has unsaved edits in another tab."
+                                )),
+                                "{case}: refused"
+                            );
+                        } else {
+                            assert_eq!(banner, None, "{case}: saved");
+                            assert_eq!(studio.current_map_path(), key, "{case}: saved");
+                            let tabs = map_tabs(&studio);
+                            assert_eq!(
+                                tabs.iter().filter(|t| **t == key).count(),
+                                1,
+                                "{case}: one tab for {key}: {tabs:?}"
+                            );
+                        }
+                        expected = Some(session);
+                    } else if expected.as_ref() != Some(&session) {
+                        if diverged.is_empty() {
+                            let expected = expected.as_ref().unwrap();
+                            eprintln!("{case}\nexpected (as held):\n{expected}\ngot:\n{session}");
+                        }
+                        diverged.push(case);
+                    }
+                }
+            }
+        }
+        assert!(
+            diverged.is_empty(),
+            "diverged from the map's own spelling: {diverged:#?}"
+        );
+    }
+
+    /// A map Studio holds under a link's spelling (a manifest naming it through a link inside
+    /// the project) keeps that key, as before. Save (Ctrl+S) and Save All write its file and
+    /// leave its tab, Files rows and path alone. When Files opens the same file again from its
+    /// own row (`scenes/…`, a second copy, as before), that link spelling still names the copy
+    /// held under it: Save Scene As onto it is refused while it has unsaved edits, and opening
+    /// it shows that copy with its edits. When Discard has dropped the link copy and left its
+    /// tab, opening the link spelling goes to that tab, as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_map_held_under_a_links_spelling_keeps_its_key() {
+        let project = linked_maps();
+        let root = &opened_root(&project, "with its map named through a link");
+        let held = "levels/meadowbrook.scene.json";
+        let rows = |studio: &StudioState| {
+            studio
+                .files
+                .entries
+                .iter()
+                .filter(|(_, e)| e.kind == crate::ProjectItemKind::MapScene)
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        };
+        for save in [
+            crate::state::CommandAction::SaveScene,
+            crate::state::CommandAction::SaveAll,
+        ] {
+            let mut studio = map_session_on(root, false, true);
+            assert_eq!(map_tabs(&studio), [held], "{save:?}: opened");
+            let files = rows(&studio);
+            let text = std::fs::read(root.join(MAIN_MAP)).unwrap();
+            studio.execute_command_action(save);
+            assert!(!studio.undo.is_dirty(), "{save:?}: saved");
+            assert_ne!(
+                std::fs::read(root.join(MAIN_MAP)).unwrap(),
+                text,
+                "{save:?}: written"
+            );
+            assert_eq!(map_tabs(&studio), [held], "{save:?}");
+            assert_eq!(rows(&studio), files, "{save:?}");
+            assert_eq!(studio.current_map_path(), held, "{save:?}");
+            assert_eq!(studio.scene_path, root.join(held), "{save:?}");
+        }
+
+        // The same file opened again from its Files row while the held copy has an edit.
+        let two_copies = || {
+            let mut studio = map_session_on(root, false, true);
+            studio.open_project_file(MAIN_MAP);
+            assert_eq!(map_tabs(&studio), [held, MAIN_MAP], "two copies");
+            studio
+        };
+        let typed = root.join(held).display().to_string();
+        let mut studio = two_copies();
+        let text = std::fs::read(root.join(MAIN_MAP)).unwrap();
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &typed,
+            "Save Scene",
+            "",
+        );
+        assert_eq!(
+            studio.last_error_banner.as_deref(),
+            Some("I/O error: Map levels/meadowbrook.scene.json has unsaved edits in another tab."),
+            "refused"
+        );
+        assert_eq!(
+            std::fs::read(root.join(MAIN_MAP)).unwrap(),
+            text,
+            "nothing written"
+        );
+        let mut studio = two_copies();
+        studio
+            .open_scene_from(std::path::Path::new(&typed))
+            .unwrap();
+        assert_eq!(map_tabs(&studio), [held, MAIN_MAP]);
+        assert_eq!(studio.current_map_path(), held);
+        assert!(studio.undo.is_dirty(), "the held copy, with its edit");
+
+        // Discard drops the link copy's edit and copy, and leaves its tab.
+        let mut studio = two_copies();
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::OpenSceneModal,
+            &root.join(MAIN_MAP).display().to_string(),
+            "Open Scene",
+            "Discard Unsaved Changes",
+        );
+        assert_eq!(
+            map_tabs(&studio),
+            [held, MAIN_MAP],
+            "the link copy's tab kept"
+        );
+        assert!(
+            studio.parked_map_states().is_empty(),
+            "the link copy dropped"
+        );
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::OpenSceneModal,
+            &typed,
+            "Open Scene",
+            "",
+        );
+        assert_eq!(map_tabs(&studio), [held], "the link spelling's tab");
+        assert_eq!(studio.current_map_path(), held);
+    }
+
+    /// A map Studio holds under a spelling outside the project (saved as through a link from
+    /// outside it to its folder) is not held under that spelling for a path inside the project:
+    /// opened through a `..` segment, it takes Files' spelling, one tab, as Files' own spelling
+    /// does ([`other_open_scene_paths_open_as_before`]).
+    #[cfg(unix)]
+    #[test]
+    fn a_map_held_under_a_spelling_outside_the_project_opens_as_files_spells_it() {
+        let project = linked_maps();
+        let root = project.0.path();
+        let alias = opened_root(&project, "through a link from outside");
+        let mut studio = map_session_on(root, false, false);
+        studio.save_scene_to(&alias.join(MAIN_MAP)).unwrap();
+        let outside = alias.join(MAIN_MAP).display().to_string();
+        assert_eq!(map_tabs(&studio), std::slice::from_ref(&outside));
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::OpenSceneModal,
+            &format!("{}/scenes/../{MAIN_MAP}", root.display()),
+            "Open Scene",
+            "",
+        );
+        assert_eq!(map_tabs(&studio), [MAIN_MAP]);
+        assert_eq!(studio.current_map_path(), MAIN_MAP);
+        assert_eq!(studio.scene_path, root.join(MAIN_MAP));
+    }
+
+    /// Another map of the project with the map's file name, in another folder, opens as that
+    /// map through a `..` segment: under Files' spelling of it, beside the map, with its own
+    /// entities; and Save Scene As onto it through a `..` segment writes that file, not the map.
+    #[cfg(unix)]
+    #[test]
+    fn another_map_with_the_same_file_name_opens_and_saves_as_itself() {
+        let project = linked_maps();
+        let root = project.0.path();
+        let typed = format!("{}/scenes/../alt/meadowbrook.scene.json", root.display());
+        let alt = "alt/meadowbrook.scene.json";
+        // The other map: the map with one more entity.
+        let edited = map_session_on(root, false, true);
+        edited.doc.save_to_path(&root.join(alt)).unwrap();
+        let entities = edited.doc.entities.len();
+        let entities_in = |file: &std::path::Path| {
+            engine_scene::SceneDocument::load_from_path(file)
+                .unwrap()
+                .entities
+                .len()
+        };
+
+        let mut studio = map_session_on(root, false, false);
+        assert_ne!(studio.doc.entities.len(), entities);
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::OpenSceneModal,
+            &typed,
+            "Open Scene",
+            "",
+        );
+        assert_eq!(map_tabs(&studio), [alt]);
+        assert_eq!(studio.current_map_path(), alt);
+        assert_eq!(
+            studio.doc.entities.len(),
+            entities,
+            "the other map's entities"
+        );
+
+        // Save Scene As onto it from the map, unedited: the other map loses its extra entity.
+        let mut studio = map_session_on(root, false, false);
+        let text = std::fs::read(root.join(MAIN_MAP)).unwrap();
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &typed,
+            "Save Scene",
+            "",
+        );
+        assert_eq!(studio.last_error_banner, None);
+        assert!(!studio.undo.is_dirty());
+        assert_eq!(map_tabs(&studio), [alt]);
+        assert_eq!(
+            std::fs::read(root.join(MAIN_MAP)).unwrap(),
+            text,
+            "the map untouched"
+        );
+        assert_eq!(
+            entities_in(&root.join(alt)),
+            entities - 1,
+            "the other map written"
+        );
+    }
+
+    /// The paths Open Scene and Save Scene As leave as written still behave as before: a
+    /// missing map fails in the same words and leaves the session as it was;
+    /// another project's map through a `..` segment that climbs out of the project is still
+    /// held under that path; a link from outside the project to its folder, and a path relative
+    /// to Studio's working folder, still open as another project's map, as another project's
+    /// map as written does; a map no tab holds, opened or saved as through a link inside the
+    /// project, keeps the link's spelling; a map file that is itself a link keeps its own name;
+    /// a project whose manifest names its map through a link inside it holds the map under
+    /// that name until it is opened or saved as through Files' own spelling of it, as is a map
+    /// held under a spelling outside the project; and Save Scene As through a folder the save
+    /// creates keeps a held copy's unsaved edits.
+    #[cfg(unix)]
+    #[test]
+    fn other_open_scene_paths_open_as_before() {
+        let other = meadowbrook();
+        let project = linked_maps();
+        let root = project.0.path();
+        let name = root.file_name().unwrap().to_str().unwrap();
+        let alias = opened_root(&project, "through a link from outside");
+        std::os::unix::fs::symlink(root.join(MAIN_MAP), root.join("scenes/link.scene.json"))
+            .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let ups = "../".repeat(cwd.components().count() - 1);
+        let open_beside = |typed: &str, in_another_tab: bool| {
+            let mut studio = map_session_on(root, in_another_tab, false);
+            through_scene_dialog(
+                &mut studio,
+                crate::state::CommandAction::OpenSceneModal,
+                typed,
+                "Open Scene",
+                "",
+            );
+            studio
+        };
+        let open = |typed: &str| open_beside(typed, false);
+        let at = root.display();
+
+        // A missing map: the same failure through each spelling, and nothing else changes,
+        // with the map shown or held in another tab. That includes the map's own name through
+        // a folder that does not exist (`gone/..` does not resolve, so the path names no file),
+        // which is not taken for the held map.
+        for in_another_tab in [false, true] {
+            let before = map_session(&map_session_on(root, in_another_tab, false), root);
+            let mut reasons = Vec::new();
+            for typed in [
+                format!("{at}/scenes/missing.scene.json"),
+                format!("{at}/../{name}/scenes/missing.scene.json"),
+                format!("{at}/gone/../{MAIN_MAP}"),
+            ] {
+                let mut studio = open_beside(&typed, in_another_tab);
+                let banner = studio.last_error_banner.take().unwrap_or_default();
+                let prefix = format!("Failed to open `{typed}`: ");
+                assert!(banner.starts_with(&prefix), "{typed}: {banner}");
+                reasons.push(banner[prefix.len()..].to_owned());
+                studio.modal = None;
+                assert_eq!(map_session(&studio, root), before, "{typed}");
+            }
+            assert!(
+                reasons.iter().all(|r| *r == reasons[0]),
+                "the same words: {reasons:?}"
+            );
+        }
+
+        // Another project's map through a `..` segment that climbs out of this project: held,
+        // as before, under that path in this project.
+        let other_name = other.path().file_name().unwrap().to_str().unwrap();
+        let climbed = format!("../{other_name}/{MAIN_MAP}");
+        let studio = open(&format!("{at}/{climbed}"));
+        assert_eq!(studio.files.project_root.as_deref(), Some(root));
+        assert_eq!(map_tabs(&studio), std::slice::from_ref(&climbed));
+        assert_eq!(studio.current_map_path(), climbed);
+
+        // Another project's map as written, this project's map through a link from outside it,
+        // and through a path relative to Studio's working folder: each opens as another
+        // project's map, held under its whole path, as before.
+        for typed in [
+            other.path().join(MAIN_MAP).display().to_string(),
+            alias.join(MAIN_MAP).display().to_string(),
+            format!(
+                "{ups}{}",
+                root.join(MAIN_MAP)
+                    .display()
+                    .to_string()
+                    .trim_start_matches('/')
+            ),
+        ] {
+            let studio = open(&typed);
+            assert_eq!(studio.files.project_root, None, "{typed}");
+            assert_eq!(map_tabs(&studio), std::slice::from_ref(&typed), "{typed}");
+            assert_eq!(studio.current_map_path(), typed, "{typed}");
+        }
+
+        // A map held under a spelling outside the project (saved as through the link from
+        // outside) takes Files' spelling, as before, when opened as Files spells it.
+        let mut studio = map_session_on(root, false, false);
+        studio.save_scene_to(&alias.join(MAIN_MAP)).unwrap();
+        let outside = alias.join(MAIN_MAP).display().to_string();
+        assert_eq!(map_tabs(&studio), std::slice::from_ref(&outside));
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::OpenSceneModal,
+            &format!("{at}/{MAIN_MAP}"),
+            "Open Scene",
+            "",
+        );
+        assert_eq!(map_tabs(&studio), [MAIN_MAP]);
+        assert_eq!(studio.current_map_path(), MAIN_MAP);
+
+        // Save Scene As through a folder that does not exist yet (`newdir/..`, which the save
+        // creates) onto the map held in another tab with unsaved edits: as before, not refused
+        // and held under the path as written, and the held copy keeps its unsaved edits.
+        let mut studio = map_session_on(root, true, true);
+        let typed = format!("{at}/newdir/../{MAIN_MAP}");
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &typed,
+            "Save Scene",
+            "",
+        );
+        let written = format!("newdir/../{MAIN_MAP}");
+        assert_eq!(studio.current_map_path(), written);
+        assert!(
+            studio
+                .parked_map_states()
+                .iter()
+                .any(|(key, _, dirty, _, _)| key == MAIN_MAP && *dirty),
+            "the held copy keeps its unsaved edits: {:?}",
+            studio.parked_map_states()
+        );
+        std::fs::remove_dir(root.join("newdir")).unwrap();
+
+        // A map no tab holds, through a link inside the project, keeps the link's spelling:
+        // opened (the second map, through the link to the project folder or to `scenes`) or
+        // saved as (a new map).
+        for (spelled, key) in [
+            (
+                format!("{at}/inner/{SECOND_MAP}"),
+                format!("inner/{SECOND_MAP}"),
+            ),
+            (
+                format!("{at}/levels/second.scene.json"),
+                "levels/second.scene.json".to_owned(),
+            ),
+        ] {
+            let studio = open(&spelled);
+            assert_eq!(map_tabs(&studio), std::slice::from_ref(&key), "{spelled}");
+            assert_eq!(studio.current_map_path(), key, "{spelled}");
+        }
+        let mut studio = map_session_on(root, false, false);
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &format!("{at}/levels/third.scene.json"),
+            "Save Scene",
+            "",
+        );
+        assert_eq!(map_tabs(&studio), ["levels/third.scene.json"]);
+        assert_eq!(studio.current_map_path(), "levels/third.scene.json");
+        std::fs::remove_file(root.join(THIRD_MAP)).unwrap();
+
+        // A map file that is itself a link keeps its own name.
+        let studio = open(&format!("{at}/scenes/link.scene.json"));
+        assert_eq!(map_tabs(&studio), ["scenes/link.scene.json"]);
+        assert_eq!(studio.current_map_path(), "scenes/link.scene.json");
+
+        // A project whose manifest names its map through a link inside it holds the map under
+        // that name, as before.
+        opened_root(&project, "with its map named through a link");
+        let studio = map_session_on(root, false, false);
+        assert_eq!(map_tabs(&studio), ["levels/meadowbrook.scene.json"]);
+        assert_eq!(studio.current_map_path(), "levels/meadowbrook.scene.json");
+        // Opened or saved as through Files' own spelling, it takes that spelling, as before.
+        let studio = open(&format!("{at}/{MAIN_MAP}"));
+        assert_eq!(map_tabs(&studio), [MAIN_MAP], "opened as Files spells it");
+        assert_eq!(studio.current_map_path(), MAIN_MAP);
+        let mut studio = map_session_on(root, false, false);
+        through_scene_dialog(
+            &mut studio,
+            crate::state::CommandAction::SaveSceneAsModal,
+            &format!("{at}/{MAIN_MAP}"),
+            "Save Scene",
+            "",
+        );
+        assert_eq!(map_tabs(&studio), [MAIN_MAP], "saved as Files spells it");
+        assert_eq!(studio.current_map_path(), MAIN_MAP);
+    }
+
     /// A Meadowbrook copy with a second script, `behaviors/a_only.pscript`.
     fn two_scripts() -> tempfile::TempDir {
         let project = meadowbrook();

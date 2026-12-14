@@ -3423,7 +3423,9 @@ impl StudioState {
     /// On failure, surfaces `last_error_banner` and keeps any open `SaveSceneAs` modal open (`#195`)!
     #[cfg(not(target_family = "wasm"))]
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
-        if let Err(err) = self.ensure_map_target_available(path) {
+        // Spelled before the write, which may create the map's folder.
+        let spelled = self.in_project_spelling(path);
+        if let Err(err) = self.ensure_map_target_available(&spelled) {
             self.last_error_banner = Some(err.to_string());
             return Err(err);
         }
@@ -3458,7 +3460,7 @@ impl StudioState {
             self.log(LogLevel::Error, script_err.clone());
             return Err(SceneSdkError::Io(script_err));
         }
-        self.scene_path = path.to_path_buf();
+        self.scene_path = spelled;
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
@@ -3486,7 +3488,10 @@ impl StudioState {
         discard_edits: bool,
     ) -> Result<(), SceneSdkError> {
         let old_path = self.current_map_path();
-        let key = self.map_key(path);
+        // A map of the current project is held under the project's spelling of its path (one
+        // key however its folder is spelled); any other path is held as written.
+        let spelled = self.in_project_spelling(path);
+        let key = self.written_map_key(&spelled);
         if !discard_edits && self.parked_maps.contains_key(&key) {
             self.activate_map_document(&key)?;
             self.files
@@ -3553,6 +3558,7 @@ impl StudioState {
             });
         }
         self.install_loaded_scene(path, loaded);
+        self.scene_path = spelled;
         self.retarget_map_tab(&old_path);
         self.files
             .open_or_focus_tab(OpenTabKind::MapScene { rel_path: key });
@@ -5323,8 +5329,10 @@ end
 
     // ---------------- Project Files & Persistent Document Tabs (`T-35`) ----------------
 
+    /// `path`'s key as written: relative to the project folder when it starts with it, else the
+    /// whole path.
     #[cfg(not(target_family = "wasm"))]
-    fn map_key(&self, path: &Path) -> String {
+    fn written_map_key(&self, path: &Path) -> String {
         self.files
             .project_root
             .as_ref()
@@ -5334,6 +5342,85 @@ end
             .replace('\\', "/")
     }
 
+    /// The spelling a map of the current project is held under, so that one map has one tab
+    /// key, held copy and save target however its folder is spelled (through `..` or a link),
+    /// as reopening a project compares folders. Studio works it out once for each path it is
+    /// given to open or save, before anything is written. It applies to a path written inside
+    /// the project folder, as Open Scene counts a path as the project's, whose folder resolves
+    /// inside the resolved project folder:
+    /// - a path whose key as written already names the map shown, a map held in another tab or
+    ///   a map tab (one whose held copy was dropped is loaded again when shown), or that is
+    ///   spelled as Files spells it (`<project folder>/<folder>/<file>`, the folder
+    ///   as resolved; its scan skips links), keeps its spelling, as before;
+    /// - otherwise, when `path` names the file of the map shown or of a map held in another tab
+    ///   under a spelling inside the project folder (the same file name in the same folder,
+    ///   compared as resolved): that map's spelling;
+    /// - otherwise, a path written with an empty, `.` or `..` segment: Files' spelling.
+    ///
+    /// Any other path is kept as written: one not written inside the project folder, one whose
+    /// folder does not resolve (missing, or unreadable) or resolves elsewhere (a `..` that
+    /// climbs out of the project, or a link that leads out), and a plain path to a map no tab
+    /// holds (through a link inside the project, it keeps the link's spelling, as before). A
+    /// map file that is itself a link is never resolved, so it keeps its own name; its recovery
+    /// copy sits beside it.
+    #[cfg(not(target_family = "wasm"))]
+    fn in_project_spelling(&self, path: &Path) -> PathBuf {
+        let written = || path.to_path_buf();
+        let Some(root) = &self.files.project_root else {
+            return written();
+        };
+        let (Some(folder), Some(name), Ok(rel)) =
+            (path.parent(), path.file_name(), path.strip_prefix(root))
+        else {
+            return written();
+        };
+        let key = rel.to_string_lossy().replace('\\', "/");
+        let tab = |tab: &OpenTabKind| matches!(tab, OpenTabKind::MapScene { rel_path } if *rel_path == key);
+        if key == self.current_map_path()
+            || self.parked_maps.contains_key(&key)
+            || self.files.open_tabs.iter().any(tab)
+        {
+            return written();
+        }
+        let resolve = |p: &Path| {
+            if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            }
+            .canonicalize()
+        };
+        let (Ok(real_folder), Ok(real_root)) = (resolve(folder), resolve(root)) else {
+            return written();
+        };
+        let Ok(real_rel) = real_folder.strip_prefix(&real_root) else {
+            return written();
+        };
+        let files_spelling = root.join(real_rel).join(name);
+        if self.written_map_key(&files_spelling) == key {
+            return written();
+        }
+        let held = |spelled: &Path| {
+            spelled.starts_with(root)
+                && spelled.file_name() == Some(name)
+                && spelled
+                    .parent()
+                    .and_then(|f| resolve(f).ok())
+                    .is_some_and(|f| f == real_folder)
+        };
+        if let Some(spelled) = std::iter::once(&self.scene_path)
+            .chain(self.parked_maps.values().map(|map| &map.scene_path))
+            .find(|spelled| held(spelled))
+        {
+            return spelled.clone();
+        }
+        if key.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+            files_spelling
+        } else {
+            written()
+        }
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn map_change_error(&mut self, message: impl Into<String>) -> SceneSdkError {
         let message = message.into();
@@ -5341,9 +5428,15 @@ end
         SceneSdkError::Io(message)
     }
 
+    /// Refuses a map target that a map with unsaved edits in another tab is held under: Save
+    /// Scene As's, spelled as [`StudioState::in_project_spelling`] gives it, or a new or sample
+    /// map's, as written.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn ensure_map_target_available(&mut self, path: &Path) -> Result<(), SceneSdkError> {
-        let key = self.map_key(path);
+    pub(crate) fn ensure_map_target_available(
+        &mut self,
+        spelled: &Path,
+    ) -> Result<(), SceneSdkError> {
+        let key = self.written_map_key(spelled);
         if self
             .parked_maps
             .get(&key)
@@ -5393,15 +5486,37 @@ end
     }
 
     /// A map's project-relative identity also stays valid while a script or preview is selected.
+    /// Open Scene and saving store `scene_path` as [`StudioState::in_project_spelling`] gives it,
+    /// and the other ways a map is shown store it as its tab names it, so its key as written is
+    /// the map's key.
     pub(crate) fn current_map_path(&self) -> String {
         #[cfg(not(target_family = "wasm"))]
         {
-            self.map_key(&self.scene_path)
+            self.written_map_key(&self.scene_path)
         }
         #[cfg(target_family = "wasm")]
         {
             "scenes/meadowbrook_sample.scene.json".to_owned()
         }
+    }
+
+    /// Each map held in another tab: its key, the path it saves to, whether it has unsaved
+    /// edits, its undo history's length and its entity count, which tell held copies apart.
+    #[cfg(test)]
+    #[cfg(unix)]
+    pub(crate) fn parked_map_states(&self) -> Vec<(String, PathBuf, bool, usize, usize)> {
+        self.parked_maps
+            .iter()
+            .map(|(key, map)| {
+                (
+                    key.clone(),
+                    map.scene_path.clone(),
+                    map.undo.is_dirty(),
+                    map.undo.undo_len(),
+                    map.doc.entities.len(),
+                )
+            })
+            .collect()
     }
 
     #[cfg(not(target_family = "wasm"))]
