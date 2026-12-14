@@ -293,7 +293,7 @@ impl TileLayerDoc {
             .unwrap_or(0)
     }
 
-    /// Refuses, as "invalid tile chunk length in <layer>" (the judgement maps are opened and
+    /// Refuses, as "invalid tile chunk length in `<layer>`" (the judgement maps are opened and
     /// recovered with, [`check_tile_chunks`]), when the chunk holding `coord` exists and is not
     /// [`TILE_CHUNK_SIDE`] squared cells: short, empty or over-long. A missing chunk, or one
     /// beside a bad chunk, is fine.

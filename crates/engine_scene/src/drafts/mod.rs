@@ -2,11 +2,11 @@
 //!
 //! A draft store holds every file of one kind an editor has open: its document with applied
 //! revisions and the editor's edits not yet applied. Studio's state and an MCP session each
-//! own the same stores ([`MaterialDrafts`] here, `engine_sprite::project::SpriteDrafts` for
-//! sprite sources) and create, edit, save, discard and read drafts through the same methods.
-//! [`UnsavedDraft`] is the read: what each unsaved draft is and the content the editor shows
-//! for it. Drafts are in-memory state of the process that holds them; one process cannot read
-//! another's.
+//! own the same stores (`MaterialDrafts` here, with `material-authoring`,
+//! `engine_sprite::project::SpriteDrafts` for sprite sources) and create, edit, save, discard
+//! and read drafts through the same methods. [`UnsavedDraft`] is the read: what each unsaved
+//! draft is and the content the editor shows for it. Drafts are in-memory state of the process
+//! that holds them; one process cannot read another's.
 #![forbid(unsafe_code)]
 
 use serde::{Serialize, Serializer};
