@@ -6642,9 +6642,7 @@ mod place_browser_tests {
         }
     }
 
-    #[cfg(unix)]
     const MAIN_MAP: &str = "scenes/meadowbrook.scene.json";
-    #[cfg(unix)]
     const SECOND_MAP: &str = "scenes/second.scene.json";
     #[cfg(unix)]
     const THIRD_MAP: &str = "scenes/third.scene.json";
@@ -6741,7 +6739,6 @@ mod place_browser_tests {
         spellings
     }
 
-    #[cfg(unix)]
     /// Opens Studio's Open Scene or Save Scene As dialog as its menu item does (`action`), clicks
     /// into its path box, selects what it holds, types `typed` and clicks `button`; then clicks
     /// `answer` in the unsaved-changes prompt, which must be raised exactly when there is an
@@ -6838,8 +6835,8 @@ mod place_browser_tests {
         .replace(&root.display().to_string(), "<root>")
     }
 
-    #[cfg(unix)]
-    /// A Studio session on a [`linked_maps`] project opened as `root`, with its map shown or
+    /// A Studio session on a project with a second map (a [`linked_maps`] project, say) opened
+    /// as `root`, with its map shown or
     /// (`in_another_tab`) held in another tab while the second map is shown, the map with an
     /// unsaved edit (one more entity) when `unsaved`.
     fn map_session_on(root: &std::path::Path, in_another_tab: bool, unsaved: bool) -> StudioState {
@@ -6856,7 +6853,6 @@ mod place_browser_tests {
         studio
     }
 
-    #[cfg(unix)]
     /// The tabs' keys.
     fn map_tabs(studio: &StudioState) -> Vec<String> {
         studio
@@ -7450,6 +7446,206 @@ mod place_browser_tests {
         );
         assert_eq!(map_tabs(&studio), [MAIN_MAP], "saved as Files spells it");
         assert_eq!(studio.current_map_path(), MAIN_MAP);
+    }
+
+    /// Open Scene of a map Studio holds in another tab shows that map and closes the Open Scene
+    /// dialog, and "Save & Continue" in the unsaved-changes prompt it raises closes the prompt,
+    /// as opening any other map does; Recent Projects' Open of the map's file closes the Start
+    /// screen likewise. They used to stay open over the map shown. The neighbours keep their
+    /// results: Discard and Cancel close the prompt (Cancel keeps the map shown), Open Scene of
+    /// the map shown and of a map no tab holds close the dialog, and a missing map fails, leaving
+    /// the dialog open with what was typed and the failure in the banner.
+    #[test]
+    fn open_scene_of_a_map_in_another_tab_closes_its_dialog_as_any_open_does() {
+        const CANCEL: &str = "Cancel (Keep Editing)";
+        const RECENT: &str = "(Recent Projects)";
+        // Meadowbrook (11 entities) with a second map, a copy of the first; one per case, as
+        // Save & Continue writes the map.
+        let project = || {
+            let project = meadowbrook();
+            let root = project.path();
+            std::fs::copy(root.join(MAIN_MAP), root.join(SECOND_MAP)).unwrap();
+            project
+        };
+        // (case, the main map in another tab, the main map with an unsaved edit (one more
+        // entity), the map opened, the answer) -> (the map shown, its entity count, the tabs);
+        // each leaves no dialog open, no unsaved edit shown and an empty banner.
+        let cases = [
+            (
+                "in another tab",
+                true,
+                false,
+                MAIN_MAP,
+                "",
+                MAIN_MAP,
+                11,
+                &[MAIN_MAP, SECOND_MAP][..],
+            ),
+            (
+                "in another tab, unsaved",
+                true,
+                true,
+                MAIN_MAP,
+                "Save & Continue",
+                MAIN_MAP,
+                12,
+                &[MAIN_MAP, SECOND_MAP],
+            ),
+            (
+                "in another tab, unsaved",
+                true,
+                true,
+                MAIN_MAP,
+                "Discard Unsaved Changes",
+                MAIN_MAP,
+                11,
+                &[MAIN_MAP],
+            ),
+            (
+                "in another tab, unsaved",
+                true,
+                true,
+                MAIN_MAP,
+                CANCEL,
+                SECOND_MAP,
+                11,
+                &[MAIN_MAP, SECOND_MAP],
+            ),
+            (
+                "in another tab",
+                true,
+                false,
+                MAIN_MAP,
+                RECENT,
+                MAIN_MAP,
+                11,
+                &[MAIN_MAP, SECOND_MAP],
+            ),
+            (
+                "shown",
+                false,
+                false,
+                MAIN_MAP,
+                "",
+                MAIN_MAP,
+                11,
+                &[MAIN_MAP],
+            ),
+            (
+                "shown, unsaved",
+                false,
+                true,
+                MAIN_MAP,
+                "Save & Continue",
+                MAIN_MAP,
+                12,
+                &[MAIN_MAP],
+            ),
+            (
+                "in no tab",
+                false,
+                false,
+                SECOND_MAP,
+                "",
+                SECOND_MAP,
+                11,
+                &[SECOND_MAP],
+            ),
+            (
+                "in no tab, unsaved",
+                false,
+                true,
+                SECOND_MAP,
+                "Save & Continue",
+                SECOND_MAP,
+                11,
+                &[SECOND_MAP],
+            ),
+            (
+                "in no tab",
+                false,
+                false,
+                SECOND_MAP,
+                RECENT,
+                SECOND_MAP,
+                11,
+                &[SECOND_MAP],
+            ),
+        ];
+        for (case, in_another_tab, unsaved, opened, answer, shown, entities, tabs) in cases {
+            let project = project();
+            let root = project.path();
+            let typed = root.join(opened).display().to_string();
+            let mut studio = map_session_on(root, in_another_tab, unsaved);
+            if answer == RECENT {
+                studio.recent_projects.insert(
+                    0,
+                    crate::state::RecentProjectEntry {
+                        name: "Meadowbrook".to_owned(),
+                        path: typed.clone(),
+                        opened_label: "Today".to_owned(),
+                        is_missing: false,
+                    },
+                );
+                open_recent(&mut studio, &typed);
+            } else {
+                through_scene_dialog(
+                    &mut studio,
+                    crate::state::CommandAction::OpenSceneModal,
+                    &typed,
+                    "Open Scene",
+                    answer,
+                );
+            }
+            assert_eq!(
+                (
+                    studio.current_map_path(),
+                    studio.doc.entities.len(),
+                    map_tabs(&studio),
+                    format!("{:?}", studio.modal),
+                    studio.undo.is_dirty(),
+                    studio.last_error_banner.clone(),
+                ),
+                (
+                    shown.to_owned(),
+                    entities,
+                    tabs.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>(),
+                    "None".to_owned(),
+                    false,
+                    None,
+                ),
+                "{case}, {opened}, {answer:?}"
+            );
+        }
+
+        // A missing map fails, with the main map shown or in another tab.
+        for in_another_tab in [false, true] {
+            let project = project();
+            let root = project.path();
+            let mut studio = map_session_on(root, in_another_tab, false);
+            let gone = root.join("scenes/gone.scene.json").display().to_string();
+            through_scene_dialog(
+                &mut studio,
+                crate::state::CommandAction::OpenSceneModal,
+                &gone,
+                "Open Scene",
+                "",
+            );
+            assert_eq!(
+                studio.modal,
+                Some(StudioModal::OpenScene {
+                    input_path: gone.clone()
+                })
+            );
+            assert!(
+                studio
+                    .last_error_banner
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with(&format!("Failed to open `{gone}`"))),
+                "{:?}",
+                studio.last_error_banner
+            );
+        }
     }
 
     /// A Meadowbrook copy with a second script, `behaviors/a_only.pscript`.
@@ -9224,7 +9420,6 @@ mod place_browser_tests {
         w.wait(studio, 1);
     }
 
-    #[cfg(unix)]
     /// The whole Studio window, as Studio draws it.
     fn studio_window() -> Window {
         Window::new(
@@ -9242,7 +9437,6 @@ mod place_browser_tests {
         )
     }
 
-    #[cfg(unix)]
     /// Clicks Open on the Start screen's Recent Projects entry for `path` and returns what the
     /// session's modal is after it.
     fn open_recent(studio: &mut StudioState, path: &str) -> String {

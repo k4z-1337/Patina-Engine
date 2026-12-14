@@ -3497,6 +3497,9 @@ impl StudioState {
             self.files
                 .open_or_focus_tab(OpenTabKind::MapScene { rel_path: key });
             self.scripts.surface = WorkspaceSurface::Map;
+            // The open is done, so the dialog or prompt that asked for it closes, as loading a
+            // map closes it (`install_loaded_scene`).
+            self.modal = None;
             return Ok(());
         }
         let loaded = match engine_scene::document::load_map(path) {
