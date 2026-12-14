@@ -1,11 +1,14 @@
 //! `sound_loop` is Studio's loop tab over MCP: it reads, checks and saves loop points with the
 //! code the loop tab runs (`engine_sprite::project::sound_loop`, which the tab's load and save
 //! call), so both read the same loop from the same sidecar, refuse the same files in the same
-//! words, and write nothing on a refusal.
+//! words, and write nothing on a refusal. The symlinked and unreadable files are Unix only:
+//! `std` sets permission bits only there, and a link elsewhere needs a privilege a test cannot
+//! count on. The rest runs everywhere.
 use super::meadowbrook::{meadowbrook_copy, open};
 use engine_sprite::project::sound_loop;
 use serde_json::{Value, json};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
@@ -197,6 +200,7 @@ fn refused_tracks_metadata_and_loops_write_nothing() {
             .set_len(TRACK_LIMIT + 1)
             .unwrap();
     };
+    #[cfg(unix)]
     let real = |p: &Path| {
         let to = p.with_file_name("real.bin");
         fs::rename(p, &to).ok();
@@ -209,8 +213,9 @@ fn refused_tracks_metadata_and_loops_write_nothing() {
         fs::remove_file(p).ok();
         fs::create_dir(p).unwrap();
     };
+    #[cfg(unix)]
     let locked = |p: &Path| fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
-    let cases: [(&str, &str, Make, String); 10] = [
+    let cases: Vec<(&str, &str, Make, String)> = vec![
         (
             "track over the limit",
             TRACK,
@@ -229,12 +234,14 @@ fn refused_tracks_metadata_and_loops_write_nothing() {
             &folder,
             format!("missing or invalid sprite file: {TRACK}"),
         ),
+        #[cfg(unix)]
         (
             "track a symlink",
             TRACK,
             &real,
             format!("sprite project paths may not contain symlinks: {TRACK}"),
         ),
+        #[cfg(unix)]
         (
             "track unreadable",
             TRACK,
@@ -262,12 +269,14 @@ fn refused_tracks_metadata_and_loops_write_nothing() {
             &|p| fs::write(p, [0xff, 0xfe]).unwrap(),
             "stream did not contain valid UTF-8".into(),
         ),
+        #[cfg(unix)]
         (
             "metadata a symlink",
             SIDE,
             &real,
             format!("sprite project paths may not contain symlinks: {SIDE}"),
         ),
+        #[cfg(unix)]
         (
             "metadata unreadable",
             SIDE,
@@ -323,9 +332,12 @@ fn refused_tracks_metadata_and_loops_write_nothing() {
             r#"{"loop_start_samples":1,"loop_end_samples":2}"#,
             "{what}: Studio's held loop stays"
         );
-        let p = root.join(file);
-        if p.is_file() && !p.is_symlink() {
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            let p = root.join(file);
+            if p.is_file() && !p.is_symlink() {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
         }
     }
 

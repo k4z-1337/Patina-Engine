@@ -3,18 +3,21 @@
 //! Studio's Problems list alike (`scene.asset_unreadable`), with the entity, the file, its kind
 //! and export's own reason. Export opens a file before it measures it or reads its sidecar, so
 //! that is the file's one problem. Validation opens the file and reads nothing.
+//!
+//! Unix only: a file is made unreadable by its permission bits (`0o000`), which `std` sets only
+//! on Unix.
+#![cfg(unix)]
 use super::file_caps::{
     BELL, FILE_CAP, INK, NOISE, SPARK, component, edit_json, export_for_real, fixture, put, sparse,
 };
 use super::meadowbrook::open;
+use super::preflight_files::SHADER;
 use super::rename_prefab_references::{KIT, MAIN};
 use super::uncompilable_script::{export_error, mcp_problems, studio, studio_problems};
 use engine_scene::preview::{ASSET_MISSING, ASSET_TOO_LARGE, ASSET_UNREADABLE};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-
-pub(super) const SHADER: &str = "water.wgsl";
 
 pub(super) fn lock(root: &Path, file: &str) {
     std::fs::set_permissions(root.join(file), std::fs::Permissions::from_mode(0o000)).unwrap();

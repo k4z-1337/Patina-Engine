@@ -3,13 +3,16 @@
 //! `scene_validate` and Studio's Problems list alike (`scene.sound_sidecar_unusable`), with the
 //! entity, the sidecar and export's own reason. Export judges the file, not its fields, so a
 //! missing, malformed or non-UTF-8 sidecar stays clean, as export accepts it and the game ignores
-//! fields it cannot read. Oversized files here are sparse, so they take no disk space.
+//! fields it cannot read. Oversized files here are sparse, so they take no disk space. The
+//! symlinked and unreadable sidecars are Unix only: `std` sets permission bits only there, and
+//! a link elsewhere needs a privilege a test cannot count on. The rest runs everywhere.
 use super::file_caps::{BELL, component, edit_json, export_for_real, fixture, put, sparse};
 use super::meadowbrook::open;
 use super::rename_prefab_references::{KIT, MAIN};
 use super::uncompilable_script::{export_error, mcp_problems, studio, studio_problems};
 use engine_scene::preview::{ASSET_MISSING, ASSET_TOO_LARGE, SOUND_SIDECAR_UNUSABLE};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
@@ -35,9 +38,9 @@ fn problem(id: u64, sound: &str, reason: &str) -> Value {
 }
 
 /// Each sidecar export refuses, by how [`make`] sets it up on `sound`, with export's words.
-fn refused(sound: &str) -> [(&'static str, String); 5] {
+fn refused(sound: &str) -> Vec<(&'static str, String)> {
     let side = sidecar(sound);
-    [
+    vec![
         (
             "too large",
             format!("{side} exceeds the {LIMIT}-byte sprite import limit"),
@@ -46,14 +49,17 @@ fn refused(sound: &str) -> [(&'static str, String); 5] {
             "a folder",
             format!("missing or invalid sprite file: {side}"),
         ),
+        #[cfg(unix)]
         (
             "a symlink",
             format!("sprite project paths may not contain symlinks: {side}"),
         ),
+        #[cfg(unix)]
         (
             "a dangling symlink",
             format!("sprite project paths may not contain symlinks: {side}"),
         ),
+        #[cfg(unix)]
         (
             "unreadable",
             format!("{side}: Permission denied (os error 13)"),
@@ -67,11 +73,14 @@ fn make(root: &Path, sound: &str, what: &str) {
     match what {
         "too large" => sparse(root, &sidecar(sound), LIMIT + 1),
         "a folder" => std::fs::create_dir(&p).unwrap(),
+        #[cfg(unix)]
         "a symlink" => {
             std::fs::write(root.join("audio/loop.json"), "{}").unwrap();
             symlink(root.join("audio/loop.json"), &p).unwrap();
         }
+        #[cfg(unix)]
         "a dangling symlink" => symlink(root.join("audio/nowhere.json"), &p).unwrap(),
+        #[cfg(unix)]
         "unreadable" => {
             std::fs::write(&p, r#"{"volume_db": -3}"#).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -81,6 +90,7 @@ fn make(root: &Path, sound: &str, what: &str) {
 }
 
 /// Makes `sound`'s sidecar readable again, so the project can be cleaned up.
+#[cfg(unix)]
 fn unlock(root: &Path, sound: &str) {
     let p = root.join(sidecar(sound));
     if p.is_file() && !p.is_symlink() {
@@ -104,6 +114,7 @@ fn every_sidecar_export_refuses_is_reported_alike() {
         let mut s = studio(&root);
         assert_eq!(studio_problems(&s), [problem(2, BELL, &words)], "{what}");
         assert!(s.start_play().is_ok(), "{what}");
+        #[cfg(unix)]
         unlock(&root, BELL);
     }
 }
