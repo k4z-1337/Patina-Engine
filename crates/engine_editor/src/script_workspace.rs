@@ -273,7 +273,8 @@ impl EditorCommand for SetEntityBehaviorCommand {
     }
 }
 
-/// Hands out [`ScriptDocument::copy_id`]s, one per document created or loaded in this session.
+/// Hands out [`ScriptDocument::copy_id`]s, one per document created or loaded in this session
+/// and one per Discard.
 /// In memory only: never saved, sent, hashed or simulated. Wrapping after 2^64 documents would
 /// only reuse an id, which is compared for equality alone.
 static NEXT_COPY_ID: AtomicU64 = AtomicU64::new(1);
@@ -302,7 +303,7 @@ pub struct ScriptDocument {
     /// True when `source` has parse errors so `cards` reflects the last parsable AST snapshot.
     pub cards_stale: bool,
     /// Which copy of the script this is, unique among the documents created or loaded in this
-    /// session (a clone keeps it). In memory only.
+    /// session (a clone keeps it; a Discard starts a new one). In memory only.
     copy_id: u64,
 }
 
@@ -341,8 +342,9 @@ impl ScriptDocument {
     }
 
     /// Which copy of the script this is: a script text box starts afresh when the copy it shows
-    /// changes (another script, or a script of another project or loaded again), so its undo
-    /// never brings back another copy's text. Edits keep the copy.
+    /// changes (another script, a script of another project or loaded again, or this one after
+    /// a Discard), so its undo never brings back another copy's text or discarded text. Edits,
+    /// saving and a rename keep the copy.
     pub fn copy_id(&self) -> u64 {
         self.copy_id
     }
@@ -480,13 +482,16 @@ impl ScriptDocument {
         self.saved_rev = Some(self.draft_rev);
     }
 
-    /// Restores the last saved source, including a deliberately empty file.
+    /// Restores the last saved source, including a deliberately empty file. Its undo and redo
+    /// are emptied, and it becomes a new copy ([`Self::copy_id`]), so no script text box's undo
+    /// or redo brings back what was discarded either.
     pub fn discard_changes(&mut self) {
         self.source.clone_from(&self.saved_source);
         self.draft_rev += 1;
         self.saved_rev = Some(self.draft_rev);
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.copy_id = NEXT_COPY_ID.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Writes this copy to its file under project `root` and marks it saved. With `own_file`

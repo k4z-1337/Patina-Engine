@@ -7557,4 +7557,422 @@ mod place_browser_tests {
             );
         }
     }
+
+    /// The boxes that edit a script's text: the full Script Workspace's and the split pane's
+    /// text boxes (Text view) and the Cards views' Say boxes.
+    #[derive(Clone, Copy, Debug)]
+    enum ScriptBox {
+        Text { split: bool },
+        Say(SayBox),
+    }
+
+    impl ScriptBox {
+        const ALL: [Self; 5] = [
+            Self::Text { split: false },
+            Self::Text { split: true },
+            Self::Say(SayBox::Card),
+            Self::Say(SayBox::Dialogue),
+            Self::Say(SayBox::Compact),
+        ];
+
+        fn split(self) -> bool {
+            match self {
+                Self::Text { split } => split,
+                Self::Say(say) => say.split(),
+            }
+        }
+
+        /// The box of the other view (Text or Cards) in the same pane.
+        fn other_view(self) -> Self {
+            match self {
+                Self::Text { split: false } => Self::Say(SayBox::Card),
+                Self::Text { split: true } => Self::Say(SayBox::Compact),
+                Self::Say(say) => Self::Text { split: say.split() },
+            }
+        }
+
+        /// Shows `rel` in this box, as opening it from Files does.
+        fn show(self, w: &mut Window, studio: &mut StudioState, rel: &str) {
+            match self {
+                Self::Text { split } => show_script(w, studio, split, rel),
+                Self::Say(say) => show_cards(w, studio, say, rel),
+            }
+        }
+
+        /// Clicks into this box showing the shown script.
+        fn focus(self, w: &mut Window, studio: &mut StudioState) {
+            match self {
+                Self::Text { .. } => {
+                    let text = shown(studio).1;
+                    w.focus_box(studio, &text);
+                }
+                Self::Say(say) => w.focus_say(studio, say),
+            }
+        }
+
+        /// Clicks into this box and presses Ctrl+Z twice: the script after.
+        fn undone(self, w: &mut Window, studio: &mut StudioState) -> (String, String, bool) {
+            self.focus(w, studio);
+            for _ in 0..2 {
+                w.key(studio, egui::Key::Z, egui::Modifiers::COMMAND);
+            }
+            shown(studio)
+        }
+
+        /// Clicks into this box and presses Ctrl+Z twice: the script after each press.
+        fn undo_steps(
+            self,
+            w: &mut Window,
+            studio: &mut StudioState,
+        ) -> Vec<(String, String, bool)> {
+            self.focus(w, studio);
+            (0..2)
+                .map(|_| {
+                    w.key(studio, egui::Key::Z, egui::Modifiers::COMMAND);
+                    shown(studio)
+                })
+                .collect()
+        }
+
+        /// Clicks into this box and presses Ctrl+Shift+Z: the script after.
+        fn redone(self, w: &mut Window, studio: &mut StudioState) -> (String, String, bool) {
+            self.focus(w, studio);
+            w.key(
+                studio,
+                egui::Key::Z,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            );
+            shown(studio)
+        }
+    }
+
+    /// The Discards run here: "Discard Changes" in the close prompt of the script's dirty tab,
+    /// and "Discard Unsaved Changes" in the project's unsaved-changes prompt, raised by opening
+    /// another scene of the project and by New Scene. (Open Sample, the creator templates and an
+    /// LDtk import raise the same prompt and reach the same `discard_dirty_drafts`; not run.)
+    const DISCARDS: [&str; 3] = [
+        "its tab closed",
+        "another scene of the project opened",
+        "a new scene",
+    ];
+
+    /// A Meadowbrook project as [`say_projects`]' first, with a second scene, as Save Scene As
+    /// leaves one.
+    fn discard_project() -> tempfile::TempDir {
+        let (a, _b) = say_projects();
+        std::fs::copy(
+            a.path().join("scenes/meadowbrook.scene.json"),
+            a.path().join("scenes/second.scene.json"),
+        )
+        .unwrap();
+        a
+    }
+
+    /// Discards guide's unsaved edits `how`, clicking the prompt's button, then draws what Studio
+    /// draws next with `bx`'s pane: the full workspace only while the script surface shows, the
+    /// split pane while it is on beside the map.
+    fn discard_guide(
+        w: &mut Window,
+        studio: &mut StudioState,
+        bx: ScriptBox,
+        how: &str,
+        project: &std::path::Path,
+    ) {
+        assert!(studio.scripts.has_dirty_scripts(), "{how}: dirty first");
+        if how == "its tab closed" {
+            let tab = studio
+                .files
+                .open_tabs
+                .iter()
+                .position(
+                    |t| matches!(t, OpenTabKind::Script { rel_path } if rel_path.as_str() == GUIDE),
+                )
+                .expect("guide's tab");
+            studio.request_close_tab(tab);
+            assert_eq!(studio.files.pending_close_dirty_tab, Some(tab), "{how}");
+            w.draw = |_, ctx, studio, _| crate::files_ui::draw_dirty_tab_close_modal(ctx, studio);
+            w.wait(studio, 2);
+            w.click(studio, "Discard Changes");
+        } else {
+            if how == "a new scene" {
+                studio.request_new_scene("Fresh Field", 32);
+            } else {
+                let second = project.join("scenes/second.scene.json");
+                studio
+                    .request_open_scene(second.display().to_string())
+                    .unwrap();
+            }
+            assert!(
+                matches!(studio.modal, Some(StudioModal::UnsavedChangesPrompt { .. })),
+                "{how}: prompted"
+            );
+            w.draw = |_, ctx, studio, _| {
+                draw_active_modal(ctx, studio, &mut StudioUiInteraction::new());
+            };
+            w.wait(studio, 2);
+            w.click(studio, "Discard Unsaved Changes");
+        }
+        assert!(
+            studio.modal.is_none() && studio.files.pending_close_dirty_tab.is_none(),
+            "{how}: prompt closed"
+        );
+        assert!(
+            studio
+                .scripts
+                .documents
+                .get(GUIDE)
+                .is_none_or(|d| !d.is_dirty()),
+            "{how}: discarded"
+        );
+        let draws = if bx.split() {
+            studio.files.split_script_beside_map
+        } else {
+            studio.scripts.surface == WorkspaceSurface::Script
+        };
+        w.draw = if draws {
+            script_panel(bx.split())
+        } else {
+            |_, _, _, _| {}
+        };
+        w.wait(studio, 2);
+        w.draw = script_panel(bx.split());
+    }
+
+    /// Discarded text never comes back by undo in a box that showed it: after a line was typed
+    /// into guide's box and discarded (its tab's close, or the project prompt's Discard), each
+    /// Ctrl+Z in the box showing guide again undoes as a fresh session's does (the first used to
+    /// put the discarded line back, unsaved, and the second to undo it again). Studio's own undo was
+    /// emptied by Discard; the box's egui undo used to be kept, as the copy it showed was the
+    /// same held copy.
+    #[test]
+    fn discarded_text_never_comes_back_by_undo_in_a_box_that_showed_it() {
+        let mut diverged = Vec::new();
+        for bx in ScriptBox::ALL {
+            for how in DISCARDS {
+                let case = format!("{bx:?}, {how}");
+                let a = discard_project();
+                let saved = std::fs::read_to_string(a.path().join(GUIDE)).unwrap();
+                let mut studio = StudioState::new_with_sample();
+                studio.open_project_directory(a.path()).unwrap();
+                let mut w = script_window(bx.split());
+                bx.show(&mut w, &mut studio, GUIDE);
+                bx.focus(&mut w, &mut studio);
+                type_into_box(&mut w, &mut studio, "XYZ");
+                discard_guide(&mut w, &mut studio, bx, how, a.path());
+                assert_eq!(
+                    std::fs::read_to_string(a.path().join(GUIDE)).unwrap(),
+                    saved,
+                    "{case}: the file as saved"
+                );
+
+                let mut fresh = StudioState::new_with_sample();
+                fresh.open_project_directory(a.path()).unwrap();
+                let mut fresh_window = script_window(bx.split());
+                bx.show(&mut fresh_window, &mut fresh, GUIDE);
+                let own = shown(&fresh);
+                assert_eq!(own, (GUIDE.to_owned(), saved.clone(), false));
+                let fresh_undo = bx.undo_steps(&mut fresh_window, &mut fresh);
+                assert_eq!(
+                    fresh_undo,
+                    [own.clone(), own.clone()],
+                    "{case}: fresh, unchanged"
+                );
+
+                bx.show(&mut w, &mut studio, GUIDE);
+                assert_eq!(shown(&studio), own, "{case}: shown as fresh");
+                let undone = bx.undo_steps(&mut w, &mut studio);
+                if undone != fresh_undo {
+                    let back: Vec<_> = undone.iter().map(|s| (s.1.contains("XYZ"), s.2)).collect();
+                    diverged.push(format!(
+                        "{case}: (XYZ back, unsaved) after each Ctrl+Z {back:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            diverged.is_empty(),
+            "diverged from a fresh session:\n{}",
+            diverged.join("\n")
+        );
+    }
+
+    /// Discarded text never comes back by redo either: a line typed into guide's box and undone
+    /// there, with the script then edited in the other view's box (so it is unsaved) and
+    /// discarded (each of [`DISCARDS`]), used to come back by Ctrl+Shift+Z in the first box
+    /// showing guide again. Now it redoes as a fresh session's box does.
+    #[test]
+    fn discarded_text_never_comes_back_by_redo_in_a_box_that_showed_it() {
+        let mut diverged = Vec::new();
+        for bx in ScriptBox::ALL {
+            for how in DISCARDS {
+                let case = format!("{bx:?}, {how}");
+                let a = discard_project();
+                let saved = std::fs::read_to_string(a.path().join(GUIDE)).unwrap();
+                let mut studio = StudioState::new_with_sample();
+                studio.open_project_directory(a.path()).unwrap();
+                let mut w = script_window(bx.split());
+                bx.show(&mut w, &mut studio, GUIDE);
+                bx.focus(&mut w, &mut studio);
+                type_into_box(&mut w, &mut studio, "XYZ");
+                w.key(&mut studio, egui::Key::Z, egui::Modifiers::COMMAND);
+                assert_eq!(shown(&studio), (GUIDE.to_owned(), saved.clone(), false));
+                let other = bx.other_view();
+                other.show(&mut w, &mut studio, GUIDE);
+                other.focus(&mut w, &mut studio);
+                type_into_box(&mut w, &mut studio, "QQ");
+                discard_guide(&mut w, &mut studio, bx, how, a.path());
+
+                let mut fresh = StudioState::new_with_sample();
+                fresh.open_project_directory(a.path()).unwrap();
+                let mut fresh_window = script_window(bx.split());
+                bx.show(&mut fresh_window, &mut fresh, GUIDE);
+                let own = shown(&fresh);
+                let fresh_redo = bx.redone(&mut fresh_window, &mut fresh);
+                assert_eq!(fresh_redo, own, "{case}: fresh, unchanged");
+
+                bx.show(&mut w, &mut studio, GUIDE);
+                assert_eq!(shown(&studio), own, "{case}: shown as fresh");
+                let redone = bx.redone(&mut w, &mut studio);
+                if redone != fresh_redo {
+                    diverged.push(format!(
+                        "{case}: XYZ back {}, unsaved {}",
+                        redone.1.contains("XYZ"),
+                        redone.2
+                    ));
+                }
+            }
+        }
+        assert!(
+            diverged.is_empty(),
+            "diverged from a fresh session:\n{}",
+            diverged.join("\n")
+        );
+    }
+
+    /// After a Discard, a box showing the script again edits as usual: typing makes it unsaved,
+    /// Ctrl+Z undoes the typing to the saved text, clean, Ctrl+Shift+Z redoes it, and undoing
+    /// further goes no earlier than the discard.
+    #[test]
+    fn a_box_edits_as_usual_after_a_discard() {
+        for bx in ScriptBox::ALL {
+            for how in DISCARDS {
+                let case = format!("{bx:?}, {how}");
+                let a = discard_project();
+                let saved = std::fs::read_to_string(a.path().join(GUIDE)).unwrap();
+                let mut studio = StudioState::new_with_sample();
+                studio.open_project_directory(a.path()).unwrap();
+                let mut w = script_window(bx.split());
+                bx.show(&mut w, &mut studio, GUIDE);
+                bx.focus(&mut w, &mut studio);
+                type_into_box(&mut w, &mut studio, "XYZ");
+                discard_guide(&mut w, &mut studio, bx, how, a.path());
+
+                bx.show(&mut w, &mut studio, GUIDE);
+                bx.focus(&mut w, &mut studio);
+                type_into_box(&mut w, &mut studio, "QQ");
+                let typed = shown(&studio).1;
+                assert!(!typed.contains("XYZ"), "{case}: typed afresh");
+                let at = |text: &String, dirty| (GUIDE.to_owned(), text.clone(), dirty);
+                w.key(&mut studio, egui::Key::Z, egui::Modifiers::COMMAND);
+                assert_eq!(shown(&studio), at(&saved, false), "{case}: undo");
+                w.key(
+                    &mut studio,
+                    egui::Key::Z,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                );
+                assert_eq!(shown(&studio), at(&typed, true), "{case}: redo");
+                for _ in 0..3 {
+                    w.key(&mut studio, egui::Key::Z, egui::Modifiers::COMMAND);
+                }
+                assert_eq!(shown(&studio), at(&saved, false), "{case}: no earlier");
+            }
+        }
+    }
+
+    /// A Discard leaves the box history of scripts it did not discard: the other pane's box
+    /// showing another script, with unsaved typing, still undoes and redoes it after guide's tab
+    /// is closed with Discard; and a script saved before the project prompt's Discard (so not
+    /// discarded) still undoes to its text before the save, unsaved, as after any save.
+    #[test]
+    fn a_discard_leaves_the_box_history_of_scripts_it_did_not_discard() {
+        for bx in [
+            ScriptBox::Text { split: false },
+            ScriptBox::Say(SayBox::Card),
+        ] {
+            let other = match bx {
+                ScriptBox::Text { .. } => ScriptBox::Text { split: true },
+                ScriptBox::Say(_) => ScriptBox::Say(SayBox::Compact),
+            };
+            // Going to the full workspace is the split pane's "Full view" (split off).
+            let go = |w: &mut Window, studio: &mut StudioState, b: ScriptBox, rel: &str| {
+                w.draw = script_panel(b.split());
+                if !b.split() {
+                    studio.files.split_script_beside_map = false;
+                }
+                b.show(w, studio, rel);
+            };
+
+            // Another script, unsaved, in the other pane's box, across guide's tab closed with
+            // Discard.
+            let case = format!("{bx:?}, another script's box");
+            let a = discard_project();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(a.path()).unwrap();
+            let mut w = script_window(bx.split());
+            bx.show(&mut w, &mut studio, GUIDE);
+            bx.focus(&mut w, &mut studio);
+            type_into_box(&mut w, &mut studio, "XYZ");
+            go(&mut w, &mut studio, other, A_ONLY);
+            let a_only = shown(&studio).1;
+            other.focus(&mut w, &mut studio);
+            type_into_box(&mut w, &mut studio, "QQ");
+            let a_typed = shown(&studio).1;
+            discard_guide(&mut w, &mut studio, other, DISCARDS[0], a.path());
+            go(&mut w, &mut studio, other, A_ONLY);
+            assert_eq!(
+                shown(&studio),
+                (A_ONLY.to_owned(), a_typed.clone(), true),
+                "{case}: kept"
+            );
+            assert_eq!(
+                other.undone(&mut w, &mut studio),
+                (A_ONLY.to_owned(), a_only, false),
+                "{case}: undo"
+            );
+            assert_eq!(
+                other.redone(&mut w, &mut studio),
+                (A_ONLY.to_owned(), a_typed, true),
+                "{case}: redo"
+            );
+
+            // A script saved before the project prompt's Discard of another.
+            let case = format!("{bx:?}, a saved script");
+            let a = discard_project();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(a.path()).unwrap();
+            let mut w = script_window(bx.split());
+            bx.show(&mut w, &mut studio, GUIDE);
+            let original = shown(&studio).1;
+            bx.focus(&mut w, &mut studio);
+            type_into_box(&mut w, &mut studio, "XYZ");
+            let typed = shown(&studio).1;
+            studio.execute_command_action(crate::state::CommandAction::SaveAll);
+            assert_eq!(shown(&studio), (GUIDE.to_owned(), typed, false), "{case}");
+            go(&mut w, &mut studio, other, A_ONLY);
+            other.focus(&mut w, &mut studio);
+            type_into_box(&mut w, &mut studio, "QQ");
+            let second = a.path().join("scenes/second.scene.json");
+            studio
+                .request_open_scene(second.display().to_string())
+                .unwrap();
+            studio.confirm_discard_and_continue().unwrap();
+            assert!(!studio.scripts.has_dirty_scripts(), "{case}: discarded");
+            go(&mut w, &mut studio, bx, GUIDE);
+            assert_eq!(
+                bx.undone(&mut w, &mut studio),
+                (GUIDE.to_owned(), original, true),
+                "{case}: undo to before the save"
+            );
+        }
+    }
 }

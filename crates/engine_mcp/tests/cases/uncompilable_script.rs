@@ -2774,6 +2774,66 @@ fn a_project_opened_after_a_say_line_edit_in_another_reports_as_a_fresh_one_in_s
     assert_eq!(std::fs::read_to_string(b.join(GUIDE)).unwrap(), own_b);
 }
 
+/// MCP has no script text box or Cards view, so no box undo history on its side, and no tool
+/// that returns a script's text: a script reaches it only as a project file and in validation's
+/// problems. For a project whose script Studio edited into one that does not compile (its text
+/// replaced) and then discarded at its tab's close, the script Studio shows again is the file's own, clean;
+/// Studio's problems equal a fresh Studio's (the edit's problem gone), MCP's problems for that
+/// project equal them too, and the file is unchanged. Studio's Discard already restored all of
+/// this before the box fix, so these pin what Studio and MCP report rather than detect the box
+/// history.
+#[test]
+fn a_script_edit_discarded_in_studio_reports_as_a_fresh_project_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let qa = meadowbrook_copy();
+    let a = qa.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(a.join(GUIDE)).unwrap();
+    let mut fresh = StudioState::new_with_sample();
+    fresh.open_project_directory(&a).unwrap();
+
+    let mut s = StudioState::new_with_sample();
+    s.open_project_directory(&a).unwrap();
+    s.open_project_file(GUIDE);
+    s.update_active_script_source(BROKEN.to_owned());
+    s.refresh_validation();
+    assert_ne!(
+        studio_problems(&s),
+        studio_problems(&fresh),
+        "the edit does not compile"
+    );
+    let tab = s
+        .files
+        .open_tabs
+        .iter()
+        .position(|t| matches!(t, engine_scene::project_files::OpenTabKind::Script { rel_path } if rel_path == GUIDE))
+        .expect("guide's tab");
+    s.request_close_tab(tab);
+    assert_eq!(s.files.pending_close_dirty_tab, Some(tab), "prompted");
+    s.force_discard_and_close_tab(tab);
+    assert!(!s.has_any_unsaved_changes(), "discarded");
+    s.open_project_file(GUIDE);
+    s.refresh_validation();
+    let doc = s.scripts.active_doc().unwrap();
+    assert_eq!(
+        (doc.source.as_str(), doc.is_dirty()),
+        (own.as_str(), false),
+        "the script shown is the file's own"
+    );
+    assert_eq!(
+        studio_problems(&s),
+        studio_problems(&fresh),
+        "Studio as fresh"
+    );
+
+    let mut c = open(&a, false);
+    assert_eq!(
+        mcp_problems(&mut c),
+        studio_problems(&fresh),
+        "MCP as fresh"
+    );
+    assert_eq!(std::fs::read_to_string(a.join(GUIDE)).unwrap(), own);
+}
+
 /// Opening a sample-assets project after another project leaves Files exactly as a fresh
 /// session opening it does. After a sample-assets project, Studio used to keep the previous
 /// project's prefab, sprite and sound entries (only maps and scripts were dropped), listed as

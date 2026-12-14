@@ -690,9 +690,10 @@ pub(crate) fn split_script_text_box_id() -> Id {
 }
 
 /// Starts the script text box `box_id` as a fresh session's when it is about to show another
-/// copy of a script than it last showed: another script, or one of another project or loaded
-/// again. egui keeps one state per box, undo history included, so without this Ctrl+Z in the box
-/// could put text from the script shown before into this one, as an unsaved draft. While it
+/// copy of a script than it last showed: another script, one of another project or loaded
+/// again, or the same script after a Discard. egui keeps one state per box, undo history
+/// included, so without this Ctrl+Z in the box could put text from the script shown before, or
+/// the discarded text, into this one, as an unsaved draft. While it
 /// shows the same copy, its edits keep their undo and redo.
 pub(crate) fn start_script_box_for(ctx: &egui::Context, box_id: Id, doc: &ScriptDocument) {
     let shown = box_id.with("patina_shown_script_copy");
