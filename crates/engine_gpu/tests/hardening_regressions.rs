@@ -5140,3 +5140,310 @@ fn repro_s47_bug2_dual_tier_feature_manifest_fallback_and_pass_plan_inactive_out
         Some(ResolvedPassStatus::SkippedUnsupported { .. })
     ));
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+)]
+fn repro_hardening1_render_pass_pipeline_attachment_mismatch_returns_error_without_panic() {
+    use engine_gpu::{
+        BlendMode, ClearColor, ColorAttachment, ColorTargetState, CompareOp, CullMode,
+        DepthAttachment, DepthState, GpuDevice, GpuError, NegotiationPolicy, PrimitiveTopology,
+        RenderPassDesc, RenderPipelineDesc, ShaderDesc, TextureDesc, TextureFormat, TextureUsage,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let shader = gpu
+        .create_shader(&ShaderDesc {
+            label: "hardening1_mismatch_wgsl".to_owned(),
+            wgsl: r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(p[vid % 3u], 0.0, 1.0);
+}
+
+@fragment
+fn fs_one() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+
+struct MrtOut {
+    @location(0) c0: vec4<f32>,
+    @location(1) c1: vec4<f32>,
+};
+
+@fragment
+fn fs_two() -> MrtOut {
+    var o: MrtOut;
+    o.c0 = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    o.c1 = vec4<f32>(0.0, 1.0, 0.0, 1.0);
+    return o;
+}
+"#
+            .to_owned(),
+        })
+        .unwrap();
+
+    let color_rgba8 = gpu
+        .create_texture(&TextureDesc {
+            label: "hardening1_rgba8_target".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let depth_f32 = gpu
+        .create_texture(&TextureDesc {
+            label: "hardening1_depth32f_target".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+
+    let pipe_srgb = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "hardening1_pipe_srgb".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_one".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8UnormSrgb,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+        .unwrap();
+    let pipe_mrt = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "hardening1_pipe_mrt2".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_two".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![
+                ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                },
+                ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                },
+            ],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+        .unwrap();
+    let pipe_depth24 = gpu
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: "hardening1_pipe_depth24".to_owned(),
+            shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_one".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })
+        .unwrap();
+
+    // 1. Color format mismatch (`Rgba8Unorm` attachment vs `Rgba8UnormSrgb` pipeline) must return
+    //    `Err(GpuError::InvalidDescriptor)` without panicking `wgpu` on submit!
+    let mut enc1 = gpu.create_encoder("hardening1_fmt_mismatch");
+    let err1 = enc1.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "pass_fmt_mismatch".to_owned(),
+            color_attachments: vec![ColorAttachment::clear_texture(
+                color_rgba8,
+                ClearColor::BLACK,
+            )],
+            depth_attachment: None,
+        },
+        |pass| {
+            pass.set_pipeline(pipe_srgb)?;
+            pass.draw(0..3, 0..1);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(err1, Err(GpuError::InvalidDescriptor { .. })),
+        "expected structured InvalidDescriptor on color format mismatch, got {err1:?}"
+    );
+    gpu.try_submit(enc1)
+        .expect("encoder after rejected set_pipeline must submit cleanly without wgpu panic");
+
+    // 2. Color attachment count mismatch (1 attachment vs 2-output MRT pipeline).
+    let mut enc2 = gpu.create_encoder("hardening1_count_mismatch");
+    let err2 = enc2.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "pass_count_mismatch".to_owned(),
+            color_attachments: vec![ColorAttachment::clear_texture(
+                color_rgba8,
+                ClearColor::BLACK,
+            )],
+            depth_attachment: None,
+        },
+        |pass| {
+            pass.set_pipeline(pipe_mrt)?;
+            pass.draw(0..3, 0..1);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(err2, Err(GpuError::InvalidDescriptor { .. })),
+        "expected structured InvalidDescriptor on color target count mismatch, got {err2:?}"
+    );
+    gpu.try_submit(enc2).unwrap();
+
+    // 3. Depth attachment presence & format mismatch (no-depth pass vs Depth24Plus pipeline,
+    //    and Depth32Float pass vs Depth24Plus pipeline).
+    let mut enc3 = gpu.create_encoder("hardening1_missing_depth");
+    let err3 = enc3.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "pass_missing_depth".to_owned(),
+            color_attachments: vec![ColorAttachment::clear_texture(
+                color_rgba8,
+                ClearColor::BLACK,
+            )],
+            depth_attachment: None,
+        },
+        |pass| {
+            pass.set_pipeline(pipe_depth24)?;
+            pass.draw(0..3, 0..1);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(err3, Err(GpuError::InvalidDescriptor { .. })),
+        "expected structured InvalidDescriptor on missing depth attachment, got {err3:?}"
+    );
+    gpu.try_submit(enc3).unwrap();
+
+    let mut enc4 = gpu.create_encoder("hardening1_depth_fmt_mismatch");
+    let err4 = enc4.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "pass_depth_fmt_mismatch".to_owned(),
+            color_attachments: vec![ColorAttachment::clear_texture(
+                color_rgba8,
+                ClearColor::BLACK,
+            )],
+            depth_attachment: Some(DepthAttachment::clear(depth_f32, 1.0)),
+        },
+        |pass| {
+            pass.set_pipeline(pipe_depth24)?;
+            pass.draw(0..3, 0..1);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(err4, Err(GpuError::InvalidDescriptor { .. })),
+        "expected structured InvalidDescriptor on depth format mismatch, got {err4:?}"
+    );
+    gpu.try_submit(enc4).unwrap();
+
+    // 4. Sample count mismatch (`1x` attachment vs `4x` MSAA pipeline when supported) + unbound draw guard.
+    if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+        let pipe_msaa4 = gpu
+            .create_render_pipeline(&RenderPipelineDesc {
+                label: "hardening1_pipe_msaa4".to_owned(),
+                shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_one".to_owned()),
+                bind_group_layouts: Vec::new(),
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 4,
+            })
+            .unwrap();
+        let mut enc5 = gpu.create_encoder("hardening1_sample_mismatch");
+        let err5 = enc5.render_pass(
+            &gpu,
+            None,
+            &RenderPassDesc {
+                label: "pass_sample_mismatch".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    color_rgba8,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            },
+            |pass| {
+                pass.set_pipeline(pipe_msaa4)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(err5, Err(GpuError::InvalidDescriptor { .. })),
+            "expected structured InvalidDescriptor on MSAA sample_count mismatch, got {err5:?}"
+        );
+        gpu.try_submit(enc5).unwrap();
+    }
+
+    let mut enc6 = gpu.create_encoder("hardening1_unbound_draw");
+    let err6 = enc6.render_pass(
+        &gpu,
+        None,
+        &RenderPassDesc {
+            label: "pass_unbound_draw".to_owned(),
+            color_attachments: vec![ColorAttachment::clear_texture(
+                color_rgba8,
+                ClearColor::BLACK,
+            )],
+            depth_attachment: None,
+        },
+        |pass| {
+            pass.draw(0..3, 0..1);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(err6, Err(GpuError::InvalidDescriptor { .. })),
+        "expected structured InvalidDescriptor on draw without set_pipeline, got {err6:?}"
+    );
+    gpu.try_submit(enc6).unwrap();
+}

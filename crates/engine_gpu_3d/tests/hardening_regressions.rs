@@ -7863,3 +7863,299 @@ fn repro_s47_bug10_skinned_root_motion_culling_perspective_near_plane_project_an
 
     r.destroy(&mut gpu).unwrap();
 }
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
+fn repro_hardening1_rgba16f_external_target_outputs_linear_hdr() {
+    use engine_gpu::{
+        ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_3d::{
+        DrawItem3d, ExternalTarget3d, Material3d, Renderer3d, Renderer3dConfig, Scene3d,
+        ShadingStyle3d, TargetLoadOp3d, TonemapMode, generate_box,
+    };
+
+    fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits >> 15) << 31;
+        let exp = u32::from((bits >> 10) & 0x1f);
+        let mant = u32::from(bits & 0x03ff);
+        let f32_bits = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = 127_u32 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x03ff;
+                sign | (e << 23) | (m << 13)
+            }
+        } else if exp == 0x1f {
+            sign | (0xff << 23) | (mant << 13)
+        } else {
+            sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+        };
+        f32::from_bits(f32_bits)
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            enable_cel_outlines: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let wall_mesh = r
+        .upload_mesh(&mut gpu, "hardening1_wall", &generate_box([4.0, 4.0, 0.2]))
+        .unwrap();
+
+    let make_unlit_scene = |rgb: [f32; 3], z_pos: f64| -> Scene3d {
+        let mut mat = Material3d::pbr(rgb, 0.0, 1.0);
+        mat.style = ShadingStyle3d::Unlit;
+        let mut s = Scene3d {
+            sky_zenith: [0.0, 0.0, 0.0],
+            sky_horizon: [0.0, 0.0, 0.0],
+            ground_ambient: [0.0, 0.0, 0.0],
+            tonemap_mode: TonemapMode::None,
+            exposure: 1.0,
+            items: vec![DrawItem3d {
+                mesh: wall_mesh,
+                position_world: [0.0, 0.0, z_pos],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        };
+        s.sun.intensity = 0.0;
+        s.camera.position_world = [0.0, 0.0, z_pos + 3.0];
+        s.camera.target_world = [0.0, 0.0, z_pos];
+        s
+    };
+
+    // 1.Linear-light `TextureFormat::Rgba16Float` external target must receive linear `0.5`
+    //   (not double-gamma sRGB `~0.735`) when rendering unlit `[0.5, 0.5, 0.5]` with `TonemapMode::None`.
+    if gpu.capabilities().has_hdr_render_targets {
+        let hdr_ext = gpu
+            .create_texture(&TextureDesc {
+                label: "hardening1_rgba16f_ext".to_owned(),
+                width: 32,
+                height: 32,
+                format: TextureFormat::Rgba16Float,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                ..TextureDesc::default()
+            })
+            .unwrap();
+        let scene_half = make_unlit_scene([0.5, 0.5, 0.5], 0.0);
+        let mut enc_hdr = gpu.create_encoder("hardening1_rgba16f_enc");
+        r.encode_to_target(
+            &mut gpu,
+            &mut enc_hdr,
+            &scene_half,
+            ExternalTarget3d {
+                texture: hdr_ext,
+                format: TextureFormat::Rgba16Float,
+                target_size_px: [32, 32],
+                viewport_rect_px: [0, 0, 32, 32],
+                load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+            },
+        )
+        .unwrap();
+        gpu.try_submit(enc_hdr).unwrap();
+        let raw = gpu.readback_texture_bytes(hdr_ext).unwrap();
+        let c_off = (16 * 32 + 16) * 8;
+        let r_f32 = f16_bits_to_f32(u16::from_le_bytes([raw[c_off], raw[c_off + 1]]));
+        let g_f32 = f16_bits_to_f32(u16::from_le_bytes([raw[c_off + 2], raw[c_off + 3]]));
+        let b_f32 = f16_bits_to_f32(u16::from_le_bytes([raw[c_off + 4], raw[c_off + 5]]));
+        assert!(
+            (r_f32 - 0.5).abs() < 0.02 && (g_f32 - 0.5).abs() < 0.02 && (b_f32 - 0.5).abs() < 0.02,
+            "Rgba16Float external target received gamma-encoded ({r_f32:.4}, {g_f32:.4}, {b_f32:.4}) instead of linear 0.5000!"
+        );
+        gpu.destroy_texture(hdr_ext).unwrap();
+    }
+
+    r.destroy(&mut gpu).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
+fn repro_hardening1_multi_viewport_encode_to_target_preserves_inflight_ubos_and_resizes_safely() {
+    use engine_gpu::{
+        ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
+    };
+    use engine_gpu_3d::{
+        DrawItem3d, ExternalTarget3d, Material3d, Renderer3d, Renderer3dConfig, Scene3d,
+        ShadingStyle3d, TargetLoadOp3d, TonemapMode, generate_box,
+    };
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut r = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 64,
+            height: 64,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_bloom: false,
+            enable_cel_outlines: false,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+    let wall_mesh = r
+        .upload_mesh(
+            &mut gpu,
+            "hardening1_mv_wall",
+            &generate_box([4.0, 4.0, 0.2]),
+        )
+        .unwrap();
+
+    let make_unlit_scene = |rgb: [f32; 3], z_pos: f64| -> Scene3d {
+        let mut mat = Material3d::pbr(rgb, 0.0, 1.0);
+        mat.style = ShadingStyle3d::Unlit;
+        let mut s = Scene3d {
+            sky_zenith: [0.0, 0.0, 0.0],
+            sky_horizon: [0.0, 0.0, 0.0],
+            ground_ambient: [0.0, 0.0, 0.0],
+            tonemap_mode: TonemapMode::None,
+            exposure: 1.0,
+            items: vec![DrawItem3d {
+                mesh: wall_mesh,
+                position_world: [0.0, 0.0, z_pos],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        };
+        s.sun.intensity = 0.0;
+        s.camera.position_world = [0.0, 0.0, z_pos + 3.0];
+        s.camera.target_world = [0.0, 0.0, z_pos];
+        s
+    };
+
+    // Multi-viewport `encode_to_target` on ONE `FrameEncoder` before `try_submit`:
+    // Left `[0, 0, 64, 64]` (Red), Middle `[64, 0, 64, 64]` (Blue, same size), and
+    // Right PIP `[128, 16, 32, 32]` (Green, distinct size triggering mid-encoder `resize`!).
+    let composite_tex = gpu
+        .create_texture(&TextureDesc {
+            label: "hardening1_split_target".to_owned(),
+            width: 160,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })
+        .unwrap();
+    let scene_red = make_unlit_scene([1.0, 0.0, 0.0], 0.0);
+    let scene_blue = make_unlit_scene([0.0, 0.0, 1.0], 50.0);
+    let scene_green = make_unlit_scene([0.0, 1.0, 0.0], -50.0);
+
+    let mut enc = gpu.create_encoder("hardening1_multi_viewport_enc");
+    r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene_red,
+        ExternalTarget3d {
+            texture: composite_tex,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [160, 64],
+            viewport_rect_px: [0, 0, 64, 64],
+            load_op: TargetLoadOp3d::Clear(ClearColor::BLACK),
+        },
+    )
+    .unwrap();
+    r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene_blue,
+        ExternalTarget3d {
+            texture: composite_tex,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [160, 64],
+            viewport_rect_px: [64, 0, 64, 64],
+            load_op: TargetLoadOp3d::Load,
+        },
+    )
+    .unwrap();
+    r.encode_to_target(
+        &mut gpu,
+        &mut enc,
+        &scene_green,
+        ExternalTarget3d {
+            texture: composite_tex,
+            format: TextureFormat::Rgba8Unorm,
+            target_size_px: [160, 64],
+            viewport_rect_px: [128, 16, 32, 32],
+            load_op: TargetLoadOp3d::Load,
+        },
+    )
+    .unwrap();
+    gpu.try_submit(enc)
+        .expect("multi-viewport encode_to_target on one FrameEncoder must submit cleanly");
+
+    let px = gpu.readback_rgba8(composite_tex).unwrap();
+    let sample = |x: usize, y: usize| -> [u8; 4] {
+        let o = (y * 160 + x) * 4;
+        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+    };
+    let left_rgb = sample(32, 32);
+    let mid_rgb = sample(96, 32);
+    let pip_rgb = sample(144, 32);
+    assert!(
+        left_rgb[0] > 230 && left_rgb[1] < 15 && left_rgb[2] < 15,
+        "Viewport 1 (left [0..64]) UBO/offscreen state was clobbered by later viewports: got {left_rgb:?}"
+    );
+    assert!(
+        mid_rgb[2] > 230 && mid_rgb[0] < 15 && mid_rgb[1] < 15,
+        "Viewport 2 (middle [64..128]) expected pure blue, got {mid_rgb:?}"
+    );
+    assert!(
+        pip_rgb[1] > 230 && pip_rgb[0] < 15 && pip_rgb[2] < 15,
+        "Viewport 3 (PIP [128..160, 16..48]) expected pure green, got {pip_rgb:?}"
+    );
+
+    // Subsequent frame reclaims deferred-retired mid-encoder resize targets, and destroy leaves 0 leaks.
+    let pre_reclaim = gpu.resource_stats();
+    r.render_frame(&mut gpu, &scene_red, None).unwrap();
+    let post_reclaim = gpu.resource_stats();
+    assert!(
+        post_reclaim.textures < pre_reclaim.textures
+            && post_reclaim.bind_groups < pre_reclaim.bind_groups,
+        "deferred mid-encoder resize targets must be reclaimed on next frame: pre={pre_reclaim:?} post={post_reclaim:?}"
+    );
+
+    gpu.destroy_texture(composite_tex).unwrap();
+    r.destroy(&mut gpu).unwrap();
+    let final_stats = gpu.resource_stats();
+    assert_eq!(
+        (
+            final_stats.buffers,
+            final_stats.textures,
+            final_stats.bind_groups
+        ),
+        (0, 0, 0),
+        "Renderer3d::destroy must leave 0 leaked buffers/textures/bind_groups: {final_stats:?}"
+    );
+}

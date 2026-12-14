@@ -8,7 +8,7 @@
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc;
 
@@ -4338,10 +4338,12 @@ impl GpuDevice {
     /// Begins recording GPU commands for a frame or offscreen batch.
     #[must_use]
     pub fn create_encoder(&self, label: &str) -> FrameEncoder {
+        static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
         let encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         FrameEncoder {
+            encoder_id: NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed),
             encoder: Some(encoder),
             next_query_index: 0,
             recorded_passes: Vec::new(),
@@ -4988,9 +4990,22 @@ impl SurfaceContext {
     }
 }
 
+/// Lightweight handle reporting whether an associated [`FrameEncoder`] has finished (submitted or dropped).
+#[derive(Debug, Clone)]
+pub struct EncoderLifecycleToken(Arc<AtomicU8>);
+
+impl EncoderLifecycleToken {
+    /// Returns `true` once the associated [`FrameEncoder`] has been submitted or dropped.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.0.load(Ordering::Acquire) != ENCODER_STATE_OPEN
+    }
+}
+
 /// Command recorder created by [`GpuDevice::create_encoder`].
 #[derive(Debug)]
 pub struct FrameEncoder {
+    encoder_id: u64,
     encoder: Option<wgpu::CommandEncoder>,
     next_query_index: u32,
     recorded_passes: Vec<(String, Option<(u32, u32)>)>,
@@ -5009,6 +5024,18 @@ impl Drop for FrameEncoder {
 }
 
 impl FrameEncoder {
+    /// Monotonic `u64` identifier unique to this [`FrameEncoder`] instance.
+    #[must_use]
+    pub const fn encoder_id(&self) -> u64 {
+        self.encoder_id
+    }
+
+    /// Clones an [`EncoderLifecycleToken`] reporting when this encoder has been submitted or dropped.
+    #[must_use]
+    pub fn lifecycle_token(&self) -> EncoderLifecycleToken {
+        EncoderLifecycleToken(Arc::clone(&self.submission_state))
+    }
+
     pub(crate) fn raw_encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
         self.encoder
             .as_mut()
@@ -5280,10 +5307,11 @@ impl FrameEncoder {
         }
         validate_mrt_bytes_per_sample(
             &desc.label,
-            color_formats,
+            color_formats.iter().copied(),
             gpu.device.limits().max_color_attachment_bytes_per_sample,
         )?;
 
+        let mut depth_format = None;
         let depth_stencil_attachment = if let Some(depth) = &desc.depth_attachment {
             let entry = gpu
                 .textures
@@ -5362,6 +5390,7 @@ impl FrameEncoder {
             } else {
                 None
             };
+            depth_format = Some(entry.desc.format.to_wgpu());
             Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &entry.view,
                 depth_ops: Some(wgpu::Operations {
@@ -5374,7 +5403,7 @@ impl FrameEncoder {
             None
         };
 
-        let (target_width, target_height, _) = pass_extent.unwrap_or((1, 1, 1));
+        let (target_width, target_height, sample_count) = pass_extent.unwrap_or((1, 1, 1));
         let slot = self.alloc_timestamp_slot(gpu, &desc.label);
         let timestamp_writes = slot.and_then(|(begin, end)| {
             gpu.timestamps
@@ -5401,6 +5430,10 @@ impl FrameEncoder {
             pass,
             target_width,
             target_height,
+            sample_count,
+            color_formats,
+            depth_format,
+            has_bound_pipeline: false,
             validation_error: None,
         };
         record(&mut wrapper)?;
@@ -5923,17 +5956,76 @@ pub struct RenderPassEncoder<'a> {
     pass: wgpu::RenderPass<'a>,
     target_width: u32,
     target_height: u32,
+    sample_count: u32,
+    color_formats: Vec<wgpu::TextureFormat>,
+    depth_format: Option<wgpu::TextureFormat>,
+    has_bound_pipeline: bool,
     validation_error: Option<GpuError>,
 }
 
 impl RenderPassEncoder<'_> {
-    /// Binds a render pipeline handle.
+    /// Binds a render pipeline handle after verifying attachment format, depth, and sample-count compatibility.
     pub fn set_pipeline(&mut self, pipeline: RenderPipelineHandle) -> Result<(), GpuError> {
         let entry = self
             .gpu
             .render_pipelines
             .get(pipeline.index(), pipeline.generation())?;
+        let pipe_samples = entry.desc.sample_count.max(1);
+        if pipe_samples != self.sample_count {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPassEncoder::set_pipeline",
+                detail: format!(
+                    "pipeline `{}` sample_count ({pipe_samples}) mismatches render pass sample_count ({})",
+                    entry.desc.label, self.sample_count
+                ),
+            });
+        }
+        let expected_colors = if entry.desc.fragment_entry.is_some() {
+            entry.desc.color_targets.len()
+        } else {
+            0
+        };
+        if expected_colors != self.color_formats.len() {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPassEncoder::set_pipeline",
+                detail: format!(
+                    "pipeline `{}` declares {expected_colors} color target(s), but render pass has {} color attachment(s)",
+                    entry.desc.label,
+                    self.color_formats.len()
+                ),
+            });
+        }
+        if entry.desc.fragment_entry.is_some() {
+            for (slot, (&pass_fmt, ct)) in self
+                .color_formats
+                .iter()
+                .zip(entry.desc.color_targets.iter())
+                .enumerate()
+            {
+                let pipe_fmt = ct.format.to_wgpu();
+                if pipe_fmt != pass_fmt {
+                    return Err(GpuError::InvalidDescriptor {
+                        field: "RenderPassEncoder::set_pipeline",
+                        detail: format!(
+                            "pipeline `{}` color target [{slot}] format ({pipe_fmt:?}) mismatches render pass attachment ({pass_fmt:?})",
+                            entry.desc.label
+                        ),
+                    });
+                }
+            }
+        }
+        let pipe_depth = entry.desc.depth.as_ref().map(|d| d.format.to_wgpu());
+        if pipe_depth != self.depth_format {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPassEncoder::set_pipeline",
+                detail: format!(
+                    "pipeline `{}` depth attachment format ({pipe_depth:?}) mismatches render pass depth attachment ({:?})",
+                    entry.desc.label, self.depth_format
+                ),
+            });
+        }
         self.pass.set_pipeline(&entry.raw);
+        self.has_bound_pipeline = true;
         Ok(())
     }
 
@@ -6117,11 +6209,28 @@ impl RenderPassEncoder<'_> {
 
     /// Issues a non-indexed draw call.
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        if !self.has_bound_pipeline {
+            self.validation_error
+                .get_or_insert_with(|| GpuError::InvalidDescriptor {
+                    field: "RenderPassEncoder::draw",
+                    detail: "draw called without an active bound render pipeline".to_owned(),
+                });
+            return;
+        }
         self.pass.draw(vertices, instances);
     }
 
     /// Issues an indexed draw call.
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        if !self.has_bound_pipeline {
+            self.validation_error
+                .get_or_insert_with(|| GpuError::InvalidDescriptor {
+                    field: "RenderPassEncoder::draw_indexed",
+                    detail: "draw_indexed called without an active bound render pipeline"
+                        .to_owned(),
+                });
+            return;
+        }
         self.pass.draw_indexed(indices, base_vertex, instances);
     }
 
@@ -6132,6 +6241,12 @@ impl RenderPassEncoder<'_> {
         indirect_buffer: BufferHandle,
         indirect_offset: u64,
     ) -> Result<(), GpuError> {
+        if !self.has_bound_pipeline {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPassEncoder::draw_indirect",
+                detail: "draw_indirect called without an active bound render pipeline".to_owned(),
+            });
+        }
         let entry = validate_indirect_arg(self.gpu, indirect_buffer, indirect_offset, 16)?;
         self.pass.draw_indirect(&entry.raw, indirect_offset);
         Ok(())
@@ -6144,6 +6259,13 @@ impl RenderPassEncoder<'_> {
         indirect_buffer: BufferHandle,
         indirect_offset: u64,
     ) -> Result<(), GpuError> {
+        if !self.has_bound_pipeline {
+            return Err(GpuError::InvalidDescriptor {
+                field: "RenderPassEncoder::draw_indexed_indirect",
+                detail: "draw_indexed_indirect called without an active bound render pipeline"
+                    .to_owned(),
+            });
+        }
         let entry = validate_indirect_arg(self.gpu, indirect_buffer, indirect_offset, 20)?;
         self.pass.draw_indexed_indirect(&entry.raw, indirect_offset);
         Ok(())
