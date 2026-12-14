@@ -1098,8 +1098,7 @@ fn read_material(root: &Path, material: &str) -> Result<Vec<u8>, String> {
 /// A material file's definition as export judges it: parsed, then validated, or why not.
 /// Validation judges materials with this, so it agrees with export.
 pub fn material_definition(bytes: &[u8]) -> Result<engine_scene::material::MaterialDef, String> {
-    let def: engine_scene::material::MaterialDef =
-        serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let def = engine_scene::material::MaterialDef::from_file_json(bytes)?;
     def.validate()?;
     Ok(def)
 }

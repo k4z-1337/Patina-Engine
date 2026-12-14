@@ -111,6 +111,9 @@ impl StudioState {
     /// Reads the project again from the rewritten files. If it cannot be reopened, it stays
     /// open as it was, so the upgrade can still be restored from this window.
     fn reopen_after_upgrade(&mut self, root: &std::path::Path, done: &str) -> Result<(), String> {
+        // The upgrade rewrote files Studio may hold clean drafts of (materials); unsaved ones
+        // were refused before it ran.
+        self.material_drafts.close_saved(root);
         self.files.project_root = None;
         self.open_project_directory(root).map_err(|e| {
             self.files.project_root = Some(root.to_owned());
@@ -206,7 +209,10 @@ impl Panel {
             }
             ui.horizontal(|ui| {
                 let ready = i.plan.status == PlanStatus::Ready && i.interrupted.is_empty();
-                if ui.add_enabled(ready, egui::Button::new("Upgrade")).clicked() {
+                if ui
+                    .add_enabled(ready, egui::Button::new("Upgrade"))
+                    .clicked()
+                {
                     action = Some(Action::Apply(i.plan.plan_id.clone()));
                 }
                 if ui.button("Review report").clicked() {
@@ -223,7 +229,9 @@ impl Panel {
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
                     .show(ui, |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(i.plan.to_text()).monospace()));
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(i.plan.to_text()).monospace(),
+                        ));
                     });
             }
             if i.skipped_count > 0 {
@@ -252,7 +260,9 @@ impl Panel {
                         "Upgrade {}: {} by {}, {} file(s)",
                         r.id, r.status, r.actor, r.files
                     ));
-                    if r.status == "applied" && ui.button(format!("Restore upgrade {}", r.id)).clicked() {
+                    if r.status == "applied"
+                        && ui.button(format!("Restore upgrade {}", r.id)).clicked()
+                    {
                         action = Some(Action::Restore(r.id));
                     }
                 });
@@ -433,21 +443,33 @@ mod tests {
         assert!(w.shows("made with an older Patina"), "{:?}", w.nodes);
         w.click(&mut studio, "Review report");
         assert!(w.shows("Created patina.project.json"), "{:?}", w.nodes);
-        assert!(!root.join("patina.project.json").exists(), "reviewing writes nothing");
+        assert!(
+            !root.join("patina.project.json").exists(),
+            "reviewing writes nothing"
+        );
 
         w.click(&mut studio, "Upgrade");
         assert!(w.shows("Upgraded 1 file(s)"), "{:?}", w.nodes);
         assert!(root.join("patina.project.json").is_file());
         assert!(w.shows("This project is current"), "{:?}", w.nodes);
-        assert!(studio.project_upgrade_offer().is_none(), "the reopened project is current");
+        assert!(
+            studio.project_upgrade_offer().is_none(),
+            "the reopened project is current"
+        );
         assert_eq!(studio.files.project_root.as_deref(), Some(root));
         let history = studio.project_upgrade_history().unwrap();
-        assert_eq!((history[0].id, history[0].actor.as_str()), (1, STUDIO_ACTOR));
+        assert_eq!(
+            (history[0].id, history[0].actor.as_str()),
+            (1, STUDIO_ACTOR)
+        );
 
         w.click(&mut studio, "Restore upgrade 1");
         assert!(w.shows("Upgrade 1 restored"), "{:?}", w.nodes);
         assert!(!root.join("patina.project.json").exists());
-        assert!(studio.project_upgrade_offer().is_some(), "the old project is offered again");
+        assert!(
+            studio.project_upgrade_offer().is_some(),
+            "the old project is offered again"
+        );
     }
 
     /// The window left open while another project opens reads that project, not the last one.
@@ -482,8 +504,14 @@ mod tests {
         let plan = studio.project_upgrade_offer().unwrap().plan.plan_id.clone();
         let layer = studio.doc.tile_layers[0].name.clone();
         let cell = glam::IVec2::new(-40, -40);
-        let tile = if studio.doc.tile_layers[0].get_tile(cell) == 5 { 6 } else { 5 };
-        studio.paint_specific_tile_at(&layer, cell, tile, None).unwrap();
+        let tile = if studio.doc.tile_layers[0].get_tile(cell) == 5 {
+            6
+        } else {
+            5
+        };
+        studio
+            .paint_specific_tile_at(&layer, cell, tile, None)
+            .unwrap();
         assert!(studio.has_any_unsaved_changes());
         let refused = studio.apply_project_upgrade(&plan).unwrap_err();
         assert!(refused.contains("unsaved edits"), "{refused}");
@@ -505,5 +533,61 @@ mod tests {
         fresh.open_project_directory(current.path()).unwrap();
         assert!(fresh.project_upgrade_offer().is_none());
         assert!(!fresh.take_project_upgrade_prompt());
+    }
+
+    /// A material Studio opened, unedited, before an upgrade or a restore rewrote it reopens
+    /// from the rewritten file: editing and saving it then works, with no "changed on disk"
+    /// refusal from a draft still holding the old text.
+    #[test]
+    fn a_clean_material_draft_reopens_after_an_upgrade_or_its_restore() {
+        fn project_with_water() -> (tempfile::TempDir, StudioState) {
+            let project = preview_meadowbrook();
+            let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/upgrade/preview1/materials");
+            for f in ["water.material.json", "water.wgsl"] {
+                std::fs::copy(src.join(f), project.path().join(f)).unwrap();
+            }
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(project.path()).unwrap();
+            (project, studio)
+        }
+        fn open_water(studio: &mut StudioState) -> &mut engine_scene::drafts::MaterialDraft {
+            let root = studio.files.project_root.clone().unwrap();
+            studio
+                .material_drafts
+                .open(&root, "water.material.json")
+                .unwrap()
+        }
+        fn upgrade(studio: &mut StudioState) {
+            let plan = studio.project_upgrade_offer().unwrap().plan.plan_id.clone();
+            studio.apply_project_upgrade(&plan).unwrap();
+        }
+        fn edit_and_save(studio: &mut StudioState) -> Result<(), String> {
+            let draft = open_water(studio);
+            let text = draft.text().replacen("2.0", "3.0", 1);
+            draft.set_text(text);
+            draft.save()
+        }
+
+        // Opened before the upgrade (Preview 1 text), saved after it.
+        let (project, mut studio) = project_with_water();
+        open_water(&mut studio);
+        upgrade(&mut studio);
+        edit_and_save(&mut studio).unwrap();
+        let saved = std::fs::read_to_string(project.path().join("water.material.json")).unwrap();
+        assert!(
+            saved.contains("\"version\": 1") && saved.contains("3.0"),
+            "{saved}"
+        );
+
+        // Opened after the upgrade (version 1 text), saved after its restore.
+        let (project, mut studio) = project_with_water();
+        upgrade(&mut studio);
+        open_water(&mut studio);
+        let record = studio.project_upgrade_history().unwrap()[0].id;
+        studio.restore_project_upgrade(record).unwrap();
+        edit_and_save(&mut studio).unwrap();
+        let saved = std::fs::read_to_string(project.path().join("water.material.json")).unwrap();
+        assert!(saved.contains("3.0"), "{saved}");
     }
 }

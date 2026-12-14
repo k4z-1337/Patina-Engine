@@ -205,6 +205,29 @@ fn a_chain_runs_in_order_and_keeps_unknown_keys() {
     assert!(plan.to_text().contains("1 -> 2: Rename text to body."));
 }
 
+/// A file with a crash-recovery copy beside it needs a decision: upgraded, the copy would no
+/// longer be recovered over it. A current file with a copy, and a copy alone, change nothing.
+#[test]
+fn a_file_with_a_recovery_copy_needs_a_decision() {
+    let plan = plan_of(&[
+        ("a.note.json", r#"{"text":"hi"}"#),
+        ("a.note.json.autosave.json", r#"{"text":"unsaved"}"#),
+        ("b.note.json", r#"{"version":3,"body":"x"}"#),
+        ("b.note.json.autosave.json", "{}"),
+    ]);
+    assert_eq!(plan.status, PlanStatus::Blocked);
+    let a = plan.files.iter().find(|f| f.path == "a.note.json").unwrap();
+    assert_eq!(a.status, FileStatus::NeedsDecision);
+    assert!(
+        a.decisions[0].contains("`a.note.json.autosave.json`"),
+        "{:?}",
+        a.decisions
+    );
+    let b = plan.files.iter().find(|f| f.path == "b.note.json").unwrap();
+    assert_eq!(b.status, FileStatus::Current);
+    assert_eq!(engine_upgrade::RECOVERY_COPY_SUFFIX, ".autosave.json");
+}
+
 #[test]
 fn a_document_part_way_along_runs_only_the_rest() {
     let plan = plan_of(&[("b.note.json", r#"{"version":2,"body":"x"}"#)]);

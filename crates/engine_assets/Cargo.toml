@@ -11,8 +11,11 @@ workspace = true
 
 [features]
 glyph-atlas = []
+# The audio loop sidecar format in the shared project upgrade registry (authoring tools only).
+upgrade = ["dep:engine_upgrade"]
 
 [dependencies]
+engine_upgrade = { workspace = true, optional = true }
 engine_core.workspace = true
 png.workspace = true
 serde.workspace = true

@@ -61,7 +61,7 @@ fn load_definition(root: &Path, path: &str) -> Result<MaterialDef, String> {
         return Err("expected a project-relative .material.json".into());
     }
     let file = resolved(root, path, false)?;
-    serde_json::from_str(&read_text(&file)?).map_err(|e| format!("{path}: {e}"))
+    MaterialDef::from_file_json(read_text(&file)?.as_bytes()).map_err(|e| format!("{path}: {e}"))
 }
 fn read_hook(root: &Path, logical: &str) -> Result<String, String> {
     let path = resolved(root, logical, false)?;
@@ -163,7 +163,7 @@ impl ProjectMaterial {
         };
         let def = baseline
             .as_deref()
-            .map(serde_json::from_str)
+            .map(|text| MaterialDef::from_file_json(text.as_bytes()))
             .transpose()
             .map_err(|e| format!("{relative}: {e}"))?;
         Ok(Self {
@@ -281,8 +281,12 @@ impl ProjectMaterial {
             self.history.mark_saved();
             return Ok(());
         };
-        let mut text = serde_json::to_string_pretty(def).map_err(|e| e.to_string())?;
-        text.push('\n');
+        // An unedited file is left as it is: saving never rewrites a material the session did
+        // not change (an older file is upgraded only by the project upgrade).
+        if !self.dirty() && self.baseline.is_some() {
+            return Ok(());
+        }
+        let text = def.file_json()?;
         if self.baseline.as_ref() != Some(&text) {
             crate::document::write_replacement(&self.path, |f| f.write_all(text.as_bytes()))
                 .map_err(|e| e.to_string())?;
@@ -435,4 +439,74 @@ pub fn discover(root: &Path) -> Result<Vec<String>, String> {
     }
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MaterialEdit, ProjectMaterial};
+    use std::fs;
+
+    const PREVIEW: &str = "../../testdata/upgrade/preview1/materials";
+
+    fn preview_water() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIEW);
+        for f in ["water.material.json", "water.wgsl"] {
+            fs::copy(src.join(f), dir.path().join(f)).unwrap();
+        }
+        dir
+    }
+
+    /// A Preview 1 material (no version) opens; saving it unedited writes nothing, and saving
+    /// an edit writes the current version first.
+    #[test]
+    fn an_unversioned_material_is_rewritten_only_when_edited() {
+        let dir = preview_water();
+        let path = dir.path().join("water.material.json");
+        let before = fs::read_to_string(&path).unwrap();
+        let mut m = ProjectMaterial::open(dir.path(), "water.material.json").unwrap();
+        m.save(m.revision()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let mut def = m.definition().unwrap().clone();
+        def.uniforms[0].default = engine_material::Parameter::Float(3.0);
+        m.edit(
+            m.revision(),
+            MaterialEdit::Replace {
+                definition: def.clone(),
+            },
+            false,
+        )
+        .unwrap();
+        m.save(m.revision()).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.starts_with("{\n  \"version\": 1,\n  \"id\": \"water\""),
+            "{saved}"
+        );
+        let read = engine_material::MaterialDef::from_file_json(saved.as_bytes()).unwrap();
+        assert_eq!(read, def);
+        assert!(
+            !m.inspect()["definition"]
+                .as_object()
+                .unwrap()
+                .contains_key("version")
+        );
+    }
+
+    /// A material from a newer Patina is refused plainly and never rewritten.
+    #[test]
+    fn a_newer_material_is_refused() {
+        let dir = preview_water();
+        let path = dir.path().join("water.material.json");
+        let newer = fs::read_to_string(&path)
+            .unwrap()
+            .replacen('{', "{\n  \"version\": 2,", 1);
+        fs::write(&path, &newer).unwrap();
+        let err = ProjectMaterial::open(dir.path(), "water.material.json")
+            .err()
+            .unwrap();
+        assert!(err.contains("newer Patina (material version 2"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    }
 }

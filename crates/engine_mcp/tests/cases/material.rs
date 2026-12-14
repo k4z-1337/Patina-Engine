@@ -56,10 +56,14 @@ fn shader_validated_asset_creation_matches_studio_command_and_survives_undo_redo
         "revision_conflict"
     );
     client.call("material_persist", ver(1), true);
+    // The file records its version; the definition MCP and Studio edit carries none.
+    let mut saved: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join(path)).unwrap()).unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(tmp.path().join(path)).unwrap()).unwrap(),
-        commit["definition"]
+        saved.as_object_mut().unwrap().remove("version"),
+        Some(json!(1))
     );
+    assert_eq!(saved, commit["definition"]);
     assert!(ui_doc.save(1).unwrap_err().contains("changed on disk"));
     client.call("material_undo", ver(1), true);
     client.call("material_persist", ver(2), true);
@@ -320,4 +324,41 @@ fn unsaved_material_drafts_read_as_studio_reads_them_and_clear_on_persist() {
         reader.call("unsaved_drafts", json!({"extra":1}), false)["code"],
         "invalid_arguments"
     );
+}
+
+/// A material from a newer Patina is refused over MCP in plain words and left untouched, as
+/// Studio's editor refuses it; the definition an edit gives carries no version, so a `version`
+/// key in one is refused as unknown rather than dropped.
+#[test]
+fn a_newer_material_is_refused_and_an_edit_carries_no_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let path = tmp.path().join("Materials/water.material.json");
+    let newer = WATER.replacen('{', "{\n  \"version\": 2,", 1);
+    fs::write(&path, &newer).unwrap();
+    let mut client = Client::new(tmp.path(), true);
+    let refused = client.call(
+        "material_read",
+        json!({"path":"Materials/water.material.json"}),
+        false,
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("saved by a newer Patina (material version 2"),
+        "{refused}"
+    );
+    let studio = ProjectMaterial::open(tmp.path(), "Materials/water.material.json")
+        .err()
+        .unwrap();
+    assert!(studio.contains("newer Patina"), "{studio}");
+
+    let mut definition: Value = serde_json::from_str(WATER).unwrap();
+    definition["version"] = json!(1);
+    let edit = json!({"path":"Materials/new.material.json","expected_revision":"0",
+        "dry_run":false,"edit":{"op":"material.replace","definition":definition}});
+    let refused = client.call("material_edit", edit, false);
+    assert!(refused.to_string().contains("version"), "{refused}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    assert!(!tmp.path().join("Materials/new.material.json").exists());
 }

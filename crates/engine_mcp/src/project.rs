@@ -110,7 +110,10 @@ impl Host {
         }
     }
     pub fn is_cold(&self) -> bool {
-        matches!(self.state, Workspace::Cold { .. } | Workspace::Upgrade { .. })
+        matches!(
+            self.state,
+            Workspace::Cold { .. } | Workspace::Upgrade { .. }
+        )
     }
     pub fn tools(&self) -> &[Tool] {
         &self.tools
@@ -233,8 +236,7 @@ impl Host {
             Workspace::Scene(s) => s.actor().to_owned(),
             _ => format!("stdio:{}", self.actor),
         };
-        let (mut value, effect) =
-            crate::upgrade::call(&root, args, writable, &actor, unsaved)?;
+        let (mut value, effect) = crate::upgrade::call(&root, args, writable, &actor, unsaved)?;
         if effect != crate::upgrade::Effect::FilesChanged {
             return Ok(value);
         }
@@ -244,7 +246,11 @@ impl Host {
                 "reopen_failed",
                 format!(
                     "The project files changed, but the project could not be reopened: {e}{}",
-                    if writable { "" } else { " This session can no longer write." }
+                    if writable {
+                        ""
+                    } else {
+                        " This session can no longer write."
+                    }
                 ),
                 "project",
                 "This session still shows the project as it was before. Read `result` for what changed, then restart the MCP server on the project.",

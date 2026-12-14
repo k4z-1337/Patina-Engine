@@ -50,7 +50,12 @@ pub(crate) enum Effect {
 }
 
 fn upgrade_failure(e: UpgradeError) -> Value {
-    failure(e.code, e.message, e.path.as_deref().unwrap_or("project"), &e.hint)
+    failure(
+        e.code,
+        e.message,
+        e.path.as_deref().unwrap_or("project"),
+        &e.hint,
+    )
 }
 
 fn registry() -> Result<engine_upgrade::Registry, Value> {
@@ -66,14 +71,22 @@ fn registry() -> Result<engine_upgrade::Registry, Value> {
 
 /// Upgrade records as MCP lists them: the ID as the decimal string `restore` and `report` take.
 fn records(list: &[fs::RecordSummary]) -> Value {
-    json!(list.iter().map(|r| json!({"record": r.id.to_string(), "status": r.status,
+    json!(
+        list.iter()
+            .map(|r| json!({"record": r.id.to_string(), "status": r.status,
         "actor": r.actor, "created_unix_s": r.created_unix_s, "files": r.files,
-        "plan_id": r.plan_id})).collect::<Vec<_>>())
+        "plan_id": r.plan_id}))
+            .collect::<Vec<_>>()
+    )
 }
 
 fn record_id(record: Option<&str>) -> Result<u64, Value> {
     record
-        .and_then(|r| r.parse::<u64>().ok().filter(|n| n.to_string() == r && *n > 0))
+        .and_then(|r| {
+            r.parse::<u64>()
+                .ok()
+                .filter(|n| n.to_string() == r && *n > 0)
+        })
         .ok_or_else(|| {
             failure(
                 "invalid_record",

@@ -1,0 +1,9 @@
+{
+  "id": "damage",
+  "shader": "damage.wgsl",
+  "stage": "post_fog",
+  "uniforms": [
+    {"name": "strength", "default": 0.25},
+    {"name": "tint", "default": [1.0, 0.25, 0.05, 1.0]}
+  ]
+}

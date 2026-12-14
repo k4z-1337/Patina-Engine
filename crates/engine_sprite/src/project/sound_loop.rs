@@ -5,13 +5,22 @@
 //! limits, confined to the project, and refused, in export's words, wherever export refuses
 //! them.
 use super::export;
-use engine_assets::{AudioFormat, AudioLoopMeta};
+use engine_assets::{AUDIO_LOOP_META_VERSION, AudioFormat, AudioLoopMeta};
 use engine_audio::{Sound, decode_audio};
 use std::path::Path;
 
 /// What the loop tab says of metadata that is not UTF-8, as it said before its read was bounded.
 const NOT_UTF8: &str = "stream did not contain valid UTF-8";
 
+/// Refuses a sidecar from a newer Patina, which this build must not rewrite.
+fn refuse_newer(version: u64) -> Result<(), String> {
+    if version > u64::from(AUDIO_LOOP_META_VERSION) {
+        return Err(format!(
+            "This audio metadata was saved by a newer Patina (version {version}; this build edits up to {AUDIO_LOOP_META_VERSION}). Open the project with that Patina or a newer one."
+        ));
+    }
+    Ok(())
+}
 /// A track decoded for loop editing, with the sidecar text it was read with.
 pub struct Track {
     pub sound: Sound,
@@ -45,6 +54,9 @@ pub fn read(root: &Path, sound: &str) -> Result<Track, String> {
         .map(serde_json::from_str)
         .transpose()
         .map_err(|e| e.to_string())?;
+    if let Some(m) = &meta {
+        refuse_newer(m.version)?;
+    }
     let format = if Path::new(sound)
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
@@ -92,9 +104,16 @@ pub fn save(
     }
     let mut meta: serde_json::Value =
         serde_json::from_str(original.unwrap_or("{}")).map_err(|e| e.to_string())?;
+    if let Some(v) = meta.get("version") {
+        refuse_newer(
+            v.as_u64()
+                .ok_or("Audio metadata: `version` is not a whole number.")?,
+        )?;
+    }
     let obj = meta
         .as_object_mut()
         .ok_or("Expected an audio metadata object")?;
+    obj.insert("version".into(), AUDIO_LOOP_META_VERSION.into());
     obj.remove("loop_start_secs");
     obj.remove("loop_end_secs");
     obj.insert("loop_start_samples".into(), range[0].into());

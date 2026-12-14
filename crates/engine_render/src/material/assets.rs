@@ -123,8 +123,8 @@ impl MaterialLibrary {
             .and_modify(|f| f.preloaded |= preloaded)
             .or_insert_with(|| {
                 let definition = server.load_with_decoder(path, None, |bytes, _, path| {
-                    let def: MaterialDef =
-                        serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
+                    let def =
+                        MaterialDef::from_file_json(&bytes).map_err(|e| format!("{path}: {e}"))?;
                     def.validate().map_err(|e| format!("{path}: {e}"))?;
                     Ok(Definition(def))
                 });

@@ -1,0 +1,9 @@
+{
+  "id": "heat",
+  "shader": "heat.wgsl",
+  "stage": "post_fog",
+  "uniforms": [
+    {"name": "phase", "default": 0.0},
+    {"name": "band", "default": [0.3, 0.7]}
+  ]
+}

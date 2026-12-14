@@ -176,6 +176,19 @@ impl MaterialDrafts {
         }
         Ok(())
     }
+    /// Close every draft of the project at `root` that holds no unsaved edits, so each reopens
+    /// from its file. Hosts call this after rewriting the project's files themselves (a project
+    /// upgrade or its restore); a draft opened earlier would otherwise keep the old text.
+    pub fn close_saved(&mut self, root: &Path) {
+        let canonical = root.canonicalize().ok();
+        self.documents.retain(|(r, _), d| {
+            let same = r == root
+                || canonical
+                    .as_ref()
+                    .is_some_and(|c| r.canonicalize().ok().as_ref() == Some(c));
+            !same || d.unsaved()
+        });
+    }
     /// Drop unsaved edits; the files on disk are unchanged and reopen as saved.
     pub fn discard_unsaved(&mut self) {
         self.documents.retain(|_, d| !d.unsaved());

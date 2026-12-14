@@ -6,9 +6,9 @@ mod composite;
 mod decode;
 #[cfg(feature = "import")]
 pub mod import;
+mod metadata;
 #[cfg(feature = "import")]
 pub mod upgrade;
-mod metadata;
 pub use decode::decode;
 pub use metadata::{Property, UserData};
 

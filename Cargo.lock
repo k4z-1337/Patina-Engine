@@ -1210,6 +1210,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "engine_core",
+ "engine_upgrade",
  "js-sys",
  "log",
  "png",
@@ -1463,6 +1464,7 @@ dependencies = [
 name = "engine_material"
 version = "0.1.0"
 dependencies = [
+ "engine_upgrade",
  "naga",
  "serde",
  "serde_json",
@@ -1685,6 +1687,7 @@ dependencies = [
  "engine_audio",
  "engine_core",
  "engine_ecs",
+ "engine_material",
  "engine_render",
  "engine_scene",
  "engine_script",

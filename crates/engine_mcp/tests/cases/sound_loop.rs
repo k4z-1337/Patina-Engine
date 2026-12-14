@@ -16,7 +16,7 @@ const VOLUME: &str = r#"{"volume_db":-2}"#;
 const TRACK_LIMIT: u64 = 64 << 20;
 
 /// A 16-bit PCM WAV of `frames` silent stereo frames at 8 kHz.
-fn wav(frames: u32) -> Vec<u8> {
+pub(super) fn wav(frames: u32) -> Vec<u8> {
     let data = frames * 4;
     let mut out = Vec::new();
     out.extend(b"RIFF");
@@ -106,7 +106,7 @@ fn loop_points_set_over_mcp_are_the_ones_studio_opens_and_undo_restores_them() {
     let saved: Value = serde_json::from_slice(&side(&root).unwrap()).unwrap();
     assert_eq!(
         saved,
-        json!({"volume_db": -2, "loop_start_samples": 2, "loop_end_samples": 6})
+        json!({"version": 1, "volume_db": -2, "loop_start_samples": 2, "loop_end_samples": 6})
     );
     assert_eq!(studio(&root), ([2, 6], 8), "Studio opens what MCP set");
     let now = read(&mut c, true);
@@ -179,7 +179,7 @@ fn loop_points_studio_saved_are_read_over_mcp() {
     let saved: Value = serde_json::from_slice(&side(&root).unwrap()).unwrap();
     assert_eq!(
         saved,
-        json!({"loop_start_samples": 3, "loop_end_samples": 5})
+        json!({"version": 1, "loop_start_samples": 3, "loop_end_samples": 5})
     );
 }
 
@@ -390,4 +390,23 @@ fn a_read_only_session_reads_and_previews_but_cannot_write() {
             .contains("Edit loop points · sounds/bell.wav"),
         "{audit}"
     );
+}
+
+/// A sidecar from a newer Patina, including a version past `u32`, is refused over MCP and in
+/// Studio's loop tab in the same plain words, and a set leaves it untouched.
+#[test]
+fn a_newer_sidecar_is_refused_alike_and_left_untouched() {
+    for version in ["2", "4294967296"] {
+        let text =
+            format!(r#"{{"version": {version}, "loop_start_samples": 0, "loop_end_samples": 4}}"#);
+        let (_p, root) = project(Some(&text));
+        let mut c = open(&root, true);
+        let refused = read(&mut c, false);
+        let words = format!("saved by a newer Patina (version {version}");
+        assert!(refused.to_string().contains(&words), "{refused}");
+        let studio = sound_loop::read(&root, TRACK).err().unwrap();
+        assert!(studio.contains(&words), "{studio}");
+        set(&mut c, [1, 3], "none", false, false);
+        assert_eq!(side(&root).as_deref(), Some(text.as_bytes()));
+    }
 }

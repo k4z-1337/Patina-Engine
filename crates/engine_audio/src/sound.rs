@@ -288,6 +288,7 @@ mod tests {
             loop_start_samples: Some(1_000),
             loop_end_samples: Some(40_000),
             volume_db: Some(-6.0),
+            ..AudioLoopMeta::default()
         };
         let sound = decode_audio(&bytes, AudioFormat::Wav, Some(&meta)).unwrap();
         assert_eq!(sound.loop_frames, Some((1_000, 40_000)));

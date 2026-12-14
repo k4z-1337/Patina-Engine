@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 animator = ["engine_core/animator"]
-import-authoring = ["dep:engine_tilemap","dep:tempfile","aseprite-native","scene","engine_scene/sprite-source","engine_scene/starter-art","engine_tilemap/scene","engine_scene/materials","dep:engine_script","dep:engine_sprite_import"]
+import-authoring = ["dep:engine_tilemap","dep:tempfile","aseprite-native","scene","engine_scene/sprite-source","engine_scene/starter-art","engine_tilemap/scene","engine_scene/materials","dep:engine_script","dep:engine_sprite_import","dep:engine_material","engine_material/upgrade","engine_assets/upgrade"]
 sprite-import = ["dep:engine_sprite_import", "engine_scene?/sprite-source"]
 aseprite-native = ["dep:engine_aseprite","engine_scene?/sprite-source"]
 scene = ["dep:engine_scene"]
@@ -36,6 +36,7 @@ glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 engine_upgrade.workspace = true
+engine_material = { workspace = true, optional = true }
 
 [dev-dependencies]
 png.workspace = true

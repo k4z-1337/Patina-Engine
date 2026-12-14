@@ -1,13 +1,15 @@
 //! The project upgrade registry Studio and the MCP server share: `engine_scene`'s formats
-//! (manifest, maps, prefabs) and the sprite formats their owning crates register (recipes,
-//! native import settings, lighting sidecars).
+//! (manifest, maps, prefabs) and the asset formats their owning crates register (sprite
+//! recipes, native import settings, lighting sidecars, materials, audio loop sidecars).
 use engine_upgrade::{Registry, RegistryError};
 
-/// Registers the sprite formats.
+/// Registers the asset formats.
 pub fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register(Box::new(engine_sprite_import::upgrade::RecipeFormat))?;
     registry.register(Box::new(engine_aseprite::upgrade::ImportSettingsFormat))?;
-    registry.register(Box::new(crate::proxy_sidecar::LightingSidecarFormat))
+    registry.register(Box::new(crate::proxy_sidecar::LightingSidecarFormat))?;
+    registry.register(Box::new(engine_material::upgrade::MaterialFormat))?;
+    registry.register(Box::new(engine_assets::upgrade::AudioLoopMetaFormat))
 }
 
 /// Every project format Studio and the MCP server know.

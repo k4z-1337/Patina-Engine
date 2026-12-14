@@ -6,6 +6,8 @@
 #[cfg(any(target_family = "wasm", test))]
 mod browser_png;
 
+#[cfg(feature = "upgrade")]
+pub mod upgrade;
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -427,9 +429,23 @@ pub enum AudioFormat {
     Wav,
 }
 
-/// Optional sidecar `<track>.meta.json` loop-point metadata next to an audio file.
+/// The `<track>.meta.json` sidecar version this build writes, and the newest Studio and MCP
+/// edit. A sidecar with no `version` is version 0, the same keys from before versions were
+/// recorded; the shared project upgrade records the version ([`upgrade`]).
+pub const AUDIO_LOOP_META_VERSION: u32 = 1;
+
+fn unversioned(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Optional sidecar `<track>.meta.json` loop-point metadata next to an audio file. Keys this
+/// build does not know are ignored when playing and kept when Studio or MCP save the loop.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioLoopMeta {
+    /// The sidecar's version ([`AUDIO_LOOP_META_VERSION`]); 0 when it records none. `u64`, so
+    /// any whole-number version from a newer file reads and is refused in plain words.
+    #[serde(default, skip_serializing_if = "unversioned")]
+    pub version: u64,
     /// Optional loop start point in seconds.
     pub loop_start_secs: Option<f64>,
     /// Optional loop end point in seconds.

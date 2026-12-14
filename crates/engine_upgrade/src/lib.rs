@@ -114,6 +114,11 @@ pub trait Format: Send + Sync {
     }
 }
 
+/// What a host appends to a file's path for its crash-recovery copy (`engine_scene`'s
+/// `autosave_path_for` uses this). A file the upgrade would rewrite while such a copy is beside
+/// it needs a decision first: once rewritten, the copy would no longer be recovered over it.
+pub const RECOVERY_COPY_SUFFIX: &str = ".autosave.json";
+
 /// Pretty JSON with a trailing newline.
 pub fn pretty_json(doc: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(doc)
@@ -507,6 +512,12 @@ fn upgrade_one(
             return (report, None);
         }
     };
+    let copy = format!("{path}{RECOVERY_COPY_SUFFIX}");
+    if files.contains(&copy) {
+        report.decisions.push(format!(
+            "`{copy}`, a crash-recovery copy of this file's unsaved changes, is beside it. Open the project in Studio and recover or discard those changes (or remove the copy), then inspect again: once this file is upgraded, the copy would no longer be recovered over it."
+        ));
+    }
     report.status = if report.decisions.is_empty() {
         FileStatus::Upgrade
     } else {

@@ -10,7 +10,7 @@ Patina is built for people and AI agents to work on the same project. You work i
 
 Preview 1 (10 December 2026) is the only release so far. It includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download Preview 1](https://github.com/mclol0/Patina-Engine/releases/tag/v0.1.0-preview.1)
 
-Much of what follows landed on `main` after Preview 1, so the download does not include it. That covers game export, scripts in exported games, destruction, the sprite animator, native Aseprite and layered PSD import, 2D rigging, spline terrain, QUIC and WebTransport networking, new empty projects, crash recovery for unsaved drafts and upgrading Preview 1 projects. Preview 1's MCP server covers tile and property edits, materials, bot playtests and scene undo and save; the other agent tools below are also on `main` only. Run from source to use them.
+Much of what follows landed on `main` after Preview 1, so the download does not include it. That covers game export, scripts in exported games, destruction, the sprite animator, native Aseprite and layered PSD import, 2D rigging, spline terrain, QUIC and WebTransport networking, new empty projects, crash recovery for unsaved drafts and upgrading Preview 1 projects. A material saved or upgraded on `main` records a version, so Preview 1 no longer opens it. Preview 1's MCP server covers tile and property edits, materials, bot playtests and scene undo and save; the other agent tools below are also on `main` only. Run from source to use them.
 
 ## What you can make
 

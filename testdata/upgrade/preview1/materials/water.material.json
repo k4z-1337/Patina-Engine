@@ -1,0 +1,10 @@
+{
+  "id": "water",
+  "shader": "water.wgsl",
+  "stage": "post_fog",
+  "uniforms": [
+    {"name": "shift", "default": 2.0},
+    {"name": "phase", "default": 0.0}
+  ],
+  "vertex_hook": true
+}

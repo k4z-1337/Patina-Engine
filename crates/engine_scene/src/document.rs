@@ -784,7 +784,7 @@ pub struct InstantiatedScene {
 #[cfg(not(target_family = "wasm"))]
 pub fn autosave_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
-    os.push(".autosave.json");
+    os.push(engine_upgrade::RECOVERY_COPY_SUFFIX);
     PathBuf::from(os)
 }
 

@@ -2,6 +2,8 @@
 //! Authoring contract for game-supplied WGSL. Each active post stage samples the previous
 //! image and can supply eight scalar lanes and up to two additional image textures.
 mod hook;
+#[cfg(feature = "upgrade")]
+pub mod upgrade;
 pub use hook::HookSource;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +59,15 @@ pub struct TextureDef {
     pub path: String,
 }
 
+/// The `.material.json` file version this build writes, and the newest it reads. A file with
+/// no `version` is version 0, the same layout from before versions were recorded; the shared
+/// project upgrade records the version ([`upgrade`]).
+pub const MATERIAL_VERSION: u32 = 1;
+
+/// A material definition, as Studio's editor and MCP's `material_edit` give it: it carries no
+/// version and refuses unknown keys. A `.material.json` file is read with
+/// [`MaterialDef::from_file_json`] (which takes the file's `version`) and written with
+/// [`MaterialDef::file_json`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialDef {
@@ -71,6 +82,59 @@ pub struct MaterialDef {
     pub uniforms: Vec<UniformDef>,
     #[serde(default)]
     pub textures: Vec<TextureDef>,
+}
+
+/// A `.material.json` file as read: the definition and its version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialFile {
+    /// `u64`, so any whole-number version from a newer file is refused in plain words.
+    #[serde(default)]
+    version: u64,
+    id: String,
+    shader: String,
+    stage: Stage,
+    #[serde(default)]
+    blend: Blend,
+    #[serde(default)]
+    vertex_hook: bool,
+    #[serde(default)]
+    uniforms: Vec<UniformDef>,
+    #[serde(default)]
+    textures: Vec<TextureDef>,
+}
+
+/// Why a material file from a newer Patina is refused.
+pub fn newer_material(version: u64) -> String {
+    format!(
+        "This material was saved by a newer Patina (material version {version}; this build reads up to {MATERIAL_VERSION}). Open the project with that Patina or a newer one."
+    )
+}
+
+impl TryFrom<MaterialFile> for MaterialDef {
+    type Error = String;
+    fn try_from(f: MaterialFile) -> Result<Self, String> {
+        if f.version > u64::from(MATERIAL_VERSION) {
+            return Err(newer_material(f.version));
+        }
+        Ok(Self {
+            id: f.id,
+            shader: f.shader,
+            stage: f.stage,
+            blend: f.blend,
+            vertex_hook: f.vertex_hook,
+            uniforms: f.uniforms,
+            textures: f.textures,
+        })
+    }
+}
+
+/// The definition as a `.material.json` file writes it, ahead of its own fields.
+#[derive(Serialize)]
+struct MaterialFileOut<'a> {
+    version: u32,
+    #[serde(flatten)]
+    def: &'a MaterialDef,
 }
 
 fn identifier(s: &str) -> bool {
@@ -88,6 +152,23 @@ pub fn logical_path(path: &str) -> bool {
 }
 
 impl MaterialDef {
+    /// The definition as pretty `.material.json` text, recording [`MATERIAL_VERSION`] first,
+    /// with a trailing newline.
+    /// Reads a `.material.json` file: its version (missing is 0, the same layout) and its
+    /// definition. A newer version, an unknown key or a malformed field is refused.
+    pub fn from_file_json(bytes: &[u8]) -> Result<Self, String> {
+        let file: MaterialFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        Self::try_from(file)
+    }
+    pub fn file_json(&self) -> Result<String, String> {
+        let out = MaterialFileOut {
+            version: MATERIAL_VERSION,
+            def: self,
+        };
+        let mut text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+        text.push('\n');
+        Ok(text)
+    }
     pub fn validate(&self) -> Result<(), String> {
         if !identifier(&self.id) {
             return Err("expected an ASCII material ID starting with a letter".into());

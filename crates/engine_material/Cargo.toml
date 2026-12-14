@@ -11,12 +11,13 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+engine_upgrade = { workspace = true, optional = true }
 
 [features]
 compiler = ["dep:naga"]
+# The material file format in the shared project upgrade registry (authoring tools only).
+upgrade = ["dep:engine_upgrade"]
 
 [dependencies.naga]
 version = "30"

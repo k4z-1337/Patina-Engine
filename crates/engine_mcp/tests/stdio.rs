@@ -426,6 +426,8 @@ mod validate_apply;
 
 #[path = "cases/linked_map_recovery.rs"]
 mod linked_map_recovery;
+#[path = "cases/project_upgrade.rs"]
+mod project_upgrade;
 #[path = "cases/save_unknown_keys.rs"]
 mod save_unknown_keys;
 #[path = "cases/scene_recover.rs"]
@@ -434,5 +436,3 @@ mod scene_recover;
 mod scene_save_recovery;
 #[path = "cases/tile_chunks.rs"]
 mod tile_chunks;
-#[path = "cases/project_upgrade.rs"]
-mod project_upgrade;
