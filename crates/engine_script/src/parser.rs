@@ -620,7 +620,8 @@ impl Parser {
                 "Only `@id(\"stable_id\")` is supported in v1.",
             );
         }
-        if matches!(self.peek().kind, TokKind::LParen) {
+        let opened = matches!(self.peek().kind, TokKind::LParen);
+        if opened {
             self.bump();
         }
         let stable = match &self.peek().kind {
@@ -643,6 +644,11 @@ impl Parser {
         };
         if matches!(self.peek().kind, TokKind::RParen) {
             self.bump();
+        } else if opened && stable.is_some() {
+            // Its `(` and string were written, its `)` not: told where the `)` was expected, as an
+            // argument list's is. (A missing string is told on its own, as before.)
+            let sp = self.peek().span;
+            self.error(sp, "Expected `)`", "Close annotation with `)`.");
         }
         self.expect_line_end();
         stable
@@ -923,6 +929,9 @@ impl Parser {
         }
         if matches!(self.peek().kind, TokKind::RParen) {
             self.bump();
+        } else {
+            let sp = self.peek().span;
+            self.error(sp, "Expected `)`", "Close parameter list with `)`.");
         }
         Some((out, types))
     }
@@ -1435,6 +1444,7 @@ impl Parser {
             {
                 let start = self.bump().span;
                 self.bump(); // (
+                let mut has_path = true;
                 let path = match &self.peek().kind {
                     TokKind::Str(_) => {
                         if let TokKind::Str(p) = self.bump().kind {
@@ -1450,12 +1460,19 @@ impl Parser {
                             "Expected asset path string",
                             "Write `asset(\"items/berry.item\")`.",
                         );
+                        has_path = false;
                         String::new()
                     }
                 };
                 let end = if matches!(self.peek().kind, TokKind::RParen) {
                     self.bump().span
                 } else {
+                    // Its path was written, its `)` not: told where the `)` was expected, as an
+                    // argument list's is. (A missing path is told on its own, as before.)
+                    if has_path {
+                        let sp = self.peek().span;
+                        self.error(sp, "Expected `)`", "Close asset constant with `)`.");
+                    }
                     start
                 };
                 Some(Expr {

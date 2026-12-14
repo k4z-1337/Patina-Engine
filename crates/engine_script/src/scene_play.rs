@@ -510,6 +510,8 @@ mod tests {
     const GUIDE: &str =
         include_str!("../../../tools/distribution/templates/Meadowbrook/behaviors/guide.pscript");
 
+    /// Its handler's `(` is left open (its first error, item 177), so the handler takes the
+    /// object's `end` and the object is left open too.
     const BROKEN: &str = "object Broken\n  on oops(\nend\n";
 
     /// Export's refusal reads as before, and validation sees the same error in parts.
@@ -520,17 +522,14 @@ mod tests {
             ("behaviors/b.pscript".to_owned(), BROKEN.to_owned()),
         ]);
         let said = compile_scripts(&sources).unwrap_err();
-        assert_eq!(
-            said,
-            "behaviors/b.pscript line 4: PS0001 Unclosed `object Broken`"
-        );
+        assert_eq!(said, "behaviors/b.pscript line 2: PS0001 Expected `)`");
         let error = check_scripts(&sources).unwrap_err();
         assert_eq!(error.to_string(), said);
         assert_eq!(error.path.as_deref(), Some("behaviors/b.pscript"));
         let d = problem_diagnostic(&error);
         assert_eq!(
             (d.code.as_deref(), d.line, d.column),
-            (Some("PS0001"), Some(4), Some(1))
+            (Some("PS0001"), Some(2), Some(11))
         );
         assert!(
             check_scripts(&BTreeMap::from([(

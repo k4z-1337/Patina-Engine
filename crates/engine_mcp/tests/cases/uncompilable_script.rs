@@ -110,8 +110,10 @@ fn uncompilable(problems: &[Value]) -> Vec<(String, String, Value)> {
         .collect()
 }
 
+/// `BROKEN`'s first error: its handler's `(` left open, told where the `)` was expected (item
+/// 177; before, the `)` was skipped silently, and its first error was the object left open).
 fn ps0001() -> Value {
-    json!({"code": "PS0001", "title": "Unclosed `object Broken`", "line": 4, "column": 1})
+    json!({"code": "PS0001", "title": "Expected `)`", "line": 2, "column": 11})
 }
 
 pub(super) fn export_error(c: &mut Client) -> Option<String> {
@@ -155,10 +157,10 @@ fn an_uncompilable_script_is_reported_alike_on_every_entity_using_it() {
     let mut s = studio(&root);
     assert_eq!(studio_problems(&s), mcp, "the same problems, word for word");
     let play = s.start_play().unwrap_err().to_string();
-    assert!(play.contains("line 4") && play.contains("PS0001"), "{play}");
+    assert!(play.contains("line 2") && play.contains("PS0001"), "{play}");
     let export = export_error(&mut c).unwrap();
     assert!(
-        export.contains(GUIDE) && export.contains("line 4: PS0001"),
+        export.contains(GUIDE) && export.contains("line 2: PS0001"),
         "{export}"
     );
 }
@@ -463,7 +465,7 @@ fn play_refuses_a_backslash_asset_in_validations_words() {
         let play = s.start_play().map(|_| ()).map_err(|e| e.to_string());
         match case {
             "valid" => assert_eq!(play, Ok(())),
-            "uncompilable" => assert!(play.unwrap_err().contains("line 4 has an error (PS0001)")),
+            "uncompilable" => assert!(play.unwrap_err().contains("line 2 has an error (PS0001)")),
             "no file" => assert!(
                 play.unwrap_err()
                     .ends_with(&format!("`{GUIDE}` (attached to #2) is missing."))
@@ -653,7 +655,7 @@ fn play_keeps_its_words_for_missing_uncompilable_valid_and_held_scripts() {
     assert_eq!(
         s.last_error_banner.as_deref(),
         Some(
-            "Play didn't start because guide.pscript line 4 has an error (PS0001). Your draft is safe."
+            "Play didn't start because guide.pscript line 2 has an error (PS0001). Your draft is safe."
         )
     );
 
@@ -6471,6 +6473,110 @@ fn an_uncompilable_script_refuses_nothing() {
             ("12".to_owned(), "behaviors/mentor.pscript".to_owned()),
         ]
     );
+}
+
+/// Guide with an `@id("…")` annotation, its handler's names or an asset constant left without
+/// its `)` is refused alike by Studio's validation, MCP's `scene_validate` and Studio's script
+/// editor, with PS0001 "Expected `)`" where the `)` was expected; each used to compile as if
+/// closed (item 177). The closed forms report as the guide does, with no diagnostic in the
+/// editor, and the guide keeps its bytes.
+#[test]
+fn an_annotation_handler_or_asset_left_open_is_refused_alike_in_studio_and_mcp() {
+    use super::meadowbrook::meadowbrook_copy;
+    let fresh = meadowbrook_copy();
+    let root = fresh.path().canonicalize().unwrap();
+    let own = std::fs::read_to_string(root.join(GUIDE)).unwrap();
+    let mut s = studio(&root);
+    s.refresh_validation();
+    let as_own = studio_problems(&s);
+    assert!(uncompilable(&as_own).is_empty(), "{as_own:?}");
+    let (state, handler) = ("  state greeted: Bool = false\n", "  on interact(player)\n");
+    assert!(own.contains(state) && own.contains(handler));
+    let annotated = |id: &str| own.replacen(state, &format!("  {id}\n{state}"), 1);
+    let with_asset = |asset: &str| {
+        own.replacen(
+            state,
+            &format!("{state}  param bridge: Asset<Item> = {asset}\n"),
+            1,
+        )
+    };
+    let handler_open = own.replacen(handler, "  on interact(player\n", 1);
+
+    for (text, refused) in [
+        (annotated("@id(\"greeted\""), Some((3, 16, "\n"))),
+        (handler_open.clone(), Some((5, 21, "\n"))),
+        (handler_open.replace('\n', "\r\n"), Some((5, 21, "\n"))),
+        (
+            with_asset("asset(\"items/bridge.item\" # c"),
+            Some((4, 60, "\n")),
+        ),
+        (annotated("@id(\"greeted\")"), None),
+        (
+            own.replacen(handler, "  on interact( player ) # c\n", 1),
+            None,
+        ),
+        (with_asset("asset(\"items/bridge.item\")"), None),
+    ] {
+        let q = meadowbrook_copy();
+        let root = q.path().canonicalize().unwrap();
+        std::fs::write(root.join(GUIDE), &text).unwrap();
+        let mut s = studio(&root);
+        s.refresh_validation();
+        let in_studio = studio_problems(&s);
+        let mut c = open(&root, false);
+        assert_eq!(mcp_problems(&mut c), in_studio, "{text:?}");
+        s.open_project_file(GUIDE);
+        let editor: Vec<(String, u32, u32, u32, u32)> = s
+            .scripts
+            .active_doc()
+            .unwrap()
+            .compile
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    format!("{} {}", d.code, d.title),
+                    d.span.line,
+                    d.span.col,
+                    d.span.start,
+                    d.span.end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(GUIDE)).unwrap(),
+            text,
+            "{text:?}: the guide keeps its bytes"
+        );
+        let Some((line, column, at)) = refused else {
+            assert!(
+                uncompilable(&in_studio).is_empty(),
+                "{text:?}: {in_studio:?}"
+            );
+            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            assert_eq!(in_studio, as_own, "{text:?}");
+            continue;
+        };
+        let reported = uncompilable(&in_studio);
+        assert!(!reported.is_empty(), "{text:?}");
+        for (_, script, diagnostic) in reported {
+            assert_eq!(script, GUIDE);
+            assert_eq!(
+                diagnostic,
+                json!({"code": "PS0001", "title": "Expected `)`", "line": line, "column": column}),
+                "{text:?}"
+            );
+        }
+        assert_eq!(editor.len(), 1, "{text:?}: {editor:?}");
+        let (title, l, c, start, end) = editor[0].clone();
+        assert_eq!(
+            (title.as_str(), l, c),
+            ("PS0001 Expected `)`", line, column),
+            "{text:?}"
+        );
+        let bytes = &text[usize::try_from(start).unwrap()..usize::try_from(end).unwrap()];
+        assert_eq!(bytes, at, "{text:?}");
+    }
 }
 
 /// Guide with a group, `( expression )`, left without its `)` is refused alike by Studio's

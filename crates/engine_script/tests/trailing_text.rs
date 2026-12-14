@@ -136,7 +136,11 @@ fn what_was_already_reported_is_as_before() {
     for (source, expected) in [
         (
             "object Broken\n  on oops(\nend\n",
-            vec![("PS0001", "Unclosed `object Broken`", 4, 1)],
+            // Its handler's `(` left open is told first, where its `)` was expected (item 177).
+            vec![
+                ("PS0001", "Expected `)`", 2, 11),
+                ("PS0001", "Unclosed `object Broken`", 4, 1),
+            ],
         ),
         ("", vec![("PS0001", "Expected `object` declaration", 1, 1)]),
         (

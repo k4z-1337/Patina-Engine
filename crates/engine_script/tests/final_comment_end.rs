@@ -115,12 +115,12 @@ fn an_unclosed_object_ending_in_a_comment_is_told_where_the_file_ends() {
         );
     }
     // A handler left open takes the object's `end`, so the object is left open, and is told
-    // where the file ends, after the comment.
+    // where the file ends, after the comment. (The handler's `(` left open is told first, where
+    // its `)` was expected: item 177.)
     let source = "object Broken\n  on oops(\nend\n# tail";
-    assert_eq!(
-        placed(&compile(source)),
-        at_end("Unclosed `object Broken`", source, 4, 7)
-    );
+    let mut expected = vec![("Expected `)`".to_owned(), 2, 11, 24, 25, 2, 12)];
+    expected.extend(at_end("Unclosed `object Broken`", source, 4, 7));
+    assert_eq!(placed(&compile(source)), expected);
 }
 
 /// Other diagnostics at the end of a file that ends in a comment are told there too.
