@@ -5655,7 +5655,7 @@ fn draw_start_screen_surface(
         studio.cancel_modal();
         ui_state.new_project.begin(false);
     } else if let Some(path) = pending_open_recent {
-        let _ = studio.request_open_scene(path);
+        let _ = studio.open_recent_project(path);
     } else if let Some(rem_idx) = pending_remove_recent {
         studio.remove_recent_project(rem_idx);
     } else if let Some((loc_idx, new_p)) = pending_locate_confirm {
@@ -8308,5 +8308,401 @@ mod place_browser_tests {
             assert!(own.0.is_empty(), "{case}: reopens: {own:?}");
             assert_eq!(session(true), own, "{case}");
         }
+    }
+
+    #[cfg(unix)]
+    /// The folders of one Recent Projects session: the project Studio has open (`root`), another
+    /// project (`other`) and a symlink to `root` (`link`), each with what names it in a session
+    /// written as a placeholder, so sessions on copies of them compare.
+    struct RecentFolders {
+        /// `root`, `other` and the folder holding `link`, kept until the session ends.
+        _dirs: [tempfile::TempDir; 3],
+        /// The same three resolved, as they were made.
+        paths: [std::path::PathBuf; 3],
+    }
+
+    #[cfg(unix)]
+    impl RecentFolders {
+        fn new() -> Self {
+            let (root, other, links) = (two_scripts(), two_scripts(), tempfile::tempdir().unwrap());
+            let paths = [&root, &other, &links].map(|d| d.path().canonicalize().unwrap());
+            let folders = Self {
+                _dirs: [root, other, links],
+                paths,
+            };
+            std::os::unix::fs::symlink(folders.root(), folders.link()).unwrap();
+            folders
+        }
+
+        fn root(&self) -> std::path::PathBuf {
+            self.paths[0].clone()
+        }
+
+        fn other(&self) -> std::path::PathBuf {
+            self.paths[1].clone()
+        }
+
+        fn link(&self) -> std::path::PathBuf {
+            self.paths[2].join("linked")
+        }
+
+        /// A Studio session whose Recent Projects holds, as Studio records them, `root` through
+        /// its symlink, `other` and `root` as written (each opened in turn, as its dialog opens
+        /// it), with `root` open as [`session_on`] leaves it; and, before them, the Start
+        /// screen's moved "Old Crossing" entry located at `located` with its Locate… box, if any.
+        fn session(&self, located: Option<&std::path::Path>, unsaved: bool) -> StudioState {
+            let mut studio = StudioState::new_with_sample();
+            if let Some(file) = located {
+                locate_old_crossing(&mut studio, file);
+                let located = file.display().to_string();
+                assert!(
+                    studio.recent_projects.iter().any(|r| r.path == located),
+                    "located: {:?}",
+                    studio.recent_projects
+                );
+            }
+            for folder in [self.link(), self.other(), self.root()] {
+                studio.open_project_directory(&folder).unwrap();
+            }
+            studio
+                .rename_project_file(A_ONLY, "renamed.pscript")
+                .unwrap();
+            studio.open_project_file_beside_map(GUIDE);
+            studio.files.set_filter("guide".to_owned());
+            if unsaved {
+                let text = format!("{}# edited\n", shown(&studio).1);
+                studio.update_active_script_source(text);
+            }
+            studio
+        }
+
+        /// [`project_session`] with every folder of the session written as a placeholder and the
+        /// banner left out (it is compared on its own).
+        fn compared(&self, s: &mut StudioState, before: &[(String, u64)]) -> String {
+            let banner = s.last_error_banner.take();
+            let session = project_session(s, before, &self.root())
+                .replace(&self.other().display().to_string(), "<other>")
+                .replace(
+                    self.other().file_name().unwrap().to_str().unwrap(),
+                    "<other name>",
+                )
+                .replace(&self.paths[2].display().to_string(), "<links>");
+            s.last_error_banner = banner;
+            session
+        }
+    }
+
+    #[cfg(unix)]
+    /// Locates the Start screen's moved "Old Crossing" entry at `path` with its Locate… box, as
+    /// a user does.
+    fn locate_old_crossing(studio: &mut StudioState, path: &std::path::Path) {
+        let mut w = studio_window();
+        studio.execute_command_action(crate::state::CommandAction::OpenStartScreen);
+        w.wait(studio, 2);
+        w.click(studio, "Locate Old Crossing");
+        w.wait(studio, 1);
+        let at = w.rect_where("Locate box", |_, _, input| input).center();
+        w.click_at(studio, at, egui::PointerButton::Primary);
+        w.key(studio, egui::Key::A, egui::Modifiers::COMMAND);
+        w.type_text(studio, &path.display().to_string());
+        w.click(studio, "Open located");
+        w.wait(studio, 1);
+    }
+
+    #[cfg(unix)]
+    /// The whole Studio window, as Studio draws it.
+    fn studio_window() -> Window {
+        Window::new(
+            |ui, _, studio, ui_state| {
+                draw_studio_ui(
+                    ui,
+                    studio,
+                    ui_state,
+                    egui::TextureId::default(),
+                    egui::TextureId::default(),
+                    0.0,
+                );
+            },
+            egui::vec2(1600.0, 900.0),
+        )
+    }
+
+    #[cfg(unix)]
+    /// Clicks Open on the Start screen's Recent Projects entry for `path` and returns what the
+    /// session's modal is after it.
+    fn open_recent(studio: &mut StudioState, path: &str) -> String {
+        let mut w = studio_window();
+        studio.execute_command_action(crate::state::CommandAction::OpenStartScreen);
+        w.wait(studio, 2);
+        let entry = studio
+            .recent_projects
+            .iter()
+            .find(|r| r.path == path)
+            .unwrap_or_else(|| panic!("no recent entry {path}: {:?}", studio.recent_projects));
+        let label = format!("Open recent project {} ({})", entry.name, entry.path);
+        w.click(studio, &label);
+        w.wait(studio, 2);
+        format!("{:?}", studio.modal)
+    }
+
+    #[cfg(unix)]
+    /// Opens `typed` through the Start screen's "Open project directory" and its dialog, as a
+    /// user does, and returns the modal after it and the dialog's error, if it stays open with one.
+    fn open_through_dialog(studio: &mut StudioState, typed: &str) -> (String, Option<String>) {
+        let mut w = studio_window();
+        studio.execute_command_action(crate::state::CommandAction::OpenStartScreen);
+        w.wait(studio, 2);
+        w.click(studio, "Open project directory");
+        w.wait(studio, 2);
+        let browse = w.rect_where("Browse…", |l, _, _| l == "Browse…").center();
+        let at = w
+            .nodes
+            .iter()
+            .filter(|n| n.2)
+            .min_by(|a, b| {
+                (a.3.center().y - browse.y)
+                    .abs()
+                    .total_cmp(&(b.3.center().y - browse.y).abs())
+            })
+            .map(|n| n.3.center())
+            .unwrap();
+        w.click_at(studio, at, egui::PointerButton::Primary);
+        w.type_text(studio, typed);
+        w.wait(studio, 1);
+        let button = w
+            .nodes
+            .iter()
+            .filter(|n| n.0 == "Open project")
+            .max_by(|a, b| a.3.min.y.total_cmp(&b.3.min.y))
+            .map(|n| n.3)
+            .expect("the Open project button");
+        w.click_at(studio, button.center(), egui::PointerButton::Primary);
+        w.wait(studio, 2);
+        // The dialog stays open on a refusal or failure, its error below the button.
+        let still_open = w
+            .nodes
+            .iter()
+            .any(|n| n.1.as_deref() == Some("Project directory"));
+        let error = still_open.then(|| {
+            w.nodes
+                .iter()
+                .filter(|n| n.3.min.y >= button.max.y && (n.3.min.x - button.min.x).abs() < 2.0)
+                .filter_map(|n| n.1.clone().filter(|_| n.0.is_empty()))
+                .max_by_key(String::len)
+                .expect("the dialog's error")
+        });
+        (format!("{:?}", studio.modal), error)
+    }
+
+    /// Recent Projects' Open on a project folder's entry opens it as the Start screen's "Open
+    /// project" dialog opens that folder: the project Studio has open (reopened), the same one
+    /// recorded through a symlink (reopened, item 159), another project (opened afresh), and a
+    /// project folder whose maps have since gone (it fails); with unsaved edits another project
+    /// is refused. The session and the modal end alike; a refusal leaves its own words in the
+    /// banner, as on the dialog's path, and a failure shows there in the words the dialog shows
+    /// beside its box. Each ends so too after an earlier error left in the banner, its own or
+    /// another's, with and without unsaved edits.
+    #[cfg(unix)]
+    #[test]
+    fn a_recent_project_folder_opens_as_the_open_project_dialog_opens_it() {
+        const REFUSAL: &str =
+            "Save or discard the current project's edits before opening another project.";
+        for base in [
+            "the current project",
+            "it through a symlink",
+            "another project",
+            "a project folder now without maps",
+        ] {
+            // Before the open compared: nothing; an earlier try of the same entry by its Open; Open
+            // on the sample's entry, whose scene is not on disk here (its error stays in the
+            // banner; with unsaved edits it raises only Open Scene's prompt, which the Start
+            // screen then replaces); or Locate… of a path not on disk (its error stays in the
+            // banner, with or without unsaved edits).
+            for earlier in [
+                "",
+                "the same entry",
+                "the sample's entry",
+                "a Locate… not on disk",
+            ] {
+                for unsaved in [false, true] {
+                    let run = |by_recent: bool| {
+                        let folders = RecentFolders::new();
+                        let mut studio = folders.session(None, unsaved);
+                        let entry = match base {
+                            "the current project" => folders.root(),
+                            "it through a symlink" => folders.link(),
+                            _ => folders.other(),
+                        };
+                        if base == "a project folder now without maps" {
+                            std::fs::remove_dir_all(entry.join("scenes")).unwrap();
+                        }
+                        let entry = entry.display().to_string();
+                        match earlier {
+                            "the same entry" => {
+                                open_recent(&mut studio, &entry);
+                            }
+                            "the sample's entry" => {
+                                open_recent(&mut studio, "scenes/meadowbrook_sample.scene.json");
+                                assert_eq!(
+                                    studio.last_error_banner.is_some(),
+                                    !unsaved,
+                                    "the sample's error"
+                                );
+                            }
+                            "a Locate… not on disk" => {
+                                let gone = folders.paths[2].join("not-on-disk");
+                                locate_old_crossing(&mut studio, &gone);
+                                let banner = studio.last_error_banner.clone().unwrap_or_default();
+                                assert!(
+                                    banner.starts_with("Cannot locate")
+                                        && banner.contains("not-on-disk"),
+                                    "the typed path's error: {banner}"
+                                );
+                            }
+                            _ => {}
+                        }
+                        let before = held_copies(&studio);
+                        let (modal, shown) = if by_recent {
+                            (open_recent(&mut studio, &entry), None)
+                        } else {
+                            open_through_dialog(&mut studio, &entry)
+                        };
+                        let other = folders.other().display().to_string();
+                        let links = folders.paths[2].display().to_string();
+                        let written =
+                            |t: String| t.replace(&other, "<other>").replace(&links, "<links>");
+                        let shown = shown.map(written);
+                        let banner = studio.last_error_banner.clone().map(written);
+                        (folders.compared(&mut studio, &before), modal, shown, banner)
+                    };
+                    let (recent, dialog) = (run(true), run(false));
+                    let name = format!("{base}, after {earlier:?}, unsaved {unsaved}");
+                    assert_eq!(recent.0, dialog.0, "{name}: the session");
+                    assert_eq!(recent.1, dialog.1, "{name}: the modal");
+                    // Both folders of another project are refused with unsaved edits, before
+                    // anything is loaded.
+                    let another = matches!(
+                        base,
+                        "another project" | "a project folder now without maps"
+                    );
+                    let refused = unsaved && another;
+                    let failed = !unsaved && base == "a project folder now without maps";
+                    assert_eq!(
+                        dialog.2.is_some(),
+                        refused || failed,
+                        "{name}: {:?}",
+                        dialog.2
+                    );
+                    // A refusal leaves its own words in the banner on both paths; a failure shows
+                    // in the banner what the dialog shows beside its box; an open leaves the
+                    // banner as the dialog's path leaves it.
+                    let expected = if refused {
+                        Some(REFUSAL.to_owned())
+                    } else if failed {
+                        dialog.2.clone()
+                    } else {
+                        dialog.3.clone()
+                    };
+                    if refused {
+                        assert_eq!(dialog.3, expected, "{name}: the dialog path's banner");
+                    }
+                    assert_eq!(recent.3, expected, "{name}: the banner");
+                }
+            }
+        }
+    }
+
+    /// Recent Projects' entries that are not a project folder open as Open Scene opens them, as
+    /// before: a scene file (the moved "Old Crossing" entry located at another project's map),
+    /// the "Meadowbrook" sample entry (a scene path not on disk here), and a project folder's
+    /// entry whose folder has since gone (nothing tells it from a moved file).
+    #[cfg(unix)]
+    #[test]
+    fn other_recent_entries_open_as_open_scene_opens_them() {
+        for case in [
+            "a scene file",
+            "the sample's entry",
+            "a project folder now gone",
+        ] {
+            for unsaved in [false, true] {
+                let run = |by_recent: bool| {
+                    let folders = RecentFolders::new();
+                    let map = folders.other().join("scenes/meadowbrook.scene.json");
+                    let mut studio =
+                        folders.session((case == "a scene file").then_some(map.as_path()), unsaved);
+                    let entry = match case {
+                        "a scene file" => map.display().to_string(),
+                        "the sample's entry" => "scenes/meadowbrook_sample.scene.json".to_owned(),
+                        _ => {
+                            let other = folders.other().display().to_string();
+                            std::fs::remove_dir_all(&other).unwrap();
+                            other
+                        }
+                    };
+                    let before = held_copies(&studio);
+                    let modal = if by_recent {
+                        open_recent(&mut studio, &entry)
+                    } else {
+                        let mut w = studio_window();
+                        studio.execute_command_action(crate::state::CommandAction::OpenStartScreen);
+                        w.wait(&mut studio, 2);
+                        let _ = studio.request_open_scene(entry.clone());
+                        w.wait(&mut studio, 2);
+                        format!("{:?}", studio.modal)
+                    };
+                    let other = folders.other().display().to_string();
+                    let banner = studio
+                        .last_error_banner
+                        .clone()
+                        .map(|b| b.replace(&other, "<other>"));
+                    (
+                        folders.compared(&mut studio, &before),
+                        modal.replace(&other, "<other>"),
+                        banner,
+                    )
+                };
+                let name = format!("{case}, unsaved {unsaved}");
+                let recent = run(true);
+                assert_eq!(recent, run(false), "{name}");
+                if unsaved {
+                    assert!(
+                        recent.1.contains("UnsavedChangesPrompt"),
+                        "{name}: {}",
+                        recent.1
+                    );
+                }
+            }
+        }
+    }
+
+    /// Locate… on the moved "Old Crossing" entry opens a project folder as a project, as before: the
+    /// entry gives way to the project's own, which Studio records as the folder was typed.
+    #[cfg(unix)]
+    #[test]
+    fn locate_opens_a_project_folder_as_before() {
+        let folders = RecentFolders::new();
+        let mut studio = StudioState::new_with_sample();
+        locate_old_crossing(&mut studio, &folders.other());
+        assert_eq!(studio.files.project_root, Some(folders.other()));
+        let recents: Vec<_> = studio
+            .recent_projects
+            .iter()
+            .map(|r| (r.name.as_str(), r.path.as_str(), r.is_missing))
+            .collect();
+        let other = folders.other().display().to_string();
+        let name = folders
+            .other()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            recents,
+            [
+                (name.as_str(), other.as_str(), false),
+                ("Meadowbrook", "scenes/meadowbrook_sample.scene.json", false)
+            ]
+        );
     }
 }

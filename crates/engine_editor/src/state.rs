@@ -1520,6 +1520,35 @@ impl StudioState {
         }
     }
 
+    /// Opens a Recent Projects entry, as its Open button does. A project folder (the entry's
+    /// path as Studio recorded it) opens as the Start screen's "Open project" dialog opens it:
+    /// the Start screen closes as that dialog's button closes it, and the banner ends as that
+    /// path leaves it, except that a failure the dialog shows beside its box shows in the banner
+    /// instead (a refusal's own words are already there). Any other entry (a scene file, or a
+    /// path no longer on disk) opens as Open Scene opens it.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn open_recent_project(&mut self, path: String) -> Result<(), SceneSdkError> {
+        let folder = Path::new(&path);
+        if !folder.is_dir() {
+            return self.request_open_scene(path);
+        }
+        self.cancel_modal();
+        // Marks the banner so that what the open writes there is told from what was showing: a
+        // refusal writes its own words (the dialog's path leaves them), a fresh open clears it,
+        // and a reopen or a failure leaves it as it was. (Nothing in the open reads the banner.)
+        const UNTOUCHED: &str = "\0";
+        let showing = self.last_error_banner.replace(UNTOUCHED.to_owned());
+        let opened = self.open_project_directory(folder);
+        if self.last_error_banner.as_deref() == Some(UNTOUCHED) {
+            self.last_error_banner = match &opened {
+                // What the dialog shows beside its box.
+                Err(err) => Some(err.to_string()),
+                Ok(()) => showing,
+            };
+        }
+        opened
+    }
+
     /// Requests importing an LDtk level (`*.ldtk`), prompting `Save / Discard / Cancel` if dirty.
     #[cfg(not(target_family = "wasm"))]
     pub fn request_import_ldtk(
