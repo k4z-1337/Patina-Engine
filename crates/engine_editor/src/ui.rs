@@ -7864,6 +7864,124 @@ mod place_browser_tests {
         assert_eq!(std::fs::read(root.join(MAIN_MAP)).unwrap(), before);
     }
 
+    #[cfg(unix)]
+    /// Save Scene As onto a map file that is itself a link, through folders the save makes
+    /// (`newdir/../scenes/linked.scene.json`), writes through the link and keeps it, as through
+    /// an existing folder's `..` and as written (item 167). It used to replace the link with a
+    /// regular file holding the map, leaving the file the link leads to as it was: the save
+    /// looked for the link before it made the folders, so it found nothing there.
+    ///
+    /// Each spelling gives the same record: the link and where it leads, the files written
+    /// (beside the folders the save makes), the map shown, its key (the link's own name, as
+    /// before), the tabs, the held copies, the banner and the dialog. That holds for a link
+    /// relative to its folder or absolute, to a map, to a new map, and, as before, to a file
+    /// outside the project, and to the map held in another tab with unsaved edits, which is
+    /// written through the link unrefused (a link file keeps its own key; link identity
+    /// remains).
+    #[test]
+    fn save_scene_as_onto_a_linked_map_through_folders_it_makes_writes_through_the_link() {
+        // (where the link leads, the file the save writes, the main map held in another tab
+        // with an unsaved edit)
+        for (target, written, held) in [
+            ("second.scene.json", SECOND_MAP, false),
+            ("ABSOLUTE", SECOND_MAP, false),
+            ("second.scene.json", SECOND_MAP, true),
+            ("missing.scene.json", "scenes/missing.scene.json", false),
+            ("OUTSIDE", "", false),
+            ("meadowbrook.scene.json", MAIN_MAP, true),
+        ] {
+            let mut records = Vec::new();
+            for via in ["", "scenes/../", "newdir/../", "newdir/a/../../"] {
+                let case = format!("{target} via `{via}`, held {held}");
+                let project = meadowbrook();
+                let root = project.path();
+                let outside = tempfile::tempdir().unwrap();
+                let outside_map = outside.path().join("o.scene.json");
+                std::fs::copy(root.join(MAIN_MAP), root.join(SECOND_MAP)).unwrap();
+                std::fs::copy(root.join(MAIN_MAP), &outside_map).unwrap();
+                let leads_to = match target {
+                    "ABSOLUTE" => root.join(SECOND_MAP),
+                    "OUTSIDE" => outside_map.clone(),
+                    relative => relative.into(),
+                };
+                let link = root.join("scenes/linked.scene.json");
+                std::os::unix::fs::symlink(&leads_to, &link).unwrap();
+                // A trailing line break on disk, which a save does not write, tells a write.
+                for file in [
+                    root.join(MAIN_MAP),
+                    root.join(SECOND_MAP),
+                    outside_map.clone(),
+                ] {
+                    let mut bytes = std::fs::read(&file).unwrap();
+                    bytes.push(b'\n');
+                    std::fs::write(&file, bytes).unwrap();
+                }
+                let before = (files_under(root), files_under(outside.path()));
+                let mut studio = map_session_on(root, held, held);
+                through_scene_dialog(
+                    &mut studio,
+                    crate::state::CommandAction::SaveSceneAsModal,
+                    &format!("{}/{via}scenes/linked.scene.json", root.display()),
+                    "Save Scene",
+                    "",
+                );
+                assert_eq!(std::fs::read_link(&link).ok(), Some(leads_to), "{case}");
+                let written = if written.is_empty() {
+                    outside_map.clone()
+                } else {
+                    root.join(written)
+                };
+                let saved = std::fs::read(&written).unwrap();
+                assert_ne!(saved.last(), Some(&b'\n'), "{case}: {}", written.display());
+                assert_eq!(studio.last_error_banner, None, "{case}");
+                assert_eq!(
+                    studio.current_map_path(),
+                    "scenes/linked.scene.json",
+                    "{case}"
+                );
+                let changed = |before: &[(String, (u64, u64))],
+                               after: Vec<(String, (u64, u64))>| {
+                    after
+                        .into_iter()
+                        .filter(|file| !before.contains(file) && !file.0.starts_with("newdir"))
+                        .map(|(rel, _)| rel)
+                        .collect::<Vec<_>>()
+                };
+                let made: Vec<String> = files_under(root)
+                    .into_iter()
+                    .filter(|file| file.0.starts_with("newdir"))
+                    .map(|(rel, _)| rel)
+                    .collect();
+                let expected: &[&str] = match via {
+                    "newdir/../" => &["newdir/"],
+                    "newdir/a/../../" => &["newdir/", "newdir/a/"],
+                    _ => &[],
+                };
+                assert_eq!(made, expected, "{case}");
+                records.push((
+                    changed(&before.0, files_under(root)),
+                    changed(&before.1, files_under(outside.path())),
+                    saved,
+                    studio.modal.is_some(),
+                    map_tabs(&studio),
+                    studio
+                        .parked_map_states()
+                        .into_iter()
+                        .map(|(key, _, dirty, revision, entities)| (key, dirty, revision, entities))
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            assert!(
+                records.windows(2).all(|pair| pair[0] == pair[1]),
+                "{target}, held {held}: {:#?}",
+                records
+                    .iter()
+                    .map(|record| (&record.0, &record.1, record.3, &record.4, &record.5))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
     /// The paths Open Scene and Save Scene As leave as written still behave as before: a
     /// missing map fails in the same words and leaves the session as it was;
     /// another project's map through a `..` segment that climbs out of the project is still

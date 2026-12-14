@@ -718,6 +718,17 @@ pub fn write_replacement(
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    // Where nothing is found at `path`, make the folders it names before looking for a link
+    // there, so a link is found through folders the save makes
+    // (`newdir/../scenes/linked.scene.json`) as through folders that exist. These are the
+    // folders a save there made anyway; any other failure to look is returned below, as before.
+    if fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+        fs::create_dir_all(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+    }
     // Preserve the scene link, including a link to a new scene that has yet to be written.
     let mut destination = path.to_owned();
     for hops in 0..=40 {
@@ -1035,6 +1046,126 @@ mod disk_tests {
         fs::remove_file(autosave).unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    /// A scene file that is a link is written through, and stays a link, however the folder
+    /// before it is spelled: through folders the save makes (`newdir/../scenes/…`) as through
+    /// folders that exist (`scenes/../scenes/…`) or none. It used to be replaced by a regular
+    /// file through folders the save makes, as the link was looked for before they existed.
+    /// The folders the path names are made as before, and the folder of a new file a link leads
+    /// to, as through folders that exist. A path through a file, a path too long for the system
+    /// and a file name with a NUL fail as before, making nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_scene_link_is_written_through_however_its_folder_is_spelled() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let entries = |root: &Path| {
+            let mut found = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    let meta = fs::symlink_metadata(&path).unwrap();
+                    let rel = path.strip_prefix(root).unwrap().display().to_string();
+                    if meta.is_symlink() {
+                        found.push(format!(
+                            "{rel} -> {}",
+                            fs::read_link(&path).unwrap().display()
+                        ));
+                    } else if meta.is_dir() {
+                        found.push(format!("{rel}/"));
+                        stack.push(path);
+                    } else {
+                        found.push(format!("{rel}: {}", fs::read_to_string(&path).unwrap()));
+                    }
+                }
+            }
+            found.sort();
+            found
+        };
+        // (where the link leads, relative to its folder or absolute) -> the file written
+        for (target, written) in [
+            ("real.scene.json", "scenes/real.scene.json"),
+            ("ABSOLUTE", "scenes/real.scene.json"),
+            ("new.scene.json", "scenes/new.scene.json"),
+            ("sub/new.scene.json", "scenes/sub/new.scene.json"),
+            ("../other/real.scene.json", "other/real.scene.json"),
+        ] {
+            let mut outcomes = Vec::new();
+            for via in ["", "scenes/../", "newdir/../", "newdir/a/../../"] {
+                let top = tempfile::tempdir().unwrap();
+                let root = top.path();
+                fs::create_dir_all(root.join("scenes")).unwrap();
+                fs::create_dir_all(root.join("other")).unwrap();
+                fs::write(root.join("scenes/real.scene.json"), "old").unwrap();
+                fs::write(root.join("other/real.scene.json"), "old").unwrap();
+                let target = if target == "ABSOLUTE" {
+                    root.join("scenes/real.scene.json")
+                } else {
+                    PathBuf::from(target)
+                };
+                symlink(&target, root.join("scenes/linked.scene.json")).unwrap();
+                let path = root.join(via).join("scenes/linked.scene.json");
+                write_replacement(&path, |f| f.write_all(b"new")).unwrap();
+                let case = format!("{} via `{via}`", target.display());
+                assert_eq!(
+                    fs::read_link(root.join("scenes/linked.scene.json")).unwrap(),
+                    target,
+                    "{case}"
+                );
+                assert_eq!(fs::read(root.join(written)).unwrap(), b"new", "{case}");
+                let made: Vec<String> = entries(root)
+                    .into_iter()
+                    .filter(|entry| entry.starts_with("newdir/"))
+                    .collect();
+                let expected: &[&str] = match via {
+                    "newdir/../" => &["newdir/"],
+                    "newdir/a/../../" => &["newdir/", "newdir/a/"],
+                    _ => &[],
+                };
+                assert_eq!(made, expected, "{case}");
+                outcomes.push(
+                    entries(root)
+                        .into_iter()
+                        .filter(|entry| !entry.starts_with("newdir"))
+                        .map(|entry| entry.replace(&root.display().to_string(), "<root>"))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            assert!(
+                outcomes.windows(2).all(|pair| pair[0] == pair[1]),
+                "{target}: {outcomes:#?}"
+            );
+        }
+
+        // A path through a file fails as before, making no folder; so do a path whose folders
+        // could be made but which is too long as a whole (over Linux's 4096-byte limit, only by
+        // its file name) and a file name with a NUL.
+        let top = tempfile::tempdir().unwrap();
+        let root = top.path();
+        fs::write(root.join("file"), "old").unwrap();
+        for path in ["file/x/../y.scene.json", "file/newdir/../y.scene.json"] {
+            let error = write_replacement(&root.join(path), |f| f.write_all(b"new")).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(20), "{path}: {error}");
+            assert_eq!(entries(root), ["file: old"], "{path}");
+        }
+        let mut long = root.join("newdir");
+        while long.as_os_str().len() < 3900 {
+            long.push("d".repeat(200));
+        }
+        long.push(format!("{}.scene.json", "n".repeat(240)));
+        assert!(long.as_os_str().len() > 4096);
+        let error = write_replacement(&long, |f| f.write_all(b"new")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(36), "{error}");
+        assert_eq!(entries(root), ["file: old"]);
+        let error = write_replacement(&root.join("newdir/a\0b.scene.json"), |f| {
+            f.write_all(b"new")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert_eq!(entries(root), ["file: old"]);
     }
 
     /// A reader of endless bytes that fails the test if read past `limit`.
