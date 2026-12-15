@@ -483,7 +483,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 
 - Studio's map saves (`save_scene_to` and `save_map_document`) check the disk against a baseline, as MCP's does. This ends today's silent overwrite of a map an agent saved. It is a reproducible data-loss bug and could be a slice on its own (see "Found while drafting"). Done in HANDOFF item 190.
 - `project_upgrade` learns that another host holds unsaved work, or refuses while another host is attached.
-- The Cold `--write` path takes the lock. The release-and-retake window during an upgrade reopen closes.
+- The Cold `--write` path takes the lock. The release-and-retake window during an upgrade reopen closes. (The window is closed in HANDOFF item 192. The Cold path writes only through `publish`, which already takes the folder exclusively, and a lock file would break its empty-folder rule; one host per uncreated root moves to Phase 1's rendezvous.)
 - Add a `Destructive` tier.
 - Move Studio's direct call sites onto the serializable path, and give the tileset, group and fill commands MCP-expressible forms.
 - Give history entries an actor, an entry ID and their touched paths.

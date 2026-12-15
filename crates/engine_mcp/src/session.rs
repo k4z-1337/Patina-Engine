@@ -24,6 +24,8 @@ pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str
 /// Takes the project's single-writer lock, `.patina-mcp.lock`, held by every writable host on
 /// the project for as long as it may write.
 pub(crate) fn take_writer_lock(root: &Path) -> Result<File, String> {
+    #[cfg(test)]
+    LOCKS_TAKEN.with(|n| n.set(n.get() + 1));
     let lock_path = root.join(".patina-mcp.lock");
     if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err("project lock must be a regular file".into());
@@ -38,6 +40,11 @@ pub(crate) fn take_writer_lock(root: &Path) -> Result<File, String> {
     lock.try_lock()
         .map_err(|e| format!("could not acquire project writer lock: {e}"))?;
     Ok(lock)
+}
+// Writer locks this thread asked for: a reopen that hands its lock over takes none.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOCKS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 /// An export refusal, pointed at the entity it names when it names one.
 fn export_failure(message: String) -> Value {
@@ -204,7 +211,31 @@ impl Session {
         root: &Path,
         relative: &Path,
         permissions: crate::Permissions,
+        registry: ComponentRegistry,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_locking(root, relative, permissions, registry, true)
+    }
+    /// Opens `relative` as [`Self::open`] does, but without taking the writer lock: for a reopen
+    /// whose caller already holds the project's lock and hands it over with
+    /// [`Self::adopt_writer`], so it is never free between the two sessions.
+    pub(crate) fn open_for_handover(
+        root: &Path,
+        relative: &Path,
+        permissions: crate::Permissions,
+        registry: ComponentRegistry,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_locking(root, relative, permissions, registry, false)
+    }
+    /// Gives this session the writer lock `writer` (from the session it replaces).
+    pub(crate) fn adopt_writer(&mut self, writer: Option<File>) {
+        self.writer = writer;
+    }
+    fn open_locking(
+        root: &Path,
+        relative: &Path,
+        permissions: crate::Permissions,
         mut registry: ComponentRegistry,
+        lock: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if relative.to_str().is_none()
             || relative.is_absolute()
@@ -238,7 +269,7 @@ impl Session {
         if !path.starts_with(&root) || !folder.is_some_and(|f| f.starts_with(&root)) {
             return Err("scene resolves outside the project".into());
         }
-        let writer = if permissions.write {
+        let writer = if permissions.write && lock {
             Some(take_writer_lock(&root)?)
         } else {
             None
@@ -341,24 +372,21 @@ impl Session {
     }
     /// Gives up the session's writer lock and returns what a fresh session on the same map
     /// needs: the map's project path, the selected archive, and whether it held the lock.
-    pub fn release_for_reopen(
-        &mut self,
-    ) -> (PathBuf, Option<crate::progress::ArchiveSession>, bool) {
-        let held = self.writer.take().is_some();
-        (self.relative.clone(), self.archive.take(), held)
+    pub fn release_for_reopen(&mut self) -> (PathBuf, Option<crate::progress::ArchiveSession>) {
+        (self.relative.clone(), self.archive.take())
     }
-    /// Takes back what [`Self::release_for_reopen`] gave up when no fresh session opened.
-    /// Returns whether the session can write again (another host may have taken the lock).
+    /// Hands this session's writer lock to the session reopened in its place, so the lock is
+    /// never free between them.
+    pub(crate) fn hand_over_writer(&mut self) -> Option<File> {
+        self.writer.take()
+    }
+    /// Takes back what [`Self::release_for_reopen`] gave up when no fresh session opened. The
+    /// writer lock was never let go, so the session can write as before.
     pub fn restore_after_failed_reopen(
         &mut self,
         archive: Option<crate::progress::ArchiveSession>,
-        held: bool,
-    ) -> bool {
+    ) {
         self.archive = archive;
-        if held {
-            self.writer = take_writer_lock(&self.root).ok();
-        }
-        self.writer.is_some() || !held
     }
     fn require_writer(&self) -> Result<(), Value> {
         if self.writable() {

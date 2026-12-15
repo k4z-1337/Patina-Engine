@@ -241,62 +241,54 @@ impl Host {
             return Ok(value);
         }
         // The files changed on disk either way; a failure here carries what was done.
-        let reopen_failed = |e: String, done: &Value, writable: bool| {
+        // The session keeps its writer lock (and its writes) when the reopen fails.
+        let reopen_failed = |e: String, done: &Value| {
             let mut f = failure(
                 "reopen_failed",
-                format!(
-                    "The project files changed, but the project could not be reopened: {e}{}",
-                    if writable {
-                        ""
-                    } else {
-                        " This session can no longer write."
-                    }
-                ),
+                format!("The project files changed, but the project could not be reopened: {e}"),
                 "project",
                 "This session still shows the project as it was before. Read `result` for what changed, then restart the MCP server on the project.",
             );
             f["result"] = done.clone();
             f
         };
+        // The fresh session opens without taking the writer lock; the one it replaces hands its
+        // lock over once it has opened, so no other host can take the lock in between. When it
+        // cannot open, the old session still holds the lock and writes as before.
         let open = |scene: &Path| {
-            Session::open(&root, scene, self.permissions, self.registry.clone()).map(|mut s| {
-                s.set_actor(&self.actor);
-                s
-            })
+            Session::open_for_handover(&root, scene, self.permissions, self.registry.clone()).map(
+                |mut s| {
+                    s.set_actor(&self.actor);
+                    s
+                },
+            )
         };
         let fresh = match &mut self.state {
             Workspace::Scene(s) => {
-                let (relative, archive, held) = s.release_for_reopen();
+                let (relative, archive) = s.release_for_reopen();
                 match open(&relative) {
                     Ok(mut fresh) => {
                         fresh.archive = archive;
+                        fresh.adopt_writer(s.hand_over_writer());
                         value["scene"] = json!(relative.to_string_lossy().replace('\\', "/"));
                         fresh
                     }
                     Err(e) => {
-                        let writable = s.restore_after_failed_reopen(archive, held);
-                        return Err(reopen_failed(e.to_string(), &value, writable));
+                        s.restore_after_failed_reopen(archive);
+                        return Err(reopen_failed(e.to_string(), &value));
                     }
                 }
             }
             Workspace::Upgrade { writer, .. } => match project::manifest_scene(&root) {
-                Ok(Some(scene)) => {
-                    let held = writer.take().is_some();
-                    match open(&scene) {
-                        Ok(fresh) => {
-                            self.tools = scene_tools(false);
-                            value["scene"] = json!(scene.to_string_lossy().replace('\\', "/"));
-                            fresh
-                        }
-                        Err(e) => {
-                            if held {
-                                *writer = crate::session::take_writer_lock(&root).ok();
-                            }
-                            let writable = !held || writer.is_some();
-                            return Err(reopen_failed(e.to_string(), &value, writable));
-                        }
+                Ok(Some(scene)) => match open(&scene) {
+                    Ok(mut fresh) => {
+                        fresh.adopt_writer(writer.take());
+                        self.tools = scene_tools(false);
+                        value["scene"] = json!(scene.to_string_lossy().replace('\\', "/"));
+                        fresh
                     }
-                }
+                    Err(e) => return Err(reopen_failed(e.to_string(), &value)),
+                },
                 other => {
                     // Still no map to open: say why, rather than leave the agent guessing.
                     value["workspace"] = json!("upgrade");
@@ -442,4 +434,93 @@ fn cold_tools() -> Vec<Tool> {
             input: object(json!({"query":{"type":"string"}}), &["query"]),
         },
     ]
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use super::*;
+    use crate::session::LOCKS_TAKEN;
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dest = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &dest);
+            } else {
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+
+    /// A fresh copy of Preview 1's Meadowbrook project (a map and a script, no manifest).
+    fn preview() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/upgrade/preview1/meadowbrook");
+        copy_dir(&fixture, dir.path());
+        dir
+    }
+
+    fn apply(host: &mut Host) -> Value {
+        let dry = host
+            .call(
+                "project_upgrade",
+                Access::Write,
+                json!({"operation": "dry_run"}),
+            )
+            .unwrap();
+        let plan = dry["plan"]["plan_id"].clone();
+        host.call(
+            "project_upgrade",
+            Access::Write,
+            json!({"operation": "apply", "plan_id": plan}),
+        )
+        .unwrap()
+    }
+
+    /// After an upgrade, a writable session reopens its map holding the writer lock it held
+    /// before: no lock is taken again, so it is never free for another host in between, and the
+    /// lock is still held. Both reopens: an upgrade-only workspace and a scene session.
+    #[test]
+    fn an_upgrade_reopen_hands_the_writer_lock_over() {
+        let write = crate::Permissions {
+            write: true,
+            execute: false,
+        };
+        for scene in [None, Some(Path::new("scenes/meadowbrook.scene.json"))] {
+            let project = preview();
+            let root = project.path().canonicalize().unwrap();
+            let mut host = Host::open(
+                &root,
+                scene,
+                None,
+                write,
+                ComponentRegistry::with_engine_defaults(),
+            )
+            .unwrap();
+            assert!(
+                crate::session::take_writer_lock(&root).is_err(),
+                "{scene:?}"
+            );
+            let before = LOCKS_TAKEN.with(std::cell::Cell::get);
+            let applied = apply(&mut host);
+            assert_eq!(applied["workspace"], "scene", "{scene:?}: {applied}");
+            assert_eq!(
+                LOCKS_TAKEN.with(std::cell::Cell::get),
+                before,
+                "{scene:?}: the reopen takes no lock"
+            );
+            assert!(host.writable(), "{scene:?}");
+            let Workspace::Scene(s) = &host.state else {
+                panic!("{scene:?}: a scene session");
+            };
+            assert!(s.writable(), "{scene:?}: the fresh session holds the lock");
+            assert!(
+                crate::session::take_writer_lock(&root).is_err(),
+                "{scene:?}: still held"
+            );
+        }
+    }
 }
