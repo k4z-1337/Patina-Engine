@@ -22,7 +22,7 @@ Phase 2 rulings by Peter (hub #3015, 2026-12-15), on the plan in hub #3014: Stud
 - **Parity.** A CLI flag, a `CommandAction` and `session_info` are enough. An agent cannot stop a human's host: that is a security boundary, documented as one.
 - **SDK.** The hand-rolled synchronous JSON-RPC adapter stays, recorded as an ADR-0012 amendment. No new dependency.
 
-Progress is in HANDOFF items 190–217.
+Progress is in HANDOFF items 190–218.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -591,12 +591,14 @@ These were reported for Peter when drafting; nothing was changed then. Each is n
 
 ## Not decided, not implemented
 
-Phase 0 is implemented (HANDOFF items 190–205): the `Destructive` tier, actors, entry IDs and touched paths on history entries, and Studio's map edits on the serializable path. None of these exist yet:
+What exists, by phase:
+- **Phase 0** (HANDOFF items 190–205): the `Destructive` tier, actors, entry IDs and touched paths on history entries, and Studio's map edits on the serializable path.
+- **Phase 1** (items 206–210): `patina-mcp --host` with local IPC (a Unix socket, and on Windows a named pipe not yet run on Windows), the attach mode, the handshake in which both sides prove the token, and undo by entry ID across clients.
+- **Phase 2, in progress** (items 212–218): Studio's entries carry actor `studio` and its revisions never restart; Studio's Ctrl+Z and redo take its own entries; a drag is one change in the log; Play keeps its map; the hub closes cleanly; and the `engine_mcp::embed` lend mode. Studio does not host yet.
 
-- a session host, local IPC or an attach mode;
+None of these exist yet:
 - an event cursor;
 - leases, presence, scopes, proposals or approvals;
-- undo by entry ID across clients;
 - path-level conflict detection;
 - a durable edit journal or audit;
 - host-crash replay.

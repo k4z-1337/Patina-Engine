@@ -8968,6 +8968,17 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Gates: `engine_mcp`, `engine_session` and `engine_scene` suites, 484 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features), wasm32 and `x86_64-pc-windows-msvc` (engine_mcp); fmt.
     - README verified unaffected: a library API with no user-facing surface until S7.
 
+218. **Goal 1, ADR-0014 Phase 2, slice S0: what an agent's edit costs Studio's UI thread, measured.**
+    - `crates/engine_scene/tests/lend_costs.rs` is an ignored measurement. It times an agent's `transaction_apply`, which stages the whole map on a copy (`SceneTransaction::run`), and one drag frame (`SceneEdit::execute`), on generated maps of at least 1, 8 and 32 MiB. Sizes are `u64`; 21 runs each.
+    - Results, release build on an AMD Ryzen 7 9700X (Homebase), 2026-12-15:
+      - 1.3 MB map: transaction p50 33 µs, p95 40 µs.
+      - 10.2 MB map: p50 278 µs, p95 375 µs.
+      - 40.6 MB map: p50 1.8 ms, p95 2.3 ms.
+      - A drag frame stays under 1 µs at every size.
+    - Decision rule from the plan: a transaction p95 over 16.7 ms on the 32 MiB map would have meant a size cap on hosted maps. At 2.3 ms none is needed, and S7 ships without one. A slower machine scales these; the measurement can be re-run with `cargo test --release -p engine_scene --test lend_costs -- --ignored --nocapture`.
+    - ADR-0014's "Not decided, not implemented" list no longer says a host, IPC, attach mode and cross-client undo are missing; it lists what each phase has built.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
