@@ -141,7 +141,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - native clippy `--all-targets --all-features` and tests;
       - wasm32-unknown-unknown and wasm32-wasip1 clippy `--lib --bins --all-features`;
       - the wasm `--all-targets` diagnostics list, which must stay identical. The test targets already fail on wasm (29 diagnostics on unknown-unknown, 37 on wasip1), because some test files use native-only APIs without a gate;
-      - the wasip1 lib tests under wasmtime, which must stay identical: 13 pass, and `tests::e1_studio_complete_creator_flow…` aborts in `console_error_panic_hook`, the hub #2537 WASI behaviour, left unmade;
+      - the wasip1 lib tests under wasmtime, which must stay identical: 13 pass, and `tests::e1_studio_complete_creator_flow…` aborts in `console_error_panic_hook`, the hub #2537 WASI behaviour, left unmade (since item 276 the hook is gone and the test fails plainly; see item 279);
       - workspace check.
     - **Group A (34):** converted, none left. It covers `lib.rs`'s native-only Studio modules (ui, theme, files, scripts, runner, replay, sprite import and author, media, comments, crash inspector, lighting gizmos, viewport) and its disk tests, `main.rs`'s native entry point, the native-only `viewport_gpu`'s project-root and path fallbacks, the native egui test files, and the `Cargo.toml` native dependency table. That table, once on `target_family`, duplicated the existing `not(target_family = "wasm")` table, so the two are merged; their dependencies are unchanged. Native: 144 tests passed. wasm and wasip1 lists identical; wasip1 lib tests identical. wasm64 not verified.
     - **Group B (51):** converted, none left. It covers `script_workspace` (on-disk save, project manifest, crash-recovery drafts and their tests), `loop_draft` (the audio loop-range draft with its sidecar file and recovery), `prefab_editor` (prefab draft disk state, recovery, the egui tab and its tests), `triggers` (the native dialogue-line list) and `draft_recovery` (native-only). Each is disk or egui versus browser; command and MCP paths are untouched. Native: 144 tests passed. wasm and wasip1 lists identical; wasip1 lib tests identical; workspace check. wasm64 not verified.
@@ -9523,6 +9523,11 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The newcomer's own move, during a later drag, gives it exactly one.
     - Proof: passes 3 of 3 runs. With the join-time check ignored, it fails, and the newcomer is told "You changed `/entities/2/components/engine.transform/xy`…" for the mover's change. `engine_mcp`'s 434 tests pass. Clippy `-D warnings` all targets on 1.100.1 and 1.98.1; fmt. Test only: no production bug was found.
     - README verified unaffected.
+
+279. **`engine_editor`'s wasip1 abort: the hook is gone, and one test fails plainly** (Peter, hub #3138; the gate audit's other crash crumb). Under Wasmtime, on HEAD after item 276, the wasip1 `engine_editor` lib tests still stop at `tests::e1_studio_complete_creator_flow…` (exit 134, since wasm test binaries abort on any panic). No console hook or logger is in the backtrace any more: it is a plain `assert_eq!` (6 vs 7) at `crates/engine_editor/src/lib.rs:249`. `engine_editor` installs no hook or logger of its own.
+    - The cause is the test, not a browser path. Its step 8 (save and reopen) is `#[cfg(not(target_family = "wasm"))]`, so `e1_progress.saved_scene` (`state.rs:1936`) is never set on wasm, but the final assertion still expects all 7 E1 steps. The same mismatch exists on wasm32-unknown-unknown, where lib tests are not run.
+    - With that test skipped, the other 15 of the 16 wasip1 lib tests pass. Natively, `engine_editor`'s lib tests pass: 148, with 1 ignored.
+    - The minimal honest fix would be test-only: expect 6 steps where step 8 is compiled out, or assert `saved_scene` only where it runs. Not landed: held for Peter's ruling (hub #3138, case c). No code changed. README verified unaffected.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
