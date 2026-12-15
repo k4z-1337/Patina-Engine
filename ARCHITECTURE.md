@@ -134,3 +134,4 @@ Each frame runs deterministic ordered stages so fixed simulation, UI, and GPU pr
 - [ADR-0010: Phase 2 3D Rendering Pipeline — `engine_mesh`, Unified Light Model, and `M1`–`M9` Delivery](docs/adr/0010-phase2-3d-pipeline.md)
 - [ADR-0011: Patina In-Context Rolling-30s Debugger & World-Comment System](docs/adr/0011-in-context-rolling-debugger.md)
 - [ADR-0012: Shared Scene Commands and Local Stdio MCP](docs/adr/0012-local-scene-command-transport.md)
+- [ADR-0014 (proposed draft, not implemented): Shared Live Session and One Undo History](docs/adr/0014-shared-live-session-and-one-undo-history.md)

@@ -1,0 +1,589 @@
+# ADR-0014. Shared live session and one undo history
+
+Proposed: a draft for Peter's review. Nothing in it is implemented.
+
+This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
+
+## Context
+
+### The command layer today
+
+- `EditorCommand<D>` is the undo core. It has `label`, `apply`, `undo`, `merge_with` and `as_any_mut` (`crates/engine_scene/src/commands.rs:15`). It has no stable ID, no serialization, no permission tier and no actor.
+- `UndoStack<D>` holds boxed commands in `done` and `redone`, plus `saved_depth` and `revision: u64` (`commands.rs:702-708`).
+  - It has no actor field.
+  - Its doc comment says "Bounded", but `record_applied` (`commands.rs:767`) pushes with no cap.
+  - A new edit clears the redo branch.
+  - The revision advances on every edit, merged drag, undo and redo, and an overflow is an error (`commands.rs:759-762`).
+- Both types are generic over the document and `Send + Sync`. Four document types already use them:
+  - scenes;
+  - `MaterialDef` (`crates/engine_scene/src/material/project.rs:149`);
+  - sprite metadata (`crates/engine_sprite/src/project/mod.rs:135`);
+  - save archives (`crates/engine_mcp/src/progress.rs:87`).
+- `SceneEdit` is the serializable wire command (`crates/engine_scene/src/command_bus.rs:22`), a serde enum tagged by `op` with `deny_unknown_fields`. There are two ways to apply one:
+  - **`SceneEdit::execute(history, doc, registry, prefabs, gesture)`** (`command_bus.rs:290-308`) is the interactive path. It does not clone the document, keeps gesture coalescing, and has no `expected_revision` and no dry run. Studio uses it for Inspector edits (`crates/engine_editor/src/state.rs:3145-3156`), single-cell paint (`state.rs:2881`) and scene properties (`state.rs:3236`).
+  - **`SceneTransaction`** (`command_bus.rs:374-437`) is the batch path. It refuses when `expected_revision` differs from `history.revision()` (`command_bus.rs:390`), stages edits on a cloned document, caps a batch at `MAX_BATCH_EDITS: u16 = 256` (`command_bus.rs:16`), and records one `AppliedBatch` on commit. It passes no gesture (`edit.command(None)`, `command_bus.rs:417`), so MCP edits never coalesce. A dry run mutates nothing.
+- MCP checks some edits before the transaction: sprite and tilemap placement bindings (`crates/engine_mcp/src/session.rs:931-949`).
+- `PlaceEntityCommand` takes entity IDs from `doc.next_entity_id` when it is applied, so a re-run can allocate different IDs from the ones its dry run reported.
+- Studio's one `SceneTransaction` caller passes its own counter as `expected_revision: self.undo.revision()` (`state.rs:3188-3190`). That check can never fail.
+- `SceneDocument` has no revision field and no content hash (`crates/engine_scene/src/document.rs:418`). A revision exists only on an in-memory `UndoStack`.
+
+### Studio call sites that skip the serializable bus
+
+Studio pushes typed commands straight onto its stack in several places. These have no op ID, no `expected_revision` and no dry run.
+
+Some have the same effect available over MCP:
+
+- **Entity delete** (`state.rs:3288`). MCP's `entity.delete` builds the same `DeleteEntityCommand` (`command_bus.rs:62`, `:229`).
+- **Recover Crash Autosave** (`state.rs:3717`). MCP's `scene_recover` commits the same `RecoverMapCommand` (`session.rs:1042`).
+- **Attaching an existing behavior and detaching one** (`state.rs:4915`, `:4931`). Over MCP these are `component.set` and `component.remove` on `patina.behavior`, a descriptor MCP registers (`session.rs:254`).
+- **Entity drag** (`move_entity_to`, `state.rs:3037-3045`) and **prefab placement** (`place_prefab_at`, `state.rs:2998-3006`). Prefab placement first probes with an apply and undo on `self.doc` outside the stack (`state.rs:3000-3004`).
+- **Brush footprints and stamps** (`PaintTileCommand::batch`, `state.rs:2838`; `paste_tile_stamp`, `crates/engine_editor/src/selection.rs:192-228`). Over MCP these are up to 256 `tile.paint` edits in one transaction, without gesture coalescing.
+
+Some have no MCP equivalent:
+
+- **Set tileset** (`SetTilesetCommand`, `state.rs:2793`).
+- **Group move and delete** (`GroupEdit`, `crates/engine_editor/src/selection.rs:13`, executed at `:145`). It replaces whole `EntityRecord`s and is defined in `engine_editor`, which MCP links only as a dev-dependency (`crates/engine_mcp/Cargo.toml:39-41`).
+- **Flood fill** (`flood_fill_at`, `state.rs:2906`). It can exceed `MAX_BATCH_EDITS`.
+- **Attaching a starter template** (`state.rs:4889`). It creates a script file and edits the scene in one action.
+
+Prefabs and scripts are edited as whole-document snapshots:
+
+- Prefab edits go into `PrefabDraft`, a `VecDeque<PrefabDocument>` capped at 128 (`crates/engine_editor/src/prefab_editor.rs:13`, `:72`).
+- Script text goes into `undo_stack: Vec<String>` (`crates/engine_editor/src/script_workspace.rs:296`).
+- MCP has no prefab or script-text editing tool. Its `project_file_edit` does rewrite prefab files, and map and prefab recovery copies, when a script is renamed or moved (`crates/engine_mcp/src/schema.rs:197`; `crates/engine_scene/src/file_ops.rs:19-29`).
+
+### Separate histories
+
+**Studio** holds at least these independent histories, each with its own revision:
+
+- the active map (`pub undo: UndoStack`, `state.rs:1015`);
+- one per parked map tab (`MapTabState`, `state.rs:896`; `parked_maps`, `state.rs:1107`);
+- prefab drafts;
+- loop drafts (`state.rs:1108`);
+- per-file material drafts (`state.rs:1130`);
+- per-file sprite drafts (`state.rs:1134`);
+- script snapshots (`undo_script`, `state.rs:5064`);
+- file actions (`undo_file_operation`, `state.rs:6546`);
+- the New Project `ProjectDraft` (`crates/engine_editor/src/new_project.rs:130`).
+
+How Studio routes Undo:
+
+- Ctrl+Z on the Script surface calls `undo_script` (`crates/engine_editor/src/ui.rs:575-592`).
+- Elsewhere Ctrl+Z goes to `StudioState::undo`, which picks the prefab draft, then the loop draft, then the map (`ui.rs:614-619`; `state.rs:3355-3364`).
+- File actions are undone only by the Files panel's button (`crates/engine_editor/src/files_ui.rs:260-270`).
+
+Studio also throws away its map history, and restarts the revision at 0, whenever it replaces the document. There are 13 `self.undo = UndoStack::new()` or `::default()` sites in `state.rs`, for example:
+
+- LDtk and Tiled import (`:1592`, `:1654`);
+- new and opened maps (`:2003`, `:2535`);
+- Discard (`discard_map_document`, `:5987-6007`).
+
+None of these resets can be undone.
+
+**MCP**: each process builds its own `Session` (`crates/engine_mcp/src/lib.rs:33-34`: "Each call owns its history, permission grant and revision counter"). A session holds a scene `history: UndoStack` (`session.rs:174`, created at `:262`), and `undo` and `redo` pop only that stack (`session.rs:872`). The same process also holds:
+
+- material and sprite drafts (`material_undo`, `sprite_import_history`);
+- `sound_loop`'s undo;
+- the `project_file_edit` file-undo stack (`crates/engine_scene/src/project_files.rs:312`);
+- `project_history` (`ProjectDraft`, `crates/engine_scene/src/project/mod.rs:52`, whose counter is `+= 1` unchecked at `:75`);
+- with `--save-archive`, a save-archive `UndoStack<Arc<SaveArchive>>` and its own 128-entry audit (`progress.rs:81-89`, `:216-219`). Studio has no save-archive editor.
+
+The draft code itself states the rule: "Drafts are in-memory state of the process that holds them; one process cannot read another's" (`crates/engine_scene/src/drafts/mod.rs:8-9`).
+
+**One file action spans many histories.** A script rename or move in one host does all of this (`file_ops.rs:8-29`):
+
+- one entry on the host's file-undo stack;
+- one scene edit on every map stack that host holds, active and parked tabs alike;
+- an edit on each held prefab draft;
+- an on-disk rewrite of every other map, every prefab file, and the map and prefab recovery copies, including copies another running process owns.
+
+**Revisions do not cross processes.** Every stack's revision starts at 0, so `expected_revision` cannot detect a conflict between Studio and MCP. It only detects staleness within one stack (`session.rs:375`).
+
+**What is on disk today:**
+
+- Edit history is not written to disk.
+- A durable, versioned record with actors does exist for upgrades: `.patina-upgrade/<id>/record.json` (`RECORD_FORMAT = "patina.upgrade_record"`, `RECORD_VERSION: u32 = 1`), with `actor`, `closed_by` and `restored_by` (`crates/engine_upgrade/src/fs.rs:12-14`, `:43-44`; `restore` at `:824`).
+
+The README says: "Each Studio or agent session keeps its own undo history for now; a shared live session is still to come" (`README.md:5`).
+
+### Locks
+
+There are four lock families.
+
+**`.patina-mcp.lock`** (`session.rs:24-40`) is taken with `File::try_lock` and held for the session's life (`writer: Option<File>`, `session.rs:187`).
+
+- Nothing is written into it: no PID, actor, expiry or stale detection.
+- On Unix it is an advisory `flock`. On Windows `LockFileEx` makes it mandatory for its byte range, though the file is empty.
+- A writable `--stdio` or `--batch` scene host takes it (`session.rs:242`; `crates/engine_mcp/src/project.rs:64`). A second one fails at startup with "could not acquire project writer lock" (`crates/engine_mcp/tests/stdio.rs:264-269`).
+- A `--write` host on an empty or uncreated project opens `Workspace::Cold` and takes no lock (`project.rs:71-81`), even though `project_create` writes files.
+- During a project upgrade reopen the lock is released (`release_for_reopen`, `session.rs:344-349`; `project.rs:284`) and taken again afterwards (`project.rs:293`). If the re-take fails, the session becomes read-only and the call returns `reopen_failed` with "This session can no longer write" (`project.rs:244-256`). Between release and re-take, another writer can take the lock.
+- Studio never takes or checks it. A grep of `crates/engine_editor/src` for `patina-mcp.lock` finds nothing.
+
+**`.patina-material.lock`** (`crates/engine_scene/src/material/project.rs:253-273`) and **`.patina-sprite.lock`** (`crates/engine_sprite/src/project/files.rs:81`) are blocking locks, held only for a save. The save compares the file with its baseline under the lock.
+
+**`.patina-upgrade/lock`** (`crates/engine_upgrade/src/fs.rs:46-49`, `:304-350`) is the closest precedent for leases:
+
+- it is created with `create_new` and holds `"{actor} {unix_seconds}"`;
+- it is taken over when older than `LOCK_STALE_AFTER_S: u64 = 600`;
+- it fails with `upgrade.busy`;
+- it is removed on `Drop`;
+- Studio takes it as `"studio"` (`crates/engine_editor/src/project_upgrade.rs:13`).
+
+ADR-0012 states that "Unrelated programs may edit the file independently" (`docs/adr/0012-local-scene-command-transport.md:22`).
+
+### Transport, actors, tiers and audit
+
+- **Transport.** It is stdio or batch JSON only: `patina-mcp (--stdio | --batch) --project DIR [--scene ...] [--write] [--execute]` (`crates/engine_mcp/src/main.rs:29`). Each client launches its own process.
+  - The library entry points take `input: impl BufRead, output: impl Write` (`lib.rs:33-64`), so the protocol does not depend on stdio.
+  - No local socket, pipe or listener exists in `engine_mcp`, `engine_editor` or `engine_scene`. MCP's only sockets are the execute-tier game-networking checks (`crates/engine_mcp/src/net.rs:41`). Studio has no attach or listen option.
+- **Async runtime.** Studio and `patina-mcp` already link tokio, quinn and rustls natively through `engine_net`'s `quic` feature (`crates/engine_editor/Cargo.toml:55`; `crates/engine_mcp/Cargo.toml:29`; `crates/engine_net/Cargo.toml:16`). The Wasm and game builds are kept clean by cfg gating. CI's `cargo tree` guard checks only for rapier today (`.github/workflows/browser-2d.yml:157-161`).
+- **Actors.** An actor is a self-reported label and is not authenticated. There are several spellings:
+  - an MCP scene session uses `stdio:<clientInfo.name>`, cut to 100 characters (`protocol.rs:60`; `session.rs:315-316`);
+  - batch mode uses `stdio`, or `stdio:batch` after an upgrade reopen (`session.rs:265`; `project.rs:91-92`, `:237`, `:261-264`);
+  - Studio uses `studio` for upgrades and project drafts.
+- **Permissions.** They are two launch booleans, `write` and `execute` (`lib.rs:58-61`). Tool access is `Read | Write | PreviewOrWrite | Execute` (`crates/engine_mcp/src/schema.rs:69-74`).
+  - There is no `Destructive` tier, and every tool advertises `"destructiveHint": false` (`protocol.rs:81`).
+  - A read-only grant can already dry-run writes: `transaction` requires a writer only when `!dry_run` (`session.rs:903-906`).
+- **Audit.** It is an in-memory `VecDeque` of `{actor, tool, label, revision}` capped at `AUDIT_LIMIT = 128` (`session.rs:16`, `:188`, `:398`), returned by `history_list` (`session.rs:866`).
+  - Only successful calls are recorded; refusals are not.
+  - The audit is lost when the process exits.
+  - Studio keeps no actor or audit for scene, prefab, script, loop or file edits.
+  - Idempotency keys cover the last 16 commits, in memory (`session.rs:17`).
+- **`revision_conflict`** is shared by five producers: scene, material, sprite, save archive and sound loop. It already carries `code`, `message`, `path`, `hint`, `expected` and `actual` (`session.rs:21-23`, `:88-97`).
+  - Its `path` is the argument name `"expected_revision"`.
+  - Sound loop's `expected` and `actual` are SHA-256 strings, not decimal numbers.
+- **Document scope.** An MCP scene session is fixed to one map for its life (`doc` and `relative`, `session.rs:173-185`). No tool opens another map.
+
+### How changes cross between processes today
+
+They cross only through files.
+
+- **No file-system watcher.** No document watcher exists, and `notify` is not in `Cargo.lock`. Polling exists only for:
+  - runtime asset hot reload (`crates/engine_assets/src/lib.rs:631`, `:1200-1202`);
+  - sprite import checks (`crates/engine_sprite/src/project_checks.rs:30-33`);
+  - Studio's re-judging of the map's crash-recovery copy (`RecoveryStamp`, `state.rs:973-984`, `:3652-3677`).
+- **MCP saves check first.** MCP keeps the map's text as `baseline` (`session.rs:186`). `scene_save` refuses with `external_change` when the disk differs (`session.rs:1066-1069`; message at `:154`), then writes with `write_replacement` (`session.rs:1086`).
+  - Studio ignores MCP's lock, so a Studio write can land between that compare and the replace.
+- **Studio's map saves do not check the disk.** `save_scene_to` writes at `state.rs:3440`, and `save_map_document` (`state.rs:5973-5980`) serves per-tab save (`:6022`) and Save All (`:6082`).
+  - Their only pre-save check is another dirty tab of the same map (`state.rs:5467-5478`).
+  - A Studio save after an MCP save therefore silently overwrites the MCP edits, while an MCP save after a Studio save is refused.
+  - A Studio map save also saves every referenced script draft (`save_all_drafts_under`, `state.rs:3440-3462`). Script saves check nothing on disk (`script_workspace.rs:500-516`). Prefab saves check for "changed on disk" (`prefab_editor.rs:177`).
+- **Recovery copies are shared by design.** Every host's save clears the saved map's recovery copy (`SceneDocument::save_to_path` → `clear_map_recovery`, `document.rs:642-644`, `:916-922`). MCP offers and recovers it too (`scene_recover`). ADR-0012 accepted this "as Studio's save does" (`0012:22`, `:24`, `:38`).
+  - Studio rewrites map, script, prefab and loop recovery copies every 60 s (`state.rs:3804`, `:3822-3840`, `:3846`).
+  - So a Studio autosave can race an MCP save that is clearing the same copy.
+- **Upgrades check only their own host.** `project_upgrade` checks only its own session's unsaved work (`project.rs:228-231`; `crates/engine_mcp/src/upgrade.rs:100-122`). A running Studio's unsaved maps and drafts are invisible to it, although `fs.rs:16-18` expects hosts to "require them saved before applying".
+- **What the tests cover.** Most parity tests run Studio and MCP one after the other, on separate copies or on one directory. One test runs a Studio-side `ProjectMaterial` beside a live MCP client on one directory: MCP saves, and the Studio-side save is refused as "changed on disk" (`crates/engine_mcp/tests/cases/material.rs:40-67`). No test has two hosts hold and edit the same map at once.
+
+### ADR-0012
+
+ADR-0012 is "Accepted 2026-12-10 for the first headless editing slice of MCP-0" (`docs/adr/0012-local-scene-command-transport.md:3`). Its open points:
+
+- It asks for an SDK re-evaluation "when adding server notifications, cancellation and attached Studio sessions" (`:11`).
+- It says live cross-client undo "needs a shared running Studio session", and it leaves durable audit and persistent event cursors open (`:48`). No event cursor exists today.
+
+Elsewhere:
+
+- `TODO.md:82` marks MCP-4 as "Not implemented (local single-writer lock only today)". Its acceptance is "Two editors resolve a deliberate conflict and undo the accepted edit."
+- `docs/design/EDITOR_DESIGN.md:103` lists collaborative editing under "Later".
+
+## Problem
+
+A human in Studio and agents over MCP cannot edit one project live:
+
+- They hold separate copies and separate histories.
+- An agent edit cannot be undone in Studio, and a Studio edit cannot be undone over MCP. AGENTS.md MCP rule 5 calls both bugs.
+- A conflict between them is not detected as a conflict.
+- Studio can silently overwrite a map an agent saved.
+
+## Goals
+
+- **One session, one history.** There is one live session per project. Every attached client, Studio or MCP, applies commands to the same in-memory documents through one command layer and one history.
+- **Actors.** Every history entry names its actor. Any client whose scope covers an entry can undo it, subject to the dependency rules below.
+- **Structured conflicts.** A conflicting edit is refused with a structured, actionable error: stable code, document path and field path, expected and actual base revision, the other actor and entry, and a fix hint.
+- **Parity.** Leases, presence, scoped access and approvals are commands and reads, with Studio/MCP parity.
+- **CI.** The acceptance test runs headless in CI.
+
+## Non-goals
+
+- **Local only.** There is no public endpoint, no TCP or UDP port, no loopback listener, and no LAN or multi-machine collaboration. A session belongs to one machine and one OS user.
+- **No identity.** There are no accounts, login or identity provider. Actor names stay labels.
+- **Simulation untouched.** Simulation, tick order and determinism do not change. Session code never feeds simulation.
+- **No game linking.** The session host and its IPC code never link into a shipped game or the Wasm build, and they add no async runtime of their own. `engine_mcp`'s dependencies are already under `cfg(not(target_family = "wasm"))` (`crates/engine_mcp/Cargo.toml:16`).
+- **No 3D editing.** It is not in scope, but paths, IDs and conflict rules stay dimension-agnostic.
+
+## Decisions needed
+
+### (a) Session host, process model and local transport
+
+**Option 1: Studio hosts, and `patina-mcp` bridges to it.**
+
+- Documents and the one history live in the Studio process. `patina-mcp --stdio` finds a live session for the canonical project root and forwards tool calls over local IPC, reusing the transport-agnostic `serve` entry points (`lib.rs:33-64`).
+- With no Studio running, `patina-mcp` hosts the session itself, headless.
+- For: MCP client configuration stays as ADR-0012 has it, and Studio keeps direct access to its documents for brushes and drags.
+- Against: there are two hosting code paths, the Studio frame loop must apply incoming commands, and agents lose the session when Studio closes.
+
+**Option 2: a dedicated session host process.** Studio and every bridge are clients of it.
+
+- For: one hosting path, with Studio and agents treated alike.
+- Against: Studio becomes a client of its own documents. Studio mutates `doc` and `undo` directly in many places, so this means a large `StudioState` refactor. It also adds a process to manage and a round trip on every drag frame.
+
+**Option 3: file coordination only.** A shared journal file and lock files, with each process replaying the journal.
+
+- For: no IPC.
+- Against: it needs polling, because no watcher exists. Every process needs merge logic, the journal is a durable format from day one, and it never gives one live history.
+
+**Recommendation: Option 1, with the host as a library.**
+
+- The host is a new editor-only crate that depends on `engine_scene`. No runtime crate depends on it.
+- Studio embeds it, and `patina-mcp --host --project DIR` embeds it when headless.
+- There is exactly one host per canonical project root. The host takes `.patina-mcp.lock`, so a writable `patina-mcp` from today still fails fast instead of forking the session.
+  - The Cold `--write` path must take the lock too.
+  - The release-and-retake window during an upgrade reopen must close.
+- **Rendezvous.** A record named by `engine_core::digest::sha256_hex` of the canonical root (as `crates/engine_sprite/src/project/sound_loop.rs:86` uses it) holds the endpoint and a random per-session token. It sits in a per-user directory only the user can read. No per-user Patina settings or runtime directory exists today (the only per-user read is `crates/engine_platform/src/accessibility.rs:110-137`), so this is new infrastructure, and macOS and Windows have no `XDG_RUNTIME_DIR`. The upgrade lock's `"{actor} {unix_seconds}"` and stale takeover are the format precedent.
+- **Transport.**
+  - On Unix, a Unix domain socket in that directory.
+  - On Windows, a named pipe opened as the first instance with `PIPE_REJECT_REMOTE_CLIENTS` and an ACL for the current user.
+  - Never TCP or loopback: any local process, and a browser page, can reach a loopback port.
+- **The Windows pipe needs a dependency decision.** `std` has no named-pipe server. tokio 1.54.1 with `net` is already in the lock and linked into both hosts (`Cargo.toml:100`), and its `ServerOptions` offers `first_pipe_instance` and `reject_remote_clients`. A custom ACL, however, needs `create_with_security_attributes_raw`, which is `unsafe`, and `engine_mcp`, `engine_editor` and `engine_scene` forbid `unsafe_code`. The choices:
+  - a small reviewed `unsafe` island in the new crate;
+  - a reviewed crate;
+  - accepting the default ACL plus the token.
+- **The token** is a same-user guard, not authentication of people.
+- **Change feed.** No event cursor exists today; this ADR adds one. Agents poll it first. Per ADR-0012:11, attaching Studio sessions (Phase 2) is when the MCP SDK must be re-evaluated, not later.
+
+### (b) Leases
+
+Granularity options:
+
+1. **Project lease.** Simple, but it blocks everyone.
+2. **Document lease.** One map, prefab, script or material path.
+3. **Entity or field lease.** Fine-grained, but costly to track, and it duplicates conflict detection.
+
+Duration options: a TTL renewed by heartbeat, or held until released.
+
+**Recommendation:**
+
+- Leases are optional and advisory. The host enforces them for writes by others, and they never block reads.
+- Use document granularity, with an optional entity-ID list later.
+- **Lease keys.** A lease is keyed by the document's canonical path, not by `plain_rel`. `plain_rel` resolves no links (`crates/engine_scene/src/project_path.rs:74-79`), so one file could otherwise be leased under two spellings. MCP already keeps the canonical `path` apart from `opened` (`session.rs:181-185`, `:384-395`), and Studio has `written_map_key` (`state.rs:5426-5472`).
+- **Ending a lease.** A lease ends on release, on disconnect, or when its TTL lapses without renewal. The bridge renews it while connected. The TTL is Peter's call (suggested 30 s).
+- **Breaking a lease.** A human in Studio can always break one, and the break is audited.
+- **Revision checks still apply.** An edit without a lease still passes the revision checks in (d).
+- **Where leases matter most.** They matter most for what cannot merge:
+  - script text and prefab snapshots;
+  - file actions that rewrite many files.
+- **Refusal.** The refusal code is `lease_held`, with the path, the holder actor, the expiry and a hint.
+- **Tiers.** Taking a lease is a write, releasing is a write, and breaking is destructive.
+
+### (c) Presence
+
+1. **None.** Leases and conflicts only.
+2. **Connected actors only.** Each actor's label, kind (Studio or agent), granted tiers, scope and connection time.
+3. **Option 2 plus activity.** Adds each actor's open documents, held leases and pending proposals, plus Studio's selection and viewport.
+
+**Recommendation: Option 3.**
+
+- Read parity (MCP rule 4) already requires agents to see selection and viewport.
+- Ship connected actors, open documents and leases first. Add selection and viewport in the Studio phase.
+- Expose presence through one MCP read tool (name to be decided, for example `session_presence`) and a Studio panel fed by the same data.
+- Presence is not undoable and not durable.
+
+A prerequisite: an MCP session today holds one map for life and cannot open another. "Open documents" for agents needs a document-open capability first. That is MCP's map-switching gap.
+
+### (d) Conflict detection and resolution
+
+**Detection.** Each document gets a host-owned `u64` revision, and every mutating command carries the `base_revision` it was planned against. These replace today's per-stack counters as the concurrency token. Two prerequisites:
+
+- Studio's resets to revision 0 (Context) must become commands, or must bump the document revision rather than restart it.
+- Studio's interactive edits must carry a base too. `SceneEdit::execute` has none today.
+
+An alternative token already works across processes: the sound loop sidecar's revision is the SHA-256 of its text (`crates/engine_sprite/src/project/sound_loop.rs:82-88`, checked by MCP's `sound_loop set`). A content hash needs no host, but it is a whole-document token.
+
+Detection granularity options:
+
+1. **Document-level.** Any intervening change to the document is a conflict. Simple, but it over-reports. For example, an agent's tile paint would conflict with a human moving an unrelated entity.
+2. **Path-level.** Per document, the host keeps the revision at which each touched path last changed. A command conflicts only if a path it touches changed after its base.
+   - Example paths: `scene/entities/<id>/components/<component>/<field>`, a tile layer and chunk, a scene property.
+   - Whole-document and whole-entity commands touch everything under them: `RecoverMapCommand` swaps the whole document (`commands.rs:676-690`), `GroupEdit` stores whole records, and `asset_paths.use_slash` rewrites many entities.
+3. **Path-level plus automatic rebase.** Non-overlapping commands are re-run on the current document and reported as rebased.
+
+Resolution options:
+
+- reject, and the client re-reads and resubmits;
+- merge non-overlapping edits automatically;
+- route the edit to approval (e).
+
+**Recommendation:**
+
+- Start with document-level detection and rejection. Add rebase in a later phase.
+- **A rebase is more than re-running the transaction.** It must:
+  - run MCP's checks that sit outside the transaction (`session.rs:931-949`);
+  - use an entry point that skips the revision equality refusal (`command_bus.rs:390`);
+  - report entity IDs again, since a re-run can allocate different ones.
+- Never merge field values, and never let the last writer win.
+- Drag coalescing (`merge_with`) only merges entries from the same actor and gesture.
+- **Error shape.** `revision_conflict` already has `path = "expected_revision"` and a hint. Changing what `path` means would change a field agents already parse, across five producers. Recommend leaving `path` alone and adding `document`, `conflict_path` and `by` (actor and entry), stated in the tool docs as an additive change.
+- **Saving moves to the host.** Only the host writes a document's file. The host keeps MCP's `external_change` check for edits made outside Patina. Studio's unchecked saves go away for attached sessions.
+- **Recovery copies.** The recovery-copy rules of ADR-0012:22, :24 and :38 stay. In a shared session, recovery copies become the host's alone, which removes the race between autosave and clearing. That needs an amendment to ADR-0012, and this ADR proposes one.
+
+### (e) Approvals
+
+1. **None beyond launch grants.** This is today's model.
+2. **Tier-based.** Agent commands in the destructive and execute tiers become proposals that a human accepts in Studio. Read and write commands apply directly and stay undoable.
+3. **Review mode.** Every agent write is a proposal.
+
+**Recommendation:** Option 2 by default, with Option 3 as a per-session switch the human sets in Studio.
+
+This needs a `Destructive` tier, which does not exist. Choosing the destructive commands is part of this work, for example:
+
+- `entity.delete`;
+- Trash;
+- upgrade apply;
+- overwriting a file;
+- breaking a lease;
+- changing a scope.
+
+**How a proposal works:**
+
+- A proposal stores its dry-run result (`PlannedChange` with `before` values exists) together with the proposer, its `base_revision` and its scope. A read-only grant can already dry-run (`session.rs:903-906`).
+- Studio lists proposals with their diff, and the human accepts or rejects each one.
+- Acceptance re-runs the command under (d), including fresh entity-ID allocation, so a proposal's reported IDs are not binding. A stale proposal goes back to its proposer as `revision_conflict`.
+- The history entry records both the proposer and the approver.
+
+**Who approves:**
+
+- Only the actor bound to the Studio host can approve. Agents cannot approve their own proposals or each other's.
+- A headless session has no human. Its launch grants act as pre-approval, as today. Without such a grant, a proposal is refused with a stable code and the hint "launch with the tier or attach Studio".
+
+### (f) Scoped access
+
+1. **Launch flags only.** Today's `--write` and `--execute`, for the whole project.
+2. **Per-connection scope.** Path globs over canonical paths, plus document kinds and tiers. The owner sets the scope at launch for headless use, and the human sets or narrows it in Studio when an agent attaches.
+3. **Per-request capability tokens.**
+
+**Recommendation: Option 2.**
+
+- The host checks scope before validation. A refusal is `scope_denied`, with the path, the required scope, the granted scope and a hint.
+- Changing a scope is destructive. Only the Studio actor or the launch owner may do it, and it is audited.
+- A grant is not project data, so scopes live in per-user local settings. That store does not exist yet (see (a)).
+- Scope and presence are readable over MCP.
+
+### (g) One undo history
+
+Model options:
+
+1. **Global linear.** Ctrl+Z undoes the newest entry from anyone. Simple, but a human's Ctrl+Z could take back an agent's edit in another document.
+2. **Per-document linear, shared by all actors.** This matches today's per-map scoping, but file actions still span documents.
+3. **One session log with selective undo.** Each entry has a session-wide `u64` ID, an actor, its documents and the paths it touched. "Undo" picks an entry, and views such as "newest in this document" or "my newest" filter the one log.
+
+**Recommendation: Option 3.**
+
+- **Dependency rule.** An entry can be undone or redone only if no later live entry touched an overlapping path. Removing an entity overlaps every path under it, and spawning an entity overlaps every later edit to it. Otherwise the result is `undo_conflict`, which lists the dependent entries with their actors and a hint.
+- **Cascades.** A cascade is an explicit choice: the dependents are undone first, newest first, as one atomic transaction. It is never silent.
+- **"Undo the accepted edit"** means undoing a named entry ID. Any client whose scope covers the entry's paths may do it. The undo is itself a new entry with its own actor.
+- **Studio's Ctrl+Z** undoes the Studio actor's newest undoable entry in the active document. A History panel lists every actor's entries and offers selective undo, which satisfies MCP rule 5 both ways.
+- **MCP `undo`** gains an entry ID. Without one, it keeps today's meaning: this actor's newest entry.
+- **Redo is per actor.** One actor's new edit no longer clears another actor's redo, as `commands.rs:767` does today.
+- **File actions.** A file action becomes one entry spanning every document it changes.
+
+What this needs from the command layer (MCP rule 2):
+
+- Every command is serializable, with a stable op ID, a declared tier and its touched paths.
+- Studio's direct call sites (Context) move onto the serializable path. The tileset, group, flood-fill and template-attach commands also get MCP-expressible forms.
+- The document kinds whose types already fit `UndoStack<D>` (scene, material, sprite, save archive) join first. Prefab and script snapshots, loops and the file-undo stack either get commands or stay explicitly outside the first slices.
+- The 13 history resets become commands, or are refused in a shared session.
+- The log gets a memory policy: a cap, with an explicit record that the oldest entries were dropped. `UndoStack` has no cap today despite its doc comment.
+
+### (h) Crash and disconnect recovery
+
+**When a client disconnects or crashes:**
+
+- its leases end;
+- its committed entries stay, because they live in the host's documents;
+- its pending proposals stay, marked disconnected, until the human acts on them.
+
+A transaction is atomic in the host, so nothing is ever half-applied.
+
+**When the host crashes, the options are:**
+
+1. **Today's recovery copies only.** These are Studio's 60 s copies for maps, scripts, prefabs and loops (`state.rs:3804`, `:3822-3840`). The history and audit are lost.
+2. **An append-only session journal.** It records each committed command with its actor, entry ID and base revision. On restart it is replayed onto the last saved files, and it doubles as the durable audit that ADR-0012:48 leaves open.
+3. **Periodic snapshots plus the journal.**
+
+**Recommendation:** Option 1 until the journal phase, then Option 2. The journal should align with the upgrade record's format conventions (`patina.upgrade_record`, versioned, actor-attributed). It is a durable format under the hard rules:
+
+- a format version and an `engine_upgrade::Format` step;
+- fixtures, with golden bytes identical on native and `wasm32`;
+- fixed-width fields and checked lengths;
+- deterministic replay.
+
+**When the host is gone,** attached bridges get a stable `session_host_gone` error. They never promote themselves to host with stale documents.
+
+### (i) What stays local to each process
+
+- **Not shared and not in the history:**
+  - viewport camera and zoom;
+  - panel layout;
+  - egui widget state, including the per-widget text undo cleared at `crates/engine_editor/src/script_ui.rs:702`;
+  - the console;
+  - Play and debug sessions.
+- **Selection.** Each process keeps its own, published read-only through presence. It is not a shared, undoable document.
+- **Play.** Studio refuses Undo during Play today (`state.rs:3355`). Recommend that the host keeps accepting document edits while a client plays, and that Play keeps the snapshot it started from.
+- **Read parity (rule 4).** Viewport and selection stay readable over MCP, through presence or the existing read and capture tools.
+
+## Acceptance test
+
+The test is headless: no window and no GPU. It runs under `cargo test -p engine_mcp`, using the existing dev-dependency on `engine_editor` for the Studio side. The new names below (`--host`, `session_presence`, entry IDs, `undo_conflict`, `by`, `conflict_path`, `document`) are proposals. Everything else exists today: `session_info`, `transaction_apply`, `component.set`, `history_list`, `undo`, `scene_save`, `revision_conflict`, `--stdio`, `--project`, `--scene` and `--write`.
+
+**Fixture.** A small project copied into a temp directory, with map `scenes/start.scene.json` holding an entity `E` with `engine.transform`, and a tile layer `Ground`.
+
+**Scenario A: Studio and one agent** (MCP-4's "two editors").
+
+1. Start a `StudioState`-backed host on the fixture as actor `studio`. Attach `patina-mcp --stdio --project DIR --scene scenes/start.scene.json --write` as `stdio:agent-a`.
+   - Both read `session_info`, which shows the document revision `R0`.
+   - Both see two connected actors through presence.
+2. Studio sets `E`'s `engine.transform/xy` to `[10,0]` through its drag path, at base `R0`.
+   - The revision becomes `R1`.
+   - Entry `h1` has actor `studio`.
+3. The agent sends `transaction_apply` with `component.set` on the same field, value `[20,0]`, `expected_revision: "R0"` and `dry_run: false`. Assert the refusal carries:
+   - `code: "revision_conflict"`;
+   - `path: "expected_revision"`;
+   - `document: "scenes/start.scene.json"`;
+   - `conflict_path: "scene/entities/<E>/components/engine.transform/xy"`;
+   - `expected: "R0"` and `actual: "R1"`;
+   - `by: {actor: "studio", entry: "h1"}`;
+   - a non-empty `hint`.
+
+   Then assert that the document, the revision and the history are unchanged. Recording the refusal in the audit is new behaviour, so it is asserted only once it is built.
+4. Resolution:
+   - The agent re-reads, then commits `[20,0]` at `R1` with `dry_run: true`. The revision does not move.
+   - It commits again with `dry_run: false`. The revision becomes `R2`, entry `h2` has actor `stdio:agent-a`, and Studio's in-memory value is `[20,0]` with no file reload.
+5. Studio undoes entry `h2` by ID.
+   - `xy` is `[10,0]` and the revision is `R3`.
+   - Entry `h3` records actor `studio` undoing `h2`.
+6. The agent tries to undo `h1`.
+   - Assert `undo_conflict` listing `h3`, which touched the same path.
+   - The agent then cascades `h3` and `h1` as one transaction, and the value returns to the original.
+7. The agent's `history_list` shows `h1`, `h2`, `h3` and the cascade. Each entry has its actor, tool, label, revision and documents.
+8. The host saves. The file on disk equals the host document, and no `external_change` is raised.
+
+**Scenario B: two agents.**
+
+- Start `patina-mcp --host` on the fixture and attach `stdio:agent-a` and `stdio:agent-b`.
+- Repeat steps 2 to 7 with agent A in Studio's place. B undoes A's accepted edit, and A undoes B's.
+- Kill agent A while it holds a document lease. Assert that B can take the lease after the TTL, and that the document is unchanged.
+
+**Pointer-width checks.** Entry IDs and revisions travel as decimal strings. One case uses an entry ID and a revision near `u64::MAX`, as ADR-0012 does for entity IDs.
+
+**Does Scenario B alone count toward MCP-4?** It does not. ADR-0012:48 and MCP-4 name a shared running Studio session, so MCP-4 stays "Not implemented" until Scenario A passes.
+
+## Phasing
+
+**0. Prerequisites.** Each one is useful alone.
+
+- Studio's map saves (`save_scene_to` and `save_map_document`) check the disk against a baseline, as MCP's does. This ends today's silent overwrite of a map an agent saved. It is a reproducible data-loss bug and could be a slice on its own (see "Found while drafting").
+- `project_upgrade` learns that another host holds unsaved work, or refuses while another host is attached.
+- The Cold `--write` path takes the lock. The release-and-retake window during an upgrade reopen closes.
+- Add a `Destructive` tier.
+- Move Studio's direct call sites onto the serializable path, and give the tileset, group and fill commands MCP-expressible forms.
+- Give history entries an actor, an entry ID and their touched paths.
+- Reconcile the actor spellings.
+
+**1. Headless shared slice.**
+
+- A headless host serves several stdio bridges over local IPC, for one map.
+- One session log with actors; document-level conflict detection with rejection; undo by entry ID across clients; an in-memory audit.
+- Scenario B passes. This does not count toward MCP-4.
+
+**2. Studio attaches.**
+
+- Studio hosts or attaches, and gains the History panel and the new Ctrl+Z.
+- The ADR-0012 SDK re-evaluation happens here.
+- Scenario A passes, and only then does MCP-4 change status.
+
+**3. Leases, presence, scopes and approvals.** MCP document-open comes first.
+
+**4. Rebase, journal and the remaining document kinds.**
+
+- Path-level rebase.
+- The durable journal and audit, with host-crash replay.
+- The other document kinds: prefabs, scripts, loops, file actions and save archives.
+
+README and HANDOFF change in each phase that changes what users see. The README's "each session keeps its own undo history" stays true until Phase 2 ships.
+
+## Risks
+
+- **Studio refactor.** `StudioState` mutates `doc` and `undo` directly across many paths, and resets history in 13 places.
+- **Interactive performance.** Interactive edits must keep the non-cloning `SceneEdit::execute` path. `SceneTransaction` clones the whole document per batch, which at drag rate on large scenes (up to 32 MiB, ADR-0012:38) may miss the frame budget. Measure before Phase 2.
+- **Identity.** Actor labels are self-reported. Any process of the same OS user can attach and claim any name. The token stops other users only.
+- **Platform IPC.**
+  - Unix socket paths have a length limit.
+  - The Windows pipe ACL may need an `unsafe` island or a dependency.
+  - A rival process could squat the pipe name.
+  - macOS and Windows have no runtime directory.
+- **Split brain.** A host that loses the lock, the upgrade reopen window, or an old `patina-mcp` with no attach support.
+- **Linking.** Shared code could pull session code into a game or Wasm build. Extend CI's `cargo tree` guard, which checks only for rapier today, to the new crate.
+- **History memory.** History memory is unbounded until the log is capped, and the journal becomes a durable format with migration duties.
+- **Snapshot documents.** Script text and prefab snapshots cannot merge until they have commands.
+
+## Who decides
+
+**Peter (engineering):**
+
+- the host model and IPC mechanism, and how Windows pipes are secured;
+- the editor-only crate boundary;
+- lease granularity, keys and TTL;
+- document or path conflict detection, and the rebase policy;
+- the conflict error's shape;
+- the undo model and Ctrl+Z;
+- which commands are destructive;
+- the presence fields;
+- the journal format;
+- the ADR-0012 amendment for recovery copies;
+- the phasing, and whether the Phase 0 data-loss fix goes first.
+
+**Matthew:**
+
+- anything that exposes a session beyond the local machine (a port, LAN or remote attach);
+- multi-machine collaboration;
+- accounts, identity or authentication of people;
+- licensing of any new dependency or of the feature;
+- any change that would weaken the AGENTS.md hard rules, for example an approval path that exists only in the GUI.
+
+## Consequences
+
+- **Studio and agents share documents and one history.** The README's "Each Studio or agent session keeps its own undo history" stops being true only when Phase 2 ships. It changes then, not before.
+- **Commands.** Every mutating command becomes serializable, tiered and path-declaring, which closes several parity gaps along the way.
+- **Revisions.** The revision becomes a per-document value the host owns.
+- **Saving.** Saving moves to the host, which removes the cross-process overwrite and recovery-copy races for attached clients.
+- **Journal.** Once added, the journal is a project-adjacent durable format with upgrade obligations.
+
+## Found while drafting
+
+These are reported for Peter. Nothing was changed.
+
+- **Silent overwrite.** A Studio map save overwrites a map an MCP session saved, with no check (`state.rs:3440`, `:5973-5980`). Not yet reproduced by a test.
+- **Upgrade blind spot.** `project_upgrade` cannot see a running Studio's unsaved work (`crates/engine_mcp/src/project.rs:228-231`).
+- **Unlocked writer.** A Cold `--write` MCP host writes project files without the writer lock (`project.rs:71-81`).
+- **Unchecked counter.** `ProjectDraft`'s revision counter increments unchecked (`crates/engine_scene/src/project/mod.rs:75`).
+
+## Not decided, not implemented
+
+Nothing in this ADR is implemented. None of these exist today:
+
+- a session host, local IPC or an attach mode;
+- an event cursor;
+- leases, presence, scopes, proposals or approvals;
+- a `Destructive` tier;
+- actors on edit-history entries, or undo by entry ID;
+- path-level change tracking;
+- a durable edit journal or audit;
+- host-crash replay.
+
+Every recommendation above is undecided, as are:
+
+- how the Windows pipe is secured;
+- the lease TTL;
+- the history cap;
+- the destructive-command list;
+- whether prefab and script editing join the command layer before or after Phase 2.
