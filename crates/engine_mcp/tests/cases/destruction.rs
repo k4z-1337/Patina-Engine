@@ -1391,7 +1391,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
         &player("PATINA_WEB_PLAYER"),
     )
     .unwrap_err();
-    assert!(e.contains("authored_scene_destruction"), "{e}");
+    assert!(e.message.contains("authored_scene_destruction"), "{e}");
     // A scene without destructibles never carries the destruction player.
     let mut plain = doc.clone();
     for record in plain.entities.values_mut() {
@@ -1407,7 +1407,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
         &with,
     )
     .unwrap_err();
-    assert!(e.contains("no destructibles"), "{e}");
+    assert!(e.message.contains("no destructibles"), "{e}");
     assert_eq!(
         player_for_scene(&plain, &studio.registry, &studio.prefabs),
         "authored_scene"
@@ -1470,7 +1470,13 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
             )
             .unwrap_err(),
         ] {
-            assert!(e.contains(want), "{want}: {e}");
+            assert!(e.message.contains(want), "{want}: {e}");
+            if want == "no engine.transform" {
+                let finding = engine_scene::destruction::no_place(first.0);
+                assert_eq!(e.code, finding.code);
+                assert_eq!(e.path, finding.path);
+                assert_eq!(e.entity.as_deref(), Some(finding.entity.as_str()));
+            }
         }
     }
     if let Some(desktop) = ExportTarget::host_desktop() {
@@ -1484,7 +1490,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
             &player("PATINA_NATIVE_PLAYER"),
         )
         .unwrap_err();
-        assert!(e.contains("authored_scene_destruction"), "{e}");
+        assert!(e.message.contains("authored_scene_destruction"), "{e}");
     }
     // Over MCP too, the uncooked destructible is refused before anything is written.
     let mut uncooked = doc.clone();
@@ -1717,7 +1723,7 @@ fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
             )
             .unwrap_err(),
         ] {
-            assert!(e.contains(want), "{want}: {e}");
+            assert!(e.message.contains(want), "{want}: {e}");
         }
     }
     // The plain player would stand it unrun.
@@ -1731,7 +1737,7 @@ fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
         &player("PATINA_WEB_PLAYER"),
     )
     .unwrap_err();
-    assert!(e.contains("authored_scene_destruction"), "{e}");
+    assert!(e.message.contains("authored_scene_destruction"), "{e}");
     // Over MCP, a missing file is refused alike, dry run and export.
     let mut missing = doc.clone();
     missing.entities.get_mut(&house).unwrap().components.insert(
@@ -1899,7 +1905,7 @@ fn a_scene_whose_script_hits_its_destructible_exports_from_studio_and_mcp_alike(
             .unwrap_err(),
         ] {
             assert!(
-                e.contains("behaviors/wall.pscript") && e.contains("PS0"),
+                e.message.contains("behaviors/wall.pscript") && e.message.contains("PS0"),
                 "{bad}: {e}"
             );
         }

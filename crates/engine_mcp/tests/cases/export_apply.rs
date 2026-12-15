@@ -109,16 +109,11 @@ fn settings_export_judges_first_are_refused_first_in_plays_words() {
         let want = format!("Scene entity 2 component {component}: {play_words}");
         let mut c = open(&root, true);
         assert_eq!(export_error(&mut c), Some(want.clone()), "{component}");
-        let refused = export(&mut c, "0", false);
-        assert_eq!(
-            (&refused["code"], &refused["message"], &refused["path"]),
-            (
-                &json!("export_error"),
-                &json!(want),
-                &json!("scene/entities/2")
-            ),
-            "{component}"
-        );
+        let refused = super::export_issues::refusal(&root, &mut c, "export_component_invalid");
+        assert_eq!(refused["message"], want, "{component}");
+        assert_eq!(refused["entity"], "2", "{component}");
+        assert_eq!(refused["component"], component);
+        assert!(refused["asset"].is_null());
         drop(c);
         assert_eq!(studio_preflight(&root), Some(want.clone()), "{component}");
         assert_eq!(studio_export(&root), Err(want), "{component}");

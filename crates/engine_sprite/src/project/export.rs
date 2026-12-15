@@ -1,7 +1,10 @@
 //! Export a saved authoring scene and its verified source dependencies for Web, Linux,
 //! Windows, or macOS. Native desktop targets build on their matching host OS; Web builds
 //! from any OS.
+mod issue;
 use super::{SpriteDocument, files};
+pub use issue::ExportIssue;
+type ExportResult<T> = Result<T, Box<ExportIssue>>;
 use engine_core::digest::sha256_hex;
 use engine_scene::{
     ComponentRegistry, PrefabRegistry, SceneDocument,
@@ -361,29 +364,43 @@ fn check_destructible(
     value: &serde_json::Value,
     components: &BTreeMap<String, serde_json::Value>,
     standing: &mut Standing,
-) -> Result<Option<(String, Vec<u8>)>, String> {
+) -> ExportResult<Option<(String, Vec<u8>)>> {
     use engine_scene::destruction::{
         Destructible, Finding, MAX_STRUCTURE_BYTES, StructureFiles, cooked, cooked_from,
     };
-    let refuse = |findings: Vec<Finding>| {
-        findings.first().map_or_else(
-            || format!("Scene entity {id} is destructible but does not stand."),
-            |f| {
-                format!(
-                    "Scene entity {id} is destructible but would not stand in the game: {} at {} (expected {}, got {}). {}",
-                    f.code, f.path, f.expected, f.got, f.hint
-                )
-            },
-        )
-    };
     if !destructible_has_place(components) {
-        return Err(format!(
+        let f = engine_scene::destruction::no_place(id);
+        return Err(ExportIssue::new(f.code, f.path, format!(
             "Scene entity {id} is destructible but has no engine.transform, so it has nowhere to stand. Give it a position."
-        ));
+        ), f.hint).with_owner(id, DESTRUCTIBLE).values(f.expected, f.got));
     }
     let d: Destructible = serde_json::from_value(value.clone()).map_err(|e| {
-        format!("Scene entity {id} has an engine.destructible that does not read: {e}")
+        ExportIssue::component(
+            id,
+            DESTRUCTIBLE,
+            format!("Scene entity {id} has an engine.destructible that does not read: {e}"),
+        )
     })?;
+    let refuse = |findings: Vec<Finding>| {
+        let Some(f) = findings.first() else {
+            return ExportIssue::component(
+                id,
+                DESTRUCTIBLE,
+                format!("Scene entity {id} is destructible but does not stand."),
+            );
+        };
+        let message = format!(
+            "Scene entity {id} is destructible but would not stand in the game: {} at {} (expected {}, got {}). {}",
+            f.code, f.path, f.expected, f.got, f.hint
+        );
+        let mut issue = ExportIssue::new(f.code, &f.path, message, &f.hint)
+            .with_owner(id, DESTRUCTIBLE)
+            .values(&f.expected, &f.got);
+        if !d.structure.is_empty() {
+            issue.asset = Some(d.structure.clone());
+        }
+        issue
+    };
     // Where the game stands it: its transform, in the game's world, after every destructible
     // before it.
     let place = standing.place(components);
@@ -392,10 +409,13 @@ fn check_destructible(
         standing.stood(def.side_view_bodies_2d());
         return Ok(None);
     }
-    let max = usize::try_from(MAX_STRUCTURE_BYTES)
-        .map_err(|_| "structure size cap exceeds platform address space".to_owned())?;
-    let bytes = files::read(root, &d.structure, max)
-        .map_err(|e| format!("Scene entity {id} structure {}: {e}", d.structure))?;
+    let bytes = read_asset(root, &d.structure, MAX_STRUCTURE_BYTES).map_err(|mut issue| {
+        issue.message = format!(
+            "Scene entity {id} structure {}: {}",
+            d.structure, issue.message
+        );
+        issue.at(id, DESTRUCTIBLE)
+    })?;
     let carried = BTreeMap::from([(d.structure.clone(), bytes)]);
     let def = cooked_from(StructureFiles::Carried(&carried), id, &d, place).map_err(refuse)?;
     standing.stood(def.side_view_bodies_2d());
@@ -421,10 +441,16 @@ fn check_destructible(
     _: &serde_json::Value,
     _: &BTreeMap<String, serde_json::Value>,
     _: &mut Standing,
-) -> Result<Option<(String, Vec<u8>)>, String> {
-    Err(format!(
-        "Scene entity {id} uses engine.destructible, which this build of export cannot check. Export from Patina Studio or patina-mcp."
-    ))
+) -> ExportResult<Option<(String, Vec<u8>)>> {
+    Err(feature_missing(id, DESTRUCTIBLE))
+}
+
+#[cfg(any(not(feature = "destruction"), not(feature = "dynamics")))]
+fn feature_missing(id: u64, name: &str) -> Box<ExportIssue> {
+    ExportIssue::new("export_component_unavailable", "scene", format!(
+        "Scene entity {id} uses {name}, which this build of export cannot check. Export from Patina Studio or patina-mcp."
+    ), "Export from Patina Studio or patina-mcp.").at(id, name)
+        .values(format!("a build with support for {name}"), "feature disabled")
 }
 
 /// Which player `template` is: on the web, the one whose module it holds; natively, by its
@@ -452,27 +478,34 @@ fn player_of(target: ExportTarget, template: &Path) -> Player {
 /// player for a scene with destructibles, and the dynamics player for one with rigid bodies or
 /// hinge joints and no destructibles (so neither is ever exported unrun); the plain one
 /// otherwise (so no other export carries the solver or destruction code).
-fn check_player(target: ExportTarget, template: &Path, needs: Needs) -> Result<(), String> {
+fn check_player(target: ExportTarget, template: &Path, needs: Needs) -> ExportResult<()> {
     let (wanted, given) = (Player::for_needs(needs), player_of(target, template));
     let (destructibles, dynamics) = (needs.destructibles, needs.dynamics);
-    match (wanted, given) {
-        _ if wanted == given => Ok(()),
-        (Player::Destruction, _) => Err(format!(
+    let message = match (wanted, given) {
+        _ if wanted == given => return Ok(()),
+        (Player::Destruction, _) => format!(
             "This scene has {destructibles} destructible(s), which only the player built with destruction runs; export it with {DESTRUCTION_PLAYER}."
-        )),
-        (Player::Dynamics, Player::Plain) => Err(format!(
+        ),
+        (Player::Dynamics, Player::Plain) => format!(
             "This scene has {dynamics} rigid bod(ies) or hinge joint(s), which only the player built with dynamics runs; export it with {DYNAMICS_PLAYER}."
-        )),
-        (Player::Dynamics, _) => Err(format!(
+        ),
+        (Player::Dynamics, _) => format!(
             "This scene has no destructibles; export it with the {DYNAMICS_PLAYER} player, which carries no destruction code."
-        )),
-        (Player::Plain, Player::Dynamics) => Err(format!(
+        ),
+        (Player::Plain, Player::Dynamics) => format!(
             "This scene has no rigid bodies or hinge joints; export it with the {PLAYER} player, which carries no physics solver."
-        )),
-        (Player::Plain, _) => Err(format!(
+        ),
+        (Player::Plain, _) => format!(
             "This scene has no destructibles; export it with the {PLAYER} player, which carries no destruction code."
-        )),
-    }
+        ),
+    };
+    Err(ExportIssue::new(
+        "export_player_mismatch",
+        "player",
+        message,
+        "Build or install the matching player for this scene.",
+    )
+    .values(wanted.name(), given.name()))
 }
 
 /// Publish an immutable web export. Delegates to [`export_scene`] with [`ExportTarget::Web`].
@@ -483,7 +516,7 @@ pub fn export_web(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
     template: &Path,
-) -> Result<Value, String> {
+) -> ExportResult<Value> {
     export_scene(
         root,
         scene_folder,
@@ -653,6 +686,14 @@ pub fn own_tilesets(
     scene_folder: Option<&str>,
     doc: &SceneDocument,
 ) -> Result<Vec<OwnTileset>, String> {
+    checked_tilesets(root, scene_folder, doc).map_err(|e| e.message)
+}
+
+fn checked_tilesets(
+    root: &Path,
+    scene_folder: Option<&str>,
+    doc: &SceneDocument,
+) -> ExportResult<Vec<OwnTileset>> {
     let mut out = Vec::new();
     let mut image_px = BTreeMap::new();
     let layers: Vec<_> = doc
@@ -665,33 +706,52 @@ pub fn own_tilesets(
         None => root,
         Some(layer) => {
             canonical = root.canonicalize().map_err(|e| {
-                format!(
-                    "Layer {}: the project folder cannot be read: {e}",
-                    layer.name
-                )
+                let mut issue = ExportIssue::project(e);
+                issue.message = format!(
+                    "Layer {}: the project folder cannot be read: {}",
+                    layer.name, issue.message
+                );
+                issue
             })?;
             canonical.as_path()
         }
     };
     for layer in layers {
         let rel = layer.tileset_rel_path.as_deref().unwrap_or_default();
+        let layer_path = format!("scene/tile_layers/{}", layer.name);
         let folder = scene_folder.ok_or_else(|| {
-            format!(
+            ExportIssue::new("export_tileset_invalid", &layer_path, format!(
                 "Layer {}: tileset {rel} is relative to the map's folder, which is not in the project. Save the map inside the project folder.",
                 layer.name
-            )
+            ), "Save the map inside the project folder.").asset(rel).values("a map inside the project", "no project-relative map folder")
         })?;
-        let path = engine_scene::project_path::resolve_rel(folder, rel)
-            .map_err(|e| format!("Layer {}: tileset {rel}: {e}", layer.name))?;
-        let max = usize::try_from(MAX_ASSET_FILE_BYTES)
-            .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-        let bytes = files::read(root, &path, max)
-            .map_err(|e| format!("Layer {}: tileset {path}: {e}", layer.name))?;
-        let png = engine_assets::validate_png_chunk_framing(&bytes).map_err(|e| {
-            format!(
-                "Layer {}: tileset {path} is not a PNG image: {e}",
-                layer.name
+        let path = engine_scene::project_path::resolve_rel(folder, rel).map_err(|e| {
+            ExportIssue::new(
+                "export_asset_bad_path",
+                &layer_path,
+                format!("Layer {}: tileset {rel}: {e}", layer.name),
+                "Point the layer at a tileset inside the project.",
             )
+            .asset(rel)
+            .values("a project-relative tileset", rel)
+        })?;
+        let bytes = read_asset(root, &path, MAX_ASSET_FILE_BYTES).map_err(|mut issue| {
+            issue.message = format!("Layer {}: tileset {path}: {}", layer.name, issue.message);
+            issue.path.clone_from(&layer_path);
+            issue
+        })?;
+        let png = engine_assets::validate_png_chunk_framing(&bytes).map_err(|e| {
+            ExportIssue::new(
+                "export_tileset_invalid",
+                &layer_path,
+                format!(
+                    "Layer {}: tileset {path} is not a PNG image: {e}",
+                    layer.name
+                ),
+                "Choose a valid PNG tileset.",
+            )
+            .asset(&path)
+            .values("a PNG image", e.to_string())
         })?;
         image_px.insert(layer.name.clone(), glam::UVec2::new(png.width, png.height));
         out.push(OwnTileset {
@@ -700,13 +760,58 @@ pub fn own_tilesets(
             digest: sha256_hex(&bytes),
         });
     }
-    engine_tilemap::starter::own_tileset_project(doc, &image_px)?;
+    engine_tilemap::starter::own_tileset_project(doc, &image_px).map_err(|message| {
+        let mut issue = ExportIssue::new(
+            "export_tileset_invalid",
+            "scene/tile_layers",
+            message,
+            "Check the grid size, painted bounds and tile indices against the tileset.",
+        );
+        issue.expected = "painted tiles inside the layer's tileset and grid limits".into();
+        if let [own] = out.as_slice() {
+            issue.path = format!("scene/tile_layers/{}", own.layer);
+            issue.asset = Some(own.path.clone());
+        }
+        issue
+    })?;
     Ok(out)
+}
+
+fn read_asset(root: &Path, asset: &str, max: u64) -> ExportResult<Vec<u8>> {
+    let limit = usize::try_from(max)
+        .map_err(|_| ExportIssue::internal(format!("{asset} limit exceeds address space")))?;
+    files::read_checked(root, asset, limit).map_err(ExportIssue::file)
+}
+
+// A material's shader and textures are opened only at measurement or copy.
+// Carry the first referring entity through that deferred check.
+type Sources = BTreeMap<String, Option<(u64, String)>>;
+
+fn source_issue(sources: &Sources, path: &str, issue: Box<ExportIssue>) -> Box<ExportIssue> {
+    match sources.get(path) {
+        Some(Some((id, name))) => issue.at(*id, name),
+        _ => issue,
+    }
+}
+
+fn verify_digest(
+    verified: &mut BTreeMap<String, String>,
+    path: &str,
+    digest: String,
+) -> ExportResult<()> {
+    if verified.get(path).is_some_and(|old| old != &digest) {
+        return Err(ExportIssue::changed(
+            path,
+            format!("{path} changed during export; retry"),
+        ));
+    }
+    verified.insert(path.to_owned(), digest);
+    Ok(())
 }
 
 /// What an export carries, checked without writing anything.
 struct Prepared {
-    source_paths: BTreeSet<String>,
+    source_paths: Sources,
     verified: BTreeMap<String, String>,
     scripts: Vec<String>,
     starter_art: bool,
@@ -714,6 +819,37 @@ struct Prepared {
     payload: Vec<u8>,
     /// What the scene needs of the player.
     needs: Needs,
+}
+
+fn check_source_count(count: usize) -> ExportResult<()> {
+    let count = u64::try_from(count).map_err(ExportIssue::internal)?;
+    if count > 4096 {
+        return Err(ExportIssue::new(
+            "export_file_count",
+            "assets",
+            "export exceeds 4096 source files",
+            "Reduce the number of distinct source files.",
+        )
+        .values("at most 4096 source files", count.to_string()));
+    }
+    Ok(())
+}
+
+fn attachment_issue(
+    e: engine_script::scene_play::AttachmentError,
+    starting: bool,
+) -> Box<ExportIssue> {
+    let message = if starting {
+        format!(
+            "Script {}. Fix it in the Script Workspace, then export again.",
+            e.message
+        )
+    } else {
+        e.message
+    };
+    let mut issue = ExportIssue::component(e.entity, "patina.behavior", message);
+    issue.asset = e.asset;
+    issue
 }
 
 /// Validate `doc` for export and collect its files: every check [`export_scene`] makes before
@@ -726,29 +862,36 @@ fn prepare(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
-) -> Result<Prepared, String> {
+) -> ExportResult<Prepared> {
     let root = root.to_owned();
     let mut artwork: u64 = 0;
-    let mut source_paths = BTreeSet::new();
+    let mut source_paths = Sources::new();
     let mut verified = BTreeMap::new();
     // A layer with its own tileset is drawn from that image, as Studio draws it: the export
     // carries the image under its project path, and the game's scene names it so.
     let mut tilesets = BTreeMap::new();
-    for own in own_tilesets(&root, scene_folder, doc)? {
-        if verified
-            .insert(own.path.clone(), own.digest.clone())
-            .is_some_and(|old| old != own.digest)
-        {
-            return Err(format!("{} changed during export; retry", own.path));
-        }
-        if source_paths.insert(own.path.clone()) {
+    for own in checked_tilesets(&root, scene_folder, doc)? {
+        verify_digest(&mut verified, &own.path, own.digest)?;
+        if source_paths.insert(own.path.clone(), None).is_none() {
             artwork += 1;
         }
         tilesets.insert(own.layer, own.path);
     }
     // Painted tile layers without their own tileset draw with Studio's starter art, which the
     // export carries.
-    let starter_tiles = engine_tilemap::starter::starter_project(doc)?;
+    let starter_tiles = engine_tilemap::starter::starter_project(doc).map_err(|message| {
+        let mut issue = ExportIssue::new(
+            "export_starter_tiles",
+            "scene/tile_layers",
+            message,
+            "Use an 8, 16 or 32 pixel grid and reduce the painted map bounds.",
+        );
+        issue.expected = format!(
+            "a supported grid spanning at most {} cells",
+            engine_tilemap::starter::MAX_STARTER_CELLS
+        );
+        issue
+    })?;
     let mut uses_starter_art = starter_tiles.is_some();
     if starter_tiles.is_some() {
         artwork += 1;
@@ -768,12 +911,30 @@ fn prepare(
     let mut needs = Needs::default();
     let mut standing = Standing::default();
     for record in flattened.entities.values_mut() {
-        record.components = record
-            .resolve_components(registry, prefabs)
-            .map_err(|e| e.to_string())?;
+        let id = record.id.0;
+        record.components = record.resolve_components(registry, prefabs).map_err(|e| {
+            ExportIssue::new(
+                "export_prefab_resolution",
+                "scene",
+                e.to_string(),
+                "Restore the prefab or update the entity's prefab reference.",
+            )
+            .at(id, "")
+            .values(
+                "a registered prefab",
+                record.prefab.as_deref().unwrap_or("unresolved"),
+            )
+        })?;
         record.prefab = None;
         record.extra.clear();
         for (name, value) in &record.components {
+            let invalid = |why: String| ExportIssue::component(id, name, why);
+            let at = |issue: Box<ExportIssue>| issue.at(id, name);
+            let mut carry = |path: String| {
+                source_paths
+                    .entry(path)
+                    .or_insert_with(|| Some((id, name.clone())));
+            };
             if !matches!(
                 name.as_str(),
                 COMPONENT
@@ -805,24 +966,28 @@ fn prepare(
                     | "engine.rigid_body_2d"
                     | "engine.joint_2d"
             ) {
-                return Err(format!(
-                    "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
-                    record.id.0
-                ));
+                return Err(ExportIssue::new("export_component_unsupported", "scene", format!(
+                    "Scene entity {id} uses {name}, which needs a game-specific engine entry point."
+                ), "Remove this component or build a game-specific entry point.")
+                    .at(id, name).values("a component supported by the standalone player", name));
             }
             // Bodies and hinges are judged together after this loop, by the check validation
             // shares; a build of export without it cannot judge them, so it refuses them.
             #[cfg(not(feature = "dynamics"))]
             if DYNAMICS.contains(&name.as_str()) {
-                return Err(format!(
-                    "Scene entity {} uses {name}, which this build of export cannot check. Export from Patina Studio or patina-mcp.",
-                    record.id.0
-                ));
+                return Err(feature_missing(id, name));
             }
             if name == engine_scene::material::TILE_FILTER
                 && let Some(why) = unbound_tile_filter(record.id.0, &record.components)
             {
-                return Err(why);
+                return Err(ExportIssue::new(
+                    "export_tile_filter_unbound",
+                    "scene",
+                    why,
+                    "Add an Aseprite tilemap on this entity or remove its filter.",
+                )
+                .at(id, name)
+                .values(TILE_COMPONENT, "no tilemap on this entity"));
             }
             if name == DESTRUCTIBLE {
                 // Recipes cook in the game itself; a cooked structure file travels with the
@@ -834,18 +999,13 @@ fn prepare(
                     &record.components,
                     &mut standing,
                 )? {
-                    if verified
-                        .insert(rel.clone(), sha256_hex(&bytes))
-                        .is_some_and(|old| old != sha256_hex(&bytes))
-                    {
-                        return Err(format!("{rel} changed during export; retry"));
-                    }
-                    source_paths.insert(rel);
+                    verify_digest(&mut verified, &rel, sha256_hex(&bytes)).map_err(at)?;
+                    carry(rel);
                 }
                 needs.destructibles = needs
                     .destructibles
                     .checked_add(1)
-                    .ok_or("too many destructibles to export")?;
+                    .ok_or_else(|| ExportIssue::count("destructibles"))?;
             }
             if name == DESTRUCTIBLE_PLACE
                 && let Some(transform) = registry.get(name)
@@ -854,10 +1014,9 @@ fn prepare(
                 // judgement of the resolved transform, so a transform Play refuses is refused
                 // here in the registry's words rather than shipped to a game that cannot load.
                 transform.validate_object(value).map_err(|e| {
-                    format!(
-                        "Scene entity {} has an engine.transform the game cannot place: {e}",
-                        record.id.0
-                    )
+                    invalid(format!(
+                        "Scene entity {id} has an engine.transform the game cannot place: {e}"
+                    ))
                 })?;
             }
             if name == "engine.tweens" {
@@ -866,40 +1025,65 @@ fn prepare(
                 registry
                     .validate_property("engine.tweens", "clips", &value["clips"])
                     .map_err(|e| {
-                        format!(
-                            "Scene entity {} has tween clips the game cannot play: {e}",
-                            record.id.0
-                        )
+                        invalid(format!(
+                            "Scene entity {id} has tween clips the game cannot play: {e}"
+                        ))
                     })?;
             }
             if name == "engine.material2d" {
-                for (_, material) in component_files(name, value)? {
+                for (_, material) in component_files(name, value).map_err(invalid)? {
                     if !materials.insert(material.clone()) {
                         continue;
                     }
-                    let material = material.as_str();
-                    let bytes = read_material(&root, material).map_err(|e| {
-                        format!("Scene entity {} material {material}: {e}", record.id.0)
+                    let bytes =
+                        read_asset(&root, &material, MAX_MATERIAL_BYTES).map_err(|mut issue| {
+                            issue.message =
+                                format!("Scene entity {id} material {material}: {}", issue.message);
+                            at(issue)
+                        })?;
+                    let def = material_definition(&bytes).map_err(|e| {
+                        ExportIssue::new(
+                            "export_material_invalid",
+                            "scene",
+                            format!("{material}: {e}"),
+                            "Correct the material definition and check its stage and bindings.",
+                        )
+                        .at(id, name)
+                        .asset(&material)
+                        .values("a valid material definition", e)
                     })?;
-                    let def =
-                        material_definition(&bytes).map_err(|e| format!("{material}: {e}"))?;
-                    verified.insert(material.to_owned(), sha256_hex(&bytes));
-                    source_paths.insert(material.to_owned());
-                    // The shader and textures load by asset path when the game binds the material.
-                    source_paths.extend(material_files(&def).into_iter().map(|(_, file)| file));
+                    verified.insert(material.clone(), sha256_hex(&bytes));
+                    carry(material);
+                    for (_, file) in material_files(&def) {
+                        carry(file);
+                    }
                 }
                 continue;
             }
             if name == "patina.behavior" {
                 let asset = value
                     .get("asset")
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(Value::as_str)
                     .unwrap_or_default();
                 if !scripts.contains_key(asset) {
-                    let source = read_script_bytes(&root, asset)
-                        .map_err(|e| format!("Scene entity {} script {asset}: {e}", record.id.0))?;
-                    let source = String::from_utf8(source)
-                        .map_err(|_| format!("{asset} is not UTF-8 text"))?;
+                    let source =
+                        read_asset(&root, asset, engine_script::scene_play::MAX_SCRIPT_BYTES)
+                            .map_err(|mut issue| {
+                                issue.message =
+                                    format!("Scene entity {id} script {asset}: {}", issue.message);
+                                at(issue)
+                            })?;
+                    let source = String::from_utf8(source).map_err(|e| {
+                        ExportIssue::new(
+                            "export_script_encoding",
+                            "scene",
+                            format!("{asset} is not UTF-8 text"),
+                            "Save the script as UTF-8 text.",
+                        )
+                        .at(id, name)
+                        .asset(asset)
+                        .values("UTF-8 text", e.utf8_error().to_string())
+                    })?;
                     scripts.insert(asset.to_owned(), source);
                 }
                 continue;
@@ -910,85 +1094,55 @@ fn prepare(
                 artwork += 1;
                 continue;
             }
-            if name == "engine.particle_emitter_2d" {
-                for (_, image) in settings_files(registry, record.id.0, name, value)? {
-                    let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
-                        .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                    let bytes = files::read(&root, &image, max_bytes)?;
-                    let digest = sha256_hex(&bytes);
-                    if verified
-                        .insert(image.clone(), digest.clone())
-                        .is_some_and(|old| old != digest)
-                    {
-                        return Err(format!("{image} changed during export; retry"));
+            if matches!(
+                name.as_str(),
+                "engine.particle_emitter_2d"
+                    | "engine.audio_emitter_2d"
+                    | "engine.rig_2d"
+                    | "engine.spline_terrain_2d"
+            ) {
+                for (kind, path) in settings_files(registry, id, name, value).map_err(invalid)? {
+                    let bytes = read_asset(&root, &path, MAX_ASSET_FILE_BYTES).map_err(at)?;
+                    verify_digest(&mut verified, &path, sha256_hex(&bytes)).map_err(at)?;
+                    if kind == AUDIO_ASSET {
+                        let sidecar = sound_sidecar(&path);
+                        if files::json_checked(&root, &sidecar)
+                            .map_err(ExportIssue::file)
+                            .map_err(at)?
+                            .is_some()
+                        {
+                            carry(sidecar);
+                        }
                     }
-                    source_paths.insert(image);
-                }
-                continue;
-            }
-            if name == "engine.audio_emitter_2d" {
-                for (_, sound) in settings_files(registry, record.id.0, name, value)? {
-                    let bytes = read_sound(&root, &sound)?;
-                    let digest = sha256_hex(&bytes);
-                    if verified
-                        .insert(sound.clone(), digest.clone())
-                        .is_some_and(|old| old != digest)
-                    {
-                        return Err(format!("{sound} changed during export; retry"));
-                    }
-                    if let Some((sidecar, _)) = read_sound_sidecar(&root, &sound)? {
-                        source_paths.insert(sidecar);
-                    }
-                    source_paths.insert(sound);
-                }
-                continue;
-            }
-            if name == "engine.rig_2d" {
-                let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
-                    .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                for (_, img_path) in settings_files(registry, record.id.0, name, value)? {
-                    let bytes = files::read(&root, &img_path, max_bytes)?;
-                    let digest = sha256_hex(&bytes);
-                    if verified
-                        .insert(img_path.clone(), digest.clone())
-                        .is_some_and(|old| old != digest)
-                    {
-                        return Err(format!("{img_path} changed during export; retry"));
-                    }
-                    source_paths.insert(img_path);
-                }
-                continue;
-            }
-            if name == "engine.spline_terrain_2d" {
-                let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
-                    .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-                for (_, img_path) in settings_files(registry, record.id.0, name, value)? {
-                    let bytes = files::read(&root, &img_path, max_bytes)?;
-                    let digest = sha256_hex(&bytes);
-                    if verified
-                        .insert(img_path.clone(), digest.clone())
-                        .is_some_and(|old| old != digest)
-                    {
-                        return Err(format!("{img_path} changed during export; retry"));
-                    }
-                    source_paths.insert(img_path.clone());
+                    carry(path);
                 }
                 continue;
             }
             if name != COMPONENT && name != TILE_COMPONENT {
                 continue;
             }
-            let unique = serde_json::to_string(&(name, value)).map_err(|e| e.to_string())?;
+            let unique = serde_json::to_string(&(name, value)).map_err(ExportIssue::internal)?;
             if !checked.insert(unique) {
                 artwork += 1;
                 continue;
             }
             let (uri, sources) = if name == COMPONENT {
                 let r: SpriteSource =
-                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-                r.validate()?;
-                let document = SpriteDocument::open(&root, &r.source)?;
-                let mut preview = document.preview()?;
+                    serde_json::from_value(value.clone()).map_err(|e| invalid(e.to_string()))?;
+                r.validate().map_err(|e| {
+                    if !r.source.is_empty() && !engine_scene::sprite_source::asset_path(&r.source) {
+                        at(ExportIssue::file(files::ReadError::new(
+                            files::ReadKind::BadPath,
+                            &r.source,
+                            e,
+                        )))
+                    } else {
+                        invalid(e).asset(&r.source)
+                    }
+                })?;
+                let sprite = |e| at(ExportIssue::invalid_sprite(&r.source, e));
+                let document = SpriteDocument::open_checked(&root, &r.source).map_err(sprite)?;
+                let mut preview = document.preview_checked().map_err(sprite)?;
                 if let Some(bytes) = &document.baseline {
                     preview
                         .sources
@@ -999,72 +1153,122 @@ fn prepare(
                     .iter()
                     .any(|c| c["sheet"] == r.sheet && c["id"] == r.clip)
                 {
-                    return Err(format!("missing clip {} in {}", r.clip, r.source));
+                    return Err(ExportIssue::new(
+                        "export_clip_missing",
+                        "scene",
+                        format!("missing clip {} in {}", r.clip, r.source),
+                        "Select a clip from this sprite sheet or restore the missing clip.",
+                    )
+                    .at(id, name)
+                    .asset(&r.source)
+                    .values(
+                        "an existing sheet and clip",
+                        format!("{}/{}", r.sheet, r.clip),
+                    ));
                 }
                 (r.source, preview.sources)
             } else {
                 let tile: TileSource =
-                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-                let document = SpriteDocument::open(&root, &tile.source)?;
-                let (_, sources) =
-                    document.cooked_tilemap(tile.frame, tile.include_hidden, 8192)?;
+                    serde_json::from_value(value.clone()).map_err(|e| invalid(e.to_string()))?;
+                let sprite = |e| at(ExportIssue::invalid_sprite(&tile.source, e));
+                let document = SpriteDocument::open_checked(&root, &tile.source).map_err(sprite)?;
+                let (_, sources) = document
+                    .cooked_tilemap_checked(tile.frame, tile.include_hidden, 8192)
+                    .map_err(sprite)?;
                 (tile.source, sources)
             };
             for (path, digest) in sources {
-                if verified
-                    .insert(path.clone(), digest.clone())
-                    .is_some_and(|old| old != digest)
-                {
-                    return Err(format!("{path} changed during export; retry"));
-                }
-                source_paths.insert(path);
+                verify_digest(&mut verified, &path, digest).map_err(at)?;
+                carry(path);
             }
             if native(&uri) {
                 let sidecar = engine_aseprite::import::ImportSettings::sidecar_path(&uri);
-                if files::json(&root, &sidecar)?.is_some() {
-                    source_paths.insert(sidecar);
+                if files::json_checked(&root, &sidecar)
+                    .map_err(ExportIssue::file)
+                    .map_err(at)?
+                    .is_some()
+                {
+                    carry(sidecar);
                 }
             }
-            source_paths.insert(uri);
+            carry(uri);
             artwork += 1;
         }
     }
     if artwork == 0 {
-        return Err("Place a sprite or native tilemap in this scene before exporting.".into());
+        let message = "Place a sprite or native tilemap in this scene before exporting.";
+        return Err(
+            ExportIssue::new("export_nothing_to_draw", "scene", message, message)
+                .values("at least one drawable source", "none"),
+        );
     }
-    if source_paths.len() > 4096 {
-        return Err("export exceeds 4096 source files".into());
-    }
-    if source_paths
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case("scene.json"))
+    check_source_count(source_paths.len())?;
+    if let Some(path) = source_paths
+        .keys()
+        .find(|s| s.eq_ignore_ascii_case("scene.json"))
     {
-        return Err("scene.json is reserved by the player".into());
+        return Err(source_issue(
+            &source_paths,
+            path,
+            ExportIssue::reserved(path, "scene.json is reserved by the player"),
+        ));
     }
     let mut manifest: BTreeMap<&str, &str> = source_paths
-        .iter()
+        .keys()
         .map(|p| (p.as_str(), p.as_str()))
         .collect();
     if uses_starter_art {
         let atlas = engine_scene::starter::STARTER_ATLAS_ASSET;
-        if source_paths.contains(atlas) {
-            return Err(format!("{atlas} is reserved for the starter art"));
+        if source_paths.contains_key(atlas) {
+            return Err(source_issue(
+                &source_paths,
+                atlas,
+                ExportIssue::reserved(atlas, format!("{atlas} is reserved for the starter art")),
+            ));
         }
         manifest.insert(atlas, atlas);
     }
     // Scripts ship as source and compile when the game loads; check now that they will.
     if !scripts.is_empty() {
-        let attached = engine_script::scene_play::attachments(&flattened, registry, prefabs)?;
-        engine_script::scene_play::ScenePlay::start(&scripts, &attached, 0).map_err(|e| {
-            format!("Script {e}. Fix it in the Script Workspace, then export again.")
+        use engine_script::scene_play::{ScenePlay, StartError, attachments_checked};
+        let attached = attachments_checked(&flattened, registry, prefabs)
+            .map_err(|e| attachment_issue(e, false))?;
+        ScenePlay::start_checked(&scripts, &attached, 0).map_err(|e| match e {
+            StartError::Attachment(e) => attachment_issue(e, true),
+            StartError::Compile(e) => {
+                let mut issue = ExportIssue::new(
+                    "export_script_compile",
+                    "scene",
+                    format!("Script {e}. Fix it in the Script Workspace, then export again."),
+                    "Correct the compiler diagnostic in the Script Workspace.",
+                )
+                .values("a script package that compiles and links", e.to_string());
+                if let Some(asset) = e.path {
+                    if let Some(a) = attached.iter().find(|a| a.asset == asset) {
+                        issue = issue.at(a.entity, "patina.behavior");
+                    }
+                    issue.asset = Some(asset);
+                }
+                issue
+            }
         })?;
     }
     let payload = serde_json::to_vec(
         &json!({"scene":flattened,"manifest":{"files":manifest,"bundles":{}},"scripts":scripts}),
     )
-    .map_err(|e| e.to_string())?;
-    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_SCENE_JSON_BYTES {
-        return Err("exported scene exceeds the player's 8 MiB scene limit".into());
+    .map_err(ExportIssue::internal)?;
+    let payload_len = u64::try_from(payload.len()).map_err(ExportIssue::internal)?;
+    if payload_len > MAX_SCENE_JSON_BYTES {
+        return Err(ExportIssue::new(
+            "export_scene_too_large",
+            "scene",
+            "exported scene exceeds the player's 8 MiB scene limit",
+            "Reduce the scene data or attached scripts.",
+        )
+        .values(
+            format!("at most {MAX_SCENE_JSON_BYTES} bytes"),
+            format!("{payload_len} bytes"),
+        ));
     }
     // The game loads each entity as Studio's Play does, validating and attaching each resolved
     // component (`ComponentDescriptor::attach`, from `SceneDocument::instantiate`), so a
@@ -1079,7 +1283,13 @@ fn prepare(
             if let Some(descriptor) = registry.get(name) {
                 descriptor
                     .attach(&mut scratch, entity, value)
-                    .map_err(|e| component_refusal(record.id.0, name, &e))?;
+                    .map_err(|e| {
+                        ExportIssue::component(
+                            record.id.0,
+                            name,
+                            component_refusal(record.id.0, name, &e),
+                        )
+                    })?;
             }
         }
         if record
@@ -1090,19 +1300,28 @@ fn prepare(
             needs.dynamics = needs
                 .dynamics
                 .checked_add(1)
-                .ok_or("too many rigid bodies and joints to export")?;
+                .ok_or_else(|| ExportIssue::count("rigid bodies and joints"))?;
         }
     }
     // Then bodies and hinges together, as the solver stands them: a body or hinge the game would
     // drop is refused in the words validation reports it with.
     #[cfg(feature = "dynamics")]
     if let Some(f) = engine_scene::dynamics::findings(&flattened, registry, prefabs).first() {
-        return Err(format!(
-            "Scene entity {} component {}: {}",
-            f.entity.0,
-            f.component,
-            f.detail()
-        ));
+        let mut issue = ExportIssue::new(
+            f.code,
+            &f.path,
+            format!(
+                "Scene entity {} component {}: {}",
+                f.entity.0,
+                f.component,
+                f.detail()
+            ),
+            &f.hint,
+        )
+        .values(&f.expected, &f.got);
+        issue.entity = Some(f.entity.0.to_string());
+        issue.component = Some(f.component.to_owned());
+        return Err(issue);
     }
     Ok(Prepared {
         scripts: scripts.into_keys().collect(),
@@ -1409,26 +1628,26 @@ pub fn preflight_export(
     prefabs: &PrefabRegistry,
     target: ExportTarget,
     template: Result<&Path, &str>,
-) -> Result<ExportPlan, String> {
+) -> ExportResult<ExportPlan> {
     if let Some(reason) = target.unavailable_reason() {
-        return Err(reason.into());
+        return Err(ExportIssue::unsupported_target(reason));
     }
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let root = root.canonicalize().map_err(ExportIssue::project)?;
     let prepared = prepare(&root, scene_folder, doc, registry, prefabs)?;
-    let too_big = || "export exceeds 768 MiB".to_owned();
+    let too_big = ExportIssue::too_big;
     let mut bytes = u64::try_from(prepared.payload.len()).map_err(|_| too_big())?;
     // Judged as the export's copy reads each one (`files::read` at `MAX_ASSET_FILE_BYTES`), so
     // preflight refuses what the copy refuses, in its words: a material's shader and textures
     // are read nowhere else. Measured, not read.
-    let copy_limit = usize::try_from(MAX_ASSET_FILE_BYTES)
-        .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-    for source in &prepared.source_paths {
-        let len = files::measure_checked(&root, source, copy_limit).map_err(|e| e.message)?;
+    let copy_limit = usize::try_from(MAX_ASSET_FILE_BYTES).map_err(ExportIssue::internal)?;
+    for source in prepared.source_paths.keys() {
+        let len = files::measure_checked(&root, source, copy_limit)
+            .map_err(|e| source_issue(&prepared.source_paths, source, ExportIssue::file(e)))?;
         bytes = bytes.checked_add(len).ok_or_else(too_big)?;
     }
     let mut assets = prepared.source_paths.len();
     if prepared.starter_art {
-        let png = engine_scene::starter_art::atlas_png()?;
+        let png = engine_scene::starter_art::atlas_png().map_err(ExportIssue::internal)?;
         let len = u64::try_from(png.len()).map_err(|_| too_big())?;
         bytes = bytes.checked_add(len).ok_or_else(too_big)?;
         assets += 1;
@@ -1437,13 +1656,15 @@ pub fn preflight_export(
     match template {
         Ok(template) => {
             if let Err(e) = check_player(target, template, prepared.needs) {
-                warnings.push(e);
+                warnings.push(e.message);
             } else {
                 let player = if target == ExportTarget::Web {
                     web_shell(player_name(prepared.needs))
                         .iter()
                         .map(|name| file_len(&template.join(name)))
-                        .try_fold(0u64, |sum, len| sum.checked_add(len?).ok_or_else(too_big))
+                        .try_fold(0u64, |sum, len| {
+                            sum.checked_add(len?).ok_or_else(|| too_big().message)
+                        })
                 } else {
                     file_len(template)
                 };
@@ -1458,8 +1679,7 @@ pub fn preflight_export(
     if bytes > MAX_EXPORT_BYTES {
         return Err(too_big());
     }
-    let count =
-        |n: usize, what: &str| u32::try_from(n).map_err(|_| format!("too many {what} to export"));
+    let count = |n: usize, what: &str| u32::try_from(n).map_err(|_| ExportIssue::count(what));
     let title = project_title(&root, &doc.name);
     Ok(ExportPlan {
         target,
@@ -1493,13 +1713,13 @@ pub fn export_scene(
     prefabs: &PrefabRegistry,
     target: ExportTarget,
     template: &Path,
-) -> Result<Value, String> {
+) -> ExportResult<Value> {
     if let Some(reason) = target.unavailable_reason() {
-        return Err(reason.into());
+        return Err(ExportIssue::unsupported_target(reason));
     }
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let template = template.canonicalize().map_err(|e| e.to_string())?;
-    let _lock = files::lock(&root)?;
+    let root = root.canonicalize().map_err(ExportIssue::project)?;
+    let template = template.canonicalize().map_err(ExportIssue::player)?;
+    let _lock = files::lock(&root).map_err(ExportIssue::destination)?;
     let Prepared {
         source_paths,
         verified,
@@ -1511,82 +1731,88 @@ pub fn export_scene(
     } = prepare(&root, scene_folder, doc, registry, prefabs)?;
     check_player(target, &template, needs)?;
     let path = root.join("exports");
-    if path.try_exists().map_err(|e| e.to_string())? {
+    if path.try_exists().map_err(ExportIssue::destination)? {
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-            return Err("exports must be a project directory".into());
+            return Err(ExportIssue::destination(
+                "exports must be a project directory",
+            ));
         }
     } else {
-        fs::create_dir(&path).map_err(|e| e.to_string())?;
+        fs::create_dir(&path).map_err(|e| ExportIssue::write("", e))?;
     }
     let stage = tempfile::Builder::new()
         .prefix(&format!(".{}-", target.as_str()))
         .tempdir_in(&path)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ExportIssue::write("", e))?;
     let mut receipt = BTreeMap::new();
     let mut left: u64 = MAX_EXPORT_BYTES;
-    let mut write = |relative: &str, data: &[u8], exec: bool| -> Result<(), String> {
-        let len = u64::try_from(data.len()).map_err(|_| "export exceeds 768 MiB".to_owned())?;
-        left = left.checked_sub(len).ok_or("export exceeds 768 MiB")?;
+    let mut write = |relative: &str, data: &[u8], exec: bool| -> ExportResult<()> {
+        let len = u64::try_from(data.len()).map_err(|_| ExportIssue::too_big())?;
+        left = left.checked_sub(len).ok_or_else(ExportIssue::too_big)?;
         let file = stage.path().join(relative);
         fs::create_dir_all(file.parent().unwrap())
             .and_then(|_| fs::write(&file, data))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ExportIssue::write(relative, e))?;
         if exec {
-            set_executable(&file)?;
+            set_executable(&file).map_err(|e| ExportIssue::write(relative, e))?;
         }
         receipt.insert(relative.to_owned(), sha256_hex(data));
         Ok(())
     };
 
-    let read_capped = |dir: &Path, name: &str, max: u64| -> Result<Vec<u8>, String> {
-        let limit =
-            usize::try_from(max).map_err(|_| format!("{name} limit exceeds address space"))?;
-        files::read(dir, name, limit)
+    let read_player = |dir: &Path, name: &str, max: u64| -> ExportResult<Vec<u8>> {
+        let raw =
+            read_asset(dir, name, max).map_err(|e| ExportIssue::player(e.message).asset(name))?;
+        if target != ExportTarget::Web || name.ends_with(".wasm") {
+            verify_native_binary(target, &raw).map_err(|message| {
+                ExportIssue::new(
+                    "export_player_invalid",
+                    "player",
+                    message,
+                    "Rebuild the player for this target or reinstall the SDK.",
+                )
+                .asset(name)
+                .values(
+                    format!("a {} player binary", target.as_str()),
+                    "invalid binary signature",
+                )
+            })?;
+        }
+        Ok(raw)
+    };
+    let native_player = || -> ExportResult<Vec<u8>> {
+        let parent = template
+            .parent()
+            .ok_or_else(|| ExportIssue::player("invalid native player path"))?;
+        let fname = template
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| ExportIssue::player("invalid native player filename"))?;
+        read_player(parent, fname, MAX_NATIVE_PLAYER_BYTES)
     };
     let title = project_title(&root, &doc.name);
     let slug = game_slug(&title);
     let (entry_rel, assets_prefix) = match target {
         ExportTarget::Web => {
             for name in web_shell(player_name(needs)) {
-                let raw = read_capped(&template, &name, MAX_ASSET_FILE_BYTES)?;
-                if name.ends_with(".wasm") {
-                    verify_native_binary(ExportTarget::Web, &raw)?;
-                }
+                let raw = read_player(&template, &name, MAX_ASSET_FILE_BYTES)?;
                 write(&name, &raw, false)?;
             }
             ("index.html".to_owned(), "assets".to_owned())
         }
         ExportTarget::Linux => {
-            let parent = template.parent().ok_or("invalid native player path")?;
-            let fname = template
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("invalid native player filename")?;
-            let raw = read_capped(parent, fname, MAX_NATIVE_PLAYER_BYTES)?;
-            verify_native_binary(ExportTarget::Linux, &raw)?;
+            let raw = native_player()?;
             write(&slug, &raw, true)?;
             (slug.clone(), "assets".to_owned())
         }
         ExportTarget::Windows => {
-            let parent = template.parent().ok_or("invalid native player path")?;
-            let fname = template
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("invalid native player filename")?;
-            let raw = read_capped(parent, fname, MAX_NATIVE_PLAYER_BYTES)?;
-            verify_native_binary(ExportTarget::Windows, &raw)?;
+            let raw = native_player()?;
             let exe_name = format!("{slug}.exe");
             write(&exe_name, &raw, false)?;
             (exe_name, "assets".to_owned())
         }
         ExportTarget::MacOs => {
-            let parent = template.parent().ok_or("invalid native player path")?;
-            let fname = template
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("invalid native player filename")?;
-            let raw = read_capped(parent, fname, MAX_NATIVE_PLAYER_BYTES)?;
-            verify_native_binary(ExportTarget::MacOs, &raw)?;
+            let raw = native_player()?;
             let bundle = macos_bundle_name(&title);
             let app = format!("{bundle}.app");
             let bin_rel = format!("{app}/Contents/MacOS/{slug}");
@@ -1602,33 +1828,40 @@ pub fn export_scene(
     };
 
     if starter_art {
-        let png = engine_scene::starter_art::atlas_png()?;
+        let png = engine_scene::starter_art::atlas_png().map_err(ExportIssue::internal)?;
         let atlas = engine_scene::starter::STARTER_ATLAS_ASSET;
         write(&format!("{assets_prefix}/{atlas}"), &png, false)?;
     }
     write(&format!("{assets_prefix}/scene.json"), &payload, false)?;
-    for source in &source_paths {
-        let raw = read_capped(&root, source, MAX_ASSET_FILE_BYTES)?;
-        if verified.get(source).is_some_and(|d| *d != sha256_hex(&raw)) {
-            return Err(format!("{source} changed during export; retry"));
-        }
+    for source in source_paths.keys() {
+        let raw = read_verified_source(&root, &verified, source)
+            .map_err(|issue| source_issue(&source_paths, source, issue))?;
         write(&format!("{assets_prefix}/{source}"), &raw, false)?;
     }
 
-    let digest = sha256_hex(&serde_json::to_vec(&receipt).map_err(|e| e.to_string())?);
+    let digest = sha256_hex(&serde_json::to_vec(&receipt).map_err(ExportIssue::internal)?);
     let directory = format!("{}-{digest}", target.as_str());
     let dest = path.join(&directory);
-    if dest.try_exists().map_err(|e| e.to_string())? {
+    if dest.try_exists().map_err(ExportIssue::destination)? {
         if !fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
-            return Err("export destination is not a project directory".into());
+            return Err(ExportIssue::destination(
+                "export destination is not a project directory",
+            ));
         }
         for (file, hash) in &receipt {
-            if sha256_hex(&read_capped(&dest, file, MAX_NATIVE_PLAYER_BYTES)?) != *hash {
-                return Err(format!("previous export was modified: {file}"));
+            let previous = |message: String| {
+                ExportIssue::new("export_previous_modified", format!("exports/{directory}/{file}"), message,
+                    "Preserve your changes elsewhere and restore the previous export before retrying.")
+                    .values("the unmodified previous export", "changed, missing or unreadable file")
+            };
+            let bytes = read_asset(&dest, file, MAX_NATIVE_PLAYER_BYTES)
+                .map_err(|e| previous(e.message))?;
+            if sha256_hex(&bytes) != *hash {
+                return Err(previous(format!("previous export was modified: {file}")));
             }
         }
     } else {
-        fs::rename(stage.path(), &dest).map_err(|e| e.to_string())?;
+        fs::rename(stage.path(), &dest).map_err(|e| ExportIssue::write(&directory, e))?;
     }
     Ok(json!({
         "target": target.as_str(),
@@ -1639,3 +1872,21 @@ pub fn export_scene(
         "files": receipt,
     }))
 }
+
+fn read_verified_source(
+    root: &Path,
+    verified: &BTreeMap<String, String>,
+    path: &str,
+) -> ExportResult<Vec<u8>> {
+    let raw = read_asset(root, path, MAX_ASSET_FILE_BYTES)?;
+    if verified.get(path).is_some_and(|d| *d != sha256_hex(&raw)) {
+        return Err(ExportIssue::changed(
+            path,
+            format!("{path} changed during export; retry"),
+        ));
+    }
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests;

@@ -481,6 +481,8 @@ mod file_ops;
 mod export_apply;
 #[path = "cases/export_components.rs"]
 mod export_components;
+#[path = "cases/export_issues.rs"]
+mod export_issues;
 #[path = "cases/export_transforms.rs"]
 mod export_transforms;
 #[path = "cases/file_caps.rs"]

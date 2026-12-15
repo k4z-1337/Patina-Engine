@@ -4,6 +4,11 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Export diagnostics
+
+- Studio and MCP `scene_export` share [structured export issues](docs/sprite-import.md#export-issues). Clients checking for `export_error` should handle the specific `code` and use the supplied location fields. Successful plans and receipts are unchanged.
+- Rust callers of `engine_sprite::project::export::{preflight_export, export_scene, export_web}` now receive `Box<ExportIssue>` on failure. Use `.message` or `.to_string()` for the old text. Script callers can opt into `attachments_checked` and `ScenePlay::start_checked` for typed diagnostics. The original script methods remain available.
+
 ### Networking
 
 - The dedicated server's replay journal keeps its history when one world edit to the built-in simulation replaces an entity and shifts thousands of sorted records. It records two version 4 patches through a temporary checkpoint, provided both fit the frame's 64 KiB budget, and otherwise restarts as before. Custom simulations are unchanged ([details](docs/networking.md)).

@@ -56,6 +56,7 @@ pub(super) fn studio_export(root: &Path) -> Result<Value, String> {
         ExportTarget::Web,
         web,
     )
+    .map_err(|e| e.message)
 }
 
 /// Studio's real export of its open scene from the map's own folder, as its Export window runs
@@ -78,6 +79,7 @@ pub(super) fn studio_export_in_folder(root: &Path) -> Result<Value, String> {
         ExportTarget::Web,
         web,
     )
+    .map_err(|e| e.message)
 }
 
 /// The transform the exported game carries for each of `ids`.

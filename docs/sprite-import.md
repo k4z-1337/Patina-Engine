@@ -74,6 +74,24 @@ MCP exposes `sprite_place`, `sprite_tilemap`, `sprite_place_tilemap`, `scene_exp
 
 The export returns the entry path and SHA-256 of every published file. Identical input reuses the verified export. Original project media and previous export directories remain available.
 
+## Export issues
+
+Studio’s Export window and MCP `scene_export` show the same issue for a failed scene or asset check. An agent can run `scene_export` with `dry_run: true` in a read-only session, correct the problem, then check again. A successful plan can still have `ready: false`. Read its player warnings before publishing. The dry run does not create or check the destination, compare a previous export or write the game.
+
+Use `code` to choose a response. The `path` locates the problem, and `entity` (a decimal string), `component` and `asset` supply context when known. These three fields are `null` when unavailable. For a shared file the exporter can name the first entity that referenced it. The `expected` and `got` fields describe the failed check. Show the human-readable `message` and `hint` together. For example, if Meadowbrook’s guide script is missing, the issue names `export_asset_missing`, `scene/entities/2`, `patina.behavior` and `behaviors/guide.pscript`.
+
+| What to inspect | Codes |
+| --- | --- |
+| Map, tileset or filter binding | `export_tileset_invalid`, `export_starter_tiles`, `export_tile_filter_unbound` |
+| Scene, prefab or component | `export_nothing_to_draw`, `export_prefab_resolution`, `export_component_unsupported`, `export_component_unavailable`, `export_component_invalid` |
+| Project and source files | `export_project_unreadable`, `export_asset_missing`, `export_asset_bad_path` (including symlinks), `export_asset_unreadable`, `export_asset_too_large`, `export_asset_changed` |
+| Authored content | `export_sprite_invalid`, `export_clip_missing`, `export_material_invalid`, `export_script_encoding`, `export_script_compile` |
+| Bundle names and limits | `export_path_reserved`, `export_file_count`, `export_scene_too_large`, `export_too_large` |
+| Target and installed player | `unsupported_target`, `player_unavailable`, `export_player_unreadable`, `export_player_invalid`, `export_player_mismatch` |
+| Publishing | `export_destination`, `export_previous_modified`, `export_write_failed` |
+
+Physics and destruction checks retain their own finding codes and paths. MCP permission and revision checks still run before export. A player, source file or destination can change after a successful check. If an existing export was modified, preserve those changes before retrying.
+
 ## Verify Meadowbrook
 
 Open a copy of `tools/distribution/templates/Meadowbrook` in Studio. **File → Export game…** checks the 11 entities, three painted layers and `behaviors/guide.pscript` before export. Choose Web or the desktop target for your host and press **Export**. In the game, walk west along the path, then north to Rowan at the cottage. Press **E** for the greeting and **Space** to hear about the tall grass.
