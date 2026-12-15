@@ -9070,6 +9070,20 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Tests, each failing with its part removed: `command_bus::tests::conflict_path_reads_cascades_and_says_when_it_cannot_know` (cascade, pruned entries, the log limit, the path cap), `shared_session::agents_see_who_shares_the_map` (two agents, read and write, one disconnects; a `--stdio` session alone has none), `shared_session::a_conflict_names_where_the_edits_met_the_change` (`component.set`, `tile.paint`, `entity.delete` of a moved entity, null elsewhere, an over-cap batch's incomplete null, and `docs_search`), `studio_hosts::an_agent_sees_the_person_sharing_the_map`.
     - README updated: the host's refusals name `conflict_path`, `session_info` lists who shares the map, and under Studio the person first.
 
+229. **Goal 1, ADR-0014 Phase 2, slice S12 (first part): Scenario A end to end.** `studio_session::scenario_a_a_person_and_an_agent_share_one_map` runs ADR-0014's Scenario A with Studio hosting its open map and a real `patina-mcp --stdio --write` agent:
+    - both read one revision, and `session_info.session` lists `studio` then the agent;
+    - the person's drag makes a `studio` entry, and the agent's edit planned before it is refused naming `studio`, the entry, the change, a hint and `conflict_path`, with nothing changed on either side;
+    - a dry run moves nothing, and the commit is in Studio's map at once under the agent's name;
+    - the person undoes the agent's entry by ID from the Undo History panel; the agent undoes the person's by ID, a change and not a new entry (the item-207 adaptation);
+    - Ctrl+Z skips the agent's newer entry, finds the person's, asks first because the agent's builds on it, and on confirmation takes both back as one change;
+    - `history_list` shows both redo entries and the last six changes, each with its actor;
+    - the agent's save writes Studio's map byte for byte; Studio saves after it, and the agent saves again, with no conflict;
+    - a revision past what a JSON number holds is echoed as a decimal string; `patina-mcp --host` cannot take the project; stopping sharing tells the agent `session_host_gone`.
+    - It fails when Ctrl+Z takes the newest entry of any actor. `tool` and `documents` in `history_list` are not built and are not asserted.
+    - MCP-4 changes status only once this passes headless in CI (ADR-0014 rule); that is the next slice.
+    - **CI findings, not from this work.** Patina download's macOS job has failed on every push since `c32d0b5` (2026-12-12): the exported destruction wall's `--smoke-ticks 600 --smoke-hit ...` exits 1 on macOS, while Linux and Windows pass. The annotation named only the command, and the job log needs a token this machine lacks, so `tools/distribution/bundle.py` now captures the smoke's stderr and puts the tail of a failed command's output into the annotation. 2D frame budgets keeps missing on SwiftShader's GPU p95 (99 ms against 66.7 ms on `dynamics_depot`, `town_day` and `navigation_town` this run), as recorded before. Both remain for Goal 6 and the renderer goal.
+    - README verified unaffected: Scenario A proves claims the README already makes; MCP-4 is not claimed.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9096,8 +9110,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Phase 1: a headless host serves several agents on one map (item 206).
    - Selective undo by entry ID across agents, and conflicts naming who changed the map (item 207). Phase 1's bullets are done, except the lease step of Scenario B (Phase 3) and Windows pipes.
    - Scenario B passes without its lease step (item 208). Phase 1 is done on Unix.
-   - Phase 2 so far: Studio's entries carry actor `studio` (item 212); Ctrl+Z takes Studio's own entries (213); a drag is one change in the log (214); Play keeps its map (215); the hub closes cleanly (216); lend mode (217); the edit costs measured (218); Studio hosts the session for its open map (221); the History panel for a shared map (223); agents' file actions through Studio (224).
-   - Next in Phase 2: Scenario A, MCP-4 and the docs (S12).
+   - Phase 2 so far: Studio's entries carry actor `studio` (item 212); Ctrl+Z takes Studio's own entries (213); a drag is one change in the log (214); Play keeps its map (215); the hub closes cleanly (216); lend mode (217); the edit costs measured (218); Studio hosts the session for its open map (221); the History panel for a shared map (223); agents' file actions through Studio (224); the person's gestures stop at an agent's change (227); presence and `conflict_path` (228); Scenario A passes locally (229).
+   - Next in Phase 2: Scenario A green in CI, then MCP-4's status, the ADR-0012 amendment and the docs (rest of S12).
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

@@ -341,6 +341,8 @@ mod lend;
 mod shared_session;
 #[path = "cases/studio_hosts.rs"]
 mod studio_hosts;
+#[path = "cases/studio_session.rs"]
+mod studio_session;
 #[path = "cases/tween_stdio.rs"]
 mod tween_stdio;
 

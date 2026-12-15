@@ -18,7 +18,7 @@ use std::{
 
 /// Runs `f` on a thread of its own while this thread pumps Studio's shared session, as
 /// Studio's window does when woken.
-fn pump_while<R: Send>(studio: &mut StudioState, f: impl FnOnce() -> R + Send) -> R {
+pub(super) fn pump_while<R: Send>(studio: &mut StudioState, f: impl FnOnce() -> R + Send) -> R {
     thread::scope(|s| {
         let running = s.spawn(f);
         while !running.is_finished() {
@@ -30,7 +30,7 @@ fn pump_while<R: Send>(studio: &mut StudioState, f: impl FnOnce() -> R + Send) -
 }
 
 /// Runs the agent's `f` while Studio pumps.
-fn agent<R: Send>(
+pub(super) fn agent<R: Send>(
     studio: &mut StudioState,
     mut client: Client,
     f: impl FnOnce(&mut Client) -> R + Send,
@@ -41,7 +41,7 @@ fn agent<R: Send>(
     })
 }
 
-fn revision(c: &mut Client) -> Value {
+pub(super) fn revision(c: &mut Client) -> Value {
     c.call("history_list", json!({}), true)["revision"].clone()
 }
 
@@ -541,14 +541,14 @@ fn a_backlog_of_agent_requests_drains_over_several_frames() {
 
 const GUIDE: &str = "behaviors/guide.pscript";
 const MENTOR: &str = "behaviors/mentor.pscript";
-const MAIN: &str = "scenes/meadowbrook.scene.json";
+pub(super) const MAIN: &str = "scenes/meadowbrook.scene.json";
 const NORTH: &str = "scenes/north.scene.json";
 const DRAFT: &str = "-- Rowan's lines, being rewritten in Studio\n";
 
 /// Meadowbrook, with North a copy of its map: Rowan (entity 2) uses `guide.pscript` in both.
 /// Studio holds North in another tab and Meadowbrook active, shares Meadowbrook, and an agent
 /// has joined.
-fn studio_sharing_meadowbrook() -> (
+pub(super) fn studio_sharing_meadowbrook() -> (
     tempfile::TempDir,
     tempfile::TempDir,
     std::path::PathBuf,
@@ -904,7 +904,7 @@ fn an_undo_warns_only_about_maps_studio_still_holds() {
     assert_eq!(rowan(&mut studio, MAIN).0, GUIDE);
 }
 
-fn xy(studio: &StudioState, id: u64) -> Value {
+pub(super) fn xy(studio: &StudioState, id: u64) -> Value {
     studio
         .doc
         .get_effective_property(
