@@ -341,12 +341,13 @@ fn a_held_copy_is_judged_as_play_judges_it() {
     assert_eq!(mcp[0]["code"], SCRIPT_PARAM_UNKNOWN);
     let mut s = studio(&root);
     assert_eq!(studio_problems(&s), mcp);
-    let registry = s.scripts.behavior_registry.clone();
+    let registry = s.scripts.drafts.behavior_registry.clone();
     let with_mood = PARAMS.replace(
         "  param visits: Int = 0\n",
         "  param visits: Int = 0\n  param mood: Text = \"calm\"\n",
     );
     s.scripts
+        .drafts
         .documents
         .get_mut(GUIDE)
         .unwrap()

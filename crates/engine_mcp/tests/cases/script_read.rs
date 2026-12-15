@@ -33,6 +33,7 @@ fn read(c: &mut super::Client, path: &str, ok: bool) -> Value {
 fn studio_open(s: &mut engine_editor::StudioState, path: &str) -> Option<(String, bool)> {
     s.open_project_file(path);
     s.scripts
+        .drafts
         .documents
         .get(&path.replace('\\', "/"))
         .map(|d| (d.source.clone(), d.source != d.saved_source))

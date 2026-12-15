@@ -213,7 +213,10 @@ fn confirmed_open_discards_drafts_only_after_the_new_scene_is_readable() {
     ui.frame(vec![], Modifiers::NONE);
     ui.act("Discard Unsaved Changes", Role::Button, Action::Click);
     assert!(!ui.studio.has_any_unsaved_changes());
-    assert_eq!(ui.studio.scripts.documents[GUIDE].source, prior_guide);
+    assert_eq!(
+        ui.studio.scripts.drafts.documents[GUIDE].source,
+        prior_guide
+    );
 }
 
 #[test]
@@ -305,7 +308,7 @@ fn discard_restores_an_empty_saved_script_without_saving_the_map() {
     assert!(ui.studio.is_project_path_dirty(GUIDE));
     ui.act("Close tab guide.pscript", Role::Button, Action::Click);
     ui.act("Discard Changes", Role::Button, Action::Click);
-    assert_eq!(ui.studio.scripts.documents[GUIDE].source, "");
+    assert_eq!(ui.studio.scripts.drafts.documents[GUIDE].source, "");
     assert_eq!(ui.file(GUIDE), "");
     assert!(!ui.studio.is_project_path_dirty(GUIDE));
 }

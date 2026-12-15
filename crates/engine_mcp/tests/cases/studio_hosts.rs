@@ -604,10 +604,11 @@ fn an_agents_rename_moves_what_studio_holds_as_its_files_panel_would() {
     let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook();
     let scripts = &mut studio.scripts;
     let draft = scripts
+        .drafts
         .documents
         .get_mut(GUIDE)
         .expect("the map's script is held");
-    draft.set_source(DRAFT.to_owned(), &scripts.behavior_registry);
+    draft.set_source(DRAFT.to_owned(), &scripts.drafts.behavior_registry);
     studio.files.selected_row_key = Some(format!("file:{NORTH}"));
     let on_disk = std::fs::read(root.join(GUIDE)).unwrap();
 
@@ -635,9 +636,9 @@ fn an_agents_rename_moves_what_studio_holds_as_its_files_panel_would() {
     assert_eq!(out["scene"], MAIN);
 
     // The draft moved with its script, unsaved; the file moved on disk.
-    assert!(!studio.scripts.documents.contains_key(GUIDE));
-    assert_eq!(studio.scripts.documents[MENTOR].source, DRAFT);
-    assert!(studio.scripts.documents[MENTOR].is_dirty());
+    assert!(!studio.scripts.drafts.documents.contains_key(GUIDE));
+    assert_eq!(studio.scripts.drafts.documents[MENTOR].source, DRAFT);
+    assert!(studio.scripts.drafts.documents[MENTOR].is_dirty());
     assert_eq!(std::fs::read(root.join(MENTOR)).unwrap(), on_disk);
     assert!(!root.join(GUIDE).exists());
     // The person's view and selection are theirs.
@@ -688,7 +689,7 @@ fn an_agents_rename_moves_what_studio_holds_as_its_files_panel_would() {
     });
     assert!(undone["summary"].is_string(), "{undone}");
     assert!(root.join(GUIDE).exists());
-    assert!(studio.scripts.documents.contains_key(GUIDE));
+    assert!(studio.scripts.drafts.documents.contains_key(GUIDE));
     assert_eq!(rowan(&mut studio, MAIN).0, GUIDE);
 }
 
@@ -852,13 +853,13 @@ fn an_agent_cannot_remove_what_studio_holds_open() {
     let made = made["path"].as_str().unwrap().to_owned();
     studio.open_project_file(&made);
     let scripts = &mut studio.scripts;
-    let doc = scripts.documents.get_mut(&made).expect("opened");
-    doc.set_source(DRAFT.to_owned(), &scripts.behavior_registry);
+    let doc = scripts.drafts.documents.get_mut(&made).expect("opened");
+    doc.set_source(DRAFT.to_owned(), &scripts.drafts.behavior_registry);
     let (_c, undo) = agent(&mut studio, c, |c| {
         file_edit(c, json!({"op": "undo"}), false)
     });
     assert_eq!(undo["code"], "file_open_in_studio", "{undo}");
-    assert_eq!(studio.scripts.documents[&made].source, DRAFT);
+    assert_eq!(studio.scripts.drafts.documents[&made].source, DRAFT);
     assert!(root.join(&made).exists());
 }
 

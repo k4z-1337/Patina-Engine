@@ -128,8 +128,9 @@ pub(super) fn export_error(c: &mut Client) -> Option<String> {
 
 /// Studio's copy of `GUIDE` set to `text`, unsaved.
 fn hold(s: &mut StudioState, text: &str) {
-    let registry = s.scripts.behavior_registry.clone();
+    let registry = s.scripts.drafts.behavior_registry.clone();
     s.scripts
+        .drafts
         .documents
         .get_mut(GUIDE)
         .unwrap()
@@ -399,6 +400,7 @@ fn play_refuses_a_backslash_asset_in_validations_words() {
         s.open_project_file(OTHER);
         let held: Vec<(String, String, bool)> = s
             .scripts
+            .drafts
             .documents
             .iter()
             .map(|(k, d)| (k.clone(), d.source.clone(), d.is_dirty()))
@@ -428,6 +430,7 @@ fn play_refuses_a_backslash_asset_in_validations_words() {
         assert!(s.pie.is_none(), "{case}: no session");
         let held_after: Vec<(String, String, bool)> = s
             .scripts
+            .drafts
             .documents
             .iter()
             .map(|(k, d)| (k.clone(), d.source.clone(), d.is_dirty()))
@@ -553,6 +556,7 @@ fn play_refuses_every_asset_validation_refuses_in_its_words() {
         s.open_project_file(OTHER);
         let held = |s: &StudioState| -> Vec<(String, String, bool)> {
             s.scripts
+                .drafts
                 .documents
                 .iter()
                 .map(|(k, d)| (k.clone(), d.source.clone(), d.is_dirty()))
@@ -582,6 +586,7 @@ fn play_refuses_every_asset_validation_refuses_in_its_words() {
         assert!(s.pie.is_none(), "{case}: no session, nothing run");
         assert!(
             s.scripts
+                .drafts
                 .documents
                 .values()
                 .all(|d| !d.source.contains("Outside")),
@@ -718,7 +723,7 @@ fn a_script_studio_could_not_load_is_listed_as_present_in_both_hosts() {
 
         let mut s = studio(&root);
         assert!(
-            !s.scripts.documents.contains_key(GUIDE),
+            !s.scripts.drafts.documents.contains_key(GUIDE),
             "{case}: not loaded"
         );
         assert_eq!(studio_listed(&s, GUIDE), Some(false), "{case}: Studio");
@@ -745,7 +750,10 @@ fn a_script_studio_could_not_load_is_listed_as_present_in_both_hosts() {
             Some(reason.as_str()),
             "{case}"
         );
-        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert!(
+            !s.scripts.drafts.documents.contains_key(GUIDE),
+            "{case}: no draft"
+        );
         assert_eq!(s.files.open_tabs, tabs, "{case}: no tab");
         let play = s.start_play().unwrap_err().to_string();
         assert!(play.ends_with(&reason), "{case}: {play}");
@@ -785,7 +793,7 @@ fn an_unattached_script_studio_could_not_load_is_refused_when_opened() {
     s.open_project_file(OTHER);
     let reason = format!("{OTHER} is not UTF-8 text");
     assert_eq!(s.last_error_banner.as_deref(), Some(reason.as_str()));
-    assert!(!s.scripts.documents.contains_key(OTHER), "no draft");
+    assert!(!s.scripts.drafts.documents.contains_key(OTHER), "no draft");
     assert_eq!(s.files.open_tabs, tabs, "no tab");
     s.start_play().unwrap();
     assert_eq!(files(&root), before, "nothing written");
@@ -844,7 +852,10 @@ fn the_inspector_refuses_a_script_studio_could_not_load() {
                 .any(|e| format!("{:?}", e.level) == "Error" && e.text == reason),
             "{case}: logged"
         );
-        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert!(
+            !s.scripts.drafts.documents.contains_key(GUIDE),
+            "{case}: no draft"
+        );
         assert_eq!(s.files.open_tabs, tabs, "{case}: no tab");
         assert_eq!(studio_listed(&s, GUIDE), Some(false), "{case}");
         let play = s.start_play().unwrap_err().to_string();
@@ -880,7 +891,7 @@ fn the_inspector_refuses_a_script_studio_could_not_load() {
         s.last_error_banner = None;
         s.open_script_for_entity(SceneEntityId(2), GUIDE);
         assert_eq!(s.last_error_banner, None, "{case}: fixed");
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (good.as_str(), false)
@@ -903,7 +914,7 @@ fn the_inspector_keeps_its_results_for_other_scripts() {
         let file = std::fs::read_to_string(root.join(GUIDE)).unwrap();
         let mut s = studio(&root);
         s.open_script_for_entity(SceneEntityId(2), GUIDE);
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (file.as_str(), false)
@@ -922,29 +933,32 @@ fn the_inspector_keeps_its_results_for_other_scripts() {
         let tabs = s.files.open_tabs.len();
         s.open_script_for_entity(SceneEntityId(2), asset);
         if asset == missing {
-            assert!(s.scripts.documents[missing].is_dirty(), "a new draft");
+            assert!(
+                s.scripts.drafts.documents[missing].is_dirty(),
+                "a new draft"
+            );
             assert_eq!(s.files.open_tabs.len(), tabs + 1);
             s.execute_command_action(engine_editor::CommandAction::SaveScene);
             assert!(root.join(missing).is_file(), "Save creates it");
         } else {
-            assert!(!s.scripts.documents.contains_key(asset), "{asset:?}");
+            assert!(!s.scripts.drafts.documents.contains_key(asset), "{asset:?}");
             assert_eq!(s.files.open_tabs.len(), tabs, "{asset:?}");
         }
     }
 
     let (_q, root) = with_prefabs();
     let mut s = studio(&root);
-    let held = s.scripts.documents[GUIDE].source.clone();
+    let held = s.scripts.drafts.documents[GUIDE].source.clone();
     std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
     s.last_error_banner = None;
     s.open_script_for_entity(SceneEntityId(2), GUIDE);
     assert_eq!(s.last_error_banner, None, "held copy opens");
-    assert_eq!(s.scripts.documents[GUIDE].source, held);
+    assert_eq!(s.scripts.drafts.documents[GUIDE].source, held);
     assert!(script_tab_open(&s, GUIDE));
     std::fs::remove_file(root.join(GUIDE)).unwrap();
     s.open_script_for_entity(SceneEntityId(2), GUIDE);
     assert_eq!(s.last_error_banner, None, "held copy opens");
-    assert_eq!(s.scripts.documents[GUIDE].source, held);
+    assert_eq!(s.scripts.drafts.documents[GUIDE].source, held);
 }
 
 /// A script Studio could not load when the project opened (not UTF-8 text, unreadable, over the
@@ -974,7 +988,7 @@ fn a_script_fixed_outside_studio_opens_its_file_from_files() {
         }
         let mut s = studio(&root);
         assert!(
-            !s.scripts.documents.contains_key(GUIDE),
+            !s.scripts.drafts.documents.contains_key(GUIDE),
             "{case}: not loaded"
         );
         if unreadable {
@@ -986,7 +1000,7 @@ fn a_script_fixed_outside_studio_opens_its_file_from_files() {
         s.last_error_banner = None;
         s.open_project_file(GUIDE);
         assert_eq!(s.last_error_banner, None, "{case}");
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (fixed.as_str(), false),
@@ -1026,7 +1040,7 @@ fn a_files_open_keeps_its_results_for_other_scripts() {
         let file = std::fs::read_to_string(root.join(GUIDE)).unwrap();
         let mut s = studio(&root);
         s.open_project_file(GUIDE);
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (file.as_str(), false)
@@ -1038,7 +1052,7 @@ fn a_files_open_keeps_its_results_for_other_scripts() {
     std::fs::remove_file(root.join(GUIDE)).unwrap();
     let mut s = studio(&root);
     s.open_project_file(GUIDE);
-    assert!(!s.scripts.documents.contains_key(GUIDE), "no draft");
+    assert!(!s.scripts.drafts.documents.contains_key(GUIDE), "no draft");
     assert!(
         !script_tab_open(&s, GUIDE),
         "its Missing entry opens instead"
@@ -1049,12 +1063,12 @@ fn a_files_open_keeps_its_results_for_other_scripts() {
     let mut s = studio(&root);
     s.open_project_file(GUIDE);
     assert!(s.last_error_banner.is_some(), "refused");
-    assert!(!s.scripts.documents.contains_key(GUIDE), "no draft");
+    assert!(!s.scripts.drafts.documents.contains_key(GUIDE), "no draft");
 
     for gone in [false, true] {
         let (_q, root) = with_prefabs();
         let mut s = studio(&root);
-        let held = s.scripts.documents[GUIDE].source.clone();
+        let held = s.scripts.drafts.documents[GUIDE].source.clone();
         if gone {
             std::fs::remove_file(root.join(GUIDE)).unwrap();
         } else {
@@ -1067,7 +1081,10 @@ fn a_files_open_keeps_its_results_for_other_scripts() {
         s.last_error_banner = None;
         s.open_project_file(GUIDE);
         assert_eq!(s.last_error_banner, None, "held copy opens");
-        assert_eq!(s.scripts.documents[GUIDE].source, held, "the held copy");
+        assert_eq!(
+            s.scripts.drafts.documents[GUIDE].source, held,
+            "the held copy"
+        );
         assert!(script_tab_open(&s, GUIDE));
     }
 }
@@ -1095,7 +1112,7 @@ fn tab_without_a_copy(
     std::fs::remove_file(root.join(GUIDE)).unwrap();
     let mut s = studio(root);
     s.open_script_for_entity(SceneEntityId(2), GUIDE);
-    assert!(s.scripts.documents[GUIDE].is_dirty(), "a new draft");
+    assert!(s.scripts.drafts.documents[GUIDE].is_dirty(), "a new draft");
     if let Some(file) = file {
         std::fs::write(root.join(GUIDE), file).unwrap();
     }
@@ -1106,7 +1123,7 @@ fn tab_without_a_copy(
         .unwrap();
     s.confirm_discard_and_continue().unwrap();
     assert!(
-        !s.scripts.documents.contains_key(GUIDE),
+        !s.scripts.drafts.documents.contains_key(GUIDE),
         "the draft is dropped"
     );
     let tab = script_tab(&s, GUIDE).expect("its tab stays");
@@ -1171,7 +1188,10 @@ fn a_script_tab_studio_could_not_load_is_refused_when_switched_to() {
                 .any(|e| format!("{:?}", e.level) == "Error" && e.text == reason),
             "{case}: logged"
         );
-        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert!(
+            !s.scripts.drafts.documents.contains_key(GUIDE),
+            "{case}: no draft"
+        );
         assert_eq!(script_tab(&s, GUIDE), Some(tab), "{case}: the tab stays");
         assert_eq!(
             shown(&s),
@@ -1191,7 +1211,10 @@ fn a_script_tab_studio_could_not_load_is_refused_when_switched_to() {
             Some(reason.as_str()),
             "{case}"
         );
-        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert!(
+            !s.scripts.drafts.documents.contains_key(GUIDE),
+            "{case}: no draft"
+        );
         assert!(
             matches!(
                 s.files.open_tabs[s.files.active_tab],
@@ -1218,7 +1241,10 @@ fn a_script_tab_studio_could_not_load_is_refused_when_switched_to() {
         s.request_close_tab(other);
         assert_eq!(script_tab(&s, GUIDE), Some(0), "{case}");
         assert_eq!(s.files.open_tabs.len(), 1, "{case}");
-        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert!(
+            !s.scripts.drafts.documents.contains_key(GUIDE),
+            "{case}: no draft"
+        );
         assert_eq!(
             (s.scripts.surface, s.scripts.active_script.as_deref()),
             (engine_editor::WorkspaceSurface::Map, None),
@@ -1257,7 +1283,7 @@ fn a_script_tab_studio_could_not_load_is_refused_when_switched_to() {
         s.last_error_banner = None;
         s.open_script_for_entity(SceneEntityId(2), GUIDE);
         assert_eq!(s.last_error_banner, None, "{case}: fixed");
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (good.as_str(), false)
@@ -1288,7 +1314,7 @@ fn a_refused_script_tab_falls_back_to_a_map_that_opens() {
     s.confirm_discard_and_continue().unwrap();
     std::fs::remove_file(root.join(MAIN)).unwrap();
     let tab = script_tab(&s, GUIDE).unwrap();
-    assert!(!s.scripts.documents.contains_key(GUIDE));
+    assert!(!s.scripts.drafts.documents.contains_key(GUIDE));
 
     s.open_project_file(OTHER);
     let other = script_tab(&s, OTHER).unwrap();
@@ -1303,7 +1329,7 @@ fn a_refused_script_tab_falls_back_to_a_map_that_opens() {
         "the current map's tab is shown"
     );
     assert_eq!(s.scripts.surface, engine_editor::WorkspaceSurface::Map);
-    assert!(!s.scripts.documents.contains_key(GUIDE), "no draft");
+    assert!(!s.scripts.drafts.documents.contains_key(GUIDE), "no draft");
 }
 
 /// Switching to a Script tab whose never-saved draft a discard dropped, while its file could not
@@ -1341,7 +1367,7 @@ fn a_script_tab_over_a_script_fixed_outside_studio_shows_its_file() {
         s.last_error_banner = None;
         s.activate_open_tab(tab);
         assert_eq!(s.last_error_banner, None, "{case}");
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (fixed.as_str(), false),
@@ -1368,7 +1394,7 @@ fn a_script_tab_over_a_script_fixed_outside_studio_shows_its_file() {
     let mut s = studio(&root);
     s.open_project_file(GUIDE);
     let tab = script_tab(&s, GUIDE).unwrap();
-    let held = s.scripts.documents[GUIDE].source.clone();
+    let held = s.scripts.drafts.documents[GUIDE].source.clone();
     std::fs::write(root.join(OTHER), &held).unwrap();
     s.open_project_file(OTHER);
     std::fs::write(
@@ -1377,7 +1403,10 @@ fn a_script_tab_over_a_script_fixed_outside_studio_shows_its_file() {
     )
     .unwrap();
     s.activate_open_tab(tab);
-    assert_eq!(s.scripts.documents[GUIDE].source, held, "the held copy");
+    assert_eq!(
+        s.scripts.drafts.documents[GUIDE].source, held,
+        "the held copy"
+    );
     assert_eq!(s.files.active_tab, tab);
 }
 
@@ -1412,7 +1441,7 @@ fn the_editable_copy_never_covers_a_script_already_there() {
         }
         let mut s = studio(&root);
         assert!(
-            !s.scripts.documents.contains_key(COPY),
+            !s.scripts.drafts.documents.contains_key(COPY),
             "{case}: not loaded"
         );
         if unreadable {
@@ -1424,7 +1453,7 @@ fn the_editable_copy_never_covers_a_script_already_there() {
         s.last_error_banner = None;
         s.make_editable_library_copy();
         assert_eq!(s.last_error_banner, None, "{case}");
-        let doc = &s.scripts.documents[COPY];
+        let doc = &s.scripts.drafts.documents[COPY];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (fixed.as_str(), false),
@@ -1464,13 +1493,13 @@ fn the_editable_copy_never_covers_a_script_already_there() {
             s.make_editable_library_copy();
         }
         if edit {
-            let registry = s.scripts.behavior_registry.clone();
-            let doc = s.scripts.documents.get_mut(COPY).unwrap();
+            let registry = s.scripts.drafts.behavior_registry.clone();
+            let doc = s.scripts.drafts.documents.get_mut(COPY).unwrap();
             let edited = format!("{}# my edit\n", doc.source);
             doc.set_source(edited, &registry);
         }
-        let copy = s.scripts.documents[COPY].source.clone();
-        let dirty = s.scripts.documents[COPY].is_dirty();
+        let copy = s.scripts.drafts.documents[COPY].source.clone();
+        let dirty = s.scripts.drafts.documents[COPY].is_dirty();
         assert_eq!(dirty, edit || file.is_none(), "{case}");
         let problems = studio_problems(&s);
         let before = files(&root);
@@ -1478,7 +1507,7 @@ fn the_editable_copy_never_covers_a_script_already_there() {
         s.last_error_banner = None;
         s.make_editable_library_copy();
         assert_eq!(s.last_error_banner, None, "{case}");
-        let doc = &s.scripts.documents[COPY];
+        let doc = &s.scripts.drafts.documents[COPY];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (copy.as_str(), dirty),
@@ -1547,7 +1576,10 @@ fn the_editable_copy_refuses_a_script_studio_could_not_load() {
             Some(reason.as_str()),
             "{case}"
         );
-        assert!(!s.scripts.documents.contains_key(COPY), "{case}: no draft");
+        assert!(
+            !s.scripts.drafts.documents.contains_key(COPY),
+            "{case}: no draft"
+        );
         assert!(!script_tab_open(&s, COPY), "{case}: no Script tab");
         assert_eq!(
             (
@@ -1576,7 +1608,7 @@ fn the_editable_copy_refuses_a_script_studio_could_not_load() {
     assert_eq!(s.last_error_banner, None);
     assert_eq!(s.scripts.active_script.as_deref(), Some(COPY));
     assert_eq!(files(&root), before, "nothing written before Save");
-    let doc = &s.scripts.documents[COPY];
+    let doc = &s.scripts.drafts.documents[COPY];
     let template = BehaviorTemplateKind::TalkingCharacter.template_source();
     assert_eq!((doc.source.as_str(), doc.is_dirty()), (template, true));
     assert!(script_tab_open(&s, COPY));
@@ -1636,6 +1668,7 @@ fn a_refused_open_beside_map_leaves_the_layout_as_it_was() {
                     s.scripts.surface,
                     s.selected_entity,
                     s.scripts
+                        .drafts
                         .documents
                         .iter()
                         .map(|(path, doc)| (path.clone(), doc.source.clone(), doc.is_dirty()))
@@ -1658,7 +1691,10 @@ fn a_refused_open_beside_map_leaves_the_layout_as_it_was() {
                 before,
                 "{case} from {start}: the layout as it was"
             );
-            assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+            assert!(
+                !s.scripts.drafts.documents.contains_key(GUIDE),
+                "{case}: no draft"
+            );
             let play = s.start_play().unwrap_err().to_string();
             assert!(play.ends_with(&reason), "{case} from {start}: {play}");
             assert_eq!(studio_problems(&s), mcp, "{case} from {start}");
@@ -1712,8 +1748,8 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
         for save in ["Save on its tab", "Save All", "Save Scene", "Save Scene As"] {
             let (_p, root) = with_prefabs();
             let mut s = studio(&root);
-            let held = s.scripts.documents[GUIDE].source.clone();
-            assert!(!s.scripts.documents[GUIDE].is_dirty());
+            let held = s.scripts.drafts.documents[GUIDE].source.clone();
+            assert!(!s.scripts.drafts.documents[GUIDE].is_dirty());
             std::fs::write(root.join(GUIDE), &bytes).unwrap();
             let label = format!("{case}, {save}");
             s.open_project_file(GUIDE);
@@ -1769,7 +1805,7 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
             let now = std::fs::read(root.join(GUIDE)).unwrap();
             assert!(now == bytes, "{label}: the file's bytes kept");
             assert_eq!(s.last_error_banner, None, "{label}");
-            let doc = &s.scripts.documents[GUIDE];
+            let doc = &s.scripts.drafts.documents[GUIDE];
             let kept = (doc.source.as_str(), doc.is_dirty());
             assert_eq!(
                 kept,
@@ -1815,7 +1851,7 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
         let label = format!("{case}, {save}");
         let (_q, root) = with_prefabs();
         let mut s = studio(&root);
-        let held = s.scripts.documents[GUIDE].source.clone();
+        let held = s.scripts.drafts.documents[GUIDE].source.clone();
         let edited = format!("{held}# my edit\n");
         let there = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(there.path().join("scenes")).unwrap();
@@ -1823,8 +1859,8 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
         let mut file = None;
         match case {
             "unsaved edits" => {
-                let registry = s.scripts.behavior_registry.clone();
-                let doc = s.scripts.documents.get_mut(GUIDE).unwrap();
+                let registry = s.scripts.drafts.behavior_registry.clone();
+                let doc = s.scripts.drafts.documents.get_mut(GUIDE).unwrap();
                 doc.set_source(edited.clone(), &registry);
                 file = Some(NOT_TEXT.to_vec());
             }
@@ -1883,7 +1919,7 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
         };
         assert!(std::fs::read(&written).unwrap() == want, "{label}");
         assert_eq!(
-            s.scripts.documents[GUIDE].is_dirty(),
+            s.scripts.drafts.documents[GUIDE].is_dirty(),
             expect == "refused",
             "{label}"
         );
@@ -1940,7 +1976,7 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
             continue;
         };
         let mut s = studio(&root);
-        let held = s.scripts.documents[GUIDE].source.clone();
+        let held = s.scripts.drafts.documents[GUIDE].source.clone();
         std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
         s.open_project_file(GUIDE);
         let mut c = open(&root, true);
@@ -1979,7 +2015,7 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
         assert!(copy.is_file(), "{how}: the map saved");
         assert_eq!(s.scene_path, typed, "{how}: saved under the path as typed");
         assert_eq!(s.last_error_banner, None, "{how}");
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         let kept = (doc.source.as_str(), doc.is_dirty());
         assert_eq!(
             kept,
@@ -2020,13 +2056,13 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
             }
             let label = format!("{case}, {how}");
             let mut s = studio(&root);
-            let held = s.scripts.documents[GUIDE].source.clone();
+            let held = s.scripts.drafts.documents[GUIDE].source.clone();
             let edited = format!("{held}# my edit\n");
             let mut written = root.join(GUIDE);
             let file = match case {
                 "unsaved edits" => {
-                    let registry = s.scripts.behavior_registry.clone();
-                    let doc = s.scripts.documents.get_mut(GUIDE).unwrap();
+                    let registry = s.scripts.drafts.behavior_registry.clone();
+                    let doc = s.scripts.drafts.documents.get_mut(GUIDE).unwrap();
                     doc.set_source(edited.clone(), &registry);
                     Some(NOT_TEXT.to_vec())
                 }
@@ -2068,7 +2104,7 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
                         && banner.contains(engine_scene::document::MAP_CHANGED_ON_DISK),
                     "{label}: {banner}"
                 );
-                assert_eq!(s.scripts.documents[GUIDE].source, edited, "{label}");
+                assert_eq!(s.scripts.drafts.documents[GUIDE].source, edited, "{label}");
             } else {
                 result.unwrap();
                 assert_eq!(s.last_error_banner, None, "{label}");
@@ -2078,7 +2114,11 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
                 _ => file.as_deref().unwrap(),
             };
             assert!(std::fs::read(&written).unwrap() == want, "{label}");
-            assert_eq!(s.scripts.documents[GUIDE].is_dirty(), refused, "{label}");
+            assert_eq!(
+                s.scripts.drafts.documents[GUIDE].is_dirty(),
+                refused,
+                "{label}"
+            );
         }
     }
 }
@@ -2120,7 +2160,7 @@ fn the_project_open_judges_a_refused_script_path_as_validation_does() {
             .collect();
         let console: Vec<String> = s.console.iter().map(|e| e.text.clone()).collect();
         let tabs = (s.files.open_tabs.clone(), s.files.active_tab);
-        let held: Vec<String> = s.scripts.documents.keys().cloned().collect();
+        let held: Vec<String> = s.scripts.drafts.documents.keys().cloned().collect();
         (
             entries,
             studio_problems(s),
@@ -2191,6 +2231,7 @@ fn the_project_open_judges_a_refused_script_path_as_validation_does() {
             drop(c);
             assert!(
                 s.scripts
+                    .drafts
                     .documents
                     .values()
                     .all(|d| !d.source.contains("Outside")),
@@ -2272,6 +2313,7 @@ fn the_project_open_judges_a_refused_script_path_as_validation_does() {
         assert_eq!(studio_listed(&s, key), mark, "{case}: as before");
         assert!(
             s.scripts
+                .drafts
                 .documents
                 .values()
                 .all(|d| !d.source.contains("Outside")),
@@ -3897,7 +3939,7 @@ fn close_prompt_state(s: &StudioState) -> String {
             s.files.pending_close_dirty_tab,
             tabs,
             s.files.active_tab,
-            s.scripts.documents.get(GUIDE).map(|d| &d.source),
+            s.scripts.drafts.documents.get(GUIDE).map(|d| &d.source),
             &s.last_error_banner,
             s.console.last().map(|e| &e.text),
         )
@@ -3941,7 +3983,7 @@ fn a_project_opened_second_keeps_no_close_prompt_for_an_unsaved_tab() {
     // The guide's tab opened and edited, and the map edited when `map` (Rowan renamed).
     let edit = |s: &mut StudioState, text: &str, map: bool| {
         s.open_project_file(GUIDE);
-        let source = s.scripts.documents[GUIDE].source.clone();
+        let source = s.scripts.drafts.documents[GUIDE].source.clone();
         s.update_active_script_source(format!("{source}\n# {text}\n"));
         if map {
             s.set_entity_property(SceneEntityId(2), "engine.name", "value", json!(text), None)
@@ -4482,7 +4524,7 @@ fn the_close_prompt_acts_only_on_the_tab_it_was_raised_for() {
     };
     let edit = |s: &mut StudioState, p: &str| {
         s.open_project_file(p);
-        let src = s.scripts.documents[p].source.clone();
+        let src = s.scripts.drafts.documents[p].source.clone();
         s.update_active_script_source(format!("{src}\n# edited {p}\n"));
     };
     let edit_map = |s: &mut StudioState| {
@@ -4511,6 +4553,7 @@ fn the_close_prompt_acts_only_on_the_tab_it_was_raised_for() {
     };
     let held = |s: &StudioState, p: &str| {
         s.scripts
+            .drafts
             .documents
             .get(p)
             .map(|d| (d.source.clone(), s.is_project_path_dirty(p)))
@@ -5250,7 +5293,7 @@ fn a_project_opened_second_starts_with_the_split_off() {
                 "{case}: a fresh session's"
             );
             assert!(
-                !s.scripts.documents.contains_key(A_ONLY),
+                !s.scripts.drafts.documents.contains_key(A_ONLY),
                 "{case}: nothing of the first project held"
             );
             if second_kind == "sample assets" {
@@ -5356,6 +5399,7 @@ fn open_beside_map_on_a_missing_script_leaves_the_split_as_it_was() {
     let layout = |s: &StudioState| {
         let held: std::collections::BTreeSet<(String, String, bool)> = s
             .scripts
+            .drafts
             .documents
             .iter()
             .map(|(path, doc)| (path.clone(), doc.source.clone(), doc.is_dirty()))
@@ -5422,7 +5466,7 @@ fn open_beside_map_on_a_missing_script_leaves_the_split_as_it_was() {
                 "from {start}: the pane's script"
             );
             assert!(
-                !s.scripts.documents.contains_key(GUIDE),
+                !s.scripts.drafts.documents.contains_key(GUIDE),
                 "from {start}: no draft"
             );
             let play = s.start_play().unwrap_err().to_string();
@@ -5469,16 +5513,16 @@ fn open_beside_map_keeps_its_results_for_other_scripts() {
         }
         let mut s = studio(&root);
         if edit {
-            let registry = s.scripts.behavior_registry.clone();
-            let doc = s.scripts.documents.get_mut(GUIDE).unwrap();
+            let registry = s.scripts.drafts.behavior_registry.clone();
+            let doc = s.scripts.drafts.documents.get_mut(GUIDE).unwrap();
             let edited = format!("{}# my edit\n", doc.source);
             doc.set_source(edited, &registry);
         }
-        let held = s.scripts.documents[GUIDE].source.clone();
+        let held = s.scripts.drafts.documents[GUIDE].source.clone();
         s.last_error_banner = None;
         s.open_project_file_beside_map(GUIDE);
         beside(&s, case);
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (held.as_str(), edit),
@@ -5496,7 +5540,7 @@ fn open_beside_map_keeps_its_results_for_other_scripts() {
     s.last_error_banner = None;
     s.open_project_file_beside_map(GUIDE);
     beside(&s, "fixed outside Studio");
-    let doc = &s.scripts.documents[GUIDE];
+    let doc = &s.scripts.drafts.documents[GUIDE];
     assert_eq!(
         (doc.source.as_str(), doc.is_dirty()),
         (fixed.as_str(), false)
@@ -5520,7 +5564,7 @@ fn open_beside_map_keeps_its_results_for_other_scripts() {
         "missing: its Missing preview"
     );
     assert!(
-        !s.scripts.documents.contains_key(GUIDE),
+        !s.scripts.drafts.documents.contains_key(GUIDE),
         "missing: no draft"
     );
 
@@ -5570,7 +5614,7 @@ fn the_inspector_opens_a_script_fixed_outside_studio_with_its_own_text() {
             }
             let mut s = studio(&root);
             assert!(
-                !s.scripts.documents.contains_key(GUIDE),
+                !s.scripts.drafts.documents.contains_key(GUIDE),
                 "{case}: not loaded"
             );
             if unreadable {
@@ -5590,7 +5634,7 @@ fn the_inspector_opens_a_script_fixed_outside_studio_with_its_own_text() {
             s.last_error_banner = None;
             s.open_script_for_entity(entity, &asset);
             assert_eq!(s.last_error_banner, None, "{label}");
-            let doc = &s.scripts.documents[GUIDE];
+            let doc = &s.scripts.drafts.documents[GUIDE];
             assert_eq!(
                 (doc.source.as_str(), doc.is_dirty()),
                 (fixed.as_str(), false),
@@ -5633,14 +5677,14 @@ fn the_inspector_opens_a_script_fixed_outside_studio_with_its_own_text() {
 
     let (_q, root) = with_prefabs();
     let mut s = studio(&root);
-    let held = s.scripts.documents[GUIDE].source.clone();
+    let held = s.scripts.drafts.documents[GUIDE].source.clone();
     std::fs::write(
         root.join(GUIDE),
         "# Changed outside Studio\nobject Guide\nend\n",
     )
     .unwrap();
     s.open_script_for_entity(entity, GUIDE);
-    let doc = &s.scripts.documents[GUIDE];
+    let doc = &s.scripts.drafts.documents[GUIDE];
     assert_eq!(
         (doc.source.as_str(), doc.is_dirty()),
         (held.as_str(), false),
@@ -5677,8 +5721,9 @@ fn inspector_open(s: &mut StudioState, entity: SceneEntityId, path: &str) -> Ins
             .filter(|t| matches!(t, engine_editor::OpenTabKind::Script { rel_path } if rel_path == GUIDE))
             .count(),
         s.files.entries.keys().any(|k| k.contains('\\'))
-            || s.scripts.documents.keys().any(|k| k.contains('\\')),
+            || s.scripts.drafts.documents.keys().any(|k| k.contains('\\')),
         s.scripts
+            .drafts
             .documents
             .get(GUIDE)
             .map(|d| (d.source.clone(), d.is_dirty())),
@@ -5715,7 +5760,7 @@ fn the_inspector_opens_a_backslash_path_as_its_script() {
         .unwrap()
         .to_owned();
     assert_eq!(asset, BACKSLASH);
-    let held = s.scripts.documents[GUIDE].source.clone();
+    let held = s.scripts.drafts.documents[GUIDE].source.clone();
     // Another script was open; the Inspector is used from the map.
     s.open_project_file(OTHER);
     s.activate_open_tab(0);
@@ -5780,8 +5825,8 @@ fn the_inspector_opens_a_backslash_path_as_its_script() {
                 std::fs::write(root.join(GUIDE), &fixed).unwrap();
             }
             if edit {
-                let registry = s.scripts.behavior_registry.clone();
-                let doc = s.scripts.documents.get_mut(GUIDE).unwrap();
+                let registry = s.scripts.drafts.behavior_registry.clone();
+                let doc = s.scripts.drafts.documents.get_mut(GUIDE).unwrap();
                 let edited = format!("{}# my edit\n", doc.source);
                 doc.set_source(edited, &registry);
             }
@@ -5844,12 +5889,17 @@ fn the_behavior_card_judges_a_backslash_asset_as_the_script_it_opens() {
             "{case}: the scene's spelling"
         );
         let (selected, problems, before) = (s.selected_entity, studio_problems(&s), files(&root));
-        let docs: Vec<String> = s.scripts.documents.keys().cloned().collect();
+        let docs: Vec<String> = s.scripts.drafts.documents.keys().cloned().collect();
         let card = s.behavior_card(&behavior);
         assert_eq!(card.asset, asset, "{case}: shown as written");
         assert_eq!(files(&root), before, "{case} ({asset}): nothing written");
         assert_eq!(
-            s.scripts.documents.keys().cloned().collect::<Vec<_>>(),
+            s.scripts
+                .drafts
+                .documents
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
             docs
         );
         assert_eq!(
@@ -5858,7 +5908,12 @@ fn the_behavior_card_judges_a_backslash_asset_as_the_script_it_opens() {
         );
         let mut c = open(&root, true);
         assert_eq!(problems, mcp_problems(&mut c), "{case} ({asset})");
-        let held = s.scripts.documents.get(GUIDE).map(|d| d.error_count());
+        let held = s
+            .scripts
+            .drafts
+            .documents
+            .get(GUIDE)
+            .map(|d| d.error_count());
         (card.errors, card.params, held)
     };
     let text = |v: &str| ScriptValue::Text(v.to_owned());
@@ -5916,7 +5971,7 @@ fn a_script_tab_keeps_its_results_for_other_scripts() {
     s.last_error_banner = None;
     s.activate_open_tab(tab);
     assert_eq!(s.last_error_banner, None);
-    assert!(s.scripts.documents[GUIDE].is_dirty(), "a new draft");
+    assert!(s.scripts.drafts.documents[GUIDE].is_dirty(), "a new draft");
     assert_eq!(s.files.active_tab, tab);
 
     for text in [None, Some(BROKEN)] {
@@ -5930,7 +5985,7 @@ fn a_script_tab_keeps_its_results_for_other_scripts() {
         let tab = script_tab(&s, GUIDE).unwrap();
         s.activate_open_tab(0);
         s.activate_open_tab(tab);
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (file.as_str(), false)
@@ -5943,7 +5998,7 @@ fn a_script_tab_keeps_its_results_for_other_scripts() {
         let mut s = studio(&root);
         s.open_script_for_entity(SceneEntityId(2), GUIDE);
         let tab = script_tab(&s, GUIDE).unwrap();
-        let held = s.scripts.documents[GUIDE].source.clone();
+        let held = s.scripts.drafts.documents[GUIDE].source.clone();
         if gone {
             std::fs::remove_file(root.join(GUIDE)).unwrap();
         } else {
@@ -5953,7 +6008,7 @@ fn a_script_tab_keeps_its_results_for_other_scripts() {
         s.last_error_banner = None;
         s.activate_open_tab(tab);
         assert_eq!(s.last_error_banner, None, "held copy shown");
-        assert_eq!(s.scripts.documents[GUIDE].source, held);
+        assert_eq!(s.scripts.drafts.documents[GUIDE].source, held);
         assert_eq!(s.files.active_tab, tab);
     }
 }
@@ -6037,7 +6092,10 @@ fn a_starter_template_over_a_script_studio_could_not_load_is_refused() {
                 .any(|e| format!("{:?}", e.level) == "Error" && e.text == reason),
             "{case}: logged"
         );
-        assert!(!s.scripts.documents.contains_key(GUIDE), "{case}: no draft");
+        assert!(
+            !s.scripts.drafts.documents.contains_key(GUIDE),
+            "{case}: no draft"
+        );
         assert_eq!(s.files.open_tabs, tabs, "{case}: no tab");
         assert!(!script_tab_open(&s, GUIDE), "{case}: no tab");
         assert!(s.doc == doc, "{case}: the map is unchanged");
@@ -6068,7 +6126,7 @@ fn a_starter_template_over_a_script_studio_could_not_load_is_refused() {
         );
         s.open_script_for_entity(entity, &path);
         assert!(script_tab_open(&s, GUIDE), "{case}: fixed");
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (good.as_str(), false)
@@ -6111,7 +6169,7 @@ fn a_starter_template_over_a_script_fixed_outside_studio_attaches_its_file() {
             }
             let mut s = studio(&root);
             assert!(
-                !s.scripts.documents.contains_key(GUIDE),
+                !s.scripts.drafts.documents.contains_key(GUIDE),
                 "{case}: not loaded"
             );
             if retry {
@@ -6134,7 +6192,7 @@ fn a_starter_template_over_a_script_fixed_outside_studio_attaches_its_file() {
                 (path.as_str(), s.last_error_banner.as_deref()),
                 (GUIDE, None)
             );
-            let doc = &s.scripts.documents[GUIDE];
+            let doc = &s.scripts.drafts.documents[GUIDE];
             assert_eq!(
                 (doc.source.as_str(), doc.is_dirty()),
                 (fixed.as_str(), false),
@@ -6162,7 +6220,7 @@ fn a_starter_template_over_a_script_fixed_outside_studio_attaches_its_file() {
     let (_q, root) = with_prefabs();
     let entity = unscripted_entity(&root);
     let mut s = studio(&root);
-    let held = s.scripts.documents[GUIDE].source.clone();
+    let held = s.scripts.drafts.documents[GUIDE].source.clone();
     std::fs::write(
         root.join(GUIDE),
         "# Changed outside Studio\nobject Guide\nend\n",
@@ -6170,7 +6228,10 @@ fn a_starter_template_over_a_script_fixed_outside_studio_attaches_its_file() {
     .unwrap();
     s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
         .unwrap();
-    assert_eq!(s.scripts.documents[GUIDE].source, held, "the held copy");
+    assert_eq!(
+        s.scripts.drafts.documents[GUIDE].source, held,
+        "the held copy"
+    );
 }
 
 /// Add behavior's neighbours keep their results: with no file at the template's path it
@@ -6189,7 +6250,7 @@ fn a_starter_template_keeps_its_results_for_other_scripts() {
         let mut s = studio(&root);
         s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
             .unwrap();
-        let doc = &s.scripts.documents[GUIDE];
+        let doc = &s.scripts.drafts.documents[GUIDE];
         assert_eq!(
             (doc.source.as_str(), doc.is_dirty()),
             (file.as_str(), false)
@@ -6205,7 +6266,7 @@ fn a_starter_template_keeps_its_results_for_other_scripts() {
     let mut s = studio(&root);
     s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
         .unwrap();
-    assert!(s.scripts.documents[GUIDE].is_dirty(), "a new draft");
+    assert!(s.scripts.drafts.documents[GUIDE].is_dirty(), "a new draft");
     assert_eq!(behavior_asset(&s, entity).as_deref(), Some(GUIDE));
     s.execute_command_action(engine_editor::CommandAction::SaveAll);
     assert!(root.join(GUIDE).is_file(), "Save creates it");
@@ -6214,7 +6275,7 @@ fn a_starter_template_keeps_its_results_for_other_scripts() {
         let (_q, root) = with_prefabs();
         let entity = unscripted_entity(&root);
         let mut s = studio(&root);
-        let held = s.scripts.documents[GUIDE].source.clone();
+        let held = s.scripts.drafts.documents[GUIDE].source.clone();
         if gone {
             std::fs::remove_file(root.join(GUIDE)).unwrap();
         } else {
@@ -6224,7 +6285,7 @@ fn a_starter_template_keeps_its_results_for_other_scripts() {
         s.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, true)
             .unwrap();
         assert_eq!(s.last_error_banner, None, "held copy attaches");
-        assert_eq!(s.scripts.documents[GUIDE].source, held);
+        assert_eq!(s.scripts.drafts.documents[GUIDE].source, held);
         assert_eq!(behavior_asset(&s, entity).as_deref(), Some(GUIDE));
     }
 }
@@ -6337,7 +6398,7 @@ fn the_files_panel_keeps_its_marks_for_other_scripts() {
     let mut s = studio(&root);
     std::fs::write(root.join(GUIDE), NOT_TEXT).unwrap();
     s.open_scene_from(&root.join(MAIN)).unwrap();
-    assert!(s.scripts.documents.contains_key(GUIDE), "held");
+    assert!(s.scripts.drafts.documents.contains_key(GUIDE), "held");
     assert_eq!(studio_listed(&s, GUIDE), Some(false));
     // Opening a held copy from Files opens it, whatever the file now holds.
     let tabs = s.files.open_tabs.len();
@@ -6353,7 +6414,7 @@ fn the_files_panel_keeps_its_marks_for_other_scripts() {
     // A copy Studio holds over a file since deleted stays present, as before.
     std::fs::remove_file(root.join(GUIDE)).unwrap();
     s.open_scene_from(&root.join(MAIN)).unwrap();
-    assert!(s.scripts.documents.contains_key(GUIDE), "held");
+    assert!(s.scripts.drafts.documents.contains_key(GUIDE), "held");
     assert_eq!(studio_listed(&s, GUIDE), Some(false));
 }
 

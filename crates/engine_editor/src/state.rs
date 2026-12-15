@@ -1410,7 +1410,7 @@ impl StudioState {
         let refs: Vec<&dyn SceneValidator> = self.validators.iter().map(AsRef::as_ref).collect();
         // A script Studio holds is judged as its Play judges it: by the copy's first error, and
         // its parameters against the artifact Play registers.
-        let documents = &self.scripts.documents;
+        let documents = &self.scripts.drafts.documents;
         let held = |rel: &str| documents.get(rel).map(|doc| &doc.compile);
         #[cfg(target_family = "wasm")]
         {
@@ -1474,7 +1474,7 @@ impl StudioState {
     /// through this. Returns the reason when refused.
     #[cfg(not(target_family = "wasm"))]
     fn refuse_unloadable_script(&mut self, rel: &str) -> Result<(), String> {
-        if self.scripts.documents.contains_key(rel) {
+        if self.scripts.drafts.documents.contains_key(rel) {
             return Ok(());
         }
         let Some(root) = self.validation_root() else {
@@ -1506,10 +1506,10 @@ impl StudioState {
             .project_root
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
-        let held = self.scripts.documents.contains_key(rel);
+        let held = self.scripts.drafts.documents.contains_key(rel);
         self.scripts
             .load_missing_drafts_from(&root, &[rel.to_owned()]);
-        if !held && self.scripts.documents.contains_key(rel) {
+        if !held && self.scripts.drafts.documents.contains_key(rel) {
             // Problems judged the file Studio could not load; judge the copy it now holds.
             self.refresh_validation();
         }
@@ -2137,9 +2137,9 @@ impl StudioState {
                 path.clone(),
                 tpl.template_source(),
                 true,
-                &self.scripts.behavior_registry,
+                &self.scripts.drafts.behavior_registry,
             );
-            self.scripts.documents.insert(path.clone(), sdoc);
+            self.scripts.drafts.documents.insert(path.clone(), sdoc);
             #[cfg(not(target_family = "wasm"))]
             self.expect_script_file(path);
         }
@@ -2206,9 +2206,9 @@ impl StudioState {
                 path.clone(),
                 tpl.template_source(),
                 true,
-                &self.scripts.behavior_registry,
+                &self.scripts.drafts.behavior_registry,
             );
-            self.scripts.documents.insert(path.clone(), sdoc);
+            self.scripts.drafts.documents.insert(path.clone(), sdoc);
             #[cfg(not(target_family = "wasm"))]
             self.expect_script_file(path);
         }
@@ -2275,9 +2275,9 @@ impl StudioState {
                 path.clone(),
                 tpl.template_source(),
                 true,
-                &self.scripts.behavior_registry,
+                &self.scripts.drafts.behavior_registry,
             );
-            self.scripts.documents.insert(path.clone(), sdoc);
+            self.scripts.drafts.documents.insert(path.clone(), sdoc);
             #[cfg(not(target_family = "wasm"))]
             self.expect_script_file(path);
         }
@@ -2345,9 +2345,9 @@ impl StudioState {
                 path.clone(),
                 tpl.template_source(),
                 true,
-                &self.scripts.behavior_registry,
+                &self.scripts.drafts.behavior_registry,
             );
-            self.scripts.documents.insert(path.clone(), sdoc);
+            self.scripts.drafts.documents.insert(path.clone(), sdoc);
             #[cfg(not(target_family = "wasm"))]
             self.expect_script_file(path);
         }
@@ -2414,9 +2414,9 @@ impl StudioState {
                 path.clone(),
                 tpl.template_source(),
                 true,
-                &self.scripts.behavior_registry,
+                &self.scripts.drafts.behavior_registry,
             );
-            self.scripts.documents.insert(path.clone(), sdoc);
+            self.scripts.drafts.documents.insert(path.clone(), sdoc);
             #[cfg(not(target_family = "wasm"))]
             self.expect_script_file(path);
         }
@@ -2492,9 +2492,9 @@ impl StudioState {
                 path.clone(),
                 tpl.template_source(),
                 true,
-                &self.scripts.behavior_registry,
+                &self.scripts.drafts.behavior_registry,
             );
-            self.scripts.documents.insert(path.clone(), sdoc);
+            self.scripts.drafts.documents.insert(path.clone(), sdoc);
             #[cfg(not(target_family = "wasm"))]
             self.expect_script_file(path);
         }
@@ -2561,9 +2561,9 @@ impl StudioState {
                 path.clone(),
                 tpl.template_source(),
                 true,
-                &self.scripts.behavior_registry,
+                &self.scripts.drafts.behavior_registry,
             );
-            self.scripts.documents.insert(path.clone(), sdoc);
+            self.scripts.drafts.documents.insert(path.clone(), sdoc);
             #[cfg(not(target_family = "wasm"))]
             self.expect_script_file(path);
         }
@@ -3924,7 +3924,7 @@ impl StudioState {
             // Missing only when Studio holds no copy and the project has no such file, as
             // validation judges it: a file Studio could not load (not UTF-8 text, unreadable)
             // is present, as MCP's `project_files` lists it.
-            let held = self.scripts.documents.contains_key(asset);
+            let held = self.scripts.drafts.documents.contains_key(asset);
             let present = engine_sprite::project_checks::script_present(Some(&root), asset);
             self.files.register_script_entry(asset, !held && !present);
         }
@@ -4105,7 +4105,7 @@ impl StudioState {
                 ),
             );
         }
-        for rel in std::mem::take(&mut self.scripts.recovered_drafts) {
+        for rel in std::mem::take(&mut self.scripts.drafts.recovered_drafts) {
             self.log(
                 LogLevel::Warn,
                 format!(
@@ -4246,7 +4246,7 @@ impl StudioState {
                 return Err(refusal);
             }
 
-            let Some(sdoc) = self.scripts.documents.get(&asset_path) else {
+            let Some(sdoc) = self.scripts.drafts.documents.get(&asset_path) else {
                 // A file Studio could not load is judged as validation judges it, refused with
                 // export's reason (unreadable, over the size cap, not UTF-8 text), never "missing".
                 #[cfg(not(target_family = "wasm"))]
@@ -4417,7 +4417,7 @@ impl StudioState {
         script_runtime.register_session("local", player_scene_u64);
         let mut running_script_revs = BTreeMap::new();
 
-        for (asset_path, sdoc) in &self.scripts.documents {
+        for (asset_path, sdoc) in &self.scripts.drafts.documents {
             if let Some(ref art) = sdoc.compile.artifact {
                 script_runtime.register_behavior(art.clone());
                 running_script_revs.insert(asset_path.clone(), sdoc.draft_rev);
@@ -5176,15 +5176,15 @@ impl StudioState {
             self.load_unheld_script(rel);
         }
         // Browser Studio keeps making the copy over whatever it holds there, as before.
-        let make = cfg!(target_family = "wasm") || !self.scripts.documents.contains_key(rel);
+        let make = cfg!(target_family = "wasm") || !self.scripts.drafts.documents.contains_key(rel);
         if make {
             let doc = ScriptDocument::new(
                 rel.to_owned(),
                 BehaviorTemplateKind::TalkingCharacter.template_source(),
                 false,
-                &self.scripts.behavior_registry,
+                &self.scripts.drafts.behavior_registry,
             );
-            self.scripts.documents.insert(rel.to_owned(), doc);
+            self.scripts.drafts.documents.insert(rel.to_owned(), doc);
             self.scripts.recompile_all_package();
         }
         #[cfg(not(target_family = "wasm"))]
@@ -5202,7 +5202,7 @@ impl StudioState {
             .project_root
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
-        if let Some(doc) = self.scripts.documents.get_mut(rel) {
+        if let Some(doc) = self.scripts.drafts.documents.get_mut(rel) {
             doc.expect_file_under(&root);
         }
     }
@@ -5364,11 +5364,11 @@ impl StudioState {
     /// cold-Play banner, and hot-reloads into `LivePieRuntime` if a preview is currently running
     /// and the new draft builds compatibly (otherwise keeping the last-known-good revision running!).
     pub fn update_active_script_source(&mut self, new_source: String) {
-        let reg = self.scripts.behavior_registry.clone();
+        let reg = self.scripts.drafts.behavior_registry.clone();
         let Some(active_path) = self.scripts.active_script.clone() else {
             return;
         };
-        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
             doc.set_source(new_source, &reg);
         }
         self.scripts.recompile_all_package();
@@ -5377,11 +5377,11 @@ impl StudioState {
 
     /// Edits a `Say` card's dialogue literal in the active `.pscript` losslessly.
     pub fn edit_active_script_card_say(&mut self, literal_span: Span, new_text: &str) {
-        let reg = self.scripts.behavior_registry.clone();
+        let reg = self.scripts.drafts.behavior_registry.clone();
         let Some(active_path) = self.scripts.active_script.clone() else {
             return;
         };
-        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
             doc.edit_card_say(literal_span, new_text, &reg);
         }
         self.scripts.recompile_all_package();
@@ -5390,11 +5390,11 @@ impl StudioState {
 
     /// Toggles a boolean `set <state> = true|false` card literal in the active `.pscript`.
     pub fn toggle_active_script_card_bool(&mut self, value_span: Span, new_val: bool) {
-        let reg = self.scripts.behavior_registry.clone();
+        let reg = self.scripts.drafts.behavior_registry.clone();
         let Some(active_path) = self.scripts.active_script.clone() else {
             return;
         };
-        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
             doc.toggle_card_bool(value_span, new_val, &reg);
         }
         self.scripts.recompile_all_package();
@@ -5403,11 +5403,11 @@ impl StudioState {
 
     /// Appends a new `Say` card to the end of `handler_span` in the active `.pscript`.
     pub fn append_active_script_card_say(&mut self, handler_span: Span, line_text: &str) {
-        let reg = self.scripts.behavior_registry.clone();
+        let reg = self.scripts.drafts.behavior_registry.clone();
         let Some(active_path) = self.scripts.active_script.clone() else {
             return;
         };
-        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
             doc.append_card_say(handler_span, line_text, &reg);
         }
         self.scripts.recompile_all_package();
@@ -5435,7 +5435,7 @@ impl StudioState {
 
     /// Applies the `QuickFix` on the currently selected (or first) script diagnostic!
     pub fn apply_selected_script_quick_fix(&mut self) -> bool {
-        let reg = self.scripts.behavior_registry.clone();
+        let reg = self.scripts.drafts.behavior_registry.clone();
         let Some(active_path) = self.scripts.active_script.clone() else {
             return false;
         };
@@ -5450,7 +5450,7 @@ impl StudioState {
         let Some(qf) = qf_opt else {
             return false;
         };
-        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
             doc.apply_quick_fix(&qf, &reg);
         }
         self.scripts.recompile_all_package();
@@ -5460,12 +5460,13 @@ impl StudioState {
 
     /// Undoes the latest `.pscript` buffer edit on the active script.
     pub fn undo_script(&mut self) -> bool {
-        let reg = self.scripts.behavior_registry.clone();
+        let reg = self.scripts.drafts.behavior_registry.clone();
         let Some(active_path) = self.scripts.active_script.clone() else {
             return false;
         };
         let did = self
             .scripts
+            .drafts
             .documents
             .get_mut(&active_path)
             .is_some_and(|d| d.undo(&reg));
@@ -5478,12 +5479,13 @@ impl StudioState {
 
     /// Redoes the latest undone `.pscript` buffer edit on the active script.
     pub fn redo_script(&mut self) -> bool {
-        let reg = self.scripts.behavior_registry.clone();
+        let reg = self.scripts.drafts.behavior_registry.clone();
         let Some(active_path) = self.scripts.active_script.clone() else {
             return false;
         };
         let did = self
             .scripts
+            .drafts
             .documents
             .get_mut(&active_path)
             .is_some_and(|d| d.redo(&reg));
@@ -5495,7 +5497,7 @@ impl StudioState {
     }
 
     fn sync_active_script_after_edit(&mut self, active_path: &str) {
-        let Some(doc) = self.scripts.documents.get(active_path) else {
+        let Some(doc) = self.scripts.drafts.documents.get(active_path) else {
             return;
         };
         if doc.error_count() == 0 {
@@ -6105,7 +6107,7 @@ end
             .and_then(Value::as_str)
             .unwrap_or("behaviors/guide.pscript")
             .to_owned();
-        let doc = self.scripts.documents.get(&asset.replace('\\', "/"));
+        let doc = self.scripts.drafts.documents.get(&asset.replace('\\', "/"));
         let errors = doc.map_or(0, |d| d.error_count());
         let params = doc
             .and_then(|d| d.compile.artifact.as_ref())
@@ -6144,7 +6146,7 @@ end
         if let Some(draft) = self.prefab_drafts.get(&norm) {
             return draft.dirty();
         }
-        if let Some(doc) = self.scripts.documents.get(&norm) {
+        if let Some(doc) = self.scripts.drafts.documents.get(&norm) {
             return doc.is_dirty();
         }
         false
@@ -6171,7 +6173,7 @@ end
                 .count();
             return (errs, warns);
         }
-        if let Some(doc) = self.scripts.documents.get(&norm) {
+        if let Some(doc) = self.scripts.drafts.documents.get(&norm) {
             return (doc.error_count(), 0);
         }
         (0, 0)
@@ -6346,7 +6348,9 @@ end
                 _ => None,
             };
             let held = |index: usize| match &tabs[index] {
-                OpenTabKind::Script { rel_path } => self.scripts.documents.contains_key(rel_path),
+                OpenTabKind::Script { rel_path } => {
+                    self.scripts.drafts.documents.contains_key(rel_path)
+                }
                 _ => true,
             };
             let others = (0..tabs.len()).filter(|&index| index != refused);
@@ -6381,7 +6385,7 @@ end
             if matches!(self.files.open_tabs[tab_index], OpenTabKind::Script { .. })
                 && self.script_changed_on_disk(&rel)
             {
-                self.scripts.documents.remove(&rel);
+                self.scripts.drafts.documents.remove(&rel);
                 self.scripts.recompile_all_package();
             }
             self.remove_tab_unchecked(tab_index);
@@ -6397,7 +6401,7 @@ end
                 self.files.project_root.clone().unwrap_or_else(|| {
                     ScriptWorkspaceState::project_root_for_scene(&self.scene_path)
                 });
-            self.scripts.documents.get(rel).is_some_and(|doc| {
+            self.scripts.drafts.documents.get(rel).is_some_and(|doc| {
                 engine_scene::project_path::confined_join(&root, rel)
                     .is_ok_and(|path| doc.changed_on_disk(&path) == Ok(true))
             })
@@ -6582,11 +6586,11 @@ end
                 // since Studio read it is let go, so opening the script again loads that file
                 // rather than Studio's older copy.
                 let newer_on_disk = self.script_changed_on_disk(&rel_path);
-                if let Some(doc) = self.scripts.documents.get_mut(&rel_path) {
+                if let Some(doc) = self.scripts.drafts.documents.get_mut(&rel_path) {
                     if doc.saved_rev.is_some() && !newer_on_disk {
                         doc.discard_changes();
                     } else {
-                        self.scripts.documents.remove(&rel_path);
+                        self.scripts.drafts.documents.remove(&rel_path);
                     }
                     self.scripts.recompile_all_package();
                 }
@@ -6693,7 +6697,7 @@ end
         self.prefab_drafts.clear();
         self.loop_drafts.clear();
         self.parked_maps.clear();
-        self.scripts.documents.clear();
+        self.scripts.drafts.documents.clear();
         self.scripts.active_script = None;
         self.scripts.owner_entity = None;
         self.scripts.surface = WorkspaceSurface::Map;
@@ -6851,7 +6855,7 @@ end
                     .and_then(Value::as_str)
             {
                 let norm = asset_rel.replace('\\', "/");
-                let held = self.scripts.documents.contains_key(&norm);
+                let held = self.scripts.drafts.documents.contains_key(&norm);
                 // Listed by this project's scan, with a regular file at that path in this
                 // project. Only a key some entry has is looked up, and those are plain paths.
                 let listed = self.files.entries.get(&norm).is_some_and(|e| !e.is_missing)
@@ -7262,7 +7266,11 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
     }
 
     fn script_source(&self, rel: &str) -> Option<String> {
-        self.scripts.documents.get(rel).map(|d| d.source.clone())
+        self.scripts
+            .drafts
+            .documents
+            .get(rel)
+            .map(|d| d.source.clone())
     }
 
     fn has_dependents(&self, rel: &str) -> bool {
@@ -7337,12 +7345,12 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             rel.to_owned(),
             source,
             !wrote_disk,
-            &self.scripts.behavior_registry,
+            &self.scripts.drafts.behavior_registry,
         );
         if wrote_disk {
             doc.found_on_disk(source);
         }
-        self.scripts.documents.insert(rel.to_owned(), doc);
+        self.scripts.drafts.documents.insert(rel.to_owned(), doc);
         self.scripts.recompile_all_package();
         self.open_project_file(rel);
     }
@@ -7355,11 +7363,14 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         restrict: Option<&[engine_scene::project_files::MapReferences]>,
     ) -> Vec<engine_scene::project_files::MapReferences> {
         // Update script workspace document & active_script
-        if let Some(mut sdoc) = self.scripts.documents.remove(old_norm) {
+        if let Some(mut sdoc) = self.scripts.drafts.documents.remove(old_norm) {
             // The next autosave writes the draft's recovery file under its new name.
             self.scripts.forget_recovery(old_norm);
             sdoc.asset_path = new_norm.to_owned();
-            self.scripts.documents.insert(new_norm.to_owned(), sdoc);
+            self.scripts
+                .drafts
+                .documents
+                .insert(new_norm.to_owned(), sdoc);
             if self.scripts.active_script.as_deref() == Some(old_norm) {
                 self.scripts.active_script = Some(new_norm.to_owned());
             }
@@ -7477,9 +7488,9 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
     }
 
     fn removed(&mut self, rel: &str) {
-        self.scripts.documents.remove(rel);
+        self.scripts.drafts.documents.remove(rel);
         if self.scripts.active_script.as_deref() == Some(rel) {
-            self.scripts.active_script = self.scripts.documents.keys().next().cloned();
+            self.scripts.active_script = self.scripts.drafts.documents.keys().next().cloned();
             self.scripts.surface = WorkspaceSurface::Map;
         }
         self.scripts.recompile_all_package();
@@ -7496,9 +7507,13 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
 
     fn restored(&mut self, rel: &str, script_source: Option<String>) {
         if let Some(src) = script_source {
-            let doc =
-                ScriptDocument::new(rel.to_owned(), src, false, &self.scripts.behavior_registry);
-            self.scripts.documents.insert(rel.to_owned(), doc);
+            let doc = ScriptDocument::new(
+                rel.to_owned(),
+                src,
+                false,
+                &self.scripts.drafts.behavior_registry,
+            );
+            self.scripts.drafts.documents.insert(rel.to_owned(), doc);
             self.scripts.recompile_all_package();
         }
         self.refresh_validation();

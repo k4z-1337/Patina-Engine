@@ -243,7 +243,7 @@ pub fn draw_files_panel_contents(
                 .on_hover_text("Create a new `.pscript` behavior from template")
                 .clicked()
             {
-                let mut idx = studio.scripts.documents.len() + 1;
+                let mut idx = studio.scripts.drafts.documents.len() + 1;
                 while studio
                     .files
                     .entries

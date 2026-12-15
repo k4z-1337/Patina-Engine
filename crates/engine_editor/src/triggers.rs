@@ -15,7 +15,7 @@ impl StudioState {
     /// Append a registered trigger to the active behavior as one source edit. Existing handlers,
     /// comments, indentation and the source's newline style are retained.
     pub fn add_script_event(&mut self, id: &str) -> Result<(), String> {
-        let registry = &self.scripts.behavior_registry;
+        let registry = &self.scripts.drafts.behavior_registry;
         let trigger = registry.resolve_trigger(id).ok_or("Unknown trigger")?;
         let d = self.scripts.active_doc().ok_or("Select a script first")?;
         let ast = d

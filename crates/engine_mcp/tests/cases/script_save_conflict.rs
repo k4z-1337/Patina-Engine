@@ -33,7 +33,7 @@ fn studio(root: &Path) -> StudioState {
     s.open_project_directory(root).unwrap();
     s.open_project_file(MAIN);
     assert!(
-        s.scripts.documents.contains_key(GUIDE),
+        s.scripts.drafts.documents.contains_key(GUIDE),
         "the map's script is held"
     );
     s
@@ -41,8 +41,12 @@ fn studio(root: &Path) -> StudioState {
 
 fn edit(s: &mut StudioState, rel: &str, text: &str) {
     let scripts = &mut s.scripts;
-    let doc = scripts.documents.get_mut(rel).expect("a held script");
-    doc.set_source(text.to_owned(), &scripts.behavior_registry);
+    let doc = scripts
+        .drafts
+        .documents
+        .get_mut(rel)
+        .expect("a held script");
+    doc.set_source(text.to_owned(), &scripts.drafts.behavior_registry);
 }
 
 fn text(root: &Path, rel: &str) -> String {
@@ -66,7 +70,7 @@ fn refused(s: &StudioState, root: &Path, rel: &str, on_disk: &str, edit: &str, h
         on_disk,
         "{how}: the newer script stays on disk"
     );
-    let doc = &s.scripts.documents[rel];
+    let doc = &s.scripts.drafts.documents[rel];
     assert_eq!(doc.source, edit, "{how}: the edit is kept");
     assert!(doc.is_dirty(), "{how}: still unsaved");
     assert_eq!(
@@ -173,10 +177,10 @@ fn a_clean_copy_is_not_written_over_a_newer_script() {
         // Opening the script again keeps Studio's copy (no reload); closing its tab and opening
         // it again, as the log says, loads the newer file, which then saves.
         s.open_project_file(GUIDE);
-        assert_ne!(s.scripts.documents[GUIDE].source, NEWER, "{how}");
+        assert_ne!(s.scripts.drafts.documents[GUIDE].source, NEWER, "{how}");
         s.request_close_tab(tab(&s, GUIDE));
         s.open_project_file(GUIDE);
-        assert_eq!(s.scripts.documents[GUIDE].source, NEWER, "{how}");
+        assert_eq!(s.scripts.drafts.documents[GUIDE].source, NEWER, "{how}");
         edit(&mut s, GUIDE, EDITED);
         s.execute_command_action(CommandAction::SaveAll);
         assert_eq!(s.last_error_banner, None, "{how}");
@@ -210,7 +214,7 @@ fn a_refused_script_does_not_stop_the_other_saves() {
     s.execute_command_action(CommandAction::SaveAll);
     refused(&s, &root, GUIDE, NEWER, EDITED, "Save All");
     assert_eq!(text(&root, &made), EDITED, "the other script is saved");
-    assert!(!s.scripts.documents[&made].is_dirty());
+    assert!(!s.scripts.drafts.documents[&made].is_dirty());
 }
 
 /// A starter draft Studio made where there was no file is not saved over a script an agent
@@ -311,7 +315,7 @@ fn an_unchanged_script_still_saves_byte_for_byte() {
     let crlf = "\u{feff}object Guide\r\n  # one\r\nend\r\n";
     std::fs::write(root.join(GUIDE), crlf).unwrap();
     let mut s = studio(&root);
-    assert_eq!(s.scripts.documents[GUIDE].source, crlf);
+    assert_eq!(s.scripts.drafts.documents[GUIDE].source, crlf);
     s.set_entity_property(
         SceneEntityId(2),
         "sample.npc",
@@ -342,7 +346,7 @@ fn an_unchanged_script_still_saves_byte_for_byte() {
         }
         assert_eq!(s.last_error_banner, None, "{how}");
         assert_eq!(text(&root, GUIDE), next, "{how}");
-        assert!(!s.scripts.documents[GUIDE].is_dirty(), "{how}");
+        assert!(!s.scripts.drafts.documents[GUIDE].is_dirty(), "{how}");
     }
 
     let made = s.create_project_script("made").unwrap();
@@ -379,8 +383,8 @@ fn discard_then_open_again_loads_the_newer_script() {
     s.force_discard_and_close_tab(at);
     assert_eq!(read_script_recovery(&root, GUIDE, Some(NEWER)), None);
     s.open_project_file(GUIDE);
-    assert_eq!(s.scripts.documents[GUIDE].source, NEWER);
-    assert!(!s.scripts.documents[GUIDE].is_dirty());
+    assert_eq!(s.scripts.drafts.documents[GUIDE].source, NEWER);
+    assert!(!s.scripts.drafts.documents[GUIDE].is_dirty());
     edit(&mut s, GUIDE, EDITED);
     s.execute_command_action(CommandAction::SaveScene);
     assert_eq!(s.last_error_banner, None);
@@ -391,7 +395,7 @@ fn discard_then_open_again_loads_the_newer_script() {
     let at = tab(&s, GUIDE);
     s.request_close_tab(at);
     s.force_discard_and_close_tab(at);
-    assert_eq!(s.scripts.documents[GUIDE].source, EDITED);
+    assert_eq!(s.scripts.drafts.documents[GUIDE].source, EDITED);
 }
 
 /// With no project open, Save Scene As into another folder takes the map's scripts with it, and

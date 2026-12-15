@@ -1052,6 +1052,7 @@ mod tests {
             reopened.open_scene_from(&scene_file).unwrap();
             let loaded_doc = reopened
                 .scripts
+                .drafts
                 .documents
                 .get("behaviors/guide.pscript")
                 .unwrap();
@@ -1190,7 +1191,7 @@ mod tests {
         // Cancel close -> draft stays intact!
         studio.files.pending_close_dirty_tab = None;
         assert!(
-            studio.scripts.documents["behaviors/guide.pscript"]
+            studio.scripts.drafts.documents["behaviors/guide.pscript"]
                 .source
                 .contains("Edited in tab!")
         );
@@ -1229,7 +1230,7 @@ mod tests {
             })
         ));
         assert!(
-            studio.scripts.documents["behaviors/guide.pscript"]
+            studio.scripts.drafts.documents["behaviors/guide.pscript"]
                 .source
                 .contains("Edited in tab!")
         );

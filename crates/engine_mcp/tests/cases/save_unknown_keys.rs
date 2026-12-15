@@ -166,7 +166,7 @@ fn unknown_keys_stay_in_the_project_and_out_of_the_export() {
     let studio = StudioState::new_with_sample();
     let export = |doc: &SceneDocument, prefabs: &engine_scene::PrefabRegistry| {
         let root = tempfile::tempdir().unwrap();
-        for (path, script) in &studio.scripts.documents {
+        for (path, script) in &studio.scripts.drafts.documents {
             let file = root.path().join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, &script.source).unwrap();

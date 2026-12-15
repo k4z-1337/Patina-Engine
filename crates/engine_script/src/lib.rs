@@ -7,6 +7,8 @@ pub mod ast;
 pub mod cards;
 pub mod compiler;
 pub mod damage;
+#[cfg(feature = "drafts")]
+pub mod drafts;
 pub mod parser;
 pub mod runtime;
 pub mod scene_play;

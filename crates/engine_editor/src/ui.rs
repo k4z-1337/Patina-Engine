@@ -9637,6 +9637,7 @@ mod place_browser_tests {
         assert!(
             studio
                 .scripts
+                .drafts
                 .documents
                 .get(GUIDE)
                 .is_none_or(|d| !d.is_dirty()),
@@ -9945,6 +9946,7 @@ mod place_browser_tests {
         };
         let scripts: Vec<_> = s
             .scripts
+            .drafts
             .documents
             .iter()
             .map(|(rel, d)| {
@@ -9977,6 +9979,7 @@ mod place_browser_tests {
     #[cfg(unix)]
     fn held_copies(s: &StudioState) -> Vec<(String, u64)> {
         s.scripts
+            .drafts
             .documents
             .iter()
             .map(|(rel, d)| (rel.clone(), d.copy_id()))

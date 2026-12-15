@@ -77,13 +77,14 @@ fn undoing_a_create_keeps_a_script_that_was_edited() {
     let rel = studio.create_project_script("behaviors/lantern").unwrap();
     let scripts = &mut studio.scripts;
     scripts
+        .drafts
         .documents
         .get_mut(&rel)
         .unwrap()
-        .set_source("# my work\n".to_owned(), &scripts.behavior_registry);
+        .set_source("# my work\n".to_owned(), &scripts.drafts.behavior_registry);
     assert!(studio.undo_file_operation().is_err());
     assert!(proj.join(&rel).is_file());
-    assert!(studio.scripts.documents.contains_key(&rel));
+    assert!(studio.scripts.drafts.documents.contains_key(&rel));
 
     // Edited on disk.
     let other = studio.create_project_script("behaviors/torch").unwrap();

@@ -264,7 +264,7 @@ pub fn draw_inspector_behavior_section(
                         }
 
                         let existing_paths: Vec<String> =
-                            studio.scripts.documents.keys().cloned().collect();
+                            studio.scripts.drafts.documents.keys().cloned().collect();
                         if !existing_paths.is_empty() {
                             ui.separator();
                             ui.label(
@@ -322,6 +322,7 @@ pub fn draw_script_document_header(
     let cur_draft_rev = studio.scripts.active_doc().map_or(1, |d| d.draft_rev);
     let script_err_count: usize = studio
         .scripts
+        .drafts
         .documents
         .values()
         .map(|d| d.error_count())
@@ -2054,7 +2055,7 @@ fn draw_trigger_controls(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.menu_button("Add event trigger", |ui| {
-            let registry = &studio.scripts.behavior_registry;
+            let registry = &studio.scripts.drafts.behavior_registry;
             let triggers = registry
                 .triggers()
                 .map(|t| {
@@ -2413,7 +2414,7 @@ fn draw_single_script_card(
             // A `do` of a registered action shows its Studio label ("Shake the camera · to: ...");
             // the caption comes from the card alone, so a stale card keeps it. Display-only: the
             // card still offers just "Edit in Text".
-            let caption = action_card_caption(&studio.scripts.behavior_registry, card)
+            let caption = action_card_caption(&studio.scripts.drafts.behavior_registry, card)
                 .unwrap_or_else(|| format!("Action · {target}({args_summary})"));
             Frame::NONE
                 .fill(p.bg_raised)

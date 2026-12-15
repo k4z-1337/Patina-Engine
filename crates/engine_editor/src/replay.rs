@@ -152,6 +152,7 @@ struct FrameInput {
 fn starting_save(studio: &StudioState) -> Result<Value, String> {
     let scripts: BTreeMap<_, _> = studio
         .scripts
+        .drafts
         .documents
         .iter()
         .map(|(path, doc)| (path, &doc.source))
@@ -513,14 +514,14 @@ mod tests {
             path.clone(),
             source,
             true,
-            &studio.scripts.behavior_registry,
+            &studio.scripts.drafts.behavior_registry,
         );
         assert!(
             doc.compile.artifact.is_some(),
             "{:?}",
             doc.compile.diagnostics
         );
-        studio.scripts.documents.insert(path, doc);
+        studio.scripts.drafts.documents.insert(path, doc);
         studio.scripts.recompile_all_package();
         (studio, wall)
     }

@@ -353,12 +353,14 @@ fn t83_approach_road_scene_loads_cleanly_guards_dirty_edits_plays_and_exposes_li
     assert!(
         studio
             .scripts
+            .drafts
             .documents
             .contains_key("behaviors/approach_anchor.pscript")
     );
     assert!(
         studio
             .scripts
+            .drafts
             .documents
             .contains_key("behaviors/approach_signpost.pscript")
     );

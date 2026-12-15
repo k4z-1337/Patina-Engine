@@ -64,7 +64,7 @@ fn belled() -> (StudioState, SceneEntityId) {
         "behaviors/bell.pscript",
         BELL,
         true,
-        &studio.scripts.behavior_registry,
+        &studio.scripts.drafts.behavior_registry,
     );
     assert!(
         doc.compile.artifact.is_some(),
@@ -73,6 +73,7 @@ fn belled() -> (StudioState, SceneEntityId) {
     );
     studio
         .scripts
+        .drafts
         .documents
         .insert("behaviors/bell.pscript".to_owned(), doc);
     studio.scripts.recompile_all_package();
@@ -130,6 +131,7 @@ fn exported_player() -> (Vec<[f32; 2]>, Vec<NotPlayed>) {
     let map = doc.instantiate(&mut world, &registry, &prefabs).unwrap();
     let sources: BTreeMap<String, String> = studio
         .scripts
+        .drafts
         .documents
         .iter()
         .map(|(path, d)| (path.clone(), d.source.clone()))

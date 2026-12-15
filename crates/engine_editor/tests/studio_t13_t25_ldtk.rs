@@ -447,7 +447,7 @@ fn t13_and_ldtk_import_authoring_undo_save_loopback_pie_zero_leak_and_cold_reope
     let script_path = studio
         .attach_behavior_template(npc_id, BehaviorTemplateKind::TalkingCharacter, true)
         .unwrap();
-    let good_source = studio.scripts.documents[&script_path].source.clone();
+    let good_source = studio.scripts.drafts.documents[&script_path].source.clone();
     studio.open_script_for_entity(npc_id, &script_path);
     studio.update_active_script_source(good_source.replace("to player", "to unknown_target"));
     assert!(
@@ -870,7 +870,7 @@ end
     );
 
     // Verify both `.pscript` files compiled with 0 errors AND built non-empty Cards!
-    let portal_sdoc = &studio.scripts.documents["Behaviors/route_portal.pscript"];
+    let portal_sdoc = &studio.scripts.drafts.documents["Behaviors/route_portal.pscript"];
     assert_eq!(
         portal_sdoc.error_count(),
         0,

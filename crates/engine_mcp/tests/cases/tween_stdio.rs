@@ -86,7 +86,7 @@ fn a_scene_with_tween_clips_exports_from_studio_and_mcp_alike() {
         .clone();
     let studio = StudioState::new_with_sample();
     let mut doc = studio.doc.clone();
-    for (path, script) in &studio.scripts.documents {
+    for (path, script) in &studio.scripts.drafts.documents {
         let file = root.path().join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, &script.source).unwrap();

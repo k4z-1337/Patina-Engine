@@ -475,7 +475,7 @@ fn t93_roster_gate_scene_loads_cleanly_guards_dirty_edits_plays_and_exposes_f1_r
     assert!(BehaviorTemplateKind::ALL.contains(&BehaviorTemplateKind::RosterGate));
     assert!(BehaviorTemplateKind::ALL.len() >= 10);
 
-    let manual = studio.scripts.behavior_registry.offline_manual();
+    let manual = studio.scripts.drafts.behavior_registry.offline_manual();
     let entry = manual
         .iter()
         .find(|e| e.symbol == "Recipe: Party / Roster Gate")

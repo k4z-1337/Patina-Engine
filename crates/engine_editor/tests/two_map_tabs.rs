@@ -120,9 +120,9 @@ fn switching_maps_with_the_same_behavior_preserves_the_script_draft_and_history(
     let project = Project::new();
     let mut studio = project.open();
     studio.open_project_file(GUIDE);
-    let script = studio.scripts.documents.get_mut(GUIDE).unwrap();
+    let script = studio.scripts.drafts.documents.get_mut(GUIDE).unwrap();
     let draft = format!("{}\n# still editing", script.source);
-    script.set_source(draft.clone(), &studio.scripts.behavior_registry);
+    script.set_source(draft.clone(), &studio.scripts.drafts.behavior_registry);
     let revision = script.draft_rev;
     let history = script.undo_len();
     let before = project.files();
@@ -133,7 +133,7 @@ fn switching_maps_with_the_same_behavior_preserves_the_script_draft_and_history(
     );
     studio.activate_open_tab(tab(&studio, A));
     studio.activate_open_tab(tab(&studio, GUIDE));
-    let script = &studio.scripts.documents[GUIDE];
+    let script = &studio.scripts.drafts.documents[GUIDE];
     assert_eq!(script.source, draft);
     assert_eq!(script.draft_rev, revision);
     assert_eq!(script.undo_len(), history);
@@ -229,18 +229,18 @@ fn direct_scene_open_preserves_shared_drafts_and_project_change_refuses_to_drop_
     fs::copy(first.0.join(B), &other_map).unwrap();
     let mut studio = StudioState::new_with_sample();
     studio.open_scene_from(&first.0.join(A)).unwrap();
-    let doc = studio.scripts.documents.get_mut(GUIDE).unwrap();
+    let doc = studio.scripts.drafts.documents.get_mut(GUIDE).unwrap();
     let draft = format!("{}\n# incomplete draft", doc.source);
-    doc.set_source(draft.clone(), &studio.scripts.behavior_registry);
+    doc.set_source(draft.clone(), &studio.scripts.drafts.behavior_registry);
     studio.open_scene_from(&other_map).unwrap();
     assert_eq!(studio.doc.name, "Cabin");
-    assert_eq!(studio.scripts.documents[GUIDE].source, draft);
+    assert_eq!(studio.scripts.drafts.documents[GUIDE].source, draft);
     assert!(studio.is_project_path_dirty(GUIDE));
     let second_before = second.files();
     assert!(studio.open_scene_from(&second.0.join(A)).is_err());
     assert!(studio.open_project_directory(&second.0).is_err());
     assert_eq!(studio.scene_path, other_map);
-    assert_eq!(studio.scripts.documents[GUIDE].source, draft);
+    assert_eq!(studio.scripts.drafts.documents[GUIDE].source, draft);
     assert_eq!(second.files(), second_before);
 }
 

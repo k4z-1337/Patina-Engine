@@ -1011,6 +1011,7 @@ fn verify_files_keyboard_acceptance(
         .map_err(|e| format!("Reopen project failed: {e}"))?;
     let reopened_src = reopened
         .scripts
+        .drafts
         .documents
         .get("behaviors/guide.pscript")
         .map(|d| d.source.as_str())

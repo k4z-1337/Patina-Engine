@@ -91,7 +91,11 @@ fn a_scene_naming_a_script_outside_the_project_cannot_read_or_trash_it() {
     let mut studio = StudioState::new_with_sample();
     let _ = studio.open_project_directory(&proj);
     assert!(
-        !studio.scripts.documents.contains_key("../victim.pscript"),
+        !studio
+            .scripts
+            .drafts
+            .documents
+            .contains_key("../victim.pscript"),
         "the outside file was not read"
     );
     assert!(studio.trash_project_file("../victim.pscript").is_err());
@@ -106,7 +110,13 @@ fn saving_never_writes_a_script_outside_the_project() {
     let victim = outer.path().join("victim.pscript");
     fs::write(&victim, "KEEP\n").unwrap();
     studio.scripts.open_script("../victim.pscript", None);
-    assert!(!studio.scripts.documents.contains_key("../victim.pscript"));
+    assert!(
+        !studio
+            .scripts
+            .drafts
+            .documents
+            .contains_key("../victim.pscript")
+    );
     let _ = studio.save_scene();
     assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP\n");
 }

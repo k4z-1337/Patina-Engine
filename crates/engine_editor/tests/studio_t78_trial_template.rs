@@ -341,12 +341,14 @@ fn t78_trial_courtyard_template_loads_cleanly_guards_dirty_edits_plays_and_expos
     assert!(
         studio
             .scripts
+            .drafts
             .documents
             .contains_key("behaviors/steward_trial.pscript")
     );
     assert!(
         studio
             .scripts
+            .drafts
             .documents
             .contains_key("behaviors/milestone_ledger.pscript")
     );

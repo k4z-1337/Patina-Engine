@@ -444,7 +444,7 @@ fn supply_waystation_scene_loads_cleanly_guards_dirty_edits_plays_and_exposes_ex
     assert!(BehaviorTemplateKind::ALL.contains(&BehaviorTemplateKind::RestWaystation));
 
     // Verify exact §5 F1 offline recipe titles, boundary instructions, and ligature safety
-    let manual = studio.scripts.behavior_registry.offline_manual();
+    let manual = studio.scripts.drafts.behavior_registry.offline_manual();
     for recipe_sym in [
         "Recipe: Supply Counter (Coin-Checked)",
         "Recipe: Rest Waystation (No-Cost Rest)",

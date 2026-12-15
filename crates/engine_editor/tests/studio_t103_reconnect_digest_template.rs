@@ -391,7 +391,7 @@ fn t103_reconnect_digest_scene_loads_cleanly_guards_dirty_edits_plays_and_expose
     assert!(BehaviorTemplateKind::ALL.contains(&BehaviorTemplateKind::ReconnectDigest));
     assert!(BehaviorTemplateKind::ALL.len() >= 11);
 
-    let manual = studio.scripts.behavior_registry.offline_manual();
+    let manual = studio.scripts.drafts.behavior_registry.offline_manual();
     let entry = manual
         .iter()
         .find(|e| e.symbol == "Recipe: Reconnect Digest")
