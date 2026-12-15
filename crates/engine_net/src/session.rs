@@ -569,6 +569,8 @@ pub struct ServerSessionManager {
     pub dropped_replays: u64,
     pub dropped_rate_limited: u64,
     pub dropped_malformed: u64,
+    /// Disconnects denied a resume record because all pending slots were live.
+    pub resume_capacity_drops: u64,
     /// Peers returned by [`Self::expire_stalled_handshakes`].
     pub handshake_timeouts: u64,
 }
@@ -618,6 +620,7 @@ impl ServerSessionManager {
             dropped_replays: 0,
             dropped_rate_limited: 0,
             dropped_malformed: 0,
+            resume_capacity_drops: 0,
             handshake_timeouts: 0,
         }
     }
@@ -725,17 +728,22 @@ impl ServerSessionManager {
         if self.resume_hashes.len() >= MAX_PENDING_RESUMES {
             self.resume_hashes.retain(|_, rec| rec.expires_ms > now_ms);
         }
-        if self.resume_hashes.len() < MAX_PENDING_RESUMES && self.policy.resume_ttl_ms > 0 {
-            self.resume_hashes.insert(
-                digest,
-                ResumeRecord {
-                    session_id,
-                    player_id,
-                    replication_epoch: slot.replication_epoch,
-                    expires_ms: now_ms.saturating_add(self.policy.resume_ttl_ms),
-                },
-            );
+        if self.policy.resume_ttl_ms == 0 {
+            return;
         }
+        if self.resume_hashes.len() >= MAX_PENDING_RESUMES {
+            self.resume_capacity_drops = self.resume_capacity_drops.saturating_add(1);
+            return;
+        }
+        self.resume_hashes.insert(
+            digest,
+            ResumeRecord {
+                session_id,
+                player_id,
+                replication_epoch: slot.replication_epoch,
+                expires_ms: now_ms.saturating_add(self.policy.resume_ttl_ms),
+            },
+        );
     }
 
     /// A server refusal must not grant a reconnect window.

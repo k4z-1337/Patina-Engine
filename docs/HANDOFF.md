@@ -9298,3 +9298,15 @@ format are unchanged.
   `engine_net` passed with `quic` on native and as a library on
   `wasm32-wasip1` under Wasmtime 51.0.1. Formatting and all-target,
   all-feature Clippy with warnings denied passed.
+
+### Codex branch: pending resume metrics (codex-net-resume-cap)
+
+Goal 4 follow-up to 06a2f2f. JSON and Prometheus now count disconnects
+that cannot get a resume slot after expiry cleanup. Existing records keep
+their deadlines. No wire or admission changes. The regression failed on
+the missing counter with all 4,096 slots live. It covers a duplicate
+disconnect, refusal of the dropped resume, successful use of the oldest
+record, reuse after expiry and legacy JSON. Native `engine_net` with QUIC
+passed 151 tests (journal benchmark ignored), along with fmt and strict
+all-target, all-feature Clippy. Wasmtime passed 78 library tests on
+`wasm32-wasip1`, including the cap regression. No netem rerun.

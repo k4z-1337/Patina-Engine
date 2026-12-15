@@ -167,7 +167,13 @@ it observes the transport disconnect. Time spent playing does not count against 
 Custom hosts should pass the disconnect time to `ServerSessionManager::on_disconnected_at`.
 The untimed `on_disconnected` uses the last message time for that peer.
 
-The server keeps up to 4,096 pending resumes. A successful resume keeps the player and
+The server keeps up to 4,096 pending resumes. If all records are still live after expiry
+cleanup, the next disconnected player gets no resume slot. The server keeps the existing
+windows and increments `resume_capacity_drops` in its JSON metrics
+(`patina_net_resume_capacity_drops_total` in Prometheus). This counter has no player or
+token labels. Duplicate disconnects and disabled resume windows do not increment it.
+
+A successful resume keeps the player and
 session IDs, increments the replication epoch and issues a new single-use secret. The game
 admits the player again and decides what happens to their avatar. A secret for a still-active
 peer, a peer removed by the host's integrity hook, or an expired or consumed resume returns

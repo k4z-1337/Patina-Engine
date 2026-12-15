@@ -100,6 +100,7 @@ A head-to-head of `engine_gpu_2d` against the current renderer on the same scene
 - Import PNG, native Aseprite, and layered PSD sprites with hitboxes, particles, audio and unified export. [Sprite import & export](docs/sprite-import.md)
 - Rig 2D skeletal characters (FK, 2-bone IK, skinning, sprite swaps) and sculpt 2D spline terrain. [2D rigging](docs/rig2d.md) · [Spline terrain](docs/spline-terrain.md)
 - Build co-op, rollback, lockstep, or dedicated-server multiplayer with Patina's built-in QUIC TLS 1.3, WebTransport, and WebSocket fallback — or plug in your own transport, authentication and server simulation through public hooks, no fork required. [Networking](docs/networking.md)
+  On the unmerged `codex-net-resume-cap` branch, the dedicated server counts reconnect windows lost when all 4,096 pending slots are occupied. The counter is available in JSON and Prometheus metrics.
 - Make structures that break, crumble and settle. [Destruction](docs/destruction.md)
 - Connect an agent to the local MCP server: tools, permissions, transactions and undo. [Command interface](docs/adr/0012-local-scene-command-transport.md)
 - Capture a local Rust panic and replay the last completed fixed tick. [Crash replay](docs/crash-replay.md)
