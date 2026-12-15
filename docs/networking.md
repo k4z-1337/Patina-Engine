@@ -231,8 +231,9 @@ each batch. The percentiles below describe those batch averages.
 | Ring 0.17.14 | 156.307 | 198.789 | 211.781 |
 | AWS-LC via aws-lc-rs 1.20.0 | 153.567 | 246.123 | 256.318 |
 
-AWS-LC had a slightly lower median and higher p95 and p99. Packet CPU cost
-remains under review. End-to-end tail latency still needs isolated hardware.
+AWS-LC had a slightly lower median and higher p95 and p99. The project accepted
+that measured CPU cost for the hybrid branch. These figures do not establish
+latency parity. End-to-end tail latency still needs isolated hardware.
 
 ## Dedicated host sessions
 
