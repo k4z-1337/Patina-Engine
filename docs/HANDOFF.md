@@ -8794,6 +8794,47 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The host runs until its stdin closes, so it cannot be started with a bare `&` from a script (stdin would be closed at once). It does not save on stop: unsaved shared edits go, as with a stdio session.
     - **README updated:** the agents paragraph now says several agents can share one live session while Studio keeps its own history. A new paragraph and command show `--host`.
 
+207. **Goal 1, ADR-0014 Phase 1: selective undo by entry ID in MCP and Studio's Undo History panel, and conflicts that name who changed the map.**
+    - **Shared `UndoStack` (`engine_scene::commands`), one session log with selective undo (ADR-0014 (g)):**
+      - `undo_entry(id, cascade)` undoes any live entry unless a later live entry touched an overlapping path (`history_path::overlaps`, onward through the chain). Otherwise it refuses with `HistoryRefusal::Dependents`, listing them with actor and label. With `cascade` it undoes them first, newest first, as one change: the revision moves once, and all of it is put back if any command refuses.
+      - `redo_entry(id, cascade)` mirrors it: entries undone after it that it builds on come back first.
+      - Redo is per actor. A new entry clears only its own actor's redo, plus any redo it touches and any that builds on those (touched an overlapping path and was undone before it); what a dropped redo was built on stays, as does another actor's other redo.
+      - Dependency checks use `history_path::PathSet`, which answers by the path's depth, not the number of paths, so a 4,096-cell paint costs no all-pairs scan on the host's one thread. It is checked against plain `overlaps` over every subset of a path list.
+      - The saved state is the set of live entry IDs, so `is_dirty` holds under selective undo and redo.
+      - `log()` keeps the last 256 changes (revision, actor, entry, edit/undo/redo), counting what it drops.
+      - `undo()`/`redo()` (Studio's Ctrl+Z/Y) are now `undo_entry`/`redo_entry` on the newest entry, which never has dependents. Studio's behaviour is unchanged.
+    - **MCP:**
+      - `undo`/`redo` take optional `entry` (a decimal string) and `cascade`. Without `entry` they take the caller's own newest entry (`newest_undo_by`/`newest_redo_by`), so an agent's plain undo never takes back another agent's edit. In a one-agent session that is the same entry as before.
+      - Refusals: `undo_conflict` (with `entry`, and `dependents[]` of entry, actor and label), `redo_conflict` (the same, listed in `needs`), each with a hint to cascade; `unknown_entry`; and `empty_history` naming the actor.
+      - The audit record of a cascade names every entry it took, `<label> (cascade: …)`.
+      - A cascade's result lists the other labels in `cascaded`.
+      - A map `revision_conflict` now also carries `document` (the map) and `by` (`actor`, `entry`, `change` of the newest change since the expected revision). `path` is still `expected_revision`, as the ADR asked.
+      - `history_list` adds `changes` (`listed`, `dropped`) and `you`, the caller's actor.
+      - On a shared host, a client that names itself as another connected client did becomes `stdio:<name>#<connection>`, so two sessions both called `claude-code` stay two actors. Names are compared as actors (cut to 100 characters), with the suffix inside the cut.
+      - tools/list stays within its 32 KiB: `tile.paint` and `tile.fill` share one schema branch (`"op":{"enum":[…]}`, the same edits accepted) to pay for the new arguments; 32,570 bytes.
+    - **`MoveEntitiesCommand` writes only what it touched.** Its undo and redo wrote back the whole entity it captured, while `touched()` named only the position, so an undo picked out of the history would overwrite a later edit to the entity's name. They now write the position alone (or the whole transform the move created). Every other scene command's `touched()` was checked against what its apply and undo write.
+    - **Studio's Undo History panel** (the map's tab) lists live and undone entries with ID, label and actor, newest first, each with its own Undo or Redo button. These run `StudioState::undo_map_entry`/`redo_map_entry`, the same `UndoStack` calls as MCP's `undo`/`redo`. An entry that needs others shows them with "Undo all N" and Cancel (`history_prompt`); nothing is cascaded without the second click. A confirm after the history changed asks again if the step now needs other entries, so only the entries shown are ever undone with it. A prompt whose entries have moved (Ctrl+Z, another map) is dropped. Studio's entries show actor `studio`. Ctrl+Z/Y are unchanged.
+    - **Proof:**
+      - `commands::tests::selective_undo_refuses_dependents_and_cascades_them`: a refusal changes nothing; a non-newest independent entry is undone; the cascade is one revision; the redo cascade; dirty tracking; per-actor redo pruning.
+      - `shared_session.rs`, `agents_undo_each_others_entries_by_id`, on a shared host:
+        - an agent's plain undo with nothing of its own is `empty_history`;
+        - A's plain undo is refused while B's edit builds on A's entry, and the cascade undoes both;
+        - B's redo needs A's first;
+        - a stale revision names the map and `stdio:agent-b`'s redo;
+        - the change log lists edit, edit, undo, redo by actor;
+        - an entry ID near `u64::MAX` is refused as `unknown_entry`, echoed as a decimal string.
+      - `clients_with_the_same_name_stay_apart`: the second same-named client's `you` is `stdio:same#…`, and its plain undo does not take the first's edit.
+      - `selective_undo.rs`, `studio_undoes_any_entry_by_id_as_an_agent_does`: the same three moves in Studio (panel calls) and over MCP (`undo` with `entry`), with an independent middle undo and a confirmed cascade, save the same map bytes; Cancel changes nothing; the redo prompt; Ctrl+Z after.
+      - `ui::map_history_panel_tests::the_panel_undoes_an_older_entry_and_asks_before_a_cascade` draws the panel headless and clicks it by accessible name: an older independent entry's Undo, then the prompt and "Undo all 2". `a_stale_prompt_asks_again_instead_of_undoing_more` covers the changed history.
+      - `commands::tests::a_dropped_redo_takes_only_what_builds_on_it` and `group::tests::a_move_undoes_and_redoes_only_the_position` fail without their fixes.
+    - **Differs from ADR-0014 (g), named for Peter:** an undo is a change in the session log, and the entry moves to redo; it is not a new entry of its own. So in the ADR's Scenario A step 6, undoing h1 after h2 was undone needs no cascade, since nothing live builds on h1. Redo per actor keeps the undone entry reachable.
+    - **Remain (named):**
+      - the ADR's `conflict_path` (path-level detection is Phase 4);
+      - Scenario B's lease step (Phase 3);
+      - Studio does not attach to a shared host yet (Phase 2);
+      - a refused undo is not written to the audit.
+    - **README updated:** the --host paragraph now says how undo works across agents and that a stale edit names who changed the map; the intro says Studio's Undo History panel undoes any map entry by its ID.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8818,7 +8859,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Behaviour attach and detach run the shared edits (item 204). Recover already shares `RecoverMapCommand` with MCP's `scene_recover`. Every Studio map edit now goes through `SceneEdit`, except the new-map template's player spawn on a fresh document.
    - An upgrade waits for Studio's unsaved work (item 205). With that, ADR-0014 Phase 0 is done.
    - Phase 1: a headless host serves several agents on one map (item 206).
-   - Next in Phase 1: the conflict error's `document` and `by`; undo/redo by entry ID with per-actor defaults; Scenario B.
+   - Selective undo by entry ID across agents, and conflicts naming who changed the map (item 207). Phase 1's bullets are done, except the lease step of Scenario B (Phase 3) and Windows pipes.
+   - Next: Phase 2, Studio attaches (hosts or joins; the new Ctrl+Z; ADR-0012 SDK re-evaluation; Scenario A). Studio's History panel with undo by entry ID is in (item 207).
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

@@ -999,6 +999,16 @@ impl RecoveryStamp {
     }
 }
 
+/// An Undo History panel step that needs other entries to go with it, shown for confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryPrompt {
+    /// Undo (true) or redo (false).
+    pub undo: bool,
+    pub entry: u64,
+    /// The entries that would go with it.
+    pub with: Vec<engine_scene::EntryRef>,
+}
+
 /// Complete authoring, validation, and preview state for **Patina Studio**.
 pub struct StudioState {
     /// Active authoring `SceneDocument` (`*.scene.json`).
@@ -1111,6 +1121,9 @@ pub struct StudioState {
     #[cfg(not(target_family = "wasm"))]
     known_maps: engine_scene::document::KnownMapFiles,
     pub(crate) loop_drafts: BTreeMap<String, crate::loop_draft::LoopDraft>,
+    /// An undo or redo from the Undo History panel waiting for the user to confirm that the
+    /// entries it needs go too (ADR-0014 (g): a cascade is never silent).
+    pub history_prompt: Option<HistoryPrompt>,
     pub(crate) prefab_drafts: BTreeMap<String, crate::prefab_editor::PrefabDraft>,
     /// Cached import checks for the scene's imported sprites and tilemaps (Problems list).
     #[cfg(not(target_family = "wasm"))]
@@ -1254,6 +1267,7 @@ impl StudioState {
             #[cfg(not(target_family = "wasm"))]
             known_maps: Default::default(),
             prefab_drafts: BTreeMap::new(),
+            history_prompt: None,
             #[cfg(not(target_family = "wasm"))]
             import_checks: Default::default(),
             loop_drafts: BTreeMap::new(),
@@ -3351,6 +3365,16 @@ impl StudioState {
         best.map(|(id, _)| id)
     }
 
+    /// Whether the active document is the map, whose history the Undo History panel lists
+    /// entry by entry.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn map_history_active(&self) -> bool {
+        self.scripts.surface != WorkspaceSurface::Script
+            && !matches!(
+                self.files.open_tabs.get(self.files.active_tab),
+                Some(OpenTabKind::AssetPreview { .. })
+            )
+    }
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn document_history_counts(&self) -> (usize, usize) {
         if self.scripts.surface == WorkspaceSurface::Script {
@@ -3403,23 +3427,150 @@ impl StudioState {
         let res = self
             .undo
             .undo(&mut self.doc, &self.registry, &self.prefabs)?;
-        if let Some(ref label) = res {
-            #[cfg(not(target_family = "wasm"))]
-            if label == engine_scene::RecoverMapCommand::LABEL {
-                self.adopt_replaced_map();
-            }
-            if let Some(sel) = self.selected_entity
-                && !self.doc.entities.contains_key(&sel)
-            {
-                self.secondary_selection.clear();
-                self.selected_entity = None;
-            }
-            self.e1_progress.used_undo_redo = true;
-            self.last_error_banner = None;
-            self.refresh_validation();
-            self.log(LogLevel::Info, format!("Undo: {label}"));
+        if let Some(label) = &res {
+            self.after_map_history_step(std::slice::from_ref(label), "Undo");
         }
         Ok(res)
+    }
+
+    /// Undoes map history entry `id` from the Undo History panel (ADR-0014 (g)): any entry, not
+    /// only the newest, unless later entries build on it; with `cascade` those are undone too,
+    /// newest first, as one change. The same `UndoStack::undo_entry` MCP's `undo` runs.
+    ///
+    /// # Errors
+    /// Refused during Play, or as [`engine_scene::HistoryRefusal`] says; nothing changes.
+    pub fn undo_map_entry(
+        &mut self,
+        id: u64,
+        cascade: bool,
+    ) -> Result<Vec<String>, engine_scene::HistoryRefusal> {
+        self.guard_not_playing("Undo")
+            .map_err(engine_scene::HistoryRefusal::Failed)?;
+        let labels =
+            self.undo
+                .undo_entry(id, cascade, &mut self.doc, &self.registry, &self.prefabs)?;
+        self.after_map_history_step(&labels, "Undo");
+        Ok(labels)
+    }
+
+    /// Redoes map history entry `id` from the Undo History panel, with what it builds on when
+    /// `cascade`; the same `UndoStack::redo_entry` MCP's `redo` runs.
+    ///
+    /// # Errors
+    /// Refused during Play, or as [`engine_scene::HistoryRefusal`] says; nothing changes.
+    pub fn redo_map_entry(
+        &mut self,
+        id: u64,
+        cascade: bool,
+    ) -> Result<Vec<String>, engine_scene::HistoryRefusal> {
+        self.guard_not_playing("Redo")
+            .map_err(engine_scene::HistoryRefusal::Failed)?;
+        let labels =
+            self.undo
+                .redo_entry(id, cascade, &mut self.doc, &self.registry, &self.prefabs)?;
+        self.after_map_history_step(&labels, "Redo");
+        Ok(labels)
+    }
+
+    /// The Undo History panel's Undo or Redo on map entry `id`: done at once when nothing else
+    /// must go with it, otherwise held as [`Self::history_prompt`] for the user to confirm.
+    /// Other refusals are shown in the error banner.
+    pub fn request_map_history_step(&mut self, id: u64, undo: bool) {
+        let result = if undo {
+            self.undo_map_entry(id, false)
+        } else {
+            self.redo_map_entry(id, false)
+        };
+        match result {
+            Ok(_) => self.history_prompt = None,
+            Err(engine_scene::HistoryRefusal::Dependents { id, dependents }) => {
+                self.history_prompt = Some(HistoryPrompt {
+                    undo,
+                    entry: id,
+                    with: dependents,
+                });
+            }
+            Err(e) => {
+                self.history_prompt = None;
+                self.last_error_banner = Some(e.to_string());
+                self.log(LogLevel::Warn, e.to_string());
+            }
+        }
+    }
+
+    /// Confirms [`Self::history_prompt`]: the step and the entries it needs, as one change.
+    /// Only the entries shown go: if the history changed since the prompt and the step now
+    /// needs others, it asks again with those instead; if it needs none, the step goes alone.
+    pub fn confirm_history_prompt(&mut self) {
+        let Some(prompt) = self.history_prompt.take() else {
+            return;
+        };
+        self.request_map_history_step(prompt.entry, prompt.undo);
+        if let Some(again) = &self.history_prompt
+            && again.with == prompt.with
+        {
+            self.history_prompt = None;
+            let result = if prompt.undo {
+                self.undo_map_entry(prompt.entry, true)
+            } else {
+                self.redo_map_entry(prompt.entry, true)
+            };
+            if let Err(e) = result {
+                self.last_error_banner = Some(e.to_string());
+                self.log(LogLevel::Warn, e.to_string());
+            }
+        }
+    }
+
+    /// Drops [`Self::history_prompt`] once the history it describes has changed: its entry or
+    /// one it named is no longer where it was (undone, redone, or another map opened).
+    pub fn drop_stale_history_prompt(&mut self) {
+        let Some(prompt) = &self.history_prompt else {
+            return;
+        };
+        let list = if prompt.undo {
+            self.undo.summaries()
+        } else {
+            self.undo.redo_summaries()
+        };
+        let here = |id: u64| list.iter().any(|e| e.id == id);
+        if !here(prompt.entry) || !prompt.with.iter().all(|e| here(e.id)) {
+            self.history_prompt = None;
+        }
+    }
+
+    /// The map's live and undone history entries for the Undo History panel, newest first:
+    /// ID, actor and label.
+    pub fn map_history_rows(&self) -> (Vec<engine_scene::EntryRef>, Vec<engine_scene::EntryRef>) {
+        let mut live = self.undo.summaries();
+        live.reverse();
+        let mut undone = self.undo.redo_summaries();
+        undone.reverse();
+        (live, undone)
+    }
+
+    /// What follows any undo or redo on the map: a recovered map is adopted again, a selection
+    /// that no longer exists is cleared, and validation and the log catch up.
+    fn after_map_history_step(&mut self, labels: &[String], verb: &str) {
+        #[cfg(not(target_family = "wasm"))]
+        if labels
+            .iter()
+            .any(|l| l == engine_scene::RecoverMapCommand::LABEL)
+        {
+            self.adopt_replaced_map();
+        }
+        if let Some(sel) = self.selected_entity
+            && !self.doc.entities.contains_key(&sel)
+        {
+            self.secondary_selection.clear();
+            self.selected_entity = None;
+        }
+        self.e1_progress.used_undo_redo = true;
+        self.last_error_banner = None;
+        self.refresh_validation();
+        for label in labels {
+            self.log(LogLevel::Info, format!("{verb}: {label}"));
+        }
     }
 
     /// Redoes the latest undone command (`Ctrl+Y`).
@@ -3436,15 +3587,8 @@ impl StudioState {
         let res = self
             .undo
             .redo(&mut self.doc, &self.registry, &self.prefabs)?;
-        if let Some(ref label) = res {
-            #[cfg(not(target_family = "wasm"))]
-            if label == engine_scene::RecoverMapCommand::LABEL {
-                self.adopt_replaced_map();
-            }
-            self.e1_progress.used_undo_redo = true;
-            self.last_error_banner = None;
-            self.refresh_validation();
-            self.log(LogLevel::Info, format!("Redo: {label}"));
+        if let Some(label) = &res {
+            self.after_map_history_step(std::slice::from_ref(label), "Redo");
         }
         Ok(res)
     }

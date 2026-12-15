@@ -11,6 +11,7 @@ use glam::IVec2;
 use serde_json::{Map, Value, json};
 
 use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId};
+use crate::history_path::PathSet;
 use crate::registry::{ComponentRegistry, SceneSdkError};
 
 /// Reversible scene authoring command managed by `UndoStack`.
@@ -950,34 +951,117 @@ fn take_entry_id(counter: &AtomicU64) -> Result<u64, SceneSdkError> {
         .map_err(|_| SceneSdkError::Io("History entry IDs exhausted".into()))
 }
 
+/// The most changes [`UndoStack::log`] keeps; older ones are dropped and counted
+/// ([`UndoStack::log_dropped`]).
+pub const LOG_LIMIT: usize = 256;
+
+/// What a change in [`UndoStack::log`] did to its entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// Made the entry, or merged a drag into it.
+    Edit,
+    Undo,
+    Redo,
+}
+
+impl ChangeKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+}
+
+/// One change to the document, in the order they happened: the revision it made, who made it,
+/// and the entry it made, undid or redid. An undo or redo of several entries at once (a
+/// cascade) is one change, naming the entry asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub revision: u64,
+    pub actor: Option<Arc<str>>,
+    pub entry: u64,
+    pub kind: ChangeKind,
+}
+
+/// An entry named in a refusal: its ID, actor and label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryRef {
+    pub id: u64,
+    pub actor: Option<String>,
+    pub label: String,
+}
+
+/// Why [`UndoStack::undo_entry`] or [`UndoStack::redo_entry`] changed nothing.
+#[derive(Debug)]
+pub enum HistoryRefusal {
+    /// No entry with this ID can be undone (or redone) now: it is unknown, or on the other side.
+    NotFound { id: u64 },
+    /// Later live entries touched what the entry touched (or, for a redo, entries it builds on
+    /// are undone). Undo (or redo) them first, or ask for the cascade.
+    Dependents { id: u64, dependents: Vec<EntryRef> },
+    /// A command refused; everything it and the cascade had done was put back.
+    Failed(SceneSdkError),
+}
+
+impl std::fmt::Display for HistoryRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { id } => write!(f, "No history entry {id} can be changed that way"),
+            Self::Dependents { id, dependents } => write!(
+                f,
+                "Entry {id} has {} dependent entr{}",
+                dependents.len(),
+                if dependents.len() == 1 { "y" } else { "ies" }
+            ),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 /// Bounded undo/redo command history tracking save-dirty state (`EDITOR_DESIGN.md` `S7`).
+///
+/// It is one session log with selective undo (ADR-0014 (g)): any live entry can be undone by
+/// its ID unless a later live entry touched an overlapping path, and then only with an explicit
+/// cascade that undoes those dependents too, newest first, as one change. A new entry clears
+/// only its own actor's redo, and any redo it touches; another actor's other redo stays.
 pub struct UndoStack<D = SceneDocument> {
+    /// Live entries, in the order they were made or redone.
     done: Vec<Entry<D>>,
+    /// Undone entries, the most recently undone last.
     redone: Vec<Entry<D>>,
-    saved_depth: Option<usize>,
+    /// The IDs of the live entries when the document was last saved, sorted; `None` when no
+    /// saved state can be reached by undo and redo.
+    saved: Option<Vec<u64>>,
     revision: u64,
     actor: Option<Arc<str>>,
+    log: std::collections::VecDeque<Change>,
+    log_dropped: u64,
 }
 
 // Studio uses Default for a new unsaved document and new() for an already-saved baseline.
 impl<D> Default for UndoStack<D> {
     fn default() -> Self {
         Self {
-            saved_depth: None,
+            saved: None,
             ..Self::new()
         }
     }
 }
 
 impl<D> UndoStack<D> {
-    /// Creates a clean `UndoStack` marked as saved at depth `0`.
+    /// Creates a clean `UndoStack`, its empty state marked as saved.
     pub fn new() -> Self {
         Self {
             done: Vec::new(),
             redone: Vec::new(),
-            saved_depth: Some(0),
+            saved: Some(Vec::new()),
             revision: 0,
             actor: None,
+            log: std::collections::VecDeque::new(),
+            log_dropped: 0,
         }
     }
 
@@ -1029,6 +1113,20 @@ impl<D> UndoStack<D> {
         self.revision
     }
 
+    fn note(&mut self, revision: u64, entry: u64, kind: ChangeKind) {
+        self.revision = revision;
+        if self.log.len() == LOG_LIMIT {
+            self.log.pop_front();
+            self.log_dropped = self.log_dropped.saturating_add(1);
+        }
+        self.log.push_back(Change {
+            revision,
+            actor: self.actor.clone(),
+            entry,
+            kind,
+        });
+    }
+
     /// Records an applied `command` as entry `id`, or merges it into the newest entry (a drag),
     /// which keeps that entry's ID.
     pub(crate) fn record_applied(
@@ -1037,15 +1135,9 @@ impl<D> UndoStack<D> {
         revision: u64,
         id: u64,
     ) {
-        self.revision = revision;
-        // A savepoint on the discarded redo branch cannot be reached from this new history.
-        if self
-            .saved_depth
-            .is_some_and(|depth| depth > self.done.len())
-        {
-            self.saved_depth = None;
+        if !self.redone.is_empty() {
+            self.prune_redo(&command.touched());
         }
-        self.redone.clear();
 
         // A drag only merges into an entry the same actor made (ADR-0014 (g)).
         let merged = match self.done.last_mut() {
@@ -1053,16 +1145,62 @@ impl<D> UndoStack<D> {
             _ => false,
         };
 
-        if !merged {
+        let entry = if merged {
+            let top = self.done.last().map_or(id, |e| e.id);
+            // Merging changed an entry the saved state holds: that state is gone.
+            if self
+                .saved
+                .as_ref()
+                .is_some_and(|s| s.binary_search(&top).is_ok())
+            {
+                self.saved = None;
+            }
+            top
+        } else {
             self.done.push(Entry {
                 id,
                 actor: self.actor.clone(),
                 command,
             });
-        } else if self.saved_depth == Some(self.done.len()) {
-            // Merging mutated the top entry past the saved state!
-            self.saved_depth = None;
+            id
+        };
+        self.note(revision, entry, ChangeKind::Edit);
+    }
+
+    /// Drops the redo entries a new edit makes unreachable: this actor's own, any that touch
+    /// what the edit touches, and any that build on one dropped. One builds on another when it
+    /// touched an overlapping path and was undone before it (so made after it); the entries a
+    /// dropped one was built on stay.
+    fn prune_redo(&mut self, touched: &[String]) {
+        if self.redone.is_empty() {
+            return;
         }
+        let mut edit = PathSet::default();
+        edit.extend(touched);
+        let paths: Vec<Vec<String>> = self.redone.iter().map(|e| e.command.touched()).collect();
+        let mut keep = vec![true; self.redone.len()];
+        let mut dropped = Vec::new();
+        for (k, e) in self.redone.iter().enumerate() {
+            if e.actor == self.actor || edit.overlaps_any(&paths[k]) {
+                keep[k] = false;
+                dropped.push(k);
+            }
+        }
+        while let Some(d) = dropped.pop() {
+            let mut gone = PathSet::default();
+            gone.extend(&paths[d]);
+            for k in 0..d {
+                if keep[k] && gone.overlaps_any(&paths[k]) {
+                    keep[k] = false;
+                    dropped.push(k);
+                }
+            }
+        }
+        let mut k = 0;
+        self.redone.retain(|_| {
+            k += 1;
+            keep[k - 1]
+        });
     }
 
     /// Undoes the most recent command (`Ctrl+Z`), returning its label if one existed.
@@ -1072,18 +1210,15 @@ impl<D> UndoStack<D> {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<Option<String>, SceneSdkError> {
-        let revision = self.next_revision()?;
-        let Some(mut entry) = self.done.pop() else {
+        let Some(id) = self.next_undo_id() else {
             return Ok(None);
         };
-        let label = entry.command.label().to_owned();
-        if let Err(error) = entry.command.undo(doc, registry, prefabs) {
-            self.done.push(entry);
-            return Err(error);
+        match self.undo_entry(id, false, doc, registry, prefabs) {
+            Ok(labels) => Ok(labels.into_iter().next()),
+            Err(HistoryRefusal::Failed(e)) => Err(e),
+            // The newest entry has no later entries, and it is live.
+            Err(other) => Err(SceneSdkError::Io(other.to_string())),
         }
-        self.redone.push(entry);
-        self.revision = revision;
-        Ok(Some(label))
     }
 
     /// Redoes the most recently undone command (`Ctrl+Y`), returning its label if one existed.
@@ -1093,28 +1228,165 @@ impl<D> UndoStack<D> {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<Option<String>, SceneSdkError> {
-        let revision = self.next_revision()?;
-        let Some(mut entry) = self.redone.pop() else {
+        let Some(id) = self.next_redo_id() else {
             return Ok(None);
         };
-        let label = entry.command.label().to_owned();
-        if let Err(error) = entry.command.apply(doc, registry, prefabs) {
-            self.redone.push(entry);
-            return Err(error);
+        match self.redo_entry(id, false, doc, registry, prefabs) {
+            Ok(labels) => Ok(labels.into_iter().next()),
+            Err(HistoryRefusal::Failed(e)) => Err(e),
+            // The most recently undone entry builds on nothing undone after it.
+            Err(other) => Err(SceneSdkError::Io(other.to_string())),
         }
-        self.done.push(entry);
-        self.revision = revision;
-        Ok(Some(label))
     }
 
-    /// Marks the current undo stack position as cleanly saved (`Ctrl+S`).
+    /// Undoes live entry `id` (ADR-0014 (g)), returning the labels undone, `id`'s first.
+    ///
+    /// Later live entries that touched an overlapping path depend on it (and so on, onward).
+    /// Without `cascade` that is refused, listing them; with it they are undone first, newest
+    /// first. Either way it is one change: the revision moves once, and if any command refuses,
+    /// everything is put back.
+    ///
+    /// # Errors
+    /// See [`HistoryRefusal`].
+    pub fn undo_entry(
+        &mut self,
+        id: u64,
+        cascade: bool,
+        doc: &mut D,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<Vec<String>, HistoryRefusal> {
+        let revision = self.next_revision().map_err(HistoryRefusal::Failed)?;
+        let Some(at) = self.done.iter().position(|e| e.id == id) else {
+            return Err(HistoryRefusal::NotFound { id });
+        };
+        // Positions in `done` to undo: `at` and every later entry building on the set.
+        let mut set = vec![at];
+        let mut touched = PathSet::default();
+        touched.extend(&self.done[at].command.touched());
+        for k in at + 1..self.done.len() {
+            let t = self.done[k].command.touched();
+            if touched.overlaps_any(&t) {
+                set.push(k);
+                touched.extend(&t);
+            }
+        }
+        if set.len() > 1 && !cascade {
+            let dependents = set[1..].iter().map(|&k| self.done[k].reference()).collect();
+            return Err(HistoryRefusal::Dependents { id, dependents });
+        }
+        // Newest first.
+        let mut undone: Vec<usize> = Vec::new();
+        for &k in set.iter().rev() {
+            if let Err(e) = self.done[k].command.undo(doc, registry, prefabs) {
+                for &u in undone.iter().rev() {
+                    // Put back what was undone, oldest first. These applied a moment ago.
+                    let _ = self.done[u].command.apply(doc, registry, prefabs);
+                }
+                return Err(HistoryRefusal::Failed(e));
+            }
+            undone.push(k);
+        }
+        let mut labels = Vec::new();
+        for &k in set.iter().rev() {
+            let entry = self.done.remove(k);
+            labels.push(entry.command.label().to_owned());
+            self.redone.push(entry);
+        }
+        // `id`'s label first: it was pushed last.
+        labels.reverse();
+        self.note(revision, id, ChangeKind::Undo);
+        Ok(labels)
+    }
+
+    /// Redoes undone entry `id`, returning the labels redone, `id`'s first.
+    ///
+    /// Entries undone after it that it builds on (they touched an overlapping path, so they
+    /// came before it) must come back first. Without `cascade` that is refused, listing them;
+    /// with it they are redone first, in the order they come back. One change, all or nothing.
+    ///
+    /// # Errors
+    /// See [`HistoryRefusal`].
+    pub fn redo_entry(
+        &mut self,
+        id: u64,
+        cascade: bool,
+        doc: &mut D,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<Vec<String>, HistoryRefusal> {
+        let revision = self.next_revision().map_err(HistoryRefusal::Failed)?;
+        let Some(at) = self.redone.iter().position(|e| e.id == id) else {
+            return Err(HistoryRefusal::NotFound { id });
+        };
+        // Entries undone after `id` (later in `redone`) that it builds on, and those they
+        // build on in turn.
+        // Scanned in the order they were undone, so one undone after a needed entry that it
+        // builds on is found too.
+        let mut touched = PathSet::default();
+        touched.extend(&self.redone[at].command.touched());
+        let mut needed = Vec::new();
+        for k in at + 1..self.redone.len() {
+            let t = self.redone[k].command.touched();
+            if touched.overlaps_any(&t) {
+                needed.push(k);
+                touched.extend(&t);
+            }
+        }
+        // They come back the most recently undone first: the oldest edit first.
+        needed.reverse();
+        if !needed.is_empty() && !cascade {
+            let dependents = needed.iter().map(|&k| self.redone[k].reference()).collect();
+            return Err(HistoryRefusal::Dependents { id, dependents });
+        }
+        let order: Vec<usize> = needed.iter().copied().chain([at]).collect();
+        let mut redone: Vec<usize> = Vec::new();
+        for &k in &order {
+            if let Err(e) = self.redone[k].command.apply(doc, registry, prefabs) {
+                for &r in redone.iter().rev() {
+                    let _ = self.redone[r].command.undo(doc, registry, prefabs);
+                }
+                return Err(HistoryRefusal::Failed(e));
+            }
+            redone.push(k);
+        }
+        // Move them to `done` in the order they came back; remove from the back first.
+        let mut moved: Vec<(usize, Entry<D>)> = Vec::new();
+        let mut by_position = order.clone();
+        by_position.sort_unstable_by(|a, b| b.cmp(a));
+        for k in by_position {
+            moved.push((k, self.redone.remove(k)));
+        }
+        let mut labels = Vec::new();
+        for k in order {
+            if let Some(i) = moved.iter().position(|(p, _)| *p == k) {
+                let (_, entry) = moved.swap_remove(i);
+                labels.push(entry.command.label().to_owned());
+                self.done.push(entry);
+            }
+        }
+        // `id`'s label first: it came back last.
+        labels.rotate_right(1);
+        self.note(revision, id, ChangeKind::Redo);
+        Ok(labels)
+    }
+
+    /// Marks the live entries as the saved state (`Ctrl+S`).
     pub fn mark_saved(&mut self) {
-        self.saved_depth = Some(self.done.len());
+        let mut ids: Vec<u64> = self.done.iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        self.saved = Some(ids);
     }
 
-    /// Returns `true` when unsaved edits exist relative to the last `mark_saved()` call.
+    /// Returns `true` when the live entries are not those of the last `mark_saved()` call.
     pub fn is_dirty(&self) -> bool {
-        self.saved_depth != Some(self.done.len())
+        self.saved.as_ref().is_none_or(|saved| {
+            saved.len() != self.done.len()
+                || self
+                    .done
+                    .iter()
+                    .any(|e| saved.binary_search(&e.id).is_err())
+        })
     }
 
     /// Number of commands available to undo.
@@ -1142,6 +1414,45 @@ impl<D> UndoStack<D> {
         self.redone.last().map(|e| e.id)
     }
 
+    /// The newest live entry `actor` made: what that actor's plain Undo means.
+    pub fn newest_undo_by(&self, actor: &str) -> Option<u64> {
+        self.done
+            .iter()
+            .rev()
+            .find(|e| e.actor.as_deref() == Some(actor))
+            .map(|e| e.id)
+    }
+
+    /// The most recently undone entry `actor` made: what that actor's plain Redo means.
+    pub fn newest_redo_by(&self, actor: &str) -> Option<u64> {
+        self.redone
+            .iter()
+            .rev()
+            .find(|e| e.actor.as_deref() == Some(actor))
+            .map(|e| e.id)
+    }
+
+    /// The live entries' ID, actor and label, oldest first, without working out their touched
+    /// paths: cheap enough to read every frame.
+    pub fn summaries(&self) -> Vec<EntryRef> {
+        self.done.iter().map(Entry::reference).collect()
+    }
+
+    /// The undone entries' ID, actor and label, the next to redo last.
+    pub fn redo_summaries(&self) -> Vec<EntryRef> {
+        self.redone.iter().map(Entry::reference).collect()
+    }
+
+    /// The changes made to the document, oldest first, at most [`LOG_LIMIT`].
+    pub fn log(&self) -> impl DoubleEndedIterator<Item = &Change> + ExactSizeIterator {
+        self.log.iter()
+    }
+
+    /// How many changes [`Self::log`] has dropped as it filled.
+    pub fn log_dropped(&self) -> u64 {
+        self.log_dropped
+    }
+
     /// The entries Undo can reach, oldest first (the next to undo is last). Each entry's
     /// touched paths are worked out as it is read: read from the back to read only the newest.
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = HistoryEntry<'_>> + ExactSizeIterator {
@@ -1157,6 +1468,13 @@ impl<D> UndoStack<D> {
 }
 
 impl<D> Entry<D> {
+    fn reference(&self) -> EntryRef {
+        EntryRef {
+            id: self.id,
+            actor: self.actor.as_deref().map(str::to_owned),
+            label: self.command.label().to_owned(),
+        }
+    }
     fn read(&self) -> HistoryEntry<'_> {
         HistoryEntry {
             id: self.id,
@@ -1231,6 +1549,157 @@ mod tests {
         history.redo(&mut doc, &registry, &prefabs).unwrap();
         assert_eq!(history.entries().last().unwrap().id, second);
         assert_eq!(read(history.entries().next().unwrap()), first);
+    }
+
+    /// Selective undo (ADR-0014 (g)): an entry with no later overlapping entry is undone by
+    /// its ID even when it is not the newest; one with dependents is refused, naming them,
+    /// unless the cascade is asked for, which undoes them newest first as one change. Redo
+    /// mirrors it, the saved state is judged by which entries are live, and a new edit clears
+    /// only its own actor's redo.
+    #[test]
+    fn selective_undo_refuses_dependents_and_cascades_them() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Selective", 32);
+        let mut history = UndoStack::new();
+        let tile = |doc: &SceneDocument, x| doc.layer("Ground").unwrap().get_tile(IVec2::new(x, 0));
+        let original = tile(&doc, 1);
+        let paint = |history: &mut UndoStack, doc: &mut SceneDocument, actor, x, t| {
+            history.set_actor(actor);
+            history
+                .execute(
+                    doc,
+                    &registry,
+                    &prefabs,
+                    PaintTileCommand::single("Ground", IVec2::new(x, 0), t, None),
+                )
+                .unwrap();
+            history.next_undo_id().unwrap()
+        };
+        let a = paint(&mut history, &mut doc, "a", 1, 7);
+        let b1 = paint(&mut history, &mut doc, "b", 2, 8);
+        let b2 = paint(&mut history, &mut doc, "b", 1, 9);
+        assert_eq!(history.newest_undo_by("a"), Some(a));
+
+        // A's entry has a dependent: B's later paint of the same cell.
+        let rev = history.revision();
+        match history.undo_entry(a, false, &mut doc, &registry, &prefabs) {
+            Err(HistoryRefusal::Dependents { id, dependents }) => {
+                assert_eq!(id, a);
+                assert_eq!(dependents.len(), 1);
+                assert_eq!(
+                    (dependents[0].id, dependents[0].actor.as_deref()),
+                    (b2, Some("b"))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            (history.revision(), tile(&doc, 1)),
+            (rev, 9),
+            "nothing changed"
+        );
+
+        // B's first paint touched nothing later: undone though it is not the newest.
+        history
+            .undo_entry(b1, false, &mut doc, &registry, &prefabs)
+            .unwrap();
+        assert_eq!((tile(&doc, 2), tile(&doc, 1)), (0, 9));
+
+        // The cascade undoes B's dependent paint, then A's, as one change.
+        let rev = history.revision();
+        let labels = history
+            .undo_entry(a, true, &mut doc, &registry, &prefabs)
+            .unwrap();
+        assert_eq!(labels.len(), 2);
+        assert_eq!(tile(&doc, 1), original);
+        assert_eq!(history.revision(), rev + 1);
+        assert!(
+            !history.is_dirty(),
+            "every entry undone: the saved (empty) state again"
+        );
+        let last = history.log().last().unwrap().clone();
+        assert_eq!(
+            (last.entry, last.kind, last.actor.as_deref()),
+            (a, ChangeKind::Undo, Some("b"))
+        );
+
+        // B's dependent paint comes back only after A's.
+        assert!(matches!(
+            history.redo_entry(b2, false, &mut doc, &registry, &prefabs),
+            Err(HistoryRefusal::Dependents { ref dependents, .. }) if dependents[0].id == a
+        ));
+        history
+            .redo_entry(b2, true, &mut doc, &registry, &prefabs)
+            .unwrap();
+        assert_eq!(tile(&doc, 1), 9);
+        assert!(history.is_dirty());
+        history.mark_saved();
+        assert!(!history.is_dirty());
+
+        // A's new edit elsewhere leaves B's redo; B's own new edit clears it.
+        assert_eq!(history.newest_redo_by("b"), Some(b1));
+        paint(&mut history, &mut doc, "a", 5, 3);
+        assert_eq!(
+            history.newest_redo_by("b"),
+            Some(b1),
+            "another actor's redo stays"
+        );
+        paint(&mut history, &mut doc, "a", 2, 4);
+        assert_eq!(
+            history.newest_redo_by("b"),
+            None,
+            "a redo the edit touched goes"
+        );
+        assert!(matches!(
+            history.undo_entry(b1, false, &mut doc, &registry, &prefabs),
+            Err(HistoryRefusal::NotFound { .. })
+        ));
+    }
+
+    /// A new edit drops its actor's own redo and what builds on it, but not what that redo
+    /// was built on: B's paint, undone after A's paint on top of it, stays redoable.
+    #[test]
+    fn a_dropped_redo_takes_only_what_builds_on_it() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Prune", 32);
+        let mut history = UndoStack::new();
+        let paint = |history: &mut UndoStack, doc: &mut SceneDocument, actor, x, t| {
+            history.set_actor(actor);
+            history
+                .execute(
+                    doc,
+                    &registry,
+                    &prefabs,
+                    PaintTileCommand::single("Ground", IVec2::new(x, 0), t, None),
+                )
+                .unwrap();
+            history.next_undo_id().unwrap()
+        };
+        let b = paint(&mut history, &mut doc, "b", 1, 7);
+        let a = paint(&mut history, &mut doc, "a", 1, 8);
+        history
+            .undo_entry(a, false, &mut doc, &registry, &prefabs)
+            .unwrap();
+        history
+            .undo_entry(b, false, &mut doc, &registry, &prefabs)
+            .unwrap();
+        // A's new edit elsewhere drops A's own redo; B's, which A's was built on, stays.
+        paint(&mut history, &mut doc, "a", 9, 3);
+        assert_eq!(history.newest_redo_by("a"), None);
+        assert_eq!(history.newest_redo_by("b"), Some(b));
+
+        // The other way round: B paints on top of A's, both undone; A's new edit drops A's
+        // redo and B's, which builds on it.
+        let a = paint(&mut history, &mut doc, "a", 4, 1);
+        let b = paint(&mut history, &mut doc, "b", 4, 2);
+        history
+            .undo_entry(a, true, &mut doc, &registry, &prefabs)
+            .unwrap();
+        assert_eq!(history.newest_redo_by("b"), Some(b));
+        paint(&mut history, &mut doc, "a", 12, 3);
+        assert_eq!(history.newest_redo_by("b"), None);
     }
 
     /// A set that creates the component's entry touches the whole component (its undo removes

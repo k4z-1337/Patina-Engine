@@ -465,6 +465,8 @@ mod save_unknown_keys;
 mod scene_recover;
 #[path = "cases/scene_save_recovery.rs"]
 mod scene_save_recovery;
+#[path = "cases/selective_undo.rs"]
+mod selective_undo;
 #[path = "cases/studio_entity_edits.rs"]
 mod studio_entity_edits;
 #[path = "cases/tile_chunks.rs"]

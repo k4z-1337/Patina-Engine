@@ -193,8 +193,15 @@ pub fn host_session(
                 let Some(client) = clients.get_mut(&id) else {
                     continue;
                 };
-                let Some(response) = protocol::respond(&mut client.server, &mut host, &frame)
-                else {
+                let named = client.server.client().is_some();
+                let response = protocol::respond(&mut client.server, &mut host, &frame);
+                if !named {
+                    unique_name(&mut clients, id);
+                }
+                let Some(response) = response else {
+                    continue;
+                };
+                let Some(client) = clients.get_mut(&id) else {
                     continue;
                 };
                 match client.answers.try_send(response) {
@@ -219,6 +226,44 @@ pub fn host_session(
     }
     endpoint.withdraw();
     Ok(())
+}
+
+/// Keeps each connected client's actor its own: one that names itself as another connected
+/// client did becomes `<name>#<connection>`, so a plain undo never takes back the other's
+/// entries and a conflict's `by` tells them apart. `history_list`'s `you` says which it is.
+fn unique_name(clients: &mut BTreeMap<u64, Client>, id: u64) {
+    let Some(name) = clients
+        .get(&id)
+        .and_then(|c| c.server.client())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    // Compared as actors, which keep only the name's first characters.
+    let actor = engine_scene::actor::stdio;
+    let taken = |n: &str| {
+        let wanted = actor(n);
+        clients
+            .iter()
+            .any(|(k, c)| *k != id && c.server.client().is_some_and(|o| actor(o) == wanted))
+    };
+    if taken(&name) {
+        // The suffix goes inside the kept characters, so the actor carries it.
+        let with = |suffix: &str| {
+            let room =
+                engine_scene::actor::MAX_CLIENT_NAME_CHARS.saturating_sub(suffix.chars().count());
+            format!("{}{suffix}", name.chars().take(room).collect::<String>())
+        };
+        let mut unique = with(&format!("#{id}"));
+        let mut n = 1u32;
+        while taken(&unique) {
+            n = n.saturating_add(1);
+            unique = with(&format!("#{id}.{n}"));
+        }
+        if let Some(c) = clients.get_mut(&id) {
+            c.server.rename(unique);
+        }
+    }
 }
 
 struct Client {

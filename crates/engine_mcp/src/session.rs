@@ -135,6 +135,72 @@ fn doc_layer_is_intgrid(doc: &SceneDocument, layer: &str) -> bool {
 /// lists for one entry; it says how many more there are.
 const ENTRY_LIMIT: usize = AUDIT_LIMIT;
 const TOUCHED_LIMIT: usize = 64;
+/// The map's change log, newest last: each revision with who made it and the entry it
+/// made, undid or redid.
+fn changes(history: &UndoStack) -> Value {
+    let listed: Vec<Value> = history
+        .log()
+        .map(|c| {
+            json!({"revision": c.revision.to_string(), "actor": c.actor.as_deref(),
+            "entry": c.entry.to_string(), "change": c.kind.as_str()})
+        })
+        .collect();
+    json!({"listed": listed, "dropped": history.log_dropped().to_string()})
+}
+
+/// Why an undo or redo by entry changed nothing, for the agent.
+fn history_refusal(e: engine_scene::HistoryRefusal, name: &str) -> Value {
+    use engine_scene::HistoryRefusal as R;
+    match e {
+        R::NotFound { id } => {
+            let mut v = failure(
+                "unknown_entry",
+                format!("No entry {id} can be {name}ne now"),
+                "entry",
+                "Read history_list: undo takes an entry from entries, redo one from redo_entries.",
+            );
+            v["entry"] = json!(id.to_string());
+            v
+        }
+        R::Dependents { id, dependents } => {
+            let (n, plural) = (dependents.len(), dependents.len() != 1);
+            let entries = if plural { "entries" } else { "entry" };
+            let listed: Value = dependents
+                .into_iter()
+                .map(|d| json!({"entry": d.id.to_string(), "actor": d.actor, "label": d.label}))
+                .collect();
+            // An undo is held back by later entries built on it; a redo by undone entries it
+            // builds on, which must come back first.
+            let mut v = if name == "undo" {
+                failure(
+                    "undo_conflict",
+                    format!(
+                        "Entry {id} cannot be undone alone: {n} later {entries} build{} on it",
+                        if plural { "" } else { "s" }
+                    ),
+                    "entry",
+                    "Undo the dependents first, or send cascade: true to undo them with it as one change.",
+                )
+            } else {
+                failure(
+                    "redo_conflict",
+                    format!("Entry {id} cannot be redone alone: it builds on {n} undone {entries}"),
+                    "entry",
+                    "Redo the needed entries first, or send cascade: true to redo them before it as one change.",
+                )
+            };
+            v["entry"] = json!(id.to_string());
+            v[if name == "undo" {
+                "dependents"
+            } else {
+                "needs"
+            }] = listed;
+            v
+        }
+        R::Failed(e) => scene_error(e),
+    }
+}
+
 /// History entries as `history_list` gives them, oldest first: each one's ID (decimal), actor,
 /// label and touched paths.
 fn entries<'a>(
@@ -261,6 +327,16 @@ struct Tile {
 #[serde(deny_unknown_fields)]
 struct Revision {
     expected_revision: String,
+}
+/// `undo` and `redo`: this actor's newest entry, or the entry named, with its dependents if
+/// `cascade` is set.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryStep {
+    expected_revision: String,
+    entry: Option<String>,
+    #[serde(default)]
+    cascade: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -542,8 +618,25 @@ impl Session {
         if actual == expected {
             Ok(actual)
         } else {
-            Err(conflict(expected, actual))
+            Err(self.scene_conflict(expected, actual))
         }
+    }
+    /// A revision conflict on the map, naming the map and the newest change since `expected`:
+    /// who made it and the entry it made, undid or redid (ADR-0014 (d)). Additive to
+    /// [`conflict`]'s fields.
+    fn scene_conflict(&self, expected: u64, actual: u64) -> Value {
+        let mut v = conflict(expected, actual);
+        v["document"] = json!(self.scene_path());
+        if let Some(c) = self
+            .history
+            .log()
+            .next_back()
+            .filter(|c| c.revision > expected)
+        {
+            v["by"] = json!({"actor": c.actor.as_deref(), "entry": c.entry.to_string(),
+                "change": c.kind.as_str()});
+        }
+        v
     }
     /// Whether the map as opened is still this session's map in this project: `opened` still
     /// leads to the map the session opened (`path`), and its folder, where the recovery copy
@@ -685,7 +778,7 @@ impl Session {
             }
             let expected = decimal(&expected_revision, "expected_revision")?;
             if self.history.revision() != expected {
-                return Err(conflict(expected, self.history.revision()));
+                return Err(self.scene_conflict(expected, self.history.revision()));
             }
             if let Some(reason) = target.unavailable_reason() {
                 return Err(failure(
@@ -1068,37 +1161,62 @@ impl Session {
                 let _: Empty = arguments(args)?;
                 Ok(
                     json!({"revision":self.history.revision().to_string(),"undo_count":u64::try_from(self.history.undo_len()).expect("supported host width"),"redo_count":u64::try_from(self.history.redo_len()).expect("supported host width"),"actions":self.audit,
-                        "entries":entries(self.history.entries()),"redo_entries":entries(self.history.redo_entries())}),
+                        "entries":entries(self.history.entries()),"redo_entries":entries(self.history.redo_entries()),
+                        "changes":changes(&self.history),"you":self.actor}),
                 )
             }
             "undo" | "redo" => {
-                let a: Revision = arguments(args)?;
+                let a: HistoryStep = arguments(args)?;
                 self.require_revision(&a.expected_revision)?;
-                let entry = if name == "undo" {
-                    self.history.next_undo_id()
-                } else {
-                    self.history.next_redo_id()
-                }
-                .map(|id| id.to_string());
-                let result = if name == "undo" {
-                    self.history
-                        .undo(&mut self.doc, &self.registry, &self.prefabs)
-                } else {
-                    self.history
-                        .redo(&mut self.doc, &self.registry, &self.prefabs)
+                let undo = name == "undo";
+                // Without an entry: this actor's newest (ADR-0014 (g)), not another's.
+                let id = match &a.entry {
+                    Some(e) => decimal(e, "entry")?,
+                    None => if undo {
+                        self.history.newest_undo_by(&self.actor)
+                    } else {
+                        self.history.newest_redo_by(&self.actor)
+                    }
+                    .ok_or_else(|| {
+                        failure(
+                            "empty_history",
+                            format!("{} has no entry to {name}", self.actor),
+                            name,
+                            "Read history_list, and name another actor's entry with entry.",
+                        )
+                    })?,
                 };
-                let label = result.map_err(scene_error)?.ok_or_else(|| {
-                    failure(
-                        "empty_history",
-                        "No matching history entry",
-                        name,
-                        "Inspect history_list.",
+                let result = if undo {
+                    self.history.undo_entry(
+                        id,
+                        a.cascade,
+                        &mut self.doc,
+                        &self.registry,
+                        &self.prefabs,
                     )
-                })?;
-                self.record(name, &label, tier);
-                Ok(
-                    json!({"label":label,"entry":entry,"revision":self.history.revision().to_string()}),
-                )
+                } else {
+                    self.history.redo_entry(
+                        id,
+                        a.cascade,
+                        &mut self.doc,
+                        &self.registry,
+                        &self.prefabs,
+                    )
+                };
+                let labels = result.map_err(|e| history_refusal(e, name))?;
+                let label = labels.first().cloned().unwrap_or_default();
+                // The audit names every entry the cascade took with it, not only the one asked.
+                let audited = if labels.len() > 1 {
+                    format!("{label} (cascade: {})", labels[1..].join("; "))
+                } else {
+                    label.clone()
+                };
+                self.record(name, &audited, tier);
+                let mut v = json!({"label":label,"entry":id.to_string(),"revision":self.history.revision().to_string()});
+                if labels.len() > 1 {
+                    v["cascaded"] = json!(labels[1..]);
+                }
+                Ok(v)
             }
             "scene_save" => {
                 let a: Revision = arguments(args)?;
@@ -1184,7 +1302,7 @@ impl Session {
         let changes = transaction.run(
             &mut self.doc, &mut self.history, &self.registry, &self.prefabs, a.dry_run,
         ).map_err(|e| match e {
-            TransactionError::Conflict {expected, actual} => conflict(expected, actual),
+            TransactionError::Conflict {expected, actual} => self.scene_conflict(expected, actual),
             TransactionError::InvalidEdit {index, source: source @ SceneSdkError::NothingToChange(_)} => {
                 let mut error = failure("nothing_to_change", &source, &format!("edits[{index}]"),
                     "Run scene_validate to see what remains, and drop this edit.");

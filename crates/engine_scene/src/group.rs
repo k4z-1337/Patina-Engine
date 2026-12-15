@@ -135,6 +135,59 @@ fn xy(resolved: &std::collections::BTreeMap<String, Value>) -> [f32; 2] {
     [at(0), at(1)]
 }
 
+/// Writes each entity's position as `from` holds it, and nothing else of the entity: exactly
+/// what [`MoveEntitiesCommand::touched`] names, so an undo or redo picked out of the history
+/// keeps any later edit to another part of the entity (ADR-0014 (g)). `before` says which
+/// entities had a transform before the move; for those without one, the move created it, so
+/// the whole transform is put back or removed. All checked before anything is written.
+fn put_positions(
+    doc: &mut SceneDocument,
+    before: &[EntityRecord],
+    from: &[EntityRecord],
+) -> Result<(), SceneSdkError> {
+    const TRANSFORM: &str = "engine.transform";
+    for b in before {
+        let record = doc
+            .entities
+            .get(&b.id)
+            .ok_or(SceneSdkError::UnknownEntity(b.id.0))?;
+        if b.components.contains_key(TRANSFORM)
+            && !record
+                .components
+                .get(TRANSFORM)
+                .is_some_and(Value::is_object)
+        {
+            return Err(SceneSdkError::ValidationFailed {
+                component: MOVE_OP.into(),
+                field: "entities".into(),
+                reason: format!("entity {} no longer has its engine.transform", b.id.0),
+            });
+        }
+    }
+    for (b, f) in before.iter().zip(from) {
+        let Some(record) = doc.entities.get_mut(&b.id) else {
+            continue;
+        };
+        let source = f.components.get(TRANSFORM);
+        if !b.components.contains_key(TRANSFORM) {
+            match source {
+                Some(tf) => record.components.insert(TRANSFORM.into(), tf.clone()),
+                None => record.components.remove(TRANSFORM),
+            };
+        } else if let Some(fields) = record
+            .components
+            .get_mut(TRANSFORM)
+            .and_then(Value::as_object_mut)
+        {
+            match source.and_then(|tf| tf.get("xy")) {
+                Some(xy) => fields.insert("xy".into(), xy.clone()),
+                None => fields.remove("xy"),
+            };
+        }
+    }
+    Ok(())
+}
+
 impl EditorCommand for MoveEntitiesCommand {
     fn label(&self) -> &str {
         "Move selection"
@@ -148,17 +201,8 @@ impl EditorCommand for MoveEntitiesCommand {
     ) -> Result<(), SceneSdkError> {
         if self.before.is_empty() {
             (self.before, self.after) = self.plan(doc, registry, prefabs)?;
-        } else if let Some(gone) = self
-            .before
-            .iter()
-            .find(|r| !doc.entities.contains_key(&r.id))
-        {
-            return Err(SceneSdkError::UnknownEntity(gone.id.0));
         }
-        for record in &self.after {
-            doc.entities.insert(record.id, record.clone());
-        }
-        Ok(())
+        put_positions(doc, &self.before, &self.after)
     }
 
     fn undo(
@@ -167,10 +211,7 @@ impl EditorCommand for MoveEntitiesCommand {
         _: &ComponentRegistry,
         _: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
-        for record in &self.before {
-            doc.entities.insert(record.id, record.clone());
-        }
-        Ok(())
+        put_positions(doc, &self.before, &self.before)
     }
 
     /// Each entity's transform position, or its whole transform when the move created it.
@@ -301,6 +342,71 @@ mod tests {
             .components
             .insert("engine.transform".into(), transform);
         doc.entities.insert(SceneEntityId(id), record);
+    }
+
+    /// A move's undo and redo write the position alone, as its touched paths say: an undo
+    /// picked out of the history keeps a later edit to the entity's name.
+    #[test]
+    fn a_move_undoes_and_redoes_only_the_position() {
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Moves", 32);
+        entity(&mut doc, 7, json!({"xy": [1.0, 2.0]}));
+        let bare: EntityRecord =
+            serde_json::from_value(json!({"id": 8, "components": {}})).unwrap();
+        doc.entities.insert(SceneEntityId(8), bare);
+        let mut history = UndoStack::new();
+        history
+            .execute(
+                &mut doc,
+                &registry,
+                &prefabs,
+                MoveEntitiesCommand::new(
+                    vec![SceneEntityId(7), SceneEntityId(8)],
+                    [10.0, 0.0],
+                    None,
+                ),
+            )
+            .unwrap();
+        let moved = history.next_undo_id().unwrap();
+        history
+            .execute(
+                &mut doc,
+                &registry,
+                &prefabs,
+                crate::SetPropertyCommand::new(
+                    SceneEntityId(7),
+                    "engine.name",
+                    "value",
+                    json!("Hero"),
+                    None,
+                ),
+            )
+            .unwrap();
+        let named = |doc: &SceneDocument| {
+            doc.entities[&SceneEntityId(7)]
+                .components
+                .get("engine.name")
+                .cloned()
+        };
+        let tf = |doc: &SceneDocument, id| {
+            doc.entities[&SceneEntityId(id)]
+                .components
+                .get("engine.transform")
+                .cloned()
+        };
+        history
+            .undo_entry(moved, false, &mut doc, &registry, &prefabs)
+            .unwrap();
+        assert_eq!(tf(&doc, 7), Some(json!({"xy": [1.0, 2.0]})));
+        assert_eq!(tf(&doc, 8), None, "the transform the move created goes");
+        assert_eq!(named(&doc), Some(json!({"value": "Hero"})));
+        history
+            .redo_entry(moved, false, &mut doc, &registry, &prefabs)
+            .unwrap();
+        assert_eq!(tf(&doc, 7), Some(json!({"xy": [11.0, 2.0]})));
+        assert_eq!(tf(&doc, 8), Some(json!({"xy": [10.0, 0.0]})));
+        assert_eq!(named(&doc), Some(json!({"value": "Hero"})));
     }
 
     /// A refusal names the listed entity at fault, and changes nothing.

@@ -119,16 +119,20 @@ fn two_agents_share_one_map_and_one_history() {
     assert_eq!(xy(&mut a, &entity), json!([320.0, 48.0]));
     assert_eq!(revision(&mut a), r1);
 
-    // The one history names A's entry, and B undoes it.
+    // The one history names A's entry, and B undoes it by its ID.
     let history = b.call("history_list", json!({}), true);
-    let actors: Vec<Value> = history["entries"]["listed"]
+    let theirs = history["entries"]["listed"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|e| e["actor"].clone())
-        .collect();
-    assert!(actors.contains(&json!("stdio:agent-a")), "{history}");
-    b.call("undo", json!({"expected_revision": r1}), true);
+        .find(|e| e["actor"] == "stdio:agent-a")
+        .unwrap_or_else(|| panic!("{history}"))["entry"]
+        .clone();
+    b.call(
+        "undo",
+        json!({"expected_revision": r1, "entry": theirs}),
+        true,
+    );
     assert_eq!(xy(&mut a, &entity), before, "A sees B's undo of A's edit");
 
     // A's edit, not yet saved: a read-only client launched now sees it, so it joined the
@@ -275,4 +279,158 @@ fn clients_asking_for_more_than_the_host_holds_are_refused_at_launch() {
         .env(SESSION_DIR_ENV, &sessions);
     let err = refused(second);
     assert!(err.contains("writer lock"), "{err}");
+}
+
+/// Selective undo across agents (ADR-0014 (g)). A plain undo takes the caller's own newest
+/// entry, and is refused with `undo_conflict` while another agent's later edit builds on it.
+/// The cascade undoes both as one change, redo mirrors it, a stale revision names who changed
+/// the map, and entry IDs travel as decimal strings.
+#[test]
+fn agents_undo_each_others_entries_by_id() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
+    let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let entity = a.call("scene_summary", json!({}), true)["entities"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let original = xy(&mut a, &entity);
+    let newest = |c: &mut Client| {
+        c.call("history_list", json!({}), true)["entries"]["listed"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["entry"]
+            .clone()
+    };
+
+    // Nothing of B's to undo yet.
+    let r = revision(&mut b);
+    let empty = b.call("undo", json!({"expected_revision": r}), false);
+    assert_eq!(empty["code"], "empty_history", "{empty}");
+
+    let r = revision(&mut a);
+    set_xy(&mut a, &entity, [10.0, 0.0], &r, true);
+    let h1 = newest(&mut a);
+    let r = revision(&mut b);
+    set_xy(&mut b, &entity, [20.0, 0.0], &r, true);
+    let h2 = newest(&mut b);
+
+    // A's own newest entry has B's later edit of the same field on top of it.
+    let r = revision(&mut a);
+    let refused = a.call("undo", json!({"expected_revision": r}), false);
+    assert_eq!(refused["code"], "undo_conflict", "{refused}");
+    assert_eq!(refused["entry"], h1);
+    assert_eq!(refused["dependents"][0]["entry"], h2);
+    assert_eq!(refused["dependents"][0]["actor"], "stdio:agent-b");
+    assert!(refused["hint"].as_str().is_some_and(|h| !h.is_empty()));
+    assert_eq!(
+        (xy(&mut a, &entity), revision(&mut a)),
+        (json!([20.0, 0.0]), r.clone())
+    );
+
+    // The cascade undoes B's edit, then A's, as one change.
+    let undone = a.call(
+        "undo",
+        json!({"expected_revision": r, "entry": h1, "cascade": true}),
+        true,
+    );
+    assert_eq!(undone["entry"], h1);
+    assert_eq!(undone["cascaded"].as_array().map(Vec::len), Some(1));
+    let audit = a.call("history_list", json!({}), true)["actions"].clone();
+    let last = audit.as_array().unwrap().last().unwrap().clone();
+    assert!(
+        last.to_string().contains("(cascade: "),
+        "the audit names what the cascade took: {last}"
+    );
+    assert_eq!(xy(&mut b, &entity), original);
+
+    // B's redo of its own edit needs A's back first.
+    let r = revision(&mut b);
+    let refused = b.call("redo", json!({"expected_revision": r}), false);
+    assert_eq!(refused["code"], "redo_conflict", "{refused}");
+    assert_eq!(refused["needs"][0]["entry"], h1);
+    assert_eq!(refused["needs"][0]["actor"], "stdio:agent-a");
+    b.call(
+        "redo",
+        json!({"expected_revision": r, "entry": h2, "cascade": true}),
+        true,
+    );
+    assert_eq!(xy(&mut a, &entity), json!([20.0, 0.0]));
+
+    // A stale revision names the map and who changed it last, and how.
+    let stale = set_xy(&mut a, &entity, [1.0, 1.0], &r, false);
+    assert_eq!(stale["code"], "revision_conflict");
+    assert_eq!(stale["path"], "expected_revision");
+    assert_eq!(stale["document"], MAP);
+    assert_eq!(
+        stale["by"],
+        json!({"actor": "stdio:agent-b", "entry": h2, "change": "redo"})
+    );
+    let changes = a.call("history_list", json!({}), true)["changes"]["listed"].clone();
+    let kinds: Vec<(Value, Value)> = changes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["actor"].clone(), c["change"].clone()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (json!("stdio:agent-a"), json!("edit")),
+            (json!("stdio:agent-b"), json!("edit")),
+            (json!("stdio:agent-a"), json!("undo")),
+            (json!("stdio:agent-b"), json!("redo")),
+        ]
+    );
+
+    // IDs are decimal strings; one near u64::MAX is refused plainly.
+    let r = revision(&mut a);
+    let far = (u64::MAX - 1).to_string();
+    let unknown = a.call("undo", json!({"expected_revision": r, "entry": far}), false);
+    assert_eq!(unknown["code"], "unknown_entry", "{unknown}");
+    assert_eq!(unknown["entry"], far);
+}
+
+/// Two clients that report the same name stay two actors: the second is renamed for this
+/// session, `history_list` says so in `you`, and its plain undo does not take the first's edit.
+#[test]
+fn clients_with_the_same_name_stay_apart() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "same");
+    let mut b = Client::launch_as(client(root, &sessions, true), "same");
+    let you = |c: &mut Client| c.call("history_list", json!({}), true)["you"].clone();
+    let (ya, yb) = (you(&mut a), you(&mut b));
+    assert_eq!(ya, "stdio:same");
+    assert!(
+        yb.as_str().is_some_and(|y| y.starts_with("stdio:same#")),
+        "{yb}"
+    );
+    // Names alike in the characters an actor keeps collide too, and the suffix is kept.
+    let long = "x".repeat(120);
+    let mut c = Client::launch_as(client(root, &sessions, true), &long);
+    let mut d = Client::launch_as(client(root, &sessions, true), &format!("{long}y"));
+    let (yc, yd) = (you(&mut c), you(&mut d));
+    assert_eq!(yc, format!("stdio:{}", "x".repeat(100)));
+    assert!(yd.as_str().is_some_and(|y| y.contains('#')), "{yd}");
+    assert_ne!(yc, yd);
+    drop((c, d));
+    let entity = a.call("scene_summary", json!({}), true)["entities"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = revision(&mut a);
+    set_xy(&mut a, &entity, [10.0, 0.0], &r, true);
+    let r = revision(&mut b);
+    let empty = b.call("undo", json!({"expected_revision": r}), false);
+    assert_eq!(empty["code"], "empty_history", "{empty}");
+    assert_eq!(xy(&mut b, &entity), json!([10.0, 0.0]));
 }

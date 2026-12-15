@@ -34,6 +34,14 @@ impl Server {
             grant,
         }
     }
+    /// The name the client gave in `initialize`, or the host's rename of it.
+    pub(crate) fn client(&self) -> Option<&str> {
+        self.client.as_deref()
+    }
+    /// Names this client otherwise from its next request on.
+    pub(crate) fn rename(&mut self, name: String) {
+        self.client = Some(name);
+    }
     /// Answers one request from this client, calling `session` as this client: its name and
     /// grant are applied first.
     fn dispatch(&mut self, session: &mut Host, request: Value) -> Option<Value> {

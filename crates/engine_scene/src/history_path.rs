@@ -13,6 +13,7 @@
 //! it ([`overlaps`]); the empty path overlaps every path.
 
 use crate::document::SceneEntityId;
+use std::collections::HashSet;
 
 /// The most cells a paint lists; a larger paint touches its layer's cells as one path.
 pub const MAX_LISTED_CELLS: usize = 4096;
@@ -80,9 +81,93 @@ pub fn overlaps(a: &str, b: &str) -> bool {
     under(a, b) || under(b, a)
 }
 
+/// A set of paths that answers "does this path overlap any of them?" in time proportional to
+/// the path's depth, not the set's size: a paint lists thousands of cells, and the shared host
+/// answers every client from one thread. Only looked up, never iterated, so hashing order
+/// cannot reach a result.
+#[derive(Debug, Default)]
+pub struct PathSet {
+    /// The paths themselves.
+    exact: HashSet<String>,
+    /// Every path and each of its ancestors, the empty path included.
+    covered: HashSet<String>,
+}
+
+impl PathSet {
+    pub fn insert(&mut self, path: &str) {
+        if self.exact.insert(path.to_owned()) {
+            for p in ancestors_and_self(path) {
+                if !self.covered.contains(p) {
+                    self.covered.insert(p.to_owned());
+                }
+            }
+        }
+    }
+
+    pub fn extend<'a>(&mut self, paths: impl IntoIterator<Item = &'a String>) {
+        for p in paths {
+            self.insert(p);
+        }
+    }
+
+    /// Whether `path` overlaps a path in the set: it lies under one, is one, or has one under
+    /// it. The same answer as [`overlaps`] against each.
+    #[must_use]
+    pub fn overlaps(&self, path: &str) -> bool {
+        self.covered.contains(path) || ancestors_and_self(path).any(|p| self.exact.contains(p))
+    }
+
+    /// Whether any of `paths` overlaps a path in the set.
+    #[must_use]
+    pub fn overlaps_any(&self, paths: &[String]) -> bool {
+        paths.iter().any(|p| self.overlaps(p))
+    }
+}
+
+/// `path`, and every path it lies under, by whole segments: the empty path first.
+fn ancestors_and_self(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/')
+        .map(move |(i, _)| &path[..i])
+        .chain(std::iter::once(path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_set_answers_as_overlaps_does() {
+        let paths = [
+            "",
+            "/",
+            "/entities",
+            "/entities/1",
+            "/entities/12",
+            "/entities/1/components/engine.name",
+            "/entities/1/components/engine.name/value",
+            "/tile_layers/a~1b/cells/1,2",
+            "/tile_layers/a~1b/cells",
+            "/tile_layers/a",
+            "/properties/x",
+        ];
+        for picked in 0u32..(1 << paths.len()) {
+            let members: Vec<&str> = (0..paths.len())
+                .filter(|i| picked & (1 << i) != 0)
+                .map(|i| paths[i])
+                .collect();
+            let mut set = PathSet::default();
+            for m in &members {
+                set.insert(m);
+            }
+            for q in paths {
+                assert_eq!(
+                    set.overlaps(q),
+                    members.iter().any(|m| overlaps(m, q)),
+                    "{q:?} against {members:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn segments_are_escaped_and_ids_keep_all_64_bits() {

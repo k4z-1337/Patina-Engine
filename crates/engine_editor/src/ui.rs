@@ -3466,6 +3466,10 @@ fn draw_undo_history_panel(ui: &mut Ui, studio: &mut StudioState) {
     });
     ui.separator();
 
+    if studio.map_history_active() {
+        draw_map_history(ui, studio);
+        return;
+    }
     let labels: Vec<String> = studio
         .document_history_labels()
         .into_iter()
@@ -3476,6 +3480,78 @@ fn draw_undo_history_panel(ui: &mut Ui, studio: &mut StudioState) {
     } else {
         for (idx, lbl) in labels.iter().enumerate().rev() {
             ui.label(format!("#{}  {}", idx + 1, lbl));
+        }
+    }
+}
+
+/// The map's history as one session log (ADR-0014 (g)): every entry with its ID and actor,
+/// each undoable or redoable on its own; one that other entries build on asks first.
+fn draw_map_history(ui: &mut Ui, studio: &mut StudioState) {
+    studio.drop_stale_history_prompt();
+    let name = |e: &engine_scene::EntryRef| {
+        format!(
+            "#{}  {}  ({})",
+            e.id,
+            e.label,
+            // Studio's own history: an entry with no actor was made in Studio.
+            e.actor.as_deref().unwrap_or(engine_scene::actor::STUDIO)
+        )
+    };
+    if let Some(prompt) = studio.history_prompt.clone() {
+        let verb = if prompt.undo { "Undo" } else { "Redo" };
+        ui.label(format!(
+            "{verb} of #{} needs {} other entr{} to go with it:",
+            prompt.entry,
+            prompt.with.len(),
+            if prompt.with.len() == 1 { "y" } else { "ies" }
+        ));
+        for e in &prompt.with {
+            ui.label(RichText::new(name(e)).small());
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .button(format!("{verb} all {}", prompt.with.len() + 1))
+                .clicked()
+            {
+                studio.confirm_history_prompt();
+            }
+            if ui.button("Cancel").clicked() {
+                studio.history_prompt = None;
+            }
+        });
+        ui.separator();
+    }
+    let (live, undone) = studio.map_history_rows();
+    if live.is_empty() && undone.is_empty() {
+        ui.label(RichText::new("No commands recorded yet.").small());
+        return;
+    }
+    for e in &live {
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("Undo")
+                .on_hover_text("Undo this entry")
+                .clicked()
+            {
+                studio.request_map_history_step(e.id, true);
+            }
+            ui.label(name(e));
+        });
+    }
+    if !undone.is_empty() {
+        ui.separator();
+        ui.label(RichText::new("Undone").small());
+        for e in &undone {
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("Redo")
+                    .on_hover_text("Redo this entry")
+                    .clicked()
+                {
+                    studio.request_map_history_step(e.id, false);
+                }
+                ui.label(RichText::new(name(e)).weak());
+            });
         }
     }
 }
@@ -10435,5 +10511,180 @@ mod place_browser_tests {
                 ("Meadowbrook", "scenes/meadowbrook_sample.scene.json", false)
             ]
         );
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod map_history_panel_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Draws the Undo History panel headless; returns each node's accessible name and centre.
+    fn frame(
+        ctx: &egui::Context,
+        studio: &mut StudioState,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> Vec<(String, egui::Pos2)> {
+        *time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| draw_undo_history_panel(ui, studio));
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .map(|u| {
+                u.nodes
+                    .iter()
+                    .filter_map(|(_, n)| {
+                        let b = n.bounds()?;
+                        // AccessKit widens egui's f32 rectangles to f64; narrowing is exact.
+                        #[allow(clippy::cast_possible_truncation)]
+                        let centre =
+                            egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                        Some((
+                            format!(
+                                "{}{}",
+                                n.label().unwrap_or_default(),
+                                n.value().unwrap_or_default()
+                            ),
+                            centre,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn click(
+        ctx: &egui::Context,
+        studio: &mut StudioState,
+        time: &mut f64,
+        label: &str,
+        nth: usize,
+    ) -> Vec<(String, egui::Pos2)> {
+        let nodes = frame(ctx, studio, Vec::new(), time);
+        // The `nth` from the top: AccessKit lists nodes in no drawn order.
+        let mut matching: Vec<egui::Pos2> = nodes
+            .iter()
+            .filter(|(l, _)| l == label)
+            .map(|(_, p)| *p)
+            .collect();
+        matching.sort_by(|a, b| a.y.total_cmp(&b.y));
+        let pos = *matching
+            .get(nth)
+            .unwrap_or_else(|| panic!("no {label} #{nth}: {nodes:?}"));
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            ctx,
+            studio,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+            time,
+        );
+        frame(ctx, studio, vec![press(false)], time);
+        frame(ctx, studio, Vec::new(), time)
+    }
+
+    /// The panel lists every map entry with its ID and actor and undoes one that is not the
+    /// newest; one that a later entry builds on asks first, and "Undo all 2" undoes both.
+    #[test]
+    fn the_panel_undoes_an_older_entry_and_asks_before_a_cascade() {
+        let mut studio = StudioState::new_with_sample();
+        let entity = *studio.doc.entities.keys().next().unwrap();
+        let other = *studio.doc.entities.keys().nth(1).unwrap();
+        let before = studio.doc.entities[&entity].clone();
+        for (id, xy) in [
+            (entity, [10.0, 20.0]),
+            (other, [30.0, 40.0]),
+            (entity, [50.0, 60.0]),
+        ] {
+            studio
+                .set_entity_property(id, "engine.transform", "xy", json!(xy), None)
+                .unwrap();
+        }
+        let ids: Vec<u64> = studio.map_history_rows().0.iter().map(|e| e.id).collect();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let nodes = frame(&ctx, &mut studio, Vec::new(), &mut time);
+        let shown = |nodes: &[(String, egui::Pos2)], text: &str| {
+            nodes.iter().any(|(l, _)| l.contains(text))
+        };
+        assert!(shown(&nodes, &format!("#{}", ids[2])), "{nodes:?}");
+
+        // Rows are newest first: the second Undo is the other entity's move, which nothing
+        // builds on.
+        let nodes = click(&ctx, &mut studio, &mut time, "Undo", 1);
+        assert_eq!(studio.history_prompt, None);
+        assert!(shown(&nodes, "Undone"), "{nodes:?}");
+        assert_eq!(studio.map_history_rows().1[0].id, ids[1]);
+
+        // Now the oldest move is the second Undo; the newest builds on it.
+        let nodes = click(&ctx, &mut studio, &mut time, "Undo", 1);
+        assert!(shown(&nodes, "needs 1 other entry"), "{nodes:?}");
+        assert_eq!(
+            studio.doc.entities[&entity].components["engine.transform"]["xy"],
+            json!([50.0, 60.0]),
+            "nothing undone before the confirm"
+        );
+        click(&ctx, &mut studio, &mut time, "Undo all 2", 0);
+        assert_eq!(studio.history_prompt, None);
+        assert_eq!(studio.doc.entities[&entity], before);
+        assert_eq!(studio.map_history_rows().0.len(), 0);
+    }
+
+    /// A prompt confirmed after the history changed asks again with what the step now needs,
+    /// changing nothing; one whose dependents have gone undoes the step alone.
+    #[test]
+    fn a_stale_prompt_asks_again_instead_of_undoing_more() {
+        let mut studio = StudioState::new_with_sample();
+        let entity = *studio.doc.entities.keys().next().unwrap();
+        let mv = |studio: &mut StudioState, x: f64| {
+            studio
+                .set_entity_property(entity, "engine.transform", "xy", json!([x, 0.0]), None)
+                .unwrap();
+            studio.map_history_rows().0[0].id
+        };
+        let xy = |studio: &StudioState| {
+            studio.doc.entities[&entity].components["engine.transform"]["xy"].clone()
+        };
+        let first = mv(&mut studio, 1.0);
+        let second = mv(&mut studio, 2.0);
+        studio.request_map_history_step(first, true);
+        assert_eq!(studio.history_prompt.as_ref().unwrap().with.len(), 1);
+        let third = mv(&mut studio, 3.0);
+        studio.confirm_history_prompt();
+        let again = studio.history_prompt.clone().expect("asked again");
+        let with: Vec<u64> = again.with.iter().map(|e| e.id).collect();
+        assert_eq!(with, [second, third]);
+        assert_eq!(xy(&studio), json!([3.0, 0.0]), "nothing undone");
+
+        // Ctrl+Z twice takes the dependents back: the prompt naming them is dropped when the
+        // panel draws, and the step then goes alone.
+        studio.undo().unwrap();
+        studio.undo().unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let nodes = frame(&ctx, &mut studio, Vec::new(), &mut 0.0);
+        assert_eq!(studio.history_prompt, None);
+        assert!(
+            nodes.iter().any(|(l, _)| l.contains("(studio)")),
+            "{nodes:?}"
+        );
+        studio.request_map_history_step(first, true);
+        assert_eq!(studio.history_prompt, None);
+        assert_eq!(studio.map_history_rows().0.len(), 0);
     }
 }

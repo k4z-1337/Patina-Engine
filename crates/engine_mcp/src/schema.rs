@@ -143,8 +143,13 @@ pub fn tools() -> Vec<Tool> {
         json!({"expected_revision":decimal()}),
         &["expected_revision"],
     );
+    let step = object(
+        json!({"expected_revision":decimal(),"entry":decimal(),"cascade":{"type":"boolean"}}),
+        &["expected_revision"],
+    );
+    // A paint and a fill take the same fields: one branch, either op.
     let tile = object(
-        json!({"op":{"const":"tile.paint"},"layer":string(),"cell":pair(),"tile":integer()}),
+        json!({"op":{"enum":["tile.paint","tile.fill"]},"layer":string(),"cell":pair(),"tile":integer()}),
         &["op", "layer", "cell", "tile"],
     );
     let set = object(
@@ -193,15 +198,11 @@ pub fn tools() -> Vec<Tool> {
         json!({"op":{"const":"entities.delete"},"entities":{"type":"array","minItems":1,"uniqueItems":true,"items":decimal()}}),
         &["op", "entities"],
     );
-    let fill = object(
-        json!({"op":{"const":"tile.fill"},"layer":string(),"cell":pair(),"tile":integer()}),
-        &["op", "layer", "cell", "tile"],
-    );
     let tileset = object(
         json!({"op":{"const":"layer.tileset.set"},"layer":string(),"path":{"type":["string","null"]}}),
         &["op", "layer", "path"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,fill,group_move,group_delete]}});
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,group_move,group_delete]}});
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
@@ -374,15 +375,15 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "undo",
-            description: "Undo the last committed history entry.",
+            description: "Undo your newest entry, or entry (any actor's); cascade adds dependents.",
             access: Access::Write,
-            input: revision.clone(),
+            input: step.clone(),
         },
         Tool {
             name: "redo",
-            description: "Reapply the last undone history entry.",
+            description: "Redo your newest undone entry, or entry; cascade adds what it needs.",
             access: Access::Write,
-            input: revision.clone(),
+            input: step,
         },
         Tool {
             name: "scene_recover",
