@@ -1272,3 +1272,43 @@ fn unsaved_sprite_drafts_read_as_studio_reads_them_and_clear_on_persist() {
         "2"
     );
 }
+
+#[test]
+fn attached_sprite_history_preserves_pending_import_in_both_directions() {
+    use super::studio_hosts::{agent, studio_sharing_meadowbrook};
+    let (_project, _sessions, root, mut studio, client) = studio_sharing_meadowbrook();
+    fs::write(root.join("idle.png"), PNG).unwrap();
+    let (client, staged) = agent(&mut studio, client, |c| {
+        c.call(
+            "sprite_import_stage",
+            json!({"name": "sailor", "paths": ["idle.png"]}),
+            true,
+        )
+    });
+    let source = staged["source"].as_str().unwrap();
+    let draft = studio.sprite_drafts.get_mut(&root, source).unwrap();
+    for name in ["Walking", "Sailing"] {
+        draft.definition_mut()["name"] = json!(name);
+        draft.apply(false).unwrap();
+    }
+    draft.undo_redo(false).unwrap();
+    let rev = draft.document().revision().to_string();
+    let before = draft.document().inspect();
+    draft.definition_mut()["name"] = json!("Swimming");
+    let pending = draft.definition().clone();
+    let args = |op: &str| json!({"source": source, "expected_revision": rev, "operation": op});
+    let (client, ()) = agent(&mut studio, client, |c| {
+        for op in ["undo", "redo"] {
+            let result = c.call("sprite_import_history", args(op), false);
+            assert_eq!(result["code"], "unapplied_edits", "{result}");
+            assert_eq!(result["path"], source);
+        }
+    });
+    let draft = studio.sprite_drafts.get_mut(&root, source).unwrap();
+    assert_eq!(draft.document().inspect(), before);
+    assert_eq!(draft.definition(), &pending);
+    draft.reload().unwrap();
+    agent(&mut studio, client, |c| {
+        c.call("sprite_import_history", args("redo"), true);
+    });
+}

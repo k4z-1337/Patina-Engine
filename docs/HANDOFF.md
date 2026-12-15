@@ -9726,6 +9726,25 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Lints: fmt; Clippy `-D warnings` on 1.98.1 and 1.100.1 for the workspace, all targets with CI's features; CI's wasm32-unknown-unknown workspace Clippy; `engine_script` all targets on wasip1.
     - README updated: the delayed-signal sentence is now main wording.
 
+290. **Studio: Undo and Redo refuse to erase unapplied material text and sprite import settings, reviewed and merged** (Codex's `codex-draft-history-guards` at `6600c94`, branched from `0e40730`; hub #3172; review in Peter's #3173). Codex's record from the branch:
+    - Studio now refuses Undo and Redo before they can replace unapplied material text, sprite import settings or pending hitboxes. Apply changes before navigating history. Hosted MCP continues to return `unapplied_edits`.
+    - Four Studio regressions reproduced the loss in both directions before the shared draft guards. Native editor, scene, sprite and MCP suites passed (837, including two new attached-agent tests, two ignored). Formatting, strict native Clippy, 64 editor and scene WASI library tests and browser-target library Clippy including sprites passed. The draft APIs are desktop only. The sprite library cannot run on WASI because its render dependency pulls in winit.
+    - My merge review on local main (items 288–289 included):
+      - Scope:
+        - `MaterialDraft::history_at` refuses while the editor's text is edited.
+        - `SpriteDraft::undo_redo`/`undo_redo_at` refuse while settings are unapplied, checked before the document moves.
+        - Studio's Material Editor and sprite author buttons and the MCP `material_undo`/`material_redo` and `sprite_import_history` tools all call these same functions.
+        - No format or dependency change.
+      - It has no code overlap with the animator drafts (item 288). README conflicted only on adjacent paragraphs. I kept the animator line and Codex's sharing paragraph, which my stack had not changed since `0e40730`, without its branch label.
+      - Removing either guard fails its two Studio tests, undo and redo, so the loss reproduces in both directions.
+      - The two attached-MCP tests pass even without the guards, because MCP already refused with `unapplied_edits` at the session level. They prove parity and keep that behaviour, as Codex's "continues to return" says, rather than proving the fix.
+      - Tests:
+        - `engine_scene`, `engine_sprite`, `engine_editor` and `engine_mcp`: 846 passed, 2 ignored, 0 failed.
+        - `engine_editor`/`engine_scene` on wasm32-wasip1: 108 passed.
+        - `engine_sprite` does not build for wasip1 because winit refuses the platform. That limit is pre-existing, as Codex said.
+      - Lints: fmt; Clippy `-D warnings` on 1.98.1 and 1.100.1 for the workspace, all targets with CI's features; CI's wasm32-unknown-unknown workspace Clippy; `engine_editor`/`engine_scene` on wasip1.
+    - README updated: the Undo and Redo sentence is now main wording.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

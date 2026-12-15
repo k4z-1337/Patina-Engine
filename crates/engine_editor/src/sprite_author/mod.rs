@@ -572,6 +572,74 @@ mod tests {
         assert!(panel.selected.is_none());
     }
 
+    fn check_pending_import_history(redo: bool) {
+        use engine_sprite::project::{Hitbox, HitboxScope};
+
+        let project = tempfile::tempdir().unwrap();
+        let ase = project.path().join("hero.aseprite");
+        std::fs::write(&ase, ASE).unwrap();
+        let mut panel = Panel::default();
+        let mut drafts = SpriteDrafts::default();
+        panel
+            .drop_files(&mut drafts, project.path(), &[ase])
+            .unwrap();
+        let (root, source) = panel.selected.unwrap();
+        let draft = drafts.get_mut(&root, &source).unwrap();
+        draft.definition_mut()["padding"] = json!(0);
+        draft.save().unwrap();
+        draft.definition_mut()["padding"] = json!(2);
+        draft.apply(false).unwrap();
+        if redo {
+            draft.undo_redo(false).unwrap();
+        }
+
+        // A hitbox drawn with pending settings belongs to the preview until Apply or Save.
+        let revision = draft.document().revision();
+        let applied = draft.document().definition().unwrap();
+        draft.definition_mut()["padding"] = json!(3);
+        draft
+            .commit_hitbox_edit(Edit::SetHitboxes {
+                scope: HitboxScope::Frame,
+                key: "0".into(),
+                rectangles: Some(vec![Hitbox {
+                    id: 0,
+                    rect: [2, 2, 12, 12],
+                    sensor: true,
+                }]),
+            })
+            .unwrap();
+        let pending = draft.definition().clone();
+        assert_eq!(pending["hitboxes"]["frames"]["0"][0]["sensor"], true);
+        assert!(draft.unapplied());
+        let epochs = (draft.textures_epoch(), draft.playback_epoch());
+        assert!(draft.undo_redo(redo).is_err());
+        assert!(draft.undo_redo_at(revision, redo).is_err());
+        assert_eq!((draft.textures_epoch(), draft.playback_epoch()), epochs);
+        assert_eq!(draft.document().revision(), revision);
+        assert_eq!(draft.document().definition().unwrap(), applied);
+        assert_eq!(draft.definition(), &pending);
+        assert!(draft.unapplied() && draft.unsaved());
+
+        // Save recovers the exact edits, and history works again after they are applied.
+        draft.save().unwrap();
+        let reopened = SpriteDocument::open(&root, &source).unwrap();
+        assert_eq!(reopened.definition().unwrap(), pending);
+        draft.undo_redo(false).unwrap();
+        assert_eq!(draft.definition(), &applied);
+        draft.undo_redo(true).unwrap();
+        assert_eq!(draft.definition(), &pending);
+    }
+
+    #[test]
+    fn pending_import_history_undo_preserves_settings_and_hitboxes() {
+        check_pending_import_history(false);
+    }
+
+    #[test]
+    fn pending_import_history_redo_preserves_settings_and_hitboxes() {
+        check_pending_import_history(true);
+    }
+
     #[test]
     fn dropped_aseprite_reimports_the_actual_export_and_persists_a_clip_binding() {
         let project = tempfile::tempdir().unwrap();

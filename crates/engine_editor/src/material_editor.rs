@@ -313,6 +313,48 @@ mod tests {
     use super::*;
     use engine_scene::drafts::{MaterialDraft, UnsavedDraft};
 
+    fn check_pending_material_history(redo: bool, pending: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("water.wgsl"),
+            include_str!("../../../testdata/materials/water.wgsl"),
+        )
+        .unwrap();
+        let mut draft = MaterialDraft::open(temp.path(), "river.material.json").unwrap();
+        draft.set_text(include_str!("../../../testdata/materials/water.material.json").into());
+        draft.apply(false).unwrap();
+        let applied = draft.text().to_owned();
+        if redo {
+            draft.history(false).unwrap();
+        }
+        let before = draft.document().inspect();
+        let revision = draft.document().revision();
+        draft.set_text(pending.into());
+        draft.history(redo).unwrap_err();
+        assert!(draft.edited());
+        assert_eq!(draft.text(), pending);
+        assert_eq!(draft.document().inspect(), before);
+
+        // Explicitly dropping the text makes the very same history step available again.
+        draft.reset();
+        draft.history(redo).unwrap();
+        assert_eq!(draft.document().revision(), revision + 1);
+        assert_eq!(draft.text(), if redo { &applied } else { POST_TEMPLATE });
+        assert!(!draft.edited());
+        assert!(!temp.path().join("river.material.json").exists());
+    }
+
+    #[test]
+    fn pending_material_history_undo_keeps_valid_unapplied_text() {
+        let water = include_str!("../../../testdata/materials/water.material.json");
+        check_pending_material_history(false, &water.replace("2.0", "3.0"));
+    }
+
+    #[test]
+    fn pending_material_history_redo_keeps_incomplete_text() {
+        check_pending_material_history(true, r#"{"id": "river","#);
+    }
+
     #[test]
     fn an_unsaved_material_blocks_closing_until_the_prompt_saves_it() {
         let temp = tempfile::tempdir().unwrap();
