@@ -9430,6 +9430,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Mutations caught: a fast path that skips the update, and one that skips the live-entity check.
     - Not run: the hosted macOS arm64 profile behind item 246's timeout. README verified unaffected.
 
+266. **Distribution: the SDK carries the starter for its own tests, and the local guide builds every player, reviewed and merged** (Peter, hub #3076; Codex's slice from hub #3073). Codex's `codex-download-linux-smoke` (`7190541`) merged cleanly.
+    - What changed: `copy_sdk` also copies `tools/distribution/templates/` and `tools/distribution/replay/`, which the SDK's script and replay tests load; the local guide builds all three native and web players before packing; bundle verification adds a read-only `scene_export` web plan for the starter (ready, with `behaviors/guide.pscript`); the Quickstart shows exporting Meadowbrook and the same plan over `patina-mcp --batch`, and its guide links are now checked.
+    - My runs: the ten `test_bundle` tests; the Quickstart's batch plan against a copy of the starter with a debug `patina-mcp` (ready, 1 script, 3 tile layers, no warnings). Mutation caught: without the two SDK prefixes, eight subtests fail.
+    - Not run locally: a full release pack and verify of the archive; the hosted Patina download workflow runs it on push. No published release changes.
+    - README updated: the branch label became a main sentence that keeps the published preview separate.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

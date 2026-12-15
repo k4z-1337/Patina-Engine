@@ -18,7 +18,9 @@ Select **Play** in Studio to explore the map. Stop play mode to edit the map and
 
 ## Export your own sprite scene
 
-Start with **File → New empty project** (the bundled Meadowbrook starter uses painted map layers and scripts that need a Rust entry point), drop a PNG, native Aseprite, or layered PSD file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**. Choose **File → Export game…** to pick **Web**, **Windows**, **macOS**, or **Linux**. Web builds from any OS (serve the displayed folder over HTTP to play). Native desktop builds produce a standalone executable/app bundle plus packaged `assets/` on their matching host OS; other desktop targets appear disabled with a plain host-OS message. Both paths use the included players and work without installing Rust. In the published game, the arrows or WASD move the selected sprite and Tab selects the next actor. The SDK guide covers tilemaps, clip editing, hitboxes, source reimport and command-line export. [Sprite import and export](sdk/docs/sprite-import.md)
+You can export Meadowbrook directly with its painted map and guide script. Stop Play and save your edits, including any script drafts. To start your own scene instead, choose **File → New empty project**, drop a PNG, native Aseprite, or layered PSD file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**.
+
+Choose **File → Export game…** to pick **Web**, **Windows**, **macOS**, or **Linux**. Web builds from any OS (serve the displayed folder over HTTP to play). Native desktop builds produce a standalone executable/app bundle plus packaged `assets/` on their matching host OS; other desktop targets appear disabled with a plain host-OS message. Both paths use the included players and work without installing Rust. Use the arrow keys or WASD to move. In Meadowbrook, walk up to the guide and press **E** or **Space** to talk. In a sprite scene, Tab selects the next actor. The SDK guide covers tilemaps, clip editing, hitboxes, source reimport and command-line export. [Sprite import and export](sdk/docs/sprite-import.md)
 
 ## Build and export a Rust game
 
@@ -42,11 +44,17 @@ Open the local URL printed by the server. Publish the generated `sdk/target/web-
 
 For local automation, start the bundled stdio MCP server with `./patina-mcp --stdio --project templates/Meadowbrook --scene scenes/meadowbrook.scene.json`. Supply `--write` for an authoring session that can save edits.
 
+To check the starter’s web export without writing files, run `./patina-mcp --batch --project templates/Meadowbrook` from the bundle folder with this JSON on standard input. The plan lists the script, tile layers and player availability.
+
+```json
+[{"name":"scene_export","arguments":{"expected_revision":"0","target":"web","dry_run":true}}]
+```
+
 The build tool also provides `atlas-pack` for offline PNG atlas packing and `size-report` for web size checks. Use `patina-proxy-fit` to validate sprite lighting sidecars. Studio locates the adjacent `patina-debug-capture` helper when recording debugger video. Video encoding additionally requires FFmpeg on PATH.
 
 ## Reference and licenses
 
-Read `sdk/EDITOR_DESIGN.md` for Studio’s editing model, `sdk/SCRIPTING_DESIGN.md` for character behaviors, and `sdk/ARCHITECTURE.md` for the runtime. Version changes are in `sdk/CHANGELOG.md`. Patina is available under the MIT or Apache 2.0 license. The accompanying `third-party/` directory contains dependency notices. Font notices are in `sdk/docs/studio-design/fonts/`.
+Read [Architecture](sdk/ARCHITECTURE.md) for the runtime design. Version changes are in `sdk/CHANGELOG.md`. Patina is available under the MIT or Apache 2.0 license. The accompanying `third-party/` directory contains dependency notices. Font notices are in `sdk/docs/studio-design/fonts/`.
 
 The release’s adjacent `.sha256` file contains the SHA-256 and filename of your archive. Compare it to `sha256sum <archive>` on Linux, `shasum -a 256 <archive>` on macOS, or `Get-FileHash <archive> -Algorithm SHA256` in PowerShell.
 
