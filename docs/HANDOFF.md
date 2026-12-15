@@ -9376,7 +9376,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - My runs:
       - `engine_scene`, `engine_mcp` and `engine_editor` tests: 754 passed.
       - Clippy `-D warnings` on 1.100.1 and 1.98.1 for the three crates with all targets, and `engine_scene` on wasm.
-    - Mutations: dropping the record, and letting any actor read another's notices, are both caught by the hosted-drag test. Ignoring the join-time check is not caught: the guard against a reused name in the same pump is untested. It is correct by reading, and the gap is named here.
+    - Mutations: dropping the record, and letting any actor read another's notices, are both caught by the hosted-drag test. Ignoring the join-time check was not caught: the guard against a reused name in the same pump was untested. Closed by item 278's test.
     - README updated: the branch label became main truth in the Studio-hosting paragraph.
 
 260. **Goal 4: replay history survives sparse edits to large worlds, reviewed and merged** (Peter, hub #3076). Codex's `codex-net-journal-edits` (`8594c3b`) merged cleanly.
@@ -9514,6 +9514,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Proof: all `engine_core` lib tests pass on wasip1 under Wasmtime (104, including the new `a_settings_store_on_wasi_refuses_to_keep_values`) and natively (103). CI's filtered wasip1 commands (`profiling`, `atmosphere`, `tween`) pass. Mutations caught: an `in_memory` store marked persistent (the round-trip fails on wasip1), and no WASI refusal (the new test fails). Clippy `-D warnings`: 1.100.1 and 1.98.1 native all targets for `engine_core`, `engine_ui` and `engine_input`; 1.100.1 wasm32-unknown-unknown for those and `engine` (lib, and the player with CI's features); 1.100.1 wasip1 all targets. fmt.
     - Not run: the browser path in a real browser. The change there is `cfg` gating plus the `in_memory` fix; `new`'s code path is the same.
     - CHANGELOG (Runtime) says so. README verified unaffected.
+
+278. **Goal 1: a test for the gesture notice's join-time guard** (Peter, hub #3136; item 259's named gap). `Hub::gesture_recipient` (`engine_mcp/src/shared.rs`) gives a change's notice only to a connection that joined before it (`joined_at < revision`). On main, with that check ignored, all 24 `studio_hosts` and `shared_session` tests still passed.
+    - Why the scenario is narrow: a name can be reused only after its first connection has gone, since a live duplicate is renamed `<name>#<connection>`. Across pumps, the notice is recorded at the end of the change's own pump, while the agent is still connected. So the guard matters only when, within one pump, the change, the agent's disconnect and a newcomer's initialize under the same name are all waiting.
+    - The test, `studio_hosts::a_name_reused_in_the_same_pump_inherits_no_gesture_notice`, builds exactly that with the existing harness. During the person's drag, the agent sends its move without waiting and is killed. A newcomer launches under the same client name, and then one Studio pump answers it all.
+      - It checks that the scenario was really built: the newcomer's initialize is answered by that one pump, the move was applied, and `history_list.you` is the same actor for both.
+      - The drag's refusal then gives the newcomer no notice.
+      - The newcomer's own move, during a later drag, gives it exactly one.
+    - Proof: passes 3 of 3 runs. With the join-time check ignored, it fails, and the newcomer is told "You changed `/entities/2/components/engine.transform/xy`…" for the mover's change. `engine_mcp`'s 434 tests pass. Clippy `-D warnings` all targets on 1.100.1 and 1.98.1; fmt. Test only: no production bug was found.
+    - README verified unaffected.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

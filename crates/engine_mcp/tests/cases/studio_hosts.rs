@@ -1048,6 +1048,90 @@ fn an_agents_move_during_the_persons_drag_stops_the_drag_there() {
     assert_ne!(xy(&studio, 2), dragged);
 }
 
+/// A name reused within one pump inherits no notice. During the person's drag, the agent moves
+/// Rowan and disconnects, and a newcomer connects under the agent's name, all before Studio
+/// pumps; one pump then answers it all. The drag's refusal notifies nobody: the mover is gone,
+/// and the newcomer joined after the change. The newcomer's own move, during a later drag,
+/// brings it exactly one notice.
+#[test]
+fn a_name_reused_in_the_same_pump_inherits_no_gesture_notice() {
+    let (_p, sessions, root, mut studio, mover) = studio_sharing_meadowbrook();
+    let rowan = engine_scene::SceneEntityId(2);
+    let notices =
+        |c: &mut Client| c.call("session_info", json!({}), true)["gesture_notices"].clone();
+    let drag = studio.start_gesture();
+    studio
+        .move_entity_to(rowan, glam::Vec2::new(96.0, 96.0), Some(drag))
+        .unwrap();
+    let (mut mover, (expected, actor)) = agent(&mut studio, mover, |c| {
+        let you = c.call("history_list", json!({}), true)["you"].clone();
+        (revision(c), you)
+    });
+
+    // Nothing is pumped until all of it waits: the move, the mover's disconnect, and the
+    // newcomer's connection and initialize under the same name.
+    mover.send(
+        &json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+        "name": "transaction_apply", "arguments": {"expected_revision": expected,
+            "label": "Move", "dry_run": false, "edits": [{"op": "component.set",
+            "entity": "2", "component": "engine.transform", "field": "xy",
+            "value": [480.0, 480.0]}]}}}),
+    );
+    thread::sleep(Duration::from_millis(300));
+    drop(mover);
+    let mut command = command(&root, MAIN, true);
+    command.env(SESSION_DIR_ENV, sessions.path().join("s"));
+    let joining = thread::spawn(move || Client::launch(command));
+    thread::sleep(Duration::from_millis(1500));
+    studio.pump_shared_session();
+    // The newcomer's initialize was answered by that one pump, or the scenario was not built.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !joining.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the newcomer's initialize was not in the mover's pump"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let newcomer = joining.join().unwrap();
+    assert_eq!(
+        xy(&studio, 2),
+        json!([480.0, 480.0]),
+        "the move was answered"
+    );
+    let (newcomer, you) = agent(&mut studio, newcomer, |c| {
+        c.call("history_list", json!({}), true)["you"].clone()
+    });
+    assert_eq!(you, actor, "the newcomer took the mover's name");
+
+    assert!(
+        studio
+            .move_entity_to(rowan, glam::Vec2::new(128.0, 96.0), Some(drag))
+            .is_err()
+    );
+    assert!(studio.undo.take_gesture_refusal().is_some());
+    studio.undo.end_gesture(drag);
+    let (newcomer, seen) = agent(&mut studio, newcomer, notices);
+    assert_eq!(seen, json!([]), "nothing inherited from the mover's change");
+
+    // The newcomer's own move, during a new drag: exactly its one notice.
+    let again = studio.start_gesture();
+    studio
+        .move_entity_to(rowan, glam::Vec2::new(192.0, 96.0), Some(again))
+        .unwrap();
+    let (newcomer, _) = agent(&mut studio, newcomer, |c| set_xy(c, 2, [320.0, 320.0]));
+    assert!(
+        studio
+            .move_entity_to(rowan, glam::Vec2::new(224.0, 96.0), Some(again))
+            .is_err()
+    );
+    studio.undo.end_gesture(again);
+    let seen = agent(&mut studio, newcomer, notices).1;
+    let all = seen.as_array().unwrap();
+    assert_eq!(all.len(), 1, "{seen}");
+    assert_eq!(all[0]["path"], "/entities/2/components/engine.transform/xy");
+}
+
 /// What an agent changes elsewhere does not stop the person's drag, however long: 600 frames,
 /// with the agent moving another entity and painting meanwhile. The agent's entries split the
 /// drag, and Ctrl+Z takes back only the person's part, leaving the agent's changes.
