@@ -237,7 +237,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "project_file_edit",
-        "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Supports dry_run.",
+        "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores unsaved prefab edits with the file during this session. Supports dry_run.",
     ),
     (
         "project_upgrade",

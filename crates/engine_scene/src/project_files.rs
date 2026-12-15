@@ -263,6 +263,8 @@ pub enum FileUndoRecord {
         entry: ProjectFileEntry,
         /// Optional in-memory `.pscript` source before trashing.
         script_source: Option<String>,
+        /// Unsaved prefab edits, their undo history, disk baseline and recovery ownership.
+        prefab: Option<Box<crate::drafts::PrefabDraft>>,
         /// Where each trashed file now lives: `(project-relative path, path in the project's
         /// `.patina-trash` folder)`, the file first, then its companions. Empty when nothing was
         /// on disk.

@@ -9409,3 +9409,13 @@ and a second selection of 29 script and shared-session tests. Workspace
 fmt and strict all-target Clippy on all three crates passed. No hosted
 CI or merge. Reconcile this section and the README branch label when
 integrating. Item 244's Trash/Undo and duplicate-ID opening issues remain.
+
+Item 244 follow-up. At c699a85 Undo File Action returned the on-disk
+category and lost the newer unsaved one. The Trash record now holds the
+dirty draft until a successful restore, including its own history, byte
+baseline and recovery ownership. This works within the same session.
+Standalone MCP and shared Studio tested both directions of undo, newer
+edits than autosave, retry after a refused restore, the open-tab
+refusal and a formatting conflict after restoration. Local checks passed
+44 stdio, seven editor and 19 scene tests plus fmt and strict Clippy.
+The remaining prefab issue is duplicate IDs.

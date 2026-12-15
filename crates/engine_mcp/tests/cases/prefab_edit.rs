@@ -518,3 +518,51 @@ fn formatting_only_conflict_requires_reload_then_undo_can_restore_edits() {
         1
     );
 }
+
+#[test]
+fn undo_trash_restores_the_unsaved_prefab_and_its_own_history() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let file = root.join(CRATE);
+    let original = write_crate(root);
+    let bytes = std::fs::read(&file).unwrap();
+    let mut c = open(root, true);
+    let before = read(&mut c, CRATE);
+    let mine = edit(
+        &mut c,
+        &rev(&before),
+        "category",
+        json!({"text":"Not on disk"}),
+        true,
+    );
+    let action = |c: &mut Client, op: &str, dry: bool, ok: bool| {
+        let revision = c.call("session_info", json!({}), true)["revision"].clone();
+        let mut args = json!({"op":op, "expected_revision":revision, "dry_run":dry});
+        if op == "trash" {
+            args["path"] = json!(CRATE);
+        }
+        c.call("project_file_edit", args, ok)
+    };
+    action(&mut c, "trash", true, true);
+    assert_eq!(rev(&read(&mut c, CRATE)), rev(&mine));
+    action(&mut c, "trash", false, true);
+    assert!(!file.exists());
+    assert_eq!(
+        c.call("unsaved_drafts", json!({}), true)["drafts"],
+        json!([])
+    );
+    action(&mut c, "undo", true, true);
+    assert!(!file.exists());
+    action(&mut c, "undo", false, true);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let restored = read(&mut c, CRATE);
+    assert_eq!(restored["definition"], mine["definition"]);
+    assert_eq!(restored["saved"], false);
+    assert_eq!(restored["undo"], mine["undo"]);
+    let back = edit(&mut c, &rev(&restored), "undo", json!({}), true);
+    assert_eq!(back["definition"], original);
+    assert_eq!(back["saved"], true);
+    action(&mut c, "trash", false, true);
+    action(&mut c, "undo", false, true);
+    assert_eq!(read(&mut c, CRATE)["saved"], true);
+}

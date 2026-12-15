@@ -631,6 +631,25 @@ impl PrefabDrafts {
         }
     }
 
+    /// Move a dirty draft into the file action after Trash succeeds. A clean
+    /// draft closes normally, including cleanup of its own stale recovery.
+    pub(crate) fn take_for_trash(&mut self, rel: &str) -> Option<Box<PrefabDraft>> {
+        if self.get(rel).is_some_and(PrefabDraft::dirty) {
+            self.drafts.remove(rel).map(Box::new)
+        } else {
+            self.close(rel);
+            None
+        }
+    }
+
+    /// Undo restores the exact draft, including edits newer than its recovery
+    /// copy. Start a new gesture and reject revisions from before the close.
+    pub(crate) fn restore_trashed(&mut self, rel: &str, mut draft: PrefabDraft) {
+        draft.last_group = None;
+        draft.revision = next_revision();
+        self.drafts.insert(rel.to_owned(), draft);
+    }
+
     /// Stops holding every prefab (another project opened).
     pub fn clear(&mut self) {
         self.drafts.clear();

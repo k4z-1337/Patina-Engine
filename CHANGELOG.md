@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Editor and MCP
 
+- Undo File Action now restores a trashed prefab's unsaved edits and draft history in Studio and MCP. Hosts with prefab drafts expose them through `ProjectFileHost::prefab_drafts`. Rust matches on `FileUndoRecord::Trashed` can use `..` to ignore its new `prefab` field.
+
 - Prefab saves now detect formatting-only changes on disk. Use **Reload** or MCP `prefab_edit` with `op: "reload"` to adopt the file. Undo restores earlier edits. Native Rust hosts holding a parsed prefab with `hold(..., true)` need to call `reload` or use `open` to establish a byte baseline before overwriting a file.
 
 - Added **Unset** to the prefab tab and `unset_field` to MCP `prefab_edit`. Both use `PrefabOp::UnsetField`. Exhaustive Rust matches on `PrefabOp` should handle this new variant. Unavailable plugin components remain read-only.

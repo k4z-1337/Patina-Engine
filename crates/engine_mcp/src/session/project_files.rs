@@ -208,6 +208,10 @@ impl ProjectFileHost for Session {
         }]
     }
 
+    fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
+        Some(&mut self.prefab_drafts)
+    }
+
     // The prefabs `prefab_read` opened; every other prefab is on disk.
     fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
         self.prefab_drafts.uses_script(script)
@@ -739,6 +743,9 @@ impl ProjectFileHost for AgentFiles<'_> {
     }
     fn held_maps(&self, script: &str) -> Vec<MapReferences> {
         self.inner.held_maps(script)
+    }
+    fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
+        self.inner.prefab_drafts()
     }
     fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
         self.inner.held_prefabs(script)
