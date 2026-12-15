@@ -9449,3 +9449,24 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+### Codex branch: stopped gesture notices (codex-gesture-notice)
+
+Goal 1, items 227 and 228 from c40d16e. The real hosted drag test first
+found no gesture_notices field. The first refusal now notifies the
+connections behind the banner's actor label. A cascade keeps individual
+recipients without splitting a client name. Each connection owns 16 recent
+notices in memory. A read of session_info returns only that caller's
+notices in order, each with a decimal ID, path, what changed and a message.
+There are no draft values or activity reports. Standalone sessions return
+an empty array. OUTPUT_DOCS describes this without growing tools/list.
+
+The two-agent test checks before, after, repeated frames, repeated reads
+and the other agent. Store tests cover the limit and a label that could
+name one or several agents. Local passes include 33 selected stdio tests,
+seven MCP library and registered-component tests, four scene and two
+editor gesture tests, workspace fmt and strict Clippy for scene and MCP
+all targets plus the editor library and binaries. The broader editor test
+Clippy gate hits an existing needless_range_loop in viewport_gpu.rs at
+line 3782 on Rust 1.98.1. That file is unchanged on this branch. No hosted
+CI or merge. Reconcile the README branch label on integration.

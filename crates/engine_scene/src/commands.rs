@@ -1080,6 +1080,45 @@ pub struct UndoStack<D = SceneDocument> {
 /// against a gesture left open (a field kept focused) while agents paint for hours.
 pub const MAX_GESTURE_PATHS: u32 = 65_536;
 
+/// Recent gesture stops for one connection. The host owns this queue and
+/// gesture guards hold only weak references. A later connection reusing a
+/// display name cannot receive the previous connection's notices.
+#[derive(Default)]
+pub struct GestureNotices {
+    stops: std::sync::Mutex<std::collections::VecDeque<(u64, String)>>,
+}
+
+impl GestureNotices {
+    const LIMIT: usize = 16;
+
+    fn record(&self, path: &str) {
+        let mut stops = self.stops.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(id) = stops.back().map_or(0, |(id, _)| *id).checked_add(1) else {
+            return;
+        };
+        if stops.len() == Self::LIMIT {
+            stops.pop_front();
+        }
+        stops.push_back((id, path.to_owned()));
+    }
+
+    /// Notice IDs and history paths in arrival order. Reads never acknowledge a notice.
+    pub fn recent(&self) -> Vec<(u64, String)> {
+        self.stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+struct ForeignPaths {
+    actor: String,
+    paths: PathSet,
+    notify: Vec<std::sync::Weak<GestureNotices>>,
+}
+
 /// The base check on a person's gesture in Studio (ADR-0014 (d)): what other actors changed
 /// since the gesture began. The gesture's edit that touches any of it is undone at once and
 /// refused, and so is the rest of that gesture; edits elsewhere carry on. Only gestures Studio
@@ -1088,7 +1127,7 @@ pub const MAX_GESTURE_PATHS: u32 = 65_536;
 #[derive(Default)]
 struct GestureGuard {
     /// What each other actor changed since the gesture began, in the order first seen.
-    foreign: Vec<(String, PathSet)>,
+    foreign: Vec<ForeignPaths>,
     /// Paths noted, against [`MAX_GESTURE_PATHS`].
     noted: u32,
     /// Why the gesture was refused, once it was; and whether that was taken to be shown.
@@ -1182,22 +1221,43 @@ impl<D> UndoStack<D> {
     /// Notes that `actor` changed `touched` (paths in [`crate::history_path`]'s spelling): each
     /// watched gesture refuses any further edit that touches them.
     pub fn note_foreign(&mut self, actor: &str, touched: &[String]) {
-        if touched.is_empty() {
+        self.note_foreign_for(actor, touched, &[]);
+    }
+
+    /// As `note_foreign`, with the individual connections behind the banner's
+    /// actor label. A cascade can name several. Never parse a display name.
+    pub fn note_foreign_for(
+        &mut self,
+        actor: &str,
+        touched: &[String],
+        recipients: &[Arc<GestureNotices>],
+    ) {
+        if touched.is_empty() || self.gestures.is_empty() {
             return;
         }
+        let notify: Vec<_> = recipients.iter().map(Arc::downgrade).collect();
         for guard in self.gestures.values_mut() {
             if guard.refused.is_some() {
                 continue;
             }
-            let at = match guard.foreign.iter().position(|(a, _)| a == actor) {
-                Some(at) => at,
-                None => {
-                    guard.foreign.push((actor.to_owned(), PathSet::default()));
-                    guard.foreign.len() - 1
-                }
-            };
-            let Some((_, paths)) = guard.foreign.get_mut(at) else {
-                continue;
+            // Compare only connection handle identity. Names can be reused after disconnect.
+            let at = guard.foreign.iter().position(|f| {
+                f.actor == actor
+                    && f.notify.len() == notify.len()
+                    && f.notify.iter().zip(&notify).all(|(a, b)| a.ptr_eq(b))
+            });
+            let paths = if let Some(at) = at {
+                &mut guard.foreign[at].paths
+            } else {
+                guard.foreign.push(ForeignPaths {
+                    actor: actor.to_owned(),
+                    paths: PathSet::default(),
+                    notify: notify.clone(),
+                });
+                let Some(last) = guard.foreign.last_mut() else {
+                    continue;
+                };
+                &mut last.paths
             };
             let count = u32::try_from(touched.len()).unwrap_or(u32::MAX);
             match guard.noted.checked_add(count) {
@@ -1252,15 +1312,27 @@ impl<D> UndoStack<D> {
             return Ok(());
         };
         // Named as the other actor changed it: the whole map, when that is what changed.
-        let found = guard.foreign.iter().find_map(|(actor, paths)| {
-            let reached = touched.iter().find(|p| paths.overlaps(p))?;
-            let path = if paths.contains("") { "" } else { reached };
-            Some((actor.clone(), path.to_owned()))
+        let found = guard.foreign.iter().find_map(|change| {
+            let reached = touched.iter().find(|p| change.paths.overlaps(p))?;
+            let path = if change.paths.contains("") {
+                ""
+            } else {
+                reached
+            };
+            Some((change, path))
         });
-        let Some((by, path)) = found else {
+        let Some((change, path)) = found else {
             return Ok(());
         };
-        let refusal = Refusal { path, by };
+        // Only the first refusal comes here. Later frames return the stored
+        // refusal in begin_gesture, independently of when the banner is read.
+        for recipient in change.notify.iter().filter_map(std::sync::Weak::upgrade) {
+            recipient.record(path);
+        }
+        let refusal = Refusal {
+            path: path.to_owned(),
+            by: change.actor.clone(),
+        };
         let err = refusal.error();
         guard.refused = Some((refusal, false));
         Err(err)
@@ -2241,5 +2313,41 @@ mod tests {
         history.undo(&mut doc, &registry, &prefabs).unwrap();
         history.redo(&mut doc, &registry, &prefabs).unwrap();
         assert!(history.is_dirty());
+    }
+}
+
+#[cfg(test)]
+mod gesture_notice_tests {
+    use super::*;
+
+    #[test]
+    fn only_named_connections_see_one_notice_per_stop_and_history_is_bounded() {
+        let mut stack = UndoStack::<SceneDocument>::new();
+        let a = Arc::new(GestureNotices::default());
+        let b = Arc::new(GestureNotices::default());
+        let other = Arc::new(GestureNotices::default());
+        let limit = u64::try_from(GestureNotices::LIMIT).unwrap();
+        for id in 1..=limit + 2 {
+            stack.watch_gesture(id);
+            let touched = [format!("/entities/{id}")];
+            // Identical banner text, different recipients.
+            stack.note_foreign_for(
+                "stdio:a and stdio:b",
+                &["/unrelated".into()],
+                std::slice::from_ref(&other),
+            );
+            stack.note_foreign_for("stdio:a and stdio:b", &touched, &[a.clone(), b.clone()]);
+            assert!(stack.check_gesture(Some(id), &touched).is_err());
+            assert!(stack.begin_gesture(Some(id)).is_err());
+            assert!(stack.take_gesture_refusal().is_some());
+            assert!(stack.take_gesture_refusal().is_none());
+            stack.end_gesture(id);
+        }
+        let seen = a.recent();
+        assert_eq!(seen.len(), GestureNotices::LIMIT);
+        assert_eq!(seen[0], (3, "/entities/3".into()));
+        assert_eq!(seen.last().unwrap().0, limit + 2);
+        assert_eq!(seen, b.recent());
+        assert!(other.recent().is_empty());
     }
 }

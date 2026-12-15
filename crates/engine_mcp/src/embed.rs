@@ -133,6 +133,26 @@ pub struct EmbeddedHost {
 }
 
 impl EmbeddedHost {
+    /// Watch changes under the same actor labels Studio shows. A cascade's
+    /// additional paths are attributed to all actors of this pump. Keep the
+    /// individual connections separate from the combined display label.
+    pub fn note_gesture_changes(&self, history: &mut UndoStack, report: &PumpReport) {
+        let mut actors = Vec::new();
+        let mut recipients = Vec::new();
+        for change in &report.foreign {
+            let actor = change.actor.as_deref().unwrap_or("An agent");
+            let recipient = self.hub.gesture_recipient(actor, change.revision);
+            history.note_foreign_for(actor, &change.touched, recipient.as_slice());
+            if !actors.contains(&actor) {
+                actors.push(actor);
+                recipients.extend(recipient);
+            }
+        }
+        if !actors.is_empty() {
+            history.note_foreign_for(&actors.join(" and "), &report.touched, &recipients);
+        }
+    }
+
     /// Starts hosting map `scene` (project-relative, as `--scene` names it) of project `root`,
     /// which the program holds and will lend. `writer` is the project's writer lock, which the
     /// program took; [`Self::stop`] hands it back. The endpoint is published in `session_dir`

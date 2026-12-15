@@ -271,21 +271,7 @@ impl StudioState {
             return Some(report);
         }
         if active {
-            // A gesture of the person's in progress refuses to go on over what agents changed:
-            // each change under its actor, then what an undo or redo moved beyond its own entry
-            // (a cascade) under every actor of the pump.
-            let mut actors: Vec<&str> = Vec::new();
-            for change in &report.foreign {
-                let actor = change.actor.as_deref().unwrap_or("An agent");
-                self.undo.note_foreign(actor, &change.touched);
-                if !actors.contains(&actor) {
-                    actors.push(actor);
-                }
-            }
-            if !actors.is_empty() {
-                self.undo
-                    .note_foreign(&actors.join(" and "), &report.touched);
-            }
+            sharing.host.note_gesture_changes(&mut self.undo, &report);
         }
         self.after_foreign_change(&report, active);
         self.after_foreign_scripts(&scripts);

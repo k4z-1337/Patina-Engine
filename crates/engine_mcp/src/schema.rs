@@ -120,6 +120,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "session_info",
+        "gesture_notices",
+        "The latest 16 times your change stopped the person's gesture in Studio, oldest first. Your change was kept. Each notice gives id (increasing decimal string for this connection), path (empty for the whole map), what changed and message. Reading keeps them. Only named agents see them and they disappear on disconnect. An empty array means none, including in a standalone session.",
+    ),
+    (
+        "session_info",
         "session",
         "Who shares the map now: host (\"studio\" or \"patina-mcp\") and actors, each with actor, kind (\"person\" or \"agent\"), write and execute. When Studio hosts, the person (\"studio\") comes first; patina-mcp itself is never listed. Then each connected agent, in the order it connected. Null outside a shared session. Presence only: no leases, selection or activity.",
     ),
