@@ -529,6 +529,8 @@ mod unreadable_files;
 mod validate_apply;
 #[path = "cases/viewport_material.rs"]
 mod viewport_material;
+#[path = "cases/viewport_tile_filter.rs"]
+mod viewport_tile_filter;
 
 #[path = "cases/behavior_attach.rs"]
 mod behavior_attach;

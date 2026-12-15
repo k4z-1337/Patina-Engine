@@ -41,7 +41,7 @@ fn sign_texels() -> Vec<[u8; 4]> {
 }
 
 /// Studio's game frame of the open scene, or `None` without a GPU adapter.
-fn studio_frame(
+pub(super) fn studio_frame(
     studio: &engine_editor::StudioState,
     renderer: &mut Option<(
         engine_render::GpuContext,

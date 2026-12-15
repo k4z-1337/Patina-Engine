@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -52,6 +53,9 @@ pub(super) struct Piece {
     pub offset: Vec2,
     pub density_scale: f32,
     pub alpha: f32,
+    /// A tilemap tile's layer identifier and tile ID, as the game's tile surface filter
+    /// matches them; `None` for a sprite frame.
+    pub tile: Option<(Arc<str>, i32)>,
 }
 struct Sheet {
     pieces: Vec<Piece>,
@@ -205,6 +209,7 @@ fn prepare(
                     offset: (vector("trim_offset") - vector("pivot")) * density_scale,
                     density_scale,
                     alpha: 1.,
+                    tile: None,
                 });
             }
             pages.extend(
@@ -223,6 +228,7 @@ fn prepare(
                 let uid = l.tileset_uid.ok_or("missing tile layer tileset")?;
                 let image = map.images.get(&uid).ok_or("missing tile layer atlas")?;
                 let size = checked_page(image)?;
+                let layer: Arc<str> = l.identifier.as_str().into();
                 for tile in &l.tiles {
                     sheet.pieces.push(Piece {
                         texture: texture(&uid),
@@ -234,6 +240,7 @@ fn prepare(
                         offset: (l.px_total_offset + tile.px).as_vec2(),
                         density_scale: 1.,
                         alpha: l.opacity * tile.alpha,
+                        tile: Some((Arc::clone(&layer), tile.tile_id)),
                     });
                 }
             }

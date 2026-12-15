@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{fs, path::Path};
 
 /// testdata's ink surface material and Aseprite tilemap, in the project at `root`.
-fn write_assets(root: &Path) {
+pub(super) fn write_assets(root: &Path) {
     let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
     fs::create_dir_all(root.join("materials")).unwrap();
     fs::create_dir_all(root.join("art")).unwrap();

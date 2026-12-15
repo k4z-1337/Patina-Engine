@@ -9461,6 +9461,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - My runs: 767 tests across `engine_scene`, `engine_mcp` and `engine_editor`; Clippy `-D warnings` all targets on 1.100.1 and 1.98.1 and the wasm32 libraries; fmt. Mutations caught: first file wins, drafts always register, no rescan after file actions, a held draft deciding before the scan.
     - README updated: two files sharing a prefab ID use the last in path order, with both paths named and the other refused until renamed. `prefab_read`'s tool doc and the CHANGELOG say the same.
 
+271. **Goal 3: Studio's viewport shades the tiles a tile surface filter selects** (Peter, hub #3113; item 257's remain). Before this, an Aseprite tilemap with `engine.tile_surface_filter` beside its surface material was drawn unshaded in Studio, while the exported game shaded the selected tiles.
+    - Reproduced first: the new test below failed on main's Studio code with tile 3 dyed in no pixels.
+    - The fix: Studio's tile pieces (`viewport_gpu/imported.rs`) now carry each tile's layer identifier and tile ID from the same cooked map the game builds its `Tilemap` from. The viewport resolves the entity's filter (every tile without one, as the game defaults it) and leaves unshaded only the tile quads that `TileSurfaceFilter::matches` refuses, the game's own test. Selected tiles go through the shared `SurfaceShader` path of item 257. Sprite art is shaded whether or not a filter is present, as in the game. A filter that does not parse shades nothing.
+    - Proof: `viewport_tile_filter` (MCP stdio tests) places testdata's 2 x 2 tilemap over MCP where `build_scenes.py tilefilter` does. It compares Studio's game frames in edit and in Play: with ink dyed teal and a filter on tile 3, only the bottom-left tile changes, every pixel by exactly the dye (within two levels); without a filter all four tiles do; a filter for another layer changes nothing. That is the check `tilefilter.mjs` makes of the exported game in a browser.
+    - Mutations caught: the filter ignored, the layer ignored, and a tile's index used in place of its tile ID.
+    - My runs: 657 tests across `engine_editor` and `engine_mcp`; Clippy `-D warnings` all targets on 1.100.1 and 1.98.1 and the `engine_editor` wasm32 library; fmt.
+    - Not changed: the painted-map filter binding (needs a tile-numbering decision) and post-stage materials, which stay out of the viewport by ruling. Indexed art is still shaded from the colours Studio draws. MCP has no GPU screenshot tool, so agents see this through export checks and the shared code path, as before.
+    - Docs: `material-authoring.md` no longer says the viewport draws a tile selection unshaded. README verified unaffected: it makes no claim about the viewport's material limits.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9503,7 +9512,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Studio's viewport draws the point- and spot-light glow the game draws, in edit and in Play, from one glow shader and the shared light constructors (item 252; Peter's decision 2a, hub #3046).
    - An authored tile surface filter that binds nothing is refused in export and validation; one on its own Aseprite tilemap exports and draws (item 254; Peter, #3065).
    - Studio's viewport draws sprite surface materials as the game does, in edit and in Play, through one shared surface shader (item 257).
-   - Remains: a tile surface filter on its own Aseprite tilemap is drawn unshaded in the viewport, because Studio's tile pieces carry no tile IDs. Post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
+   - Studio's viewport shades a tile surface filter's tiles on its own Aseprite tilemap as the game does (item 271).
+   - Remains: post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
    - The resume bug is fixed on main (item 258): the window starts at disconnect, proven by unit tests and Codex's loopback soak. A netem rerun is not done.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.

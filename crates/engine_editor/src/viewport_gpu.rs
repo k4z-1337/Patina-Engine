@@ -10,7 +10,7 @@
 
 mod imported;
 mod surfaces;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -2097,11 +2097,17 @@ impl WgpuViewportRenderer {
             .as_ref()
             .map(|p| (p.elapsed_secs.max(0.0) * 1000.0) as u64);
         let mut drawables: Vec<DrawableEntity> = Vec::new();
-        // Entities with an authored 2D material, shaded below where it is a surface material.
+        // Entities with an authored 2D material, shaded below where it is a surface material,
+        // with the tile surface filter that narrows which of their tilemap tiles it shades.
         let mut surface_materials: HashMap<
             engine_scene::SceneEntityId,
-            engine_render::material::MaterialInstance2d,
+            (
+                engine_render::material::MaterialInstance2d,
+                engine_render::material::TileSurfaceFilter,
+            ),
         > = HashMap::new();
+        // Indices in `drawables` of tilemap tiles that their entity's filter leaves unshaded.
+        let mut unfiltered_tiles: HashSet<usize> = HashSet::new();
 
         // Unified entity collector so Studio Edit and Studio Play (`PreviewSession`) resolve IDENTICAL sprites/props!
         let mut live_positions: HashMap<engine_scene::SceneEntityId, Vec2> = HashMap::new();
@@ -2272,15 +2278,22 @@ impl WgpuViewportRenderer {
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| extract_xy(&resolved));
-            // A tile surface filter's tiles are not drawn shaded here (see `surfaces`).
+            // As in the game, a tile surface filter selects which tiles of the entity's own
+            // tilemap are shaded (all of them without one); other art is shaded either way. A
+            // filter that does not parse shades nothing.
+            let filter = resolved
+                .get(engine_scene::material::TILE_FILTER)
+                .map_or(Some(Default::default()), |raw| {
+                    serde_json::from_value(raw.clone()).ok()
+                });
             if let Some(raw) = resolved.get(engine_scene::material::COMPONENT)
-                && !resolved.contains_key(engine_scene::material::TILE_FILTER)
                 && let Ok(instance) = serde_json::from_value::<
                     engine_render::material::MaterialInstance2d,
                 >(raw.clone())
                 && !instance.material.is_empty()
+                && let Some(filter) = filter
             {
-                surface_materials.insert(id, instance);
+                surface_materials.insert(id, (instance, filter));
             }
             if let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
                 && let Ok(cfg) = serde_json::from_value::<engine_core::ParticleEmitterConfig2d>(
@@ -2366,6 +2379,12 @@ impl WgpuViewportRenderer {
                                 && !is_iso
                             {
                                 continue;
+                            }
+                            if let (Some((layer, tile)), Some((_, filter))) =
+                                (&draw.tile, surface_materials.get(&id))
+                                && !filter.matches(layer, *tile)
+                            {
+                                unfiltered_tiles.insert(drawables.len());
                             }
                             drawables.push(DrawableEntity {
                                 scene_id: Some(id),
@@ -2825,10 +2844,11 @@ impl WgpuViewportRenderer {
             && let Some(root) = Self::infer_project_root(studio)
         {
             let mut shading = self.begin_surfaces();
-            for d in &mut drawables {
+            for (i, d) in drawables.iter_mut().enumerate() {
                 if let (Some(id), EntityVisual::Quad { atlas_key, uv, .. }) =
                     (d.scene_id, &mut d.visual)
-                    && let Some(instance) = surface_materials.get(&id)
+                    && let Some((instance, _)) = surface_materials.get(&id)
+                    && !unfiltered_tiles.contains(&i)
                     && let Some(shaded) = self.shade_quad(
                         device,
                         queue,
