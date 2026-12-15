@@ -85,6 +85,14 @@ pub enum SceneEdit {
         entities: Vec<SceneEntityId>,
         delta: [f32; 2],
     },
+    /// Deletes each listed entity, as Studio's Delete of a multi-selection: one edit and one
+    /// undo entry, all or nothing ([`crate::group::DeleteEntitiesCommand`]). Destructive, as
+    /// `entity.delete` is.
+    #[serde(rename = "entities.delete")]
+    DeleteEntities {
+        #[serde(with = "entity_strings")]
+        entities: Vec<SceneEntityId>,
+    },
     #[serde(rename = "entity.delete")]
     DeleteEntity {
         #[serde(with = "entity_string")]
@@ -117,7 +125,10 @@ impl SceneEdit {
     #[must_use]
     pub fn tier(&self) -> crate::tier::Tier {
         match self {
-            Self::DeleteEntity { .. } => crate::tier::of_change("entity.delete"),
+            // Deleting a list is the same operation over several entities (hub #3006).
+            Self::DeleteEntity { .. } | Self::DeleteEntities { .. } => {
+                crate::tier::of_change("entity.delete")
+            }
             _ => crate::tier::Tier::Write,
         }
     }
@@ -281,6 +292,9 @@ impl SceneEdit {
                 *tile,
                 gesture,
             )),
+            Self::DeleteEntities { entities } => {
+                Box::new(crate::group::DeleteEntitiesCommand::new(entities.clone()))
+            }
             Self::MoveEntities { entities, delta } => Box::new(
                 crate::group::MoveEntitiesCommand::new(entities.clone(), *delta, gesture),
             ),
@@ -374,6 +388,13 @@ impl SceneEdit {
             )),
             Self::SetTileset { layer, .. } => doc.layer(layer).map(|l| json!(l.tileset_rel_path)),
             Self::DeleteEntity { entity } => doc.entity(*entity).map(|e| json!(e)),
+            // The records it deletes, in the order listed.
+            Self::DeleteEntities { entities } => Some(json!(
+                entities
+                    .iter()
+                    .filter_map(|id| doc.entity(*id))
+                    .collect::<Vec<_>>()
+            )),
             Self::RemoveComponent { entity, component } => doc
                 .entity(*entity)
                 .and_then(|e| e.components.get(component))

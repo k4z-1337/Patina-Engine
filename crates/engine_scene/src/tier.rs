@@ -48,7 +48,7 @@ pub struct DestructiveCommand {
 pub const DESTRUCTIVE_COMMANDS: &[DestructiveCommand] = &[
     DestructiveCommand {
         id: "entity.delete",
-        description: "Deletes an entity from the open map (a scene edit; Studio's Delete).",
+        description: "Deletes an entity from the open map (a scene edit; Studio's Delete). entities.delete, which deletes a list at once, carries this tier.",
     },
     DestructiveCommand {
         id: "file.trash",

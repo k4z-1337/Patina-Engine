@@ -189,6 +189,10 @@ pub fn tools() -> Vec<Tool> {
         json!({"op":{"const":"entities.move"},"entities":{"type":"array","minItems":1,"uniqueItems":true,"items":decimal()},"delta":position}),
         &["op", "entities", "delta"],
     );
+    let group_delete = object(
+        json!({"op":{"const":"entities.delete"},"entities":{"type":"array","minItems":1,"uniqueItems":true,"items":decimal()}}),
+        &["op", "entities"],
+    );
     let fill = object(
         json!({"op":{"const":"tile.fill"},"layer":string(),"cell":pair(),"tile":integer()}),
         &["op", "layer", "cell", "tile"],
@@ -197,7 +201,7 @@ pub fn tools() -> Vec<Tool> {
         json!({"op":{"const":"layer.tileset.set"},"layer":string(),"path":{"type":["string","null"]}}),
         &["op", "layer", "path"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,fill,group_move]}});
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,fill,group_move,group_delete]}});
     let mut tools = vec![
         Tool {
             name: "crash_inspect",

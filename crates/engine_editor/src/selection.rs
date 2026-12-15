@@ -1,54 +1,10 @@
 //! Multi-entity move/delete and rectangular tile stamps, all routed through the map's undo stack.
-use std::any::Any;
 use std::collections::BTreeSet;
 
 use crate::state::StudioState;
 use engine_scene::command_bus::SceneEdit;
-use engine_scene::{
-    ComponentRegistry, EditorCommand, EntityRecord, PaintTileCommand, PrefabRegistry,
-    SceneDocument, SceneEntityId, SceneLayerKind, SceneSdkError,
-};
+use engine_scene::{PaintTileCommand, SceneEntityId, SceneLayerKind, SceneSdkError};
 use glam::{IVec2, Vec2};
-
-/// Deletes a multi-selection as one undo entry. (Its move is the shared `entities.move` edit.)
-struct GroupDelete {
-    before: Vec<EntityRecord>,
-}
-impl EditorCommand for GroupDelete {
-    fn label(&self) -> &str {
-        "Delete selection"
-    }
-    fn apply(
-        &mut self,
-        doc: &mut SceneDocument,
-        _: &ComponentRegistry,
-        _: &PrefabRegistry,
-    ) -> Result<(), SceneSdkError> {
-        for item in &self.before {
-            if !doc.entities.contains_key(&item.id) {
-                return Err(SceneSdkError::UnknownEntity(item.id.0));
-            }
-        }
-        for item in &self.before {
-            doc.entities.remove(&item.id);
-        }
-        Ok(())
-    }
-    fn undo(
-        &mut self,
-        doc: &mut SceneDocument,
-        _: &ComponentRegistry,
-        _: &PrefabRegistry,
-    ) -> Result<(), SceneSdkError> {
-        for item in &self.before {
-            doc.entities.insert(item.id, item.clone());
-        }
-        Ok(())
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
 
 /// Copied row-major cells, including empty cells. The upper-left cell is the paste anchor.
 #[derive(Clone)]
@@ -110,17 +66,15 @@ impl StudioState {
             self.refresh_validation();
             return Ok(());
         }
-        let before: Vec<_> = self
-            .selected_entities()
-            .into_iter()
-            .map(|id| self.doc.entities[&id].clone())
-            .collect();
-        if !before.is_empty() {
-            self.undo.execute(
+        // The serializable edit MCP's `transaction_apply` runs as `entities.delete`.
+        let entities: Vec<_> = self.selected_entities().into_iter().collect();
+        if !entities.is_empty() {
+            SceneEdit::DeleteEntities { entities }.execute(
+                &mut self.undo,
                 &mut self.doc,
                 &self.registry,
                 &self.prefabs,
-                GroupDelete { before },
+                None,
             )?;
             self.refresh_validation();
         }

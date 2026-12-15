@@ -204,6 +204,91 @@ impl EditorCommand for MoveEntitiesCommand {
     }
 }
 
+/// The op name group-delete refusals carry as their `component`; their `field` is `entities`.
+pub const DELETE_OP: &str = "entities.delete";
+
+/// Deletes every listed entity, as one undo entry that restores their exact records. All or
+/// nothing: an empty list, a repeated entity or one the map lacks refuses the whole edit.
+pub struct DeleteEntitiesCommand {
+    ids: Vec<SceneEntityId>,
+    /// Filled by the first apply; empty until then.
+    removed: Vec<EntityRecord>,
+}
+
+impl DeleteEntitiesCommand {
+    pub fn new(ids: Vec<SceneEntityId>) -> Self {
+        Self {
+            ids,
+            removed: Vec::new(),
+        }
+    }
+
+    fn refuse(reason: String) -> SceneSdkError {
+        SceneSdkError::ValidationFailed {
+            component: DELETE_OP.into(),
+            field: "entities".into(),
+            reason,
+        }
+    }
+}
+
+impl EditorCommand for DeleteEntitiesCommand {
+    fn label(&self) -> &str {
+        "Delete selection"
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        _: &ComponentRegistry,
+        _: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if self.ids.is_empty() {
+            return Err(Self::refuse("list at least one entity".into()));
+        }
+        let mut seen = BTreeSet::new();
+        let mut removed = Vec::with_capacity(self.ids.len());
+        for &id in &self.ids {
+            if !seen.insert(id) {
+                return Err(Self::refuse(format!("entity {} is listed twice", id.0)));
+            }
+            let record = doc
+                .entities
+                .get(&id)
+                .ok_or(SceneSdkError::UnknownEntity(id.0))?;
+            removed.push(record.clone());
+        }
+        for id in &self.ids {
+            doc.entities.remove(id);
+        }
+        self.removed = removed;
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _: &ComponentRegistry,
+        _: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        for record in &self.removed {
+            doc.entities.insert(record.id, record.clone());
+        }
+        Ok(())
+    }
+
+    fn touched(&self) -> Vec<String> {
+        self.ids
+            .iter()
+            .map(|&id| crate::history_path::entity(id))
+            .collect()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +332,26 @@ mod tests {
             (component.as_str(), field.as_str()),
             (MOVE_OP, "entities[1]")
         );
+        assert_eq!(doc, original);
+        // A group delete is all or nothing, and undo restores the exact records.
+        let delete = |doc: &mut SceneDocument, history: &mut UndoStack, ids: &[u64]| {
+            history.execute(
+                doc,
+                &registry,
+                &prefabs,
+                DeleteEntitiesCommand::new(ids.iter().map(|&i| SceneEntityId(i)).collect()),
+            )
+        };
+        for refused in [&[1, 9][..], &[1, 1], &[]] {
+            assert!(
+                delete(&mut doc, &mut history, refused).is_err(),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(doc, original);
+        delete(&mut doc, &mut history, &[2, 1]).unwrap();
+        assert!(doc.entities.is_empty());
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
         assert_eq!(doc, original);
         // A zero move is checked too.
         let zero = MoveEntitiesCommand::new(ids, [0.0, 0.0], None);

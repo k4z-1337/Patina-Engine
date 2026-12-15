@@ -344,6 +344,12 @@ pub(crate) fn validate_bindings(
                 changed.remove(entity);
                 continue;
             }
+            SceneEdit::DeleteEntities { entities } => {
+                for entity in entities {
+                    changed.remove(entity);
+                }
+                continue;
+            }
             SceneEdit::RemoveComponent { entity, component } if component == super::COMPONENT => {
                 changed.remove(entity);
                 continue;

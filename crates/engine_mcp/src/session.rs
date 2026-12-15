@@ -69,14 +69,18 @@ fn tile_refusal(
     }
 }
 
-/// For a refused `entities.move`: the field the agent sent that the refusal is about
+/// For a refused `entities.move` or `entities.delete`: the field the agent sent that the refusal is about
 /// (`entities`, `entities[k]` or `delta`), its value, and what was expected.
 fn group_refusal(
     edit: &SceneEdit,
     source: &SceneSdkError,
 ) -> Option<(String, Value, &'static str)> {
-    let SceneEdit::MoveEntities { entities, delta } = edit else {
-        return None;
+    let (entities, delta, op) = match edit {
+        SceneEdit::MoveEntities { entities, delta } => {
+            (entities, Some(delta), engine_scene::group::MOVE_OP)
+        }
+        SceneEdit::DeleteEntities { entities } => (entities, None, engine_scene::group::DELETE_OP),
+        _ => return None,
     };
     let id_at = |k: usize| json!(entities.get(k).map(|id| id.0.to_string()));
     match source {
@@ -90,7 +94,7 @@ fn group_refusal(
         }
         SceneSdkError::ValidationFailed {
             component, field, ..
-        } if component == engine_scene::group::MOVE_OP => {
+        } if component == op => {
             if field == "delta" {
                 return Some((field.clone(), json!(delta), "two finite numbers"));
             }

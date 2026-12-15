@@ -8666,6 +8666,26 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Studio's own `group_movement_coalesces_and_delete_restores_exact_records_in_one_undo` still passes.
     - README verified unaffected.
 
+201. **Goal 1 Phase 0 and Goal 2: a group delete is one serializable edit for Studio and MCP.**
+    - **Shared:** `SceneEdit::DeleteEntities` (`"op":"entities.delete"`, with `entities` as decimal-string IDs) runs `engine_scene::group::DeleteEntitiesCommand`.
+      - All or nothing: an empty list, an entity listed twice or one the map lacks refuses the whole edit, with nothing removed.
+      - One undo entry restores the exact records.
+      - The dry-run `before` is the records it deletes.
+      - Touched paths are each entity's path.
+    - **Tier:** destructive, as `entity.delete` is, with no destructive ID of its own (Peter, hub #3006: the same operation over a list). It is recorded in `tier.rs`'s `entity.delete` description and in ADR-0014. A batch holding it reports and audits `destructive`.
+    - **Studio:** Delete of a multi-selection runs the same edit. Studio's private `GroupDelete` and `GroupEdit` are gone.
+    - **MCP:** `entities.delete` is in `transaction_apply`'s schema. Refusals name `edits[i].entities[k]` or `edits[i].entities`, with `got`, `expected` and a hint.
+    - **Proof:** `group_delete.rs` covers:
+      - discovery, and a dry run reporting `destructive` and the records;
+      - 3 refusals with nothing removed;
+      - apply with the destructive tier in the result and the audit, and the touched paths;
+      - undo restoring each exact record, and redo;
+      - 300 entities deleted in one edit, past the 256-edit cap, and undone in one step;
+      - Studio's Delete of the same selection is one entry and saves byte-identical map text.
+      - The unit test covers all-or-nothing and exact undo.
+      - The review found a gap: the material-binding pre-check skipped entities removed by `entity.delete`, but not those removed by `entities.delete`. A batch that set a binding on an entity and then deleted it with `entities.delete` was refused. Fixed in `material/project.rs`, and pinned in `group_delete.rs` for both ops. The test fails without the fix.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8684,7 +8704,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Set tileset is `layer.tileset.set` for both (item 198).
    - Fill is `tile.fill` for both (item 199).
    - Group move is `entities.move` for both (item 200).
-   - Phase 0 next: group delete (form named to Peter in hub #3005), then Studio's remaining direct sites onto `SceneEdit`.
+   - Group delete is `entities.delete` for both (item 201).
+   - Phase 0 next: Studio's remaining direct sites onto `SceneEdit` (single delete, drag, prefab place, brush footprint, recover, behaviour attach and detach).
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

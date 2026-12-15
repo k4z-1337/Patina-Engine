@@ -435,6 +435,8 @@ mod unreadable_files;
 #[path = "cases/validate_apply.rs"]
 mod validate_apply;
 
+#[path = "cases/group_delete.rs"]
+mod group_delete;
 #[path = "cases/group_move.rs"]
 mod group_move;
 #[path = "cases/history_entries.rs"]
