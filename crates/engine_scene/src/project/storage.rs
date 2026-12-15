@@ -1,6 +1,32 @@
 use super::{FIRST_SCENE, MANIFEST};
 use std::{fs, io, io::Write, path::Path};
 
+/// The project's single-writer lock file, held by every host that may write the project's files
+/// (a writable MCP session, Studio while it upgrades), so two never write at once.
+pub const WRITER_LOCK: &str = ".patina-mcp.lock";
+
+/// Takes the project's single-writer lock ([`WRITER_LOCK`]) without waiting; it is held until
+/// the returned file is dropped.
+///
+/// # Errors
+/// The lock path is not a regular file, cannot be opened, or another host holds the lock.
+pub fn take_writer_lock(root: &Path) -> Result<fs::File, String> {
+    let lock_path = root.join(WRITER_LOCK);
+    if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err("project lock must be a regular file".into());
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("could not acquire project writer lock: {e}"))?;
+    Ok(lock)
+}
+
 /// Check a destination without creating files. Its parent must already exist.
 pub fn check_destination(root: &Path) -> io::Result<()> {
     if root.file_name().is_none()

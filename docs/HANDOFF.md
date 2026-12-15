@@ -8521,6 +8521,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Proof:** unit test `project::reopen_tests::an_upgrade_reopen_hands_the_writer_lock_over`, on a copy of Preview 1 Meadowbrook, run once without `--scene` and once with it. It counts the lock acquisitions on its thread: the reopen takes none, and the lock stays held. On `ccfc7f3`'s code with only the counter added, the test fails (3 acquisitions against 2). `project_upgrade.rs` passes unchanged.
     - README verified unaffected (no user-visible change).
 
+193. **Goal 1, ADR-0014 Phase 0: Studio does not upgrade a project an agent can write (hub #2995).**
+    - **Reproduced at `d61ee77`** (`project_upgrade.rs`, `studio_does_not_upgrade_while_an_agent_can_write_the_project`, on Preview 1 Meadowbrook). With an agent's writable `patina-mcp` attached, Studio's Project upgrade applied anyway. It rewrote the files that session holds, and the session's unsaved edits could then only be refused at its next save (`external_change`). Restore behaved the same way. Each host already refused an upgrade over its *own* unsaved work.
+    - **Fix:** the project's single-writer lock now lives in `engine_scene::project` (`WRITER_LOCK`, `take_writer_lock`), shared by MCP's sessions and Studio. Studio's upgrade apply and restore take it for the whole run, including the reopen.
+      - While an agent's writable session holds it, they refuse with nothing written: "Not upgrading: an agent's MCP session can write this project (…), and the upgrade would rewrite the files it holds. Save and close that session (stop its `patina-mcp --write`), then upgrade again."
+      - While Studio upgrades, no writable session can start.
+      - A read-only session does not block it.
+    - **Proof:** the new test covers apply and restore. Each is refused with no manifest, record or backup written, then succeeds once the session closes. It fails on `d61ee77` (the apply succeeded). The other 8 `project_upgrade.rs` tests pass unchanged.
+    - **Remain (named):** MCP's upgrade still cannot see Studio's unsaved work. Studio takes no lock while editing, so that waits for Studio to attach to the shared host (Phase 2). Until then, Studio's saves refuse to overwrite the files an upgrade rewrote for maps and scripts (items 190–191) and prefabs (already). Materials and loop sidecars were not checked here.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8530,8 +8540,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
      - Studio map saves check the disk (item 190), and so do script saves (item 191).
      - The Cold-lock item was found not reproducible (item 192).
      - An upgrade's reopen keeps the writer lock (item 192).
-   - Phase 0 next: `project_upgrade` and unsaved work held by another host.
-   - Asked of Peter in hub #2994: confirm the ADR's recommended options (a)–(i), which Phase 1 needs, and which commands count as Destructive.
+   - Studio does not upgrade a project an agent can write (item 193). Peter's ruling on the ADR is recorded in ADR-0014 (hub #2995).
+   - Phase 0 next: the Destructive tier (today's commands only), actor and entry IDs on history entries, actor spellings, then Studio's direct call sites onto the serializable path.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

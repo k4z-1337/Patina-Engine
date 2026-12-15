@@ -276,4 +276,4 @@ pub fn default_scene_in(root: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 mod storage;
-pub use storage::check_destination;
+pub use storage::{WRITER_LOCK, check_destination, take_writer_lock};

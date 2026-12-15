@@ -7,7 +7,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
@@ -26,20 +26,7 @@ pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str
 pub(crate) fn take_writer_lock(root: &Path) -> Result<File, String> {
     #[cfg(test)]
     LOCKS_TAKEN.with(|n| n.set(n.get() + 1));
-    let lock_path = root.join(".patina-mcp.lock");
-    if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
-        return Err("project lock must be a regular file".into());
-    }
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .map_err(|e| e.to_string())?;
-    lock.try_lock()
-        .map_err(|e| format!("could not acquire project writer lock: {e}"))?;
-    Ok(lock)
+    engine_scene::project::take_writer_lock(root)
 }
 // Writer locks this thread asked for: a reopen that hands its lock over takes none.
 #[cfg(test)]

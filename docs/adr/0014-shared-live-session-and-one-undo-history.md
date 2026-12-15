@@ -1,6 +1,16 @@
 # ADR-0014. Shared live session and one undo history
 
-Proposed: a draft for Peter's review. Nothing in it is implemented.
+Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992): build Phases 0–2 on this ADR's own recommendations, local machine only.
+- (a) is Option 1: an editor-only host library and one host per canonical root holding `.patina-mcp.lock`. Rendezvous is a per-user record (endpoint plus random token) in a user-only directory. Transport is a Unix socket on Unix, and on Windows a named pipe with the first-instance and reject-remote flags, the default ACL plus the token, and no `unsafe` island. Windows is named as untested until it is proven. Never TCP or loopback.
+- (d) is document-level detection with rejection; rebase is Phase 4.
+- (e) is tier-based, with a `Destructive` tier. For Phase 0 that tier covers today's commands from this ADR's examples (`entity.delete`, Trash, upgrade apply, overwriting a file), documented, and never widened silently.
+- (g) is one session log with selective undo, `u64` entry IDs, `undo_conflict` on overlap, and explicit cascades only.
+- (h) is today's recovery copies until the journal phase.
+- (i) is as written below.
+- The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
+- (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
+
+Progress is in HANDOFF items 190–193.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 

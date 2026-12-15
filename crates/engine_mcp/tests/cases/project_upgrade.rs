@@ -644,3 +644,45 @@ fn a_backslash_asset_path_is_fixed_by_one_shared_command_in_mcp_and_studio() {
     studio.save_scene().unwrap();
     assert_eq!(fs::read_to_string(&map).unwrap(), saved_by_mcp);
 }
+
+/// Studio does not apply or restore an upgrade while an agent's writable MCP session is
+/// attached to the project (it holds the project's writer lock): the upgrade would rewrite the
+/// map that session holds, unsaved edits and all. Nothing is written, Studio says why and what
+/// to do, and once the session closes the upgrade applies (and restores, likewise). A read-only
+/// session does not block it.
+#[test]
+fn studio_does_not_upgrade_while_an_agent_can_write_the_project() {
+    let project = preview_meadowbrook();
+    let root = project.path();
+    let reader = on_folder(root, false, false, None);
+    let writer = on_folder(root, true, false, None);
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let plan = studio.project_upgrade_offer().unwrap().plan.plan_id.clone();
+    let refused = studio.apply_project_upgrade(&plan).unwrap_err();
+    assert!(
+        refused.contains("an agent's MCP session can write this project"),
+        "{refused}"
+    );
+    assert!(
+        !root.join("patina.project.json").exists(),
+        "nothing written"
+    );
+    assert!(
+        !root.join(".patina-upgrade").exists(),
+        "no record or backup"
+    );
+
+    drop(writer);
+    studio.apply_project_upgrade(&plan).unwrap();
+    assert!(root.join("patina.project.json").exists());
+    drop(reader);
+    let history = studio.project_upgrade_history().unwrap();
+    let record = history[0].id;
+    let again = on_folder(root, true, false, None);
+    let refused = studio.restore_project_upgrade(record).unwrap_err();
+    assert!(refused.contains("can write this project"), "{refused}");
+    drop(again);
+    studio.restore_project_upgrade(record).unwrap();
+    assert!(!root.join("patina.project.json").exists(), "restored");
+}
