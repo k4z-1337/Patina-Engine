@@ -7350,6 +7350,8 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             self.scripts.active_script = Some(new_norm.to_owned());
         }
         self.prefab_drafts.relocated(old_norm, new_norm);
+        #[cfg(not(target_family = "wasm"))]
+        self.prefabs.relocate_project_prefab(old_norm, new_norm);
         if let Some(draft) = self.loop_drafts.remove(old_norm) {
             #[cfg(not(target_family = "wasm"))]
             let mut draft = draft;

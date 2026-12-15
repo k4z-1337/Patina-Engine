@@ -566,3 +566,65 @@ fn undo_trash_restores_the_unsaved_prefab_and_its_own_history() {
     action(&mut c, "undo", false, true);
     assert_eq!(read(&mut c, CRATE)["saved"], true);
 }
+
+#[test]
+fn duplicate_prefab_id_keeps_the_first_defaults_and_names_both_paths() {
+    const SECOND: &str = "prefabs/second.prefab.json";
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let first = write_crate(root);
+    let mut other = first.clone();
+    other["display_name"] = json!("Second crate");
+    let second = root.join(SECOND);
+    std::fs::write(&second, serde_json::to_vec_pretty(&other).unwrap()).unwrap();
+    let before = [root.join(CRATE), second.clone()].map(|p| std::fs::read(p).unwrap());
+    let mut registry = engine_scene::PrefabRegistry::new();
+    let errors = registry.load_project_prefabs(root);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(registry.get("prop.crate").unwrap().display_name, "Crate");
+    let mut s = studio(root);
+    assert_eq!(s.prefabs.get("prop.crate").unwrap().display_name, "Crate");
+    let mut c = open(root, true);
+    let refused = c.call("prefab_read", json!({"path":SECOND}), false);
+    assert_eq!(refused["code"], "prefab_id_duplicate");
+    s.open_project_file(SECOND);
+    let banner = s.last_error_banner.as_deref().expect("Studio refusal");
+    let message = refused["message"].as_str().unwrap();
+    assert_eq!(errors[0], message);
+    assert_eq!(refused["expected"], CRATE);
+    assert_eq!(refused["actual"], SECOND);
+    assert!(banner.contains(message), "{banner} vs {message}");
+    for name in ["prop.crate", CRATE, SECOND] {
+        assert!(message.contains(name), "{message}");
+    }
+    assert!(!s.prefab_drafts.contains(SECOND));
+    assert_eq!(s.prefabs.get("prop.crate").unwrap().display_name, "Crate");
+    assert_eq!(read(&mut c, CRATE)["definition"], first);
+    assert_eq!(
+        before,
+        [root.join(CRATE), second.clone()].map(|p| std::fs::read(p).unwrap())
+    );
+    other["prefab_id"] = json!("prop.other");
+    std::fs::write(&second, serde_json::to_vec(&other).unwrap()).unwrap();
+    s.open_project_file(SECOND);
+    assert!(s.prefab_drafts.contains(SECOND));
+    assert_eq!(
+        s.prefabs.get("prop.other").unwrap().display_name,
+        "Second crate"
+    );
+    assert_eq!(s.prefabs.get("prop.crate").unwrap().display_name, "Crate");
+    assert_eq!(read(&mut c, SECOND)["definition"], other);
+    assert!(registry.load_project_prefabs(root).is_empty());
+    other["prefab_id"] = json!("prop.earlier");
+    let earlier = root.join("prefabs/aaa.prefab.json");
+    std::fs::write(&earlier, serde_json::to_vec(&other).unwrap()).unwrap();
+    assert!(registry.load_project_prefabs(root).is_empty());
+    other["prefab_id"] = json!("prop.crate");
+    std::fs::write(
+        root.join("prefabs/aaa.prefab.json"),
+        serde_json::to_vec(&other).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(registry.load_project_prefabs(root).len(), 1);
+    assert_eq!(registry.get("prop.crate").unwrap().display_name, "Crate");
+}

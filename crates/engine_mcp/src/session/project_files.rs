@@ -250,6 +250,8 @@ impl ProjectFileHost for Session {
     ) -> Vec<MapReferences> {
         self.scripts.drafts_mut().relocated(old, new);
         self.prefab_drafts.relocated(old, new);
+        #[cfg(not(target_family = "wasm"))]
+        self.prefabs.relocate_project_prefab(old, new);
         if kind == ProjectItemKind::MapScene && self.active_map() == old {
             self.relative = new.into();
             self.path = self.root.join(new);
@@ -395,7 +397,8 @@ impl Session {
             && let Some(path) = edited.result["path"].as_str()
             && let Some(draft) = self.prefab_drafts.get(path)
         {
-            self.prefabs.register(draft.saved().clone());
+            self.prefabs
+                .register_project_draft(path, draft.saved().clone());
         }
         if let Some(label) = &edited.label {
             self.record("prefab_edit", label, tier);

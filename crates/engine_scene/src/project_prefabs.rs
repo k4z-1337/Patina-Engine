@@ -6,7 +6,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn duplicate(id: &str, owner: &str, other: &str) -> String {
+    format!(
+        "Prefab `{other}` uses prefab_id `{id}` already defined by `{owner}`. Give `{other}` a unique prefab_id and reopen it."
+    )
+}
+
 impl PrefabRegistry {
+    /// Update the defaults from a successfully opened or saved project draft.
+    pub fn register_project_draft(&mut self, path: &str, doc: PrefabDocument) {
+        self.project_sources
+            .insert(doc.prefab_id.clone(), path.to_owned());
+        self.register(doc);
+    }
+
+    /// Keep the registered source attached to a renamed file, including undo.
+    pub fn relocate_project_prefab(&mut self, old: &str, new: &str) {
+        for path in self.project_sources.values_mut().filter(|p| *p == old) {
+            new.clone_into(path);
+        }
+    }
+
     /// Load regular *.prefab.json files beneath the project's Prefabs directories.
     /// Nested paths are sorted so conflicting IDs resolve identically on every host.
     /// A broken asset is reported independently and the remaining files are still usable.
@@ -41,12 +61,34 @@ impl PrefabRegistry {
             }
         }
         files.sort();
+        let previous = std::mem::take(&mut self.project_sources);
+        let mut rejected = Vec::new();
         for path in files {
             match read_prefab(&path) {
                 Ok(asset) => {
-                    self.register(asset);
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    // Prefer a still-present owner of this particular ID on
+                    // rescan, even if a copy sorts earlier or changed its ID.
+                    let id = &asset.prefab_id;
+                    if let Some(owner) = self.project_sources.get(id) {
+                        if previous.get(id) != Some(&rel) {
+                            rejected.push((id.clone(), rel));
+                            continue;
+                        }
+                        rejected.push((id.clone(), owner.clone()));
+                    }
+                    self.register_project_draft(&rel, asset);
                 }
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        for (id, path) in rejected {
+            if let Some(owner) = self.project_sources.get(&id) {
+                errors.push(duplicate(&id, owner, &path));
             }
         }
         errors

@@ -767,6 +767,29 @@ mod disk {
                     .insert(rel.to_owned(), PrefabDraft::new(doc, false));
                 return Ok(Opened { recovered: false });
             };
+            // Use the ID in the file itself. The explorer's entry may predate
+            // an external correction to a duplicate.
+            let held = self
+                .drafts
+                .iter()
+                .find(|(_, d)| d.saved.prefab_id == doc.prefab_id);
+            let owner = held
+                .map(|(p, _)| p)
+                .or_else(|| fallback.project_sources.get(&doc.prefab_id));
+            if let Some(owner) = owner
+                && owner != rel
+            {
+                return Err(PrefabDraftError {
+                    expected: Some(owner.clone()),
+                    actual: Some(rel.to_owned()),
+                    ..PrefabDraftError::new(
+                        "prefab_id_duplicate",
+                        crate::project_prefabs::duplicate(&doc.prefab_id, owner, rel),
+                        "prefab_id",
+                        "Give the second file a unique prefab_id and reopen it.",
+                    )
+                });
+            }
             let mut draft = PrefabDraft::new(doc, true);
             draft.baseline = Some(baseline);
             let recovered = crate::document::read_draft_recovery(&path, &path)

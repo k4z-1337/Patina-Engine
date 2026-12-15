@@ -9419,3 +9419,17 @@ edits than autosave, retry after a refused restore, the open-tab
 refusal and a formatting conflict after restoration. Local checks passed
 44 stdio, seven editor and 19 scene tests plus fmt and strict Clippy.
 The remaining prefab issue is duplicate IDs.
+
+Item 244 follow-up on duplicate IDs. At 982f6f1 a second file with the
+same ID opened over MCP and Studio could switch the map's defaults.
+Project discovery now keeps the first sorted definition and prefers its
+source on rescan. A rename moves that association. Studio and prefab_read
+report both paths and the ID before opening a conflicting draft. After
+fixing the second ID on disk, both files open. The regression checks both
+files' bytes, map defaults, the shared diagnostic, a corrected ID and a
+later collision with a file that sorts earlier.
+
+Local checks passed 45 selected stdio, seven Studio and 19 scene tests,
+the MCP library and registered component, plus a second selection of 30
+script and shared-session tests. Workspace fmt and strict all-target
+Clippy passed on the three crates. README updated for this branch only.

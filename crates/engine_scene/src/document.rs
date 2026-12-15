@@ -114,6 +114,8 @@ impl PrefabDocument {
 pub struct PrefabRegistry {
     #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
     pub(crate) project_root: Option<std::path::PathBuf>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) project_sources: BTreeMap<String, String>,
     prefabs: BTreeMap<String, PrefabDocument>,
 }
 
@@ -121,6 +123,8 @@ impl PrefabRegistry {
     /// Creates an empty `PrefabRegistry`.
     pub const fn new() -> Self {
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            project_sources: BTreeMap::new(),
             prefabs: BTreeMap::new(),
             #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
             project_root: None,
