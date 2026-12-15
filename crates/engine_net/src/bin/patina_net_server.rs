@@ -55,7 +55,7 @@ mod native {
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -631,25 +631,39 @@ mod native {
             let _ = h.join();
         }
 
+        finish_replay(
+            &host,
+            args.export_replay.as_deref(),
+            std::io::stderr().lock(),
+        )
+    }
+
+    fn finish_replay(
+        host: &DedicatedServerHost,
+        path: Option<&Path>,
+        mut warnings: impl Write,
+    ) -> Result<(), String> {
         let status = host.journal_status();
         if status.paused
             || status.missed_ticks != 0
             || status.checkpoint_failures != 0
             || status.event_overflows != 0
-            || (args.export_replay.is_some()
+            || (path.is_some()
                 && (status.first_tick != Some(1) || status.last_tick != Some(host.tick)))
         {
             // Keep the ready line alone on stdout and simulation error details out of the report.
-            eprintln!(
+            writeln!(
+                warnings,
                 "{}",
                 json!({
                     "event": "patina_replay_coverage_warning",
                     "ticks_completed": host.tick,
                     "journal": status,
                 })
-            );
+            )
+            .map_err(|e| format!("failed writing replay coverage warning: {e}"))?;
         }
-        if let Some(replay_path) = &args.export_replay {
+        if let Some(replay_path) = path {
             let json_str = host
                 .journal_for_export()
                 .map_err(|e| format!("replay export refused: {e}"))?
@@ -660,4 +674,7 @@ mod native {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    mod shutdown_tests;
 }

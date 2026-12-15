@@ -464,10 +464,25 @@ event limits. A second replacement before collection increments `displaced_segme
   `patina_net_journal_paused`, `patina_net_journal_missed_ticks_total` and related
   counters. MCP's `net_preset` operation `dedicated_metrics` reports coverage for
   the dedicated-server smoke run.
-- Use `journal_for_export()` to obtain a nonempty replay through the last completed
-  tick. The dedicated binary refuses to overwrite an export with an empty, paused or
-  stale recording. It writes a `patina_replay_coverage_warning` to stderr at shutdown
-  for recording gaps or a partial export. A verified suffix proves only its own ticks.
+
+`patina-net-server --export-replay` writes only the current segment at shutdown.
+If recording is paused, empty or missing the last completed tick, `journal_for_export()`
+returns `replay_not_current`. The binary exits with `ExitCode::FAILURE` before opening
+the destination, preserving any existing replay. Only an embedding host can collect
+the previous segment with `take_previous_journal()`.
+
+At shutdown, a pause, missed tick, checkpoint failure or event overflow produces a
+`patina_replay_coverage_warning` JSON line on stderr, even without an export request.
+An export request also triggers this warning if either the first or final tick is
+missing, including after normal eviction. Check `ticks_completed` and
+`journal` in the warning. If writing the warning fails, shutdown returns an error
+before opening the destination. A current suffix can export successfully once the
+warning is written. Verification covers only the retained ticks.
+
+The binary runs the built-in movement simulation and exposes no world-edit command.
+The [shutdown tests](../crates/engine_net/src/bin/native/shutdown_tests.rs) call the
+binary's export function directly with hosts edited through `edit_sim` to force
+overflow and recovery. They do not induce those failures in a running CLI process.
 
 Coverage counters stay outside the journal and its digest. Metrics omit game error text
 and payloads. Loading still refuses bundles over 32 MiB, legacy rosters mixed with simulation
@@ -707,7 +722,7 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     `replay_verified = true`, clean scrapeable Prometheus text (`patina_net_active_peers`,
     `patina_net_tick_us`, `patina_net_bytes_*`, `patina_net_rate_limited_packets_total`,
     `patina_net_anomalies_total`) with zero phone-home.
-  - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`. On an unbounded run (`--max-ticks 0`), SIGINT or SIGTERM stops the server and still writes the replay. The host writes journal format 3, which records what the simulation was given (see [Running your game's simulation](#running-your-games-simulation-dedicatedsimhook)). Formats 1 and 2 still load and verify.
+  - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`. On an unbounded run (`--max-ticks 0`), SIGINT or Unix SIGTERM stops the server and applies the same [export checks](#replay-coverage-and-recovery). The host writes journal format 3, which records what the simulation was given (see [Running your game's simulation](#running-your-games-simulation-dedicatedsimhook)). Formats 1 and 2 still load and verify.
 - **WebTransport loopback check (`run_webtransport_loopback_check`, Studio **Run WebTransport
   check**, MCP `net_preset` `op: "webtransport_check"` with `--execute`):** opens a real HTTP/3
   WebTransport session with a fresh 14-day certificate, round-trips a datagram and a reliable
