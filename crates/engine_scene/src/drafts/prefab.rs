@@ -1,0 +1,1129 @@
+//! Prefab drafts: the prefab files an editor has open, with their unsaved edits and undo.
+//!
+//! Studio's prefab tab and an MCP session's `prefab_edit` change a held prefab only through
+//! [`PrefabDrafts::apply`], which checks the edit against the component registry, refuses a
+//! stale revision, can preview it as a dry run, and records one undo entry per edit (or per
+//! gesture, for Studio's drags). [`PrefabDrafts::save`] writes a draft only over the file it
+//! was read from. Drafts are in-memory state of the process that holds them.
+use crate::{ComponentRegistry, PrefabDocument};
+use serde_json::Value;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// How many undo entries one prefab draft keeps; the oldest goes first.
+pub const PREFAB_UNDO_LIMIT: usize = 128;
+
+/// The largest prefab a draft holds or saves, in bytes of the JSON its save writes: the same
+/// limit file actions read prefabs under ([`crate::file_ops::MAX_REFERENCE_MAP_BYTES`]).
+pub const MAX_PREFAB_BYTES: u64 = crate::file_ops::MAX_REFERENCE_MAP_BYTES;
+
+/// Hands out prefab draft revisions for every held prefab in this process, so a revision from a
+/// draft that was closed and opened again is never taken for the new one's. In memory only:
+/// never saved, sent as anything but a decimal string, hashed or simulated.
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// The next draft revision. The clock never wraps: once it reaches `u64::MAX` it stays there,
+/// and [`PrefabDrafts::apply`] refuses further edits (`prefab_revision_exhausted`).
+fn next_revision() -> u64 {
+    NEXT_REVISION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| r.checked_add(1))
+        .unwrap_or(u64::MAX)
+}
+
+fn revisions_exhausted() -> bool {
+    NEXT_REVISION.load(Ordering::Relaxed) == u64::MAX
+}
+
+/// One open prefab: the document with its edits, what was last read from or saved to its
+/// file, and its undo history.
+#[derive(Debug, Clone)]
+pub struct PrefabDraft {
+    value: PrefabDocument,
+    saved: PrefabDocument,
+    existed_on_disk: bool,
+    undo: VecDeque<PrefabDocument>,
+    redo: Vec<PrefabDocument>,
+    last_group: Option<u64>,
+    revision: u64,
+    /// The prefab file whose crash-recovery copy this draft last wrote.
+    #[cfg(not(target_family = "wasm"))]
+    recovery: Option<std::path::PathBuf>,
+}
+
+impl PrefabDraft {
+    fn new(value: PrefabDocument, existed_on_disk: bool) -> Self {
+        Self {
+            saved: value.clone(),
+            value,
+            existed_on_disk,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            last_group: None,
+            revision: next_revision(),
+            #[cfg(not(target_family = "wasm"))]
+            recovery: None,
+        }
+    }
+
+    /// The prefab with its edits.
+    pub const fn value(&self) -> &PrefabDocument {
+        &self.value
+    }
+
+    /// The prefab as its file was last read or saved.
+    pub const fn saved(&self) -> &PrefabDocument {
+        &self.saved
+    }
+
+    /// The draft's revision: it changes with every change to [`Self::value`].
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether the draft differs from its file.
+    pub fn dirty(&self) -> bool {
+        self.saved != self.value
+    }
+
+    /// How many undo and redo entries the draft holds.
+    pub fn history(&self) -> (usize, usize) {
+        (self.undo.len(), self.redo.len())
+    }
+
+    /// Whether the draft was read from a file (rather than made from a built-in prefab).
+    pub const fn existed_on_disk(&self) -> bool {
+        self.existed_on_disk
+    }
+
+    /// Records `new` as an edit. One gesture (`group`) is one undo entry.
+    fn edit(&mut self, new: PrefabDocument, group: Option<u64>) {
+        if self.value == new {
+            return;
+        }
+        if group.is_none() || self.last_group != group {
+            if self.undo.len() == PREFAB_UNDO_LIMIT {
+                self.undo.pop_front();
+            }
+            self.undo.push_back(self.value.clone());
+        }
+        self.value = new;
+        self.last_group = group;
+        self.redo.clear();
+        self.revision = next_revision();
+    }
+
+    fn discard(&mut self) {
+        self.forget_recovery();
+        if self.value != self.saved {
+            self.revision = next_revision();
+        }
+        self.value.clone_from(&self.saved);
+        self.undo.clear();
+        self.redo.clear();
+        self.last_group = None;
+    }
+
+    /// Removes the crash-recovery copy this draft wrote, if any: it was saved, discarded or
+    /// moved.
+    fn forget_recovery(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(file) = self.recovery.take() {
+            let _ = std::fs::remove_file(crate::document::autosave_path_for(&file));
+        }
+    }
+}
+
+/// One change to a held prefab, as Studio's prefab tab makes it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrefabOp {
+    /// Sets the name shown in the Asset Browser.
+    DisplayName(String),
+    /// Sets the Asset Browser category.
+    Category(String),
+    /// Sets the thumbnail, a project-relative image path, or clears it (`None`).
+    Thumbnail(Option<String>),
+    /// Sets one field of a component the prefab has, checked against the registry.
+    Field {
+        component: String,
+        field: String,
+        value: Value,
+    },
+    /// Adds a registered component the prefab lacks, with its defaults.
+    AddComponent(String),
+    /// Removes a registered component from the prefab.
+    RemoveComponent(String),
+    /// Takes back the newest edit.
+    Undo,
+    /// Puts back the newest edit taken back.
+    Redo,
+}
+
+/// A refusal, with what an agent or Studio needs to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefabDraftError {
+    /// Stable code, such as `prefab_field_invalid`.
+    pub code: &'static str,
+    /// The reason, in Studio's words.
+    pub message: String,
+    /// The argument at fault: `path`, `expected_revision`, `component`, `field`, `value`,
+    /// `thumbnail` or `op`.
+    pub field: &'static str,
+    /// What to do about it.
+    pub hint: &'static str,
+    /// What was expected, when the refusal compares two values.
+    pub expected: Option<String>,
+    /// What was found.
+    pub actual: Option<String>,
+}
+
+impl PrefabDraftError {
+    fn new(
+        code: &'static str,
+        message: impl Into<String>,
+        field: &'static str,
+        hint: &'static str,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            field,
+            hint,
+            expected: None,
+            actual: None,
+        }
+    }
+}
+
+impl std::fmt::Display for PrefabDraftError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PrefabDraftError {}
+
+/// What an applied (or previewed) edit did.
+#[derive(Debug, Clone)]
+pub struct Applied {
+    /// Whether the prefab changed.
+    pub changed: bool,
+    /// The draft after the edit (for a dry run, as it would be).
+    pub draft: PrefabDraft,
+}
+
+/// What a save did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The draft was written (for a dry run, would be).
+    Written,
+    /// The draft had no unsaved edits; nothing was written.
+    Unchanged,
+}
+
+impl SaveOutcome {
+    /// The outcome as MCP names it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Written => "written",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+/// What opening a prefab found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opened {
+    /// Whether unsaved edits came back from the prefab's crash-recovery copy.
+    pub recovered: bool,
+}
+
+/// Every prefab an editor holds open, by project-relative path.
+#[derive(Debug, Clone, Default)]
+pub struct PrefabDrafts {
+    drafts: BTreeMap<String, PrefabDraft>,
+}
+
+fn not_open(rel: &str) -> PrefabDraftError {
+    PrefabDraftError::new(
+        "prefab_not_open",
+        format!("Prefab `{rel}` is not open."),
+        "path",
+        "Open it first: prefab_read holds it, as Studio's prefab tab does.",
+    )
+}
+
+/// The registered component `id` on `doc`, or why an edit may not touch it.
+fn known_component<'r>(
+    registry: &'r ComponentRegistry,
+    doc: &PrefabDocument,
+    id: &str,
+) -> Result<&'r crate::ComponentDescriptor, PrefabDraftError> {
+    if !doc.components.contains_key(id) {
+        return Err(PrefabDraftError::new(
+            "prefab_component_missing",
+            format!("The prefab has no `{id}` component."),
+            "component",
+            "Add the component first, or name one the prefab has.",
+        ));
+    }
+    registry.get(id).ok_or_else(|| {
+        PrefabDraftError::new(
+            "prefab_component_unavailable",
+            format!(
+                "`{id}` comes from a plugin this Patina does not have, so it is kept as it is."
+            ),
+            "component",
+            "Edit it where its plugin is installed.",
+        )
+    })
+}
+
+/// `doc` with `op` applied, or why it is refused. Undo and redo are not handled here.
+fn changed(
+    registry: &ComponentRegistry,
+    doc: &PrefabDocument,
+    op: PrefabOp,
+) -> Result<PrefabDocument, PrefabDraftError> {
+    let mut out = doc.clone();
+    match op {
+        PrefabOp::DisplayName(name) => out.display_name = name,
+        PrefabOp::Category(category) => out.category = category,
+        PrefabOp::Thumbnail(None) => out.thumbnail = None,
+        PrefabOp::Thumbnail(Some(path)) => {
+            crate::project_path::validate_rel(&path).map_err(|reason| {
+                PrefabDraftError::new(
+                    "prefab_thumbnail_invalid",
+                    format!("The thumbnail `{path}` is not a path inside the project: {reason}."),
+                    "thumbnail",
+                    "Name an image by its project-relative path, or clear the thumbnail.",
+                )
+            })?;
+            out.thumbnail = Some(path);
+        }
+        PrefabOp::Field {
+            component,
+            field,
+            value,
+        } => {
+            let desc = known_component(registry, doc, &component)?;
+            let spec = desc.field(&field).ok_or_else(|| PrefabDraftError {
+                expected: Some(
+                    desc.fields
+                        .iter()
+                        .map(|f| f.name)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                actual: Some(field.clone()),
+                ..PrefabDraftError::new(
+                    "prefab_field_unknown",
+                    format!("`{component}` has no field `{field}`."),
+                    "field",
+                    "Name one of the component's fields (schema_describe lists them).",
+                )
+            })?;
+            spec.validate(&component, &value).map_err(|e| PrefabDraftError {
+                actual: Some(value.to_string()),
+                ..PrefabDraftError::new(
+                    "prefab_field_invalid",
+                    e.to_string(),
+                    "value",
+                    "Send a value the field accepts (schema_describe gives its type and range).",
+                )
+            })?;
+            let Some(obj) = out
+                .components
+                .get_mut(&component)
+                .and_then(Value::as_object_mut)
+            else {
+                return Err(PrefabDraftError::new(
+                    "prefab_component_invalid",
+                    format!("The prefab's `{component}` is not a JSON object."),
+                    "component",
+                    "Remove the component and add it again.",
+                ));
+            };
+            obj.insert(field, value);
+        }
+        PrefabOp::AddComponent(id) => {
+            let desc = registry.get(&id).ok_or_else(|| {
+                PrefabDraftError::new(
+                    "prefab_component_unknown",
+                    format!("No component `{id}` is registered."),
+                    "component",
+                    "Name a registered component (schema_describe lists them).",
+                )
+            })?;
+            if doc.components.contains_key(&id) {
+                return Err(PrefabDraftError::new(
+                    "prefab_component_present",
+                    format!("The prefab already has `{id}`."),
+                    "component",
+                    "Edit its fields instead.",
+                ));
+            }
+            out.components.insert(id, (desc.default_json)());
+        }
+        PrefabOp::RemoveComponent(id) => {
+            known_component(registry, doc, &id)?;
+            out.components.remove(&id);
+        }
+        PrefabOp::Undo | PrefabOp::Redo => unreachable!("handled by apply"),
+    }
+    let bytes = out
+        .to_json_pretty()
+        .map_err(|e| {
+            PrefabDraftError::new(
+                "prefab_unserializable",
+                e.to_string(),
+                "value",
+                "Send a value that is plain JSON.",
+            )
+        })?
+        .len();
+    let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+    if bytes > MAX_PREFAB_BYTES {
+        return Err(PrefabDraftError {
+            expected: Some(format!("at most {MAX_PREFAB_BYTES} bytes")),
+            actual: Some(bytes.to_string()),
+            ..PrefabDraftError::new(
+                "prefab_too_large",
+                format!("The prefab would be {bytes} bytes; at most {MAX_PREFAB_BYTES} are kept."),
+                "value",
+                "Keep the prefab's data smaller.",
+            )
+        });
+    }
+    Ok(out)
+}
+
+impl PrefabDrafts {
+    /// No prefabs open.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The draft of prefab `rel`, when it is open.
+    pub fn get(&self, rel: &str) -> Option<&PrefabDraft> {
+        self.drafts.get(rel)
+    }
+
+    /// Whether prefab `rel` is open.
+    pub fn contains(&self, rel: &str) -> bool {
+        self.drafts.contains_key(rel)
+    }
+
+    /// Every open prefab, by path.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &PrefabDraft)> {
+        self.drafts.iter()
+    }
+
+    /// The paths of the prefabs with unsaved edits.
+    pub fn unsaved(&self) -> Vec<String> {
+        self.drafts
+            .iter()
+            .filter(|(_, d)| d.dirty())
+            .map(|(rel, _)| rel.clone())
+            .collect()
+    }
+
+    /// Whether any open prefab has unsaved edits.
+    pub fn any_dirty(&self) -> bool {
+        self.drafts.values().any(PrefabDraft::dirty)
+    }
+
+    /// Every prefab with unsaved edits, as the unsaved-changes prompt counts it.
+    pub fn read_unsaved(&self) -> Vec<super::UnsavedDraft> {
+        self.drafts
+            .iter()
+            .filter(|(_, d)| d.dirty())
+            .map(|(rel, d)| super::UnsavedDraft::Prefab {
+                path: rel.clone(),
+                definition: serde_json::to_value(&d.value).unwrap_or(Value::Null),
+                revision: d.revision,
+            })
+            .collect()
+    }
+
+    /// Holds `doc` as prefab `rel`'s draft, as a host reads it; `existed_on_disk` says whether
+    /// it came from the file. Nothing changes when `rel` is already open.
+    pub fn hold(&mut self, rel: &str, doc: PrefabDocument, existed_on_disk: bool) {
+        self.drafts
+            .entry(rel.to_owned())
+            .or_insert_with(|| PrefabDraft::new(doc, existed_on_disk));
+    }
+
+    /// Checks that prefab `rel` is open at `expected` (any revision when `None`).
+    pub fn checked(
+        &self,
+        rel: &str,
+        expected: Option<u64>,
+    ) -> Result<&PrefabDraft, PrefabDraftError> {
+        let draft = self.drafts.get(rel).ok_or_else(|| not_open(rel))?;
+        if let Some(expected) = expected
+            && expected != draft.revision
+        {
+            return Err(PrefabDraftError {
+                expected: Some(expected.to_string()),
+                actual: Some(draft.revision.to_string()),
+                ..PrefabDraftError::new(
+                    "revision_conflict",
+                    format!("Prefab `{rel}` changed since revision {expected}."),
+                    "expected_revision",
+                    "Read the prefab again and retry with its revision.",
+                )
+            });
+        }
+        Ok(draft)
+    }
+
+    /// Applies `op` to open prefab `rel`, the one edit path Studio's prefab tab and MCP's
+    /// `prefab_edit` share. `expected` refuses an edit made against an older revision;
+    /// `group` makes the edits of one Studio gesture one undo entry (agents send `None`);
+    /// `dry_run` answers as the edit would, changing nothing.
+    pub fn apply(
+        &mut self,
+        rel: &str,
+        expected: Option<u64>,
+        op: PrefabOp,
+        registry: &ComponentRegistry,
+        group: Option<u64>,
+        dry_run: bool,
+    ) -> Result<Applied, PrefabDraftError> {
+        self.checked(rel, expected)?;
+        if revisions_exhausted() {
+            return Err(PrefabDraftError::new(
+                "prefab_revision_exhausted",
+                "This process has used every prefab revision.",
+                "expected_revision",
+                "Save, then restart the editor or MCP session.",
+            ));
+        }
+        let held = self.drafts.get_mut(rel).ok_or_else(|| not_open(rel))?;
+        let mut scratch;
+        let draft = if dry_run {
+            scratch = held.clone();
+            &mut scratch
+        } else {
+            held
+        };
+        let changed = match op {
+            PrefabOp::Undo => {
+                let prev = draft.undo.pop_back().ok_or_else(|| {
+                    PrefabDraftError::new(
+                        "nothing_to_undo",
+                        format!("Prefab `{rel}` has no edit to undo."),
+                        "op",
+                        "Nothing to do.",
+                    )
+                })?;
+                draft.redo.push(std::mem::replace(&mut draft.value, prev));
+                draft.last_group = None;
+                draft.revision = next_revision();
+                true
+            }
+            PrefabOp::Redo => {
+                let next = draft.redo.pop().ok_or_else(|| {
+                    PrefabDraftError::new(
+                        "nothing_to_redo",
+                        format!("Prefab `{rel}` has no undone edit to redo."),
+                        "op",
+                        "Nothing to do.",
+                    )
+                })?;
+                if draft.undo.len() == PREFAB_UNDO_LIMIT {
+                    draft.undo.pop_front();
+                }
+                draft
+                    .undo
+                    .push_back(std::mem::replace(&mut draft.value, next));
+                draft.last_group = None;
+                draft.revision = next_revision();
+                true
+            }
+            op => {
+                let new = changed(registry, &draft.value, op)?;
+                let changed = new != draft.value;
+                draft.edit(new, group);
+                changed
+            }
+        };
+        Ok(Applied {
+            changed,
+            draft: draft.clone(),
+        })
+    }
+
+    /// Drops every prefab's unsaved edits and history, and their recovery copies.
+    pub fn discard_all(&mut self) {
+        for draft in self.drafts.values_mut() {
+            draft.discard();
+        }
+    }
+
+    /// Drops prefab `rel`'s unsaved edits, history and recovery copy: it is the file again.
+    pub fn discard(&mut self, rel: &str) {
+        if let Some(draft) = self.drafts.get_mut(rel) {
+            draft.discard();
+        }
+    }
+
+    /// Stops holding prefab `rel` (its tab closed). Unsaved edits are dropped with it; the
+    /// caller asks first.
+    pub fn close(&mut self, rel: &str) {
+        self.drafts.remove(rel);
+    }
+
+    /// Stops holding every prefab (another project opened).
+    pub fn clear(&mut self) {
+        self.drafts.clear();
+    }
+
+    /// Each open prefab, and whether its own `patina.behavior` uses `script`: what a script
+    /// rename re-points.
+    pub fn uses_script(&self, script: &str) -> Vec<(String, bool)> {
+        self.drafts
+            .iter()
+            .map(|(path, d)| {
+                (
+                    path.clone(),
+                    crate::file_ops::prefab_uses_script(&d.value, script),
+                )
+            })
+            .collect()
+    }
+
+    /// Points every open prefab's own `patina.behavior` from script `old` at `new`, as an
+    /// undoable, unsaved edit: the prefabs `only` names, or all when `None`. Returns the
+    /// prefabs changed.
+    pub fn point_script(&mut self, old: &str, new: &str, only: Option<&[&str]>) -> Vec<String> {
+        let mut updated = Vec::new();
+        for (path, draft) in &mut self.drafts {
+            if only.is_some_and(|only| !only.contains(&path.as_str())) {
+                continue;
+            }
+            if let Some(pointed) = crate::file_ops::point_prefab_reference(&draft.value, old, new) {
+                draft.edit(pointed, None);
+                updated.push(path.clone());
+            }
+        }
+        updated
+    }
+
+    /// Carries open prefab `old`'s draft to `new` (the file was renamed or moved). Its old
+    /// recovery copy is removed; the next autosave writes one beside the new file.
+    pub fn relocated(&mut self, old: &str, new: &str) {
+        if let Some(mut draft) = self.drafts.remove(old) {
+            draft.forget_recovery();
+            self.drafts.insert(new.to_owned(), draft);
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod disk {
+    use super::{Opened, PrefabDraft, PrefabDraftError, PrefabDrafts, SaveOutcome};
+    use crate::{ComponentRegistry, PrefabDocument, PrefabRegistry};
+    use std::path::{Path, PathBuf};
+
+    fn file(root: &Path, rel: &str) -> Result<PathBuf, PrefabDraftError> {
+        crate::project_path::confined_join(root, rel).map_err(|reason| {
+            PrefabDraftError::new(
+                "path_outside_project",
+                format!("Prefab `{rel}` is not a file inside the project: {reason}."),
+                "path",
+                "Name the prefab by its project-relative path (project_files lists them).",
+            )
+        })
+    }
+
+    fn unreadable(rel: &str, reason: impl std::fmt::Display) -> PrefabDraftError {
+        PrefabDraftError::new(
+            "prefab_unreadable",
+            format!("Prefab `{rel}` cannot be read: {reason}"),
+            "path",
+            "Fix the file, or restore it from a backup.",
+        )
+    }
+
+    /// The prefab file `rel` of the project at `root` now, or `None` when there is none.
+    fn read(root: &Path, rel: &str) -> Result<Option<PrefabDocument>, PrefabDraftError> {
+        let path = file(root, rel)?;
+        crate::document::read_regular_text(&path, super::MAX_PREFAB_BYTES)
+            .map_err(|e| unreadable(rel, e))?
+            .map(|text| PrefabDocument::from_json(&text).map_err(|e| unreadable(rel, e)))
+            .transpose()
+    }
+
+    impl PrefabDrafts {
+        /// Opens prefab `rel` of the project at `root` as a draft, as Studio's prefab tab does:
+        /// from its file, with unsaved edits from its crash-recovery copy coming back as an
+        /// undoable edit; or, with no file, from `fallback`'s prefab `id` (a built-in one).
+        /// Nothing changes when `rel` is already open.
+        pub fn open(
+            &mut self,
+            root: &Path,
+            rel: &str,
+            fallback: &PrefabRegistry,
+            id: &str,
+        ) -> Result<Opened, PrefabDraftError> {
+            if self.drafts.contains_key(rel) {
+                return Ok(Opened { recovered: false });
+            }
+            let path = file(root, rel)?;
+            let Some(doc) = read(root, rel)? else {
+                let doc = fallback.get(id).cloned().ok_or_else(|| {
+                    PrefabDraftError::new(
+                        "prefab_not_found",
+                        format!("Prefab `{rel}` has no file and no built-in prefab `{id}`."),
+                        "path",
+                        "Name a prefab project_files lists.",
+                    )
+                })?;
+                self.drafts
+                    .insert(rel.to_owned(), PrefabDraft::new(doc, false));
+                return Ok(Opened { recovered: false });
+            };
+            let mut draft = PrefabDraft::new(doc, true);
+            let recovered = crate::document::read_draft_recovery(&path, &path)
+                .and_then(|text| PrefabDocument::from_json(&text).ok())
+                .filter(|r| r.prefab_id == draft.saved.prefab_id && *r != draft.saved);
+            let opened = Opened {
+                recovered: recovered.is_some(),
+            };
+            if let Some(recovered) = recovered {
+                draft.edit(recovered, None);
+                draft.recovery = Some(path);
+            }
+            self.drafts.insert(rel.to_owned(), draft);
+            Ok(opened)
+        }
+
+        /// Writes open prefab `rel` to its file in the project at `root`, checking each
+        /// component against `registry` first. Refused when the file changed since the draft
+        /// read or last saved it (`prefab_changed_on_disk`), so neither Studio nor an agent
+        /// writes over the other's save or a change made outside. A draft with no unsaved
+        /// edits is not written. `dry_run` checks everything and writes nothing.
+        pub fn save(
+            &mut self,
+            root: &Path,
+            rel: &str,
+            expected: Option<u64>,
+            registry: &ComponentRegistry,
+            dry_run: bool,
+        ) -> Result<SaveOutcome, PrefabDraftError> {
+            let draft = self.checked(rel, expected)?;
+            if !draft.dirty() {
+                return Ok(SaveOutcome::Unchanged);
+            }
+            let path = file(root, rel)?;
+            let on_disk = read(root, rel);
+            let same = match &on_disk {
+                Ok(Some(doc)) => draft.existed_on_disk && *doc == draft.saved,
+                Ok(None) => !draft.existed_on_disk,
+                Err(_) => false,
+            };
+            if !same {
+                return Err(PrefabDraftError::new(
+                    "prefab_changed_on_disk",
+                    format!(
+                        "Prefab {rel} changed on disk or cannot be read. Reopen it to reload the file."
+                    ),
+                    "path",
+                    "Reopen the prefab to read the file, then make the edit again.",
+                ));
+            }
+            for (id, fields) in &draft.value.components {
+                if let Some(desc) = registry.get(id) {
+                    desc.validate_object(fields).map_err(|e| {
+                        PrefabDraftError::new(
+                            "prefab_field_invalid",
+                            e.to_string(),
+                            "component",
+                            "Fix or remove the field before saving.",
+                        )
+                    })?;
+                }
+            }
+            if dry_run {
+                return Ok(SaveOutcome::Written);
+            }
+            let draft = self
+                .drafts
+                .get_mut(rel)
+                .ok_or_else(|| super::not_open(rel))?;
+            draft.value.save_to_path(&path).map_err(|e| {
+                PrefabDraftError::new(
+                    "prefab_save_failed",
+                    format!("Prefab `{rel}` could not be written: {e}"),
+                    "path",
+                    "Check the folder is writable and has space, then save again.",
+                )
+            })?;
+            draft.forget_recovery();
+            let _ = std::fs::remove_file(crate::document::autosave_path_for(&path));
+            draft.saved = draft.value.clone();
+            draft.existed_on_disk = true;
+            draft.last_group = None;
+            Ok(SaveOutcome::Written)
+        }
+
+        /// Writes each unsaved prefab's crash-recovery copy in the project at `root`, as
+        /// Studio's one-minute autosave does. Returns a line for each that could not be written.
+        pub fn write_recovery_under(&mut self, root: &Path) -> Vec<String> {
+            let mut failures = Vec::new();
+            for (rel, draft) in self.drafts.iter_mut().filter(|(_, d)| d.dirty()) {
+                let written = crate::project_path::confined_join(root, rel).and_then(|path| {
+                    let text = draft.value.to_json_pretty().map_err(|e| e.to_string())?;
+                    crate::document::write_replacement(
+                        &crate::document::autosave_path_for(&path),
+                        |f| std::io::Write::write_all(f, text.as_bytes()),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    draft.recovery = Some(path);
+                    Ok(())
+                });
+                if let Err(e) = written {
+                    failures.push(format!("Autosave of prefab `{rel}` skipped: {e}"));
+                }
+            }
+            failures
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::PrefabRegistry;
+    use serde_json::json;
+
+    const REL: &str = "prefabs/crate.prefab.json";
+
+    fn registry() -> ComponentRegistry {
+        ComponentRegistry::with_engine_defaults()
+    }
+
+    fn crate_prefab() -> PrefabDocument {
+        PrefabDocument::new("prop.crate", "Crate", "Props")
+            .with_component(
+                "engine.collider2d",
+                (registry().get("engine.collider2d").unwrap().default_json)(),
+            )
+            .with_component("x.plugin", json!({"kept": [1, 2]}))
+    }
+
+    fn held() -> PrefabDrafts {
+        let mut drafts = PrefabDrafts::new();
+        drafts.hold(REL, crate_prefab(), false);
+        drafts
+    }
+
+    fn sensor(value: Value) -> PrefabOp {
+        PrefabOp::Field {
+            component: "engine.collider2d".into(),
+            field: "sensor".into(),
+            value,
+        }
+    }
+
+    fn refused(drafts: &mut PrefabDrafts, op: PrefabOp) -> &'static str {
+        let before = drafts.get(REL).unwrap().clone();
+        let code = drafts
+            .apply(REL, None, op, &registry(), None, false)
+            .unwrap_err()
+            .code;
+        let after = drafts.get(REL).unwrap();
+        assert_eq!(after.value(), before.value(), "{code}: nothing changed");
+        assert_eq!(after.revision(), before.revision(), "{code}");
+        assert_eq!(after.history(), before.history(), "{code}");
+        code
+    }
+
+    /// Each edit is checked against the registry and refused with a stable code, changing
+    /// nothing; a component from a missing plugin is kept as it is.
+    #[test]
+    fn an_edit_the_registry_does_not_allow_is_refused_and_changes_nothing() {
+        let mut d = held();
+        let field = |component: &str, field: &str, value| PrefabOp::Field {
+            component: component.into(),
+            field: field.into(),
+            value,
+        };
+        for (op, code) in [
+            (sensor(json!("yes")), "prefab_field_invalid"),
+            (
+                field("engine.collider2d", "radius", json!(1)),
+                "prefab_field_unknown",
+            ),
+            (
+                field("engine.name", "name", json!("x")),
+                "prefab_component_missing",
+            ),
+            (
+                field("x.plugin", "kept", json!(3)),
+                "prefab_component_unavailable",
+            ),
+            (
+                PrefabOp::RemoveComponent("x.plugin".into()),
+                "prefab_component_unavailable",
+            ),
+            (
+                PrefabOp::RemoveComponent("engine.name".into()),
+                "prefab_component_missing",
+            ),
+            (
+                PrefabOp::AddComponent("engine.collider2d".into()),
+                "prefab_component_present",
+            ),
+            (
+                PrefabOp::AddComponent("x.nope".into()),
+                "prefab_component_unknown",
+            ),
+            (
+                PrefabOp::Thumbnail(Some("../outside.png".into())),
+                "prefab_thumbnail_invalid",
+            ),
+            (PrefabOp::Undo, "nothing_to_undo"),
+            (PrefabOp::Redo, "nothing_to_redo"),
+        ] {
+            assert_eq!(refused(&mut d, op.clone()), code, "{op:?}");
+        }
+        let big = "x".repeat(usize::try_from(MAX_PREFAB_BYTES).unwrap());
+        assert_eq!(
+            refused(&mut d, PrefabOp::DisplayName(big)),
+            "prefab_too_large"
+        );
+        assert_eq!(
+            d.apply(
+                "prefabs/other.prefab.json",
+                None,
+                PrefabOp::Undo,
+                &registry(),
+                None,
+                false
+            )
+            .unwrap_err()
+            .code,
+            "prefab_not_open"
+        );
+    }
+
+    /// A stale revision is refused naming both revisions; a dry run answers as the edit would
+    /// and changes nothing; every change gets a new revision, and undo and redo walk back and
+    /// forth.
+    #[test]
+    fn revisions_dry_runs_undo_and_redo() {
+        let mut d = held();
+        let r0 = d.get(REL).unwrap().revision();
+        let dry = d
+            .apply(REL, Some(r0), sensor(json!(true)), &registry(), None, true)
+            .unwrap();
+        assert!(dry.changed);
+        assert_eq!(
+            dry.draft.value().components["engine.collider2d"]["sensor"],
+            true
+        );
+        assert_eq!(
+            d.get(REL).unwrap().revision(),
+            r0,
+            "a dry run changes nothing"
+        );
+        assert!(!d.get(REL).unwrap().dirty());
+
+        let r1 = d
+            .apply(REL, Some(r0), sensor(json!(true)), &registry(), None, false)
+            .unwrap();
+        let r1 = r1.draft.revision();
+        assert_ne!(r1, r0);
+        let stale = d
+            .apply(REL, Some(r0), PrefabOp::Undo, &registry(), None, false)
+            .unwrap_err();
+        assert_eq!(stale.code, "revision_conflict");
+        assert_eq!(stale.expected, Some(r0.to_string()));
+        assert_eq!(stale.actual, Some(r1.to_string()));
+
+        // Setting the same value again is no edit.
+        let same = d
+            .apply(REL, Some(r1), sensor(json!(true)), &registry(), None, false)
+            .unwrap();
+        assert!(!same.changed);
+        assert_eq!(same.draft.revision(), r1);
+        assert_eq!(d.get(REL).unwrap().history(), (1, 0));
+
+        let undone = d
+            .apply(REL, Some(r1), PrefabOp::Undo, &registry(), None, false)
+            .unwrap();
+        assert_eq!(undone.draft.value(), &crate_prefab());
+        assert!(!undone.draft.dirty());
+        assert_eq!(undone.draft.history(), (0, 1));
+        let redone = d
+            .apply(REL, None, PrefabOp::Redo, &registry(), None, false)
+            .unwrap();
+        assert_eq!(
+            redone.draft.value().components["engine.collider2d"]["sensor"],
+            true
+        );
+        let revs = [r0, r1, undone.draft.revision(), redone.draft.revision()];
+        assert!(revs.windows(2).all(|w| w[0] != w[1]), "{revs:?}");
+
+        // Add, name, category, thumbnail and remove are edits too.
+        for op in [
+            PrefabOp::AddComponent("engine.name".into()),
+            PrefabOp::DisplayName("Big crate".into()),
+            PrefabOp::Category("Boxes".into()),
+            PrefabOp::Thumbnail(Some("art/crate.png".into())),
+            PrefabOp::RemoveComponent("engine.name".into()),
+            PrefabOp::Thumbnail(None),
+        ] {
+            assert!(
+                d.apply(REL, None, op, &registry(), None, false)
+                    .unwrap()
+                    .changed
+            );
+        }
+        let v = d.get(REL).unwrap().value().clone();
+        assert_eq!(
+            (v.display_name.as_str(), v.category.as_str()),
+            ("Big crate", "Boxes")
+        );
+        assert!(!v.components.contains_key("engine.name"));
+        assert_eq!(v.components["x.plugin"], json!({"kept": [1, 2]}), "kept");
+        assert_eq!(d.get(REL).unwrap().history(), (7, 0));
+    }
+
+    /// One gesture is one undo entry; the history keeps at most its limit.
+    #[test]
+    fn a_gesture_is_one_undo_entry_and_the_history_is_bounded() {
+        let mut d = held();
+        for i in 0..5 {
+            let op = PrefabOp::Field {
+                component: "engine.collider2d".into(),
+                field: "size".into(),
+                value: json!([f64::from(i) + 1.0, 1.0]),
+            };
+            d.apply(REL, None, op, &registry(), Some(7), false).unwrap();
+        }
+        assert_eq!(d.get(REL).unwrap().history(), (1, 0));
+        for i in 0..(PREFAB_UNDO_LIMIT + 10) {
+            let name = format!("Crate {i}");
+            d.apply(
+                REL,
+                None,
+                PrefabOp::DisplayName(name),
+                &registry(),
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        assert_eq!(d.get(REL).unwrap().history(), (PREFAB_UNDO_LIMIT, 0));
+    }
+
+    /// Save writes only over the file the draft read; a file changed since, or one that appeared
+    /// for a draft made from a built-in prefab, is refused and left as it is. A dry run writes
+    /// nothing, and a clean draft is not written.
+    #[test]
+    fn a_save_never_writes_over_a_file_changed_since_it_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join(REL);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        crate_prefab().save_to_path(&file).unwrap();
+        let mut reg = PrefabRegistry::new();
+        reg.register(crate_prefab());
+        let mut d = PrefabDrafts::new();
+        assert!(!d.open(root, REL, &reg, "prop.crate").unwrap().recovered);
+        assert!(d.get(REL).unwrap().existed_on_disk());
+        assert_eq!(
+            d.save(root, REL, None, &registry(), false).unwrap(),
+            SaveOutcome::Unchanged
+        );
+        d.apply(REL, None, sensor(json!(true)), &registry(), None, false)
+            .unwrap();
+        let before = std::fs::read(&file).unwrap();
+        assert_eq!(
+            d.save(root, REL, None, &registry(), true).unwrap(),
+            SaveOutcome::Written
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "a dry run writes nothing"
+        );
+
+        // Another program saves the prefab: this draft's save is refused, the file kept.
+        let mut theirs = crate_prefab();
+        theirs.category = "Theirs".into();
+        theirs.save_to_path(&file).unwrap();
+        let other = std::fs::read(&file).unwrap();
+        assert_eq!(
+            d.save(root, REL, None, &registry(), false)
+                .unwrap_err()
+                .code,
+            "prefab_changed_on_disk"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), other);
+        assert!(d.get(REL).unwrap().dirty());
+
+        // Back as it was read: the save writes, and the next save checks against that.
+        crate_prefab().save_to_path(&file).unwrap();
+        d.save(root, REL, None, &registry(), false).unwrap();
+        let saved = PrefabDocument::from_json(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved.components["engine.collider2d"]["sensor"], true);
+        assert_eq!(saved.components["x.plugin"], json!({"kept": [1, 2]}));
+        assert!(!d.get(REL).unwrap().dirty());
+
+        // A draft from a built-in prefab does not write over a file that appeared since.
+        let built_in = "prefabs/built.prefab.json";
+        let mut d = PrefabDrafts::new();
+        d.open(root, built_in, &reg, "prop.crate").unwrap();
+        assert!(!d.get(built_in).unwrap().existed_on_disk());
+        d.apply(
+            built_in,
+            None,
+            PrefabOp::Category("Mine".into()),
+            &registry(),
+            None,
+            false,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(built_in),
+            crate_prefab().to_json_pretty().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            d.save(root, built_in, None, &registry(), false)
+                .unwrap_err()
+                .code,
+            "prefab_changed_on_disk"
+        );
+        assert_eq!(
+            d.open(root, "../out.prefab.json", &reg, "prop.crate")
+                .unwrap_err()
+                .code,
+            "path_outside_project"
+        );
+    }
+
+    /// A revision from a draft that was closed and opened again is not the new draft's.
+    #[test]
+    fn a_reopened_prefab_never_reuses_a_revision() {
+        let mut d = held();
+        let old = d.get(REL).unwrap().revision();
+        d.close(REL);
+        d.hold(REL, crate_prefab(), false);
+        let refused = d
+            .apply(
+                REL,
+                Some(old),
+                PrefabOp::DisplayName("x".into()),
+                &registry(),
+                None,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, "revision_conflict");
+    }
+}

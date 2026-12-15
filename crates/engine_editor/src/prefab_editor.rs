@@ -2,112 +2,48 @@
 //! defaults through the shared registry; instance overrides stay attached to their scene.
 use crate::StudioState;
 use crate::project_files::{OpenTabKind, ProjectItemKind};
-use engine_scene::{PrefabDocument, SceneSdkError};
-use std::collections::VecDeque;
-
-pub(crate) struct PrefabDraft {
-    pub value: PrefabDocument,
-    saved: PrefabDocument,
-    #[cfg(not(target_family = "wasm"))]
-    existed_on_disk: bool,
-    undo: VecDeque<PrefabDocument>,
-    redo: Vec<PrefabDocument>,
-    last_group: Option<u64>,
-    /// The prefab file whose crash-recovery file this draft last wrote.
-    #[cfg(not(target_family = "wasm"))]
-    recovery: Option<std::path::PathBuf>,
-}
-
-impl PrefabDraft {
-    fn new(value: PrefabDocument, existed_on_disk: bool) -> Self {
-        #[cfg(target_family = "wasm")]
-        let _ = existed_on_disk;
-        Self {
-            saved: value.clone(),
-            value,
-            #[cfg(not(target_family = "wasm"))]
-            existed_on_disk,
-            undo: VecDeque::new(),
-            redo: Vec::new(),
-            last_group: None,
-            #[cfg(not(target_family = "wasm"))]
-            recovery: None,
-        }
-    }
-    /// Write the unsaved draft as `file`'s crash-recovery file.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn write_recovery(&mut self, file: &std::path::Path) -> Result<(), String> {
-        let text = self.value.to_json_pretty().map_err(|e| e.to_string())?;
-        crate::draft_recovery::write(file, text.as_bytes())?;
-        self.recovery = Some(file.to_path_buf());
-        Ok(())
-    }
-    /// Remove the crash-recovery file this draft wrote, if any: it was saved, discarded or
-    /// moved.
-    pub fn forget_recovery(&mut self) {
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(file) = self.recovery.take() {
-            crate::draft_recovery::remove(&file);
-        }
-    }
-    #[cfg(not(target_family = "wasm"))]
-    pub fn history(&self) -> (usize, usize) {
-        (self.undo.len(), self.redo.len())
-    }
-    pub fn dirty(&self) -> bool {
-        self.saved != self.value
-    }
-    pub fn discard(&mut self) {
-        self.forget_recovery();
-        self.value.clone_from(&self.saved);
-        self.undo.clear();
-        self.redo.clear();
-        self.last_group = None;
-    }
-    pub fn edit(&mut self, new: PrefabDocument, group: Option<u64>) {
-        if self.value == new {
-            return;
-        }
-        if group.is_none() || self.last_group != group {
-            if self.undo.len() == 128 {
-                self.undo.pop_front();
-            }
-            self.undo.push_back(self.value.clone());
-        }
-        self.value = new;
-        self.last_group = group;
-        self.redo.clear();
-    }
-    pub fn undo(&mut self) -> Option<String> {
-        let prev = self.undo.pop_back()?;
-        self.redo.push(std::mem::replace(&mut self.value, prev));
-        self.last_group = None;
-        Some("Edit prefab".into())
-    }
-    pub fn redo(&mut self) -> Option<String> {
-        let next = self.redo.pop()?;
-        self.undo
-            .push_back(std::mem::replace(&mut self.value, next));
-        self.last_group = None;
-        Some("Edit prefab".into())
-    }
-}
+use engine_scene::SceneSdkError;
+use engine_scene::drafts::{PrefabDraftError, PrefabOp};
 
 impl StudioState {
-    pub(crate) fn active_prefab_draft(&mut self) -> Option<&mut PrefabDraft> {
-        let tab = self.files.open_tabs.get(self.files.active_tab)?;
-        match tab {
+    /// The path of the prefab the active tab shows, when it is open as a draft.
+    pub(crate) fn active_prefab_path(&self) -> Option<String> {
+        match self.files.open_tabs.get(self.files.active_tab)? {
             OpenTabKind::AssetPreview {
                 rel_path,
                 kind: ProjectItemKind::Prefab,
                 is_missing: false,
-            } => self.prefab_drafts.get_mut(rel_path),
+            } if self.prefab_drafts.contains(rel_path) => Some(rel_path.clone()),
             _ => None,
         }
     }
 
+    /// One edit to open prefab `path`, through the edit path MCP's `prefab_edit` uses. One
+    /// gesture (`group`) is one undo entry. Returns whether the prefab changed.
+    pub(crate) fn edit_prefab(
+        &mut self,
+        path: &str,
+        op: PrefabOp,
+        group: Option<u64>,
+    ) -> Result<bool, PrefabDraftError> {
+        self.prefab_drafts
+            .apply(path, None, op, &self.registry, group, false)
+            .map(|applied| applied.changed)
+    }
+
+    /// Undoes or redoes the active prefab tab's newest edit (`Ctrl+Z`, `Ctrl+Y`): `None` when
+    /// no prefab tab is active, `Some(None)` when there is nothing to take back.
+    pub(crate) fn prefab_history_step(&mut self, op: PrefabOp) -> Option<Option<String>> {
+        let path = self.active_prefab_path()?;
+        Some(
+            self.edit_prefab(&path, op, None)
+                .ok()
+                .map(|_| "Edit prefab".to_owned()),
+        )
+    }
+
     pub(crate) fn open_prefab_draft(&mut self, path: &str) -> Result<(), SceneSdkError> {
-        if self.prefab_drafts.contains_key(path) {
+        if self.prefab_drafts.contains(path) {
             return Ok(());
         }
         let entry = self
@@ -115,83 +51,72 @@ impl StudioState {
             .entries
             .get(path)
             .ok_or_else(|| SceneSdkError::Io(format!("Unknown prefab file {path}")))?;
+        let id = entry
+            .placeable_prefab
+            .clone()
+            .unwrap_or_else(|| path.to_owned());
         #[cfg(not(target_family = "wasm"))]
-        if let Some(root) = &self.files.project_root {
-            let file = root.join(path);
-            match std::fs::read_to_string(&file) {
-                Ok(data) => {
-                    let document = PrefabDocument::from_json(&data)?;
-                    self.prefabs.register(document.clone());
-                    let mut draft = PrefabDraft::new(document, true);
-                    // Edits that were unsaved when Studio stopped come back unsaved.
-                    let recovered = crate::draft_recovery::read(&file, &file)
-                        .and_then(|text| PrefabDocument::from_json(&text).ok())
-                        .filter(|r| r.prefab_id == draft.saved.prefab_id && *r != draft.saved);
-                    if let Some(recovered) = recovered {
-                        draft.edit(recovered, None);
-                        draft.recovery = Some(file);
-                        self.log(
-                            crate::state::LogLevel::Warn,
-                            format!(
-                                "Recovered unsaved edits to prefab `{path}` from its autosave. \
-                                 Save to keep them, or discard to return to the file on disk."
-                            ),
-                        );
-                    }
-                    self.prefab_drafts.insert(path.into(), draft);
-                    return Ok(());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(SceneSdkError::Io(e.to_string())),
+        if let Some(root) = self.files.project_root.clone() {
+            let opened = self
+                .prefab_drafts
+                .open(&root, path, &self.prefabs, &id)
+                .map_err(|e| SceneSdkError::Io(e.message))?;
+            if let Some(draft) = self.prefab_drafts.get(path)
+                && draft.existed_on_disk()
+            {
+                self.prefabs.register(draft.saved().clone());
             }
+            if opened.recovered {
+                // Edits that were unsaved when Studio stopped come back unsaved.
+                self.log(
+                    crate::state::LogLevel::Warn,
+                    format!(
+                        "Recovered unsaved edits to prefab `{path}` from its autosave. \
+                         Save to keep them, or discard to return to the file on disk."
+                    ),
+                );
+            }
+            return Ok(());
         }
-        let id = entry.placeable_prefab.as_deref().unwrap_or(path);
         let doc = self
             .prefabs
-            .get(id)
-            .ok_or_else(|| SceneSdkError::UnknownPrefab(id.into()))?;
-        self.prefab_drafts
-            .insert(path.into(), PrefabDraft::new(doc.clone(), false));
+            .get(&id)
+            .ok_or_else(|| SceneSdkError::UnknownPrefab(id.clone()))?;
+        self.prefab_drafts.hold(path, doc.clone(), false);
         Ok(())
     }
 
+    /// Saves open prefab `path` through the save MCP's `prefab_edit` uses, then has the map
+    /// use its new defaults.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_prefab_draft(&mut self, path: &str) -> Result<(), SceneSdkError> {
         let draft = self
             .prefab_drafts
-            .get_mut(path)
+            .get(path)
             .ok_or_else(|| SceneSdkError::Io(format!("Prefab tab {path} is unavailable")))?;
         if !draft.dirty() {
             return Ok(());
         }
-        let root = self.files.project_root.as_ref().ok_or_else(|| {
+        let root = self.files.project_root.clone().ok_or_else(|| {
             SceneSdkError::Io("Open a project folder to save prefab edits".into())
         })?;
-        let file = root.join(path);
-        match std::fs::read_to_string(&file) {
-            Ok(raw) if draft.existed_on_disk && PrefabDocument::from_json(&raw)? == draft.saved => {
-            }
-            Err(e) if !draft.existed_on_disk && e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) | Err(_) => {
-                return Err(SceneSdkError::Io(format!(
-                    "Prefab {path} changed on disk or cannot be read. Reopen it to reload the file."
-                )));
-            }
+        let saved = self
+            .prefab_drafts
+            .save(&root, path, None, &self.registry, false)
+            .map_err(|e| SceneSdkError::Io(e.message))?;
+        if saved == engine_scene::drafts::prefab::SaveOutcome::Written {
+            self.after_prefab_saved(path);
         }
-        for (id, fields) in &draft.value.components {
-            if let Some(desc) = self.registry.get(id) {
-                desc.validate_object(fields)?;
-            }
-        }
-        draft.value.save_to_path(&file)?;
-        draft.forget_recovery();
-        crate::draft_recovery::remove(&file);
-        self.prefabs.register(draft.value.clone());
-        draft.saved = draft.value.clone();
-        draft.existed_on_disk = true;
-        draft.last_group = None;
-        self.refresh_validation();
         Ok(())
+    }
+
+    /// Registers saved prefab `path`'s new defaults for the map, and checks the map again.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn after_prefab_saved(&mut self, path: &str) {
+        if let Some(draft) = self.prefab_drafts.get(path) {
+            self.prefabs.register(draft.saved().clone());
+        }
+        self.refresh_validation();
     }
 }
 
@@ -208,11 +133,9 @@ pub(crate) fn draw_tab(
             ui.label("Prefab could not be loaded");
             return;
         };
-        let mut value = draft.value.clone();
-        let can_undo = !draft.undo.is_empty();
-        let can_redo = !draft.redo.is_empty();
+        let (undo, redo) = draft.history();
         let dirty = draft.dirty();
-        ui.heading(&value.prefab_id);
+        ui.heading(&draft.value().prefab_id);
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(dirty, egui::Button::new("Save prefab"))
@@ -222,48 +145,62 @@ pub(crate) fn draw_tab(
                     studio.save_prefab_draft(path).err().map(|e| e.to_string());
             }
             if ui
-                .add_enabled(can_undo, egui::Button::new("Undo"))
+                .add_enabled(undo > 0, egui::Button::new("Undo"))
                 .clicked()
-                && let Some(draft) = studio.prefab_drafts.get_mut(path)
             {
-                draft.undo();
+                studio.last_error_banner = studio
+                    .edit_prefab(path, PrefabOp::Undo, None)
+                    .err()
+                    .map(|e| e.to_string());
             }
             if ui
-                .add_enabled(can_redo, egui::Button::new("Redo"))
+                .add_enabled(redo > 0, egui::Button::new("Redo"))
                 .clicked()
-                && let Some(draft) = studio.prefab_drafts.get_mut(path)
             {
-                draft.redo();
+                studio.last_error_banner = studio
+                    .edit_prefab(path, PrefabOp::Redo, None)
+                    .err()
+                    .map(|e| e.to_string());
             }
         });
         if let Some(msg) = &studio.last_error_banner {
             ui.colored_label(ui.visuals().error_fg_color, msg);
         }
-        // Re-read after history actions. Unchanged controls never create a history entry. A save
-        // or reload can drop the draft in between; the next frame shows that.
+        // Re-read after history actions. Unchanged controls make no edit. A save or reload can
+        // drop the draft in between; the next frame shows that.
         let Some(draft) = studio.prefab_drafts.get(path) else {
             return;
         };
-        value.clone_from(&draft.value);
-        let mut group = None;
+        let value = draft.value().clone();
+        // Each control's change is one edit through the shared edit path, made after the
+        // controls are drawn.
+        let mut edits: Vec<(PrefabOp, Option<u64>)> = Vec::new();
         egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut name = value.display_name.clone();
             ui.horizontal(|ui| {
                 ui.label("Name");
-                ui.text_edit_singleline(&mut value.display_name);
+                if ui.text_edit_singleline(&mut name).changed() {
+                    edits.push((PrefabOp::DisplayName(name), None));
+                }
             });
+            let mut category = value.category.clone();
             ui.horizontal(|ui| {
                 ui.label("Category");
-                ui.text_edit_singleline(&mut value.category);
+                if ui.text_edit_singleline(&mut category).changed() {
+                    edits.push((PrefabOp::Category(category), None));
+                }
             });
             let mut thumbnail = value.thumbnail.clone().unwrap_or_default();
             ui.horizontal(|ui| {
                 ui.label("Thumbnail");
                 if ui.text_edit_singleline(&mut thumbnail).changed() {
-                    value.thumbnail = (!thumbnail.is_empty()).then_some(thumbnail);
+                    edits.push((
+                        PrefabOp::Thumbnail((!thumbnail.is_empty()).then_some(thumbnail)),
+                        None,
+                    ));
                 }
             });
-            let mut remove = None;
-            for (id, obj) in &mut value.components {
+            for (id, obj) in &value.components {
                 ui.push_id((path, id), |ui| {
                     let Some(desc) = studio.registry.get(id).cloned() else {
                         ui.label(format!("{id} (plugin unavailable)"));
@@ -273,7 +210,7 @@ pub(crate) fn draw_tab(
                     ui.horizontal(|ui| {
                         ui.strong(desc.display_name);
                         if ui.button("Remove").clicked() {
-                            remove = Some(id.clone());
+                            edits.push((PrefabOp::RemoveComponent(id.clone()), None));
                         }
                     });
                     for field in desc.fields.iter().filter(|f| !f.hidden) {
@@ -293,31 +230,34 @@ pub(crate) fn draw_tab(
                                 &mut || studio.start_gesture(),
                             ) && field.validate(id, &v).is_ok()
                             {
-                                obj[field.name] = v;
-                                group = g;
+                                edits.push((
+                                    PrefabOp::Field {
+                                        component: id.clone(),
+                                        field: field.name.to_owned(),
+                                        value: v,
+                                    },
+                                    g,
+                                ));
                             }
                         });
                     }
                 });
-            }
-            if let Some(id) = remove {
-                value.components.remove(&id);
             }
             ui.menu_button("Add component", |ui| {
                 for desc in studio.registry.iter() {
                     if !value.components.contains_key(desc.stable_id)
                         && ui.button(desc.display_name).clicked()
                     {
-                        value
-                            .components
-                            .insert(desc.stable_id.into(), (desc.default_json)());
+                        edits.push((PrefabOp::AddComponent(desc.stable_id.to_owned()), None));
                         ui.close();
                     }
                 }
             });
         });
-        if let Some(draft) = studio.prefab_drafts.get_mut(path) {
-            draft.edit(value, group);
+        for (op, group) in edits {
+            if let Err(e) = studio.edit_prefab(path, op, group) {
+                studio.last_error_banner = Some(e.to_string());
+            }
         }
     });
 }
@@ -326,10 +266,29 @@ pub(crate) fn draw_tab(
 mod tests {
     use super::*;
     use crate::CommandAction;
+    use engine_scene::PrefabDocument;
     use serde_json::json;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn value(studio: &StudioState, path: &str) -> engine_scene::PrefabDocument {
+        studio.prefab_drafts.get(path).unwrap().value().clone()
+    }
+
+    fn set_name(studio: &mut StudioState, path: &str, name: &str) {
+        studio
+            .edit_prefab(
+                path,
+                PrefabOp::Field {
+                    component: "sample.npc".into(),
+                    field: "display_name".into(),
+                    value: json!(name),
+                },
+                None,
+            )
+            .unwrap();
+    }
 
     fn studio_with_prefab_file(root: &std::path::Path, path: &str) -> StudioState {
         let mut studio = StudioState::new_with_sample();
@@ -355,10 +314,8 @@ mod tests {
             .save_to_path(&file)
             .unwrap();
         studio.open_project_file(path);
-        let draft = studio.active_prefab_draft().unwrap();
-        let mut edited = draft.value.clone();
-        edited.components.get_mut("sample.npc").unwrap()["display_name"] = json!("Unsaved default");
-        draft.edit(edited.clone(), None);
+        set_name(&mut studio, path, "Unsaved default");
+        let edited = value(&studio, path);
         assert!(studio.is_project_path_dirty(path));
         assert!(!studio.undo.is_dirty());
         studio.tick_autosave(61.0);
@@ -370,11 +327,12 @@ mod tests {
         let on_disk = fs::read_to_string(&file).unwrap();
         let mut next = studio_with_prefab_file(dir.path(), path);
         next.open_project_file(path);
-        assert_eq!(next.active_prefab_draft().unwrap().value, edited);
+        assert_eq!(value(&next, path), edited);
         assert!(next.is_project_path_dirty(path));
         assert_eq!(fs::read_to_string(&file).unwrap(), on_disk);
         // Discarding returns to the file and forgets the recovery.
-        next.active_prefab_draft().unwrap().discard();
+        let tab = next.files.active_tab;
+        next.force_discard_and_close_tab(tab);
         assert!(!sidecar.exists());
 
         // Saving clears it too.
@@ -477,10 +435,8 @@ mod tests {
             .unwrap();
         studio.open_project_file(path);
         let tab = studio.files.active_tab;
-        let draft = studio.active_prefab_draft().unwrap();
-        let mut edited = draft.value.clone();
-        edited.components.get_mut("sample.npc").unwrap()["display_name"] = json!("Changed default");
-        draft.edit(edited.clone(), None);
+        set_name(&mut studio, path, "Changed default");
+        let edited = value(&studio, path);
         assert!(studio.is_project_path_dirty(path));
         let renamed = studio.rename_project_file(path, "resident").unwrap();
         assert_eq!(renamed, "prefabs/resident.prefab.json");
@@ -517,10 +473,9 @@ mod tests {
             );
         }
         studio.open_project_file(path);
-        let draft = studio.active_prefab_draft().unwrap();
-        let mut changed = draft.value.clone();
-        changed.category = "People".into();
-        draft.edit(changed, None);
+        studio
+            .edit_prefab(path, PrefabOp::Category("People".into()), None)
+            .unwrap();
         initial.save_to_path(&file).unwrap();
         studio.execute_command_action(CommandAction::SaveScene);
         assert!(
@@ -534,7 +489,7 @@ mod tests {
         let tab = studio.files.active_tab;
         studio.force_discard_and_close_tab(tab);
         studio.open_project_file(path);
-        assert_eq!(studio.active_prefab_draft().unwrap().value, initial);
+        assert_eq!(value(&studio, path), initial);
         assert_eq!(studio.prefabs.get(id), Some(&initial));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -570,10 +525,7 @@ mod tests {
         let mut studio = studio_with_prefab_file(dir.path(), path);
         let original = villager_with_unknown_keys(&studio, &file);
         studio.open_project_file(path);
-        let draft = studio.active_prefab_draft().unwrap();
-        let mut edited = draft.value.clone();
-        edited.components.get_mut("sample.npc").unwrap()["display_name"] = json!("Unsaved default");
-        draft.edit(edited, None);
+        set_name(&mut studio, path, "Unsaved default");
 
         // The recovery file carries the keys, and recovering it then saving keeps them.
         studio.tick_autosave(61.0);
@@ -596,10 +548,8 @@ mod tests {
 
         // A second edit and save in the same session passes the external-change check and
         // keeps them too; a further load and save writes the same bytes.
-        let draft = next.active_prefab_draft().unwrap();
-        let mut renamed = draft.value.clone();
-        renamed.category = "People".into();
-        draft.edit(renamed, None);
+        next.edit_prefab(path, PrefabOp::Category("People".into()), None)
+            .unwrap();
         next.save_prefab_draft(path).unwrap();
         let text = fs::read_to_string(&file).unwrap();
         let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -629,21 +579,21 @@ mod tests {
         fs::write(&file, serde_json::to_string_pretty(&v).unwrap()).unwrap();
         let on_disk = fs::read_to_string(&file).unwrap();
         studio.open_project_file(path);
-        let draft = studio.active_prefab_draft().unwrap();
-        assert_eq!(draft.value.components["sample.npc"]["x_mood"], 0.25);
-        let mut edited = draft.value.clone();
-        edited.category = "People".into();
-        draft.edit(edited, None);
+        assert_eq!(
+            value(&studio, path).components["sample.npc"]["x_mood"],
+            0.25
+        );
+        studio
+            .edit_prefab(path, PrefabOp::Category("People".into()), None)
+            .unwrap();
         studio.tick_autosave(61.0);
         let sidecar = engine_scene::document::autosave_path_for(&file);
         assert_eq!(
             read_json(&sidecar)["components"]["sample.npc"]["x_mood"],
             0.25
         );
-        assert!(matches!(
-            studio.save_prefab_draft(path),
-            Err(SceneSdkError::UnknownField { ref field, .. }) if field == "x_mood"
-        ));
+        let refused = studio.save_prefab_draft(path).unwrap_err().to_string();
+        assert!(refused.contains("x_mood"), "{refused}");
         assert_eq!(fs::read_to_string(&file).unwrap(), on_disk);
         assert!(sidecar.exists());
         assert!(studio.is_project_path_dirty(path));

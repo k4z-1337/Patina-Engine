@@ -1173,7 +1173,7 @@ pub struct StudioState {
     /// An undo or redo from the Undo History panel waiting for the user to confirm that the
     /// entries it needs go too (ADR-0014 (g): a cascade is never silent).
     pub history_prompt: Option<HistoryPrompt>,
-    pub(crate) prefab_drafts: BTreeMap<String, crate::prefab_editor::PrefabDraft>,
+    pub(crate) prefab_drafts: engine_scene::drafts::PrefabDrafts,
     /// Cached import checks for the scene's imported sprites and tilemaps (Problems list).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) import_checks: engine_sprite::project_checks::ImportChecks,
@@ -1323,7 +1323,7 @@ impl StudioState {
             session_wake: None,
             #[cfg(not(target_family = "wasm"))]
             session_dir: None,
-            prefab_drafts: BTreeMap::new(),
+            prefab_drafts: engine_scene::drafts::PrefabDrafts::new(),
             history_prompt: None,
             #[cfg(not(target_family = "wasm"))]
             import_checks: Default::default(),
@@ -1939,9 +1939,7 @@ impl StudioState {
             for d in self.loop_drafts.values_mut() {
                 d.discard();
             }
-            for d in self.prefab_drafts.values_mut() {
-                d.discard();
-            }
+            self.prefab_drafts.discard_all();
             self.modal = None;
             return Ok(());
         }
@@ -1961,9 +1959,7 @@ impl StudioState {
             for d in self.loop_drafts.values_mut() {
                 d.discard();
             }
-            for d in self.prefab_drafts.values_mut() {
-                d.discard();
-            }
+            self.prefab_drafts.discard_all();
         }
         self.execute_pending_destructive_action(pending)?;
         self.modal = None;
@@ -3474,7 +3470,7 @@ impl StudioState {
         if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
             self.files.open_tabs.get(self.files.active_tab)
         {
-            let label = if self.prefab_drafts.contains_key(rel_path) {
+            let label = if self.prefab_drafts.contains(rel_path) {
                 "Edit prefab"
             } else {
                 "Edit loop points"
@@ -3488,8 +3484,8 @@ impl StudioState {
     /// as [`Self::history_prompt`] for the user to confirm with what goes with it.
     pub fn undo(&mut self) -> Result<Option<String>, SceneSdkError> {
         self.guard_not_playing("Undo")?;
-        if let Some(draft) = self.active_prefab_draft() {
-            return Ok(draft.undo());
+        if let Some(step) = self.prefab_history_step(engine_scene::drafts::PrefabOp::Undo) {
+            return Ok(step);
         }
         if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
             self.files.open_tabs.get(self.files.active_tab)
@@ -3687,8 +3683,8 @@ impl StudioState {
     /// [`Self::undo`] does.
     pub fn redo(&mut self) -> Result<Option<String>, SceneSdkError> {
         self.guard_not_playing("Redo")?;
-        if let Some(draft) = self.active_prefab_draft() {
-            return Ok(draft.redo());
+        if let Some(step) = self.prefab_history_step(engine_scene::drafts::PrefabOp::Redo) {
+            return Ok(step);
         }
         if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
             self.files.open_tabs.get(self.files.active_tab)
@@ -3816,9 +3812,7 @@ impl StudioState {
             for d in self.loop_drafts.values_mut() {
                 d.discard();
             }
-            for d in self.prefab_drafts.values_mut() {
-                d.discard();
-            }
+            self.prefab_drafts.discard_all();
             self.parked_maps
                 .retain(|name, map| name != &key && !map.undo.is_dirty());
         }
@@ -3834,7 +3828,7 @@ impl StudioState {
         if !in_current_project {
             if self.scripts.has_dirty_scripts()
                 || self.loop_drafts.values().any(|d| d.dirty())
-                || self.prefab_drafts.values().any(|d| d.dirty())
+                || self.prefab_drafts.any_dirty()
                 || self.parked_maps.values().any(|map| map.undo.is_dirty())
             {
                 return Err(self.map_change_error(
@@ -4056,14 +4050,7 @@ impl StudioState {
     #[cfg(not(target_family = "wasm"))]
     fn write_draft_recovery(&mut self, root: &std::path::Path) {
         let mut failures = self.scripts.write_recovery_under(root);
-        for (rel, draft) in self.prefab_drafts.iter_mut().filter(|(_, d)| d.dirty()) {
-            let written = engine_scene::project_path::confined_join(root, rel)
-                .map_err(|e| e.to_string())
-                .and_then(|file| draft.write_recovery(&file));
-            if let Err(e) = written {
-                failures.push(format!("Autosave of prefab `{rel}` skipped: {e}"));
-            }
-        }
+        failures.extend(self.prefab_drafts.write_recovery_under(root));
         for (rel, draft) in self.loop_drafts.iter_mut().filter(|(_, d)| d.dirty()) {
             if let Err(e) = draft.write_recovery() {
                 failures.push(format!("Autosave of loop points for `{rel}` skipped: {e}"));
@@ -4155,7 +4142,7 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         {
             let dirty = self.scripts.has_dirty_scripts()
-                || self.prefab_drafts.values().any(|d| d.dirty())
+                || self.prefab_drafts.any_dirty()
                 || self.loop_drafts.values().any(|d| d.dirty());
             if paused || !dirty {
                 self.draft_autosave_timer_secs = 0.0;
@@ -6048,7 +6035,7 @@ end
     pub fn has_any_unsaved_changes(&self) -> bool {
         self.undo.is_dirty()
             || self.loop_drafts.values().any(|d| d.dirty())
-            || self.prefab_drafts.values().any(|d| d.dirty())
+            || self.prefab_drafts.any_dirty()
             || self.parked_maps.values().any(|map| map.undo.is_dirty())
             || self.scripts.has_dirty_scripts()
             || self.has_unsaved_editor_drafts()
@@ -6074,6 +6061,7 @@ end
         drafts.extend(self.sprite_drafts.read_unsaved());
         drafts.extend(self.animator_drafts.read_unsaved());
         drafts.extend(self.scripts.drafts.read_unsaved());
+        drafts.extend(self.prefab_drafts.read_unsaved());
         drafts
     }
 
@@ -6517,13 +6505,7 @@ end
         for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
             draft.save().map_err(SceneSdkError::Io)?;
         }
-        let prefabs: Vec<_> = self
-            .prefab_drafts
-            .iter()
-            .filter(|(_, d)| d.dirty())
-            .map(|(path, _)| path.clone())
-            .collect();
-        for path in prefabs {
+        for path in self.prefab_drafts.unsaved() {
             self.save_prefab_draft(&path)?;
         }
         let mut dirty_maps = self.dirty_map_paths();
@@ -6605,6 +6587,12 @@ end
                 self.last_error_banner = Some("No stored map is available to restore.".to_owned());
                 return;
             }
+            // Discarded edits are not offered back from the recovery copy next time.
+            Some(OpenTabKind::AssetPreview {
+                rel_path,
+                kind: ProjectItemKind::Prefab,
+                ..
+            }) => self.prefab_drafts.discard(&rel_path),
             _ => {}
         }
         self.last_error_banner = None;
@@ -6629,7 +6617,7 @@ end
         }
         let removed = self.files.open_tabs.remove(tab_index);
         self.keep_close_prompt_after_removing(tab_index);
-        self.prefab_drafts.remove(removed.canonical_path());
+        self.prefab_drafts.close(removed.canonical_path());
         self.loop_drafts.remove(removed.canonical_path());
         if let OpenTabKind::MapScene { rel_path } = removed {
             self.parked_maps.remove(&rel_path);
@@ -7291,15 +7279,7 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
     }
 
     fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
-        self.prefab_drafts
-            .iter()
-            .map(|(path, draft)| {
-                (
-                    path.clone(),
-                    engine_scene::file_ops::prefab_uses_script(&draft.value, script),
-                )
-            })
-            .collect()
+        self.prefab_drafts.uses_script(script)
     }
 
     fn relocated_prefabs(
@@ -7310,19 +7290,9 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
     ) -> Vec<String> {
         // A prefab tab's draft gets the new path as an edit on the draft: Undo in that tab
         // takes it back, and the prefab stays unsaved until the user (or an agent) saves it.
-        let mut updated = Vec::new();
-        for (path, draft) in &mut self.prefab_drafts {
-            if restrict.is_some_and(|only| !only.iter().any(|p| &p.prefab == path)) {
-                continue;
-            }
-            if let Some(pointed) =
-                engine_scene::file_ops::point_prefab_reference(&draft.value, old, new)
-            {
-                draft.edit(pointed, None);
-                updated.push(path.clone());
-            }
-        }
-        updated
+        let only: Option<Vec<&str>> =
+            restrict.map(|only| only.iter().map(|p| p.prefab.as_str()).collect());
+        self.prefab_drafts.point_script(old, new, only.as_deref())
     }
 
     fn reload_prefabs(&mut self) {
@@ -7357,10 +7327,7 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         {
             self.scripts.active_script = Some(new_norm.to_owned());
         }
-        if let Some(mut draft) = self.prefab_drafts.remove(old_norm) {
-            draft.forget_recovery();
-            self.prefab_drafts.insert(new_norm.to_owned(), draft);
-        }
+        self.prefab_drafts.relocated(old_norm, new_norm);
         if let Some(draft) = self.loop_drafts.remove(old_norm) {
             #[cfg(not(target_family = "wasm"))]
             let mut draft = draft;
