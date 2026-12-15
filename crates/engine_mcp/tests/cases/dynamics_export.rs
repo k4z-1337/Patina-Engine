@@ -215,11 +215,15 @@ fn a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_m
     assert_eq!(serde_json::to_value(studio_plan).unwrap(), mcp_plan);
 
     // The desktop game alike.
+    // A Linux game is built on Linux; elsewhere it is refused, plainly.
     let native = c.call(
         "scene_export",
         json!({"target":"linux","expected_revision":"0","dry_run":true}),
-        true,
+        cfg!(target_os = "linux"),
     );
+    if !cfg!(target_os = "linux") {
+        assert_eq!(native["code"], "unsupported_target", "{native}");
+    }
     if cfg!(target_os = "linux") {
         assert_eq!(native["ready"], true, "{native}");
         let studio_native = preflight_export(

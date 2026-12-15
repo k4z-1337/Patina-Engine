@@ -8052,6 +8052,10 @@ fn repro_s47_bug6_100km_gpu_particle_exact_pos_zoomed_camera_crlf_pixel_font_and
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn repro_hardening2_sorting_group_mixed_blend_psd_and_shared_group_ordering() {
     use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy};
     use engine_gpu_2d::{
@@ -8312,6 +8316,10 @@ fn repro_hardening3_parse_aseprite_enforces_total_cel_bytes_before_single_frame_
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn repro_hardening5_ui_layer_2d_pass_multi_encode_ubo_ring_and_inflight_release_canvas() {
     use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
     use engine_gpu_2d::{ExtractedUi2d, UiLayer2dPass, UiQuad2d, UiTarget2d};
@@ -8425,6 +8433,10 @@ fn repro_hardening5_ui_layer_2d_pass_multi_encode_ubo_ring_and_inflight_release_
 /// encoder then submits and draws its own colour. (Before the pass tracked every open encoder,
 /// only the newest was remembered, so the canvas was destroyed under the older one.)
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn ui_layer_2d_pass_keeps_resources_for_every_open_encoder() {
     use engine_gpu::{GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage};
     use engine_gpu_2d::{ExtractedUi2d, UiLayer2dPass, UiQuad2d, UiTarget2d};
@@ -8520,6 +8532,10 @@ fn ui_layer_2d_pass_keeps_resources_for_every_open_encoder() {
 /// vertex buffers hold (as `LookPasses2d` encodes a second, busier viewport): growing them must
 /// not destroy the buffers the first encode's draws still use before the encoder submits.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn lit_2d_pass_growth_keeps_buffers_an_open_encoder_uses() {
     use engine_gpu::{
         ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
@@ -8607,6 +8623,10 @@ fn lit_2d_pass_growth_keeps_buffers_an_open_encoder_uses() {
 /// draw with its own uniforms, whether both share one encoder or the second uses another encoder
 /// submitted first. Copies made for overlapping encodes are freed once their encoders finish.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn lit_2d_pass_overlapping_encodes_keep_their_own_view() {
     use engine_gpu::{
         ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
@@ -8753,6 +8773,10 @@ fn lit_2d_pass_overlapping_encodes_keep_their_own_view() {
 /// at one size and then another on the same open encoder: replacing the depth texture for the
 /// second size must not destroy the one the first encode's pass still uses.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn lit_2d_pass_resize_keeps_the_depth_an_open_encoder_uses() {
     use engine_gpu::{
         ClearColor, GpuDevice, NegotiationPolicy, TextureDesc, TextureFormat, TextureUsage,
@@ -8862,6 +8886,10 @@ fn overlap_texel(
 /// into the same buffers, so the first target drew the second encode's particles. Copies made for
 /// overlapping encodes are kept for reuse, so a repeat of the pattern allocates nothing.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn particle_2d_pass_overlapping_encodes_keep_their_own_instances() {
     use engine_gpu::{GpuDevice, NegotiationPolicy, TextureHandle};
     use engine_gpu_2d::{
@@ -8959,6 +8987,10 @@ fn particle_2d_pass_overlapping_encodes_keep_their_own_instances() {
 /// Growing `Particle2dPass`'s instance buffer while an open encoder still draws from the old one
 /// used to destroy it, so that encoder's submit failed.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn particle_2d_pass_growth_keeps_the_instance_buffer_an_open_encoder_uses() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_2d::{
@@ -9020,6 +9052,10 @@ fn particle_2d_pass_growth_keeps_the_instance_buffer_an_open_encoder_uses() {
 /// order, each use their own lights and view: both used to queue-write into one instance buffer
 /// and one view uniform, so the first target was lit by the second draw's lights.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn post_lights_2d_pass_overlapping_encodes_keep_their_own_lights() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_2d::{LightInstance2d, PostLights2dPass, PostViewUniform2d};
@@ -9105,6 +9141,10 @@ fn post_lights_2d_pass_overlapping_encodes_keep_their_own_lights() {
 /// calls with an encoder still open, a later encode reused that encoder's uniform slots (so it
 /// resolved with the later uniforms), and a ring grown while it was open was destroyed under it.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn post_resolve_2d_pass_keeps_uniforms_an_open_encoder_uses_across_frames() {
     use bytemuck::Zeroable;
     use engine_gpu::{GpuDevice, NegotiationPolicy, TextureFormat};
@@ -9239,6 +9279,10 @@ mod shadow_overlap {
 /// one resolve uniform, so the first view's shadow took the second view's zoom and colour. Its
 /// vertex ring also used to be reused two frames on while an encoder that drew from it was open.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn shadow_2d_pass_overlapping_encodes_keep_their_own_uniforms() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_2d::{Shadow2dPass, ShadowSettings2d};
@@ -9346,6 +9390,10 @@ fn shadow_2d_pass_overlapping_encodes_keep_their_own_uniforms() {
 /// Resizing `Shadow2dPass`'s mask (a mask encode at another size) while an open encoder still
 /// draws into and resolves the old one used to destroy it, so that encoder's submit failed.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn shadow_2d_pass_resize_keeps_the_mask_an_open_encoder_uses() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_2d::{Shadow2dPass, ShadowSettings2d};
@@ -9386,6 +9434,10 @@ fn shadow_2d_pass_resize_keeps_the_mask_an_open_encoder_uses() {
 /// with an encoder still open, a later post material reused that encoder's uniform slot, and a
 /// scratch texture, uniform ring or hot-reloaded program it had retired was destroyed under it.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn material_2d_library_keeps_what_an_open_encoder_uses_across_frames() {
     use std::collections::BTreeMap;
 
@@ -9502,6 +9554,10 @@ fn material_2d_library_keeps_what_an_open_encoder_uses_across_frames() {
 /// first target took the second bloom's intensity. A bloom at another scene size used to destroy
 /// the pyramid an open encoder still used. Copies are kept for reuse.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn world_bloom_2d_pass_overlapping_encodes_keep_their_own_settings_and_chain() {
     use engine_gpu::{GpuDevice, NegotiationPolicy, TextureHandle};
     use engine_gpu_2d::{BloomSettings2d, LookQuality2d, WorldBloom2dPass};
@@ -9592,6 +9648,10 @@ fn world_bloom_2d_pass_overlapping_encodes_keep_their_own_settings_and_chain() {
 /// colour. A draw at another target size used to destroy the snapshot and uniform an open
 /// encoder still used, for contacts and for ground-focus depth of field alike.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn post_screen_effects_2d_pass_overlapping_encodes_keep_their_own_slots() {
     use engine_gpu::{GpuDevice, NegotiationPolicy, TextureHandle};
     use engine_gpu_2d::{GroundFocus2d, PostContact2d, PostScreenEffects2dPass};
@@ -9788,6 +9848,10 @@ mod proxy_overlap {
 /// second view's shadows. A mask at another size, or one that outgrew the instance buffer, used to
 /// destroy what an open encoder still drew into or from.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn proxy_mask_2d_pass_overlapping_encodes_keep_their_own_view() {
     use engine_gpu::{GpuDevice, NegotiationPolicy, TextureFormat};
     use engine_gpu_2d::{ProxyMask2dPass, ShadowSettings2d};
@@ -9889,6 +9953,10 @@ fn proxy_mask_2d_pass_overlapping_encodes_keep_their_own_view() {
 /// queue-write their instances into the same buffer, so the first map drew the second view's
 /// casters. A map of another size used to destroy the map and depth an open encoder still drew.
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run: needs a GPU adapter"
+)]
 fn occlusion_map_2d_pass_overlapping_encodes_keep_their_own_maps() {
     use engine_gpu::{GpuDevice, NegotiationPolicy, TextureFormat};
     use engine_gpu_2d::{IRect2d, LightingSettings2d, OcclusionMap2dPass, ShadowSettings2d};

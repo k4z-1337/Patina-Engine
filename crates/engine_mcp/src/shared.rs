@@ -398,8 +398,15 @@ impl Hub {
                     let mut writer = writer;
                     for answer in queue {
                         let Some(answer) = answer else {
-                            // The client's end of input: everything before it is written.
-                            let _ = writer.shutdown(Shutdown::Both);
+                            // The client's end of input: everything before it is written, and
+                            // read by the client before it sees the end. (A Windows pipe's
+                            // disconnect would throw away what it has not read yet.)
+                            let how = if cfg!(windows) {
+                                Shutdown::Write
+                            } else {
+                                Shutdown::Both
+                            };
+                            let _ = writer.shutdown(how);
                             break;
                         };
                         if write_line(&mut writer, &answer).is_err() {

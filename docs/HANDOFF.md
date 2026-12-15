@@ -9044,6 +9044,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - `shared::tests::a_client_that_reads_its_answers_late_gets_every_one`: 100 pipelined `tools/list` requests (tens of KiB each) read only after 800 ms all arrive, in order. Without the limit the client is cut off (EOF).
     - README verified unaffected.
 
+226. **CI: what run 49507725131 (4f214c7) showed on Linux and Windows, fixed.**
+    - Linux got past its disk (item 221's fix holds) and failed in `engine_gpu_2d`'s `hardening_regressions`: 17 tests from Antigravity's GPU hardening merge build a headless device and panic with `NoAdapter` on a runner with no GPU. They now carry the crate's usual `#[cfg_attr(not(engine_gpu_tests), ignore = ...)]`, so the Mesa GPU jobs (which set `ENGINE_GPU_TESTS=1`) run them and the plain test job skips them. Reproduced here with `WGPU_BACKEND=dx12` (no adapter): 17 failed before, none after, and the whole workspace passes that way (2390). With an adapter all 122 pass.
+    - Windows failed twice. `dynamics_export` asked for a Linux game's export plan and expected it ready; off Linux it is refused (`unsupported_target`), so the test now expects that refusal there. `shared_session::every_line_is_answered_however_the_input_ends` lost the ping's answer: when a client's input ends, the hub shut its pipe with `DisconnectNamedPipe`, which throws away what the client has not read yet. The Windows `Stream::shutdown(Shutdown::Write)` now ends the connection without disconnecting, so the client reads every answer and then sees the end once the hub drops its handles; the hub uses it for a client's end of input. Not run on Windows here (no Windows machine is used for Patina); clippy for `x86_64-pc-windows-msvc` is clean and CI's Windows job is the test.
+    - macOS still fails `repro_s45_bug6_..._at_100km` on Metal (item 222), left for the renderer goal.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

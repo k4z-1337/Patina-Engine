@@ -118,12 +118,16 @@ impl Stream {
         })
     }
 
-    /// Closes the connection both ways, whatever `how` asks: a pipe has no half-close. Reads
-    /// waiting on any clone end as at end of file, and writes fail. The host's end also
-    /// disconnects its client.
-    pub fn shutdown(&self, _how: std::net::Shutdown) -> io::Result<()> {
+    /// Closes the connection both ways: a pipe has no half-close. Reads waiting on any clone
+    /// end as at end of file, and writes fail. With `Shutdown::Both` the host's end also
+    /// disconnects its client at once, which throws away what the client has not read yet.
+    /// `Shutdown::Write` is the graceful end: the client still reads everything written before
+    /// it, and sees the end once the last clone of this end is dropped.
+    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
         self.closed.send_replace(true);
-        if let Pipe::Server(p) = &*self.pipe {
+        if how != std::net::Shutdown::Write
+            && let Pipe::Server(p) = &*self.pipe
+        {
             let _ = p.disconnect();
         }
         Ok(())
