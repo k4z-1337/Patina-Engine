@@ -9276,3 +9276,25 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+### Codex branch: networking resume (codex-net-resume)
+
+Goal 4, 2026-12-15, item 27. The 120 s deadline ran from `Welcome`, so
+playing through five 10-minute profiles exhausted it before the first
+outage. The next authentication pruned the record. The dedicated host
+now keeps the digest on the live peer and starts the window at transport
+disconnect. A host refusal discards the digest. The handshake and wire
+format are unchanged.
+
+- Loopback on Linux, `fps`, `patina-net-server` and 12 QUIC `net_soak`
+  bots through a userspace UDP relay with 1% loss, 10–30 ms delay each
+  way and complete 15 s outages starting at 5 s and 155 s. On `f03e732`
+  all 12 resumed first, then none resumed and 12 were refused
+  (`ResumeInvalid` logged). With the fix all 12 resumed as the same
+  player after each outage, with zero refusals. No netem rerun.
+- The scripted 50-minute regression failed before the fix. Tests now
+  cover success through 119,999 ms offline, rejection at 120,000 ms,
+  active and kicked peers, schema mismatch, rotation and replay.
+  `engine_net` passed with `quic` on native and as a library on
+  `wasm32-wasip1` under Wasmtime 51.0.1. Formatting and all-target,
+  all-feature Clippy with warnings denied passed.
