@@ -690,20 +690,68 @@ pub(crate) fn split_script_text_box_id() -> Id {
     Id::unique("patina_split_pscript_text_editor")
 }
 
+/// What a script box (or group of Cards line boxes) last showed: the copy of the script and its
+/// revision.
+fn shown_key(boxes: Id) -> Id {
+    boxes.with("patina_shown_script_copy")
+}
+
+/// How a box must catch up with `doc` before it is drawn.
+enum CatchUp {
+    /// It shows this copy at this revision, or its own edit made it.
+    Nothing,
+    /// Another copy (another script, one of another project or loaded again, or this one
+    /// after a Discard): start afresh.
+    Restart,
+    /// The same copy changed by something other than the box: an agent's edit, Undo or Redo,
+    /// a quick fix, a card or a Replace All. Its own undo history would put back text from
+    /// before that change, so it is dropped; the cursor stays.
+    ForgetUndo,
+}
+
+fn catch_up(ctx: &egui::Context, boxes: Id, doc: &ScriptDocument) -> CatchUp {
+    ctx.data_mut(|d| {
+        let now = (doc.copy_id(), doc.draft_rev);
+        let was = d.get_temp::<(u64, u64)>(shown_key(boxes));
+        d.insert_temp(shown_key(boxes), now);
+        match was {
+            Some(was) if was == now => CatchUp::Nothing,
+            Some((copy, _)) if copy == now.0 => CatchUp::ForgetUndo,
+            _ => CatchUp::Restart,
+        }
+    })
+}
+
+/// Records that the box (or group of line boxes) `boxes` made the revision `doc` is now at,
+/// so its own edit keeps its undo and redo ([`start_script_box_for`]).
+pub(crate) fn script_box_made(ctx: &egui::Context, boxes: Id, doc: Option<&ScriptDocument>) {
+    if let Some(doc) = doc {
+        ctx.data_mut(|d| d.insert_temp(shown_key(boxes), (doc.copy_id(), doc.draft_rev)));
+    }
+}
+
+/// Drops the undo history of the text box `id`, keeping its cursor.
+fn forget_undo(ctx: &egui::Context, id: Id) {
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
+}
+
 /// Starts the script text box `box_id` as a fresh session's when it is about to show another
 /// copy of a script than it last showed: another script, one of another project or loaded
 /// again, or the same script after a Discard. egui keeps one state per box, undo history
 /// included, so without this Ctrl+Z in the box could put text from the script shown before, or
-/// the discarded text, into this one, as an unsaved draft. While it
-/// shows the same copy, its edits keep their undo and redo.
+/// the discarded text, into this one, as an unsaved draft. When the same copy was changed by
+/// anything but the box ([`script_box_made`]), such as an agent sharing the map, its undo
+/// history is dropped, so Ctrl+Z in it cannot put back what that change replaced. Its own edits
+/// keep their undo and redo.
 pub(crate) fn start_script_box_for(ctx: &egui::Context, box_id: Id, doc: &ScriptDocument) {
-    let shown = box_id.with("patina_shown_script_copy");
-    ctx.data_mut(|d| {
-        if d.get_temp::<u64>(shown) != Some(doc.copy_id()) {
-            d.remove::<egui::text_edit::TextEditState>(box_id);
-            d.insert_temp(shown, doc.copy_id());
-        }
-    });
+    match catch_up(ctx, box_id, doc) {
+        CatchUp::Nothing => {}
+        CatchUp::Restart => ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(box_id)),
+        CatchUp::ForgetUndo => forget_undo(ctx, box_id),
+    }
 }
 
 /// The full Script Workspace's Cards view, whose Say and Dialogue line boxes start afresh
@@ -724,17 +772,21 @@ pub(crate) fn split_cards_line_boxes_id() -> Id {
 /// without this Ctrl+Z in one could put a line of the script shown before into this one, as an
 /// unsaved draft. While it shows the same copy, their edits keep their undo and redo.
 pub(crate) fn start_line_boxes_for(ctx: &egui::Context, group: Id, doc: &ScriptDocument) {
-    let shown = group.with("patina_shown_script_copy");
     let drawn = group.with("patina_drawn_line_boxes");
-    ctx.data_mut(|d| {
-        if d.get_temp::<u64>(shown) != Some(doc.copy_id()) {
+    match catch_up(ctx, group, doc) {
+        CatchUp::Nothing => {}
+        CatchUp::Restart => ctx.data_mut(|d| {
             for id in d.get_temp::<Vec<Id>>(drawn).unwrap_or_default() {
                 d.remove::<egui::text_edit::TextEditState>(id);
             }
             d.insert_temp(drawn, Vec::<Id>::new());
-            d.insert_temp(shown, doc.copy_id());
+        }),
+        CatchUp::ForgetUndo => {
+            for id in ctx.data(|d| d.get_temp::<Vec<Id>>(drawn).unwrap_or_default()) {
+                forget_undo(ctx, id);
+            }
         }
-    });
+    }
 }
 
 /// Records that `group` drew the line box `id`, for [`start_line_boxes_for`].
@@ -2031,6 +2083,11 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
                 match m {
                     PendingCardMutation::EditSay { span, text } => {
                         studio.edit_active_script_card_say(span, &text);
+                        script_box_made(
+                            ui.ctx(),
+                            cards_line_boxes_id(),
+                            studio.scripts.active_doc(),
+                        );
                     }
                     PendingCardMutation::ToggleBool { span, val } => {
                         studio.toggle_active_script_card_bool(span, val);
@@ -2625,6 +2682,11 @@ fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState)
                         });
                         if te_out.response.changed() {
                             studio.update_active_script_source(edit_buf);
+                            script_box_made(
+                                ui.ctx(),
+                                script_text_box_id(),
+                                studio.scripts.active_doc(),
+                            );
                         }
                     });
                 });

@@ -13,9 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use engine_scene::document::ScriptRecovery;
 
 use crate::{
-    BehaviorRegistry, CompileResult, DiagnosticSeverity, EventCardGroup, QuickFix,
-    ScriptDiagnostic, Span, append_say_card_to_handler, apply_card_bool_toggle,
-    apply_card_say_edit, build_cards_from_ast, compile_package, compile_pscript,
+    BehaviorRegistry, CompileResult, DiagnosticSeverity, EventCardGroup, ScriptDiagnostic, Span,
+    build_cards_from_ast, compile_package, compile_pscript,
 };
 
 /// Removes `file`'s crash-recovery copy. Missing is the usual case.
@@ -29,6 +28,24 @@ fn remove_recovery(file: &Path) {
 /// In memory only: never saved, sent, hashed or simulated. Wrapping after 2^64 documents would
 /// only reuse an id, which is compared for equality alone.
 static NEXT_COPY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Hands out draft revisions ([`ScriptDocument::draft_rev`]) for every held script in this
+/// process. In memory only: never saved, sent, hashed or simulated.
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// The next draft revision. The clock never wraps: once it reaches `u64::MAX` it stays there,
+/// and [`ScriptDrafts::apply`] refuses further edits (`script_revision_exhausted`). At one
+/// revision a nanosecond that takes over 500 years.
+fn next_revision() -> u64 {
+    NEXT_REVISION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| r.checked_add(1))
+        .unwrap_or(u64::MAX)
+}
+
+/// Whether the revision clock has run out ([`next_revision`]).
+fn revisions_exhausted() -> bool {
+    NEXT_REVISION.load(Ordering::Relaxed) == u64::MAX
+}
 
 /// What Studio last found or left in a script's file, so a save does not write over a script
 /// another program or an agent changed there since. In memory only: never saved, sent or hashed
@@ -71,7 +88,9 @@ pub struct ScriptDocument {
     pub source: String,
     /// Last saved `.pscript` text on disk (`Save` writes incomplete/broken drafts too!).
     pub saved_source: String,
-    /// Monotonic draft revision counter (`1..`).
+    /// The draft's revision: a new one for every edit, undo, redo and Discard, taken from one
+    /// process-wide clock ([`next_revision`]), so no two states of any held script share one,
+    /// even after a script is closed and opened again.
     pub draft_rev: u64,
     /// `draft_rev` that matches `saved_source` (`None` when unsaved new file).
     pub saved_rev: Option<u64>,
@@ -103,6 +122,7 @@ impl ScriptDocument {
     ) -> Self {
         let path = asset_path.into();
         let src = initial_source.into();
+        let revision = next_revision();
         let compile = compile_pscript(&path, &src, registry);
         let (cards, cards_stale) = match &compile.ast {
             Some(ast) => (build_cards_from_ast(ast, &src), false),
@@ -116,8 +136,8 @@ impl ScriptDocument {
                 String::new()
             },
             source: src,
-            draft_rev: 1,
-            saved_rev: if mark_clean { Some(1) } else { None },
+            draft_rev: revision,
+            saved_rev: if mark_clean { Some(revision) } else { None },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             compile,
@@ -270,7 +290,7 @@ impl ScriptDocument {
         self.undo_stack.push(self.source.clone());
         self.redo_stack.clear();
         self.source = new_source;
-        self.draft_rev += 1;
+        self.draft_rev = next_revision();
         self.recompile(registry);
     }
 
@@ -286,53 +306,6 @@ impl ScriptDocument {
         }
     }
 
-    /// Losslessly edits a `Say` card's string literal while preserving comments & formatting.
-    pub fn edit_card_say(
-        &mut self,
-        literal_span: Span,
-        new_unquoted_text: &str,
-        registry: &BehaviorRegistry,
-    ) {
-        let updated = apply_card_say_edit(&self.source, literal_span, new_unquoted_text);
-        self.set_source(updated, registry);
-    }
-
-    /// Losslessly toggles a boolean `set <state> = true|false` card literal.
-    pub fn toggle_card_bool(
-        &mut self,
-        value_span: Span,
-        new_val: bool,
-        registry: &BehaviorRegistry,
-    ) {
-        let updated = apply_card_bool_toggle(&self.source, value_span, new_val);
-        self.set_source(updated, registry);
-    }
-
-    /// Appends a new `say "..." to player` line at the end of a handler block.
-    pub fn append_card_say(
-        &mut self,
-        handler_span: Span,
-        line_text: &str,
-        registry: &BehaviorRegistry,
-    ) {
-        let updated = append_say_card_to_handler(&self.source, handler_span, line_text);
-        self.set_source(updated, registry);
-    }
-
-    /// Applies a `QuickFix` span replacement as one undoable edit.
-    pub fn apply_quick_fix(&mut self, fix: &QuickFix, registry: &BehaviorRegistry) {
-        let range = fix.replace_span.range();
-        if range.end <= self.source.len()
-            && range.start <= range.end
-            && self.source.is_char_boundary(range.start)
-            && self.source.is_char_boundary(range.end)
-        {
-            let mut next = self.source.clone();
-            next.replace_range(fix.replace_span.range(), &fix.replacement);
-            self.set_source(next, registry);
-        }
-    }
-
     /// Undoes the latest `.pscript` edit.
     pub fn undo(&mut self, registry: &BehaviorRegistry) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
@@ -340,7 +313,7 @@ impl ScriptDocument {
         };
         self.redo_stack.push(self.source.clone());
         self.source = prev;
-        self.draft_rev += 1;
+        self.draft_rev = next_revision();
         self.recompile(registry);
         true
     }
@@ -352,7 +325,7 @@ impl ScriptDocument {
         };
         self.undo_stack.push(self.source.clone());
         self.source = next;
-        self.draft_rev += 1;
+        self.draft_rev = next_revision();
         self.recompile(registry);
         true
     }
@@ -368,7 +341,7 @@ impl ScriptDocument {
     /// or redo brings back what was discarded either.
     pub fn discard_changes(&mut self) {
         self.source.clone_from(&self.saved_source);
-        self.draft_rev += 1;
+        self.draft_rev = next_revision();
         self.saved_rev = Some(self.draft_rev);
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -739,6 +712,767 @@ impl ScriptDrafts {
     pub fn loaded_from(&mut self, root: &Path) {
         self.recovery_root = Some(root.to_path_buf());
         self.recompile_all_package();
+    }
+}
+
+/// One edit of a held script, as Studio's Script view and MCP's `script_edit` both make it.
+/// Spans are those the held draft's diagnostics and cards report for its current revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptOp {
+    /// Replaces the bytes of `span` with `text`; the whole text when `span` is `None`.
+    Text {
+        /// The bytes replaced, or `None` for the whole text.
+        span: Option<(u32, u32)>,
+        /// The new text.
+        text: String,
+    },
+    /// Sets a Say card's text: `span` is the card's string literal (`literal_span`).
+    CardSay {
+        /// The literal's span.
+        span: Span,
+        /// The unquoted text; quoting and escaping are applied here.
+        text: String,
+    },
+    /// Sets a `set <state> = true|false` card: `span` is its `value_span`.
+    CardBool {
+        /// The value's span.
+        span: Span,
+        /// The new value.
+        value: bool,
+    },
+    /// Appends a Say card to the end of a handler: `handler` is its group's span.
+    CardAppend {
+        /// The handler's span.
+        handler: Span,
+        /// The said text.
+        text: String,
+    },
+    /// Applies the quick fix of the diagnostic at `span`.
+    QuickFix {
+        /// The diagnostic's span.
+        span: Span,
+    },
+    /// Takes back the newest edit.
+    Undo,
+    /// Puts back the newest undone edit.
+    Redo,
+}
+
+/// Why a script edit was refused, for Studio's banner and MCP's structured error: a stable
+/// code, the reason, the argument at fault and what to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptDraftError {
+    /// Stable code, such as `script_span_invalid`.
+    pub code: &'static str,
+    /// The reason, in Studio's words.
+    pub message: String,
+    /// The argument at fault: `path`, `expected_revision`, `span`, `text` or `op`.
+    pub field: &'static str,
+    /// What to do about it.
+    pub hint: &'static str,
+    /// What was expected, when the refusal compares two values (decimal).
+    pub expected: Option<String>,
+    /// What was found.
+    pub actual: Option<String>,
+}
+
+impl ScriptDraftError {
+    fn new(
+        code: &'static str,
+        message: impl Into<String>,
+        field: &'static str,
+        hint: &'static str,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            field,
+            hint,
+            expected: None,
+            actual: None,
+        }
+    }
+
+    fn comparing(mut self, expected: impl ToString, actual: impl ToString) -> Self {
+        self.expected = Some(expected.to_string());
+        self.actual = Some(actual.to_string());
+        self
+    }
+}
+
+impl std::fmt::Display for ScriptDraftError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// What [`ScriptDrafts::apply`] did.
+#[derive(Debug, Clone)]
+pub struct Applied {
+    /// Whether the text changed (an edit to the same text changes nothing and keeps the
+    /// revision).
+    pub changed: bool,
+    /// The script as it is now, or on a dry run as it would be: its text, revision,
+    /// diagnostics and cards, compiled with the other held scripts.
+    pub document: ScriptDocument,
+}
+
+/// The Say literal and boolean-value spans of `cards` and the cards nested in them.
+fn card_spans(cards: &[crate::ScriptCard], say: &mut Vec<Span>, bools: &mut Vec<Span>) {
+    use crate::ScriptCardKind;
+    for card in cards {
+        match &card.kind {
+            ScriptCardKind::Say {
+                literal_span: Some(span),
+                ..
+            } => say.push(*span),
+            ScriptCardKind::SetState {
+                value_span,
+                bool_literal: Some(_),
+                ..
+            } => bools.push(*value_span),
+            ScriptCardKind::If {
+                then_cards,
+                else_cards,
+                ..
+            } => {
+                card_spans(then_cards, say, bools);
+                card_spans(else_cards, say, bools);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether `a` and `b` cover the same bytes (lines and columns follow from them).
+fn same_bytes(a: Span, b: Span) -> bool {
+    a.start == b.start && a.end == b.end
+}
+
+/// The span list an agent may name, for a refusal's `expected`.
+fn listed(spans: &[Span]) -> String {
+    spans
+        .iter()
+        .map(|s| format!("{}..{}", s.start, s.end))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl ScriptDocument {
+    /// The text `op` makes of this draft, checked against its current revision's cards and
+    /// diagnostics: a span that names no card, handler or fix, or falls outside the text or
+    /// inside a character, is refused rather than ignored. `Undo` and `Redo` are not edits.
+    fn edited(&self, op: &ScriptOp) -> Result<String, ScriptDraftError> {
+        let stale = || {
+            ScriptDraftError::new(
+                "script_cards_stale",
+                format!(
+                    "The cards of script `{}` are from before its newest edit, which does not parse.",
+                    self.asset_path
+                ),
+                "op",
+                "Fix the parse error with a `text` edit first, or undo to a version that parses.",
+            )
+        };
+        let mut say = Vec::new();
+        let mut bools = Vec::new();
+        for group in &self.cards {
+            card_spans(&group.cards, &mut say, &mut bools);
+        }
+        match op {
+            ScriptOp::Text { span, text } => {
+                let Some((start, end)) = *span else {
+                    return Ok(text.clone());
+                };
+                let range = usize::try_from(start).ok().zip(usize::try_from(end).ok());
+                match range {
+                    Some((s, e))
+                        if s <= e
+                            && e <= self.source.len()
+                            && self.source.is_char_boundary(s)
+                            && self.source.is_char_boundary(e) =>
+                    {
+                        let mut next = self.source.clone();
+                        next.replace_range(s..e, text);
+                        Ok(next)
+                    }
+                    _ => Err(ScriptDraftError::new(
+                        "script_span_invalid",
+                        format!(
+                            "Bytes {start}..{end} are not a range of script `{}` ({} bytes) between characters.",
+                            self.asset_path,
+                            self.source.len()
+                        ),
+                        "span",
+                        "Read the script again and give a byte range inside its text, on character boundaries.",
+                    )),
+                }
+            }
+            ScriptOp::CardSay { span, text } => {
+                if self.cards_stale {
+                    return Err(stale());
+                }
+                if !say.iter().any(|s| same_bytes(*s, *span)) {
+                    return Err(ScriptDraftError::new(
+                        "script_card_not_found",
+                        format!(
+                            "Script `{}` has no Say card whose text is at {}..{}.",
+                            self.asset_path, span.start, span.end
+                        ),
+                        "span",
+                        "Name a Say card's literal span from the script's cards.",
+                    )
+                    .comparing(listed(&say), format!("{}..{}", span.start, span.end)));
+                }
+                Ok(crate::apply_card_say_edit(&self.source, *span, text))
+            }
+            ScriptOp::CardBool { span, value } => {
+                if self.cards_stale {
+                    return Err(stale());
+                }
+                if !bools.iter().any(|s| same_bytes(*s, *span)) {
+                    return Err(ScriptDraftError::new(
+                        "script_card_not_found",
+                        format!(
+                            "Script `{}` has no true/false card whose value is at {}..{}.",
+                            self.asset_path, span.start, span.end
+                        ),
+                        "span",
+                        "Name a set-state card's value span whose value is true or false.",
+                    )
+                    .comparing(listed(&bools), format!("{}..{}", span.start, span.end)));
+                }
+                Ok(crate::apply_card_bool_toggle(&self.source, *span, *value))
+            }
+            ScriptOp::CardAppend { handler, text } => {
+                if self.cards_stale {
+                    return Err(stale());
+                }
+                let handlers: Vec<Span> = self.cards.iter().map(|g| g.span).collect();
+                if !handlers.iter().any(|s| same_bytes(*s, *handler)) {
+                    return Err(ScriptDraftError::new(
+                        "script_card_not_found",
+                        format!(
+                            "Script `{}` has no event handler at {}..{}.",
+                            self.asset_path, handler.start, handler.end
+                        ),
+                        "span",
+                        "Name an event group's span from the script's cards.",
+                    )
+                    .comparing(
+                        listed(&handlers),
+                        format!("{}..{}", handler.start, handler.end),
+                    ));
+                }
+                let next = crate::append_say_card_to_handler(&self.source, *handler, text);
+                if next == self.source {
+                    return Err(ScriptDraftError::new(
+                        "script_card_not_found",
+                        format!(
+                            "A Say card cannot be added to the handler at {}..{} of script `{}`.",
+                            handler.start, handler.end, self.asset_path
+                        ),
+                        "span",
+                        "Add the line with a `text` edit instead.",
+                    ));
+                }
+                Ok(next)
+            }
+            ScriptOp::QuickFix { span } => {
+                let fix = self
+                    .compile
+                    .diagnostics
+                    .iter()
+                    .filter(|d| same_bytes(d.span, *span))
+                    .find_map(|d| d.quick_fix.as_ref());
+                let Some(fix) = fix else {
+                    let fixable: Vec<Span> = self
+                        .compile
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.quick_fix.is_some())
+                        .map(|d| d.span)
+                        .collect();
+                    return Err(ScriptDraftError::new(
+                        "script_no_quick_fix",
+                        format!(
+                            "Script `{}` has no problem with a quick fix at {}..{}.",
+                            self.asset_path, span.start, span.end
+                        ),
+                        "span",
+                        "Name the span of a diagnostic that carries a quick fix.",
+                    )
+                    .comparing(listed(&fixable), format!("{}..{}", span.start, span.end)));
+                };
+                let range = fix.replace_span.range();
+                if range.end <= self.source.len()
+                    && range.start <= range.end
+                    && self.source.is_char_boundary(range.start)
+                    && self.source.is_char_boundary(range.end)
+                {
+                    let mut next = self.source.clone();
+                    next.replace_range(range, &fix.replacement);
+                    Ok(next)
+                } else {
+                    Err(ScriptDraftError::new(
+                        "script_no_quick_fix",
+                        format!(
+                            "The quick fix at {}..{} of script `{}` no longer fits its text.",
+                            span.start, span.end, self.asset_path
+                        ),
+                        "span",
+                        "Read the script again; its diagnostics are recompiled with each edit.",
+                    ))
+                }
+            }
+            ScriptOp::Undo | ScriptOp::Redo => Ok(self.source.clone()),
+        }
+    }
+}
+
+impl ScriptDrafts {
+    /// Applies `op` to held script `rel`, as Studio's Script view and MCP's `script_edit` both
+    /// do: checked against `expected` (the revision the caller last read, when it gives one),
+    /// refused with a structured reason rather than ignored, capped at
+    /// [`crate::scene_play::MAX_SCRIPT_BYTES`] (the largest script Studio, Play and export load),
+    /// and recompiled with the other held scripts. On a dry run nothing held changes; the
+    /// result is the script as it would be.
+    ///
+    /// # Errors
+    /// No such draft, a stale revision, an op its current text refuses, a result over the size
+    /// cap, nothing to undo or redo, or the revision clock run out.
+    pub fn apply(
+        &mut self,
+        rel: &str,
+        expected: Option<u64>,
+        op: ScriptOp,
+        dry_run: bool,
+    ) -> Result<Applied, ScriptDraftError> {
+        let Some(doc) = self.documents.get(rel) else {
+            return Err(ScriptDraftError::new(
+                "script_not_held",
+                format!("No open script `{rel}`."),
+                "path",
+                "Read the script first; that opens it for editing.",
+            ));
+        };
+        if let Some(expected) = expected
+            && expected != doc.draft_rev
+        {
+            return Err(ScriptDraftError::new(
+                "revision_conflict",
+                format!(
+                    "Script `{rel}` is at revision {}, not {expected}: it was edited since.",
+                    doc.draft_rev
+                ),
+                "expected_revision",
+                "Read the script again and plan the edit against its current text.",
+            )
+            .comparing(expected, doc.draft_rev));
+        }
+        if revisions_exhausted() {
+            return Err(ScriptDraftError::new(
+                "script_revision_exhausted",
+                "Script revisions have run out in this process.",
+                "op",
+                "Restart Studio or the MCP server.",
+            ));
+        }
+        let (undo, redo) = (doc.undo_len(), doc.redo_len());
+        match op {
+            ScriptOp::Undo if undo == 0 => {
+                return Err(ScriptDraftError::new(
+                    "script_nothing_to_undo",
+                    format!("Script `{rel}` has no edit to undo."),
+                    "op",
+                    "Nothing to do.",
+                ));
+            }
+            ScriptOp::Redo if redo == 0 => {
+                return Err(ScriptDraftError::new(
+                    "script_nothing_to_redo",
+                    format!("Script `{rel}` has no undone edit to redo."),
+                    "op",
+                    "Nothing to do.",
+                ));
+            }
+            _ => {}
+        }
+        let next = doc.edited(&op)?;
+        let cap = crate::scene_play::MAX_SCRIPT_BYTES;
+        let bytes = u64::try_from(next.len()).unwrap_or(u64::MAX);
+        if bytes > cap {
+            return Err(ScriptDraftError::new(
+                "script_too_large",
+                format!(
+                    "Script `{rel}` would be {bytes} bytes, over the {cap}-byte script size cap."
+                ),
+                "text",
+                "Split the behavior into smaller scripts.",
+            )
+            .comparing(cap, bytes));
+        }
+        let changed = match op {
+            ScriptOp::Undo | ScriptOp::Redo => true,
+            _ => next != doc.source,
+        };
+        let mut trial;
+        let store = if dry_run {
+            trial = Self {
+                documents: self.documents.clone(),
+                behavior_registry: self.behavior_registry.clone(),
+                #[cfg(not(target_family = "wasm"))]
+                recovery_root: None,
+                recovered_drafts: Vec::new(),
+                #[cfg(not(target_family = "wasm"))]
+                kept_newer: Vec::new(),
+            };
+            &mut trial
+        } else {
+            self
+        };
+        if changed {
+            let registry = store.behavior_registry.clone();
+            let doc = store
+                .documents
+                .get_mut(rel)
+                .expect("the script was found above");
+            match op {
+                ScriptOp::Undo => {
+                    doc.undo(&registry);
+                }
+                ScriptOp::Redo => {
+                    doc.redo(&registry);
+                }
+                _ => doc.set_source(next, &registry),
+            }
+            store.recompile_all_package();
+        }
+        Ok(Applied {
+            changed,
+            document: store.documents[rel].clone(),
+        })
+    }
+}
+
+/// The shared edit path ([`ScriptDrafts::apply`]): every op, every refusal, dry runs and the
+/// revision clock. Runs on every target.
+#[cfg(test)]
+mod apply_tests {
+    use super::*;
+    use crate::{ScriptCardKind, TALKING_CHARACTER_TEMPLATE};
+
+    const REL: &str = "behaviors/guide.pscript";
+
+    fn store() -> ScriptDrafts {
+        let mut registry = BehaviorRegistry::with_patina_defaults();
+        registry.freeze();
+        let mut drafts = ScriptDrafts::new(registry);
+        let doc = ScriptDocument::new(
+            REL,
+            TALKING_CHARACTER_TEMPLATE,
+            true,
+            &drafts.behavior_registry,
+        );
+        drafts.documents.insert(REL.to_owned(), doc);
+        drafts.recompile_all_package();
+        drafts
+    }
+
+    fn rev(d: &ScriptDrafts) -> u64 {
+        d.documents[REL].draft_rev
+    }
+
+    fn first_say(d: &ScriptDrafts) -> Span {
+        d.documents[REL].cards[0]
+            .cards
+            .iter()
+            .find_map(|c| match &c.kind {
+                ScriptCardKind::If { then_cards, .. } => {
+                    then_cards.iter().find_map(|c| match &c.kind {
+                        ScriptCardKind::Say { literal_span, .. } => *literal_span,
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("the template's first Say card")
+    }
+
+    fn first_bool(d: &ScriptDrafts) -> Span {
+        d.documents[REL].cards[0]
+            .cards
+            .iter()
+            .find_map(|c| match &c.kind {
+                ScriptCardKind::If { then_cards, .. } => {
+                    then_cards.iter().find_map(|c| match &c.kind {
+                        ScriptCardKind::SetState { value_span, .. } => Some(*value_span),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("the template's set card")
+    }
+
+    #[test]
+    fn every_op_edits_through_one_path_and_undo_takes_it_back() {
+        let mut d = store();
+        let r0 = rev(&d);
+        let say = first_say(&d);
+        let out = d
+            .apply(
+                REL,
+                Some(r0),
+                ScriptOp::CardSay {
+                    span: say,
+                    text: "Hi \"there\"".into(),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(out.changed);
+        assert!(
+            d.documents[REL]
+                .source
+                .contains(r#"say "Hi \"there\"" to player"#)
+        );
+        let r1 = rev(&d);
+        assert!(r1 > r0);
+        let set = first_bool(&d);
+        d.apply(
+            REL,
+            Some(r1),
+            ScriptOp::CardBool {
+                span: set,
+                value: false,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(d.documents[REL].source.contains("set greeted = false"));
+        let handler = d.documents[REL].cards[0].span;
+        d.apply(
+            REL,
+            None,
+            ScriptOp::CardAppend {
+                handler,
+                text: "Bye".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(d.documents[REL].source.contains(r#"say "Bye" to player"#));
+        let at = u32::try_from(d.documents[REL].source.find("# Greets").unwrap()).unwrap();
+        d.apply(
+            REL,
+            None,
+            ScriptOp::Text {
+                span: Some((at, at + 8)),
+                text: "# Says hi".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(d.documents[REL].source.starts_with("# Says hi visitors"));
+        assert_eq!(d.documents[REL].undo_len(), 4);
+        for _ in 0..4 {
+            d.apply(REL, None, ScriptOp::Undo, false).unwrap();
+        }
+        assert_eq!(d.documents[REL].source, TALKING_CHARACTER_TEMPLATE);
+        assert!(
+            rev(&d) > r1,
+            "an undo is a new revision, never an old one again"
+        );
+        d.apply(REL, None, ScriptOp::Redo, false).unwrap();
+        assert!(d.documents[REL].source.contains("Hi"));
+    }
+
+    #[test]
+    fn a_quick_fix_is_the_compiler_s_own_replacement() {
+        let mut d = store();
+        let broken = TALKING_CHARACTER_TEMPLATE.replacen("to player", "to playr", 1);
+        d.apply(
+            REL,
+            None,
+            ScriptOp::Text {
+                span: None,
+                text: broken,
+            },
+            false,
+        )
+        .unwrap();
+        let diag = d.documents[REL]
+            .compile
+            .diagnostics
+            .iter()
+            .find(|g| g.quick_fix.is_some())
+            .expect("a typo with a fix")
+            .span;
+        let wrong = Span {
+            start: 0,
+            end: 1,
+            ..diag
+        };
+        let refused = d
+            .apply(REL, None, ScriptOp::QuickFix { span: wrong }, false)
+            .unwrap_err();
+        assert_eq!(refused.code, "script_no_quick_fix");
+        assert_eq!(
+            refused.expected,
+            Some(format!("{}..{}", diag.start, diag.end))
+        );
+        d.apply(REL, None, ScriptOp::QuickFix { span: diag }, false)
+            .unwrap();
+        assert_eq!(d.documents[REL].source, TALKING_CHARACTER_TEMPLATE);
+    }
+
+    #[test]
+    fn a_refused_edit_says_why_and_changes_nothing() {
+        let mut d = store();
+        let r0 = rev(&d);
+        let before = d.documents[REL].source.clone();
+        let code = |d: &mut ScriptDrafts, expected, op| {
+            d.apply(REL, expected, op, false).unwrap_err().code
+        };
+        let stale = code(&mut d, Some(r0 + 1_000_000), ScriptOp::Undo);
+        assert_eq!(stale, "revision_conflict");
+        assert_eq!(code(&mut d, None, ScriptOp::Undo), "script_nothing_to_undo");
+        assert_eq!(code(&mut d, None, ScriptOp::Redo), "script_nothing_to_redo");
+        let len = u32::try_from(before.len()).unwrap();
+        let past = ScriptOp::Text {
+            span: Some((len, len + 1)),
+            text: String::new(),
+        };
+        assert_eq!(code(&mut d, None, past), "script_span_invalid");
+        let backwards = ScriptOp::Text {
+            span: Some((5, 4)),
+            text: String::new(),
+        };
+        assert_eq!(code(&mut d, None, backwards), "script_span_invalid");
+        let nowhere = Span {
+            start: 1,
+            end: 2,
+            line: 1,
+            col: 2,
+            end_line: 1,
+            end_col: 3,
+        };
+        let say = ScriptOp::CardSay {
+            span: nowhere,
+            text: "x".into(),
+        };
+        assert_eq!(code(&mut d, None, say), "script_card_not_found");
+        let flip = ScriptOp::CardBool {
+            span: nowhere,
+            value: true,
+        };
+        assert_eq!(code(&mut d, None, flip), "script_card_not_found");
+        let append = ScriptOp::CardAppend {
+            handler: nowhere,
+            text: "x".into(),
+        };
+        assert_eq!(code(&mut d, None, append), "script_card_not_found");
+        let cap = usize::try_from(crate::scene_play::MAX_SCRIPT_BYTES).unwrap();
+        let huge = ScriptOp::Text {
+            span: None,
+            text: "#".repeat(cap + 1),
+        };
+        let refused = d.apply(REL, None, huge, false).unwrap_err();
+        assert_eq!(refused.code, "script_too_large");
+        assert_eq!(refused.actual, Some((cap + 1).to_string()));
+        let missing = d.apply("behaviors/none.pscript", None, ScriptOp::Undo, false);
+        assert_eq!(missing.unwrap_err().code, "script_not_held");
+        assert_eq!(d.documents[REL].source, before);
+        assert_eq!(rev(&d), r0, "a refusal takes no revision");
+
+        // Cards from before an edit that does not parse are not edited.
+        d.apply(
+            REL,
+            None,
+            ScriptOp::Text {
+                span: None,
+                text: "object".into(),
+            },
+            false,
+        )
+        .unwrap();
+        let say = first_say(&store());
+        assert_eq!(
+            code(
+                &mut d,
+                None,
+                ScriptOp::CardSay {
+                    span: say,
+                    text: "x".into()
+                }
+            ),
+            "script_cards_stale"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_shows_the_result_and_holds_nothing() {
+        let mut d = store();
+        let r0 = rev(&d);
+        let broken = TALKING_CHARACTER_TEMPLATE.replacen("to player", "to playr", 1);
+        let out = d
+            .apply(
+                REL,
+                Some(r0),
+                ScriptOp::Text {
+                    span: None,
+                    text: broken.clone(),
+                },
+                true,
+            )
+            .unwrap();
+        assert!(out.changed);
+        assert_eq!(out.document.source, broken);
+        assert!(out.document.error_count() > 0, "the would-be diagnostics");
+        assert_eq!(d.documents[REL].source, TALKING_CHARACTER_TEMPLATE);
+        assert_eq!(rev(&d), r0);
+        assert_eq!(d.documents[REL].undo_len(), 0);
+        let same = d
+            .apply(
+                REL,
+                Some(r0),
+                ScriptOp::Text {
+                    span: None,
+                    text: TALKING_CHARACTER_TEMPLATE.into(),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!same.changed, "the same text is no edit");
+        assert_eq!(rev(&d), r0);
+    }
+
+    #[test]
+    fn a_script_opened_again_never_reuses_a_revision() {
+        let mut d = store();
+        d.apply(
+            REL,
+            None,
+            ScriptOp::Text {
+                span: None,
+                text: "object A\nend\n".into(),
+            },
+            false,
+        )
+        .unwrap();
+        let edited = rev(&d);
+        d.documents.remove(REL);
+        let doc = ScriptDocument::new(REL, TALKING_CHARACTER_TEMPLATE, true, &d.behavior_registry);
+        d.documents.insert(REL.to_owned(), doc);
+        assert!(
+            rev(&d) > edited,
+            "a revision an agent planned against is never seen again"
+        );
+        let refused = d
+            .apply(REL, Some(edited), ScriptOp::Undo, false)
+            .unwrap_err();
+        assert_eq!(refused.code, "revision_conflict");
     }
 }
 

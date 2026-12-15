@@ -1220,6 +1220,11 @@ pub fn draw_side_by_side_script_pane(
                         });
                         if let Some((sp, txt)) = edit_say {
                             studio.edit_active_script_card_say(sp, &txt);
+                            crate::script_ui::script_box_made(
+                                ui.ctx(),
+                                boxes,
+                                studio.scripts.active_doc(),
+                            );
                         }
                         if let Some(sp) = jump_span {
                             studio.scripts.reveal_span_in_text_editor(sp);
@@ -1263,6 +1268,11 @@ pub fn draw_side_by_side_script_pane(
                             }
                             if te_out.response.changed() {
                                 studio.update_active_script_source(buf);
+                                crate::script_ui::script_box_made(
+                                    ui.ctx(),
+                                    box_id,
+                                    studio.scripts.active_doc(),
+                                );
                             }
                             if let Some(diag) = doc_snap.compile.diagnostics.first() {
                                 ui.add_space(6.0);

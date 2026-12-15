@@ -9715,6 +9715,56 @@ mod place_browser_tests {
         );
     }
 
+    /// An agent's edit never goes back by Ctrl+Z in a box: a line typed into guide's box, then an
+    /// edit made through the shared edit path as an agent sharing the map makes it, then Ctrl+Z
+    /// pressed in the box, checked after each press. The box's own undo used to hold the text
+    /// from before the agent's edit, and its first Ctrl+Z put that back over the agent's line,
+    /// as a new edit. Now its undo history is dropped when the script changes by anything but
+    /// the box; the person takes back the agent's edit with Studio's Undo instead.
+    #[test]
+    fn an_agent_s_edit_never_goes_back_by_undo_in_a_box() {
+        for bx in ScriptBox::ALL {
+            let a = discard_project();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(a.path()).unwrap();
+            let mut w = script_window(bx.split());
+            bx.show(&mut w, &mut studio, GUIDE);
+            bx.focus(&mut w, &mut studio);
+            type_into_box(&mut w, &mut studio, "XYZ");
+            let source = shown(&studio).1;
+            let agent = format!("{source}# AGENT\n");
+            studio
+                .scripts
+                .drafts
+                .apply(
+                    GUIDE,
+                    None,
+                    engine_script::drafts::ScriptOp::Text {
+                        span: None,
+                        text: agent.clone(),
+                    },
+                    false,
+                )
+                .unwrap();
+            w.wait(&mut studio, 2);
+            bx.focus(&mut w, &mut studio);
+            for press in 1..=3 {
+                w.key(&mut studio, egui::Key::Z, egui::Modifiers::COMMAND);
+                assert_eq!(
+                    shown(&studio).1,
+                    agent,
+                    "{bx:?}: the agent's edit after Ctrl+Z press {press}"
+                );
+            }
+            studio.undo_script();
+            assert_eq!(
+                shown(&studio).1,
+                source,
+                "{bx:?}: Studio's Undo takes it back"
+            );
+        }
+    }
+
     /// Discarded text never comes back by redo either: a line typed into guide's box and undone
     /// there, with the script then edited in the other view's box (so it is unsaved) and
     /// discarded (each of [`DISCARDS`]), used to come back by Ctrl+Shift+Z in the first box

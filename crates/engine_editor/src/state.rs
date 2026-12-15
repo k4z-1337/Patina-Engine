@@ -5360,58 +5360,64 @@ impl StudioState {
         self.scripts.open_script(&rel, Some(entity_id));
     }
 
-    /// Updates the active `.pscript` source buffer, re-links the package, clears any resolved
-    /// cold-Play banner, and hot-reloads into `LivePieRuntime` if a preview is currently running
-    /// and the new draft builds compatibly (otherwise keeping the last-known-good revision running!).
-    pub fn update_active_script_source(&mut self, new_source: String) {
-        let reg = self.scripts.drafts.behavior_registry.clone();
+    /// Applies `op` to the active script through the edit path MCP's `script_edit` shares
+    /// ([`engine_script::drafts::ScriptDrafts::apply`]): it re-links the package, clears any
+    /// resolved cold-Play banner, and hot-reloads into `LivePieRuntime` if a preview is running
+    /// and the new draft builds compatibly (otherwise keeping the last-known-good revision
+    /// running). A refused edit changes nothing and says why in the error banner. Returns
+    /// whether the script changed.
+    fn edit_active_script(&mut self, op: engine_script::drafts::ScriptOp) -> bool {
         let Some(active_path) = self.scripts.active_script.clone() else {
-            return;
+            return false;
         };
-        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
-            doc.set_source(new_source, &reg);
+        if !self.scripts.drafts.documents.contains_key(&active_path) {
+            return false;
         }
-        self.scripts.recompile_all_package();
-        self.sync_active_script_after_edit(&active_path);
+        match self.scripts.drafts.apply(&active_path, None, op, false) {
+            Ok(applied) => {
+                if applied.changed {
+                    self.sync_active_script_after_edit(&active_path);
+                }
+                applied.changed
+            }
+            Err(refused) => {
+                log::warn!("{refused}");
+                self.last_error_banner = Some(refused.message);
+                false
+            }
+        }
+    }
+
+    /// Replaces the active `.pscript` source with `new_source` ([`Self::edit_active_script`]).
+    pub fn update_active_script_source(&mut self, new_source: String) {
+        self.edit_active_script(engine_script::drafts::ScriptOp::Text {
+            span: None,
+            text: new_source,
+        });
     }
 
     /// Edits a `Say` card's dialogue literal in the active `.pscript` losslessly.
     pub fn edit_active_script_card_say(&mut self, literal_span: Span, new_text: &str) {
-        let reg = self.scripts.drafts.behavior_registry.clone();
-        let Some(active_path) = self.scripts.active_script.clone() else {
-            return;
-        };
-        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
-            doc.edit_card_say(literal_span, new_text, &reg);
-        }
-        self.scripts.recompile_all_package();
-        self.sync_active_script_after_edit(&active_path);
+        self.edit_active_script(engine_script::drafts::ScriptOp::CardSay {
+            span: literal_span,
+            text: new_text.to_owned(),
+        });
     }
 
     /// Toggles a boolean `set <state> = true|false` card literal in the active `.pscript`.
     pub fn toggle_active_script_card_bool(&mut self, value_span: Span, new_val: bool) {
-        let reg = self.scripts.drafts.behavior_registry.clone();
-        let Some(active_path) = self.scripts.active_script.clone() else {
-            return;
-        };
-        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
-            doc.toggle_card_bool(value_span, new_val, &reg);
-        }
-        self.scripts.recompile_all_package();
-        self.sync_active_script_after_edit(&active_path);
+        self.edit_active_script(engine_script::drafts::ScriptOp::CardBool {
+            span: value_span,
+            value: new_val,
+        });
     }
 
     /// Appends a new `Say` card to the end of `handler_span` in the active `.pscript`.
     pub fn append_active_script_card_say(&mut self, handler_span: Span, line_text: &str) {
-        let reg = self.scripts.drafts.behavior_registry.clone();
-        let Some(active_path) = self.scripts.active_script.clone() else {
-            return;
-        };
-        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
-            doc.append_card_say(handler_span, line_text, &reg);
-        }
-        self.scripts.recompile_all_package();
-        self.sync_active_script_after_edit(&active_path);
+        self.edit_active_script(engine_script::drafts::ScriptOp::CardAppend {
+            handler: handler_span,
+            text: line_text.to_owned(),
+        });
     }
 
     /// Inserts a starter snippet into the first handler (or before final `end`) of the active `.pscript`.
@@ -5435,65 +5441,36 @@ impl StudioState {
 
     /// Applies the `QuickFix` on the currently selected (or first) script diagnostic!
     pub fn apply_selected_script_quick_fix(&mut self) -> bool {
-        let reg = self.scripts.drafts.behavior_registry.clone();
-        let Some(active_path) = self.scripts.active_script.clone() else {
-            return false;
-        };
-        let qf_opt = self.scripts.active_doc().and_then(|d| {
+        let span = self.scripts.active_doc().and_then(|d| {
             let idx = self.scripts.selected_diagnostic.unwrap_or(0);
             d.compile
                 .diagnostics
                 .get(idx)
                 .or_else(|| d.compile.diagnostics.first())
-                .and_then(|diag| diag.quick_fix.clone())
+                .filter(|diag| diag.quick_fix.is_some())
+                .map(|diag| diag.span)
         });
-        let Some(qf) = qf_opt else {
+        let Some(span) = span else {
             return false;
         };
-        if let Some(doc) = self.scripts.drafts.documents.get_mut(&active_path) {
-            doc.apply_quick_fix(&qf, &reg);
-        }
-        self.scripts.recompile_all_package();
-        self.sync_active_script_after_edit(&active_path);
+        self.edit_active_script(engine_script::drafts::ScriptOp::QuickFix { span });
         true
     }
 
     /// Undoes the latest `.pscript` buffer edit on the active script.
     pub fn undo_script(&mut self) -> bool {
-        let reg = self.scripts.drafts.behavior_registry.clone();
-        let Some(active_path) = self.scripts.active_script.clone() else {
+        if self.scripts.active_doc().is_none_or(|d| d.undo_len() == 0) {
             return false;
-        };
-        let did = self
-            .scripts
-            .drafts
-            .documents
-            .get_mut(&active_path)
-            .is_some_and(|d| d.undo(&reg));
-        if did {
-            self.scripts.recompile_all_package();
-            self.sync_active_script_after_edit(&active_path);
         }
-        did
+        self.edit_active_script(engine_script::drafts::ScriptOp::Undo)
     }
 
     /// Redoes the latest undone `.pscript` buffer edit on the active script.
     pub fn redo_script(&mut self) -> bool {
-        let reg = self.scripts.drafts.behavior_registry.clone();
-        let Some(active_path) = self.scripts.active_script.clone() else {
+        if self.scripts.active_doc().is_none_or(|d| d.redo_len() == 0) {
             return false;
-        };
-        let did = self
-            .scripts
-            .drafts
-            .documents
-            .get_mut(&active_path)
-            .is_some_and(|d| d.redo(&reg));
-        if did {
-            self.scripts.recompile_all_package();
-            self.sync_active_script_after_edit(&active_path);
         }
-        did
+        self.edit_active_script(engine_script::drafts::ScriptOp::Redo)
     }
 
     fn sync_active_script_after_edit(&mut self, active_path: &str) {

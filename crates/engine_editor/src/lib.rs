@@ -1095,6 +1095,8 @@ mod tests {
             .attach_behavior_template(rowan_id, BehaviorTemplateKind::TalkingCharacter, true)
             .unwrap();
         studio.start_play().unwrap();
+        // Revisions come from one process-wide clock, so read the one Play started with.
+        let started = studio.scripts.active_doc().unwrap().draft_rev;
         assert_eq!(
             studio
                 .pie
@@ -1102,14 +1104,14 @@ mod tests {
                 .unwrap()
                 .running_script_revs
                 .get("behaviors/guide.pscript"),
-            Some(&1)
+            Some(&started)
         );
 
         studio.update_active_script_source(
             "object Broken\n  on interact(player)\n    say \"oops\" to nobody\n  end\nend\n"
                 .to_owned(),
         );
-        assert_eq!(studio.scripts.active_doc().unwrap().draft_rev, 2);
+        assert!(studio.scripts.active_doc().unwrap().draft_rev > started);
         assert_eq!(
             studio
                 .pie
@@ -1117,7 +1119,7 @@ mod tests {
                 .unwrap()
                 .running_script_revs
                 .get("behaviors/guide.pscript"),
-            Some(&1)
+            Some(&started)
         );
 
         let cue = studio.interact_with_entity_in_play(rowan_id).unwrap();
