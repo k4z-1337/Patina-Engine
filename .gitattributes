@@ -4,3 +4,6 @@ crates/engine_render/tests/fixtures/** -text
 crates/engine_camera/tests/fixtures/** -text
 # Proxy-fit fixtures are compared byte for byte (hashes, run-length art): never convert their line endings.
 tools/proxy_fit/tests/fixtures/** -text
+# The head-to-head package's Windows launch scripts and README: CRLF, so cmd and Notepad read them.
+tools/render_bench/package/*.bat text eol=crlf
+tools/render_bench/package/README.txt text eol=crlf

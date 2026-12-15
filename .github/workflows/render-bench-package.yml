@@ -1,0 +1,149 @@
+# Builds the renderer head-to-head package (tools/render_bench/package.py) for Windows and
+# Linux, smoke-tests it on the hosted runners' software rasterizers, and keeps each package as
+# a downloadable artifact. Hosted runners have no GPU: these smokes prove the package runs,
+# refuses a software rasterizer by default and writes its results zip. They judge no timing.
+name: Renderer head-to-head package
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/render_bench/**'
+      - 'crates/engine_render/**'
+      - 'crates/engine_gpu/**'
+      - 'crates/engine_gpu_2d/**'
+      - 'Cargo.lock'
+      - '.github/workflows/render-bench-package.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows-x86_64
+            rustflags: '-C target-feature=+crt-static'
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            rustflags: ''
+    env:
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      PATINA_BUILD_COMMIT: ${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Linux build headers and Mesa software drivers (lavapipe, llvmpipe)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev \
+            mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: render-bench-package
+          cache-targets: false
+
+      - name: Build the package
+        run: python tools/render_bench/package.py --out dist --platform ${{ matrix.platform }}
+
+      - name: Smoke - a software rasterizer is refused before benchmarking (exit 3, zip written)
+        run: |
+          cd dist/patina-render-bench-${{ matrix.platform }}
+          set +e
+          ./render-bench-suite --adapters-only --out ../smoke-refuse
+          code=$?
+          set -e
+          echo "exit $code"
+          test "$code" -eq 3
+          python - <<'EOF'
+          import glob, zipfile
+          zips = glob.glob("../smoke-refuse/*.zip")
+          assert len(zips) == 1, zips
+          assert zipfile.ZipFile(zips[0]).testzip() is None
+          summary = open(glob.glob("../smoke-refuse/*/summary.md")[0], encoding="utf-8").read()
+          assert "Refused" in summary, summary
+          print(summary[:3000])
+          EOF
+
+      - name: Smoke (Windows) - the .bat launcher runs the suite and names the zip
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          cd dist\patina-render-bench-${{ matrix.platform }}
+          call Run-Quick-Check.bat --backends dx12 --out ..\smoke-bat < NUL > ..\bat.txt 2>&1
+          set "CODE=%ERRORLEVEL%"
+          type ..\bat.txt
+          if not "%CODE%"=="3" (echo expected exit 3, got %CODE% & exit /b 1)
+          findstr /C:"RESULTS ZIP" ..\bat.txt || exit /b 1
+          findstr /C:"Stopped before benchmarking" ..\bat.txt || exit /b 1
+          if not exist ..\smoke-bat\*.zip (echo no results zip & exit /b 1)
+
+      - name: Smoke (Linux) - a quick run on lavapipe and llvmpipe, software allowed
+        if: runner.os == 'Linux'
+        env:
+          EGL_PLATFORM: surfaceless
+          EXPECT: ''
+        run: |
+          drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          export VK_ICD_FILENAMES="${drivers[0]}" VK_DRIVER_FILES="${drivers[0]}"
+          cd dist/patina-render-bench-${{ matrix.platform }}
+          sh run-quick-check.sh --allow-software --backends vulkan,gl --scenes meadowbrook,sprites-10k,textures-256,lights-300 --out ../smoke-run
+          python - <<'EOF'
+          import glob, json, zipfile
+          zips = glob.glob("../smoke-run/*.zip")
+          assert len(zips) == 1, zips
+          assert zipfile.ZipFile(zips[0]).testzip() is None
+          summary = open(glob.glob("../smoke-run/*/summary.md")[0], encoding="utf-8").read()
+          for expected in ["refused.** render-bench (lean): refused the scene: registering image 31", "silent cap", "tie order"]:
+              assert expected in summary, expected
+          rows = json.load(open(glob.glob("../smoke-run/*/summary.json")[0]))["rows"]
+          spans = [r for r in rows if r["backend"] == "vulkan" and r["metrics"].get("gpu_span_p50_ns")]
+          assert spans, "no GPU span on lavapipe"
+          assert all(r["harness_failures"] == [] for r in rows), [r["harness_failures"] for r in rows]
+          print(summary[:6000])
+          EOF
+
+      - name: Smoke (Windows) - a quick run on WARP, software allowed
+        if: runner.os == 'Windows'
+        # WARP (Microsoft Basic Render Driver) may be missing or behave differently on hosted
+        # images; this step records whether the package runs there without blocking the build.
+        continue-on-error: true
+        run: |
+          cd dist/patina-render-bench-${{ matrix.platform }}
+          ./render-bench-suite --quick --allow-software --backends dx12 --scenes meadowbrook,sprites-10k,textures-256 --out ../smoke-run
+          cat ../smoke-run/*/summary.md | head -80
+
+      - name: Package checksum
+        run: |
+          cat dist/patina-render-bench-${{ matrix.platform }}.zip.sha256
+          echo "### patina-render-bench-${{ matrix.platform }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat dist/patina-render-bench-${{ matrix.platform }}/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: patina-render-bench-${{ matrix.platform }}
+          path: dist/patina-render-bench-${{ matrix.platform }}/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Artifact digest
+        run: |
+          echo "artifact digest: ${{ steps.upload.outputs.artifact-digest }}"
+          echo "Download digest (SHA-256 of the artifact zip): \`${{ steps.upload.outputs.artifact-digest }}\`" >> "$GITHUB_STEP_SUMMARY"
