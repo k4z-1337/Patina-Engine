@@ -320,6 +320,13 @@ The separate `resume_adverse` test advances simulated time on a seeded BadMobile
 to deliver a ticket 1 ms before expiry and exactly at expiry. The `quic_resume_replay`
 test removes an accepted move to check the verifier reports the first divergent tick.
 
+A second `resume_adverse` case disconnects the same player twice. The host rejects
+the first, already used secret before its original expiry and accepts the rotated
+one 1 ms before the new deadline. The test checks movement and a health edit for
+each of the three avatars. It verifies all 262 journal frames, then removes the
+last edit and checks that replay diverges at that tick. Only the simulated link
+clock jumps across the outages. Run `cargo test --locked -p engine_net --test resume_adverse`.
+
 ### Beacon Pair
 
 [Beacon Pair](../crates/engine/examples/beacon_pair.rs)

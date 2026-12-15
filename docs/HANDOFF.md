@@ -9564,6 +9564,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Remains: none of the 37. CI's Wasmtime job still runs only its listed crates and tests; adding `engine_editor` there would be a CI workflow change, not made here.
     - README verified unaffected.
 
+282. **Networking: a second resume test covers two outages, a rotated secret and a renewed window, reviewed and merged** (Codex's `codex-net-repeat-resume` at `58e4ecd`, hub #3107; review in Peter's #3152). Codex's record from the branch:
+    - The new seeded BadMobile test covers two disconnects, rejection of the spent secret before expiry, and arrival of the second valid resume ticket 1 ms before the renewed deadline. Three different avatars move under one player and session with epochs 1, 2 and 3. All 262 frames replay, and removing the final health edit locates the first divergent tick. Native and Wasmtime share canonical digest `b0e10876caf01817…`. Seven targeted native tests and both Wasmtime cases passed along with strict test Clippy and formatting. Only the simulated clock advances across outages in this test.
+    - My merge review on local main (PQ included):
+      - Test-only: the branch changes `crates/engine_net/tests/resume_adverse.rs`, `docs/networking.md` and HANDOFF, nothing else. It merged without conflicts.
+      - The test passes natively and on wasip1 under Wasmtime, and its hard-coded canonical digest `b0e10876…` holds on both.
+      - Each claim was checked by mutation, and each made the new test fail, with the old one still passing:
+        - delivering the third ticket at the renewed deadline instead of 1 ms before;
+        - leaving a spent secret in the server's resume table (`get` for `remove`); the stale-secret refusal at the second outage fails, and no other test in the file notices;
+        - shortening the renewed window by 30 s per epoch.
+      - The test already removes the last health patch, checks that replay first diverges at that tick, and checks the ticks verified before it.
+      - fmt; `engine_net` Clippy `-D warnings` for all targets with `quic` on 1.98.1 and 1.100.1, and for tests on wasip1.
+      - No production bug found.
+      - CI runs this test natively. Its Wasmtime job runs only `engine_net`'s lib, so the wasip1 result above is local.
+    - README verified unaffected (test-only).
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
