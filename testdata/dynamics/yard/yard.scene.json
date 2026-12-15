@@ -1,0 +1,255 @@
+{
+  "schema_version": 1,
+  "name": "Yard",
+  "tile_size": 16,
+  "next_entity_id": 9,
+  "tile_layers": [],
+  "entities": {
+    "1": {
+      "id": 1,
+      "components": {
+        "engine.name": {
+          "value": "View"
+        },
+        "engine.transform": {
+          "xy": [
+            160.0,
+            90.0
+          ]
+        }
+      }
+    },
+    "2": {
+      "id": 2,
+      "components": {
+        "engine.name": {
+          "value": "Floor"
+        },
+        "engine.transform": {
+          "xy": [
+            160.0,
+            168.0
+          ]
+        },
+        "engine.sprite_source": {
+          "source": "art/floor.sprite.json",
+          "sheet": "merged",
+          "clip": "default"
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "floor",
+            "kind": "fixed",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  160.0,
+                  8.0
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "3": {
+      "id": 3,
+      "components": {
+        "engine.name": {
+          "value": "Crate A"
+        },
+        "engine.transform": {
+          "xy": [
+            120.0,
+            40.0
+          ]
+        },
+        "engine.sprite_source": {
+          "source": "art/crate.sprite.json",
+          "sheet": "merged",
+          "clip": "default"
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "crate-a",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  8.0,
+                  8.0
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "4": {
+      "id": 4,
+      "components": {
+        "engine.name": {
+          "value": "Crate B"
+        },
+        "engine.transform": {
+          "xy": [
+            126.0,
+            4.0
+          ],
+          "rotation_deg": 20.0
+        },
+        "engine.sprite_source": {
+          "source": "art/crate.sprite.json",
+          "sheet": "merged",
+          "clip": "default"
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "crate-b",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  8.0,
+                  8.0
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "5": {
+      "id": 5,
+      "components": {
+        "engine.name": {
+          "value": "Ball"
+        },
+        "engine.transform": {
+          "xy": [
+            200.0,
+            60.0
+          ]
+        },
+        "engine.sprite_source": {
+          "source": "art/ball.sprite.json",
+          "sheet": "merged",
+          "clip": "default"
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "ball",
+            "kind": "dynamic",
+            "velocity": [
+              -40.0,
+              0.0
+            ],
+            "collider": {
+              "shape": {
+                "kind": "circle",
+                "radius": 8.0
+              },
+              "material": {
+                "restitution": 0.3
+              }
+            }
+          }
+        }
+      }
+    },
+    "6": {
+      "id": 6,
+      "components": {
+        "engine.name": {
+          "value": "Anchor"
+        },
+        "engine.transform": {
+          "xy": [
+            240.0,
+            40.0
+          ]
+        },
+        "engine.sprite_source": {
+          "source": "art/pin.sprite.json",
+          "sheet": "merged",
+          "clip": "default"
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "anchor",
+            "kind": "fixed",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  2.0,
+                  2.0
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "7": {
+      "id": 7,
+      "components": {
+        "engine.name": {
+          "value": "Bob"
+        },
+        "engine.transform": {
+          "xy": [
+            272.0,
+            40.0
+          ]
+        },
+        "engine.sprite_source": {
+          "source": "art/bob.sprite.json",
+          "sheet": "merged",
+          "clip": "default"
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "bob",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  6.0,
+                  6.0
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "8": {
+      "id": 8,
+      "components": {
+        "engine.name": {
+          "value": "Swing"
+        },
+        "engine.joint_2d": {
+          "settings": {
+            "id": "swing",
+            "first": "anchor",
+            "second": "bob",
+            "anchor_first": [
+              0.0,
+              0.0
+            ],
+            "anchor_second": [
+              -32.0,
+              0.0
+            ]
+          }
+        }
+      }
+    }
+  }
+}

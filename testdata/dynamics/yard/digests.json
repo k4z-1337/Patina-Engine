@@ -1,0 +1,16 @@
+{
+  "scene": "yard.scene.json",
+  "about": "DynamicsWorld::digest after each second of 60 Hz solver steps: Studio's Play, MCP's debug_session (hz 60) and the exported game's PATINA_DYNAMICS lines match these.",
+  "digests": {
+    "60": "0x9dddcc6a6958d953",
+    "120": "0xd147440acba7ccb6",
+    "180": "0x6ac36af05eec2139",
+    "240": "0xbec7d0604619d965",
+    "300": "0xf4d2ad1924175f56",
+    "360": "0x3dd8d40b15381f5a",
+    "420": "0xbf7b4df70297390c",
+    "480": "0xff9f37053af48c52",
+    "540": "0x08b27e80b4cda9c1",
+    "600": "0x5fe996d29dd0f508"
+  }
+}

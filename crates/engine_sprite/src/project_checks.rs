@@ -4,7 +4,7 @@
 //! material files that export refuses ([`MATERIAL_INVALID`]) or whose shader or texture is
 //! missing ([`MATERIAL_FILE_MISSING`]), and files larger than export reads
 //! ([`ASSET_TOO_LARGE`]), and destructibles' cooked structure files that their check refuses
-//! ([`STRUCTURE_UNUSABLE`]).
+//! ([`STRUCTURE_UNUSABLE`](engine_scene::preview::STRUCTURE_UNUSABLE)).
 //!
 //! An entity's `engine.sprite_source` / `engine.tile_source` names an Aseprite file or
 //! `.sprite.json` that is imported when drawn. A broken import (missing file, bad settings, a

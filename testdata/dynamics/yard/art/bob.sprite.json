@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "bob",
+  "name": "Bob",
+  "pivot": [
+    6,
+    6
+  ],
+  "sources": [
+    {
+      "id": "bob",
+      "path": "art/bob.png"
+    }
+  ],
+  "layout": {
+    "kind": "images"
+  }
+}

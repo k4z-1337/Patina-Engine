@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "floor",
+  "name": "Floor",
+  "pivot": [
+    160,
+    8
+  ],
+  "sources": [
+    {
+      "id": "floor",
+      "path": "art/floor.png"
+    }
+  ],
+  "layout": {
+    "kind": "images"
+  }
+}

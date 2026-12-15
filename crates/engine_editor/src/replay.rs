@@ -57,6 +57,17 @@ impl PlayHit {
 }
 
 impl StudioState {
+    /// The running Play session's solver: the authored rigid bodies and hinge joints Play
+    /// steps, with any destructible bodies standing in it.
+    pub fn play_dynamics(&self) -> Option<&DynamicsWorld> {
+        self.pie
+            .as_ref()?
+            .session
+            .app
+            .resources
+            .get::<DynamicsWorld>()
+    }
+
     /// The running Play session's destruction runtime and the solver it stands in.
     pub fn play_destruction(&self) -> Option<(&Destruction2d, &DynamicsWorld)> {
         let res = &self.pie.as_ref()?.session.app.resources;

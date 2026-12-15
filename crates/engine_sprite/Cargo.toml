@@ -18,6 +18,9 @@ scene = ["dep:engine_scene"]
 # Export checks destructibles with the runtime's own check; only authoring tools enable it,
 # so no player links destruction through engine_sprite.
 destruction = ["import-authoring", "engine_scene/destruction"]
+# Export judges authored rigid bodies and hinge joints with the check validation shares; only
+# authoring tools enable it, so no player links it through engine_sprite.
+dynamics = ["import-authoring", "engine_scene/dynamic-physics"]
 # Loop points as Studio's loop tab and MCP read and save them; decodes tracks without opening an
 # output device.
 sound-loop = ["scene", "dep:engine_audio"]

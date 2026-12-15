@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "ball",
+  "name": "Ball",
+  "pivot": [
+    8,
+    8
+  ],
+  "sources": [
+    {
+      "id": "ball",
+      "path": "art/ball.png"
+    }
+  ],
+  "layout": {
+    "kind": "images"
+  }
+}

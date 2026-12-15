@@ -1223,7 +1223,7 @@ fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
 }
 
 /// Stub players in `dir`: the plain web player and native player, and the ones built with
-/// destruction. Returns the environment that points export at them.
+/// dynamics and with destruction. Returns the environment that points export at them.
 pub(super) fn stub_players(dir: &Path) -> Vec<(&'static str, std::path::PathBuf)> {
     let web = |name: &str, bytes: &[u8]| {
         let d = dir.join(name);
@@ -1263,7 +1263,15 @@ pub(super) fn stub_players(dir: &Path) -> Vec<(&'static str, std::path::PathBuf)
             "PATINA_WEB_PLAYER_DESTRUCTION",
             web("authored_scene_destruction", b"with destruction, larger"),
         ),
+        (
+            "PATINA_WEB_PLAYER_DYNAMICS",
+            web("authored_scene_dynamics", b"with dynamics"),
+        ),
         ("PATINA_NATIVE_PLAYER", native("patina-player")),
+        (
+            "PATINA_NATIVE_PLAYER_DYNAMICS",
+            native("patina-player-dynamics"),
+        ),
         (
             "PATINA_NATIVE_PLAYER_DESTRUCTION",
             native("patina-player-destruction"),

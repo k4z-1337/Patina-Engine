@@ -25,7 +25,7 @@ fn safe_name(s: &str) -> bool {
     relative(s) && !s.contains('/') && !s.starts_with('.') && s.len() <= 180
 }
 impl SpriteDocument {
-    /// Prepare an import into a new sprites/<name> directory. No files are written until save.
+    /// Prepare an import into a new `sprites/<name>` directory. No files are written until save.
     pub fn stage(root: &Path, name: &str, inputs: Vec<SourceFile>) -> Result<Self, String> {
         if !safe_name(name)
             || !name

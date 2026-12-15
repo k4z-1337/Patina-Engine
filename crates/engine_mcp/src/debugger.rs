@@ -545,6 +545,18 @@ impl IsolatedSim {
         Some(out)
     }
 
+    /// The solver's bodies and digest (`DynamicsWorld::digest`), which an exported game's
+    /// `PATINA_DYNAMICS` lines and Studio's Play match after as many solver steps; `null` when
+    /// the scene has no bodies, hinges or destructibles.
+    fn dynamics_summary(&self) -> Option<Value> {
+        let sim = self.preview.app.resources.get::<DynamicsWorld>()?;
+        Some(json!({
+            "steps": sim.tick.to_string(),
+            "bodies": sim.body_count(),
+            "digest": format!("{:016x}", sim.digest()),
+        }))
+    }
+
     fn dynamics_issues(&self) -> Vec<String> {
         self.preview
             .app
@@ -1237,6 +1249,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "state_digest": digest,
                 "entities": active.sim.entity_summary(),
                 "events": new_events,
+                "dynamics": active.sim.dynamics_summary(),
             }))
         }
         "hit" => {
@@ -1307,6 +1320,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "frozen": active.frozen,
                 "state_digest": digest,
                 "events": new_events,
+                "dynamics": active.sim.dynamics_summary(),
                 "destruction": active.sim.destruction_summary(),
             }))
         }
@@ -1479,6 +1493,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "frozen": active.frozen,
                 "state_digest": digest,
                 "entities": active.sim.entity_summary(),
+                "dynamics": active.sim.dynamics_summary(),
             }))
         }
         "scrub" => {
@@ -1508,6 +1523,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "frozen": active.frozen,
                 "state_digest": digest,
                 "entities": active.sim.entity_summary(),
+                "dynamics": active.sim.dynamics_summary(),
             }))
         }
         "inspect" => {
@@ -1553,6 +1569,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "entities": active.sim.entity_summary(),
                 "entity_detail": entity_detail,
                 "dynamics_issues": active.sim.dynamics_issues(),
+                "dynamics": active.sim.dynamics_summary(),
                 "destruction": active.sim.destruction_summary(),
                 "events": events,
                 "scene_revision": scene_revision.to_string(),

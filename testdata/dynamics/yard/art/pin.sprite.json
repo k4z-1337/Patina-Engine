@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "pin",
+  "name": "Pin",
+  "pivot": [
+    2,
+    2
+  ],
+  "sources": [
+    {
+      "id": "pin",
+      "path": "art/pin.png"
+    }
+  ],
+  "layout": {
+    "kind": "images"
+  }
+}

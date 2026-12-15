@@ -347,6 +347,9 @@ mod dynamics;
 #[path = "cases/destruction.rs"]
 mod destruction;
 
+#[path = "cases/dynamics_export.rs"]
+mod dynamics_export;
+
 #[path = "cases/animator.rs"]
 mod animator;
 

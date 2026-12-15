@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "crate",
+  "name": "Crate",
+  "pivot": [
+    8,
+    8
+  ],
+  "sources": [
+    {
+      "id": "crate",
+      "path": "art/crate.png"
+    }
+  ],
+  "layout": {
+    "kind": "images"
+  }
+}

@@ -22,20 +22,97 @@ const WEB_SHELL: &[&str] = &[
     "icon-512.png",
     "manifest.webmanifest",
 ];
-/// The player for scenes without destructibles.
+/// The player for scenes without destructibles, rigid bodies or hinge joints: it carries
+/// neither the physics solver nor destruction.
 const PLAYER: &str = "authored_scene";
-/// The player built with 2D destruction, used only for scenes with `engine.destructible`, so
-/// every other export carries no destruction code.
+/// The player built with the 2D dynamics solver, used only for scenes with authored rigid
+/// bodies or hinge joints and no destructibles, so no other export carries the solver.
+const DYNAMICS_PLAYER: &str = "authored_scene_dynamics";
+/// The player built with 2D destruction (and the solver it stands in), used only for scenes
+/// with `engine.destructible`, so every other export carries no destruction code.
 const DESTRUCTION_PLAYER: &str = "authored_scene_destruction";
 const DESTRUCTIBLE: &str = "engine.destructible";
+/// The authored rigid body and hinge joint components, which the solver steps.
+const DYNAMICS: [&str; 2] = ["engine.rigid_body_2d", "engine.joint_2d"];
+/// The features each player is built with.
+const PLAYER_FEATURES: &str =
+    "scene aseprite-native sprite-import input tilemap animator script text materials";
 
-/// The player a scene with `destructibles` exports with.
-const fn player_name(destructibles: u32) -> &'static str {
-    if destructibles > 0 {
-        DESTRUCTION_PLAYER
-    } else {
-        PLAYER
+/// Which player a scene needs, from what it carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Needs {
+    /// Entities with `engine.destructible`.
+    destructibles: u32,
+    /// Entities with an authored rigid body or hinge joint.
+    dynamics: u32,
+}
+
+/// The players: plain, built with dynamics, and built with destruction (which steps authored
+/// bodies too, in the same solver).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Player {
+    Plain,
+    Dynamics,
+    Destruction,
+}
+
+impl Player {
+    /// The player a scene with these `needs` exports with.
+    const fn for_needs(needs: Needs) -> Self {
+        if needs.destructibles > 0 {
+            Self::Destruction
+        } else if needs.dynamics > 0 {
+            Self::Dynamics
+        } else {
+            Self::Plain
+        }
     }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Plain => PLAYER,
+            Self::Dynamics => DYNAMICS_PLAYER,
+            Self::Destruction => DESTRUCTION_PLAYER,
+        }
+    }
+
+    /// The environment variables that point export at this player's web and native builds.
+    const fn env(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Plain => ("PATINA_WEB_PLAYER", "PATINA_NATIVE_PLAYER"),
+            Self::Dynamics => (
+                "PATINA_WEB_PLAYER_DYNAMICS",
+                "PATINA_NATIVE_PLAYER_DYNAMICS",
+            ),
+            Self::Destruction => (
+                "PATINA_WEB_PLAYER_DESTRUCTION",
+                "PATINA_NATIVE_PLAYER_DESTRUCTION",
+            ),
+        }
+    }
+
+    /// Where the SDK installs this player's web build and native binary.
+    const fn installed(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Plain => ("player", "patina-player"),
+            Self::Dynamics => ("player-dynamics", "patina-player-dynamics"),
+            Self::Destruction => ("player-destruction", "patina-player-destruction"),
+        }
+    }
+
+    /// The engine feature this player adds to [`PLAYER_FEATURES`].
+    const fn feature(self) -> &'static str {
+        match self {
+            Self::Plain => "",
+            Self::Dynamics => " dynamic-physics",
+            Self::Destruction => " destruction-2d",
+        }
+    }
+}
+
+/// The player a scene with `needs` exports with.
+const fn player_name(needs: Needs) -> &'static str {
+    Player::for_needs(needs).name()
 }
 
 /// The web player's files for `player`.
@@ -142,21 +219,13 @@ pub fn available_targets() -> [ExportTargetInfo; 4] {
 
 /// Locate the bundled Web player template directory (`authored_scene_bg.wasm` and shell).
 pub fn player_template() -> Result<PathBuf, String> {
-    web_player(false)
+    web_player(Player::Plain)
 }
 
-/// Locate the Web player for `destruction` scenes or the plain one. `PATINA_WEB_PLAYER` (or
-/// `PATINA_WEB_PLAYER_DESTRUCTION`) overrides the search.
-fn web_player(destruction: bool) -> Result<PathBuf, String> {
-    let (name, env, installed) = if destruction {
-        (
-            DESTRUCTION_PLAYER,
-            "PATINA_WEB_PLAYER_DESTRUCTION",
-            "player-destruction",
-        )
-    } else {
-        (PLAYER, "PATINA_WEB_PLAYER", "player")
-    };
+/// Locate `player`'s Web build. `PATINA_WEB_PLAYER` (`_DYNAMICS`, `_DESTRUCTION`) overrides
+/// the search.
+fn web_player(player: Player) -> Result<PathBuf, String> {
+    let (name, (env, _), (installed, _)) = (player.name(), player.env(), player.installed());
     if let Some(p) = std::env::var_os(env) {
         return Ok(PathBuf::from(p));
     }
@@ -177,27 +246,14 @@ fn web_player(destruction: bool) -> Result<PathBuf, String> {
 
 /// Locate the bundled native player executable for the current host OS.
 pub fn native_player_template() -> Result<PathBuf, String> {
-    native_player(false)
+    native_player(Player::Plain)
 }
 
-/// Locate the native player for `destruction` scenes or the plain one. `PATINA_NATIVE_PLAYER`
-/// (or `PATINA_NATIVE_PLAYER_DESTRUCTION`) overrides the search.
-fn native_player(destruction: bool) -> Result<PathBuf, String> {
-    let (name, env, installed, features) = if destruction {
-        (
-            DESTRUCTION_PLAYER,
-            "PATINA_NATIVE_PLAYER_DESTRUCTION",
-            "patina-player-destruction",
-            "scene aseprite-native sprite-import input tilemap animator script text materials destruction-2d",
-        )
-    } else {
-        (
-            PLAYER,
-            "PATINA_NATIVE_PLAYER",
-            "patina-player",
-            "scene aseprite-native sprite-import input tilemap animator script text materials",
-        )
-    };
+/// Locate `player`'s native build. `PATINA_NATIVE_PLAYER` (`_DYNAMICS`, `_DESTRUCTION`)
+/// overrides the search.
+fn native_player(player: Player) -> Result<PathBuf, String> {
+    let (name, (_, env), (_, installed)) = (player.name(), player.env(), player.installed());
+    let features = format!("{PLAYER_FEATURES}{}", player.feature());
     if let Some(p) = std::env::var_os(env) {
         let path = PathBuf::from(p);
         if path.is_file() {
@@ -238,57 +294,57 @@ fn native_player(destruction: bool) -> Result<PathBuf, String> {
 
 /// Resolve the player template path for `target` after verifying host-OS support.
 pub fn template_for(target: ExportTarget) -> Result<PathBuf, String> {
-    player_for(target, false)
+    player_for(target, Player::Plain)
 }
 
-fn player_for(target: ExportTarget, destruction: bool) -> Result<PathBuf, String> {
+fn player_for(target: ExportTarget, player: Player) -> Result<PathBuf, String> {
     if let Some(reason) = target.unavailable_reason() {
         return Err(reason.into());
     }
     match target {
-        ExportTarget::Web => web_player(destruction),
-        ExportTarget::Linux | ExportTarget::Windows | ExportTarget::MacOs => {
-            native_player(destruction)
-        }
+        ExportTarget::Web => web_player(player),
+        ExportTarget::Linux | ExportTarget::Windows | ExportTarget::MacOs => native_player(player),
     }
 }
 
-/// Resolve the player for exporting `doc` to `target`: the player with 2D destruction when
-/// any entity, prefabs resolved, has `engine.destructible`, and the plain player otherwise.
+/// Resolve the player for exporting `doc` to `target` ([`player_for_scene`]).
 pub fn template_for_scene(
     target: ExportTarget,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> Result<PathBuf, String> {
-    player_for(target, uses_destruction(doc, registry, prefabs))
+    player_for(target, Player::for_needs(needs(doc, registry, prefabs)))
 }
 
-/// The player [`template_for_scene`] picks for `doc`: `authored_scene_destruction` when any
-/// entity, prefabs resolved, is destructible, `authored_scene` otherwise.
+/// The player [`template_for_scene`] picks for `doc`, prefabs resolved:
+/// `authored_scene_destruction` when any entity is destructible, `authored_scene_dynamics` when
+/// any other has an authored rigid body or hinge joint, `authored_scene` otherwise.
 #[must_use]
 pub fn player_for_scene(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> &'static str {
-    if uses_destruction(doc, registry, prefabs) {
-        DESTRUCTION_PLAYER
-    } else {
-        PLAYER
-    }
+    player_name(needs(doc, registry, prefabs))
 }
 
-/// Whether any entity of `doc`, prefabs resolved, is destructible.
-fn uses_destruction(
-    doc: &SceneDocument,
-    registry: &ComponentRegistry,
-    prefabs: &PrefabRegistry,
-) -> bool {
-    doc.entities.values().any(|r| {
-        r.resolve_components(registry, prefabs)
-            .is_ok_and(|c| c.contains_key(DESTRUCTIBLE))
-    })
+/// What `doc`'s entities, prefabs resolved, need of the player.
+fn needs(doc: &SceneDocument, registry: &ComponentRegistry, prefabs: &PrefabRegistry) -> Needs {
+    let mut needs = Needs::default();
+    for components in doc
+        .entities
+        .values()
+        .filter_map(|r| r.resolve_components(registry, prefabs).ok())
+    {
+        if components.contains_key(DESTRUCTIBLE) {
+            needs.destructibles = needs.destructibles.saturating_add(1);
+        }
+        if DYNAMICS.iter().any(|c| components.contains_key(*c)) {
+            needs.dynamics = needs.dynamics.saturating_add(1);
+        }
+    }
+    needs
 }
 
 /// Refuse a destructible the exported game could not stand, with the first error Studio's
@@ -372,29 +428,51 @@ fn check_destructible(
     ))
 }
 
-/// Check that `template` is the player `prepared` needs: the destruction player for a scene
-/// with destructibles (so they are never exported unrun), the plain one otherwise (so no
-/// other export carries destruction code).
-fn check_player(target: ExportTarget, template: &Path, destructibles: u32) -> Result<(), String> {
-    let destruction = destructibles > 0;
-    let is_destruction = if target == ExportTarget::Web {
-        template
-            .join(format!("{DESTRUCTION_PLAYER}_bg.wasm"))
-            .is_file()
+/// Which player `template` is: on the web, the one whose module it holds; natively, by its
+/// file name.
+fn player_of(target: ExportTarget, template: &Path) -> Player {
+    let built = [Player::Destruction, Player::Dynamics];
+    if target == ExportTarget::Web {
+        built
+            .into_iter()
+            .find(|p| template.join(format!("{}_bg.wasm", p.name())).is_file())
+            .unwrap_or(Player::Plain)
     } else {
-        template
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with("destruction"))
-    };
-    match (destruction, is_destruction) {
-        (true, false) => Err(format!(
+        let stem = template.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+        if stem.ends_with("destruction") {
+            Player::Destruction
+        } else if stem.ends_with("dynamics") {
+            Player::Dynamics
+        } else {
+            Player::Plain
+        }
+    }
+}
+
+/// Check that `template` is the player a scene with `needs` exports with: the destruction
+/// player for a scene with destructibles, and the dynamics player for one with rigid bodies or
+/// hinge joints and no destructibles (so neither is ever exported unrun); the plain one
+/// otherwise (so no other export carries the solver or destruction code).
+fn check_player(target: ExportTarget, template: &Path, needs: Needs) -> Result<(), String> {
+    let (wanted, given) = (Player::for_needs(needs), player_of(target, template));
+    let (destructibles, dynamics) = (needs.destructibles, needs.dynamics);
+    match (wanted, given) {
+        _ if wanted == given => Ok(()),
+        (Player::Destruction, _) => Err(format!(
             "This scene has {destructibles} destructible(s), which only the player built with destruction runs; export it with {DESTRUCTION_PLAYER}."
         )),
-        (false, true) => Err(format!(
+        (Player::Dynamics, Player::Plain) => Err(format!(
+            "This scene has {dynamics} rigid bod(ies) or hinge joint(s), which only the player built with dynamics runs; export it with {DYNAMICS_PLAYER}."
+        )),
+        (Player::Dynamics, _) => Err(format!(
+            "This scene has no destructibles; export it with the {DYNAMICS_PLAYER} player, which carries no destruction code."
+        )),
+        (Player::Plain, Player::Dynamics) => Err(format!(
+            "This scene has no rigid bodies or hinge joints; export it with the {PLAYER} player, which carries no physics solver."
+        )),
+        (Player::Plain, _) => Err(format!(
             "This scene has no destructibles; export it with the {PLAYER} player, which carries no destruction code."
         )),
-        _ => Ok(()),
     }
 }
 
@@ -529,8 +607,8 @@ struct Prepared {
     starter_art: bool,
     artwork: u64,
     payload: Vec<u8>,
-    /// Destructible entities: the export needs the destruction player when there are any.
-    destructibles: u32,
+    /// What the scene needs of the player.
+    needs: Needs,
 }
 
 /// Validate `doc` for export and collect its files: every check [`export_scene`] makes before
@@ -571,7 +649,7 @@ fn prepare(
     let mut checked = BTreeSet::new();
     let mut scripts: BTreeMap<String, String> = BTreeMap::new();
     let mut materials = BTreeSet::new();
-    let mut destructibles: u32 = 0;
+    let mut needs = Needs::default();
     let mut standing = Standing::default();
     for record in flattened.entities.values_mut() {
         record.components = record
@@ -607,6 +685,8 @@ fn prepare(
                     | "engine.tile_surface_filter"
                     | "engine.tweens"
                     | DESTRUCTIBLE
+                    | "engine.rigid_body_2d"
+                    | "engine.joint_2d"
             ) {
                 if name == "engine.spot_light2d" {
                     return Err(format!(
@@ -616,6 +696,15 @@ fn prepare(
                 }
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
+                    record.id.0
+                ));
+            }
+            // Bodies and hinges are judged together after this loop, by the check validation
+            // shares; a build of export without it cannot judge them, so it refuses them.
+            #[cfg(not(feature = "dynamics"))]
+            if DYNAMICS.contains(&name.as_str()) {
+                return Err(format!(
+                    "Scene entity {} uses {name}, which this build of export cannot check. Export from Patina Studio or patina-mcp.",
                     record.id.0
                 ));
             }
@@ -637,7 +726,8 @@ fn prepare(
                     }
                     source_paths.insert(rel);
                 }
-                destructibles = destructibles
+                needs.destructibles = needs
+                    .destructibles
                     .checked_add(1)
                     .ok_or("too many destructibles to export")?;
             }
@@ -876,6 +966,27 @@ fn prepare(
                     .map_err(|e| component_refusal(record.id.0, name, &e))?;
             }
         }
+        if record
+            .components
+            .keys()
+            .any(|c| DYNAMICS.contains(&c.as_str()))
+        {
+            needs.dynamics = needs
+                .dynamics
+                .checked_add(1)
+                .ok_or("too many rigid bodies and joints to export")?;
+        }
+    }
+    // Then bodies and hinges together, as the solver stands them: a body or hinge the game would
+    // drop is refused in the words validation reports it with.
+    #[cfg(feature = "dynamics")]
+    if let Some(f) = engine_scene::dynamics::findings(&flattened, registry, prefabs).first() {
+        return Err(format!(
+            "Scene entity {} component {}: {}",
+            f.entity.0,
+            f.component,
+            f.detail()
+        ));
     }
     Ok(Prepared {
         scripts: scripts.into_keys().collect(),
@@ -884,7 +995,7 @@ fn prepare(
         starter_art: uses_starter_art,
         artwork,
         payload,
-        destructibles,
+        needs,
     })
 }
 
@@ -948,16 +1059,16 @@ fn read_sound(root: &Path, sound: &str) -> Result<Vec<u8>, String> {
     files::read(root, sound, max)
 }
 
-/// Sound `sound`'s bytes as export reads them from the project at `root` ([`read_sound`]), or
-/// why export refuses the file, in export's words. Studio's loop tab reads the track it edits
+/// Sound `sound`'s bytes as export reads them from the project at `root`, with export's own
+/// reader, or why export refuses the file, in export's words. Studio's loop tab reads the track it edits
 /// with this, so the two agree on what is usable.
 pub fn sound_bytes(root: &Path, sound: &str) -> Result<Vec<u8>, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     read_sound(&root, sound)
 }
 
-/// Sound `sound`'s optional sidecar's bytes as export reads them from the project at `root`
-/// ([`read_sound_sidecar`]): `None` when absent, or why export refuses it, in export's words.
+/// Sound `sound`'s optional sidecar's bytes as export reads them from the project at `root`,
+/// with export's own reader: `None` when absent, or why export refuses it, in export's words.
 /// Studio's loop tab reads the sidecar it edits with this, so the two agree on what is usable.
 pub fn sound_sidecar_bytes(root: &Path, sound: &str) -> Result<Option<Vec<u8>>, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -965,8 +1076,7 @@ pub fn sound_sidecar_bytes(root: &Path, sound: &str) -> Result<Option<Vec<u8>>, 
 }
 
 /// Why export refuses sound `sound`'s optional sidecar in the project at `root`, in export's
-/// words ([`read_sound_sidecar`], export's own judgement), or `None` when export accepts it or
-/// it is absent. Reads at most the import-metadata limit plus one byte.
+/// words (export's own judgement), or `None` when export accepts it or it is absent. Reads at most the import-metadata limit plus one byte.
 pub fn sound_sidecar_refusal(root: &Path, sound: &str) -> Option<String> {
     let root = root.canonicalize().ok()?;
     read_sound_sidecar(&root, sound).err()
@@ -979,7 +1089,7 @@ pub const IMAGE_ASSET: &str = "image";
 /// path order) and an `engine.spline_terrain_2d` (fill, then cap). Empty paths name nothing;
 /// other components name none here. An error is why export refuses the component itself
 /// (its settings do not read or validate), before it reads any file; export words that
-/// refusal as Play does ([`settings_files`]).
+/// refusal as Play does.
 pub fn component_files(
     component: &str,
     value: &Value,
@@ -1117,8 +1227,8 @@ pub fn read_material_definition(
 }
 
 /// The most export reads of a project file of `kind` (a [`component_files`] or
-/// [`material_files`] kind): [`MAX_MATERIAL_BYTES`] for a material definition, else
-/// [`MAX_ASSET_FILE_BYTES`], the limit export's reads and its final copy apply.
+/// [`material_files`] kind): the material-definition limit for a material definition, else
+/// the asset-file limit, the limit export's reads and its final copy apply.
 pub fn file_cap(kind: &str) -> u64 {
     if kind == MATERIAL_ASSET {
         MAX_MATERIAL_BYTES
@@ -1206,11 +1316,11 @@ pub fn preflight_export(
     let mut warnings = Vec::new();
     match template {
         Ok(template) => {
-            if let Err(e) = check_player(target, template, prepared.destructibles) {
+            if let Err(e) = check_player(target, template, prepared.needs) {
                 warnings.push(e);
             } else {
                 let player = if target == ExportTarget::Web {
-                    web_shell(player_name(prepared.destructibles))
+                    web_shell(player_name(prepared.needs))
                         .iter()
                         .map(|name| file_len(&template.join(name)))
                         .try_fold(0u64, |sum, len| sum.checked_add(len?).ok_or_else(too_big))
@@ -1274,10 +1384,10 @@ pub fn export_scene(
         starter_art,
         artwork,
         payload,
-        destructibles,
+        needs,
         ..
     } = prepare(&root, doc, registry, prefabs)?;
-    check_player(target, &template, destructibles)?;
+    check_player(target, &template, needs)?;
     let path = root.join("exports");
     if path.try_exists().map_err(|e| e.to_string())? {
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
@@ -1315,7 +1425,7 @@ pub fn export_scene(
     let slug = game_slug(&title);
     let (entry_rel, assets_prefix) = match target {
         ExportTarget::Web => {
-            for name in web_shell(player_name(destructibles)) {
+            for name in web_shell(player_name(needs)) {
                 let raw = read_capped(&template, &name, MAX_ASSET_FILE_BYTES)?;
                 if name.ends_with(".wasm") {
                     verify_native_binary(ExportTarget::Web, &raw)?;
