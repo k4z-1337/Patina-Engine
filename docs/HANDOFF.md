@@ -9779,6 +9779,27 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Not run: web Studio (the viewport is native-only), WebGPU and WebGL2 browsers, and a desktop screenshot. Neither the sample scene nor a CLI flag provides a lit scene for `--iso --screenshot`.
     - README verified unaffected: its lighting line says the map glows as exported games do, in edit and in Play, which still holds for the flat view, and it does not mention the isometric view. `docs/sprite-import.md` and the CHANGELOG now say the isometric glow is a schematic.
 
+294. **Studio's viewport renderer no longer needs `VIEW_FORMATS`: its GPU tests pass on native GL.** Items 252 and 293 recorded the failure. The viewport stored its frame in one `Rgba8Unorm` texture and drew the scene through an `Rgba8UnormSrgb` view of it. That needs `DownlevelFlags::VIEW_FORMATS`, which native GL lacks (Peter, hub #3209).
+    - Reproduced on local main `b27a58c` with llvmpipe GL (`WGPU_BACKEND=gl`). Six tests panicked with "Downlevel flags DownlevelFlags(VIEW_FORMATS) are required but not supported on the device":
+      - in engine_editor, the flat and isometric glow tests and `a_collapsing_wall_adds_no_draws_to_studios_play_frame`;
+      - in engine_mcp's stdio suite, `studios_viewport_draws_a_signposts_surface_material_as_the_game_does`, `studios_viewport_shades_only_the_tiles_a_tile_surface_filter_selects` and `studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art`.
+    - Studio itself never selects GL. Its window and `--headless` request `Backends::PRIMARY` (Vulkan, Metal, DX12), which all grant the flag. Studio's platform support is unchanged. The failure reached only tests whose `GpuContext` picks GL.
+    - Fix in `create_viewport_texture_and_views`:
+      - It creates the shared texture inside a validation error scope, because `Device` does not expose downlevel flags. Where wgpu accepts it, nothing changes.
+      - Where wgpu refuses it, the scene draws into its own `Rgba8UnormSrgb` texture of the same size. `render_internal` copies those bytes unchanged into the `Rgba8Unorm` texture before the glow, and egui shows that texture. Any other refusal repeats outside the scope and reports as before.
+      - No colour-space change, no dropped drawing, no new cap and no API change. GL pays one frame-sized copy.
+    - Proof:
+      - On llvmpipe GL the six tests pass, and on lavapipe Vulkan they still pass. Their pixel models are unchanged; the flat glow test checks every byte against the backdrop's absolute value.
+      - The new test `the_scene_gets_its_own_texture_only_where_the_adapter_cannot_view_one_as_srgb` ties the path to the adapter's own flag. GL takes the copy path and Vulkan does not.
+      - engine_editor passes 243 tests, with 1 ignored, each on GL, Vulkan and the default adapter. Its wasip1 suite passes 36.
+    - Negative controls:
+      - Dropping the copy fails the flat glow test on GL. The isometric test compares two frames of the same view, so it cannot see this.
+      - Storing the fallback scene without sRGB encoding fails four GL tests.
+      - Copying after the glow fails both glow tests on GL.
+      - Forcing the copy path on Vulkan fails only the path test, and every pixel test still passes, so the copy is byte-exact there too.
+    - Not run: web Studio (the viewport is native-only), WebGPU and WebGL2 browsers, and Metal and DX12. CI runs no engine_editor GPU test on GL; the Mesa GPU matrix covers engine_render and its neighbours only.
+    - README verified unaffected: it does not name Studio's GPU backends, and they have not changed.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

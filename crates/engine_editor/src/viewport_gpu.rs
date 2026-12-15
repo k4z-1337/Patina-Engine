@@ -182,7 +182,8 @@ fn paint_editor_overlay_patches(rgba: &mut [u8]) {
 
 /// External viewport render target (`S5`) shared between `egui_wgpu` and the engine renderer.
 pub struct ViewportRenderTarget {
-    /// Underlying GPU texture (`Rgba8Unorm` with `Rgba8UnormSrgb` view capability).
+    /// The finished frame egui shows and readbacks read (`Rgba8Unorm`, with an
+    /// `Rgba8UnormSrgb` view capability where the adapter grants it).
     pub texture: wgpu::Texture,
     /// Linear-to-sRGB hardware encoding view (`Rgba8UnormSrgb`) passed to scene render passes.
     pub render_view: wgpu::TextureView,
@@ -194,6 +195,11 @@ pub struct ViewportRenderTarget {
     pub width: u32,
     /// Current target height in physical pixels.
     pub height: u32,
+    /// The scene's own `Rgba8UnormSrgb` texture, behind `render_view`, on adapters that cannot
+    /// view one texture in both formats (no `DownlevelFlags::VIEW_FORMATS`: native GL). Each
+    /// frame its bytes are copied unchanged into `texture` before the glow. `None` where
+    /// `texture` has both views.
+    scene: Option<wgpu::Texture>,
 }
 
 impl ViewportRenderTarget {
@@ -209,7 +215,7 @@ impl ViewportRenderTarget {
     ) -> Self {
         let width = width.clamp(64, 4096);
         let height = height.clamp(64, 4096);
-        let (texture, render_view, egui_view) =
+        let (texture, scene, render_view, egui_view) =
             create_viewport_texture_and_views(device, width, height);
         let egui_texture_id =
             egui_renderer.register_native_texture(device, &egui_view, wgpu::FilterMode::Nearest);
@@ -220,6 +226,7 @@ impl ViewportRenderTarget {
             egui_texture_id,
             width,
             height,
+            scene,
         }
     }
 
@@ -236,7 +243,7 @@ impl ViewportRenderTarget {
         if self.width == width && self.height == height {
             return;
         }
-        let (texture, render_view, egui_view) =
+        let (texture, scene, render_view, egui_view) =
             create_viewport_texture_and_views(device, width, height);
         egui_renderer.update_egui_texture_from_wgpu_texture(
             device,
@@ -245,6 +252,7 @@ impl ViewportRenderTarget {
             self.egui_texture_id,
         );
         self.texture = texture;
+        self.scene = scene;
         self.render_view = render_view;
         self.egui_view = egui_view;
         self.width = width;
@@ -252,41 +260,95 @@ impl ViewportRenderTarget {
     }
 }
 
+/// The viewport's gamma texture and views. Where the adapter can view one texture as both
+/// `Rgba8Unorm` and `Rgba8UnormSrgb` (`DownlevelFlags::VIEW_FORMATS`), the scene and egui share
+/// it. Otherwise (native GL) the scene draws into its own `Rgba8UnormSrgb` texture, returned
+/// second, whose bytes `render_internal` copies unchanged into the first.
 fn create_viewport_texture_and_views(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("patina_studio_viewport_texture"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[
+) -> (
+    wgpu::Texture,
+    Option<wgpu::Texture>,
+    wgpu::TextureView,
+    wgpu::TextureView,
+) {
+    let texture = |label, format, usage, view_formats| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats,
+        })
+    };
+    let view = |texture: &wgpu::Texture, label, format| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some(label),
+            format: Some(format),
+            ..Default::default()
+        })
+    };
+    let shown = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC;
+    // `Device` does not expose its downlevel flags, so wgpu's own validation answers.
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shared = texture(
+        "patina_studio_viewport_texture",
+        wgpu::TextureFormat::Rgba8Unorm,
+        shown,
+        &[
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ],
-    });
-    let render_view = texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("patina_studio_viewport_srgb_render_view"),
-        format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
-        ..Default::default()
-    });
-    let egui_view = texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("patina_studio_viewport_gamma_egui_view"),
-        format: Some(wgpu::TextureFormat::Rgba8Unorm),
-        ..Default::default()
-    });
-    (texture, render_view, egui_view)
+    );
+    if pollster::block_on(scope.pop()).is_none() {
+        let render_view = view(
+            &shared,
+            "patina_studio_viewport_srgb_render_view",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let egui_view = view(
+            &shared,
+            "patina_studio_viewport_gamma_egui_view",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        return (shared, None, render_view, egui_view);
+    }
+    // Any other refusal repeats below, outside the scope, and reports as before.
+    log::debug!("viewport: no sRGB view of a gamma texture; copying the scene each frame");
+    let gamma = texture(
+        "patina_studio_viewport_texture",
+        wgpu::TextureFormat::Rgba8Unorm,
+        shown | wgpu::TextureUsages::COPY_DST,
+        &[],
+    );
+    let scene = texture(
+        "patina_studio_viewport_scene_texture",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        &[],
+    );
+    let render_view = view(
+        &scene,
+        "patina_studio_viewport_srgb_render_view",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let egui_view = view(
+        &gamma,
+        "patina_studio_viewport_gamma_egui_view",
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    (gamma, Some(scene), render_view, egui_view)
 }
 
 #[repr(C)]
@@ -1579,7 +1641,7 @@ impl WgpuViewportRenderer {
         width: u32,
         height: u32,
     ) -> wgpu::Texture {
-        let (texture, render_view, egui_view) =
+        let (texture, scene, render_view, egui_view) =
             create_viewport_texture_and_views(device, width, height);
         let dummy_target = ViewportRenderTarget {
             texture,
@@ -1588,6 +1650,7 @@ impl WgpuViewportRenderer {
             egui_texture_id: egui::TextureId::default(),
             width,
             height,
+            scene,
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("patina_studio_game_frame_parity_encoder"),
@@ -3320,6 +3383,15 @@ impl WgpuViewportRenderer {
             }
         }
         drop(pass);
+        // Without a shared texture the scene drew into its own: its bytes, unchanged, are the
+        // gamma frame the glow adds to and egui shows.
+        if let Some(scene) = &target.scene {
+            encoder.copy_texture_to_texture(
+                scene.as_image_copy(),
+                target.texture.as_image_copy(),
+                scene.size(),
+            );
+        }
         self.glow.encode(device, queue, encoder, &target.egui_view);
     }
 
@@ -3788,6 +3860,32 @@ mod glow_tests {
         id
     }
 
+    /// The scene and egui share one texture where the adapter can view it as both `Rgba8Unorm`
+    /// and `Rgba8UnormSrgb`. Otherwise (native GL) the scene draws into its own sRGB texture of
+    /// the same size, copied each frame; the glow tests check the resulting bytes on either
+    /// path. Skipped without a GPU adapter.
+    #[test]
+    fn the_scene_gets_its_own_texture_only_where_the_adapter_cannot_view_one_as_srgb() {
+        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let backend = gpu.adapter.get_info().backend;
+        let shares = gpu
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+        let (texture, scene, _, _) = create_viewport_texture_and_views(&gpu.device, 96, 64);
+        assert_eq!(scene.is_none(), shares, "{backend:?}");
+        assert_eq!(texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+        if let Some(scene) = &scene {
+            assert_eq!(scene.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+            assert_eq!(scene.size(), texture.size());
+        }
+        eprintln!("{backend:?}: scene in its own texture: {}", scene.is_some());
+    }
+
     /// Studio's game frame glows where the exported game's `PostLights` does: every pixel is
     /// the backdrop plus each light's colour times `light_glow`, in byte space, in Edit and in
     /// Play. Skipped without a GPU adapter.
@@ -3970,7 +4068,7 @@ mod glow_tests {
         assert!((zoom - 1.0).abs() < f32::EPSILON);
 
         let shot = |renderer: &mut WgpuViewportRenderer, studio: &StudioState| -> Vec<u8> {
-            let (texture, render_view, egui_view) =
+            let (texture, scene, render_view, egui_view) =
                 create_viewport_texture_and_views(device, 640, 360);
             let target = ViewportRenderTarget {
                 texture,
@@ -3979,6 +4077,7 @@ mod glow_tests {
                 egui_texture_id: egui::TextureId::default(),
                 width: 640,
                 height: 360,
+                scene,
             };
             let mut encoder = device.create_command_encoder(&Default::default());
             renderer.render(device, queue, &mut encoder, &target, studio, None);
