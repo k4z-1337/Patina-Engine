@@ -247,6 +247,7 @@ impl LookPasses {
                             color: [color.r * scale, color.g * scale, color.b * scale, 1.0],
                             radius: glow.radius,
                             bands: glow.bands.max(1),
+                            cone: None,
                         });
                     }
                 }

@@ -761,6 +761,7 @@ fn prepare(
                     | "patina.behavior"
                     | "engine.collider2d"
                     | "engine.point_light2d"
+                    | "engine.spot_light2d"
                     | "engine.material2d"
                     | "engine.tile_surface_filter"
                     | "engine.tweens"
@@ -768,12 +769,6 @@ fn prepare(
                     | "engine.rigid_body_2d"
                     | "engine.joint_2d"
             ) {
-                if name == "engine.spot_light2d" {
-                    return Err(format!(
-                        "Scene entity {} has a spot light, which needs the calibrated lit look (ADR-0007) that exported games do not set up yet. Use a point light.",
-                        record.id.0
-                    ));
-                }
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
                     record.id.0

@@ -7,11 +7,11 @@ use engine_core::{
     Transform, ViewportConfig, Visibility, World,
 };
 use engine_ecs::Parent;
-use glam::{Vec2, Vec4};
+use glam::{Vec2, Vec3, Vec4};
 
 use crate::components::{PointLight2d, ShadowCaster};
 use crate::extract::interpolated_world_matrix;
-use crate::lighting::{LightingFrameStats, LightingSettings, LightingTier};
+use crate::lighting::{LightHeight, LightingFrameStats, LightingSettings, LightingTier, SpotLight};
 
 /// Quality tier. Minimum tiers: shadows, grade, sway, palette cycles `Low`; lights, fog,
 /// vignette `Medium`; bloom `High`.
@@ -257,12 +257,57 @@ pub struct ExtractedShadowCasters {
 }
 
 /// `color` = rgb * the light's intensity, a = 1. Not culled or snapped here (`PostStack` does).
+///
+/// A point light glows in a disc around `position`, its plane position. A spot light (`cone`)
+/// glows on the ground under it: `position` is the ground point `(X, Y)` of its lighting-space
+/// centre, and the cone says how high above it the light is and where it points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExtractedLight {
     pub position: Vec2,
     pub color: [f32; 4],
     pub radius: f32,
     pub bands: u32,
+    pub cone: Option<LightCone>,
+}
+
+/// A spot light's cone in the additive glow tier (ADR-0006 `PostLights`). Each art texel is
+/// taken as a point on the ground, `H = 0`; it glows by the light's radial band at its
+/// lighting-space distance from the light, times the cone falloff the `Lit` tier uses
+/// (smoothstep between the outer and inner cosines, a hard edge when they meet). Unlike `Lit`
+/// shading, no surface normal, sky or shadow takes part.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightCone {
+    /// World px of the light above the ground.
+    pub height: f32,
+    /// Unit axis the cone points along, in lighting space.
+    pub axis: Vec3,
+    /// Cosine of the full-intensity half-angle.
+    pub cos_inner: f32,
+    /// Cosine of the zero-intensity half-angle.
+    pub cos_outer: f32,
+}
+
+impl LightCone {
+    /// The cone of `spot` at `height`, or `None` for one that cannot light anything (no
+    /// direction, or no outer angle).
+    pub fn of(spot: &SpotLight, height: f32) -> Option<Self> {
+        let axis = spot.direction.try_normalize()?;
+        if !(spot.outer_deg.is_finite()
+            && spot.outer_deg > 0.0
+            && spot.inner_deg.is_finite()
+            && height.is_finite())
+        {
+            return None;
+        }
+        let outer = spot.outer_deg.min(180.0);
+        let inner = spot.inner_deg.clamp(0.0, outer);
+        Some(Self {
+            height,
+            axis,
+            cos_inner: inner.to_radians().cos(),
+            cos_outer: outer.to_radians().cos(),
+        })
+    }
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ExtractedLights {
@@ -398,6 +443,44 @@ pub fn extract_look(world: &World, res: &Resources, render_world: &mut Resources
                 color: [light.color.r * i, light.color.g * i, light.color.b * i, 1.0],
                 radius: light.radius,
                 bands: light.bands.max(1),
+                cone: None,
+            });
+        }
+        drop(query);
+        let mut query = world.query::<(
+            &SpotLight,
+            Option<&LightHeight>,
+            Option<&Transform>,
+            Option<&PreviousTransform>,
+            Option<&GlobalTransform>,
+            Option<&Parent>,
+            Option<&Visibility>,
+            Option<&InheritedVisibility>,
+        )>();
+        for (spot, height, transform, previous, global, parent, vis, inherited) in query.iter() {
+            if vis.is_some_and(|v| !v.visible)
+                || inherited.is_some_and(|v| !v.0)
+                || spot.radius <= 0.0
+                || spot.intensity <= 0.0
+            {
+                continue;
+            }
+            let m = interpolated_world_matrix(transform, previous, global, parent, alpha);
+            // Where the light is in lighting space, as the `Lit` tier places it.
+            let center = height
+                .copied()
+                .unwrap_or_else(|| LightHeight::screen(spot.height))
+                .center(m.w_axis.truncate().truncate());
+            let Some(cone) = LightCone::of(spot, center.z) else {
+                continue;
+            };
+            let i = spot.intensity;
+            lights.lights.push(ExtractedLight {
+                position: center.truncate(),
+                color: [spot.color.r * i, spot.color.g * i, spot.color.b * i, 1.0],
+                radius: spot.radius,
+                bands: spot.bands.max(1),
+                cone: Some(cone),
             });
         }
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|material|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|spot|material|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -14,6 +14,11 @@ starter: 26 x 16 meadow from (-2, -2) with a dirt path on row 6, a Collision wal
          (tools/export_verify/starter.mjs).
 lit:     the starter meadow with a player spawn at (64, 96), a collider-only fence from x = 192
          (engine.collider2d) and a warm point light at (64, 160) (tools/export_verify/lit.mjs).
+spot:    a flat grey (90, 90, 90) Ground from (-6, -4) to (5, 3), drawn from its own 64 x 32
+         tileset tiles/flat.png, under two spot lights (SPOTS). Entity 1 only places the camera
+         at the origin. The lights are a torch on the ground at (-80, 40) aimed along +X, and a lamp 24 px above
+         (80, -60) aimed straight down, whose pool centres on the ground point (80, -36)
+         (tools/export_verify/spot.mjs).
 material: the starter meadow with a player spawn at (64, 96), a plain signpost at (0, 96) and
          one at (160, 96) bound to testdata's ink material dyed teal
          (tools/export_verify/material.mjs).
@@ -60,6 +65,15 @@ PLASTER = (214, 186, 120)
 TIMBER = (96, 58, 34)
 TILE_RED = (200, 40, 40)
 TILE_BLUE = (40, 60, 200)
+FLAT = (90, 90, 90)
+# The spot scene's lights: (position, engine.spot_light2d). tools/export_verify/spot.mjs mirrors them.
+SPOTS = [
+    ((-80.0, 40.0), {"color": [1.0, 0.8, 0.5, 1.0], "radius": 120, "intensity": 0.6, "bands": 4,
+                     "height": 0, "direction": [1.0, 0.0, 0.0], "inner_deg": 15, "outer_deg": 25}),
+    ((80.0, -60.0), {"color": [0.5, 0.8, 1.0, 1.0], "radius": 64, "intensity": 0.6, "bands": 4,
+                     "height": 24, "direction": [0.0, 0.0, -1.0], "inner_deg": 20,
+                     "outer_deg": 30}),
+]
 
 
 def write_png(path, rows):
@@ -206,6 +220,14 @@ elif kind == "lit":
               {"op": "entity.spawn", "position": [64.0, 160.0], "name": "Lamp", "components": {
                   "engine.point_light2d": {"color": [1.0, 0.7, 0.3, 1.0], "radius": 64,
                                            "intensity": 1.0}}}]
+elif kind == "spot":
+    os.makedirs(os.path.join(root, "tiles"), exist_ok=True)
+    write_png(os.path.join(root, "tiles/flat.png"), [[FLAT] * 64 for _ in range(32)])
+    edits += [{"op": "layer.tileset.set", "layer": "Ground", "path": "tiles/flat.png"}]
+    edits += [paint("Ground", x, y, 1) for y in range(-4, 4) for x in range(-6, 6)]
+    edits += [{"op": "entity.spawn", "position": [0.0, 0.0], "name": "View"}]
+    edits += [{"op": "entity.spawn", "position": list(at), "name": f"Spot {i}",
+               "components": {"engine.spot_light2d": cone}} for i, (at, cone) in enumerate(SPOTS)]
 elif kind == "material":
     testdata = os.path.join(os.path.dirname(__file__), "../../testdata/materials")
     os.makedirs(os.path.join(root, "materials"), exist_ok=True)

@@ -238,7 +238,7 @@ fn meadowbrook_exports_with_its_guide_script_and_a_broken_script_is_refused() {
 }
 
 #[test]
-fn colliders_and_point_lights_export_and_spot_lights_are_refused() {
+fn colliders_point_lights_and_spot_lights_export() {
     let project = tempfile::tempdir().unwrap();
     let templates = tempfile::tempdir().unwrap();
     stub_web_player(templates.path());
@@ -272,23 +272,39 @@ fn colliders_and_point_lights_export_and_spot_lights_are_refused() {
     let has = |c: &str| entities.values().any(|e| e["components"].get(c).is_some());
     assert!(has("engine.collider2d") && has("engine.point_light2d"));
 
-    // A spot light needs the calibrated lit look, which exports do not set up yet.
+    // A spot light exports with its cone, which bounds its glow in the game, and validation
+    // finds nothing wrong with it.
+    let cone = json!({"color":[1.0,0.9,0.6,1.0],"radius":60,"height":12,
+        "direction":[1.0,0.0,0.0],"inner_deg":15,"outer_deg":25});
     let spot = json!([{"op":"entity.spawn","position":[0.0,0.0],"name":"Spot","components":{
-        "engine.spot_light2d":{"radius":60}}}]);
+        "engine.spot_light2d":cone}}]);
     c.call(
         "transaction_apply",
         json!({"expected_revision":"1","label":"Add a spot","dry_run":false,"edits":spot}),
         true,
     );
-    let refused = c.call(
+    let checked = c.call("scene_validate", json!({}), true);
+    assert!(
+        !checked.to_string().contains("spot"),
+        "a spot light is no problem: {checked}"
+    );
+    let out = c.call(
         "scene_export",
         json!({"target":"web","expected_revision":"2"}),
-        false,
+        true,
     );
-    assert!(
-        refused.to_string().contains("Use a point light"),
-        "{refused}"
-    );
+    let dir = project.path().join(out["directory"].as_str().unwrap());
+    let scene: Value =
+        serde_json::from_slice(&fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    let exported = scene["scene"]["entities"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find_map(|e| e["components"].get("engine.spot_light2d"))
+        .expect("the spot light is exported");
+    for field in ["radius", "height", "direction", "inner_deg", "outer_deg"] {
+        assert_eq!(exported[field], cone[field], "{field}: {exported}");
+    }
 }
 
 #[test]
@@ -399,9 +415,9 @@ fn a_read_only_dry_run_plans_the_meadowbrook_export_without_writing() {
     let mut c = Client::launch(cmd);
     let out = c.call(
         "transaction_apply",
-        json!({"expected_revision":"0","label":"Add a spot","dry_run":false,"edits":[
-            {"op":"entity.spawn","position":[0.0,0.0],"name":"Spot","components":{
-                "engine.spot_light2d":{"radius":60}}}]}),
+        json!({"expected_revision":"0","label":"Add a cutscene","dry_run":false,"edits":[
+            {"op":"entity.spawn","position":[0.0,0.0],"name":"Cutscene","components":{
+                "engine.timeline":{}}}]}),
         true,
     );
     let id = out["created"][0].as_str().map(str::to_owned);

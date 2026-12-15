@@ -546,20 +546,20 @@ impl PostStack {
         let s = &f.look.settings;
         let density = f.layout.scene_density.max(1);
 
-        let n_lights = if f.active.lights {
+        let has_lights = if f.active.lights {
             light_instances(
                 f.lights,
                 s.lights.intensity,
                 f.view,
                 &mut self.light_scratch,
             );
-            self.light_scratch.len() as u32
+            !self.light_scratch.is_empty()
         } else {
             self.light_scratch.clear();
-            0
+            false
         };
         let (bloom, fog, vignette) = (f.active.bloom, f.active.fog, f.active.vignette);
-        let wanted = n_lights > 0 || bloom || fog || vignette || f.active.force_post_target;
+        let wanted = has_lights || bloom || fog || vignette || f.active.force_post_target;
 
         let u_view = PostViewUniform::new(f.layout, f.view, f.shift, &f.look.globals);
         let (vis_lo, vis_hi) = post_visible_rect(&u_view);
@@ -586,11 +586,13 @@ impl PostStack {
         gpu.queue
             .write_buffer(&core.post_view_buffer, 0, bytemuck::bytes_of(&u_view));
 
-        if n_lights > 0 {
+        let n_lights = if has_lights {
             self.lights
                 .get_or_insert_with(|| LightsPass::new(gpu, &core.post_view_bgl))
-                .upload(gpu, &self.light_scratch);
-        }
+                .upload(gpu, &self.light_scratch)
+        } else {
+            0
+        };
 
         let (l0, anchor, bloom_levels) = if bloom {
             self.bloom

@@ -545,6 +545,7 @@ fn zoomed_lights_stay_inside_the_unzoomed_aperture() {
                 color: [0.6, 0.6, 0.6, 1.0],
                 radius: 10.0,
                 bands: 1,
+                cone: None,
             }],
         });
         set_zoom(&mut rw, 1);

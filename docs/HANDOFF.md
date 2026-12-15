@@ -9257,6 +9257,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Mutations: Play driver ignoring the menu, visibility ignoring `GamePause`, and the player not holding the pause (it went from tick 10 to 40) each failed a check.
     - Remains: menu sound cues need a way for a scene to name sounds; scripts cannot read typed values; MCP has no Studio-Play menu state (Peter ruled `ui_accessibility` the read path); Studio on the web has no game menu in Play (its Play driver and `engine_ui` are native-only, as with destruction).
     - README updated: the export line names the scene's game menu, and Esc or Start (F1 in Studio's Play). `docs/game-accessibility.md`, `docs/sprite-import.md` and `tools/export_verify/README.md` say so.
+251. **Goal 3, slice X5: spot lights export, as glows bounded by their cones.** Export refused `engine.spot_light2d`, citing the calibrated `Lit` look that exported games do not set up. Peter chose the glow tier (hub #3046, decision 1a): add the cone to the additive `PostLights` glow that point lights already use. There is no `Lit` turn-on, no light-rig scene property, and no change to a scene's look.
+    - `ExtractedLight` gains `cone: Option<LightCone>`: height, unit axis, and inner and outer cosines. `extract_look` extracts `SpotLight`s, placed as `Lit` places them (`LightHeight`, or the spot's own height with the `Screen` anchor). A spot's `position` is its ground point.
+    - `LightInstance` is 64 bytes. `lights.wgsl` keeps the point path as it was. A spot takes the texel as ground (`H = 0`): its radial band at the lighting-space distance from the light, times `Lit`'s cone falloff (smoothstep, or a hard edge when the angles meet). No normal, sky or shadow takes part, so this is a glow, not `Lit` shading (ADR-0007 amendment). `light_glow` and `cone_falloff` are the CPU mirror, exported for Studio's viewport.
+    - The light pass has no light cap. Its byte counts are `u64` (`instance_bytes`), and a count that cannot be counted, or a buffer past the device's `max_buffer_size`, is refused whole with an error, never cut short. This replaces three `as` casts there and in `PostStack`.
+    - Export allows `engine.spot_light2d`. The player turns on the Medium look for spot lights as for point lights. Its ready line counts `point_lights=` and `spot_lights=`.
+    - Codex's `codex-renderer-ports` adds no `ExtractedLight` literal, and this slice touches none of its files (`gpu.rs`, `sprite_batch`, `renderer.rs`, `post_registry.rs`). The `ExtractedLight` literals in `gpu_look_post.rs` and `render_bench` gain `cone: None` on lines his branch does not change.
+    - Proof:
+      - Unit tests `lights::tests` (layout, a point packs no cone, cones bound the light, a spot aimed away lights nothing, a downward lamp lights a pool `h·tan(outer)` wide) and `extract::tests::extracts_spot_lights_for_the_glow_at_their_ground_point`.
+      - The GPU readback `tests/gpu_spot_glow.rs` matches `light_glow` texel by texel on Vulkan and GL (llvmpipe). A point light's channel is byte-identical with spots beside it.
+      - MCP: a spot light validates clean and exports with its cone (`colliders_point_lights_and_spot_lights_export`). The refusal-path test now uses a cutscene timeline.
+      - `tools/export_verify/spot.mjs` (build_scenes.py `spot`, flat grey ground) passed on WebGPU (SwiftShader) and WebGL2 with the same pixel counts. Every pixel the mirror says no light reaches stays grey, and every pixel it gives a quarter band or more is brighter. Nothing behind the torch is lit, and nothing around the lamp's 14 px pool is lit within its 64 px radius.
+      - The Linux export reports `spot_lights=2`. browser-2d.yml runs all three.
+      - Mutations: a shader ignoring the cone or the height, spots packed as points, and a spot glowing at its drawn point were each caught.
+    - Remains: Studio's map viewport draws no light glow yet, point or spot (next slice). `Lit` shading of spots in exported games stays unbuilt (no light rig).
+    - README updated: the export line lists spot lights, as glows bounded by their cones, and no longer says they are refused. `docs/sprite-import.md` and `tools/export_verify/README.md` say so.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
@@ -9296,7 +9311,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Script camera cues play in Studio's Play and in exports (item 248), from the scene's named camera shakes.
    - Validation reports what export refuses about an own-tileset layer, and a script's unknown shake preset (item 249).
    - The scene's game menu is the exported game's pause menu (item 250): Esc or a gamepad's Start opens it over the paused game, F1 in Studio's Play, through one shared host (Peter, hub #3037).
-   - Next: spot lights and the Studio viewport's lights and materials, which each need a decision on the lighting rig and renderer.
+   - Spot lights export as additive glows bounded by their cones (item 251; Peter's decision 1a, hub #3046).
+   - Next: Studio's own viewport draws the point- and spot-light glow from the shared light data, then 2D materials as their own slice (Peter's decision 2a, hub #3046).
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.

@@ -23,6 +23,9 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
 - `lit` / `lit.mjs`: the meadow next to an authored point light is brighter than the meadow
   away from it. Natively, `--smoke-move 1,0` stops the player at the collider-only fence
   (`player=168,96`).
+- `spot` / `spot.mjs`: two spot lights over a flat grey ground glow only inside their cones, as
+  `engine_render::light_glow` says: nothing behind the torch, and nothing around the lamp's
+  pool though its radius reaches. Natively, the ready line counts `spot_lights=2`.
 - `material` / `material.mjs`: the export carries `materials/ink.material.json` and its shader;
   the plain signpost matches the starter art texel for texel, and the one bound to the ink
   material is dyed teal by its shader.

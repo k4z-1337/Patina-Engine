@@ -174,6 +174,7 @@ impl Bench for Current {
                         #[allow(clippy::cast_precision_loss)]
                         radius: l.radius as f32,
                         bands: l.bands,
+                        cone: None,
                     })
                     .collect(),
             });

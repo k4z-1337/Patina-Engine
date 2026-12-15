@@ -7,7 +7,7 @@ use engine::{
     prelude::*,
     render::{
         Camera2d, LookQuality, LookSettings, PointLight2d, RenderPlugin, Rig2dPlugin,
-        SplineTerrain2dPlugin, particles::ParticlePlugin,
+        SplineTerrain2dPlugin, lighting::SpotLight, particles::ParticlePlugin,
     },
     scene_sdk::{
         ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT, starter,
@@ -201,8 +201,11 @@ fn load(world: &mut World, res: &mut Resources) {
                 res.insert(own);
             }
             world.spawn((Camera2d::new(center),));
-            // Point lights glow through the additive PostLights pass, on WebGPU and WebGL2 alike.
-            if world.query::<&PointLight2d>().iter().next().is_some() {
+            // Point and spot lights glow through the additive PostLights pass, on WebGPU and
+            // WebGL2 alike; a spot's glow is bounded by its cone.
+            if world.query::<&PointLight2d>().iter().next().is_some()
+                || world.query::<&SpotLight>().iter().next().is_some()
+            {
                 let mut look = LookSettings {
                     quality: LookQuality::Medium,
                     gl_quality_cap: LookQuality::Medium,
@@ -1425,8 +1428,10 @@ pub(crate) fn main() {
                     let dynamics = "";
                     #[cfg(feature = "dynamic-physics")]
                     let dynamics = dynamics::report_fields(&app.resources);
+                    let point_lights = app.world.query::<&PointLight2d>().iter().count();
+                    let spot_lights = app.world.query::<&SpotLight>().iter().count();
                     println!(
-                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} tile_colliders={tile_colliders} particles={particles} sprites={sprites} player={player}{destruction}{dynamics}"
+                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} tile_colliders={tile_colliders} particles={particles} sprites={sprites} player={player} point_lights={point_lights} spot_lights={spot_lights}{destruction}{dynamics}"
                     );
                     return;
                 }

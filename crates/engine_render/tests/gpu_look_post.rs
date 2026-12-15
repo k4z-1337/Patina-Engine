@@ -406,6 +406,7 @@ fn post_lights_bands_follow_art_texels() {
                 color: [200.0 / 255.0, 100.0 / 255.0, 0.0, 1.0],
                 radius: 12.0,
                 bands: 4,
+                cone: None,
             }],
         });
         rw.insert(ExtractedLook {
@@ -1067,6 +1068,7 @@ fn post_stack_cost() {
                     color: [1.0, 0.8, 0.5, 1.0],
                     radius: 96.0,
                     bands: 4,
+                    cone: None,
                 }],
             });
             rw.insert(ExtractedLook {

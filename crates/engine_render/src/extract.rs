@@ -737,6 +737,68 @@ mod tests {
         );
     }
 
+    /// A spot light glows at the ground point under it, from its height above, with its cone:
+    /// placed as the `Lit` tier places it, by its own height or a `LightHeight`.
+    #[test]
+    fn extracts_spot_lights_for_the_glow_at_their_ground_point() {
+        use crate::lighting::{LightHeight, SpotLight};
+        use crate::look::{ExtractedLights, LookQuality, LookSettings, extract_look};
+
+        let mut world = World::new();
+        let warm = Color::rgb(1.0, 0.5, 0.25);
+        world.spawn((
+            SpotLight::new(warm, 30.0, Vec3::new(0.0, 0.0, -2.0))
+                .with_height(10.0)
+                .with_intensity(0.5)
+                .with_cone(20.0, 40.0),
+            Transform::from_xy(40.0, 50.0),
+        ));
+        world.spawn((
+            SpotLight::new(Color::WHITE, 30.0, Vec3::X).with_height(10.0),
+            Transform::from_xy(5.0, 6.0),
+            LightHeight::ground(3.0),
+        ));
+        // Hidden, without intensity, or with no direction or cone, a spot glows nowhere.
+        world.spawn((
+            SpotLight::new(Color::WHITE, 30.0, Vec3::X),
+            Transform::from_xy(0.0, 0.0),
+            Visibility::HIDDEN,
+        ));
+        world.spawn((SpotLight::new(Color::WHITE, 30.0, Vec3::X).with_intensity(0.0),));
+        world.spawn((SpotLight::new(Color::WHITE, 30.0, Vec3::ZERO),));
+        world.spawn((SpotLight::new(Color::WHITE, 30.0, Vec3::X).with_cone(0.0, 0.0),));
+
+        let mut res = Resources::new();
+        let mut settings = LookSettings {
+            quality: LookQuality::Medium,
+            ..LookSettings::default()
+        };
+        settings.lights.enabled = true;
+        res.insert(settings);
+        let mut render_world = Resources::new();
+        extract_look(&world, &res, &mut render_world);
+
+        let mut lights = render_world
+            .get::<ExtractedLights>()
+            .unwrap()
+            .lights
+            .clone();
+        lights.sort_by(|a, b| a.position.x.total_cmp(&b.position.x));
+        assert_eq!(lights.len(), 2, "{lights:?}");
+        // Drawn at (5, 6) on a pole 3 px high: its ground point is (5, 6).
+        let pole = lights[0].cone.unwrap();
+        assert_eq!(lights[0].position, Vec2::new(5.0, 6.0));
+        assert_eq!((pole.height, pole.axis), (3.0, Vec3::X));
+        // Drawn at (40, 50), 10 px up: its ground point is 10 px lower on screen.
+        let lamp = lights[1].cone.unwrap();
+        assert_eq!(lights[1].position, Vec2::new(40.0, 60.0));
+        assert_eq!((lamp.height, lamp.axis), (10.0, Vec3::NEG_Z));
+        assert!((lamp.cos_inner - 20f32.to_radians().cos()).abs() < 1e-6);
+        assert!((lamp.cos_outer - 40f32.to_radians().cos()).abs() < 1e-6);
+        assert_eq!(lights[1].color, [0.5, 0.25, 0.125, 1.0]);
+        assert_eq!((lights[1].radius, lights[1].bands), (30.0, 4));
+    }
+
     #[test]
     fn extracts_shadow_casters_with_sprite_indices_only_when_enabled() {
         use crate::look::{LookSettings, extract_look};
