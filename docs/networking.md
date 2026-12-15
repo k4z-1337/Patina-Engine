@@ -314,8 +314,49 @@ Clients use `SessionClient` over any transport: it sends `ClientHello` when the 
 connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` and
 `Disconnected` events. `patina-net-server` prints what clients need in its ready line: `session`
 (protocol version, schema and content hashes as 16-digit hex strings, mode ID). It also prints
-`"authenticator": "allow_all_local_dev"`, because the binary has no game authenticator, and
-`allow_unencrypted`, which is true only when its WebSocket fallback is bound to loopback.
+`authenticator` and `allow_unencrypted`. The server sets the latter only for a loopback WebSocket fallback.
+
+### Standalone server tickets
+
+Without `--ticket-file`, the standalone server reports `allow_all_local_dev` and accepts
+every ticket. For a private roster, pass the path to a local file when starting the server.
+The ready line then reports `"authenticator": "ticket_file"`. For a loopback check, run
+
+```sh
+patina-net-server --bind 127.0.0.1:0 --dev-loopback-cert --ticket-file "$TICKET_FILE"
+```
+
+Use disposable tickets with the built-in loopback test certificate. Its key is public.
+For other hosts supply your own certificate and key. Ticket mode supports QUIC and
+WebTransport. It refuses `--ws-fallback-bind` because that listener receives plaintext,
+including when a TLS proxy is configured. If you also use `--export-replay`, choose a new
+output path. Ticket mode refuses to overwrite any existing file.
+
+Use one line per player, with a single tab between the two fields.
+
+| Field | Format |
+| --- | --- |
+| Player ID | Nonzero decimal `u64`, with no sign or leading zeros |
+| Ticket | Hex digits in pairs, either case, encoding 1 to 4,096 bytes |
+
+Use UTF-8 with LF or CRLF line endings. The final line ending is optional. The file must
+be a regular file of at most 1 MiB with 1 to 1,024 entries. Missing files, malformed rows,
+blank lines, duplicate IDs or duplicate decoded tickets stop startup before any listener
+opens. The server reads the file once. Restart to apply changes.
+
+Generate a separate unpredictable random ticket for each player. Protect the file as a
+secret outside the project and version control. Deliver each player’s bytes privately.
+Pass the decoded bytes to `SessionClient::new`. The text representation belongs only in
+the operator file. The server keeps SHA-256 digests and compares every entry with
+`subtle`’s constant-time comparison. Empty and unknown tickets get the same refusal.
+The existing session codec rejects tickets over 4 KiB before transmission.
+
+The ticket is reusable by anyone holding it. A new connection with a listed ticket gets
+that player’s configured ID. The server still rejects a second active connection for the
+same ID. Resume uses the existing single-use secret and rotates it on success. Games that
+need expiry, live revocation or their own account policy can embed `DedicatedServerHost`
+and supply an `Authenticator`. This is a server startup option like certificate paths.
+Studio and MCP run an in-process server check and do not launch or configure this binary.
 
 ### Checking QUIC resume on Linux loopback
 
@@ -807,5 +848,5 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
 - Version 2's canonical digest omits the starting roster and entities. Version 3 covers the simulation checkpoint and events but omits the impairment profile and frame retention limit. Version 4 includes those header fields too. Older digests stay unchanged.
 - [Replay coverage](#replay-coverage-and-recovery) excludes oversized ticks and the interval until a valid checkpoint fits. Continuous evidence through those gaps is unavailable.
-- `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
+- [Standalone server tickets](#standalone-server-tickets) are static. The server does not issue tickets or reload the roster while running.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.

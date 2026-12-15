@@ -66,7 +66,7 @@ fn assert_refused(host: &DedicatedServerHost) {
     let original = b"existing replay\x00\xff";
     fs::write(&out.0, original).unwrap();
     let mut warnings = Vec::new();
-    let error = finish_replay(host, Some(&out.0), &mut warnings).unwrap_err();
+    let error = finish_replay(host, Some(&out.0), false, &mut warnings).unwrap_err();
     assert!(error.starts_with("replay export refused:"), "{error}");
     assert!(error.contains("replay_not_current"), "{error}");
     assert_eq!(fs::read(&out.0).unwrap().as_slice(), original);
@@ -111,20 +111,20 @@ fn complete_export_is_silent_but_ordinary_eviction_warns_without_a_gap() {
     let out = Output::new();
     let mut warnings = Vec::new();
     host.step(&mut server, 16);
-    finish_replay(&host, Some(&out.0), &mut warnings).unwrap();
+    finish_replay(&host, Some(&out.0), false, &mut warnings).unwrap();
     assert!(warnings.is_empty());
     assert_eq!(out.exported_ticks(), [1]);
     for tick in 2..=6 {
         host.step(&mut server, tick * 16);
     }
     assert_eq!(host.journal_status().gaps, 0);
-    finish_replay(&host, None, &mut warnings).unwrap();
+    finish_replay(&host, None, false, &mut warnings).unwrap();
     assert!(warnings.is_empty());
     // If the warning cannot be delivered, don't silently replace a complete replay.
-    let err = finish_replay(&host, Some(&out.0), &mut [][..]).unwrap_err();
+    let err = finish_replay(&host, Some(&out.0), false, &mut [][..]).unwrap_err();
     assert!(err.contains("failed writing replay coverage warning"));
     assert_eq!(out.exported_ticks(), [1]);
-    finish_replay(&host, Some(&out.0), &mut warnings).unwrap();
+    finish_replay(&host, Some(&out.0), false, &mut warnings).unwrap();
     check_warning(&host, &warnings);
     assert_eq!(out.exported_ticks(), [4, 5, 6]);
 }
@@ -144,10 +144,23 @@ fn recovered_gap_always_warns_and_exports_only_the_current_window() {
     let out = Output::new();
     for path in [None, Some(out.0.as_path())] {
         let mut warnings = Vec::new();
-        finish_replay(&host, path, &mut warnings).unwrap();
+        finish_replay(&host, path, false, &mut warnings).unwrap();
         check_warning(&host, &warnings);
     }
     assert_eq!(out.exported_ticks(), [3]);
     let previous = host.take_previous_journal().unwrap();
     assert_eq!(previous.to_json_string().unwrap(), prefix);
+}
+
+#[test]
+fn ticket_mode_replay_cannot_replace_a_file_created_after_startup() {
+    let mut host = DedicatedServerHost::new("admission", Net::coop().dedicated());
+    let (mut server, _client) = memory_pair("admission");
+    host.step(&mut server, 16);
+    let out = Output::new();
+    finish_replay(&host, Some(&out.0), true, &mut Vec::new()).unwrap();
+    assert_eq!(out.exported_ticks(), [1]);
+    host.step(&mut server, 32);
+    assert!(finish_replay(&host, Some(&out.0), true, &mut Vec::new()).is_err());
+    assert_eq!(out.exported_ticks(), [1]);
 }
