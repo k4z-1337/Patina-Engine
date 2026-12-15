@@ -213,9 +213,38 @@ pub(crate) fn draw_tab(
                             edits.push((PrefabOp::RemoveComponent(id.clone()), None));
                         }
                     });
+                    let unset = |name: &str| {
+                        (
+                            PrefabOp::UnsetField {
+                                component: id.clone(),
+                                field: name.to_owned(),
+                            },
+                            None,
+                        )
+                    };
+                    if let Some(fields) = obj.as_object() {
+                        for name in fields.keys().filter(|name| desc.field(name).is_none()) {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    format!("Unknown field {name:?}"),
+                                );
+                                if ui.small_button("Unset").clicked() {
+                                    edits.push(unset(name));
+                                }
+                            });
+                        }
+                    }
                     for field in desc.fields.iter().filter(|f| !f.hidden) {
                         ui.push_id(field.name, |ui| {
-                            ui.label(field.label);
+                            ui.horizontal(|ui| {
+                                ui.label(field.label);
+                                if obj.get(field.name).is_some()
+                                    && ui.small_button("Unset").clicked()
+                                {
+                                    edits.push(unset(field.name));
+                                }
+                            });
                             let current = obj
                                 .get(field.name)
                                 .cloned()
@@ -598,5 +627,30 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), on_disk);
         assert!(sidecar.exists());
         assert!(studio.is_project_path_dirty(path));
+
+        studio
+            .edit_prefab(
+                path,
+                PrefabOp::UnsetField {
+                    component: "sample.npc".into(),
+                    field: "x_mood".into(),
+                },
+                None,
+            )
+            .unwrap();
+        studio.edit_prefab(path, PrefabOp::Undo, None).unwrap();
+        assert_eq!(
+            value(&studio, path).components["sample.npc"]["x_mood"],
+            0.25
+        );
+        studio.edit_prefab(path, PrefabOp::Redo, None).unwrap();
+        studio.save_prefab_draft(path).unwrap();
+        v["components"]["sample.npc"]
+            .as_object_mut()
+            .unwrap()
+            .remove("x_mood");
+        v["category"] = json!("People");
+        assert_eq!(read_json(&file), v);
+        assert!(!sidecar.exists());
     }
 }

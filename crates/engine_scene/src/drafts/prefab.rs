@@ -152,6 +152,8 @@ pub enum PrefabOp {
         field: String,
         value: Value,
     },
+    /// Removes a stored key, even one the registered component no longer declares.
+    UnsetField { component: String, field: String },
     /// Adds a registered component the prefab lacks, with its defaults.
     AddComponent(String),
     /// Removes a registered component from the prefab.
@@ -282,6 +284,23 @@ fn known_component<'r>(
     })
 }
 
+fn component_fields<'a>(
+    doc: &'a mut PrefabDocument,
+    component: &str,
+) -> Result<&'a mut serde_json::Map<String, Value>, PrefabDraftError> {
+    doc.components
+        .get_mut(component)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            PrefabDraftError::new(
+                "prefab_component_invalid",
+                format!("The prefab's `{component}` is not a JSON object."),
+                "component",
+                "Remove the component and add it again.",
+            )
+        })
+}
+
 /// `doc` with `op` applied, or why it is refused. Undo and redo are not handled here.
 fn changed(
     registry: &ComponentRegistry,
@@ -326,19 +345,13 @@ fn changed(
                     "Send a value the field accepts (schema_describe gives its type and range).",
                 )
             })?;
-            let Some(obj) = out
-                .components
-                .get_mut(&component)
-                .and_then(Value::as_object_mut)
-            else {
-                return Err(PrefabDraftError::new(
-                    "prefab_component_invalid",
-                    format!("The prefab's `{component}` is not a JSON object."),
-                    "component",
-                    "Remove the component and add it again.",
-                ));
-            };
-            obj.insert(field, value);
+            component_fields(&mut out, &component)?.insert(field, value);
+        }
+        PrefabOp::UnsetField { component, field } => {
+            // Validate the component, not the key. An unrecognised key is
+            // exactly what can prevent saving this prefab.
+            known_component(registry, doc, &component)?;
+            component_fields(&mut out, &component)?.remove(&field);
         }
         PrefabOp::AddComponent(id) => {
             let desc = registry.get(&id).ok_or_else(|| {
@@ -765,7 +778,7 @@ mod disk {
                             "prefab_field_invalid",
                             e.to_string(),
                             "component",
-                            "Fix or remove the field before saving.",
+                            "Fix the value or use Unset (unset_field) on the named field before saving.",
                         )
                     })?;
                 }

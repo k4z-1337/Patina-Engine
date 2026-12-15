@@ -22,6 +22,8 @@ Much of what follows landed on `main` after Preview 1, so the download does not 
 - **3D rendering (optional `mesh3d` feature).** Binary glTF (`.glb`) models, PBR and cel-banded materials, directional cascaded shadows, point and spot lights, a sky dome and height fog. Studio has no 3D view, and MCP has no 3D tools yet.
 - **Agents.** Over MCP, an agent can create a project and edit scenes as transactions with dry-run, undo and save. It can import and place sprites, author materials and sound loops, read and edit a script's text and Cards as Studio's Script view does (with dry-run, undo and save), edit a prefab's name, category, thumbnail and component defaults as Studio's prefab tab does (with dry-run, undo and save), validate a scene, playtest it with a bot, drive a fixed-tick debug session, inspect crashes, export the game and upgrade a project made with an older Patina.
 
+On the unmerged `codex-prefab-parity` branch, **Unset** in the prefab tab and MCP `prefab_edit` with `op: "unset_field"` remove one stored field. This can repair a save blocked by an unknown field without removing its component. Undo restores the value.
+
 ## Run from source
 
 Install Rust 1.95 or later. On Ubuntu or Debian, install the desktop build libraries first.

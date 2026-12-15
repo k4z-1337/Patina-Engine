@@ -542,7 +542,7 @@ fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
     );
 
     // One undo: the agent takes back the person's edit, then saves.
-    let (_c, saved) = agent(&mut studio, c, |c| {
+    let (c, saved) = agent(&mut studio, c, |c| {
         let undone = c.call(
             "prefab_edit",
             json!({"path": CRATE, "expected_revision": now["revision"], "dry_run": false,
@@ -592,4 +592,32 @@ fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
         serde_json::from_str(&std::fs::read_to_string(root.join(CRATE)).unwrap()).unwrap();
     assert_eq!(file["category"], "Mine");
     assert_eq!(file["components"]["engine.collider2d"]["sensor"], true);
+
+    // An agent unsets the person's stored field. The person can undo it.
+    let revision = studio
+        .prefab_drafts
+        .get(CRATE)
+        .unwrap()
+        .revision()
+        .to_string();
+    let (_c, unset) = agent(&mut studio, c, |c| {
+        c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision": revision, "dry_run": false,
+                "op": "unset_field", "component":"engine.collider2d", "field":"sensor"}),
+            true,
+        )
+    });
+    let draft = studio.prefab_drafts.get(CRATE).unwrap();
+    assert_eq!(unset["revision"], draft.revision().to_string());
+    assert!(
+        draft.value().components["engine.collider2d"]
+            .get("sensor")
+            .is_none()
+    );
+    studio
+        .prefab_drafts
+        .apply(CRATE, None, PrefabOp::Undo, &registry, None, false)
+        .unwrap();
+    assert!(!studio.prefab_drafts.get(CRATE).unwrap().dirty());
 }

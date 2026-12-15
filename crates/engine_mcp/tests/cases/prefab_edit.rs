@@ -90,6 +90,18 @@ fn an_agent_edits_a_prefab_as_studio_s_prefab_tab_does() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert!(names.contains(&"prefab_read") && names.contains(&"prefab_edit"));
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "prefab_edit")
+        .unwrap();
+    let ops = tool["inputSchema"]["properties"]["op"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(ops.contains(&json!("unset_field")));
+    let doc = c.call("docs_search", json!({"query": "unset_field"}), true);
+    assert!(doc.to_string().contains("prefab_edit"), "{doc}");
     let size = tools.to_string().len();
     assert!(size < 32768, "tools/list stays within its budget: {size}");
     let found = c.call("docs_search", json!({"query": "remove_component"}), true);
@@ -355,4 +367,72 @@ fn files_actions_carry_a_held_prefab_draft() {
         moved["revision"], undone["revision"],
         "the draft moved with its file"
     );
+}
+
+#[test]
+fn unset_field_repairs_a_refused_save_without_losing_other_data() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let original = write_crate(root);
+    let mut invalid = original.clone();
+    invalid["components"]["engine.collider2d"]["x_extra"] = json!({"weight": 7});
+    std::fs::write(root.join(CRATE), serde_json::to_vec(&invalid).unwrap()).unwrap();
+    let mut c = open(root, true);
+    let opened = read(&mut c, CRATE);
+    let draft = edit(
+        &mut c,
+        &rev(&opened),
+        "category",
+        json!({"text":"Kept"}),
+        true,
+    );
+    let refused = edit(&mut c, &rev(&draft), "save", json!({}), false);
+    assert_eq!(refused["code"], "prefab_field_invalid");
+    assert!(refused.to_string().contains("x_extra"));
+    assert_eq!(file(root), invalid);
+    let args = json!({"component":"engine.collider2d","field":"x_extra"});
+    let mut preview = args.clone();
+    preview["dry_run"] = json!(true);
+    let dry = edit(&mut c, &rev(&draft), "unset_field", preview, true);
+    assert_eq!(rev(&dry), rev(&draft));
+    assert_eq!(read(&mut c, CRATE)["definition"], draft["definition"]);
+    let fixed = edit(&mut c, &rev(&draft), "unset_field", args.clone(), true);
+    assert_ne!(rev(&draft), rev(&fixed));
+    assert_eq!(fixed["definition"], dry["definition"]);
+    let stale = edit(&mut c, &rev(&draft), "unset_field", args.clone(), false);
+    assert_eq!(stale["code"], "revision_conflict");
+    let again = edit(&mut c, &rev(&fixed), "unset_field", args, true);
+    assert_eq!(again["changed"], false);
+    assert_eq!(rev(&again), rev(&fixed));
+    let plugin = edit(
+        &mut c,
+        &rev(&fixed),
+        "unset_field",
+        json!({"component":"x.plugin","field":"kept"}),
+        false,
+    );
+    assert_eq!(plugin["code"], "prefab_component_unavailable");
+    let undone = edit(&mut c, &rev(&fixed), "undo", json!({}), true);
+    assert_eq!(undone["definition"], draft["definition"]);
+    let redone = edit(&mut c, &rev(&undone), "redo", json!({}), true);
+    let saved = edit(&mut c, &rev(&redone), "save", json!({}), true);
+    assert_eq!(saved["saved_as"], "written");
+    let mut expected = original;
+    expected["category"] = json!("Kept");
+    assert_eq!(file(root), expected);
+    let history = c.call("history_list", json!({}), true);
+    let logged: Vec<_> = history["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| {
+            a["label"]
+                .as_str()
+                .is_some_and(|s| s.contains("prefab unset_field"))
+        })
+        .collect();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0]["tool"], "prefab_edit");
+    assert_eq!(logged[0]["tier"], "write");
+    assert!(logged[0]["actor"].is_string());
 }

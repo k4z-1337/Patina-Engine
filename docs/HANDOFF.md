@@ -9381,3 +9381,14 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+### Codex branch: prefab parity (codex-prefab-parity)
+
+Item 244, 2026-12-15. Studio's Unset and MCP `prefab_edit` op
+`unset_field` remove one key through the same draft operation. The MCP
+regression first failed on the missing op after a refused save. Both
+hosts now repair the file without losing plugin components or other
+unknown keys. Tests cover preview, revisions, audit, shared undo, redo,
+save, recovery cleanup and the tools/list budget. Local gates passed
+38 MCP stdio, six editor and eight scene tests, fmt and strict Clippy
+on all three crates. The byte baseline and Reload are next.
