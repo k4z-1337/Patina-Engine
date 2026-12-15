@@ -170,7 +170,7 @@ The zip also holds every raw report, capture, diff, log, the machine description
   - the `.bat` launcher;
   - a quick run on WARP, which is allowed to fail.
 
-  The HANDOFF records what the workflow's runs showed.
+  On its first run (`7e6edd9`) all of these passed, including the quick run on WARP. The HANDOFF records the artifact digests.
 
 **Not proven:** any real-GPU number. No result from the RTX 5080 or any other hardware GPU exists until Matthew runs the package and sends the zip back. Nothing here claims what it will show.
 

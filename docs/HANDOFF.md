@@ -8341,7 +8341,13 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - `render_bench`: lib 7, harness 7, smoke 8 on lavapipe and on llvmpipe.
       - Clippy `-D warnings` passes on Linux and on `x86_64-pc-windows-msvc` (the rustup std component was added for that check).
       - Adversarial review (three lenses, each finding verified) confirmed 16 defects, all fixed before the push. Among them: every error counted as a refusal; GL's integrated GPU passing; the launchers' exit-code messages; dropped GPU frames not shown; the Windows 11 name and power mode; and `package.py` ignoring `--target-dir`.
-      - The workflow had not run at this commit. Its result is recorded below once known.
+    - **CI (run 49433162441, at `7e6edd9`):** both jobs passed on hosted runners with no GPU.
+      - Windows: the package built with the static CRT. The suite refused WARP before benchmarking (exit 3, zip written), and so did the `.bat` launcher, which printed the zip and its exit-3 message. The quick run on WARP with `--allow-software` finished with exit 0.
+      - Linux: the refusal passed, and the quick run on lavapipe and llvmpipe passed its checks: the 32nd image refused, the light cap, tie order, GPU spans on lavapipe, no harness failures.
+      - Artifacts (90 days, GitHub sign-in needed to download):
+        - `patina-render-bench-windows-x86_64`, digest `sha256:25b5eafba562b4bd3ead7340c43bb0559dd7dd1baf9a14a5720270ed4f179523`;
+        - `patina-render-bench-linux-x86_64`, digest `sha256:834567ce73718c621a621af878c60b189eab4a2459386013a6595c773e0102c5`.
+      - The artifacts were not downloaded and checked here, because downloading needs a GitHub token this host does not have. Their contents are what the smokes above ran.
     - **Not proven:**
       - any real-GPU number;
       - the Windows package running anywhere but the hosted runner's smoke (no GPU there; its WARP run may fail without blocking);
