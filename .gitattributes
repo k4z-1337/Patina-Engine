@@ -7,3 +7,5 @@ tools/proxy_fit/tests/fixtures/** -text
 # The head-to-head package's Windows launch scripts and README: CRLF, so cmd and Notepad read them.
 tools/render_bench/package/*.bat text eol=crlf
 tools/render_bench/package/README.txt text eol=crlf
+# The guide script and its trace are compared by byte offset and as text on every OS: keep LF.
+testdata/patina-script/** text eol=lf
