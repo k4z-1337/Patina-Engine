@@ -9488,3 +9488,6 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
 
+## Codex branch — hybrid QUIC key exchange
+
+The ignored release tests in `quic_adapter/tests/transport_cost.rs` measure setup separately from delivery of unreliable gameplay inputs. Use `tools/net_verify/quic_cost.py` on matched builds. This checkpoint retains the original Ring provider for comparison.

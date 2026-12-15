@@ -1838,6 +1838,7 @@ pub fn run_quic_loopback_check() -> Result<QuicBenchReport, NetError> {
 
 #[cfg(test)]
 mod tests {
+    mod transport_cost;
     use super::*;
 
     #[test]
