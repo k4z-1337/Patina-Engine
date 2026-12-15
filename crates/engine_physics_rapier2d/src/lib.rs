@@ -192,6 +192,13 @@ pub fn valid_id(s: &str) -> bool {
 fn finite(v: [f32; 2]) -> bool {
     v.iter().all(|x| x.is_finite() && x.abs() <= 1_000_000.)
 }
+/// Whether the solver stands a body at `position` (pixels): finite, and at most 1,000,000 px
+/// from the origin on each axis. A body anywhere else is refused ([`body_refused`]). Without
+/// the solver too, so checks before Play judge positions as the solver does.
+#[must_use]
+pub fn position_in_range(position: [f32; 2]) -> bool {
+    finite(position)
+}
 fn dimension(x: f32) -> bool {
     x.is_finite() && (0.01..=8192.).contains(&x)
 }
@@ -312,6 +319,10 @@ pub use simulation::{BodyState, DynamicsWorld, Pair2d, RESTORE_ULPS, RayHit2d, S
 
 /// Bodies one world may hold, authored and engine-made together.
 pub const MAX_BODIES: u32 = 4096;
+/// Hinge joints one world may hold.
+pub const MAX_JOINTS: u32 = 4096;
+/// Why the solver attaches no hinge past [`MAX_JOINTS`], or one whose ID it already holds.
+pub const JOINT_REFUSED: &str = "invalid or duplicate joint";
 
 /// The solver's refusal of body `id` when its world has no room for it ([`MAX_BODIES`]) or
 /// already holds a body of that ID. Without the solver too, so checks before Play word it
@@ -319,6 +330,39 @@ pub const MAX_BODIES: u32 = 4096;
 #[must_use]
 pub fn body_refused(id: &str) -> String {
     format!("invalid or duplicate body {id}")
+}
+
+/// The solver's report of authored body `id` appearing on more than one entity: it drops every
+/// one of them. Without the solver too, so checks before Play word it as the solver does.
+#[must_use]
+pub fn duplicate_body(id: &str) -> String {
+    format!("duplicate body ID {id}")
+}
+
+/// The solver's report of authored body `id` on an entity with no transform, which it skips.
+/// Without the solver too, so checks before Play word it as the solver does.
+#[must_use]
+pub fn body_without_transform(id: &str) -> String {
+    format!("physics body {id} has no transform")
+}
+
+/// The solver's report of hinge joint `id` appearing on more than one entity: it drops every
+/// one of them. Without the solver too, so checks before Play word it as the solver does.
+#[must_use]
+pub fn duplicate_joint(id: &str) -> String {
+    format!("duplicate joint {id}")
+}
+
+/// Why the solver attaches no hinge whose first body it does not hold.
+pub const MISSING_FIRST_ENDPOINT: &str = "missing first joint endpoint";
+/// Why the solver attaches no hinge whose second body it does not hold.
+pub const MISSING_SECOND_ENDPOINT: &str = "missing second joint endpoint";
+
+/// The solver's report that it did not attach hinge joint `id`, and `why`. Without the solver
+/// too, so checks before Play word it as the solver does.
+#[must_use]
+pub fn joint_refused(id: &str, why: &str) -> String {
+    format!("{id}: {why}")
 }
 
 /// Pixels per metre in a world with default settings: the world Studio's Play, MCP's

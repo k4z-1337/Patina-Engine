@@ -315,6 +315,37 @@ impl DynamicsWorld {
             sleeping: b.is_sleeping(),
         })
     }
+    /// A digest of every body's pose and motion, in body ID order: what Studio's Play, MCP's
+    /// `debug_session` and an exported game compare to show they stepped a scene alike. FNV-1a
+    /// over each ID's length (`u64`) and bytes, then the bits of its position, rotation,
+    /// velocity and angular velocity, little-endian; the tick is not hashed.
+    #[must_use]
+    pub fn digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for id in self.entries.keys() {
+            let Some(s) = self.state(id) else { continue };
+            // An ID is at most 128 bytes; its length is hashed at a fixed width.
+            eat(&u64::try_from(id.len()).unwrap_or(u64::MAX).to_le_bytes());
+            eat(id.as_bytes());
+            for v in [
+                s.position[0],
+                s.position[1],
+                s.rotation,
+                s.velocity[0],
+                s.velocity[1],
+                s.angular_velocity,
+            ] {
+                eat(&v.to_bits().to_le_bytes());
+            }
+        }
+        h
+    }
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }
@@ -369,18 +400,20 @@ impl DynamicsWorld {
     }
     pub fn add_joint(&mut self, joint: &Joint2d) -> Result<(), String> {
         joint.validate()?;
-        if self.joints.len() >= 4096 || self.joints.contains_key(&joint.id) {
-            return Err("invalid or duplicate joint".into());
+        if !u32::try_from(self.joints.len()).is_ok_and(|n| n < super::MAX_JOINTS)
+            || self.joints.contains_key(&joint.id)
+        {
+            return Err(super::JOINT_REFUSED.into());
         }
         let a = self
             .entries
             .get(&joint.first)
-            .ok_or("missing first joint endpoint")?
+            .ok_or(super::MISSING_FIRST_ENDPOINT)?
             .body;
         let b = self
             .entries
             .get(&joint.second)
-            .ok_or("missing second joint endpoint")?
+            .ok_or(super::MISSING_SECOND_ENDPOINT)?
             .body;
         let j = RevoluteJointBuilder::new()
             .local_anchor1(self.units(joint.anchor_first))

@@ -51,3 +51,6 @@ web-time.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# The solver itself, so tests can show the check before Play words what the solver drops as it
+# does (`tests/dynamics_findings.rs`).
+engine_physics_rapier2d = { workspace = true, features = ["solver"] }

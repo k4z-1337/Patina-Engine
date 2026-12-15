@@ -19,7 +19,7 @@ pub mod destruction;
 pub mod document;
 pub mod drafts;
 #[cfg(feature = "dynamic-physics")]
-mod dynamics;
+pub mod dynamics;
 #[cfg(feature = "project-files")]
 pub mod file_ops;
 #[cfg(all(feature = "project-files", not(target_family = "wasm")))]

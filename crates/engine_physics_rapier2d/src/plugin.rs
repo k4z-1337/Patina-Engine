@@ -1,5 +1,8 @@
 //! FixedUpdate bridge for authored bodies and joints.
-use super::{BodyKind, DynamicsWorld, Joint2d, Pair2d, RigidBody2d, Settings};
+use super::{
+    BodyKind, DynamicsWorld, Joint2d, Pair2d, RigidBody2d, Settings, body_without_transform,
+    duplicate_body, duplicate_joint, joint_refused,
+};
 use engine_core::{App, Entity, Plugin, Resources, Stage, Time, Transform, World};
 use engine_ecs::{Parent, physics2d::Character2d};
 use std::collections::BTreeMap;
@@ -23,8 +26,9 @@ struct Bindings {
     joints: BTreeMap<String, Joint2d>,
 }
 
-/// Install after Physics2dPlugin so a Character2d's already-resolved pose pushes dynamic
-/// props on the same tick. A Character2d never receives transform writes from this plugin.
+/// Steps authored bodies and hinge joints in FixedUpdate. Physics2dPlugin moves a Character2d in
+/// FixedPostUpdate, after this step, so a body this step pushes sees the character where the
+/// previous fixed tick left it. A Character2d never receives transform writes from this plugin.
 #[derive(Default)]
 pub struct DynamicsPlugin {
     pub settings: Settings,
@@ -54,6 +58,10 @@ pub fn step_dynamics(world: &mut World, res: &mut Resources) {
         sim.fixed_delta(clock.fixed_delta_secs());
     }
     let mut bodies = BTreeMap::new();
+    // A body with nowhere to stand is skipped, and said so.
+    for body in world.query::<&RigidBody2d>().without::<&Transform>().iter() {
+        issues.0.push(body_without_transform(&body.id));
+    }
     for (e, body, tf, character, parent) in world
         .query::<(
             Entity,
@@ -81,7 +89,7 @@ pub fn step_dynamics(world: &mut World, res: &mut Resources) {
             )
             .is_some()
         {
-            issues.0.push(format!("duplicate body ID {}", body.id));
+            issues.0.push(duplicate_body(&body.id));
             bodies.insert(body.id.clone(), None);
         }
     }
@@ -128,7 +136,7 @@ pub fn step_dynamics(world: &mut World, res: &mut Resources) {
             .insert(joint.id.clone(), Some(joint.clone()))
             .is_some()
         {
-            issues.0.push(format!("duplicate joint {}", joint.id));
+            issues.0.push(duplicate_joint(&joint.id));
             joints.insert(joint.id.clone(), None);
         }
     }
@@ -153,7 +161,7 @@ pub fn step_dynamics(world: &mut World, res: &mut Resources) {
             Ok(()) => {
                 registry.joints.insert(id, joint);
             }
-            Err(e) => issues.0.push(format!("{id}: {e}")),
+            Err(e) => issues.0.push(joint_refused(&id, &e)),
         }
     }
     sim.step();

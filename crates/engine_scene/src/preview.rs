@@ -247,6 +247,15 @@ pub const SOUND_SIDECAR_UNUSABLE: &str = "scene.sound_sidecar_unusable";
 /// about the destructible. `entity` is the entity.
 pub const DESTRUCTIBLE_NO_TRANSFORM: &str = "scene.destructible_no_transform";
 
+/// Problem code: an entity's authored rigid body or hinge joint is dropped by the solver Studio's
+/// Play, MCP's `debug_session` and an exported game step: a body with no `engine.transform`, a
+/// body or joint ID another entity shares, a body or hinge past the solver's limits, a body
+/// placed beyond the solver's range, or a hinge naming a body that does not stand alone under
+/// that ID. Export refuses the scene with the same words.
+/// `entity` is the entity and `finding` the check's (`dynamics.*`) code, field, expected, got and
+/// fix.
+pub const DYNAMICS_DROPPED: &str = "scene.dynamics_dropped";
+
 /// The component a destructible stands at, which export requires of it.
 pub const DESTRUCTIBLE_PLACE: &str = "engine.transform";
 
@@ -532,6 +541,34 @@ impl SceneValidator for BuiltInSceneValidator {
                     asset_ref: None,
                 }),
             }
+        }
+        // Bodies and hinges judged together, as the solver stands them.
+        #[cfg(feature = "dynamic-physics")]
+        for f in crate::dynamics::findings(doc, registry, prefabs) {
+            out.push(ValidationProblem {
+                code: Some(DYNAMICS_DROPPED),
+                diagnostic: None,
+                asset_kind: None,
+                parameter: None,
+                material: None,
+                size: None,
+                severity: ProblemSeverity::Error,
+                message: format!(
+                    "Entity #{}'s {} is dropped in Play, and export refuses this scene: {}",
+                    f.entity.0,
+                    f.component,
+                    f.detail()
+                ),
+                entity: Some(f.entity),
+                asset_ref: None,
+                finding: Some(ProblemFinding {
+                    code: f.code.to_owned(),
+                    path: f.path,
+                    expected: f.expected,
+                    got: f.got,
+                    hint: f.hint,
+                }),
+            });
         }
     }
 }
