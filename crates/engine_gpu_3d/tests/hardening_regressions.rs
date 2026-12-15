@@ -4777,8 +4777,8 @@ fn repro_s39_bug8_water3d_gerstner_jacobian_prevents_upside_down_self_folding_an
         speed_scale: 1.0,
         phase_offset: std::f32::consts::FRAC_PI_2,
     };
-    for i in 1..4 {
-        water.waves[i].amplitude_m = 0.0;
+    for wave in water.waves.iter_mut().take(4).skip(1) {
+        wave.amplitude_m = 0.0;
     }
     let (_disp, n) = water.evaluate_gerstner_local(0.0, 0.0);
     assert!(

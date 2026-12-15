@@ -511,8 +511,8 @@ pub fn preprocess_lights_cpu(raw: &GpuLighting2dBlock) -> GpuLighting2dBlock {
         }
     };
     let mut out = *raw;
-    for c in 0..3 {
-        out.ambient_count[c] = clean_nonneg(out.ambient_count[c]);
+    for c in out.ambient_count.iter_mut().take(3) {
+        *c = clean_nonneg(*c);
     }
     out.viewport_pad[0] = clean_nonneg(out.viewport_pad[0]);
     out.viewport_pad[1] = clean_nonneg(out.viewport_pad[1]);

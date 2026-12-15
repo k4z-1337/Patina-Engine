@@ -8851,6 +8851,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Windows named pipes.
     - **README verified unaffected:** the --host paragraph already says what this test proves.
 
+209. **CI was red on main since 2026-12-12 (found while starting Windows pipes): newer stable Rust's warnings, fixed.**
+    - GitHub's hosted runners install the newest stable Rust, now 1.100.1 (2026-11-25), and CI builds with `RUSTFLAGS=-D warnings`. Homebase's default toolchain is 1.98.1, so the local gates passed while CI failed. The last green CI run on main was 218c766 (2026-12-11).
+    - Reproduced on a side-by-side 1.100.1 toolchain (the default is unchanged):
+      - `AtomicU64::fetch_update` is deprecated, a rustc warning, so `-D warnings` failed every build of `engine_scene`: Linux, Windows, macOS, wasip1 under wasmtime, and the GPU suites. It is in item 195's entry IDs. `take_entry_id` now uses a `compare_exchange_weak` loop that refuses to wrap, as before, and builds warning-free on both toolchains.
+      - New `needless_range_loop` cases in `engine_scene::commands` (item 207), `engine_gpu_2d::lighting`, an `engine_gpu_3d` skinning test and a hardening test; and `double_must_use` on `render_bench`'s suite `main`. All are rewritten without the lint, with no behaviour change.
+    - **Gates, on 1.100.1:**
+      - CI's clippy (`--features net,debug,steam`, `RUSTFLAGS=-D warnings`) and wasm32 clippy;
+      - a Windows check (`--workspace --bins --examples --features debug`) through clang-cl, with stub C headers so ring's build script runs;
+      - `engine_scene`'s `command_bus` tests on wasip1 under wasmtime;
+      - fmt.
+    - **Gates, on 1.98.1:** the same clippy, `engine_scene`, `engine_gpu_2d` and `engine_gpu_3d` tests (470 passed), and fmt.
+    - **Not reproduced locally:** macOS (no target here). The CI run on this push is the check, and its result goes to the hub.
+    - Local gates now also run on the CI toolchain.
+    - **README verified unaffected.**
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

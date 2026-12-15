@@ -464,7 +464,6 @@ pub struct Outcome {
 }
 
 /// The suite's `main`.
-#[must_use]
 pub fn main() -> ExitCode {
     let exe_dir = std::env::current_exe()
         .ok()

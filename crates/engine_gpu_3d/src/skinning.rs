@@ -1635,8 +1635,8 @@ mod tests {
         // 1. Rest pose must yield identity skinning matrices (world * inverse_bind == I).
         let mut palette = SkinPalette3d::default();
         skel.compute_skin_palette(&skel.rest_pose(), &mut palette, 0);
-        for j in 0..3 {
-            let m = Mat4::from_cols_array_2d(&palette.joints[j]);
+        for (j, joint) in palette.joints.iter().enumerate().take(3) {
+            let m = Mat4::from_cols_array_2d(joint);
             for (a, b) in m
                 .to_cols_array()
                 .iter()

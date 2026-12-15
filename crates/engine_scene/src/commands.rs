@@ -946,9 +946,16 @@ static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Takes the next ID from `counter`, refusing to wrap.
 fn take_entry_id(counter: &AtomicU64) -> Result<u64, SceneSdkError> {
-    counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| SceneSdkError::Io("History entry IDs exhausted".into()))
+    let mut id = counter.load(Ordering::Relaxed);
+    loop {
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| SceneSdkError::Io("History entry IDs exhausted".into()))?;
+        match counter.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(id),
+            Err(actual) => id = actual,
+        }
+    }
 }
 
 /// The most changes [`UndoStack::log`] keeps; older ones are dropped and counted
@@ -1264,8 +1271,8 @@ impl<D> UndoStack<D> {
         let mut set = vec![at];
         let mut touched = PathSet::default();
         touched.extend(&self.done[at].command.touched());
-        for k in at + 1..self.done.len() {
-            let t = self.done[k].command.touched();
+        for (k, later) in self.done.iter().enumerate().skip(at + 1) {
+            let t = later.command.touched();
             if touched.overlaps_any(&t) {
                 set.push(k);
                 touched.extend(&t);
@@ -1326,8 +1333,8 @@ impl<D> UndoStack<D> {
         let mut touched = PathSet::default();
         touched.extend(&self.redone[at].command.touched());
         let mut needed = Vec::new();
-        for k in at + 1..self.redone.len() {
-            let t = self.redone[k].command.touched();
+        for (k, later) in self.redone.iter().enumerate().skip(at + 1) {
+            let t = later.command.touched();
             if touched.overlaps_any(&t) {
                 needed.push(k);
                 touched.extend(&t);
