@@ -430,7 +430,7 @@ The winner is remembered so the next launch does not wait 2.5 s. A remembered fa
 |---|---|---|
 | WebSocket | TLS 1.2+/1.3, terminated in rustls or at an L7 proxy | Web PKI certificate on a DNS name |
 | WebTransport | TLS 1.3 | Web PKI certificate, or `serverCertificateHashes` for short-lived match servers: ECDSA P-256 (never RSA), valid at most 14 days, hash handed out by the game's HTTPS matchmaker. Test against the game's Content Security Policy. |
-| QUIC (desktop) | TLS 1.3 with `X25519MLKEM768` preferred and `X25519` fallback | Required SHA-256 pin of the DER leaf certificate and TLS handshake signature verification |
+| QUIC (desktop) | TLS 1.3 with `X25519MLKEM768` preferred and `X25519` fallback | The client requires a SHA-256 leaf certificate pin today. Web PKI verification through the OS trust store is planned for production endpoints. |
 | WebRTC | DTLS 1.2+ | Self-signed per peer; fingerprint in the signaled SDP |
 | Steam | AES-GCM-256, Curve25519 key exchange | Steam-managed; SDR server certs from the game coordinator |
 | UDP | AEAD (XChaCha20-Poly1305) | Keys from connect tokens sealed by the backend |
@@ -441,7 +441,9 @@ The native `engine_net` feature `quic` enables Quinn's `rustls-aws-lc-rs` with d
 
 The provider lists exactly two key exchange groups in preference order. `X25519MLKEM768` combines X25519 and ML-KEM-768. Peers that support only classical X25519 can negotiate `X25519` in the same TLS 1.3 handshake. Rustls and AWS-LC implement the exchange and derive the keys. The browser controls its own WebTransport and WebSocket TLS stack and negotiated groups. The Wasm build excludes the native QUIC dependencies.
 
-The native client checks the server's leaf certificate against the configured SHA-256 pin. Rustls verifies the TLS 1.3 handshake signature with the same provider. A pin mismatch fails the connection. The development certificate still uses a classical ECDSA P-256 signature. `ring` generates and signs that certificate and computes the development and loopback pins. The hybrid protection applies to key exchange alone.
+The current native QUIC client accepts only a server whose DER leaf certificate matches the configured SHA-256 pin. Rustls verifies the TLS 1.3 handshake signature with AWS-LC. A pin mismatch fails the connection. The planned production Web PKI option will verify the server name and certificate chain through the OS trust store. Games will still be able to choose pinning for self-signed certificates.
+
+Hybrid protection applies to key exchange alone. The development certificate uses a classical ECDSA P-256 signature. Today `ring` generates the key, signs the certificate and computes the development and loopback pins.
 
 ### 4.8 How I/O runs on each target
 
@@ -1709,7 +1711,9 @@ The dilation factor and a simple connection-quality value (from RTT, jitter and 
 
 ## 16. Rust crates to build on or learn from
 
-The native QUIC rows give the SPDX expressions from the resolved crate manifests. Native builds with QUIC need a C toolchain for AWS-LC. The workspace `deny.toml` checks a permissive licence allowlist and has no package ban on AWS-LC. It sets `all-features = false`, so check the graph with `engine_net/quic` enabled. The manifest declarations alone do not establish licence approval. The wasm column refers to browser builds.
+Building native QUIC from source requires a C toolchain for AWS-LC. This includes building Studio, the MCP server and the native binaries packaged for download. Running the prebuilt downloads requires no C toolchain.
+
+The current native QUIC dependencies below use the SPDX expressions from their resolved crate manifests. The workspace `deny.toml` checks a permissive licence allowlist and has no package ban on AWS-LC. It sets `all-features = false`, so check the graph with `engine_net/quic` enabled. The manifest declarations alone do not establish licence approval. The wasm column refers to browser builds.
 
 | Crate | Licence | wasm | Decision | Why |
 |---|---|---|---|---|
@@ -1726,6 +1730,8 @@ The native QUIC rows give the SPDX expressions from the resolved crate manifests
 | `aws-lc-rs` 1.20.0 | ISC AND (Apache-2.0 OR ISC) | no | use via Quinn and rustls | Hybrid key exchange and TLS cryptography |
 | `aws-lc-sys` 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | no | use via `aws-lc-rs` | Native AWS-LC bindings |
 | `ring` 0.17.14 | Apache-2.0 AND ISC | no | use directly | Development certificate generation and SHA-256 pins |
+| `rustls-platform-verifier` 0.7 | MIT OR Apache-2.0 | no | planned for native QUIC clients | Verify production Web PKI certificates through the OS trust store. Keep this dependency native-only to avoid pulling `webpki-root-certs` into browser builds. |
+| `rcgen` 0.14 | MIT OR Apache-2.0 | no | planned for native servers | Generate short-lived ECDSA certificates for WebTransport certificate hashes and local development. |
 | `ipnet` | MIT OR Apache-2.0 | yes | use in `net_core` | Trusted-proxy lists and IPv6 prefix keys for `ClientIpSource` |
 | `web-transport-proto` 0.7.0 | MIT OR Apache-2.0 | no | use (pinned) | HTTP/3 settings, CONNECT and capsules on the shared Quinn endpoint |
 | `web-transport` / `web-transport-wasm` | MIT OR Apache-2.0 | yes (unstable cfg) | learn | Frequent breaking releases; our wasm client binds `web-sys` directly (about six calls) |

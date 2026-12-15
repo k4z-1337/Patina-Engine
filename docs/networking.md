@@ -139,8 +139,11 @@ with classical ECDSA P-256, verifies the TLS 1.3 handshake signature and require
 the native client's SHA-256 certificate pin. A failed pin check still fails the connection.
 Browser WebTransport uses browser TLS. The WebSocket fallback has separate security
 requirements. Native builds with `quic` need a C toolchain for AWS-LC.
+Studio and `patina-mcp` enable it on desktop, including when building the
+download bundle from source. The current native client requires a certificate
+pin. Web PKI validation for production clients is planned.
 
-Run `cargo test --locked -p engine_net --features test-hooks --lib pinned_` to inspect
+The native CI job runs `cargo test --locked -p engine_net --features test-hooks --lib pinned_` to verify
 the actual negotiated groups through Quinn's test instrumentation. This checks
 the default pair, clients restricted to either group and a classical-only server.
 Keep `test-hooks` out of production builds. In the [browser checks](#measured-foundation-numbers-homebase-linux-x86_64),
