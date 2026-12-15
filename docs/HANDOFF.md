@@ -9091,6 +9091,8 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Test, failing with each part removed (either swap, each refusal): `studio_session::the_person_and_an_agent_share_unsaved_material_and_sprite_drafts`.
     - README updated: unsaved material and sprite edits are shared under a Studio host, with the unapplied-changes refusal; loop-point edits are not shared yet.
 
+231. **CI fix: the MCP tests' stub players survive a damaged cache.** CI run 49526689065 (`ce686b7`) failed `unreadable_files::every_unreadable_file_is_reported_alike` and `validate_apply::fixing_the_component_clears_the_problem_and_play_and_export_go_through` with "missing or invalid sprite file: index.html". The stdio tests' stub players live in `target/tmp/stub-players-v1`, made once and then reused whenever the folder exists. CI restores `target/` with rust-cache, which brought the folder back without its `index.html` files, so exports through it failed on the file it lacked. Removing those files locally reproduced both failures exactly. `stub_players()` now reuses the folder only when it holds every file this process made, byte for byte, and otherwise replaces it with its own (or keeps its own when another process holds the name). Both tests pass against the damaged folder, which is then repaired in place. README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

@@ -29,7 +29,10 @@ fn command(project: &Path, scene: &str, write: bool) -> Command {
 }
 
 /// Stub players for every agent, made once in Cargo's scratch folder: written to a folder of
-/// their own and renamed into place, so a test process never reads a half-written one.
+/// their own and renamed into place, so a test process never reads a half-written one. A folder
+/// already there is used only when it holds exactly what this process made: CI restores
+/// `target/` from a cache that can bring it back incomplete, and an export from such a player
+/// fails on the file it lacks.
 fn stub_players() -> &'static [(&'static str, std::path::PathBuf)] {
     static PLAYERS: std::sync::OnceLock<Vec<(&'static str, std::path::PathBuf)>> =
         std::sync::OnceLock::new();
@@ -37,16 +40,54 @@ fn stub_players() -> &'static [(&'static str, std::path::PathBuf)] {
         let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let ready = scratch.join("stub-players-v1");
         let made = tempfile::tempdir_in(scratch).unwrap();
-        let env = destruction::stub_players(made.path());
+        let made_path = made.path().to_owned();
+        let env = destruction::stub_players(&made_path);
         if !ready.is_dir() {
             // Another test process may rename its own into place first; either one serves.
-            let _ = fs::rename(made.path(), &ready);
+            let _ = fs::rename(&made_path, &ready);
         }
-        assert!(ready.is_dir(), "stub players at {}", ready.display());
+        let root = if !made_path.exists() || holds_the_same(&made_path, &ready) {
+            ready
+        } else {
+            // Not what this process made, or incomplete: put this process's in its place, or
+            // keep its own if another process holds the name.
+            let stale = scratch.join(format!("stub-players-stale-{}", std::process::id()));
+            if fs::rename(&ready, &stale).is_ok() {
+                let _ = fs::remove_dir_all(&stale);
+            }
+            if fs::rename(&made_path, &ready).is_ok() {
+                ready
+            } else {
+                made.keep()
+            }
+        };
+        assert!(root.is_dir(), "stub players at {}", root.display());
         env.into_iter()
-            .map(|(key, path)| (key, ready.join(path.strip_prefix(made.path()).unwrap())))
+            .map(|(key, path)| (key, root.join(path.strip_prefix(&made_path).unwrap())))
             .collect()
     })
+}
+
+/// Whether every file under `made` is under `ready` too, byte for byte.
+fn holds_the_same(made: &Path, ready: &Path) -> bool {
+    let mut stack = vec![made.to_owned()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let theirs = ready.join(path.strip_prefix(made).unwrap());
+            if fs::read(&path).ok() != fs::read(&theirs).ok() {
+                return false;
+            }
+        }
+    }
+    true
 }
 struct Client {
     child: Child,
