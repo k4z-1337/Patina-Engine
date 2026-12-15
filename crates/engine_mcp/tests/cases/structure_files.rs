@@ -342,10 +342,20 @@ fn an_unusable_structure_refuses_nothing_else() {
 fn settle(root: &Path) {
     let then = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
     for path in [root.join(WALL), root.join("structures")] {
-        std::fs::File::open(path)
-            .unwrap()
-            .set_modified(then)
-            .unwrap();
+        let mut options = std::fs::File::options();
+        options.read(true);
+        // Windows sets a time only through a handle with write-attributes access, and opens a
+        // folder only with backup semantics.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        options.open(path).unwrap().set_modified(then).unwrap();
     }
 }
 

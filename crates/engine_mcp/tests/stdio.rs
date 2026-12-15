@@ -19,7 +19,34 @@ fn command(project: &Path, scene: &str, write: bool) -> Command {
     if write {
         cmd.arg("--write");
     }
+    // Export finds stub players, not ones built on this machine: CI's runners have none, and
+    // a test meant to pass there must not lean on `target/web-dist`. A test that wants other
+    // players sets these again.
+    for (key, path) in stub_players() {
+        cmd.env(key, path);
+    }
     cmd
+}
+
+/// Stub players for every agent, made once in Cargo's scratch folder: written to a folder of
+/// their own and renamed into place, so a test process never reads a half-written one.
+fn stub_players() -> &'static [(&'static str, std::path::PathBuf)] {
+    static PLAYERS: std::sync::OnceLock<Vec<(&'static str, std::path::PathBuf)>> =
+        std::sync::OnceLock::new();
+    PLAYERS.get_or_init(|| {
+        let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let ready = scratch.join("stub-players-v1");
+        let made = tempfile::tempdir_in(scratch).unwrap();
+        let env = destruction::stub_players(made.path());
+        if !ready.is_dir() {
+            // Another test process may rename its own into place first; either one serves.
+            let _ = fs::rename(made.path(), &ready);
+        }
+        assert!(ready.is_dir(), "stub players at {}", ready.display());
+        env.into_iter()
+            .map(|(key, path)| (key, ready.join(path.strip_prefix(made.path()).unwrap())))
+            .collect()
+    })
 }
 struct Client {
     child: Child,

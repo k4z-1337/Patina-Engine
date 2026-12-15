@@ -8986,6 +8986,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Unverified until the next CI run; if the disk still fills, freeing the runner's preinstalled toolchains is the next step.
     - README verified unaffected.
 
+220. **CI: engine_mcp's tests no longer lean on players built on this machine, and a test's file times are set the Windows way.**
+    - Run 49497138215's Windows job was the first since item 209 to reach the tests. Its failure reporter named three engine_mcp tests, all passing here:
+      - `structure_files::destructibles_share_one_world_in_scene_id_order` expected the real export's refusal of the scene, but got "Install the Patina SDK web player".
+      - `validate_apply::fixing_the_component_clears_the_problem_and_play_and_export_go_through` expected an export, but got the same missing-player refusal.
+      - `structure_files::moving_a_destructible_back_in_range_clears_both_hosts` got `PermissionDenied` from its `settle` helper.
+    - The first two find export's players through `target/web-dist`, which this machine has built and a CI runner never has. Every `patina-mcp` a test starts (`command()` in `tests/stdio.rs`) now gets the stub players of `destruction::stub_players`, made once in `CARGO_TARGET_TMPDIR` and renamed into place so no test process reads a half-written one. A test that wants other players still sets its own.
+    - `settle` opened the `structures` folder read-only to set its time. Windows opens a folder only with backup semantics, and sets a time only with write-attributes access; it now asks for both there.
+    - All 373 stdio tests pass on the stubs. The Windows path passes clippy for `x86_64-pc-windows-msvc`, but runs only on CI.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
