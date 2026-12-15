@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
-import {openGame, count} from '../browser_verify/game.mjs';
+import {openGame, count, annotate} from '../browser_verify/game.mjs';
 
 const WOOD = [184, 144, 94];
 const STANDING = [96, 56, 32, 36];
@@ -32,6 +32,7 @@ const {browser, page, canvas, adapter, read, errors, logs} = await openGame(
     'authored_scene', [320, 180], bundle, backend, undefined, files);
 
 // Wood pixels where the bell stands and where its swing ends, and the leftmost wood column.
+let last = null;
 function bell(p) {
     let standing = 0, swung = 0, left = 320;
     const inside = (b, x, y) => x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3];
@@ -42,7 +43,8 @@ function bell(p) {
         if (inside(STANDING, x, y)) standing++;
         else if (inside(SWUNG, x, y)) swung++;
     }
-    return {standing, swung, left, wood: count(p, WOOD)};
+    last = {standing, swung, left, wood: count(p, WOOD), reported: reported().length};
+    return last;
 }
 const reported = () => logs.filter(l => l.includes('PATINA_SCRIPT_NOT_PLAYED'));
 try {
@@ -75,6 +77,7 @@ try {
     console.log(JSON.stringify({backend, adapter: await adapter(), before, after, settled, codes}));
 } catch (error) {
     console.error(logs.slice(-20));
+    if (process.env.GITHUB_ACTIONS) annotate('cues ' + backend, {error: error.message, last, logs: logs.slice(-12)});
     throw error;
 } finally {
     await browser.close();

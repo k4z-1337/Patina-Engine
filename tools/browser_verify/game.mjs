@@ -18,6 +18,9 @@ export async function openGame(name, logicalSize, bundle, backend, beforeLoad, b
         const page=await browser.newPage({viewport:{width:width*2,height:height*2}});
         const errors=[], logs=[];
         async function receipt(label,png) {
+            // CI logs need repository rights to read; annotations do not, so a failed read says
+            // what it last saw there too.
+            if(process.env.GITHUB_ACTIONS) annotate(name+' '+backend+' '+label,{errors,logs:logs.slice(-15)});
             const output=process.env.PATINA_BROWSER_ARTIFACTS;
             if (!output) return;
             await mkdir(output,{recursive:true});
@@ -86,6 +89,12 @@ export async function openGame(name, logicalSize, bundle, backend, beforeLoad, b
 }
 
 // Chromium keeps the historical receipt names so existing CI evidence paths stay stable.
+// A GitHub Actions error annotation titled `title` holding `detail` as one line of JSON.
+export function annotate(title, detail) {
+    const escape=t=>String(t).replace(/%/g,'%25').replace(/\r/g,'%0D').replace(/\n/g,'%0A');
+    console.log('::error title='+escape(title).replace(/[:,]/g,' ')+'::'+escape(JSON.stringify(detail)).slice(0,4000));
+}
+
 export function artifactName(name, backend) {
     const engine = browserName();
     return engine === 'chromium' ? name+'-'+backend : name+'-'+engine+'-'+backend;
