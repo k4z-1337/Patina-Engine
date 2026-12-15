@@ -28,6 +28,9 @@ fn options(scene: &str, table_mode: &str, presorted: bool) -> Options {
         "3",
         "--table-mode",
         table_mode,
+        // The pipelined frames have a test of their own below.
+        "--pipelined-frames",
+        "0",
     ];
     if presorted {
         args.push("--presorted");
@@ -156,8 +159,8 @@ fn both_renderers_agree_through_a_resize_and_back() {
     let mut scene = render_bench::scene::build("tilemap").expect("known scene");
     scene.presort();
     let mut old =
-        Current::new(Current::device().expect("device"), &scene, &options).expect("current");
-    let mut new = Lean::new(Lean::device().expect("device"), &scene, &options).expect("lean");
+        Current::new(Current::device(false).expect("device"), &scene, &options).expect("current");
+    let mut new = Lean::new(Lean::device(false).expect("device"), &scene, &options).expect("lean");
     let before = (draw(&mut old), draw(&mut new));
     assert!(before.0 == before.1, "before the resize");
     old.resize(640, 360).expect("current resize");
@@ -173,7 +176,8 @@ fn both_renderers_agree_through_a_resize_and_back() {
         "back at full size"
     );
     let lit = render_bench::scene::build("lights-64").expect("known scene");
-    let mut lit_new = Lean::new(Lean::device().expect("device"), &lit, &options).expect("lean");
+    let mut lit_new =
+        Lean::new(Lean::device(false).expect("device"), &lit, &options).expect("lean");
     assert!(
         lit_new
             .resize(640, 360)
@@ -192,9 +196,10 @@ fn lean_recovers_a_lost_device_to_the_same_pixels() {
     let mut scene = render_bench::scene::build("textures-31").expect("known scene");
     scene.presort();
     let reference = draw(
-        &mut Current::new(Current::device().expect("device"), &scene, &options).expect("current"),
+        &mut Current::new(Current::device(false).expect("device"), &scene, &options)
+            .expect("current"),
     );
-    let mut lean = Lean::new(Lean::device().expect("device"), &scene, &options).expect("lean");
+    let mut lean = Lean::new(Lean::device(false).expect("device"), &scene, &options).expect("lean");
     let before = draw(&mut lean);
     lean.lose_and_recover_device().expect("recovery");
     let after = draw(&mut lean);
@@ -210,4 +215,60 @@ fn more_images_than_lean_slots_are_refused_by_lean_only() {
     assert_eq!(reference.frames.sprites_drawn, 4096);
     let error = lean("textures-256", "native", false).unwrap_err();
     assert!(error.contains("registering image 31 of 256"), "{error}");
+}
+
+/// The pipelined frames run with two in flight on both renderers. Lean, asked for timestamps,
+/// times them on the GPU where the backend grants timestamp queries and says why not where it
+/// does not; the current renderer, built here without `timestamps`, is never asked and says so.
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn pipelined_frames_run_and_gpu_time_is_measured_or_explained() {
+    let args = |timestamps: bool| {
+        let mut a = vec![
+            "--scene",
+            "sprites-10k",
+            "--warmup",
+            "2",
+            "--frames",
+            "3",
+            "--pipelined-frames",
+            "6",
+        ];
+        if timestamps {
+            a.push("--gpu-timestamps");
+        }
+        Options::parse(a.into_iter().map(str::to_owned)).expect("options")
+    };
+    let current = run::<Current>(&args(false), Instant::now()).expect("current renderer");
+    let pipelined = current.pipelined.expect("pipelined frames");
+    assert_eq!((pipelined.frames, pipelined.frames_in_flight), (6, 2));
+    assert!(pipelined.frame_interval_ns.max > 0);
+    assert_eq!(current.gpu_time.frame_span_ns, None);
+    assert!(
+        current
+            .gpu_time
+            .unavailable
+            .as_deref()
+            .is_some_and(|w| w.contains("not requested"))
+    );
+    // Without the `timestamps` feature the current renderer refuses to pretend.
+    let refused = run::<Current>(&args(true), Instant::now()).expect_err("no timestamps");
+    assert!(refused.contains("render-bench-current-timed"), "{refused}");
+
+    let lean = run::<Lean>(&args(true), Instant::now()).expect("lean renderer");
+    assert_eq!(lean.pipelined.expect("pipelined frames").frames, 6);
+    assert!(lean.gpu_time.requested);
+    match lean.gpu_time.frame_span_ns {
+        Some(span) => {
+            assert!(span.p50 > 0 && span.p50 <= span.max);
+            assert_eq!(lean.gpu_time.unavailable, None);
+        }
+        None => assert!(lean.gpu_time.unavailable.is_some()),
+    }
+    let limits = lean.limits.expect("lean declares its limits");
+    assert_eq!(
+        (limits.post_lights, limits.lit_instances, limits.ui_quads),
+        (256, 65_536, 65_536)
+    );
+    assert_eq!(lean.environment.vendor_id, current.environment.vendor_id);
 }

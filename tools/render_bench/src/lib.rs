@@ -5,7 +5,10 @@
 //! [`scene`] offscreen, in their own process (`render-bench-current`, `render-bench-lean`). Each
 //! run reports its environment, startup, per-frame CPU submit time and wall time to an idle
 //! device, heap allocations per frame (Rust's allocator only), draw calls, memory and a capture
-//! of the last frame; [`compare`] diffs two captures.
+//! of the last frame; [`compare`] diffs two captures. After the capture it renders frames back
+//! to back, two in flight, for the sustained frame time, timed on the GPU by [`gpu_time`]
+//! markers when asked. `render-bench-suite` runs it all on one machine and packs the results
+//! ([`suite`]).
 //!
 //! What it does not do: it changes neither renderer, it never ships in a game or the Wasm
 //! build, and on a software rasterizer (Mesa lavapipe or llvmpipe, SwiftShader) its GPU-side
@@ -14,9 +17,12 @@
 
 pub mod alloc;
 pub mod compare;
+pub mod gpu_time;
+pub mod platform;
 pub mod report;
 pub mod scene;
 pub mod scene_file;
+pub mod suite;
 
 #[cfg(feature = "current")]
 pub mod current;
@@ -25,9 +31,13 @@ pub mod lean;
 #[cfg(feature = "meadowbrook")]
 pub mod meadowbrook;
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
-use report::{Environment, FrameReport, MemoryReport, Report, StartupReport, Stats};
+use report::{
+    Environment, FrameReport, GpuTimeReport, MemoryReport, PipelinedReport, RendererLimits, Report,
+    StartupReport, Stats,
+};
 use scene::Scene;
 
 /// One renderer, driven frame by frame on one scene.
@@ -35,8 +45,9 @@ pub trait Bench: Sized {
     /// `"current"` or `"lean"`.
     const RENDERER: &'static str;
 
-    /// Creates the device (timed on its own in [`StartupReport::device_ns`]).
-    fn device() -> Result<Self::Device, String>;
+    /// Creates the device (timed on its own in [`StartupReport::device_ns`]), asking for GPU
+    /// timestamp queries when `timestamps` is set.
+    fn device(timestamps: bool) -> Result<Self::Device, String>;
     /// The device type, handed to [`Bench::new`].
     type Device;
     /// Creates the renderer on `device` and uploads the scene's images.
@@ -54,6 +65,12 @@ pub trait Bench: Sized {
     fn gpu_memory(&self) -> (Option<(u64, u64)>, Option<u64>);
     /// Sprites the last frame drew (after culling), for the report.
     fn drawn(&self) -> u64;
+    /// The device and queue, for the harness's own submissions (timestamp markers, waits).
+    fn raw(&self) -> (wgpu::Device, wgpu::Queue);
+    /// Limits the renderer declares in its own code, if any.
+    fn limits(&self) -> Option<RendererLimits> {
+        None
+    }
     /// Changes the output (and view) to `width x height`, keeping the camera's centre, as a
     /// window resize does. Scenes with lights or UI are refused: their passes keep the size
     /// they were built for in this harness.
@@ -83,11 +100,34 @@ pub struct Options {
     /// image, id) instead of as generated. Each renderer still sorts them; this isolates its
     /// tie-break from other pixel differences.
     pub presorted: bool,
+    /// Frames rendered back to back after the capture ([`PipelinedReport`]); 0 skips them.
+    pub pipelined_frames: u32,
+    /// Ask the device for timestamp queries and time the pipelined frames on the GPU
+    /// ([`GpuTimeReport`]).
+    pub gpu_timestamps: bool,
+}
+
+/// Frames the pipelined loop lets the GPU hold before waiting for the oldest, as a game's
+/// swap chain does.
+pub const FRAMES_IN_FLIGHT: u32 = 2;
+
+/// Exit code of a renderer binary whose renderer refused the scene through its own typed
+/// capacity error (lean's image slots, for example). A refusal is a result, not a failure; any
+/// other error (device, poll, readback, scene file) exits 1 and is a harness failure.
+pub const EXIT_SCENE_REFUSED: u8 = 6;
+
+/// The prefix that marks a renderer's refusal of the scene in an error message.
+pub const SCENE_REFUSED: &str = "refused the scene: ";
+
+/// `message` marked as the renderer's refusal of the scene.
+#[must_use]
+pub fn scene_refused(message: impl std::fmt::Display) -> String {
+    format!("{SCENE_REFUSED}{message}")
 }
 
 impl Options {
     /// Parses `--scene NAME | --scene-file DIR [--warmup N] [--frames N] [--out PATH] [--capture PATH]
-    /// [--table-mode native|bounded] [--presorted]`.
+    /// [--table-mode native|bounded] [--presorted] [--pipelined-frames N] [--gpu-timestamps]`.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self {
             scene: String::new(),
@@ -98,6 +138,8 @@ impl Options {
             capture: None,
             table_mode: "native".to_owned(),
             presorted: false,
+            pipelined_frames: 300,
+            gpu_timestamps: false,
         };
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
@@ -111,6 +153,8 @@ impl Options {
                 "--capture" => options.capture = Some(value()?),
                 "--table-mode" => options.table_mode = value()?,
                 "--presorted" => options.presorted = true,
+                "--pipelined-frames" => options.pipelined_frames = number(&value()?)?,
+                "--gpu-timestamps" => options.gpu_timestamps = true,
                 _ => return Err(format!("unknown argument {flag}")),
             }
         }
@@ -134,6 +178,15 @@ impl Options {
         }
         if options.frames == 0 {
             return Err("--frames must be at least 1".to_owned());
+        }
+        if options.gpu_timestamps
+            && !(1..=gpu_time::MAX_TIMED_FRAMES).contains(&options.pipelined_frames)
+        {
+            return Err(format!(
+                "--gpu-timestamps times the pipelined frames: --pipelined-frames must be 1 to {}; got {}",
+                gpu_time::MAX_TIMED_FRAMES,
+                options.pipelined_frames
+            ));
         }
         Ok(options)
     }
@@ -167,7 +220,7 @@ pub fn run<B: Bench>(options: &Options, main_start: Instant) -> Result<Report, S
         scene.presort();
     }
     let device_start = Instant::now();
-    let device = B::device()?;
+    let device = B::device(options.gpu_timestamps)?;
     let device_ns = since(device_start);
     let renderer_start = Instant::now();
     let mut bench = B::new(device, &scene, options)?;
@@ -211,6 +264,7 @@ pub fn run<B: Bench>(options: &Options, main_start: Instant) -> Result<Report, S
     }
     let (gpu_allocator, renderer_estimate) = bench.gpu_memory();
     let (rss, peak_rss) = report::rss_bytes();
+    let (pipelined, gpu_time) = pipelined(&mut bench, options)?;
     Ok(Report {
         harness_version: report::HARNESS_VERSION,
         renderer: B::RENDERER.to_owned(),
@@ -242,7 +296,94 @@ pub fn run<B: Bench>(options: &Options, main_start: Instant) -> Result<Report, S
             renderer_estimate_bytes: renderer_estimate,
         },
         capture_fnv1a64: compare::fnv1a64(&pixels),
+        pipelined,
+        gpu_time,
+        limits: bench.limits(),
     })
+}
+
+/// Renders [`Options::pipelined_frames`] frames back to back with at most [`FRAMES_IN_FLIGHT`]
+/// unfinished, timing each on the GPU when asked and granted. Memory and the capture are taken
+/// before, so these frames change neither.
+fn pipelined<B: Bench>(
+    bench: &mut B,
+    options: &Options,
+) -> Result<(Option<PipelinedReport>, GpuTimeReport), String> {
+    let mut gpu_time = GpuTimeReport {
+        requested: options.gpu_timestamps,
+        unavailable: None,
+        frame_span_ns: None,
+        invalid_frames: 0,
+    };
+    if options.pipelined_frames == 0 {
+        if options.gpu_timestamps {
+            gpu_time.unavailable = Some("no pipelined frames were run".to_owned());
+        }
+        return Ok((None, gpu_time));
+    }
+    let (device, queue) = bench.raw();
+    let markers = if options.gpu_timestamps {
+        match gpu_time::Markers::new(&device, options.pipelined_frames) {
+            Ok(markers) => Some(markers),
+            Err(why) => {
+                gpu_time.unavailable = Some(why);
+                None
+            }
+        }
+    } else {
+        gpu_time.unavailable = Some("not requested (run with --gpu-timestamps)".to_owned());
+        None
+    };
+    let in_flight_cap = usize::try_from(FRAMES_IN_FLIGHT).unwrap_or(2);
+    let mut in_flight = VecDeque::with_capacity(in_flight_cap + 1);
+    let mut intervals = Vec::with_capacity(usize::try_from(options.pipelined_frames).unwrap_or(0));
+    let start = Instant::now();
+    let mut last = start;
+    for frame in 0..options.pipelined_frames {
+        if let Some(m) = &markers {
+            m.begin(&device, &queue, frame);
+        }
+        bench.frame()?;
+        if let Some(m) = &markers {
+            m.end(&device, &queue, frame);
+        }
+        // An empty submission's index follows every submission the frame made.
+        in_flight.push_back(queue.submit(std::iter::empty()));
+        while in_flight.len() > in_flight_cap {
+            if let Some(oldest) = in_flight.pop_front() {
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(oldest),
+                        timeout: None,
+                    })
+                    .map_err(|e| format!("device poll: {e}"))?;
+            }
+        }
+        let now = Instant::now();
+        intervals.push(u64::try_from((now - last).as_nanos()).unwrap_or(u64::MAX));
+        last = now;
+    }
+    bench.wait_idle()?;
+    let total_ns = since(start);
+    if let Some(m) = &markers {
+        let spans = m.read(&device, &queue)?;
+        let valid: Vec<u64> = spans.iter().filter_map(|s| *s).collect();
+        gpu_time.invalid_frames = u32::try_from(spans.len() - valid.len()).unwrap_or(u32::MAX);
+        if valid.is_empty() {
+            gpu_time.unavailable = Some("every timestamp span was invalid".to_owned());
+        } else {
+            gpu_time.frame_span_ns = Some(Stats::of(&valid));
+        }
+    }
+    Ok((
+        Some(PipelinedReport {
+            frames_in_flight: FRAMES_IN_FLIGHT,
+            frames: options.pipelined_frames,
+            frame_interval_ns: Stats::of(&intervals),
+            total_ns,
+        }),
+        gpu_time,
+    ))
 }
 
 /// Shared `main` of both binaries: parses the arguments, runs, writes the report.
@@ -259,7 +400,11 @@ pub fn main_for<B: Bench>() -> std::process::ExitCode {
         Ok(report) => report,
         Err(e) => {
             eprintln!("render-bench ({}): {e}", B::RENDERER);
-            return std::process::ExitCode::FAILURE;
+            return if e.starts_with(SCENE_REFUSED) {
+                std::process::ExitCode::from(EXIT_SCENE_REFUSED)
+            } else {
+                std::process::ExitCode::FAILURE
+            };
         }
     };
     let json = match serde_json::to_string_pretty(&report) {

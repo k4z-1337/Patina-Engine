@@ -4268,6 +4268,7 @@ name = "render_bench"
 version = "0.1.0"
 dependencies = [
  "brotli",
+ "crc32fast",
  "engine",
  "engine_assets",
  "engine_core",
@@ -4275,13 +4276,16 @@ dependencies = [
  "engine_gpu_2d",
  "engine_render",
  "engine_scene",
+ "flate2",
  "glam 0.34.3",
  "png",
+ "pollster",
  "serde",
  "serde_json",
  "wasm-bindgen-cli-support",
  "wasm-bindgen-futures",
  "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

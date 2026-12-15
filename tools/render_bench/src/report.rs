@@ -4,8 +4,11 @@ use serde::Serialize;
 
 use crate::scene::SceneSummary;
 
-/// Bumped when the report's shape or a measurement's meaning changes.
-pub const HARNESS_VERSION: u32 = 1;
+/// Bumped when the report's shape or a measurement's meaning changes. Version 2 (hub #2979)
+/// adds the adapter's vendor and device IDs and the OS, the pipelined frames, GPU time from
+/// harness timestamp markers and the renderer's own limits; version 1's measurements keep
+/// their meaning.
+pub const HARNESS_VERSION: u32 = 2;
 
 /// One run of one renderer on one scene.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -31,6 +34,56 @@ pub struct Report {
     pub memory: MemoryReport,
     /// FNV-1a 64 of the last frame's RGBA8 bytes.
     pub capture_fnv1a64: String,
+    /// Frames rendered back to back with a bounded number in flight, after the capture.
+    pub pipelined: Option<PipelinedReport>,
+    /// GPU time of the pipelined frames, from timestamp markers the harness submits around each.
+    pub gpu_time: GpuTimeReport,
+    /// Limits the renderer itself declares, where it has them (lean).
+    pub limits: Option<RendererLimits>,
+}
+
+/// Frames submitted back to back, at most [`PipelinedReport::frames_in_flight`] unfinished at a
+/// time, as a game without vsync renders: the sustained, uncapped frame time. The interval is
+/// the CPU's loop time per frame, so it is the slower of the CPU's work and the GPU's.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PipelinedReport {
+    /// Frames allowed in flight before the loop waits for the oldest.
+    pub frames_in_flight: u32,
+    /// Frames rendered.
+    pub frames: u32,
+    /// Time from one frame's start to the next's, nanoseconds.
+    pub frame_interval_ns: Stats,
+    /// The whole loop until the device was idle, nanoseconds.
+    pub total_ns: u64,
+}
+
+/// GPU time from timestamp markers: an empty compute pass that writes a timestamp, submitted
+/// just before each pipelined frame, and another just after it. The span is the GPU clock from
+/// the first to the second. When the GPU is the bottleneck the next frame is already queued and
+/// the span is the frame's GPU time; when the CPU is, the span also holds time the GPU waited
+/// for the frame to be recorded, so it is an upper bound on the frame's GPU work.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GpuTimeReport {
+    /// Whether the run asked for timestamps (`--gpu-timestamps`).
+    pub requested: bool,
+    /// Why there is no GPU time, when there is none.
+    pub unavailable: Option<String>,
+    /// Per-frame span from the begin marker to the end marker, nanoseconds.
+    pub frame_span_ns: Option<Stats>,
+    /// Frames whose end timestamp came before their begin timestamp (a broken clock); left
+    /// out of [`GpuTimeReport::frame_span_ns`].
+    pub invalid_frames: u32,
+}
+
+/// Limits a renderer declares in its own code, so a summary can tell which scenes pass them.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RendererLimits {
+    /// Lights its post-lights pass builds; later ones are dropped without an error.
+    pub post_lights: u64,
+    /// Lit sprite instances its lit pass draws; later ones are dropped without an error.
+    pub lit_instances: u64,
+    /// UI quads its UI pass draws per frame; later ones are dropped without an error.
+    pub ui_quads: u64,
 }
 
 /// Machine, backend, driver and build.
@@ -42,6 +95,12 @@ pub struct Environment {
     pub adapter: String,
     /// Adapter type (`Cpu` means a software rasterizer).
     pub device_type: String,
+    /// PCI vendor ID (`0x10de` is NVIDIA), or the backend's equivalent.
+    pub vendor_id: u32,
+    /// PCI device ID, or the backend's equivalent.
+    pub device_id: u32,
+    /// Operating system and architecture.
+    pub os: String,
     /// Driver name.
     pub driver: String,
     /// Driver version text.
@@ -69,6 +128,9 @@ impl Environment {
             backend: format!("{:?}", info.backend),
             adapter: info.name.clone(),
             device_type: format!("{:?}", info.device_type),
+            vendor_id: info.vendor,
+            device_id: info.device,
+            os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
             driver: info.driver.clone(),
             driver_info: info.driver_info.clone(),
             renderer_mode,
@@ -83,7 +145,19 @@ impl Environment {
     }
 }
 
-fn cpu_model() -> String {
+/// The CPU's model name: `/proc/cpuinfo` on Linux, the registry on Windows, empty elsewhere.
+#[must_use]
+pub fn cpu_model() -> String {
+    #[cfg(windows)]
+    {
+        crate::platform::registry_string(
+            "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            "ProcessorNameString",
+        )
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
     std::fs::read_to_string("/proc/cpuinfo")
         .ok()
         .and_then(|text| {
@@ -136,11 +210,11 @@ pub struct FrameReport {
 /// Memory after the measured frames.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MemoryReport {
-    /// Resident set size (`VmRSS`).
+    /// Resident set size (`VmRSS` on Linux, the working set on Windows).
     pub rss_bytes: u64,
-    /// Peak resident set size (`VmHWM`).
+    /// Peak resident set size (`VmHWM` on Linux, the peak working set on Windows).
     pub peak_rss_bytes: u64,
-    /// Bytes allocated by `wgpu`'s GPU allocator (Vulkan only; `None` where the driver
+    /// Bytes allocated by `wgpu`'s GPU allocator (Vulkan and DX12; `None` where the driver
     /// allocates, as on GL).
     pub gpu_allocated_bytes: Option<u64>,
     /// Bytes reserved in its memory blocks.
@@ -190,9 +264,20 @@ impl Stats {
     }
 }
 
-/// `(VmRSS, VmHWM)` in bytes, from `/proc/self/status` (zero where unavailable).
+/// `(resident, peak resident)` bytes of this process: `VmRSS` and `VmHWM` from
+/// `/proc/self/status` on Linux, the working set and its peak on Windows, zero elsewhere.
 #[must_use]
 pub fn rss_bytes() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        crate::platform::working_set()
+    }
+    #[cfg(not(windows))]
+    linux_rss()
+}
+
+#[cfg(not(windows))]
+fn linux_rss() -> (u64, u64) {
     let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
         return (0, 0);
     };

@@ -8,8 +8,8 @@
 //! into one draw with binding arrays.
 
 use engine_gpu::{
-    GpuDevice, NegotiationPolicy, ResourceTableMode, TextureDesc, TextureFormat, TextureHandle,
-    TextureUsage,
+    GpuDevice, GpuError, NegotiationPolicy, ResourceTableMode, TextureDesc, TextureFormat,
+    TextureHandle, TextureUsage,
 };
 use engine_gpu_2d::camera::Camera2d;
 use engine_gpu_2d::composite::ViewportConfig2d;
@@ -20,9 +20,13 @@ use engine_gpu_2d::{
     UiQuad2d, UiTarget2d, build_post_light_instances_2d,
 };
 
-use crate::report::Environment;
+use engine_gpu_2d::lit_pass2d::MAX_LIT_INSTANCES_2D;
+use engine_gpu_2d::post_lights_resolve2d::MAX_POST_LIGHTS_2D;
+use engine_gpu_2d::ui_pass::MAX_UI_QUADS_PER_FRAME_2D;
+
+use crate::report::{Environment, RendererLimits};
 use crate::scene::Scene;
-use crate::{Bench, Options};
+use crate::{Bench, Options, scene_refused};
 
 /// `Renderer2d` with its device, camera and sprites.
 pub struct Lean {
@@ -43,8 +47,12 @@ impl Bench for Lean {
     const RENDERER: &'static str = "lean";
     type Device = GpuDevice;
 
-    fn device() -> Result<GpuDevice, String> {
-        GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).map_err(|e| e.to_string())
+    fn device(timestamps: bool) -> Result<GpuDevice, String> {
+        let policy = NegotiationPolicy {
+            request_timestamps: timestamps,
+            ..NegotiationPolicy::default()
+        };
+        GpuDevice::new_headless_blocking(&policy).map_err(|e| e.to_string())
     }
 
     fn new(mut gpu: GpuDevice, scene: &Scene, options: &Options) -> Result<Self, String> {
@@ -73,7 +81,18 @@ impl Bench for Lean {
                     image.height,
                     &image.rgba8,
                 )
-                .map_err(|e| format!("registering image {i} of {}: {e}", scene.images.len()))?;
+                .map_err(|e| {
+                    let message = format!("registering image {i} of {}: {e}", scene.images.len());
+                    // Lean's own typed capacity errors are its refusal; anything else is not.
+                    if matches!(
+                        e,
+                        GpuError::PoolExhausted { .. } | GpuError::SizeOutOfBounds { .. }
+                    ) {
+                        scene_refused(message)
+                    } else {
+                        message
+                    }
+                })?;
             slots.push((slot, image.width, image.height));
         }
         let sprites = scene
@@ -260,6 +279,19 @@ impl Bench for Lean {
 
     fn drawn(&self) -> u64 {
         self.last.map_or(0, |s| u64::from(s.sprite_count))
+    }
+
+    fn raw(&self) -> (wgpu::Device, wgpu::Queue) {
+        let raw = self.gpu.raw_wgpu();
+        (raw.device.clone(), raw.queue.clone())
+    }
+
+    fn limits(&self) -> Option<RendererLimits> {
+        Some(RendererLimits {
+            post_lights: u64::try_from(MAX_POST_LIGHTS_2D).unwrap_or(u64::MAX),
+            lit_instances: u64::try_from(MAX_LIT_INSTANCES_2D).unwrap_or(u64::MAX),
+            ui_quads: u64::from(MAX_UI_QUADS_PER_FRAME_2D),
+        })
     }
 }
 

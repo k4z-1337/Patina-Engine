@@ -15,6 +15,10 @@ default = []
 # Each renderer has its own binary and feature, so each binary links one renderer only.
 current = ["dep:engine_render", "dep:engine_core", "dep:engine_assets", "dep:glam"]
 lean = ["dep:engine_gpu", "dep:engine_gpu_2d"]
+# The current renderer with timestamp queries: `engine_render` asks for them only with its
+# `profiling` feature, which also runs its own frame timer. Packaged as
+# `render-bench-current-timed`, used only for GPU-timed runs.
+timestamps = ["current", "engine_render/profiling"]
 # The extractor of the real Meadowbrook template (the whole engine, as the exported player).
 meadowbrook = ["current", "dep:engine", "dep:engine_scene"]
 # Wasm sizes measured as `cargo xtask size-report` does (wasm-bindgen, then Brotli).
@@ -54,11 +58,18 @@ required-features = ["size"]
 name = "render-bench-compare"
 path = "src/bin/compare.rs"
 
+[[bin]]
+name = "render-bench-suite"
+path = "src/bin/suite.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 png.workspace = true
 wgpu.workspace = true
+pollster.workspace = true
+crc32fast = "1.5"
+flate2 = "1.1"
 engine_render = { workspace = true, optional = true }
 engine_core = { workspace = true, optional = true }
 engine_assets = { workspace = true, optional = true }
@@ -69,6 +80,9 @@ engine = { path = "../../crates/engine", optional = true, default-features = fal
 engine_scene = { workspace = true, optional = true, features = ["starter-art"] }
 wasm-bindgen-cli-support = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen-futures.workspace = true

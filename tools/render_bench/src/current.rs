@@ -62,7 +62,15 @@ impl Bench for Current {
     const RENDERER: &'static str = "current";
     type Device = GpuContext;
 
-    fn device() -> Result<GpuContext, String> {
+    fn device(timestamps: bool) -> Result<GpuContext, String> {
+        // `engine_render` asks for timestamp queries only when built with its `profiling`
+        // feature (this crate's `timestamps`), which also runs its own frame timer.
+        if timestamps && !cfg!(feature = "timestamps") {
+            return Err(
+                "this render-bench-current was built without the `timestamps` feature, so its device asks for no timestamp queries; use render-bench-current-timed"
+                    .to_owned(),
+            );
+        }
         GpuContext::new_headless_blocking(&RenderSettings {
             present_to_window: false,
             ..RenderSettings::default()
@@ -245,6 +253,11 @@ impl Bench for Current {
 
     fn drawn(&self) -> u64 {
         u64::from(self.last.sprites.drawn)
+    }
+
+    fn raw(&self) -> (wgpu::Device, wgpu::Queue) {
+        let gpu = self.renderer.gpu();
+        (gpu.device.clone(), gpu.queue.clone())
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
