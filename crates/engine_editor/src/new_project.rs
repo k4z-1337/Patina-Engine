@@ -127,7 +127,11 @@ impl Panel {
                         if ui.button("Undo creation").clicked() {
                             self.error = self
                                 .draft
-                                .history(self.draft.revision(), ProjectHistory::Undo, "studio")
+                                .history(
+                                    self.draft.revision(),
+                                    ProjectHistory::Undo,
+                                    engine_scene::actor::STUDIO,
+                                )
                                 .err();
                         }
                         if ui.button("Save and open project").clicked() {
@@ -146,7 +150,7 @@ impl Panel {
                                             tile_size: self.tile_size,
                                         },
                                         false,
-                                        "studio",
+                                        engine_scene::actor::STUDIO,
                                     )
                                 })
                                 .err();
@@ -155,7 +159,7 @@ impl Panel {
                             match self.draft.history(
                                 self.draft.revision(),
                                 ProjectHistory::Redo,
-                                "studio",
+                                engine_scene::actor::STUDIO,
                             ) {
                                 Ok(receipt) => {
                                     if let Ok(project) = serde_json::from_value::<EmptyProject>(

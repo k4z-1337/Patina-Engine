@@ -10,7 +10,7 @@ Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992
 - The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
 - (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
 
-Progress is in HANDOFF items 190–196.
+Progress is in HANDOFF items 190–197.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -497,7 +497,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 - Add a `Destructive` tier. (Done in HANDOFF items 194 and 196: `engine_scene::tier` lists `entity.delete`, `file.trash`, `project.upgrade.apply` and `project.upgrade.restore`. Restoring an upgrade is this ADR's "overwriting a file". No save is one: every save writes only its own document and refuses a file changed on disk. Other commands that rewrite files are not on the list unless a ruling adds them: apply, a rename or move re-pointing references in other maps, and Undo File Action. Until proposals exist, the tier is declared, reported and audited, and still runs under `--write`.)
 - Move Studio's direct call sites onto the serializable path, and give the tileset, group and fill commands MCP-expressible forms.
 - Give history entries an actor, an entry ID and their touched paths. (Done in HANDOFF item 195, in the shared `UndoStack`; MCP lists them in `history_list`.)
-- Reconcile the actor spellings.
+- Reconcile the actor spellings. (Done in HANDOFF item 197: `engine_scene::actor` spells `studio`, `batch` and `stdio:<client>`, and every MCP record uses the host's one spelling.)
 
 **1. Headless shared slice.**
 

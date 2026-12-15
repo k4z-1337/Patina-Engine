@@ -307,12 +307,13 @@ impl Session {
             doc,
             history: {
                 let mut history = UndoStack::new();
-                history.set_actor("stdio");
+                history.set_actor(engine_scene::actor::BATCH);
                 history
             },
             registry,
             prefabs,
-            actor: "stdio".into(),
+            // Until the host names its client ([`Self::set_actor`]): a batch run never does.
+            actor: engine_scene::actor::BATCH.into(),
             opened: root.join(relative),
             root,
             relative: relative.to_owned(),
@@ -362,17 +363,15 @@ impl Session {
             Err(reason) => json!({"copy": copy, "offered": false, "reason": reason}),
         }
     }
-    pub fn set_actor(&mut self, name: &str) {
-        self.actor = format!("stdio:{}", name.chars().take(100).collect::<String>());
-        self.history.set_actor(&self.actor);
+    /// Names who this session's audit and history entries say made each change: an actor as
+    /// [`engine_scene::actor`] spells it, which the host gives whole.
+    pub fn set_actor(&mut self, actor: &str) {
+        self.actor = actor.to_owned();
+        self.history.set_actor(actor);
     }
     /// The project folder, canonical.
     pub fn root(&self) -> &Path {
         &self.root
-    }
-    /// Who the session's audit names, `stdio:<client>`.
-    pub fn actor(&self) -> &str {
-        &self.actor
     }
     /// What this session holds unsaved, which a project upgrade would leave out of date: the
     /// map's edits and any unsaved material or sprite drafts. `None` when everything is saved.

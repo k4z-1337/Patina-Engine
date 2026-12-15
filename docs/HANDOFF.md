@@ -8593,6 +8593,23 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - With `59de9e7`'s source (the same as `d0f4dbb`'s for these paths), the new test and the `docs_search` test fail.
     - README updated: restoring is named destructive, and the tier is described as information and audit, not an extra permission.
 
+197. **Goal 1, ADR-0014 Phase 0: one actor spelling per kind of actor.**
+    - **Reproduced at `e4b0669`** (`actors.rs`, both tests failed):
+      - A `--batch` run on a map recorded `stdio`, but `stdio:batch` once an upgrade reopened its map. Its Cold project-creation history recorded `batch`.
+      - A stdio client's project-creation history recorded the raw `<client>`, while its audit and upgrade records said `stdio:<client>`.
+    - **Fix:**
+      - `engine_scene::actor` holds the spellings: `STUDIO` (`studio`), `BATCH` (`batch`) and `stdio(client)` (`stdio:<client>`, cut to 100 characters).
+      - MCP's `Host` keeps the one full spelling and gives it whole to its session (`Session::set_actor` no longer adds a prefix). Every record uses it: the audit, history entries, project-creation history and upgrade records, before and after a reopen.
+      - Studio's `STUDIO_ACTOR` and its new-project history use `actor::STUDIO`.
+      - Actor fields stay free text, so no durable format changed. Upgrade records already written keep their old spellings.
+    - **Proof:**
+      - `actors.rs`: a batch run on a map, and after an upgrade reopens it; a stdio client creating a project.
+      - `project.rs` now pins `stdio:test-studio` for project creation.
+      - Unit test: `actor::stdio` cuts by characters.
+      - Review `wf_7ec6d39b-629` caught `pub mod actor;` placed under `animator`'s `cfg`, which would have left `animator` ungated. Fixed, and `engine_scene` now checks and tests with no default features.
+    - **Remain:** Studio's own undo histories still record no actor (`null`) until Studio attaches to the host (Phase 2).
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8607,7 +8624,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - History entries carry an entry ID, an actor and their touched paths (item 195).
    - Peter's rulings (hub #2999): `project_upgrade` restore is destructive too. There is no separate `--destructive` grant: until proposals exist, the tier is information and audit, not an extra gate.
    - Restoring an upgrade is destructive too (item 196).
-   - Phase 0 next: actor spellings, then Studio's direct call sites onto the serializable path.
+   - One actor spelling per kind of actor (item 197).
+   - Phase 0 next: Studio's direct call sites onto the serializable path, and MCP-expressible tileset, group and fill commands.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

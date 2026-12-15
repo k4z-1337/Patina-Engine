@@ -5,6 +5,7 @@
 //! - Reversible `EditorCommand`s and `UndoStack` with drag coalescing (`merge_with`) (`S7`)
 //! - Isolated Play-In-Editor `PreviewSession` snapshot fork (`S4`) and `SceneValidator` (`S9`).
 
+pub mod actor;
 #[cfg(feature = "animator")]
 pub mod animator;
 pub mod asset_paths;

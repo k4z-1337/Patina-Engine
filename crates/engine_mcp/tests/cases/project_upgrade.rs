@@ -29,7 +29,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// A fresh copy of Preview 1's Meadowbrook project: a map and a script, no manifest.
-fn preview_meadowbrook() -> tempfile::TempDir {
+pub(crate) fn preview_meadowbrook() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&fixture("meadowbrook"), dir.path());
     dir

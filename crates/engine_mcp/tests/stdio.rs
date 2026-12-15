@@ -302,6 +302,8 @@ fn rejects_escaping_paths_broken_chunks_and_oversized_transport_frames() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("tile chunk length"));
 }
 
+#[path = "cases/actors.rs"]
+mod actors;
 #[path = "cases/tween_stdio.rs"]
 mod tween_stdio;
 

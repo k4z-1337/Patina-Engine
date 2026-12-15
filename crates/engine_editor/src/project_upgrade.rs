@@ -10,7 +10,7 @@ use engine_upgrade::{
 use std::path::PathBuf;
 
 /// Who Studio's upgrade records name.
-pub const STUDIO_ACTOR: &str = "studio";
+pub const STUDIO_ACTOR: &str = engine_scene::actor::STUDIO;
 
 fn message(e: UpgradeError) -> String {
     format!("{} {}", e.message, e.hint)

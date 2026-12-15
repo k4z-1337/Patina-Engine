@@ -89,7 +89,8 @@ impl Host {
         Ok(Self {
             state,
             permissions,
-            actor: "batch".into(),
+            // Until a stdio client names itself ([`Self::set_actor`]); a batch run never does.
+            actor: engine_scene::actor::BATCH.into(),
             tools,
             registry: base,
         })
@@ -103,8 +104,10 @@ impl Host {
             Workspace::Scene(s) => s.executable(),
         }
     }
+    /// Names the stdio client by the name it reported: `stdio:<name>` everywhere this host
+    /// records who made a change.
     pub fn set_actor(&mut self, name: &str) {
-        self.actor = name.chars().take(100).collect();
+        self.actor = engine_scene::actor::stdio(name);
         if let Workspace::Scene(s) = &mut self.state {
             s.set_actor(&self.actor);
         }
@@ -232,10 +235,7 @@ impl Host {
             Workspace::Upgrade { root, .. } => (root.clone(), None),
             Workspace::Cold { root, .. } => (root.clone(), None),
         };
-        let actor = match &self.state {
-            Workspace::Scene(s) => s.actor().to_owned(),
-            _ => format!("stdio:{}", self.actor),
-        };
+        let actor = self.actor.clone();
         let (mut value, effect) = crate::upgrade::call(&root, args, writable, &actor, unsaved)?;
         let crate::upgrade::Effect::FilesChanged { command, label } = effect else {
             return Ok(value);

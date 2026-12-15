@@ -42,7 +42,7 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
     invalid["project"]["tile_size"] = json!(0);
     c.call("project_create", invalid, false);
     let receipt = c.call("project_create", create(false), true);
-    assert_eq!(receipt["audit"][0]["actor"], "test-studio");
+    assert_eq!(receipt["audit"][0]["actor"], "stdio:test-studio");
     assert_eq!(receipt["revision"], "1");
     assert!(
         c.call(
