@@ -8610,6 +8610,25 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Remain:** Studio's own undo histories still record no actor (`null`) until Studio attaches to the host (Phase 2).
     - README verified unaffected.
 
+198. **Goal 1 Phase 0 and Goal 2: set tileset is one serializable edit for Studio and MCP.**
+    - **Shared:** `SceneEdit::SetTileset` (`"op":"layer.tileset.set"`, with `layer` and `path` as a string or `null`).
+      - Its dry-run `before` is the layer's current tileset.
+      - Setting the tileset a layer already has records nothing, as a same-tile paint does.
+      - `check_tileset_path` is the one spelling check: a `.png`, `/`-separated and relative. It is checked on apply only, so undo restores an older spelling a map already held.
+      - Whether the path stays inside the project is the host's check (`project_path::resolve_rel` against the scene's folder), made by both Studio and MCP.
+    - **Studio:** Set tileset now runs the same `SceneEdit` through `execute`. Studio still tidies what a person types (trims it, and turns `\` into `/`) first.
+    - **MCP:** the op is in `transaction_apply`'s schema. `path` is required (a missing key is `invalid_arguments`, never read as a clear). Refusals are `invalid_edit` with `path` naming the field sent (`edits[i].layer` or `edits[i].path`), `got` its value, `expected` and a hint, for:
+      - an IntGrid or unknown layer;
+      - a non-PNG, empty, absolute, backslashed or escaping path.
+    - **tools/list budget:** it was already 32,757 of 32,768 bytes, and this op went over. It is now 31,740 bytes:
+      - Annotations leave out what equals MCP's defaults: `readOnlyHint` is only sent when true, and `destructiveHint` only on writable tools. Clients read the same meaning, about 1.1 KB smaller.
+      - `docs_search` also searches the op and option names a tool's input schema gives (its `const` and `enum` values, never JSON-Schema keywords), so `layer.tileset.set` finds `transaction_apply`. `history_list`'s description is shorter.
+    - **Proof:**
+      - `layer_tileset.rs`: discover (schema and `docs_search`), dry run, 7 refusals with field and value, a missing `path` refused, apply, touched path, a same-tileset no-op, undo and redo. Studio's Set tileset on another copy saves byte-identical map text.
+      - Unit test `set_tileset_checks_the_new_path_and_undo_restores_the_old_one`.
+      - `permission_tiers.rs` checks the annotation rule. `net.rs`'s budget tests pass again.
+    - README verified unaffected. Its `destructiveHint` sentence still holds.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8625,7 +8644,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Peter's rulings (hub #2999): `project_upgrade` restore is destructive too. There is no separate `--destructive` grant: until proposals exist, the tier is information and audit, not an extra gate.
    - Restoring an upgrade is destructive too (item 196).
    - One actor spelling per kind of actor (item 197).
-   - Phase 0 next: Studio's direct call sites onto the serializable path, and MCP-expressible tileset, group and fill commands.
+   - Set tileset is `layer.tileset.set` for both (item 198).
+   - Phase 0 next: `tile.fill` (flood fill as one edit, past the 256-edit cap), group move and delete, then Studio's remaining direct sites onto `SceneEdit`.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

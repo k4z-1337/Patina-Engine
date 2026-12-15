@@ -111,6 +111,32 @@ pub fn tier_docs(needle: &str, tools: &[&str]) -> Vec<Value> {
         .collect()
 }
 
+/// The values a tool's input schema names: every `const` and `enum` string, such as a
+/// transaction's op names. `docs_search` reads these, never the schema's own keywords.
+#[must_use]
+pub fn named_values(schema: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut stack = vec![schema];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    match (key.as_str(), value) {
+                        ("const", Value::String(s)) => out.push(s.as_str()),
+                        ("enum", Value::Array(items)) => {
+                            out.extend(items.iter().filter_map(Value::as_str));
+                        }
+                        _ => stack.push(value),
+                    }
+                }
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn tools() -> Vec<Tool> {
     let none = object(json!({}), &[]);
     let revision = object(
@@ -159,7 +185,11 @@ pub fn tools() -> Vec<Tool> {
         &["op", "position", "tilemap"],
     );
     let use_slash = object(json!({"op":{"const":"asset_paths.use_slash"}}), &["op"]);
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash]}});
+    let tileset = object(
+        json!({"op":{"const":"layer.tileset.set"},"layer":string(),"path":{"type":["string","null"]}}),
+        &["op", "layer", "path"],
+    );
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset]}});
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
@@ -326,7 +356,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "history_list",
-            description: "Inspect recent actor-attributed actions, and the undo and redo entries: ID, actor, label and touched paths.",
+            description: "Recent audited actions; undo and redo entries with ID, actor and touched paths.",
             access: Access::Read,
             input: none,
         },

@@ -4,7 +4,7 @@ Accepted 2026-12-10 for the first headless editing slice of MCP-0.
 
 ## Decision
 
-`engine_scene::command_bus` defines the tagged JSON operations `tile.paint` and `component.set`. Studio's single-cell brush and authoring Inspector use the same command implementations as the headless host. Scene entity IDs and revision preconditions travel as unsigned decimal strings to preserve their full 64-bit range in JavaScript. Each successful document edit, undo or redo advances the revision. Gesture coalescing still creates one Studio undo entry across multiple edits.
+`engine_scene::command_bus` defines the tagged JSON operations `tile.paint` and `component.set`. Studio's single-cell brush and authoring Inspector use the same command implementations as the headless host. Studio's Set tileset is `layer.tileset.set` (a PNG path relative to the scene's folder, or `null` to clear it). Scene entity IDs and revision preconditions travel as unsigned decimal strings to preserve their full 64-bit range in JavaScript. Each successful document edit, undo or redo advances the revision. Gesture coalescing still creates one Studio undo entry across multiple edits.
 
 A transaction validates and applies each edit to a private scene copy. Its preview sees earlier writes in the same transaction. A commit publishes the copy and adds a single labeled entry to the ordinary `UndoStack`. History retains command inverses. Failed validation leaves the document, revision, redo branch and saved state intact.
 

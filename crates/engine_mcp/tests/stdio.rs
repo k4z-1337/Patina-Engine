@@ -437,6 +437,8 @@ mod validate_apply;
 
 #[path = "cases/history_entries.rs"]
 mod history_entries;
+#[path = "cases/layer_tileset.rs"]
+mod layer_tileset;
 #[path = "cases/linked_map_recovery.rs"]
 mod linked_map_recovery;
 #[path = "cases/permission_tiers.rs"]

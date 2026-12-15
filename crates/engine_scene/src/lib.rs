@@ -73,6 +73,7 @@ pub use proxy::SceneProxySource;
 pub use commands::{
     DeleteEntityCommand, EditorCommand, HistoryEntry, PaintTileCommand, PlaceEntityCommand,
     RecoverMapCommand, RemoveComponentCommand, SetPropertyCommand, SetTilesetCommand, UndoStack,
+    check_tileset_path,
 };
 pub use document::{
     EntityRecord, InstantiatedScene, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,

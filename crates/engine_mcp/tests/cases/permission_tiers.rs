@@ -14,8 +14,12 @@ fn annotations(c: &mut Client) -> Vec<(String, bool, bool)> {
         .map(|t| {
             (
                 t["name"].as_str().unwrap().to_owned(),
-                t["annotations"]["readOnlyHint"].as_bool().unwrap(),
-                t["annotations"]["destructiveHint"].as_bool().unwrap(),
+                // Left out when they do not apply or are MCP's default: readOnlyHint false;
+                // destructiveHint on a read-only tool.
+                t["annotations"]["readOnlyHint"].as_bool().unwrap_or(false),
+                t["annotations"]["destructiveHint"]
+                    .as_bool()
+                    .unwrap_or(false),
             )
         })
         .collect()
@@ -26,6 +30,27 @@ fn revision(c: &mut Client) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+/// Every tool says it touches no outside world, and a writable tool always says whether it
+/// is destructive (MCP's default would be yes); a read-only tool leaves that out.
+#[test]
+fn annotations_differ_from_mcp_defaults_only_where_they_must() {
+    let project = meadowbrook_copy();
+    let mut writer = Client::launch(command(project.path(), MAP, true));
+    for tool in writer.rpc("tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+    {
+        let a = &tool["annotations"];
+        assert_eq!(a["openWorldHint"], false, "{tool}");
+        if a["readOnlyHint"] == true {
+            assert!(a.get("destructiveHint").is_none(), "{tool}");
+        } else {
+            assert!(a.get("readOnlyHint").is_none(), "{tool}");
+            assert!(a["destructiveHint"].is_boolean(), "{tool}");
+        }
+    }
 }
 
 #[test]

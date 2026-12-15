@@ -76,11 +76,18 @@ impl Server {
                     let read = matches!(tool.access, Access::Read)
                         || (matches!(tool.access, Access::PreviewOrWrite)
                             && !self.session.writable());
+                    // Only what differs from MCP's defaults (readOnlyHint false, openWorldHint
+                    // true), and destructiveHint only where it applies (not read-only): the same
+                    // meaning in fewer bytes of the 32 KiB tools/list budget.
+                    let annotations = if read {
+                        json!({"readOnlyHint": true, "openWorldHint": false})
+                    } else {
+                        json!({"destructiveHint": !crate::schema::destructive_commands(tool.name).is_empty(),
+                            "openWorldHint": false})
+                    };
                     entries.push(json!({
                         "name": tool.name, "description": tool.description, "inputSchema": tool.input,
-                        "annotations": {"readOnlyHint": read,
-                            "destructiveHint": !read && !crate::schema::destructive_commands(tool.name).is_empty(),
-                            "openWorldHint": false}
+                        "annotations": annotations
                     }));
                 }
                 json!({"tools":entries})

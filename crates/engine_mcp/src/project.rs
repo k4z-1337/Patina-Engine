@@ -333,7 +333,13 @@ fn upgrade_workspace_call(name: &str, args: Value) -> ToolResult {
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         let mut hits = tools
             .iter()
-            .filter(|t| t.name.contains(&query) || t.description.to_lowercase().contains(&query))
+            .filter(|t| {
+                t.name.contains(&query)
+                    || t.description.to_lowercase().contains(&query)
+                    || crate::schema::named_values(&t.input)
+                        .iter()
+                        .any(|v| v.to_lowercase().contains(&query))
+            })
             .map(|t| json!({"tool":t.name,"description":t.description}))
             .collect::<Vec<_>>();
         hits.extend(crate::schema::tier_docs(&query, &names));

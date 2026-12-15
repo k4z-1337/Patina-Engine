@@ -291,7 +291,9 @@ fn net_preset_read_only_hint(c: &mut Client) -> Value {
         .iter()
         .find(|t| t["name"] == "net_preset")
         .expect("net_preset listed in every session")["annotations"]["readOnlyHint"]
-        .clone()
+        .as_bool()
+        // Left out when false, MCP's default.
+        .map_or(json!(false), |b| json!(b))
 }
 
 #[test]

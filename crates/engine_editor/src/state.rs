@@ -2776,16 +2776,16 @@ impl StudioState {
         self.guard_not_playing("Set tileset")?;
         let name = self.active_layer.clone();
         self.guard_layer_writable(&name)?;
+        // What a person types is tidied first; the spelling itself is the shared check MCP's
+        // `layer.tileset.set` makes too.
         let path = path.trim().replace('\\', "/");
         if !path.is_empty()
-            && (!path.to_ascii_lowercase().ends_with(".png")
-                || path.starts_with('/')
-                || path.contains(':'))
+            && let Err(reason) = engine_scene::check_tileset_path(&path)
         {
             return Err(SceneSdkError::ValidationFailed {
                 component: name,
                 field: "tileset_rel_path".into(),
-                reason: "use a PNG path relative to the scene".into(),
+                reason,
             });
         }
         // Relative to the scene's folder; it may climb to the project folder, not past it.
@@ -2815,11 +2815,13 @@ impl StudioState {
         {
             return Ok(());
         }
-        self.undo.execute(
+        // The serializable edit MCP's `transaction_apply` runs as `layer.tileset.set`.
+        SceneEdit::SetTileset { layer: name, path }.execute(
+            &mut self.undo,
             &mut self.doc,
             &self.registry,
             &self.prefabs,
-            engine_scene::SetTilesetCommand::new(name, path),
+            None,
         )?;
         self.last_error_banner = None;
         self.refresh_validation();

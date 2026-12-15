@@ -51,6 +51,26 @@ pub trait EditorCommand<D = SceneDocument>: Send + Sync {
     }
 }
 
+/// Whether `path` is written as a layer's tileset must be: a `.png`, `/`-separated and relative
+/// (no leading `/`, no `\\` or `:`), as Studio and MCP both write it. Whether it stays inside
+/// the project is the host's check (`project_path::resolve_rel`), which knows the scene's folder.
+///
+/// # Errors
+/// What is wrong with `path`, in words for the person or agent who wrote it.
+pub fn check_tileset_path(path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || !path.to_ascii_lowercase().ends_with(".png")
+        || path.starts_with('/')
+        || path.contains(['\\', ':'])
+        || path.trim() != path
+    {
+        return Err(format!(
+            "`{path}`: use a PNG path relative to the scene, `/`-separated (null clears the tileset)"
+        ));
+    }
+    Ok(())
+}
+
 /// Change the PNG reference of a visual layer as a single reusable undo operation.
 pub struct SetTilesetCommand {
     layer: String,
@@ -90,12 +110,21 @@ impl EditorCommand for SetTilesetCommand {
             "tileset",
         ])]
     }
+    /// Checks the new path's spelling ([`check_tileset_path`]) first. Undo puts back whatever
+    /// the layer held, unchecked, so an older spelling a map already had is restored as it was.
     fn apply(
         &mut self,
         doc: &mut SceneDocument,
         _: &ComponentRegistry,
         _: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
+        if let Some(path) = &self.path {
+            check_tileset_path(path).map_err(|reason| SceneSdkError::ValidationFailed {
+                component: self.layer.clone(),
+                field: "tileset_rel_path".into(),
+                reason,
+            })?;
+        }
         self.swap(doc)
     }
     fn undo(
@@ -1109,6 +1138,53 @@ mod tests {
                 vec![crate::history_path::component(id, "engine.name")],
                 vec![crate::history_path::field(id, "engine.name", "value")]
             ]
+        );
+    }
+
+    /// A new tileset path is checked; undo puts back an older spelling a map already held.
+    #[test]
+    fn set_tileset_checks_the_new_path_and_undo_restores_the_old_one() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Tilesets", 32);
+        doc.tile_layers[0].tileset_rel_path = Some("tiles\\old.png".into());
+        let mut history = UndoStack::new();
+        for bad in [
+            "tiles\\new.png",
+            "/tiles/new.png",
+            "new.jpg",
+            "",
+            " new.png",
+        ] {
+            assert!(
+                history
+                    .execute(
+                        &mut doc,
+                        &registry,
+                        &prefabs,
+                        SetTilesetCommand::new("Ground", Some(bad.into()))
+                    )
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        history
+            .execute(
+                &mut doc,
+                &registry,
+                &prefabs,
+                SetTilesetCommand::new("Ground", Some("../tiles/new.png".into())),
+            )
+            .unwrap();
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(
+            doc.tile_layers[0].tileset_rel_path.as_deref(),
+            Some("tiles\\old.png")
+        );
+        history.redo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(
+            doc.tile_layers[0].tileset_rel_path.as_deref(),
+            Some("../tiles/new.png")
         );
     }
 

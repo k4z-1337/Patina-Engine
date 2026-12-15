@@ -43,6 +43,15 @@ pub enum SceneEdit {
         cell: [i32; 2],
         terrain: u16,
     },
+    /// Binds a visual tile layer to a PNG tileset, written `/`-separated and relative to the
+    /// scene's folder, or clears the binding (`null`).
+    #[serde(rename = "layer.tileset.set")]
+    SetTileset {
+        layer: String,
+        /// Required, even when `null`: a missing key is refused, never read as a clear.
+        #[serde(deserialize_with = "present_or_null")]
+        path: Option<String>,
+    },
     #[serde(rename = "tile.paint")]
     Paint {
         layer: String,
@@ -95,6 +104,12 @@ impl SceneEdit {
             _ => crate::tier::Tier::Write,
         }
     }
+}
+
+/// A field that must be present but may be `null`. (A plain `Option` field would read a missing
+/// key as `None`.)
+fn present_or_null<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(de)
 }
 
 pub(crate) mod entity_string {
@@ -248,6 +263,9 @@ impl SceneEdit {
                 }
             }
             Self::DeleteEntity { entity } => Box::new(DeleteEntityCommand::new(*entity)),
+            Self::SetTileset { layer, path } => {
+                Box::new(crate::SetTilesetCommand::new(layer.clone(), path.clone()))
+            }
             Self::RemoveComponent { entity, component } => {
                 Box::new(RemoveComponentCommand::new(*entity, component))
             }
@@ -288,6 +306,7 @@ impl SceneEdit {
                 doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
             }
             Self::SpawnEntity { .. } => None,
+            Self::SetTileset { layer, .. } => doc.layer(layer).map(|l| json!(l.tileset_rel_path)),
             Self::DeleteEntity { entity } => doc.entity(*entity).map(|e| json!(e)),
             Self::RemoveComponent { entity, component } => doc
                 .entity(*entity)
@@ -439,9 +458,15 @@ impl SceneTransaction<'_> {
         let mut changes = Vec::with_capacity(self.edits.len());
         for (index, edit) in self.edits.iter().enumerate() {
             let before = edit.before(&staged, registry, prefabs);
-            if let SceneEdit::Paint { tile, .. } = edit
-                && before.as_ref().and_then(Value::as_i64) == Some(i64::from(*tile))
-            {
+            // An edit that would leave its target as it is records nothing.
+            let unchanged = match edit {
+                SceneEdit::Paint { tile, .. } => {
+                    before.as_ref().and_then(Value::as_i64) == Some(i64::from(*tile))
+                }
+                SceneEdit::SetTileset { path, .. } => before == Some(json!(path)),
+                _ => false,
+            };
+            if unchanged {
                 continue;
             }
             let mut cmd = edit.command(None);

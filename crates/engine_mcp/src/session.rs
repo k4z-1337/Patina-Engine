@@ -34,6 +34,12 @@ pub(crate) fn take_writer_lock(root: &Path) -> Result<File, String> {
 thread_local! {
     pub(crate) static LOCKS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+/// Whether `layer` is an IntGrid layer of `doc`, which takes no tileset.
+fn doc_layer_is_intgrid(doc: &SceneDocument, layer: &str) -> bool {
+    doc.layer(layer)
+        .is_some_and(|l| l.kind == engine_scene::SceneLayerKind::IntGrid)
+}
+
 /// The most history entries `history_list` lists, newest kept, and the most touched paths it
 /// lists for one entry; it says how many more there are.
 const ENTRY_LIMIT: usize = AUDIT_LIMIT;
@@ -406,6 +412,13 @@ impl Session {
         archive: Option<crate::progress::ArchiveSession>,
     ) {
         self.archive = archive;
+    }
+    /// The open map's folder, project-relative and `/`-separated (`""` for the project folder).
+    fn scene_folder(&self) -> String {
+        self.relative
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default()
     }
     fn require_writer(&self) -> Result<(), Value> {
         if self.writable() {
@@ -825,10 +838,15 @@ impl Session {
                 if self.archive.is_some() {
                     tools.extend(crate::progress::tools());
                 }
+                // The operations and options a tool's input schema names (its `const` and `enum`
+                // values) are searched too, so `layer.tileset.set` finds `transaction_apply`.
                 for tool in &tools {
                     if [tool.name, tool.description]
                         .iter()
                         .any(|v| v.to_lowercase().contains(&needle))
+                        || schema::named_values(&tool.input)
+                            .iter()
+                            .any(|v| v.to_lowercase().contains(&needle))
                     {
                         hits.push(json!({"tool":tool.name,"description":tool.description}));
                     }
@@ -1025,15 +1043,33 @@ impl Session {
                     engine_sprite::project::place_tilemap(&self.root, *position, tilemap.clone())
                         .map(|_| ())
                 }
+                // Relative to the scene's folder, it may climb to the project folder, not past
+                // it: the check Studio's Set tileset makes.
+                SceneEdit::SetTileset {
+                    path: Some(path), ..
+                } => {
+                    engine_scene::project_path::resolve_rel(&self.scene_folder(), path).map(|_| ())
+                }
                 _ => Ok(()),
             };
             valid.map_err(|e| {
-                failure(
-                    "invalid_edit",
-                    e,
-                    &format!("edits[{i}]"),
-                    "Check the saved source, sheet, clip or tilemap frame.",
-                )
+                if let SceneEdit::SetTileset { path, .. } = edit {
+                    let mut error = failure(
+                        "invalid_edit",
+                        e,
+                        &format!("edits[{i}].path"),
+                        "Give the PNG's path relative to the scene's folder, inside the project.",
+                    );
+                    error["got"] = json!(path);
+                    error
+                } else {
+                    failure(
+                        "invalid_edit",
+                        e,
+                        &format!("edits[{i}]"),
+                        "Check the saved source, sheet, clip or tilemap frame.",
+                    )
+                }
             })?;
         }
         let transaction = SceneTransaction {
@@ -1055,7 +1091,18 @@ impl Session {
                 let mut error = failure("invalid_edit", &source, &format!("edits[{index}]"),
                     "Inspect the layer, entity and its reflected field schema, then preview again.");
                 error["index"] = json!(index);
-                if let SceneSdkError::ValidationFailed {component, field, ..} = source {
+                let i = usize::try_from(index).expect("bounded batch");
+                if let Some(SceneEdit::SetTileset {layer, path}) = a.edits.get(i)
+                    && matches!(source, SceneSdkError::ValidationFailed {..} | SceneSdkError::UnknownLayer(_))
+                {
+                    // Pointed at the field the agent sent: the layer when there is none by that
+                    // name or it takes no tileset, otherwise the path.
+                    let on_layer = matches!(source, SceneSdkError::UnknownLayer(_)) || doc_layer_is_intgrid(&self.doc, layer);
+                    error["path"] = json!(format!("edits[{i}].{}", if on_layer {"layer"} else {"path"}));
+                    error["got"] = if on_layer { json!(layer) } else { json!(path) };
+                    error["expected"] = json!(if on_layer {"the name of a visual tile layer of the map"} else {"a .png path, /-separated and relative to the scene's folder, or null to clear"});
+                    error["hint"] = json!("Read the map's layers with scene_summary, then preview again.");
+                } else if let SceneSdkError::ValidationFailed {component, field, ..} = source {
                     error["path"] = json!(format!("edits[{index}].{component}.{field}"));
                     if let Some(spec) = self.registry.get(&component).and_then(|c| c.field(&field)).or_else(|| (component=="scene.properties").then(||engine_scene::metadata::FIELDS.iter().find(|f|f.name==field)).flatten()) {
                         error["expected"] = schema::field(spec.kind);
