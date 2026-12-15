@@ -566,3 +566,148 @@ fn undo_trash_restores_the_unsaved_prefab_and_its_own_history() {
     action(&mut c, "undo", false, true);
     assert_eq!(read(&mut c, CRATE)["saved"], true);
 }
+
+/// The file an agent's session resolves `prop.crate` to, among `files` that all define it:
+/// it opens that one and refuses each other, naming it (`prefab_id_duplicate`, `expected`).
+fn session_source(c: &mut Client, files: &[&str]) -> String {
+    let mut opened = Vec::new();
+    let mut named = Vec::new();
+    for path in files {
+        let r = c.rpc(
+            "tools/call",
+            json!({"name": "prefab_read", "arguments": {"path": path}}),
+        );
+        let data = &r["result"]["structuredContent"];
+        if r["result"]["isError"] == json!(true) {
+            assert_eq!(data["code"], "prefab_id_duplicate", "{r}");
+            assert_eq!(data["actual"], json!(path), "{r}");
+            named.push(data["expected"].as_str().unwrap().to_owned());
+        } else {
+            opened.push((*path).to_owned());
+        }
+    }
+    // A session that has not listed the winning file yet still names it.
+    assert!(opened.len() <= 1, "{opened:?} opened");
+    let source = opened.pop().unwrap_or_else(|| named[0].clone());
+    assert!(named.iter().all(|n| *n == source), "{named:?} vs {source}");
+    source
+}
+
+/// Of the project files sharing a prefab ID, the last in path order supplies the map's
+/// defaults: in a fresh registry (what export and a new session build), in Studio and in an
+/// agent's session, whatever each loaded before (Peter, hub #3097). An earlier copy is shadowed
+/// and refused when opened, in both hosts in the same words, and nothing is written. A later
+/// copy takes over at each host's next scan (a file action rescans), and a rename that
+/// changes the order moves the defaults with it, in Studio and over MCP.
+#[test]
+fn duplicate_prefab_ids_resolve_to_the_last_file_in_path_order_on_every_host() {
+    use engine_scene::file_ops::ProjectFileHost;
+    const EARLY: &str = "prefabs/a_copy.prefab.json";
+    const LATE: &str = "prefabs/zz_copy.prefab.json";
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let first = write_crate(root);
+    let copy = |name: &str| {
+        let mut v = first.clone();
+        v["display_name"] = json!(name);
+        serde_json::to_vec_pretty(&v).unwrap()
+    };
+    let fresh = || {
+        let mut registry = engine_scene::PrefabRegistry::new();
+        let warnings = registry.load_project_prefabs(root);
+        let name = registry.get("prop.crate").unwrap().display_name.clone();
+        (name, warnings)
+    };
+    let studio_name = |s: &StudioState| s.prefabs.get("prop.crate").unwrap().display_name.clone();
+
+    // A copy that sorts earlier is shadowed everywhere.
+    std::fs::write(root.join(EARLY), copy("Early crate")).unwrap();
+    let mut s = studio(root);
+    let mut c = open(root, true);
+    let bytes = || [CRATE, EARLY].map(|p| std::fs::read(root.join(p)).unwrap());
+    let before = bytes();
+    let (name, warnings) = fresh();
+    assert_eq!(name, "Crate");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    for part in ["prop.crate", CRATE, EARLY] {
+        assert!(warnings[0].contains(part), "{warnings:?}");
+    }
+    assert_eq!(studio_name(&s), "Crate");
+    assert_eq!(session_source(&mut c, &[CRATE, EARLY]), CRATE);
+    let refused = c.call("prefab_read", json!({"path": EARLY}), false);
+    assert_eq!(refused["code"], "prefab_id_duplicate");
+    assert_eq!(refused["expected"], CRATE);
+    assert_eq!(refused["message"], json!(warnings[0]));
+    s.open_project_file(EARLY);
+    assert!(!s.prefab_drafts.contains(EARLY));
+    let banner = s
+        .last_error_banner
+        .clone()
+        .expect("Studio refuses the shadowed file");
+    assert!(banner.contains(&warnings[0]), "{banner}");
+    assert_eq!(bytes(), before, "a refusal writes nothing");
+
+    // The mirror: a copy that sorts later takes over at the next scan, for the hosts that
+    // loaded the crate first and for new ones.
+    std::fs::write(root.join(LATE), copy("Late crate")).unwrap();
+    let (name, warnings) = fresh();
+    assert_eq!(name, "Late crate");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for (warning, shadowed) in warnings.iter().zip([EARLY, CRATE]) {
+        assert!(
+            warning.contains(LATE) && warning.contains(shadowed),
+            "{warning}"
+        );
+    }
+    s.reload_prefabs();
+    assert_eq!(studio_name(&s), "Late crate");
+    // The crate tab Studio still holds saves its own file, not the map's defaults.
+    s.prefabs
+        .register_project_draft(CRATE, serde_json::from_value(first.clone()).unwrap());
+    assert_eq!(studio_name(&s), "Late crate");
+    assert_eq!(
+        session_source(&mut open(root, false), &[EARLY, CRATE, LATE]),
+        LATE
+    );
+    let rename = |c: &mut Client, path: &str, name: &str| {
+        let revision = c.call("session_info", json!({}), true)["revision"].clone();
+        c.call(
+            "project_file_edit",
+            json!({"op": "rename", "path": path, "new_name": name,
+                "expected_revision": revision, "dry_run": false}),
+            true,
+        );
+    };
+    // The long-running session's own file action rescans it. (The crate draft it already
+    // holds stays open, as a Studio tab does; saving it cannot change the defaults.)
+    rename(&mut c, EARLY, "b_copy");
+    let b = "prefabs/b_copy.prefab.json";
+    assert_eq!(session_source(&mut c, &[b]), LATE);
+
+    // Renaming the late copy so it sorts first hands the defaults back to the crate. One
+    // session at a time holds the project for writing.
+    drop(c);
+    let mut other = open(root, true);
+    rename(&mut other, LATE, "0_copy");
+    let front = "prefabs/0_copy.prefab.json";
+    assert_eq!(session_source(&mut other, &[front, b, CRATE]), CRATE);
+    assert_eq!(fresh().0, "Crate");
+    rename(&mut other, b, "c_copy");
+    drop(other);
+    let c_copy = "prefabs/c_copy.prefab.json";
+    assert_eq!(
+        session_source(&mut open(root, false), &[c_copy, CRATE]),
+        CRATE
+    );
+    s.reload_prefabs();
+    assert_eq!(studio_name(&s), "Crate");
+    // Studio's own rename rescans too: the crate moves to the front, and the last copy wins.
+    s.rename_project_file(CRATE, "00_crate").unwrap();
+    assert_eq!(studio_name(&s), "Early crate");
+    assert_eq!(fresh().0, "Early crate");
+    let renamed = "prefabs/00_crate.prefab.json";
+    assert_eq!(
+        session_source(&mut open(root, false), &[renamed, front, c_copy]),
+        c_copy
+    );
+}

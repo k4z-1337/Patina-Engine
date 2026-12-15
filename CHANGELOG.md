@@ -10,6 +10,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Editor and MCP
 
+- When several project files share a prefab ID, every host uses the last file in path order, as before, and now says so: discovery reports each shadowed file naming the one used, and Studio and MCP refuse to open a shadowed file (`prefab_id_duplicate`, both paths). Rescans after file actions keep long-running hosts in step with new ones.
+
 - Undo File Action now restores a trashed prefab's unsaved edits and draft history in Studio and MCP. Hosts with prefab drafts expose them through `ProjectFileHost::prefab_drafts`. Rust matches on `FileUndoRecord::Trashed` can use `..` to ignore its new `prefab` field.
 
 - Prefab saves now detect formatting-only changes on disk. Use **Reload** or MCP `prefab_edit` with `op: "reload"` to adopt the file. Undo restores earlier edits. Native Rust hosts holding a parsed prefab with `hold(..., true)` need to call `reload` or use `open` to establish a byte baseline before overwriting a file.

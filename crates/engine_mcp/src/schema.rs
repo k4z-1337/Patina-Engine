@@ -194,7 +194,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "prefab_read",
-        "Opens a prefab project_files lists (kind prefab) as Studio's prefab tab does, and returns the draft the session holds: revision (decimal), saved, new_file (made from a built-in prefab, no file yet), undo and redo (step counts), definition (prefab_id, display_name, category, thumbnail, components, and any keys this Patina does not know, kept) and recovered (unsaved edits came back from the prefab's crash-recovery copy, as an undoable edit). Disk is untouched. While Studio hosts the map, these are Studio's own prefab drafts. Refusals: not_a_prefab, path_outside_project, prefab_unreadable, prefab_not_found.",
+        "Opens a prefab project_files lists (kind prefab) as Studio's prefab tab does, and returns the draft the session holds: revision (decimal), saved, new_file (made from a built-in prefab, no file yet), undo and redo (step counts), definition (prefab_id, display_name, category, thumbnail, components, and any keys this Patina does not know, kept) and recovered (unsaved edits came back from the prefab's crash-recovery copy, as an undoable edit). Disk is untouched. While Studio hosts the map, these are Studio's own prefab drafts. Refusals: not_a_prefab, path_outside_project, prefab_unreadable, prefab_not_found. On prefab_id_duplicate the error names both paths. Of files sharing a prefab_id, the last in path order supplies the map's defaults; give the other a unique prefab_id and reopen it.",
     ),
     (
         "prefab_edit",

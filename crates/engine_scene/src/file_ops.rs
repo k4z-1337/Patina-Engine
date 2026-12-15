@@ -372,7 +372,17 @@ pub fn rename_or_move<H: ProjectFileHost + ?Sized>(
             recovery: found.recovery,
             moved_disk,
         });
+    rescan_prefabs(host, old_entry.kind);
     Ok(new_norm)
+}
+
+/// After a file action that moved, removed or restored prefab files, the host's prefab
+/// defaults are rediscovered from disk, so a long-running host resolves a duplicate prefab ID
+/// to the same file as a host started now (`PrefabRegistry::load_project_prefabs`).
+fn rescan_prefabs<H: ProjectFileHost + ?Sized>(host: &mut H, kind: ProjectItemKind) {
+    if matches!(kind, ProjectItemKind::Prefab | ProjectItemKind::Folder) {
+        host.reload_prefabs();
+    }
 }
 
 /// Every file renaming script `from` to `to` rewrites on disk, read and checked before any is
@@ -1412,6 +1422,7 @@ pub fn trash<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
     if files.selected_row_key.as_deref() == Some(&format!("file:{norm}")) && !kept_as_missing {
         files.selected_row_key = files.entries.keys().next().map(|k| format!("file:{k}"));
     }
+    let kind = entry.kind;
     files.file_undo_stack.push(FileUndoRecord::Trashed {
         entry,
         script_source,
@@ -1419,6 +1430,7 @@ pub fn trash<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
         trashed,
         kept_as_missing,
     });
+    rescan_prefabs(host, kind);
     Ok(())
 }
 
@@ -1438,6 +1450,23 @@ pub fn describe_undo(files: &ProjectExplorerState) -> Option<String> {
 /// Undo the most recent file operation. A refused undo keeps its record, so it can be tried
 /// again once the conflict is resolved. Returns a summary, or `None` with nothing to undo.
 pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>, SceneSdkError> {
+    let kind = match host.files().file_undo_stack.last() {
+        Some(FileUndoRecord::Trashed { entry, .. }) => entry.kind,
+        Some(FileUndoRecord::RenamedOrMoved { new_rel, .. }) => host
+            .files()
+            .entries
+            .get(new_rel)
+            .map_or(ProjectItemKind::Folder, |e| e.kind),
+        _ => ProjectItemKind::Script,
+    };
+    let undone = undo_record(host);
+    if matches!(undone, Ok(Some(_))) {
+        rescan_prefabs(host, kind);
+    }
+    undone
+}
+
+fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>, SceneSdkError> {
     let Some(record) = host.files_mut().file_undo_stack.pop() else {
         return Ok(None);
     };

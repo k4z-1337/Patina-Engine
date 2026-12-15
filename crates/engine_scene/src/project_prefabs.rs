@@ -1,15 +1,54 @@
 //! Prefab discovery shared by native scene authoring clients.
 use crate::{PrefabDocument, PrefabRegistry};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
 };
 
+/// The report for `other`, a project file that `owner` shadows: both define `id`, and `owner`
+/// comes later in path order, so the map uses its defaults.
+pub(crate) fn duplicate(id: &str, owner: &str, other: &str) -> String {
+    format!(
+        "Prefab `{other}` uses prefab_id `{id}`, which `{owner}` also defines. The map uses `{owner}`, the last in path order. Give `{other}` a unique prefab_id and reopen it."
+    )
+}
+
 impl PrefabRegistry {
+    /// Update the defaults from a successfully opened or saved project draft, under the
+    /// rule discovery uses: of the project files defining one prefab ID, the last in path
+    /// order supplies its defaults. A draft of a file another, later file shadows writes its
+    /// own file but leaves the map's defaults alone, so a fresh host and this one agree.
+    pub fn register_project_draft(&mut self, path: &str, doc: PrefabDocument) {
+        if let Some(source) = self.project_sources.get(&doc.prefab_id)
+            && Path::new(source) > Path::new(path)
+        {
+            return;
+        }
+        self.project_sources
+            .insert(doc.prefab_id.clone(), path.to_owned());
+        self.register(doc);
+    }
+
+    /// The project file whose definition of `prefab_id` the map uses, if a project file
+    /// defines it.
+    pub fn project_source(&self, prefab_id: &str) -> Option<&str> {
+        self.project_sources.get(prefab_id).map(String::as_str)
+    }
+
+    /// Keep the registered source attached to a renamed file, including undo.
+    pub fn relocate_project_prefab(&mut self, old: &str, new: &str) {
+        for path in self.project_sources.values_mut().filter(|p| *p == old) {
+            new.clone_into(path);
+        }
+    }
+
     /// Load regular *.prefab.json files beneath the project's Prefabs directories.
-    /// Nested paths are sorted so conflicting IDs resolve identically on every host.
-    /// A broken asset is reported independently and the remaining files are still usable.
+    /// Nested paths are sorted, and when several files define one prefab ID the last of them
+    /// supplies its defaults, on every scan and every host, whatever was loaded before. Each
+    /// shadowed file is reported, naming the file that wins. A broken asset is reported
+    /// independently and the remaining files are still usable.
     pub fn load_project_prefabs(&mut self, root: &Path) -> Vec<String> {
         #[cfg(feature = "material-authoring")]
         {
@@ -41,12 +80,32 @@ impl PrefabRegistry {
             }
         }
         files.sort();
+        self.project_sources.clear();
+        // Every file defining each ID, in path order: the last one wins.
+        let mut defined: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in files {
             match read_prefab(&path) {
                 Ok(asset) => {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    defined
+                        .entry(asset.prefab_id.clone())
+                        .or_default()
+                        .push(rel.clone());
+                    self.project_sources.insert(asset.prefab_id.clone(), rel);
                     self.register(asset);
                 }
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        for (id, paths) in &defined {
+            if let Some((winner, shadowed)) = paths.split_last() {
+                for path in shadowed {
+                    errors.push(duplicate(id, winner, path));
+                }
             }
         }
         errors

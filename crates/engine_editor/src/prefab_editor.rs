@@ -64,7 +64,8 @@ impl StudioState {
             if let Some(draft) = self.prefab_drafts.get(path)
                 && draft.existed_on_disk()
             {
-                self.prefabs.register(draft.saved().clone());
+                self.prefabs
+                    .register_project_draft(path, draft.saved().clone());
             }
             if opened.recovered {
                 // Edits that were unsaved when Studio stopped come back unsaved.
@@ -131,7 +132,8 @@ impl StudioState {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn after_prefab_saved(&mut self, path: &str) {
         if let Some(draft) = self.prefab_drafts.get(path) {
-            self.prefabs.register(draft.saved().clone());
+            self.prefabs
+                .register_project_draft(path, draft.saved().clone());
         }
         self.refresh_validation();
     }
