@@ -394,6 +394,15 @@ fn write_line(mut stream: impl Write, value: &impl Serialize) -> io::Result<()> 
     stream.flush()
 }
 
+/// What [`Endpoint::accept`] returns once the endpoint is closed.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+fn closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "the session endpoint is closed",
+    )
+}
+
 #[cfg(unix)]
 mod transport {
     use super::*;
@@ -516,6 +525,7 @@ mod transport {
         token: String,
         socket: PathBuf,
         record: PathBuf,
+        closed: std::sync::atomic::AtomicBool,
     }
 
     impl Endpoint {
@@ -582,6 +592,7 @@ mod transport {
                 token: new_token()?,
                 socket,
                 record,
+                closed: std::sync::atomic::AtomicBool::new(false),
             };
             fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o600))
                 .and_then(|()| endpoint.publish(canonical_root))
@@ -628,13 +639,35 @@ mod transport {
         /// Waits for the next client.
         ///
         /// # Errors
-        /// Accepting failed.
+        /// Accepting failed, or the endpoint is closed ([`Self::close`]).
         pub fn accept(&self) -> io::Result<Incoming> {
+            if self.is_closed() {
+                return Err(closed());
+            }
             let (stream, _) = self.listener.accept()?;
+            // The connection that woke a closed endpoint, or a client that came as it closed.
+            if self.is_closed() {
+                return Err(closed());
+            }
             Ok(Incoming {
                 stream,
                 token: self.token.clone(),
             })
+        }
+
+        /// Stops serving: [`Self::accept`], waiting now or called later, returns an error, and
+        /// the record and endpoint are withdrawn. A host that stays running after its session
+        /// ends (Studio) closes the endpoint so its accepting thread ends too.
+        pub fn close(&self) {
+            if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // Wakes an accept waiting now; it sees the endpoint is closed.
+                let _ = UnixStream::connect(&self.socket);
+            }
+            self.withdraw();
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -783,6 +816,9 @@ mod transport {
             match self.0 {}
         }
         pub fn withdraw(&self) {
+            match self.0 {}
+        }
+        pub fn close(&self) {
             match self.0 {}
         }
         pub fn accept(&self) -> io::Result<Incoming> {
@@ -1193,6 +1229,46 @@ mod tests {
         assert!(err.message.contains("version 1"), "{err}");
     }
 
+    /// Closing the endpoint ends an accept that is waiting, refuses later ones, and withdraws
+    /// the record, so a host that keeps running (Studio) can stop its accepting thread.
+    #[test]
+    fn closing_the_endpoint_ends_a_waiting_accept() {
+        with_dir(|sessions| {
+            let root = "/projects/meadow";
+            let host = std::sync::Arc::new(Endpoint::bind_in(sessions, Path::new(root)).unwrap());
+            let record = sessions.join(format!("{}.json", key(Path::new(root))));
+            assert!(record.exists());
+            let (done, ended) = std::sync::mpsc::channel();
+            let accepting = {
+                let host = std::sync::Arc::clone(&host);
+                thread::spawn(move || {
+                    let r = host.accept().map(|_| ());
+                    let _ = done.send(());
+                    r
+                })
+            };
+            thread::sleep(std::time::Duration::from_millis(50));
+            host.close();
+            ended
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the waiting accept ends");
+            let err = accepting.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert_eq!(
+                host.accept().map(|_| ()).unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted,
+                "and every later one"
+            );
+            assert!(!record.exists(), "the record is withdrawn");
+            assert!(
+                attach_in(sessions, Path::new(root), &Request::default())
+                    .unwrap()
+                    .is_none(),
+                "no client finds it"
+            );
+        });
+    }
+
     #[test]
     fn keys_are_fixed_width_digests_of_the_root() {
         let k = key(Path::new("/projects/meadow"));
@@ -1259,6 +1335,46 @@ mod windows_tests {
                 attach_in(sessions, root, &Request::default())
                     .unwrap()
                     .is_none()
+            );
+        });
+    }
+
+    /// Closing the endpoint ends an accept that is waiting, refuses later ones, and withdraws
+    /// the record, so a host that keeps running (Studio) can stop its accepting thread.
+    #[test]
+    fn closing_the_endpoint_ends_a_waiting_accept() {
+        with_dir(|sessions| {
+            let root = r"C:\projects\meadow";
+            let host = std::sync::Arc::new(Endpoint::bind_in(sessions, Path::new(root)).unwrap());
+            let record = sessions.join(format!("{}.json", key(Path::new(root))));
+            assert!(record.exists());
+            let (done, ended) = std::sync::mpsc::channel();
+            let accepting = {
+                let host = std::sync::Arc::clone(&host);
+                thread::spawn(move || {
+                    let r = host.accept().map(|_| ());
+                    let _ = done.send(());
+                    r
+                })
+            };
+            thread::sleep(std::time::Duration::from_millis(50));
+            host.close();
+            ended
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the waiting accept ends");
+            let err = accepting.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert_eq!(
+                host.accept().map(|_| ()).unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted,
+                "and every later one"
+            );
+            assert!(!record.exists(), "the record is withdrawn");
+            assert!(
+                attach_in(sessions, Path::new(root), &Request::default())
+                    .unwrap()
+                    .is_none(),
+                "no client finds it"
             );
         });
     }

@@ -22,7 +22,7 @@ Phase 2 rulings by Peter (hub #3015, 2026-12-15), on the plan in hub #3014: Stud
 - **Parity.** A CLI flag, a `CommandAction` and `session_info` are enough. An agent cannot stop a human's host: that is a security boundary, documented as one.
 - **SDK.** The hand-rolled synchronous JSON-RPC adapter stays, recorded as an ADR-0012 amendment. No new dependency.
 
-Progress is in HANDOFF items 190–215.
+Progress is in HANDOFF items 190–216.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 

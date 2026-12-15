@@ -8937,6 +8937,18 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Gates: `engine_editor` and `engine_mcp` suites, 591 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features) and wasm32; fmt.
     - README verified unaffected.
 
+216. **Goal 1, ADR-0014 Phase 2, slice S5: the shared session's hub, its wake, and `Endpoint::close`.**
+    - **`Endpoint::close()`** (engine_session, Unix and Windows): sets a closed flag and wakes a waiting `accept` (a self-connect on Unix, a pipe client on Windows); that accept and every later one return `ConnectionAborted`. The record is withdrawn. Before, `withdraw` only unlinked while `accept` stayed blocked, which is fine for a `--host` process that exits but not for Studio, which keeps running after it stops sharing.
+    - **`Hub`** (engine_mcp shared.rs) takes the host loop out of `host_session`: `start(endpoint, admission, wake)`, `recv`, `try_recv`, `handle(event, host)`, `stopper` and `close`. `patina-mcp --host` runs on it unchanged.
+      - The wake is coalesced: connection threads call it only when the owner has not been woken since it last found the queue empty (`try_recv` re-arms it). This is the hook for Studio's winit wake.
+      - `close` closes the endpoint, joins the accepting thread, and ends every welcomed connection, including ones whose opening the owner has not yet handled (a `Connections` registry with a closed flag, so a connection welcomed while the hub closes is ended at once). Each client's bridge then answers what is still waiting with `session_host_gone`. Dropping a hub without `close` ends them too.
+    - **Tests**, each failing without its fix:
+      - `closing_the_endpoint_ends_a_waiting_accept`: Unix here; a Windows twin runs on CI only.
+      - `a_burst_of_frames_wakes_the_owner_once_and_keeps_its_order`: 20 frames make one wake, in order, and the next frame wakes again.
+      - `closing_the_hub_answers_a_waiting_request_with_host_gone`: it caught the first draft leaving open the clients the owner had not yet handled.
+    - Gates: `engine_session` and `engine_mcp` suites, 387 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features), wasm32 and `x86_64-pc-windows-msvc` (engine_mcp, engine_session); fmt. Windows behaviour remains unverified until CI's Windows job runs it.
+    - README verified unaffected: `--host` behaves as before.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

@@ -322,6 +322,7 @@ pub struct Endpoint {
     name: PathBuf,
     token: String,
     record: PathBuf,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl Endpoint {
@@ -382,6 +383,7 @@ impl Endpoint {
             name,
             token,
             record,
+            closed: std::sync::atomic::AtomicBool::new(false),
         };
         endpoint
             .publish(canonical_root)
@@ -427,6 +429,9 @@ impl Endpoint {
         let handle = runtime()?;
         let mut listening = lock(&self.listening);
         loop {
+            if self.is_closed() {
+                return Err(closed());
+            }
             let (at, connected) = {
                 // Each connect lives until one finishes: a dropped one takes its waker with it,
                 // and a client arriving later would wake nothing.
@@ -441,6 +446,10 @@ impl Endpoint {
                     Poll::Pending
                 }))
             };
+            if self.is_closed() {
+                // The client that woke a closed endpoint, or one that came as it closed.
+                return Err(closed());
+            }
             let spent = std::mem::replace(&mut listening[at], server(&self.name, false)?);
             match connected {
                 Ok(()) => {
@@ -453,6 +462,21 @@ impl Endpoint {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Stops serving: [`Self::accept`], waiting now or called later, returns an error, and the
+    /// record is withdrawn. A host that stays running after its session ends (Studio) closes
+    /// the endpoint so its accepting thread ends too.
+    pub fn close(&self) {
+        if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // Wakes an accept waiting now; it sees the endpoint is closed.
+            let _ = open(&self.name);
+        }
+        self.withdraw();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Removes the record (only while it is still this host's), so no new client finds this

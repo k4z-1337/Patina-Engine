@@ -8,7 +8,8 @@
 //! clients.
 //!
 //! The host answers one request at a time, in arrival order, on the thread that owns the
-//! session. Each connection's frames are read on a thread of its own and handed over.
+//! session. Each connection's frames are read on a thread of its own and handed over through
+//! the [`Hub`], which wakes the owner when work arrives.
 use crate::{
     Permissions,
     project::Host,
@@ -25,7 +26,11 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
     path::Path,
-    sync::{Arc, Mutex, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -36,7 +41,7 @@ const EVENT_QUEUE: usize = 1024;
 /// many is disconnected, so it cannot stall the session for everyone else.
 const ANSWER_QUEUE: usize = 64;
 
-enum Event {
+pub(crate) enum Event {
     Open {
         id: u64,
         /// Writes this client's answers, on a thread of its own.
@@ -54,9 +59,9 @@ enum Event {
 }
 
 /// What every connection is checked against before it is welcomed.
-struct Admission {
-    scene: String,
-    grant: Permissions,
+pub(crate) struct Admission {
+    pub(crate) scene: String,
+    pub(crate) grant: Permissions,
 }
 
 impl Admission {
@@ -134,40 +139,178 @@ pub fn host_session(
         )
         .into());
     };
-    let endpoint = Arc::new(Endpoint::bind(&root)?);
+    let endpoint = Endpoint::bind(&root)?;
     eprintln!(
         "patina-mcp: hosting {scene} in {} at {}",
         root.display(),
         endpoint.path().display()
     );
-    let admission = Arc::new(Admission {
-        scene,
-        grant: permissions,
-    });
-    let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
+    let hub = Hub::start(
+        endpoint,
+        Admission {
+            scene,
+            grant: permissions,
+        },
+        Arc::new(|| {}),
+    );
     {
-        let tx = tx.clone();
+        let stop_host = hub.stopper();
         thread::spawn(move || {
             let mut stop = stop;
             let mut sink = [0u8; 256];
             while matches!(stop.read(&mut sink), Ok(n) if n > 0) {}
-            let _ = tx.send(Event::Stop);
+            stop_host.stop();
         });
     }
-    {
-        let endpoint = Arc::clone(&endpoint);
-        thread::spawn(move || {
-            let mut next = 0u64;
-            while let Ok(incoming) = endpoint.accept() {
-                // Connection IDs only name connections inside this process.
-                next = next.wrapping_add(1);
-                let (id, tx, admission) = (next, tx.clone(), Arc::clone(&admission));
-                thread::spawn(move || connection(incoming, id, &tx, &admission));
-            }
-        });
+    let mut hub = hub;
+    while let Some(event) = hub.recv() {
+        if !hub.handle(event, &mut host) {
+            break;
+        }
     }
-    let mut clients: BTreeMap<u64, Client> = BTreeMap::new();
-    for event in rx {
+    hub.close();
+    Ok(())
+}
+
+/// Wakes the thread that owns the session when work arrives for it. Called from connection
+/// threads, at most once until the owner next finds the queue empty.
+pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// The shared session's connections, as the thread that owns the session sees them: it takes
+/// their events in arrival order ([`Self::recv`], [`Self::try_recv`]) and answers each
+/// ([`Self::handle`]) against the session it owns, then [`Self::close`]s.
+pub(crate) struct Hub {
+    endpoint: Arc<Endpoint>,
+    events: mpsc::Receiver<Event>,
+    to_host: ToHost,
+    clients: BTreeMap<u64, Client>,
+    accepting: Option<thread::JoinHandle<()>>,
+    connections: Arc<Mutex<Connections>>,
+}
+
+/// Every welcomed connection still open, by ID, so closing the hub ends them all, including
+/// any whose opening the owner has not handled yet.
+#[derive(Default)]
+struct Connections {
+    closed: bool,
+    live: BTreeMap<u64, Stream>,
+}
+
+impl Connections {
+    /// Keeps `control` to end connection `id` when the hub closes. `false`: it has closed
+    /// already, and the connection is ended now.
+    fn register(connections: &Mutex<Self>, id: u64, control: Stream) -> bool {
+        let mut c = lock(connections);
+        if c.closed {
+            let _ = control.shutdown(Shutdown::Both);
+            return false;
+        }
+        c.live.insert(id, control);
+        true
+    }
+
+    fn close(connections: &Mutex<Self>) {
+        let mut c = lock(connections);
+        c.closed = true;
+        for control in std::mem::take(&mut c.live).into_values() {
+            let _ = control.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Hands events to the owner and wakes it, once until it next finds nothing waiting.
+#[derive(Clone)]
+struct ToHost {
+    tx: mpsc::SyncSender<Event>,
+    pending: Arc<AtomicBool>,
+    wake: Wake,
+}
+
+impl ToHost {
+    fn send(&self, event: Event) -> Result<(), ()> {
+        self.tx.send(event).map_err(drop)?;
+        if !self.pending.swap(true, Ordering::SeqCst) {
+            (self.wake)();
+        }
+        Ok(())
+    }
+}
+
+/// Stops a [`Hub`]'s owner from another thread: its next [`Hub::recv`] gets the stop.
+pub(crate) struct Stopper(ToHost);
+
+impl Stopper {
+    pub(crate) fn stop(&self) {
+        let _ = self.0.send(Event::Stop);
+    }
+}
+
+impl Hub {
+    /// Serves `endpoint`: each client is checked against `admission`, and `wake` is called
+    /// when events arrive for the owner.
+    pub(crate) fn start(endpoint: Endpoint, admission: Admission, wake: Wake) -> Self {
+        let endpoint = Arc::new(endpoint);
+        let (tx, events) = mpsc::sync_channel(EVENT_QUEUE);
+        let to_host = ToHost {
+            tx,
+            pending: Arc::new(AtomicBool::new(false)),
+            wake,
+        };
+        let admission = Arc::new(admission);
+        let connections = Arc::new(Mutex::new(Connections::default()));
+        let accepting = {
+            let (endpoint, to_host) = (Arc::clone(&endpoint), to_host.clone());
+            let connections = Arc::clone(&connections);
+            thread::spawn(move || {
+                let mut next = 0u64;
+                while let Ok(incoming) = endpoint.accept() {
+                    // Connection IDs only name connections inside this process.
+                    next = next.wrapping_add(1);
+                    let (id, to_host, admission) = (next, to_host.clone(), Arc::clone(&admission));
+                    let connections = Arc::clone(&connections);
+                    thread::spawn(move || {
+                        connection(incoming, id, &to_host, &admission, &connections);
+                    });
+                }
+            })
+        };
+        Self {
+            endpoint,
+            events,
+            to_host,
+            clients: BTreeMap::new(),
+            accepting: Some(accepting),
+            connections,
+        }
+    }
+
+    pub(crate) fn stopper(&self) -> Stopper {
+        Stopper(self.to_host.clone())
+    }
+
+    /// Waits for the next event. Never `None` while the hub runs: it holds a sender itself.
+    pub(crate) fn recv(&mut self) -> Option<Event> {
+        self.events.recv().ok()
+    }
+
+    /// The next event if one is waiting. Finding none re-arms the wake, so the next event to
+    /// arrive wakes the owner again.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Studio's pump drains with it (ADR-0014 Phase 2)")
+    )]
+    pub(crate) fn try_recv(&mut self) -> Option<Event> {
+        if let Ok(event) = self.events.try_recv() {
+            return Some(event);
+        }
+        self.to_host.pending.store(false, Ordering::SeqCst);
+        // One that arrived before the wake was re-armed woke no one.
+        self.events.try_recv().ok()
+    }
+
+    /// Answers `event` against `host`. `false`: the hub was told to stop.
+    pub(crate) fn handle(&mut self, event: Event, host: &mut Host) -> bool {
+        let clients = &mut self.clients;
         match event {
             Event::Open {
                 id,
@@ -201,26 +344,46 @@ pub fn host_session(
             }
             Event::Frame(id, frame) => {
                 let Some(client) = clients.get_mut(&id) else {
-                    continue;
+                    return true;
                 };
                 let named = client.server.client().is_some();
-                let response = protocol::respond(&mut client.server, &mut host, &frame);
+                let response = protocol::respond(&mut client.server, host, &frame);
                 if !named {
-                    unique_name(&mut clients, id);
+                    unique_name(clients, id);
                 }
                 if let Some(response) = response {
-                    answer(&mut clients, id, Some(response));
+                    answer(clients, id, Some(response));
                 }
             }
-            Event::End(id) => answer(&mut clients, id, None),
+            Event::End(id) => answer(clients, id, None),
             Event::Closed(id) => {
                 clients.remove(&id);
             }
-            Event::Stop => break,
+            Event::Stop => return false,
+        }
+        true
+    }
+
+    /// Stops serving: no new client is accepted, the accepting thread ends, and every
+    /// connected client is disconnected, so its bridge answers what is still waiting with
+    /// `session_host_gone`. The endpoint's record is withdrawn.
+    pub(crate) fn close(mut self) {
+        self.endpoint.close();
+        if let Some(accepting) = self.accepting.take() {
+            let _ = accepting.join();
+        }
+        Connections::close(&self.connections);
+        self.clients.clear();
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        if self.accepting.take().is_some() {
+            self.endpoint.close();
+            Connections::close(&self.connections);
         }
     }
-    endpoint.withdraw();
-    Ok(())
 }
 
 /// Queues `answer` for client `id` (`None`: close once the answers before it are written). A
@@ -291,8 +454,9 @@ struct Client {
 fn connection(
     mut incoming: Incoming,
     id: u64,
-    tx: &mpsc::SyncSender<Event>,
+    tx: &ToHost,
     admission: &Admission,
+    connections: &Mutex<Connections>,
 ) {
     let grant = match incoming.hello().and_then(|h| admission.admit(&h)) {
         Ok(grant) => grant,
@@ -304,9 +468,16 @@ fn connection(
     let Ok(stream) = incoming.welcome(&welcome) else {
         return;
     };
-    let (Ok(writer), Ok(control)) = (stream.try_clone(), stream.try_clone()) else {
+    let (Ok(writer), Ok(control), Ok(ending)) =
+        (stream.try_clone(), stream.try_clone(), stream.try_clone())
+    else {
         return;
     };
+    if !Connections::register(connections, id, ending) {
+        return;
+    }
+    // However the connection ends, the hub no longer needs to end it.
+    let _registered = Registered(connections, id);
     let open = Event::Open {
         id,
         writer,
@@ -330,6 +501,15 @@ fn connection(
         }
     }
     let _ = tx.send(Event::Closed(id));
+}
+
+/// Takes a connection out of [`Connections`] when its thread ends.
+struct Registered<'a>(&'a Mutex<Connections>, u64);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        lock(self.0).live.remove(&self.1);
+    }
 }
 
 fn write_line(mut out: impl Write, value: &Value) -> io::Result<()> {
@@ -503,4 +683,133 @@ fn host_gone(id: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000,
         "message": format!("session_host_gone: {message}"),
         "data": {"code": "session_host_gone", "message": message, "path": "session", "hint": hint}}})
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use engine_session::Request;
+    use std::{
+        sync::atomic::AtomicU32,
+        time::{Duration, Instant},
+    };
+
+    /// A hub on a fresh session folder for a project root, counting its wakes.
+    fn hub(sessions: &Path, root: &Path) -> (Hub, Arc<AtomicU32>) {
+        let wakes = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&wakes);
+        let hub = Hub::start(
+            Endpoint::bind_in(sessions, root).unwrap(),
+            Admission {
+                scene: "scenes/a.scene.json".into(),
+                grant: Permissions {
+                    write: true,
+                    execute: false,
+                },
+            },
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        (hub, wakes)
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A burst of frames wakes the owner once, not once a frame; they arrive in the order the
+    /// client sent them; and once the owner finds the queue empty, the next frame wakes it
+    /// again.
+    #[test]
+    fn a_burst_of_frames_wakes_the_owner_once_and_keeps_its_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let (mut hub, wakes) = hub(&sessions, &root);
+        let (mut stream, _) = engine_session::attach_in(&sessions, &root, &Request::default())
+            .unwrap()
+            .unwrap();
+        let frames: Vec<String> = (0..20).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+        stream.write_all(frames.concat().as_bytes()).unwrap();
+        until("a wake", || wakes.load(Ordering::SeqCst) > 0);
+        thread::sleep(Duration::from_millis(300));
+        let mut got = Vec::new();
+        let mut opened = false;
+        while let Some(event) = hub.try_recv() {
+            match event {
+                Event::Open { .. } => opened = true,
+                Event::Frame(_, f) => got.push(String::from_utf8(f).unwrap()),
+                _ => {}
+            }
+        }
+        assert!(opened);
+        assert_eq!(got, frames, "every frame, in order");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "one wake for the burst");
+
+        stream.write_all(b"{\"n\":20}\n").unwrap();
+        until("the next wake", || wakes.load(Ordering::SeqCst) == 2);
+        assert!(matches!(hub.try_recv(), Some(Event::Frame(..))));
+        hub.close();
+    }
+
+    /// Closing the hub while it keeps running (as Studio does when it stops sharing) ends its
+    /// accepting thread, withdraws the record, and disconnects every client: a request the
+    /// host never answered is answered `session_host_gone` by the client's bridge.
+    #[test]
+    fn closing_the_hub_answers_a_waiting_request_with_host_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let (mut hub, wakes) = hub(&sessions, &root);
+        let (stream, _) = engine_session::attach_in(&sessions, &root, &Request::default())
+            .unwrap()
+            .unwrap();
+        let (input, mut client) = std::io::pipe().unwrap();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let bridged = {
+            let output = Arc::clone(&output);
+            struct Out(Arc<Mutex<Vec<u8>>>);
+            impl Write for Out {
+                fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                    lock(&self.0).extend_from_slice(b);
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            thread::spawn(move || bridge(stream, BufReader::new(input), Out(output)).is_ok())
+        };
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n")
+            .unwrap();
+        // The host takes the request and never answers it.
+        until("the request", || wakes.load(Ordering::SeqCst) > 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match hub.try_recv() {
+                Some(Event::Frame(..)) => break,
+                Some(_) => {}
+                None => {
+                    assert!(Instant::now() < deadline, "the request never came");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        let record = sessions.join(format!("{}.json", engine_session::key(&root)));
+        assert!(record.exists());
+        hub.close();
+        assert!(!record.exists(), "the record is withdrawn");
+        until("the bridge's answer", || {
+            String::from_utf8_lossy(&lock(&output)).contains("session_host_gone")
+        });
+        let answer: Value = serde_json::from_slice(&lock(&output)).unwrap();
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["error"]["data"]["code"], "session_host_gone");
+        drop(client);
+        assert!(bridged.join().unwrap(), "the bridge ends with its input");
+    }
 }
