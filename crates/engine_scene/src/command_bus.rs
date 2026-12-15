@@ -77,6 +77,14 @@ pub enum SceneEdit {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         components: BTreeMap<String, Value>,
     },
+    /// Moves each listed entity by `delta` (world units), as Studio's drag of a multi-selection:
+    /// one edit and one undo entry however many it lists ([`crate::group::MoveEntitiesCommand`]).
+    #[serde(rename = "entities.move")]
+    MoveEntities {
+        #[serde(with = "entity_strings")]
+        entities: Vec<SceneEntityId>,
+        delta: [f32; 2],
+    },
     #[serde(rename = "entity.delete")]
     DeleteEntity {
         #[serde(with = "entity_string")]
@@ -119,6 +127,33 @@ impl SceneEdit {
 /// key as `None`.)
 fn present_or_null<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
     Option::<String>::deserialize(de)
+}
+
+pub(crate) mod entity_strings {
+    use super::SceneEntityId;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error, ser::SerializeSeq};
+    pub fn serialize<S: Serializer>(
+        ids: &[SceneEntityId],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(ids.len()))?;
+        for id in ids {
+            seq.serialize_element(&id.0.to_string())?;
+        }
+        seq.end()
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<SceneEntityId>, D::Error> {
+        Vec::<String>::deserialize(de)?
+            .into_iter()
+            .map(|text| {
+                let id: u64 = text.parse().map_err(D::Error::custom)?;
+                if id.to_string() != text {
+                    return Err(D::Error::custom("expected a canonical decimal entity ID"));
+                }
+                Ok(SceneEntityId(id))
+            })
+            .collect()
+    }
 }
 
 pub(crate) mod entity_string {
@@ -246,6 +281,9 @@ impl SceneEdit {
                 *tile,
                 gesture,
             )),
+            Self::MoveEntities { entities, delta } => Box::new(
+                crate::group::MoveEntitiesCommand::new(entities.clone(), *delta, gesture),
+            ),
             Self::Fill { layer, cell, tile } => Box::new(crate::FloodFillCommand::new(
                 layer.clone(),
                 (*cell).into(),
@@ -320,6 +358,20 @@ impl SceneEdit {
                 doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
             }
             Self::SpawnEntity { .. } => None,
+            // Each listed entity's current position, by ID.
+            Self::MoveEntities { entities, .. } => Some(Value::Object(
+                entities
+                    .iter()
+                    .filter_map(|id| {
+                        let resolved = doc
+                            .entity(*id)?
+                            .resolve_components(registry, prefabs)
+                            .ok()?;
+                        let xy = resolved.get("engine.transform").and_then(|t| t.get("xy"));
+                        Some((id.0.to_string(), xy.cloned().unwrap_or(json!([0.0, 0.0]))))
+                    })
+                    .collect(),
+            )),
             Self::SetTileset { layer, .. } => doc.layer(layer).map(|l| json!(l.tileset_rel_path)),
             Self::DeleteEntity { entity } => doc.entity(*entity).map(|e| json!(e)),
             Self::RemoveComponent { entity, component } => doc
@@ -479,6 +531,16 @@ impl SceneTransaction<'_> {
                     before.as_ref().and_then(Value::as_i64) == Some(i64::from(*tile))
                 }
                 SceneEdit::SetTileset { path, .. } => before == Some(json!(path)),
+                // A zero move changes nothing, but is still refused as any move would be.
+                SceneEdit::MoveEntities { entities, delta } if *delta == [0.0, 0.0] => {
+                    crate::group::MoveEntitiesCommand::new(entities.clone(), *delta, None)
+                        .check(&staged, registry, prefabs)
+                        .map_err(|source| TransactionError::InvalidEdit {
+                            index: u32::try_from(index).expect("batch is bounded"),
+                            source,
+                        })?;
+                    true
+                }
                 _ => false,
             };
             if unchanged {

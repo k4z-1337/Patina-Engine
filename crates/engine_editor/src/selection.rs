@@ -2,26 +2,21 @@
 use std::any::Any;
 use std::collections::BTreeSet;
 
-use crate::state::{StudioState, extract_xy};
+use crate::state::StudioState;
+use engine_scene::command_bus::SceneEdit;
 use engine_scene::{
     ComponentRegistry, EditorCommand, EntityRecord, PaintTileCommand, PrefabRegistry,
     SceneDocument, SceneEntityId, SceneLayerKind, SceneSdkError,
 };
 use glam::{IVec2, Vec2};
-use serde_json::json;
 
-struct GroupEdit {
+/// Deletes a multi-selection as one undo entry. (Its move is the shared `entities.move` edit.)
+struct GroupDelete {
     before: Vec<EntityRecord>,
-    after: Vec<EntityRecord>,
-    gesture: Option<u64>,
 }
-impl EditorCommand for GroupEdit {
+impl EditorCommand for GroupDelete {
     fn label(&self) -> &str {
-        if self.after.is_empty() {
-            "Delete selection"
-        } else {
-            "Move selection"
-        }
+        "Delete selection"
     }
     fn apply(
         &mut self,
@@ -34,14 +29,8 @@ impl EditorCommand for GroupEdit {
                 return Err(SceneSdkError::UnknownEntity(item.id.0));
             }
         }
-        if self.after.is_empty() {
-            for item in &self.before {
-                doc.entities.remove(&item.id);
-            }
-        } else {
-            for item in &self.after {
-                doc.entities.insert(item.id, item.clone());
-            }
+        for item in &self.before {
+            doc.entities.remove(&item.id);
         }
         Ok(())
     }
@@ -55,17 +44,6 @@ impl EditorCommand for GroupEdit {
             doc.entities.insert(item.id, item.clone());
         }
         Ok(())
-    }
-    fn merge_with(&mut self, next: &mut dyn Any) -> bool {
-        let Some(next) = next.downcast_mut::<Self>() else {
-            return false;
-        };
-        if self.gesture.is_some() && self.gesture == next.gesture && self.after == next.before {
-            self.after = std::mem::take(&mut next.after);
-            true
-        } else {
-            false
-        }
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
@@ -113,44 +91,36 @@ impl StudioState {
         delta: Option<Vec2>,
         gesture: Option<u64>,
     ) -> Result<(), SceneSdkError> {
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        for id in self.selected_entities() {
-            let record = self.doc.entities[&id].clone();
-            if let Some(delta) = delta {
-                let pos =
-                    extract_xy(&record.resolve_components(&self.registry, &self.prefabs)?) + delta;
-                let mut edited = record.clone();
-                let tf = edited
-                    .components
-                    .entry("engine.transform".into())
-                    .or_insert_with(|| json!({}));
-                let fields = tf
-                    .as_object_mut()
-                    .ok_or_else(|| SceneSdkError::ValidationFailed {
-                        component: "engine.transform".into(),
-                        field: "xy".into(),
-                        reason: "expected a transform object".into(),
-                    })?;
-                fields.insert("xy".into(), json!([pos.x, pos.y]));
-                self.registry
-                    .get("engine.transform")
-                    .ok_or_else(|| SceneSdkError::UnknownComponent("engine.transform".into()))?
-                    .validate_object(tf)?;
-                after.push(edited);
+        if let Some(delta) = delta {
+            // The serializable edit MCP's `transaction_apply` runs as `entities.move`.
+            if delta == Vec2::ZERO {
+                return Ok(());
             }
-            before.push(record);
+            SceneEdit::MoveEntities {
+                entities: self.selected_entities().into_iter().collect(),
+                delta: delta.into(),
+            }
+            .execute(
+                &mut self.undo,
+                &mut self.doc,
+                &self.registry,
+                &self.prefabs,
+                gesture,
+            )?;
+            self.refresh_validation();
+            return Ok(());
         }
-        if before != after {
+        let before: Vec<_> = self
+            .selected_entities()
+            .into_iter()
+            .map(|id| self.doc.entities[&id].clone())
+            .collect();
+        if !before.is_empty() {
             self.undo.execute(
                 &mut self.doc,
                 &self.registry,
                 &self.prefabs,
-                GroupEdit {
-                    before,
-                    after,
-                    gesture,
-                },
+                GroupDelete { before },
             )?;
             self.refresh_validation();
         }
@@ -236,6 +206,7 @@ impl StudioState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::extract_xy;
 
     #[test]
     fn group_movement_coalesces_and_delete_restores_exact_records_in_one_undo() {

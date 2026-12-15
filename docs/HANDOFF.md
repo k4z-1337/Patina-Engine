@@ -8649,6 +8649,23 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Ruling recorded (hub #3001):** rename, move and Undo File Action stay `write`. A silent overwrite of a changed file would be a data-loss bug, not a tier.
     - README verified unaffected.
 
+200. **Goal 1 Phase 0 and Goal 2: a group move is one serializable edit for Studio and MCP.**
+    - **Shared:** `SceneEdit::MoveEntities` (`"op":"entities.move"`, with `entities` as decimal-string IDs and `delta` as `[x, y]`) runs `engine_scene::group::MoveEntitiesCommand`.
+      - It moved out of Studio's `GroupEdit` unchanged: each entity's effective position (its own or its prefab's) plus the delta, written to the entity and checked against the transform schema.
+      - The frames of one drag gesture merge into one undo entry.
+      - The dry-run `before` is each entity's effective position, by ID. A zero delta records nothing, but is still checked (`MoveEntitiesCommand::check`), so a bad list is refused rather than accepted.
+      - Refused, with nothing changed: an empty list, an entity listed twice, an entity the map lacks, a non-finite delta, an entity whose own data the move cannot keep valid (its prefab, or a transform that is not an object or fails its schema).
+      - Touched paths are each entity's `engine.transform/xy`, or the whole transform when the move created it.
+    - **Studio:** dragging a multi-selection runs the same edit with its gesture. Studio's group delete is now its own `GroupDelete`, until the next slice gives it a shared form (named to Peter in hub #3005).
+    - **MCP:** `entities.move` is in `transaction_apply`'s schema. Refusals name `edits[i].entities[k]` (the entity at fault), `edits[i].entities` or `edits[i].delta`, with `got`, `expected` and an entity-reading hint.
+    - **Proof:** `group_move.rs` covers:
+      - discovery, the dry-run positions, 3 refusals with field and value, a zero move of an unknown entity refused, and a zero move recording nothing;
+      - apply, 3 touched paths, undo and redo;
+      - Studio's two-frame drag of the same selection is one entry with the shared edit's touched paths, and saves byte-identical map text.
+      - Unit test `a_move_names_the_entity_whose_own_data_it_cannot_keep_valid`.
+      - Studio's own `group_movement_coalesces_and_delete_restores_exact_records_in_one_undo` still passes.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8666,7 +8683,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - One actor spelling per kind of actor (item 197).
    - Set tileset is `layer.tileset.set` for both (item 198).
    - Fill is `tile.fill` for both (item 199).
-   - Phase 0 next: group move and delete, then Studio's remaining direct sites onto `SceneEdit`.
+   - Group move is `entities.move` for both (item 200).
+   - Phase 0 next: group delete (form named to Peter in hub #3005), then Studio's remaining direct sites onto `SceneEdit`.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

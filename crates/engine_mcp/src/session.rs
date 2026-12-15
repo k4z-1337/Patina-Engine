@@ -69,6 +69,57 @@ fn tile_refusal(
     }
 }
 
+/// For a refused `entities.move`: the field the agent sent that the refusal is about
+/// (`entities`, `entities[k]` or `delta`), its value, and what was expected.
+fn group_refusal(
+    edit: &SceneEdit,
+    source: &SceneSdkError,
+) -> Option<(String, Value, &'static str)> {
+    let SceneEdit::MoveEntities { entities, delta } = edit else {
+        return None;
+    };
+    let id_at = |k: usize| json!(entities.get(k).map(|id| id.0.to_string()));
+    match source {
+        SceneSdkError::UnknownEntity(id) => {
+            let k = entities.iter().position(|e| e.0 == *id)?;
+            Some((
+                format!("entities[{k}]"),
+                id_at(k),
+                "an entity of the open map",
+            ))
+        }
+        SceneSdkError::ValidationFailed {
+            component, field, ..
+        } if component == engine_scene::group::MOVE_OP => {
+            if field == "delta" {
+                return Some((field.clone(), json!(delta), "two finite numbers"));
+            }
+            if field == "entities" {
+                let listed = entities
+                    .iter()
+                    .map(|id| id.0.to_string())
+                    .collect::<Vec<_>>();
+                return Some((
+                    field.clone(),
+                    json!(listed),
+                    "one or more entities, each listed once",
+                ));
+            }
+            let k = field
+                .strip_prefix("entities[")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()?;
+            Some((
+                field.clone(),
+                id_at(k),
+                "an entity whose transform stays valid once moved by delta",
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Whether `layer` is an IntGrid layer of `doc`, which takes no tileset.
 fn doc_layer_is_intgrid(doc: &SceneDocument, layer: &str) -> bool {
     doc.layer(layer)
@@ -1132,6 +1183,11 @@ impl Session {
                     error["got"] = got;
                     error["expected"] = json!(expected);
                     error["hint"] = json!("Read the map's layers with scene_summary and its autotiles terrain sets with scene_get, then preview again.");
+                } else if let Some((field, got, expected)) = a.edits.get(i).and_then(|e| group_refusal(e, &source)) {
+                    error["path"] = json!(format!("edits[{i}].{field}"));
+                    error["got"] = got;
+                    error["expected"] = json!(expected);
+                    error["hint"] = json!("List the map's entities with scene_summary and read one with entity_get; list each entity once, then preview again.");
                 } else if let Some(SceneEdit::SetTileset {layer, path}) = a.edits.get(i)
                     && matches!(source, SceneSdkError::ValidationFailed {..} | SceneSdkError::UnknownLayer(_))
                 {
