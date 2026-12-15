@@ -214,6 +214,7 @@ mod tests {
             let scene_file = tmp_dir.join("e1_roundtrip.scene.json");
             studio.save_scene_to(&scene_file).unwrap();
             assert!(!studio.undo.is_dirty());
+            assert!(studio.e1_progress.saved_scene);
 
             let mut reopened = StudioState::new_with_sample();
             reopened.open_scene_from(&scene_file).unwrap();
@@ -246,7 +247,14 @@ mod tests {
         studio.stop_play();
         assert!(studio.pie.is_none());
         assert_eq!(studio.doc, authoring_snapshot);
+        // Step 8 saves only off wasm, so only there are all 7 E1 steps done.
+        #[cfg(not(target_family = "wasm"))]
         assert_eq!(studio.e1_progress.completed_steps(), 7);
+        #[cfg(target_family = "wasm")]
+        {
+            assert!(!studio.e1_progress.saved_scene);
+            assert_eq!(studio.e1_progress.completed_steps(), 6);
+        }
     }
 
     #[test]
