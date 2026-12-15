@@ -212,9 +212,18 @@ fn two_outages_renew_the_resume_window_and_replay_edited_avatars() {
     let mut journal = NetReplayJournal::from_json_str(&json).unwrap();
     assert_eq!(journal.format_version, 4);
     assert_eq!(journal.frames.len(), 262);
+    // Three avatars, all below the first v2 grid ID: v1 records the same journal
+    // apart from the simulation ID, so the v1 golden still holds.
+    let mut legacy = journal.clone();
+    legacy.sim_id = engine_net::LEGACY_MOVE2D_SIM_ID.into();
+    assert!(verify_and_bisect_replay(&legacy).verified);
+    assert_eq!(
+        legacy.canonical_bundle_digest(),
+        "b0e10876caf01817175ede9924b8cf56f7a59ce706821a9f89376d9f4dc7523e"
+    );
     assert_eq!(
         journal.canonical_bundle_digest(),
-        "b0e10876caf01817175ede9924b8cf56f7a59ce706821a9f89376d9f4dc7523e"
+        "40b2ff2fa3b94c1403c20bc8f26bcefe2ee47396ae487f8f6a057bc531cbf45b"
     );
     let mut joins = Vec::new();
     let mut leaves = Vec::new();

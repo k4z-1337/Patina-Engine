@@ -114,8 +114,8 @@ pub use session::{
 };
 pub use session_client::{SessionClient, SessionEvent, SessionTarget};
 pub use sim_hook::{
-    BUILTIN_MOVE2D_SIM_ID, BuiltInMoveSim, DedicatedSimHook, MAX_CHECKPOINT_BYTES,
-    MAX_SIM_ID_BYTES, SimInputOutcome, valid_sim_id,
+    BUILTIN_MOVE2D_SIM_ID, BuiltInMoveSim, DedicatedSimHook, LEGACY_MOVE2D_SIM_ID,
+    MAX_CHECKPOINT_BYTES, MAX_SIM_ID_BYTES, SimInputOutcome, valid_sim_id,
 };
 pub use sim_transport::{LinkCondition, NetProfile, SimulatedEndpoint, SimulatedLink};
 pub use traits::{

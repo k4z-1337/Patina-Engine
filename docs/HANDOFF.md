@@ -9639,6 +9639,30 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - fmt; Clippy `-D warnings` for the workspace, all targets with CI's features, on 1.98.1 and 1.100.1; CI's wasm32-unknown-unknown workspace Clippy. `engine_scene`/`engine_editor` `--lib --tests` on wasip1 and wasm32-unknown-unknown fail only in `engine_scene/tests/duplicate_prefab_ids.rs`. That file came from my earlier prefab work, not from this branch, and the follow-up commit gates it.
     - README updated: the Play x2 line is now main truth, says the windows were checked on Linux only, and keeps "authored maps still use single-player Play". `docs/networking.md` says the same about platforms.
 
+286. **Networking: reconnecting avatars stay inside snapshot bounds and leave world entities alone (built-in simulation v2), reviewed and merged** (Codex's `codex-net-avatar-churn` at `4f1119e`, branched from `aa94370`; hub #3160; review in Peter's #3162). Codex's record from the branch:
+    - On `aa94370`, `resume_churn` first failed at admission 87. The host placed the avatar at 2,064 px while the snapshot reported 2,048. A separate test showed that placing an avatar over an existing world ID replaced that entity. The built-in movement host now skips used IDs and places later avatars on a bounded grid with room to move. Both regressions pass. A single player resumes 86 times and all 695 ticks replay with the same digest on native and wasm32-wasip1. This is simulated churn, independent of any external network soak.
+    - The [built-in simulation](networking.md#repeated-admissions-in-the-built-in-simulation) now records `patina.builtin_move2d.v2`. Old recordings automatically select v1, including the unmodified join-87 fixture generated with `aa94370`. Custom hooks and the wire, checkpoint and replay formats are unchanged. The v1 golden digests remain tested alongside v2.
+    - Integration with the separate repeat-resume and shifted-edit branches requires updating their simulation-dependent golden values. Tested the combined sources without merging, on native and Wasmtime. For v2 the 262-frame digest starts `40b2ff2fa3b94c14`, the shifted-edit JSON hash starts `a7e6563cfa7ebc09` and its digest starts `4d8e6f6b171206ac`. Those tests are absent on this branch's base.
+    - My merge review on local main (PQ, items 282–285 included):
+      - Scope:
+        - Only the built-in simulation changed: `allocate_avatar` behind `admit`, a `legacy` flag chosen by `BuiltInMoveSim::for_replay_id`, and v1/v2 dispatch in `verify_and_bisect_replay`.
+        - No protocol, checkpoint layout or journal format version changed (still 4), no custom hook, no ECS listen work.
+        - `legacy` is not in the checkpoint. `restore_checkpoint` leaves it alone, so a replay keeps its recorded rules.
+        - Older journals stay readable without rewriting: v1 dispatches to the old rules, and the old fixture `builtin_move_v1_late_join.json` (recorded with `aa94370`) verifies, and diverges at tick 87 when forced to v2.
+      - Merge: README, CHANGELOG and `docs/networking.md` conflicted on adjacent lines. I kept both sides, dropped the branch label, and the replay paragraph keeps the v1 digest beside the v2 one.
+      - Both bugs reproduced by putting v1 placement back into v2:
+        - admission 87's snapshot x is 131,072 q64 (2,048 px) while the host has 132,096 (2,064 px);
+        - admission overwrites world entity 1.
+        - Removing the occupied-ID skip, or the occupied-slot check in the grid, each fail their own test.
+      - Goldens: on the merge exactly two tests went red, `resume_adverse`'s 262-frame digest and the shifted-edit JSON hash and digest, as Codex predicted. I did not paste Codex's values. In each test the journal, relabelled to v1, verifies and reproduces the original golden byte for byte (`b0e10876…`, `80688a11…`, `85f1cadc…`), so the only change is the simulation ID. The new v2 values from my own runs, `40b2ff2f…`, `a7e6563c…` and `4d8e6f6b…`, match Codex's. Both v1 and v2 checks stay in the tests, the pattern Codex used in `dedicated.rs`.
+      - Tests:
+        - `engine_net`: 168 with `quic`, 169 with `test-hooks`.
+        - wasip1 under Wasmtime: 96 passed, including `resume_churn` and its hard-coded 695-tick digest, so native and WASI agree.
+        - The play-pair digest is unchanged (its checkpoint carries no simulation ID).
+        - `cargo test --workspace` on the merged stack: 2,533 passed, 0 failed, 241 ignored.
+      - Lints: fmt; Clippy `-D warnings` for the workspace, all targets with CI's features, and `engine_net` with `quic`, on 1.98.1 and 1.100.1; CI's wasm32-unknown-unknown workspace command; `engine_net` lib and tests on wasip1.
+    - README updated: the reconnecting-avatars line is now main truth.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

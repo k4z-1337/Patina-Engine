@@ -111,6 +111,7 @@ Native adapters that grant non-uniform texture indexing and 256 bindings draw pl
   Native QUIC prefers hybrid X25519 + ML-KEM-768 key exchange and accepts X25519-only peers. Development certificates still use classical ECDSA signatures. Browsers choose their own TLS groups.
   The built-in server also keeps replay history when replacing one world entity shifts many others in the checkpoint. The two patches must fit within the existing 64 KiB tick budget.
 - Open [Play x2](docs/networking.md#two-player-movement-sandbox) in Studio to move two built-in avatars in separate windows. MCP can drive the same local simulation headlessly. Authored maps still use single-player Play, and the windows have been checked on Linux only.
+- [Reconnecting players](docs/networking.md#repeated-admissions-in-the-built-in-simulation) get avatars inside the snapshot bounds, even after many rejoins. The built-in host preserves existing world entities and can still verify older recordings.
 - Play [Beacon Pair](docs/networking.md#beacon-pair) in two browser windows against a local dedicated server. Move both robots onto their pads to light the beacon.
 - Make structures that break, crumble and settle. [Destruction](docs/destruction.md)
 - Connect an agent to the local MCP server: tools, permissions, transactions and undo. [Command interface](docs/adr/0012-local-scene-command-transport.md)

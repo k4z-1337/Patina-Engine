@@ -227,7 +227,7 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert_eq!(replay["integrity_flagged_ok"], true);
     assert_eq!(replay["integrity_refused_ok"], true);
     // The version 3 journal a dedicated host records: built-in simulation, events, checkpoints.
-    assert_eq!(replay["sim_id"], "patina.builtin_move2d.v1");
+    assert_eq!(replay["sim_id"], "patina.builtin_move2d.v2");
     assert_eq!(replay["sim_replay_verified"], true);
     assert_eq!(replay["sim_recorded_ticks"], 30);
     assert_eq!(replay["sim_tampered_first_divergent_tick"], 18);
