@@ -1423,7 +1423,7 @@ pub fn preflight_export(
     let copy_limit = usize::try_from(MAX_ASSET_FILE_BYTES)
         .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
     for source in &prepared.source_paths {
-        let len = files::measure(&root, source, copy_limit)?;
+        let len = files::measure_checked(&root, source, copy_limit).map_err(|e| e.message)?;
         bytes = bytes.checked_add(len).ok_or_else(too_big)?;
     }
     let mut assets = prepared.source_paths.len();
