@@ -8979,6 +8979,13 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - ADR-0014's "Not decided, not implemented" list no longer says a host, IPC, attach mode and cross-client undo are missing; it lists what each phase has built.
     - README verified unaffected.
 
+219. **CI: the Linux test step ran the hosted runner out of disk; CI now builds with line tables only.**
+    - Run 49497138215 (eb20dd3) was the first since item 211 not cancelled by a later push. Its test step failed after six minutes with the runner's own annotation, "No space left on device". The step had no test panic to name, because the runner could not write its log. Every earlier Linux test failure with no named test fits the same cause.
+    - The job builds the workspace's tests with full debug info, after building every binary and example with `--features debug`, which is a second set. Locally the test artifacts alone take 6.6 GB without debug info, against roughly 14 GB free on a hosted runner.
+    - `CARGO_PROFILE_DEV_DEBUG: line-tables-only` in the workflow's environment keeps file and line in backtraces and drops the rest. The test step prints the disk left before it starts, and a step that always runs prints it, and `target`'s size, afterwards.
+    - Unverified until the next CI run; if the disk still fills, freeing the runner's preinstalled toolchains is the next step.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

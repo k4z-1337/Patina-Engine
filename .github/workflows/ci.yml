@@ -13,6 +13,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: target
   RUSTFLAGS: "-D warnings"
+  # Full debug info in every test binary filled the hosted runner's disk during the test step
+  # ("No space left on device", run 49497138215). Line tables keep file and line in backtraces.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check-and-test:
@@ -79,7 +82,13 @@ jobs:
         run: cargo build --locked --workspace --bins --examples --features debug
 
       - name: Run unit & integration tests
-        run: python3 .github/scripts/report-test-failure.py cargo test --locked --workspace
+        run: |
+          df -h . | tail -1
+          python3 .github/scripts/report-test-failure.py cargo test --locked --workspace
+
+      - name: Disk left after the tests
+        if: always()
+        run: df -h . | tail -1 && du -sh target 2>/dev/null || true
 
       - name: Clippy & tests (native encrypted QUIC TLS 1.3, dedicated server, shard handoff)
         run: |
