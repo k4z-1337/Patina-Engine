@@ -362,3 +362,39 @@ fn a_newer_material_is_refused_and_an_edit_carries_no_version() {
     assert_eq!(fs::read_to_string(&path).unwrap(), newer);
     assert!(!tmp.path().join("Materials/new.material.json").exists());
 }
+
+#[test]
+fn attached_material_history_preserves_unapplied_text_in_both_directions() {
+    use super::studio_hosts::{agent, studio_sharing_meadowbrook};
+    let (_project, _sessions, root, mut studio, client) = studio_sharing_meadowbrook();
+    fs::write(root.join("water.wgsl"), SHADER).unwrap();
+    let path = "river.material.json";
+    let draft = studio.material_drafts.open(&root, path).unwrap();
+    draft.set_text(WATER.into());
+    draft.apply(false).unwrap();
+    draft.set_text(WATER.replace("2.0", "3.0"));
+    draft.apply(false).unwrap();
+    draft.history(false).unwrap();
+    let rev = draft.document().revision().to_string();
+    let before = draft.document().inspect();
+    draft.set_text("unfinished text".into());
+
+    let (client, ()) = agent(&mut studio, client, |c| {
+        for tool in ["material_undo", "material_redo"] {
+            let result = c.call(tool, json!({"path": path, "expected_revision": rev}), false);
+            assert_eq!(result["code"], "unapplied_edits", "{result}");
+            assert_eq!(result["path"], path);
+        }
+    });
+    let draft = studio.material_drafts.get_mut(&root, path).unwrap();
+    assert_eq!(draft.document().inspect(), before);
+    assert_eq!(draft.text(), "unfinished text");
+    draft.reset();
+    agent(&mut studio, client, |c| {
+        c.call(
+            "material_redo",
+            json!({"path": path, "expected_revision": rev}),
+            true,
+        );
+    });
+}

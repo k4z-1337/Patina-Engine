@@ -158,9 +158,20 @@ impl SpriteDraft {
         }
         Ok(())
     }
+    // Both reload and follow_document replace the editor's pending settings.
+    // Check before advancing history, including for preview-only hitbox edits.
+    fn move_history(&mut self, revision: u64, redo: bool) -> Result<(), String> {
+        if self.unapplied() {
+            return Err(format!(
+                "{} has unapplied changes. Choose Apply settings before Undo or Redo.",
+                self.doc.source()
+            ));
+        }
+        self.doc.undo_redo(revision, redo)
+    }
     /// Undo or redo one applied revision, then reload.
     pub fn undo_redo(&mut self, redo: bool) -> Result<(), String> {
-        self.doc.undo_redo(self.doc.revision(), redo)?;
+        self.move_history(self.doc.revision(), redo)?;
         self.reload()
     }
     /// Apply `edit` to the document at `revision` (`dry_run` plans it) and return its preview.
@@ -180,9 +191,9 @@ impl SpriteDraft {
         }
         Ok(preview)
     }
-    /// Undo or redo the document's edit at `revision`; unapplied settings are replaced.
+    /// Undo or redo at `revision` if there are no unapplied settings.
     pub fn undo_redo_at(&mut self, revision: u64, redo: bool) -> Result<(), String> {
-        self.doc.undo_redo(revision, redo)?;
+        self.move_history(revision, redo)?;
         self.follow_document();
         Ok(())
     }

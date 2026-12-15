@@ -114,8 +114,14 @@ impl MaterialDraft {
         }
         Ok(changes)
     }
-    /// Undo or redo the document's edit at `revision`.
+    /// Undo or redo at `revision` only when resetting the editor keeps all edits.
     pub fn history_at(&mut self, revision: u64, redo: bool) -> Result<(), String> {
+        if self.edited() {
+            return Err(format!(
+                "{} has unapplied text. Finish the definition and choose Apply before Undo or Redo.",
+                self.doc.relative()
+            ));
+        }
         self.doc.history(revision, redo)?;
         self.reset();
         Ok(())

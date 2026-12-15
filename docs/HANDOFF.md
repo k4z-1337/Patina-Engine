@@ -9825,3 +9825,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — draft history safety
+
+On `codex-draft-history-guards` from 0e40730, Studio now refuses Undo and Redo before they can replace unapplied material text, sprite import settings or pending hitboxes. Apply changes before navigating history. Hosted MCP continues to return `unapplied_edits`.
+
+Four Studio regressions reproduced the loss in both directions before the shared draft guards. Native editor, scene, sprite and MCP suites passed (837, including two new attached-agent tests, two ignored). Formatting, strict native Clippy, 64 editor and scene WASI library tests and browser-target library Clippy including sprites passed. The draft APIs are desktop only. The sprite library cannot run on WASI because its render dependency pulls in winit.
