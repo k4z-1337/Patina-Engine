@@ -147,3 +147,115 @@ fn a_delayed_resume_ticket_on_either_side_of_expiry_replays() {
         assert_eq!(replay.ticks_verified, host.tick);
     }
 }
+
+#[test]
+fn two_outages_renew_the_resume_window_and_replay_edited_avatars() {
+    const FIRST_DROP: u64 = 3_010_000;
+    const SECOND_DROP: u64 = FIRST_DROP + 30_000;
+    let mut host = DedicatedServerHost::new("repeat", Net::fps().dedicated());
+    let target = host.session_target();
+    let mut client = SessionClient::new(target, b"ticket".to_vec(), [1; 16]);
+    let mut identity = None;
+    let mut secrets = Vec::new();
+    let mut avatars = Vec::new();
+    let mut patches = Vec::new();
+    for (epoch, peer, ticket_ms, drop_ms) in [
+        (1, PeerId(1), FIRST_DROP - 15_000, Some(FIRST_DROP)),
+        (2, PeerId(2), FIRST_DROP + 15_000, Some(SECOND_DROP)),
+        // The first window is closed. The second ticket reaches the host
+        // 1 ms before the renewed deadline, with Welcome arriving later.
+        (3, PeerId(4), SECOND_DROP + 119_999, None),
+    ] {
+        let mut link = handshake(&mut host, &mut client, peer, ticket_ms);
+        assert!(client.is_active());
+        assert_eq!(host.peer_ids(), [peer]);
+        let session = client.session();
+        let ids = (session.player_id.unwrap(), session.session_id.unwrap());
+        assert_eq!(*identity.get_or_insert(ids), ids);
+        assert_eq!(session.replication_epoch, epoch);
+        let secret = session.resume_secret.unwrap();
+        assert!(!secrets.contains(&secret));
+        secrets.push(secret);
+        let entity = session.controlled_entity.unwrap();
+        assert!(!avatars.contains(&entity));
+        avatars.push(entity);
+        host.edit_sim(|sim| sim.replication_mut().entity_mut(entity).unwrap().health = 90);
+        patches.push(host.tick + 1);
+        let start_x = host.replication().entity(entity).unwrap().pos_x_q64;
+        play(&mut host, &mut client, &mut link, ticket_ms + LEG);
+        let state = host.replication().entity(entity).unwrap();
+        assert!(state.pos_x_q64 > start_x);
+        assert_eq!(state.health, 90);
+        let Some(now) = drop_ms else { break };
+        link.client.disconnect(PeerId(1), "outage");
+        link.pump(now);
+        host.step(&mut link.server, now);
+        assert_eq!(host.peer_count(), 0);
+        assert!(host.replication().entity(entity).is_none());
+        if now == SECOND_DROP {
+            // Still within the original window: rotation alone must invalidate it.
+            let mut stale = SessionClient::resuming(target, secrets[0], [3; 16]);
+            handshake(&mut host, &mut stale, PeerId(3), now + 2_000);
+            assert!(matches!(
+                stale.session().last_reject,
+                Some((RejectCode::ResumeInvalid, _))
+            ));
+            assert_eq!(host.peer_count(), 0);
+        }
+        let nonce = if now == FIRST_DROP { [2; 16] } else { [4; 16] };
+        client = SessionClient::resuming(target, secret, nonce);
+    }
+
+    assert_eq!(host.journal_error(), None);
+    assert_eq!(host.journal_restarts(), 0);
+    let json = host.journal.to_json_string().unwrap();
+    let mut journal = NetReplayJournal::from_json_str(&json).unwrap();
+    assert_eq!(journal.format_version, 4);
+    assert_eq!(journal.frames.len(), 262);
+    assert_eq!(
+        journal.canonical_bundle_digest(),
+        "b0e10876caf01817175ede9924b8cf56f7a59ce706821a9f89376d9f4dc7523e"
+    );
+    let mut joins = Vec::new();
+    let mut leaves = Vec::new();
+    let mut inputs = std::collections::BTreeSet::new();
+    let mut edits = Vec::new();
+    for frame in &journal.frames {
+        for event in &frame.events {
+            match event {
+                ReplayEvent::Join {
+                    peer,
+                    player,
+                    entity,
+                } => {
+                    assert_eq!(*player, identity.unwrap().0);
+                    joins.push((*peer, entity.unwrap()));
+                }
+                ReplayEvent::Leave { peer } => leaves.push(*peer),
+                ReplayEvent::Input { peer, .. } => {
+                    inputs.insert(*peer);
+                }
+                ReplayEvent::Patch { .. } => edits.push(frame.tick),
+                ReplayEvent::Restore { .. } => panic!("expected a sparse health patch"),
+            }
+        }
+    }
+    let peers = [PeerId(1), PeerId(2), PeerId(4)];
+    assert_eq!(joins, peers.into_iter().zip(avatars).collect::<Vec<_>>());
+    assert_eq!(leaves, peers[..2]);
+    assert_eq!(inputs, peers.into_iter().collect());
+    assert_eq!(edits, patches);
+    let result = verify_and_bisect_replay(&journal);
+    assert!(result.verified, "{result:?}");
+    assert_eq!(result.ticks_verified, host.tick);
+
+    let last = *edits.last().unwrap();
+    let frame = journal.frames.iter_mut().find(|f| f.tick == last).unwrap();
+    frame
+        .events
+        .retain(|e| !matches!(e, ReplayEvent::Patch { .. }));
+    let changed = verify_and_bisect_replay(&journal);
+    assert!(!changed.verified);
+    assert_eq!(changed.first_divergent_tick, Some(last));
+    assert_eq!(changed.ticks_verified, last - 1);
+}

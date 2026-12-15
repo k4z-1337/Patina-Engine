@@ -9602,3 +9602,7 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — repeated resume under packet loss
+
+The new seeded BadMobile test covers two disconnects, rejection of the spent secret before expiry, and arrival of the second valid resume ticket 1 ms before the renewed deadline. Three different avatars move under one player and session with epochs 1, 2 and 3. All 262 frames replay, and removing the final health edit locates the first divergent tick. Native and Wasmtime share canonical digest `b0e10876caf01817…`. Seven targeted native tests and both Wasmtime cases passed along with strict test Clippy and formatting. Only the simulated clock advances across outages in this test.
