@@ -9540,3 +9540,32 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+### Codex branch: large-world replay edits (codex-net-journal-edits)
+
+Goal 4 from c40d16e. A 68,422-byte starting world, one player and one
+position edit per tick reproduced 24 restarts in 24 ticks, with zero
+frames left. The same case now retains and verifies all 24, with no
+restarts. The 101,437-byte JSON and its canonical digest match on native
+and wasm32-wasip1. See docs/networking.md for the release measurement.
+
+A simulation journal advances from version 3 to 4 at its first Patch.
+Each patch is based on the checkpoint at that point in the event stream.
+Games need byte-stable checkpoint captures there. The decoder checks
+sizes and ordered runs, then verifies the reconstructed SHA-256 before
+restore. Full restores remain available. An edit that still exceeds the
+64 KiB frame budget can restart the journal. Both captures still cost CPU.
+
+The version 3 reference digest is unchanged. Inspection showed that it
+omits the impairment profile and frame limit. Version 4 covers them as
+well as all simulation evidence. The reader retains versions 1–3. As for
+other recordings in docs/project-upgrades.md, project upgrade steps do
+not rewrite evidence. No change to game projects or network messages.
+
+Local checks passed 152 native tests with QUIC and 79 WASI tests, plus
+workspace fmt and strict Clippy for native all targets with QUIC and the
+wasm32 library. Two native measurements (one on WASI) are normally
+ignored. The new release measurement ran separately and verified all
+544 frames. Tests cover old formats, patch corruption and oversized
+offsets, full replacements, and multiple edits after checkpoint eviction.
+No hosted CI, netem or merge. Reconcile the branch labels on integration.

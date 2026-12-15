@@ -211,21 +211,33 @@ players whose inputs the integrity hook rejects, steps, and sends snapshots. Cha
 outside of inputs, such as spawning a pickup or taking over a player from another shard, with
 `host.edit_sim(|sim| ...)`, so the journal records the state after the change.
 
-The host records a version 3 `NetReplayJournal`: the `sim_id`, a starting checkpoint, and per
-tick the joins, inputs, leaves and edits in the order the simulation received them, then the
-checksum. `verify_and_bisect_replay_with(&journal, &mut sim)` replays it with a fresh `sim` and
-returns the first tick whose checksum differs, with that tick's events.
-`verify_and_bisect_replay` replays journals of the built-in simulation and versions 1 and 2, and
-reports a game's journal as `unverifiable`. Input payloads are recorded as sent, so do not put
-anything in an input that must not appear in a replay file.
+The host starts a version 3 `NetReplayJournal` with a simulation ID and an initial checkpoint.
+Each frame holds the joins, inputs, leaves and edits in order, followed by the tick checksum.
+On the `codex-net-journal-edits` branch, recording the first `Patch` event advances the recording
+to version 4. The reader still accepts versions 1, 2 and 3. Recordings are evidence of one run
+and are never rewritten by project upgrades.
+
+For `edit_sim` the host captures the checkpoint before and after the edit. A patch stores changed
+byte ranges and can move an unchanged suffix after an insertion or deletion. If a full restore
+is as small or smaller, the host keeps it. Game hooks need to reproduce the same checkpoint bytes
+at the same point in the event stream. During replay, the verifier applies each patch to a fresh
+capture at that point and checks the resulting SHA-256 before restoring it. A malformed range
+or a mismatched result stops verification. Capturing and comparing large checkpoints still takes
+time even for a one-byte edit.
+
+Use `verify_and_bisect_replay_with(&journal, &mut sim)` with a fresh simulation to locate the
+first tick whose checksum differs. `verify_and_bisect_replay` supports the built-in simulation
+and legacy formats 1 and 2. It reports a custom game's journal as `unverifiable` without that
+game's simulation. Never put private data in inputs or checkpoints.
 
 The journal keeps the newest `max_frames` ticks (2,048 by default) and at most 16 MiB of
 recorded events, whichever is less. It takes a checkpoint every `max_frames / 32` ticks (1 to
-64) and drops old ticks up to one. A tick that records more than 64 KiB, such as a large world
-edit, starts the journal again from the state after it (`journal_restarts()`). If the simulation
-cannot give a checkpoint, recording stops and `journal_error()` says why; play goes on. Loading
-refuses bundles over 32 MiB, mixed version 2 and 3 data, an invalid `sim_id`, and inputs,
-checkpoints or ticks over their caps.
+64) and drops old ticks up to one. A tick that records more than 64 KiB, such as an edit that
+replaces most of a large world, starts the journal again from the state after it
+(`journal_restarts()`). If the simulation cannot give a checkpoint after an edit, recording
+stops and `journal_error()` says why. Play continues. Loading refuses bundles over 32 MiB,
+legacy rosters mixed with simulation events, patches before version 4, an invalid `sim_id`,
+and inputs, checkpoints or ticks over their caps.
 
 ### Falling back when UDP is blocked
 
@@ -360,11 +372,20 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     verified, tampered tick-18 bisected cleanly to `first_divergent_tick = Some(18)`, and optional
     game-owned `IntegrityHook` seam verified (`NoOpIntegrityHook` default +
     `ReplayReviewIntegrityHook` flagging/refusal + 4 KiB payload cap).
-  - The version 3 journal a dedicated host records, for a 30-tick match of the built-in
+  - The version 3 reference journal, for a 30-tick match of the built-in
     simulation with two joins, a world edit and a leave: `11,048 B` JSON, digest
     **`b427a5805858d687…`** on native and `wasm32-wasip1` (`sim_*` fields of the report), clean
     replay 30/30, tampered tick 18 bisected to `Some(18)`. Studio shows it as a second line under
     **Replay Evidence**.
+  - Version 4 branch check on Homebase (AMD Ryzen 7 9700X, release). One position edit
+    per tick on 1,800 entities cost **220/384/394 µs p50/p95/p99** in `edit_sim` across
+    512 samples after 32 warm-up ticks. The edit cost 164 bytes against the event budget.
+    All 544 frames replayed. This measures recording the edit, excluding the server step
+    and network I/O. Reproduce with `cargo test --release -p engine_net --lib large_world_edit_cost -- --ignored --nocapture`.
+  - In the 24-tick regression with a player sending input, version 3 restarted every tick
+    on a 68,422-byte starting checkpoint. The patched journal kept all 24 frames with
+    zero restarts. Native and wasm32-wasip1 produced identical 101,437-byte JSON and
+    canonical digest `76f533cc2ca6ebad…`.
   - Recording cost (Homebase, Ryzen 7 9700X, release, `v3_journal_cost`): with 64 players each
     sending an input every tick and 1,024 entities, a host step takes about 2.0 ms at p50 with
     recording on or off, before and after the 2,048-frame cap; the difference is within
@@ -465,8 +486,8 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
-- The version 2 journal's canonical digest leaves out the starting roster and entities. Version 3, which the host now writes, covers every field.
-- A world edit through `edit_sim` records the whole state. On a world over about 48,000 bytes of checkpoint (about 1,200 built-in entities), every edit restarts the journal, so a host that edits a large world every tick keeps no replay history. The built-in simulation's checkpoint holds at most about 6,800 entities; past that, recording stops.
+- Version 2's canonical digest omits the starting roster and entities. Version 3 covers the simulation checkpoint and events but omits the impairment profile and frame retention limit. Version 4 includes those header fields too. Older digests stay unchanged.
+- A tick over the 64 KiB event limit still restarts recording. Checkpoints over 256 KiB stop recording (about 6,800 built-in entities).
 - `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
 - The browser players in `browser_session.mjs` are the `net_probe` test client, not a game example.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.

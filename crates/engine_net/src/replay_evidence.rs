@@ -10,6 +10,7 @@
 //!   defaulting to `NoOpIntegrityHook` (never bundles, downloads, or silently enables kernel software).
 #![forbid(unsafe_code)]
 
+mod patch;
 use crate::modes::state_checksum;
 use crate::replication::{
     AnomalyEvent, InterestScope, MoveInput2d, ReplicatedId, ReplicatedState2d, ReplicationServer,
@@ -26,18 +27,22 @@ use std::collections::VecDeque;
 
 /// Newest format version for serialized [`NetReplayJournal`] evidence bundles.
 ///
+/// - Version 4 adds sparse checkpoint patches. A journal starts in version 3
+///   and upgrades in memory when a frame first uses a patch.
 /// - Version 3 records any [`DedicatedSimHook`]: a starting checkpoint, then each frame's
-///   ordered joins, opaque inputs, leaves and restores. `DedicatedServerHost` writes it.
+///   ordered joins, opaque inputs, leaves and restores.
 /// - Version 2, which [`NetReplayJournal::new`] still writes, records the built-in 2D movement
 ///   as structured inputs, with per-frame joins and leaves and per-peer input counters.
 /// - Version 1 bundles, which have no joins or leaves, still load.
-pub const REPLAY_JOURNAL_FORMAT_VERSION: u16 = 3;
+pub const REPLAY_JOURNAL_FORMAT_VERSION: u16 = 4;
+const SIM_FORMAT: u16 = 3;
+const PATCH_FORMAT: u16 = 4;
 /// The version [`NetReplayJournal::new`] writes.
 pub const MOVE2D_REPLAY_FORMAT_VERSION: u16 = 2;
 const OLDEST_READABLE_REPLAY_FORMAT: u16 = 1;
 /// Largest replay bundle JSON that is loaded or exported.
 pub const MAX_REPLAY_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
-/// Recorded event bytes a version 3 journal keeps across its frames. Past this, as past
+/// Recorded event bytes a simulation journal keeps across its frames. Past this, as past
 /// `max_frames`, the oldest frames are dropped up to a checkpoint.
 pub const MAX_REPLAY_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// Largest recorded event bytes one frame may hold. A tick that records more restarts the
@@ -82,13 +87,13 @@ pub struct NetReplayFrame {
     /// Peers removed during this tick (disconnected or refused), applied after `inputs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leaves: Vec<ReplayLeave>,
-    /// Version 3: what the simulation was given this tick, in the order it was given, before
+    /// Versions 3 and 4: what the simulation was given this tick, in the order it was given, before
     /// its `step_tick`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<ReplayEvent>,
 }
 
-/// One thing a [`DedicatedSimHook`] was given during a tick, in a version 3 journal.
+/// One thing a [`DedicatedSimHook`] was given during a tick, in a simulation journal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReplayEvent {
@@ -109,15 +114,28 @@ pub enum ReplayEvent {
     Leave { peer: PeerId },
     /// The world was changed outside of inputs; `checkpoint` (base64) is the whole state after.
     Restore { checkpoint: String },
+    /// Version 4. Base64 changes to the simulation checkpoint just before this edit.
+    Patch { delta: String },
 }
 
 impl ReplayEvent {
+    pub(crate) fn world_edit(before: Option<&[u8]>, after: &[u8]) -> Result<Self, NetError> {
+        check_checkpoint_len(after.len())?;
+        if let Some(delta) = before.and_then(|old| patch::encode(old, after)) {
+            return Ok(Self::Patch { delta });
+        }
+        Ok(Self::Restore {
+            checkpoint: encode_b64(after),
+        })
+    }
+
     /// Bytes this event is charged against a frame's budget.
     #[must_use]
     pub fn cost(&self) -> usize {
         let body = match self {
             Self::Input { payload, .. } => payload.len(),
             Self::Restore { checkpoint } => checkpoint.len(),
+            Self::Patch { delta } => delta.len(),
             Self::Join { .. } | Self::Leave { .. } => 0,
         };
         body.saturating_add(REPLAY_EVENT_OVERHEAD_BYTES)
@@ -193,10 +211,10 @@ pub struct NetReplayJournal {
     pub seed: u64,
     pub impairment_profile: NetProfile,
     pub max_frames: u32,
-    /// Version 3: the [`DedicatedSimHook::sim_id`] that recorded the journal.
+    /// Versions 3 and 4: the [`DedicatedSimHook::sim_id`] that recorded the journal.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sim_id: String,
-    /// Version 3: base64 checkpoint of the simulation before `frames[0]`.
+    /// Versions 3 and 4: base64 checkpoint of the simulation before `frames[0]`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub initial_checkpoint: String,
     /// Versions 1 and 2: the starting roster.
@@ -210,7 +228,7 @@ pub struct NetReplayJournal {
     recorder: Recorder,
 }
 
-/// Bookkeeping for recording a version 3 journal. It is not evidence, so it is never serialized
+/// Bookkeeping for recording a simulation journal. It is not evidence, so it is never serialized
 /// and two journals with the same evidence are equal whatever it holds.
 #[derive(Clone, Debug, Default)]
 struct Recorder {
@@ -282,7 +300,7 @@ impl NetReplayJournal {
         }
         check_checkpoint_len(checkpoint.len())?;
         let mut journal = Self::new(header, Vec::new(), Vec::new());
-        journal.format_version = REPLAY_JOURNAL_FORMAT_VERSION;
+        journal.format_version = SIM_FORMAT;
         sim_id.clone_into(&mut journal.sim_id);
         journal.initial_checkpoint = encode_b64(checkpoint);
         Ok(journal)
@@ -294,7 +312,7 @@ impl NetReplayJournal {
             .clamp(1, MAX_REPLAY_TICKS)
     }
 
-    /// Ticks between the checkpoints a version 3 journal keeps for eviction.
+    /// Ticks between the checkpoints a simulation journal keeps for eviction.
     #[must_use]
     pub fn checkpoint_stride(&self) -> u64 {
         (u64::from(self.max_frames) / 32).clamp(1, 64)
@@ -323,12 +341,20 @@ impl NetReplayJournal {
         self.is_full() && !self.recorder.checkpoints.iter().any(|(t, _)| *t >= front)
     }
 
-    /// Appends a version 3 frame, with the simulation's checkpoint after it if
+    /// Appends a simulation frame, with the simulation's checkpoint after it if
     /// [`Self::wants_checkpoint`] asked for one. Past `max_frames` frames or
     /// [`MAX_REPLAY_EVENT_BYTES`] of events, the oldest frames up to a checkpoint are dropped and
     /// that checkpoint becomes the starting state. The caller restarts the journal instead of
     /// recording a frame over [`MAX_REPLAY_FRAME_EVENT_BYTES`]; see [`Self::restart_from`].
     pub fn record_sim_frame(&mut self, frame: NetReplayFrame, checkpoint: Option<Vec<u8>>) {
+        if self.format_version == SIM_FORMAT
+            && frame
+                .events
+                .iter()
+                .any(|e| matches!(e, ReplayEvent::Patch { .. }))
+        {
+            self.format_version = PATCH_FORMAT;
+        }
         let tick = frame.tick;
         let cap = self.frame_cap();
         let rec = &mut self.recorder;
@@ -481,7 +507,7 @@ impl NetReplayJournal {
         sha256_hex(&raw)
     }
 
-    /// Version 3 digest: every field and event, each variable-length field prefixed with its
+    /// Simulation digest. Version 4 also covers the profile and retention limit. Each variable-length field uses its
     /// `u32` length, all fixed-width little-endian.
     fn sim_bundle_digest(&self) -> String {
         fn bytes(raw: &mut Vec<u8>, data: &[u8]) {
@@ -494,6 +520,19 @@ impl NetReplayJournal {
         raw.extend_from_slice(&self.schema_hash.to_le_bytes());
         raw.extend_from_slice(&self.content_hash.to_le_bytes());
         raw.extend_from_slice(&self.seed.to_le_bytes());
+        // Preserve the original version 3 golden, including its two header omissions.
+        if self.format_version >= PATCH_FORMAT {
+            raw.extend_from_slice(&self.max_frames.to_le_bytes());
+            raw.push(match self.impairment_profile {
+                NetProfile::InProcess => 0,
+                NetProfile::Lan => 1,
+                NetProfile::GoodBroadband => 2,
+                NetProfile::WifiJitter => 3,
+                NetProfile::BadMobile => 4,
+                NetProfile::Satellite => 5,
+                NetProfile::DegradedWebSocket => 6,
+            });
+        }
         bytes(&mut raw, self.sim_id.as_bytes());
         bytes(&mut raw, self.initial_checkpoint.as_bytes());
         let frame_count = u64::try_from(self.frames.len()).unwrap_or(u64::MAX);
@@ -545,6 +584,10 @@ impl NetReplayJournal {
                     ReplayEvent::Restore { checkpoint } => {
                         raw.push(4);
                         bytes(&mut raw, checkpoint.as_bytes());
+                    }
+                    ReplayEvent::Patch { delta } => {
+                        raw.push(5);
+                        bytes(&mut raw, delta.as_bytes());
                     }
                 }
             }
@@ -607,7 +650,7 @@ impl NetReplayJournal {
         Ok(journal)
     }
 
-    /// A version 3 bundle has only version 3 content and the reverse, within every cap.
+    /// Legacy and simulation data never mix. Patches require version 4.
     fn validate_layout(&self) -> Result<(), NetError> {
         let bad = |reason: String| NetError::Malformed { reason };
         let legacy = !self.peers.is_empty()
@@ -619,7 +662,7 @@ impl NetReplayJournal {
         let v3 = !self.sim_id.is_empty()
             || !self.initial_checkpoint.is_empty()
             || self.frames.iter().any(|f| !f.events.is_empty());
-        if self.format_version < REPLAY_JOURNAL_FORMAT_VERSION {
+        if self.format_version < SIM_FORMAT {
             return if v3 {
                 Err(bad(format!(
                     "a version {} bundle holds version 3 simulation data",
@@ -631,7 +674,7 @@ impl NetReplayJournal {
         }
         if legacy {
             return Err(bad(
-                "a version 3 bundle holds version 2 rosters, entities or inputs".into(),
+                "a simulation journal holds version 2 rosters, entities or inputs".into(),
             ));
         }
         if !valid_sim_id(&self.sim_id) {
@@ -640,39 +683,52 @@ impl NetReplayJournal {
                 self.sim_id
             )));
         }
-        check_checkpoint_len(decode_b64(&self.initial_checkpoint)?.len())?;
+        check_encoded(&self.initial_checkpoint, MAX_CHECKPOINT_BYTES)?;
+        let mut remaining = MAX_REPLAY_EVENT_BYTES;
         for f in &self.frames {
-            let mut cost = 0usize;
+            let cost = frame_event_cost(f);
+            remaining = remaining
+                .checked_sub(cost)
+                .ok_or_else(|| bad("replay exceeds the total event budget".into()))?;
+            if cost > MAX_REPLAY_FRAME_EVENT_BYTES {
+                return Err(bad(format!(
+                    "tick {} exceeds the frame event budget",
+                    f.tick
+                )));
+            }
             for event in &f.events {
-                cost = cost.saturating_add(event.cost());
                 match event {
                     ReplayEvent::Input { payload, .. } => {
-                        let len = decode_b64(payload)?.len();
-                        if len > MAX_REPLAY_INPUT_BYTES {
-                            return Err(bad(format!(
-                                "tick {} records a {len}-byte input, over {MAX_REPLAY_INPUT_BYTES}",
-                                f.tick
-                            )));
-                        }
+                        check_encoded(payload, MAX_REPLAY_INPUT_BYTES)?;
                     }
                     ReplayEvent::Restore { checkpoint } => {
-                        check_checkpoint_len(decode_b64(checkpoint)?.len())?;
+                        check_encoded(checkpoint, MAX_CHECKPOINT_BYTES)?;
+                    }
+                    ReplayEvent::Patch { delta } => {
+                        if self.format_version < PATCH_FORMAT {
+                            return Err(bad("a checkpoint patch needs journal version 4".into()));
+                        }
+                        patch::decode(delta, None)?;
                     }
                     ReplayEvent::Join { .. } | ReplayEvent::Leave { .. } => {}
                 }
-            }
-            if cost > MAX_REPLAY_FRAME_EVENT_BYTES {
-                return Err(bad(format!(
-                    "tick {} records {cost} event bytes, over {MAX_REPLAY_FRAME_EVENT_BYTES}",
-                    f.tick
-                )));
             }
         }
         Ok(())
     }
 }
 
-fn check_checkpoint_len(len: usize) -> Result<(), NetError> {
+// Both limits are small named constants. Reject oversized texts before decoding.
+fn check_encoded(text: &str, limit: usize) -> Result<(), NetError> {
+    if text.len() > limit.div_ceil(3).saturating_mul(4) || decode_b64(text)?.len() > limit {
+        return Err(NetError::Malformed {
+            reason: format!("replay payload exceeds {limit} bytes"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_checkpoint_len(len: usize) -> Result<(), NetError> {
     if len > MAX_CHECKPOINT_BYTES {
         return Err(NetError::Rejected {
             code: "invalid_checkpoint",
@@ -693,7 +749,7 @@ pub struct ReplayBisectResult {
     pub culprit_inputs: Vec<(u64, u32, i8, i8, u8)>,
     pub telemetry_at_divergence: Option<TickNetTelemetry>,
     pub total_anomalies_recorded: u64,
-    /// Version 3: the events of the first divergent tick.
+    /// Versions 3 and 4: the events of the first divergent tick.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub culprit_events: Vec<ReplayEvent>,
     /// Why the journal could not be replayed at all, if it could not.
@@ -713,12 +769,12 @@ impl ReplayBisectResult {
 /// Deterministically re-simulates `journal` and returns either full verification or the exact
 /// `first_divergent_tick` with forensic context.
 ///
-/// Versions 1 and 2, and version 3 journals of the built-in simulation, replay here. A version 3
+/// Versions 1 and 2, and versions 3 and 4 of the built-in simulation, replay here. A
 /// journal of a game's own simulation needs that simulation: use
 /// [`verify_and_bisect_replay_with`]; here it is reported in `unverifiable`.
 #[must_use]
 pub fn verify_and_bisect_replay(journal: &NetReplayJournal) -> ReplayBisectResult {
-    if journal.format_version >= REPLAY_JOURNAL_FORMAT_VERSION {
+    if journal.format_version >= SIM_FORMAT {
         if journal.sim_id != BUILTIN_MOVE2D_SIM_ID {
             return ReplayBisectResult::unverifiable(format!(
                 "simulation `{}` replays only with the game's DedicatedSimHook; call \
@@ -773,7 +829,7 @@ pub fn verify_and_bisect_replay(journal: &NetReplayJournal) -> ReplayBisectResul
     }
 }
 
-/// Replays a version 3 journal through `sim`, a fresh instance of the simulation that recorded
+/// Replays a version 3 or 4 journal through `sim`, a fresh instance of the simulation that recorded
 /// it: restores the starting checkpoint, gives it each frame's events and `step_tick`, and
 /// compares each checksum. A join that places a player differently counts as a divergence.
 ///
@@ -784,7 +840,7 @@ pub fn verify_and_bisect_replay_with<S: DedicatedSimHook + ?Sized>(
     journal: &NetReplayJournal,
     sim: &mut S,
 ) -> Result<ReplayBisectResult, NetError> {
-    if journal.format_version < REPLAY_JOURNAL_FORMAT_VERSION {
+    if journal.format_version < SIM_FORMAT {
         return Err(NetError::Rejected {
             code: "not_a_sim_journal",
             detail: format!(
@@ -832,6 +888,18 @@ pub fn verify_and_bisect_replay_with<S: DedicatedSimHook + ?Sized>(
                 ReplayEvent::Leave { peer } => sim.remove(*peer, frame.tick),
                 ReplayEvent::Restore { checkpoint } => {
                     sim.restore_checkpoint(&decode_b64(checkpoint)?)?;
+                }
+                ReplayEvent::Patch { delta } => {
+                    if journal.format_version != PATCH_FORMAT {
+                        return Err(NetError::Malformed {
+                            reason: "a checkpoint patch needs journal version 4".into(),
+                        });
+                    }
+                    let result = patch::decode(delta, Some(sim.capture_checkpoint()?))?
+                        .ok_or_else(|| NetError::Malformed {
+                            reason: "missing patch base".into(),
+                        })?;
+                    sim.restore_checkpoint(&result)?;
                 }
             }
         }
@@ -1017,7 +1085,7 @@ pub struct ReplayEvidenceReport {
 /// Ticks of the version 3 match [`run_replay_evidence_check`] records.
 const SIM_MATCH_TICKS: u64 = 30;
 
-/// Records a version 3 match of the built-in simulation as [`crate::DedicatedServerHost`] does:
+/// Records the version 3 reference match with a full restore for compatibility testing:
 /// two players join at tick 1, a world entity is added outside of inputs at tick 12, and player
 /// 2 leaves at tick 25.
 fn record_builtin_sim_match() -> Result<NetReplayJournal, NetError> {
@@ -1145,7 +1213,7 @@ fn check_builtin_sim_match() -> Result<SimMatchCheck, NetError> {
 /// Records a deterministic 30-tick 2-player match into a [`NetReplayJournal`], verifies clean
 /// replay + JSON roundtrip, proves tampered tick-18 bisection pinpoints `Some(18)`, and checks
 /// the optional game-owned [`IntegrityHook`] seam. Does this for a version 2 journal and for the
-/// version 3 journal a [`crate::DedicatedServerHost`] records.
+/// version 3 reference recording of the built-in simulation.
 #[must_use]
 pub fn run_replay_evidence_check() -> ReplayEvidenceReport {
     let peers = vec![
@@ -1373,7 +1441,7 @@ mod tests {
         let journal = NetReplayJournal::from_json_str(&json).unwrap();
         assert_eq!(journal.format_version, 1);
         assert!(journal.frames[0].joins.is_empty() && journal.frames[0].leaves.is_empty());
-        let newer = json.replacen("\"format_version\":1", "\"format_version\":4", 1);
+        let newer = json.replacen("\"format_version\":1", "\"format_version\":5", 1);
         assert!(NetReplayJournal::from_json_str(&newer).is_err());
     }
 
@@ -1424,7 +1492,7 @@ mod tests {
     #[test]
     fn the_version_three_match_records_what_the_simulation_was_given() {
         let journal = record_builtin_sim_match().unwrap();
-        assert_eq!(journal.format_version, REPLAY_JOURNAL_FORMAT_VERSION);
+        assert_eq!(journal.format_version, SIM_FORMAT);
         assert_eq!(journal.sim_id, BUILTIN_MOVE2D_SIM_ID);
         assert_eq!(journal.frames.len(), 30);
         let kinds = |tick: u64| -> Vec<&'static str> {
@@ -1436,6 +1504,7 @@ mod tests {
                     ReplayEvent::Input { .. } => "input",
                     ReplayEvent::Leave { .. } => "leave",
                     ReplayEvent::Restore { .. } => "restore",
+                    ReplayEvent::Patch { .. } => "patch",
                 })
                 .collect()
         };
