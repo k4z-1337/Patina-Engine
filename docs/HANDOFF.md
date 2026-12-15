@@ -9298,3 +9298,8 @@ format are unchanged.
   `engine_net` passed with `quic` on native and as a library on
   `wasm32-wasip1` under Wasmtime 51.0.1. Formatting and all-target,
   all-feature Clippy with warnings denied passed.
+
+Item 27 follow-up on the same branch, [repeatable Linux loopback check](networking.md#checking-quic-resume-on-linux-loopback).
+
+- At 125 seconds a seeded UDP relay cut both directions for 15 seconds. All 12 FPS bots resumed their original player with zero refusals. From scheduled restoration to Welcome took 2,202–3,202 ms (median 2,269 ms), to first new state 2,202–3,219 ms. The retained journal verified all 2,014 frames, ticks 7,169–9,182, including disconnects, rejoins and accepted inputs on both sides. These are one Ryzen 7 9700X loopback run, subject to startup and polling skew. The original netem conditions remain untested here.
+- Native QUIC suite 152 passed, 78 Wasmtime tests passed including the seeded BadMobile expiry boundary, plus the example trace test and three Python receipt tests. An omitted resumed input diverged on its exact tick. Formatting and all-target all-feature Clippy passed. README updated with the branch-only loopback check. No protocol or runtime change in this follow-up.

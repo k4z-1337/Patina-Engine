@@ -180,6 +180,34 @@ connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` an
 `"authenticator": "allow_all_local_dev"`, because the binary has no game authenticator, and
 `allow_unencrypted`, which is true only when its WebSocket fallback is bound to loopback.
 
+### Checking QUIC resume on Linux loopback
+
+On the `codex-net-resume` branch, run this from the repository root with a new output directory.
+
+```sh
+cargo build --locked --release -p engine_net --features quic --bin patina-net-server --example net_soak
+python3 tools/net_verify/resume_loopback.py target/resume-trial
+```
+
+The driver starts an FPS server and 12 bots on ephemeral localhost ports. A userspace UDP
+relay draws 1% loss and 10–30 ms delay per direction with seed 3073, then drops both
+directions from second 125 through second 140. This ages the original welcome past the
+120-second window before the outage. Scheduling and arrival order vary across runs.
+
+`net_soak --join-events` adds the welcome and first received state for each connection to
+the usual JSON lines. The driver checks the same player came back using a resume, received
+new state and sent input. In `report.json`, `welcome_ms` and `state_ms` measure from the
+scheduled restoration using the client clock, which starts just after the relay clock.
+Allow for process startup and the 60 Hz polling interval. The ordinary `welcome_ms` tally
+instead measures from the most recent connection attempt.
+
+The driver stops the dedicated host after 150 seconds, verifies its retained journal
+with `net_soak --verify-replay` and checks it covers pre-outage inputs, disconnects,
+the returning players and their new inputs. The journal holds at most 2,048 frames.
+The separate `resume_adverse` test advances simulated time on a seeded BadMobile link
+to deliver a ticket 1 ms before expiry and exactly at expiry. The `quic_resume_replay`
+test removes an accepted move to check the verifier reports the first divergent tick.
+
 ### Running your game's simulation (`DedicatedSimHook`)
 
 `DedicatedServerHost::new` runs the built-in 2D movement simulation (`BuiltInMoveSim`,
