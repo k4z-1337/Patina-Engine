@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Networking
+
+- Dedicated server replay journals use version 4 on the first checkpoint patch. Versions 1 through 3 still load and replay. Rust consumers matching `ReplayEvent` should handle `Patch { delta }` and use the replay verifier to reconstruct state. `REPLAY_JOURNAL_FORMAT_VERSION` names the newest readable version. A journal without patches can still be version 3.
+
 ### Editor and MCP
 
 - Added the shared live session (ADR-0014 Phases 1–2, proven in Linux CI). Several agents can share one map through `patina-mcp --host`, or Studio can share its open map with agents (`--share`, or Share Map with Agents). There is one document and one undo history, with an actor on every entry and undo by entry ID across actors. Revision conflicts name who changed the map and where (`conflict_path`). The person's drag, brush stroke or typing stops at an agent's change. Agents run their file actions through Studio's Files code, and Studio's unsaved material and sprite drafts are shared. `session_info.session` lists who shares the map. MCP-4 is partly implemented: leases, scoped access and approvals remain.
