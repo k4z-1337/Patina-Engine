@@ -9895,6 +9895,18 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Gates: 19 tests in `engine_upgrade`, and strict Clippy on 1.98.1 and 1.100.1, plus the Windows target.
       - Proof on macOS comes only from the next pushed CI run.
 
+    - **Fixed, `engine_session`: after the peer closes, macOS refuses socket options.**
+      - The test's host writes its welcome line and closes at once. XNU then refuses every `setsockopt` on the client socket with EINVAL, since both directions are shut down. Lifting the handshake's time limit (`set_read_timeout(None)`) therefore failed with `session_handshake_failed`. Linux accepts the call.
+      - Now `clear_timeout` treats EINVAL (22) on Apple targets as nothing to lift. Such a socket never blocks a read: it returns its buffered bytes, then end of file.
+      - The host's `hello` reports the handshake's own error before a failure to lift the limit. Before, on macOS the EINVAL from a client that had already left replaced the real error.
+      - New test `the_time_limit_lifts_after_the_peer_has_closed`: the limit lifts on a socket pair whose other end has closed, and the buffered line and end of file still arrive. It runs on every Unix.
+      - Simulated on Linux by injecting EINVAL into every clear, which is coarser than XNU's shut-down-only refusal:
+        - without the Apple tolerance, the attach test fails;
+        - with it, all 11 tests pass;
+        - as built for Linux, the injection still fails.
+      - Gates: strict Clippy on 1.98.1 and 1.100.1, plus the Windows target.
+      - Proof on macOS comes only from the next pushed CI run.
+
     Until item 287, cargo stopped at the item 222 binary on macOS. This run is therefore the first time those four binaries ran on macOS since item 209. Whether they failed before is not proven. Linux and Windows pass them. Fixes come one per proven cause. The pushed CI run is the only macOS proof available, because no Mac is available here.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")

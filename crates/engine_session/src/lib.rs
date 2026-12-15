@@ -719,8 +719,11 @@ mod transport {
                 .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
                 .map_err(failed)?;
             let hello = host_handshake(&mut self.stream, &self.token);
-            self.stream.set_read_timeout(None).map_err(failed)?;
-            hello
+            // The handshake's own failure is the one to report.
+            let cleared = clear_timeout(&self.stream).map_err(failed);
+            let hello = hello?;
+            cleared?;
+            Ok(hello)
         }
 
         /// Accepts the client: answers its hello, and returns the connection.
@@ -753,7 +756,13 @@ mod transport {
     }
 
     pub fn clear_timeout(stream: &UnixStream) -> io::Result<()> {
-        stream.set_read_timeout(None)
+        match stream.set_read_timeout(None) {
+            // Once the peer has closed, XNU refuses every socket option with EINVAL (22 on
+            // Apple platforms). Such a socket never blocks a read: its buffered bytes and then
+            // end of file come at once, so no time limit is left to lift.
+            Err(e) if cfg!(target_vendor = "apple") && e.raw_os_error() == Some(22) => Ok(()),
+            result => result,
+        }
     }
 }
 
@@ -968,6 +977,17 @@ mod tests {
     fn with_dir<T>(f: impl FnOnce(&Path) -> T) -> T {
         let dir = tempfile::tempdir().unwrap();
         f(&dir.path().join("s"))
+    }
+
+    #[test]
+    fn the_time_limit_lifts_after_the_peer_has_closed() {
+        let (mut host, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        host.write_all(b"after\n").unwrap();
+        drop(host);
+        transport::clear_timeout(&client).unwrap();
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut &client, &mut rest).unwrap();
+        assert_eq!(rest, "after\n", "the buffered line, then end of file");
     }
 
     #[test]
