@@ -2,17 +2,20 @@
 //! The browser half of the network checks. Exposes Patina's real [`WebTransportAdapter`] and
 //! [`WsFallbackAdapter`] to page JavaScript for `tools/net_verify/browser_transports.mjs`, and a
 //! full session client (`SessionProbe`: WebTransport with the WebSocket fallback, then the
-//! session handshake) for `tools/net_verify/browser_session.mjs`.
+//! session handshake) for `tools/net_verify/browser_session.mjs`. `ListenProbe` runs the remote
+//! player's ECS world over WebTransport alone for the listen server check.
 //!
 //! Built as a `cdylib` for `wasm32-unknown-unknown` and passed through `wasm-bindgen --target web`.
 //! On other targets it is empty.
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod probe {
+    use engine_core::{App, AppConfig, Transform};
     use engine_net::{
-        CertSha256Pin, FallbackClient, Lane, MoveInput2d, PeerId, SessionClient, SessionEvent,
-        SessionTarget, SnapshotDelta, TransportAdapter, TransportEvent, TransportSecurity,
-        WebTransportAdapter, WebTransportConfig, WsConfig, WsFallbackAdapter,
+        CertSha256Pin, FallbackClient, Lane, MoveInput2d, Net, NetReplicationPlugin,
+        NetReplicationResource, PeerId, Replicated, SessionClient, SessionEvent, SessionTarget,
+        SnapshotDelta, TransportAdapter, TransportEvent, TransportSecurity, WebTransportAdapter,
+        WebTransportConfig, WsConfig, WsFallbackAdapter,
     };
     use js_sys::{Array, Object, Reflect, Uint8Array};
     use wasm_bindgen::prelude::*;
@@ -214,6 +217,122 @@ mod probe {
         u64::from_str_radix(hex, 16).map_err(|e| to_js(format!("bad hash {hex:?}: {e}")))
     }
 
+    fn security_name(security: TransportSecurity) -> &'static str {
+        match security {
+            TransportSecurity::InProcess => "in_process",
+            TransportSecurity::EncryptedAuthenticated { .. } => "encrypted_authenticated",
+            TransportSecurity::DegradedEncrypted { .. } => "degraded_encrypted",
+            TransportSecurity::Unencrypted { .. } => "unencrypted",
+        }
+    }
+
+    /// A remote ECS player. A failed WebTransport connection must fail this check.
+    #[wasm_bindgen]
+    pub struct ListenProbe {
+        app: App,
+    }
+
+    #[wasm_bindgen]
+    impl ListenProbe {
+        #[wasm_bindgen(constructor)]
+        pub fn new(
+            wt_url: String,
+            pin_hex: String,
+            schema_hash_hex: String,
+            content_hash_hex: String,
+            mode_id: u8,
+        ) -> Result<ListenProbe, JsValue> {
+            let target = SessionTarget {
+                schema_hash: parse_hash(&schema_hash_hex)?,
+                content_hash: parse_hash(&content_hash_hex)?,
+                mode_id,
+            };
+            let transport = WebTransportAdapter::connect(WebTransportConfig {
+                url: wt_url,
+                cert_pins: vec![CertSha256Pin::from_hex(&pin_hex).map_err(to_js)?],
+                ..WebTransportConfig::default()
+            })
+            .map_err(to_js)?;
+            let mut app = App::new(AppConfig {
+                fixed_hz: 60.0,
+                worker_threads: Some(1),
+                ..Default::default()
+            });
+            app.add_plugin(NetReplicationPlugin::remote_client(
+                Net::coop(),
+                Box::new(transport),
+                SessionClient::new(target, b"browser-player".to_vec(), [0x22; 16]),
+            ));
+            Ok(Self { app })
+        }
+
+        /// Advance one fixed tick and report the transforms visible to the game in pixels.
+        /// Player IDs, snapshot counts and server ticks travel as decimal strings.
+        pub fn tick(&mut self, move_down: bool) -> Result<Object, JsValue> {
+            self.app
+                .resources
+                .get_mut::<NetReplicationResource>()
+                .ok_or_else(|| to_js("missing replication resource"))?
+                .set_local_input(0, if move_down { 127 } else { 0 }, 0);
+            self.app
+                .tick_frame_with_dt(std::time::Duration::from_micros(16_667));
+            let net = self
+                .app
+                .resources
+                .get::<NetReplicationResource>()
+                .ok_or_else(|| to_js("missing replication resource"))?;
+            let remote = net
+                .remote()
+                .ok_or_else(|| to_js("missing remote session"))?;
+            let world = Object::new();
+            for (rep, tf) in self.app.world.query::<(&Replicated, &Transform)>().iter() {
+                let xy = Array::new();
+                xy.push(&JsValue::from(tf.position.x));
+                xy.push(&JsValue::from(tf.position.y));
+                set(&world, &rep.id.0.to_string(), &xy.into());
+            }
+            let out = Object::new();
+            set(&out, "connected", &net.is_connected().into());
+            set(
+                &out,
+                "player",
+                &net.client.local_player.0.to_string().into(),
+            );
+            set(
+                &out,
+                "entity",
+                &net.controlled_entity.map_or(JsValue::NULL, |e| e.0.into()),
+            );
+            set(&out, "world", &world.into());
+            set(
+                &out,
+                "snapshots",
+                &remote.snapshots_applied.to_string().into(),
+            );
+            set(
+                &out,
+                "serverTick",
+                &net.client.latest_server_tick.to_string().into(),
+            );
+            for (key, detail) in [
+                ("rejected", &remote.last_reject),
+                ("disconnected", &remote.last_disconnect),
+            ] {
+                set(
+                    &out,
+                    key,
+                    &detail.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+                );
+            }
+            set(
+                &out,
+                "security",
+                &security_name(remote.transport().security()).into(),
+            );
+            Ok(out)
+        }
+    }
+
     /// A player: WebTransport first, the WebSocket fallback if it cannot connect in time, then
     /// the session handshake with a dedicated server, inputs and state.
     #[wasm_bindgen]
@@ -353,14 +472,7 @@ mod probe {
 
         /// The connected path's security kind: `encrypted_authenticated`, `unencrypted`, ...
         pub fn security(&self) -> String {
-            match self.client.security() {
-                TransportSecurity::InProcess => "in_process".into(),
-                TransportSecurity::EncryptedAuthenticated { .. } => {
-                    "encrypted_authenticated".into()
-                }
-                TransportSecurity::DegradedEncrypted { .. } => "degraded_encrypted".into(),
-                TransportSecurity::Unencrypted { .. } => "unencrypted".into(),
-            }
+            security_name(self.client.security()).into()
         }
 
         pub fn disconnect(&mut self) {
