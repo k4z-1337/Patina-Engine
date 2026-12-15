@@ -9615,6 +9615,30 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Hosted proof comes only from the first CI run of the pushed stack; it is not claimed here.
     - README verified unaffected.
 
+285. **Networking: Play x2 movement sandbox, two local clients driven from Studio and MCP, reviewed and merged** (Codex's `codex-net-play-pair` at `2e70112`, branched from `aa94370`; hub #3151 and #3156; review in Peter's #3159). Codex's record from the branch:
+    - The desktop Inspector with no object selected offers **Play x2 · movement sandbox**. No preset is required. Two native windows drive the built-in movement simulation with shared, reversible per-map commands. MCP `net_preset` exposes `pair_status` and `pair` for standalone and Studio-hosted sessions. [Controls, schema and smoke test](networking.md#two-player-movement-sandbox). The scripted QUIC and listen checks remain separate. The sandbox uses in-process replication and does not run an authored scene or open a game socket. No project format change. Embedders must lend one `PlayPair` per map.
+    - Verified the Inspector buttons, separate player movement, both replicated views, focus and input ownership, undo across Studio and MCP, parked maps, dry runs, stale revisions and the history limit. Scene tests passed natively (58) and on wasm32-wasip1 under Wasmtime (48) including the fixed digest. Editor and MCP tests passed (665 including 428 stdio, plus the installed-player export run separately). The Linux Xvfb software Vulkan gate passed three consecutive runs with keyboard input, image checks, Esc, MCP undo and stop. Other native window systems and physical GPUs remain untested for this branch. Browser presentation is unchanged.
+    - My merge review on local main (PQ, items 282–284 included):
+      - Merge: README and CHANGELOG conflicted on adjacent new lines. I kept both sides and dropped the branch label. The code merged cleanly.
+      - Scope:
+        - The branch adds the in-memory `PlayPair` (built-in movement simulation and two `ReplicationClient` views) in `engine_scene::net::pair`, with its own `UndoStack`.
+        - Studio's Inspector panel and its two winit windows call `StudioState::apply_pair`, which is the same `PlayPair::execute` MCP's `net_preset` `pair` calls. Studio acts as actor `studio`.
+        - No socket, no authored-scene multiplayer, no project format change.
+        - No `Cargo.toml` or `Cargo.lock` change, so no PQ dependency copied in.
+        - `play_x2` and `listen_check` are unchanged.
+        - All 15 places in `state.rs` that reset the map's history also reset the pair.
+      - Tests on the merge:
+        - `engine_scene`, `engine_editor` and `engine_mcp`: 782 passed, 0 failed, including the 10 pair tests.
+        - `engine_scene --features net` pair tests: 6 of 6 on wasip1 under Wasmtime, with the hard-coded digest. Native and WASI digests match. Without `--features net` the module is not compiled, so those tests do not run.
+      - Each claim was checked by mutation:
+        - steps merging across an undo or redo fails `pair_history_operations_break_a_run_of_steps`;
+        - Studio not dropping held keys when another writer replaces the session fails both window tests (the stale-input case);
+        - `pair` without `--execute`, a missing audit record, or a dry run that applies each fail the stdio MCP tests.
+      - Desktop: `tools/net_verify/play_pair.py` passed twice here (Xvfb with `-nolisten tcp`, X11, Mesa software Vulkan). Both runs gave tick 7, positions `[[-576,0],[1536,576]]`, equal markers in both windows and the scene file unchanged. I looked at the captures: each window draws both avatars at those positions and rings its own.
+      - Untested: Windows, macOS, physical GPUs.
+      - fmt; Clippy `-D warnings` for the workspace, all targets with CI's features, on 1.98.1 and 1.100.1; CI's wasm32-unknown-unknown workspace Clippy. `engine_scene`/`engine_editor` `--lib --tests` on wasip1 and wasm32-unknown-unknown fail only in `engine_scene/tests/duplicate_prefab_ids.rs`. That file came from my earlier prefab work, not from this branch, and the follow-up commit gates it.
+    - README updated: the Play x2 line is now main truth, says the windows were checked on Linux only, and keeps "authored maps still use single-player Play". `docs/networking.md` says the same about platforms.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

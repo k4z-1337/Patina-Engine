@@ -2704,6 +2704,10 @@ fn draw_inspector_panel(
             }
         }
         if studio.pie.is_none() {
+            // The preview belongs to the tab, even without a saved network preset.
+            ui.collapsing("Play x2 · movement sandbox", |ui| {
+                net_panel::draw_pair(ui, studio)
+            });
             for field in engine_scene::metadata::FIELDS
                 .iter()
                 .filter(|f| f.name != engine_scene::metadata::SCENE_ID.name)
@@ -6664,6 +6668,36 @@ mod place_browser_tests {
         studio.open_project_directory(b.path()).unwrap();
         assert!(!pane(&window_labels(&mut fresh)), "a fresh open draws none");
         assert!(!pane(&window_labels(&mut studio)), "as a fresh open");
+    }
+
+    #[test]
+    fn play_pair_controls_work_without_adding_a_network_preset() {
+        let mut studio = StudioState::new_with_sample();
+        studio.selected_entity = None;
+        let original = studio.doc.properties.clone();
+        assert!(!original.contains_key(engine_scene::net::FIELD));
+        let map_revision = studio.undo.revision();
+        let mut panel = Window::new(
+            |ui, _, studio, state| {
+                draw_inspector_panel(ui, studio, state, egui::TextureId::default());
+            },
+            egui::vec2(420.0, 920.0),
+        );
+        panel.wait(&mut studio, 3);
+        panel.click(&mut studio, "Play x2 · movement sandbox");
+        panel.wait(&mut studio, 3);
+        for (label, tick) in [
+            ("Open two clients", 1),
+            ("Step one tick", 2),
+            ("Stop both", 0),
+            ("Undo preview", 2),
+            ("Redo preview", 0),
+        ] {
+            panel.click(&mut studio, label);
+            assert_eq!(studio.play_pair.status().tick, tick, "{label}");
+        }
+        assert_eq!(studio.undo.revision(), map_revision);
+        assert_eq!(studio.doc.properties, original);
     }
 
     /// Draws one Studio panel into a window.

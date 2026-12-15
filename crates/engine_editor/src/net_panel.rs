@@ -1,7 +1,7 @@
 //! Studio Networking Preset Cards, live honesty/security warnings, and adverse-network
 //! conformance runner bound directly to `scene.properties.network_session` via shared undoable
 //! commands (parity with MCP `net_preset` and `Net::*()` Rust builders).
-use crate::StudioState;
+use crate::{StudioState, state::LogLevel};
 use egui::{Color32, RichText, Ui};
 use engine_net::{
     ConformanceReport, DedicatedServerReport, DeploymentPreflightReport,
@@ -13,8 +13,62 @@ use engine_net::{
     run_play_x2_session, run_quic_loopback_check, run_replay_evidence_check, run_replication_check,
     run_webtransport_loopback_check,
 };
+use engine_scene::net::pair::PairOp;
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError};
+
+impl StudioState {
+    /// Apply one atomic preview action to the same session lent to attached agents.
+    pub fn apply_pair(&mut self, commands: &[PairOp]) -> bool {
+        match self.play_pair.execute(
+            commands,
+            self.play_pair.revision(),
+            false,
+            engine_scene::actor::STUDIO,
+            &self.registry,
+            &self.prefabs,
+        ) {
+            Ok(_) => true,
+            Err(error) => {
+                self.log(LogLevel::Warn, error.to_string());
+                self.last_error_banner = Some(error.to_string());
+                false
+            }
+        }
+    }
+}
+
+pub(super) fn draw_pair(ui: &mut Ui, studio: &mut StudioState) {
+    let status = studio.play_pair.status();
+    ui.label(
+        "Local simulation with two windows. Uses built-in avatars and leaves the map unchanged.",
+    );
+    ui.horizontal_wrapped(|ui| {
+        let (title, action) = if status.running {
+            ("Stop both", PairOp::Stop)
+        } else {
+            ("Open two clients", PairOp::Start)
+        };
+        for (enabled, label, op) in [
+            (true, title, action),
+            (status.running, "Step one tick", PairOp::Step { ticks: 1 }),
+            (status.can_undo, "Undo preview", PairOp::Undo),
+            (status.can_redo, "Redo preview", PairOp::Redo),
+        ] {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                studio.apply_pair(&[op]);
+            }
+        }
+    });
+    if status.running {
+        ui.label("Focus a client and hold WASD or the arrow keys to move. Esc closes both.");
+        let [a, b] = status.views[0];
+        ui.monospace(format!(
+            "Tick {} · positions in 1/64 px · P1 {a:?} · P2 {b:?}",
+            status.tick
+        ));
+    }
+}
 
 /// What a check run on a background thread produced.
 enum NetCheckOutcome {

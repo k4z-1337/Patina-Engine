@@ -562,6 +562,7 @@ impl Lender for SharedMap<'_> {
             return LentMap {
                 doc: &mut tab.doc,
                 history: &mut tab.undo,
+                play_pair: &mut tab.play_pair,
                 registry: &mut s.registry,
                 prefabs: &mut s.prefabs,
                 known: &mut s.known_maps,
@@ -577,6 +578,7 @@ impl Lender for SharedMap<'_> {
         LentMap {
             doc: &mut s.doc,
             history: &mut s.undo,
+            play_pair: &mut s.play_pair,
             registry: &mut s.registry,
             prefabs: &mut s.prefabs,
             known: &mut s.known_maps,

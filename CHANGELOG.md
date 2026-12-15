@@ -8,6 +8,8 @@ All notable changes to the engine repository are documented in this file.
 
 - The dedicated server's replay journal keeps its history when one world edit to the built-in simulation replaces an entity and shifts thousands of sorted records. It records two version 4 patches through a temporary checkpoint, provided both fit the frame's 64 KiB budget, and otherwise restarts as before. Custom simulations are unchanged ([details](docs/networking.md)).
 - Native QUIC prefers hybrid X25519MLKEM768 key exchange and accepts X25519-only peers, through an explicit AWS-LC rustls provider on both endpoints. Development certificates still use classical ECDSA P-256 signatures, and browsers choose their own TLS groups. Building native Studio, `patina-mcp` or the desktop download from source now needs a C toolchain. The per-packet CPU cost is measured and accepted, and is not a no-regression result ([details](docs/networking.md#packet-encryption-cpu-cost)).
+- Studio's Play x2 movement sandbox and MCP `net_preset` share a transient two-client session per map. Hosts constructing `engine_mcp::embed::LentMap` must now keep an `engine_scene::net::pair::PlayPair::default()` per map and lend it through `play_pair: &mut map.play_pair` on each pump. No project file changes are required.
+
 - Dedicated server replay journals use version 4 on the first checkpoint patch. Versions 1 through 3 still load and replay. Rust consumers matching `ReplayEvent` should handle `Patch { delta }` and use the replay verifier to reconstruct state. `REPLAY_JOURNAL_FORMAT_VERSION` names the newest readable version. A journal without patches can still be version 3.
 
 ### Editor and MCP

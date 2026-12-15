@@ -3,6 +3,8 @@ use crate::{FieldKind, FieldSpec, registry::JsonField};
 use engine_net::{Net, NetPresetConfig};
 use serde_json::json;
 
+pub mod pair;
+
 pub const FIELD: &str = "network_session";
 
 pub const PROPERTY: FieldSpec = FieldSpec {
@@ -15,7 +17,18 @@ pub const PROPERTY: FieldSpec = FieldSpec {
     hidden: false,
     kind: FieldKind::ValidatedJson(&JsonField {
         id: "scene.properties.network_session",
-        schema: || serde_json::from_str(include_str!("net.schema.json")).expect("net schema"),
+        schema: || {
+            let mut schema: serde_json::Value =
+                serde_json::from_str(include_str!("net.schema.json")).expect("net schema");
+            // An annotation for session commands, outside the saved preset's properties.
+            schema["x-patina-preview"] = json!({
+                "id":"network_session.pair",
+                "tier":crate::tier::Tier::Execute.as_str(),
+                "commands":{"type":"array","minItems":1,"maxItems":pair::MAX_PAIR_COMMANDS,
+                            "items":pair::op_schema()}
+            });
+            schema
+        },
         validate: |v| {
             serde_json::from_value::<NetPresetConfig>(v.clone())
                 .map_err(|e| e.to_string())?

@@ -1257,3 +1257,62 @@ fn an_agent_sees_the_person_sharing_the_map() {
     assert_eq!(actors[1]["kind"], "agent");
     assert_eq!(actors[1]["write"], true);
 }
+
+#[test]
+fn play_pair_follows_the_shared_map_and_crosses_the_studio_agent_undo_boundary() {
+    use engine_scene::net::pair::PairOp;
+    let (_project, sessions, root, mut studio, reader) = studio_sharing_meadowbrook();
+    let map_revision = studio.undo.revision();
+    assert!(studio.apply_pair(&[PairOp::Start]));
+    let initial = studio.play_pair.status();
+    let (_reader, _) = agent(&mut studio, reader, |c| {
+        let status = c.call("net_preset", json!({"op":"pair_status"}), true);
+        assert_eq!(status["digest"], initial.digest);
+        assert_eq!(status["audit"][0]["actor"], engine_scene::actor::STUDIO);
+        let denied = c.call(
+            "net_preset",
+            json!({"op":"pair","expected_revision":"1",
+            "commands":[{"op":"stop"}]}),
+            false,
+        );
+        assert_eq!(denied["code"], "permission_denied");
+    });
+    let mut cmd = command(&root, MAIN, false);
+    cmd.arg("--execute")
+        .env(SESSION_DIR_ENV, sessions.path().join("s"));
+    let client = pump_while(&mut studio, || Client::launch(cmd));
+    studio.open_project_file(NORTH);
+    assert!(!studio.play_pair.status().running);
+    let (client, moved) = agent(&mut studio, client, |c| {
+        c.call(
+            "net_preset",
+            json!({"op":"pair","expected_revision":"1","commands":[
+            {"op":"input","client":2,"axis":[0,-127]},{"op":"step","ticks":5}]}),
+            true,
+        )
+    });
+    assert!(!studio.play_pair.status().running);
+    studio.open_project_file(MAIN);
+    assert_eq!(studio.play_pair.status().digest, moved["digest"]);
+    assert_ne!(initial.digest, moved["digest"]);
+    assert!(studio.apply_pair(&[PairOp::Undo]));
+    assert_eq!(studio.play_pair.status().digest, initial.digest);
+    let (_, restored) = agent(&mut studio, client, |c| {
+        let stop = c.call(
+            "net_preset",
+            json!({"op":"pair","expected_revision":"3",
+            "commands":[{"op":"undo"}]}),
+            true,
+        );
+        assert_eq!(stop["running"], false);
+        c.call(
+            "net_preset",
+            json!({"op":"pair","expected_revision":"4",
+            "commands":[{"op":"redo"}]}),
+            true,
+        )
+    });
+    assert_eq!(restored["digest"], initial.digest);
+    assert_eq!(studio.play_pair.status().digest, initial.digest);
+    assert_eq!(studio.undo.revision(), map_revision);
+}

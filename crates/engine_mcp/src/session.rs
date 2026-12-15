@@ -413,6 +413,7 @@ pub struct Session {
     playtest: crate::playtest::Captures,
     ai: crate::ai::Captures,
     debugger: crate::debugger::DebuggerState,
+    play_pair: engine_scene::net::pair::PlayPair,
     materials: crate::material::Materials,
     /// Script drafts `script_read` opened and `script_edit` changes.
     scripts: crate::script::Scripts,
@@ -648,6 +649,7 @@ impl Session {
             playtest: Default::default(),
             ai: Default::default(),
             debugger: Default::default(),
+            play_pair: Default::default(),
             materials: Default::default(),
             scripts,
             prefab_drafts: Default::default(),
@@ -679,6 +681,7 @@ impl Session {
         std::mem::swap(self.scripts.drafts_mut(), map.scripts);
         std::mem::swap(&mut self.prefab_drafts, map.prefab_drafts);
         std::mem::swap(&mut self.loop_drafts, map.loop_drafts);
+        std::mem::swap(&mut self.play_pair, map.play_pair);
         *lent = !*lent;
     }
 
@@ -1440,6 +1443,43 @@ impl Session {
             "net_preset" => {
                 match crate::net::prepare(&self.doc, args, self.writable(), self.executable())? {
                     crate::net::Action::Respond(v) => Ok(v),
+                    crate::net::Action::PairStatus => {
+                        let mut status = json!(self.play_pair.status());
+                        status["schema"] = engine_scene::net::pair::op_schema();
+                        Ok(status)
+                    }
+                    crate::net::Action::Pair {
+                        commands,
+                        expected_revision,
+                        dry_run,
+                    } => {
+                        let status = self
+                            .play_pair
+                            .execute(
+                                &commands,
+                                expected_revision,
+                                dry_run,
+                                &self.actor,
+                                &self.registry,
+                                &self.prefabs,
+                            )
+                            .map_err(|mut error| {
+                                if let Some(field) = error.path.strip_prefix("ops") {
+                                    error.path = format!("commands{field}");
+                                }
+                                let mut refusal = json!(error);
+                                refusal["message"] = json!(error.to_string());
+                                refusal
+                            })?;
+                        if !dry_run {
+                            let label = format!("Two-player preview revision {}", status.revision);
+                            self.record(name, &label, Tier::Execute);
+                        }
+                        let mut receipt = json!(status);
+                        receipt["dry_run"] = json!(dry_run);
+                        receipt["tier"] = json!(Tier::Execute);
+                        Ok(receipt)
+                    }
                     crate::net::Action::ApplyPreset {
                         preset,
                         expected_revision,

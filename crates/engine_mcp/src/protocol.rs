@@ -111,7 +111,10 @@ impl Server {
                         continue;
                     }
                     let read = matches!(tool.access, Access::Read)
-                        || (matches!(tool.access, Access::PreviewOrWrite) && !session.writable());
+                        || (matches!(tool.access, Access::PreviewOrWrite) && !session.writable())
+                        || (matches!(tool.access, Access::ReadWriteExecute)
+                            && !session.writable()
+                            && !session.executable());
                     // Only what differs from MCP's defaults (readOnlyHint false, openWorldHint
                     // true), and destructiveHint only where it applies (not read-only): the same
                     // meaning in fewer bytes of the 32 KiB tools/list budget.

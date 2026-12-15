@@ -20,6 +20,8 @@ use crate::state::{
 use crate::ui::{StudioUiInteraction, draw_studio_ui};
 use crate::viewport_gpu::{StudioAtlasData, ViewportRenderTarget, WgpuViewportRenderer};
 
+mod play_pair;
+
 /// Launch configuration for the `patina-studio` desktop application.
 #[derive(Debug, Clone, Default)]
 pub struct StudioLaunchOptions {
@@ -314,6 +316,7 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         ui_state: StudioUiInteraction::new(),
         options,
         proxy,
+        pair: play_pair::Windows::default(),
         gpu: None,
         last_frame_instant: Instant::now(),
         rendered_frames: 0,
@@ -341,6 +344,7 @@ struct FilesKeyboardCase {
 struct DesktopGpuState {
     /// Kept to recreate the surface when the platform reports it lost.
     instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -365,6 +369,7 @@ struct PatinaStudioDesktopApp {
     ui_state: StudioUiInteraction,
     options: StudioLaunchOptions,
     proxy: EventLoopProxy<StudioEvent>,
+    pair: play_pair::Windows,
     gpu: Option<DesktopGpuState>,
     last_frame_instant: Instant,
     rendered_frames: u32,
@@ -437,6 +442,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
             return;
         };
         if event.window_id != gpu.window.id() {
+            self.pair.access(event);
             return;
         }
         match event.window_event {
@@ -457,13 +463,20 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
 
+        if window_id != gpu.window.id() {
+            self.pair.event(window_id, event, &mut self.studio, gpu);
+            return;
+        }
+        if matches!(event, WindowEvent::Focused(true)) {
+            self.pair.blur(&mut self.studio);
+        }
         let _ = gpu.egui_state.on_window_event(&gpu.window, &event);
 
         match event {
@@ -639,32 +652,13 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 );
 
                 // 6. Render egui desktop UI onto the window surface!
-                {
-                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("patina_studio_egui_window_pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &surface_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.075,
-                                    g: 0.086,
-                                    b: 0.090,
-                                    a: 1.0,
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    let mut static_pass = pass.forget_lifetime();
-                    gpu.egui_renderer
-                        .render(&mut static_pass, &paint_jobs, &screen_desc);
-                }
+                paint_window(
+                    &mut encoder,
+                    &surface_view,
+                    &gpu.egui_renderer,
+                    &paint_jobs,
+                    &screen_desc,
+                );
 
                 if self.rendered_frames >= KEYBOARD_CHECK_FRAME
                     && let Some(before) = self.keyboard_baseline.take()
@@ -861,7 +855,11 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
         // input event or the repaint egui asked for, instead of spinning a CPU core.
         let continuous = self.rendered_frames < 22 || self.studio.pie.is_some();
         let now = Instant::now();
-        let flow = studio_control_flow(continuous, now, self.repaint_at);
+        let pair_tick = self
+            .pair
+            .sync(event_loop, &self.proxy, &mut self.studio, gpu, now);
+        let wake = self.repaint_at.into_iter().chain(pair_tick).min();
+        let flow = studio_control_flow(continuous, now, wake);
         event_loop.set_control_flow(flow);
         if continuous || self.repaint_at.is_some_and(|at| at <= now) {
             self.repaint_at = None;
@@ -1147,14 +1145,63 @@ async fn init_desktop_gpu(
         .await
         .map_err(|e| format!("Could not open the GPU device for Patina Studio: {e}"))?;
 
+    let surface_config = configure_window(&window, &surface, &adapter, &device)?;
+    let (egui_ctx, egui_state, mut egui_renderer) = window_ui(
+        event_loop,
+        &window,
+        proxy,
+        &device,
+        surface_config.format,
+        ui_zoom_factor,
+    );
+
+    let atlas = StudioAtlasData::build();
+    let atlas_egui_tex = egui_ctx.load_texture(
+        "patina_studio_pixel_atlas",
+        atlas.to_egui_color_image(),
+        egui::TextureOptions::NEAREST,
+    );
+    let icon_egui_tex = egui_ctx.load_texture(
+        "patina_studio_icon_atlas",
+        crate::theme::load_icon_atlas_image(),
+        egui::TextureOptions::LINEAR,
+    );
+
+    let viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
+    let viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
+
+    Ok(DesktopGpuState {
+        instance,
+        adapter,
+        window,
+        surface,
+        device,
+        queue,
+        surface_config,
+        egui_ctx,
+        egui_state,
+        egui_renderer,
+        atlas_egui_tex,
+        icon_egui_tex,
+        viewport_target,
+        viewport_renderer,
+    })
+}
+
+fn configure_window(
+    window: &Window,
+    surface: &wgpu::Surface<'_>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+) -> Result<wgpu::SurfaceConfiguration, String> {
     let max = device.limits().max_texture_dimension_2d;
     let (width, height) = surface_extent(window.inner_size(), max).unwrap_or((1, 1));
     let mut surface_config = surface
-        .get_default_config(&adapter, width, height)
+        .get_default_config(adapter, width, height)
         .ok_or("Patina Studio's window surface is not supported by this GPU adapter.")?;
 
     // egui_wgpu prefers a gamma-space framebuffer (Rgba8Unorm or Bgra8Unorm) for crisp UI colors!
-    let caps = surface.get_capabilities(&adapter);
+    let caps = surface.get_capabilities(adapter);
     if let Some(gamma_fmt) = caps.formats.iter().copied().find(|f| {
         matches!(
             f,
@@ -1164,13 +1211,23 @@ async fn init_desktop_gpu(
         surface_config.format = gamma_fmt;
     }
     surface_config.present_mode = wgpu::PresentMode::AutoVsync;
-    surface.configure(&device, &surface_config);
+    surface.configure(device, &surface_config);
+    Ok(surface_config)
+}
 
+fn window_ui(
+    event_loop: &ActiveEventLoop,
+    window: &Arc<Window>,
+    proxy: EventLoopProxy<StudioEvent>,
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    ui_zoom_factor: Option<f32>,
+) -> (egui::Context, egui_winit::State, egui_wgpu::Renderer) {
     let egui_ctx = egui::Context::default();
     egui_ctx.enable_accesskit();
     crate::theme::install_studio_fonts(&egui_ctx);
     {
-        let repaint_win = Arc::clone(&window);
+        let repaint_win = Arc::clone(window);
         // Immediate repaints wake the loop now; delayed ones are honoured through
         // `repaint_delay` and `about_to_wait`, so a blinking cursor does not redraw every frame.
         egui_ctx.set_request_repaint_callback(move |info| {
@@ -1191,44 +1248,42 @@ async fn init_desktop_gpu(
         window.theme(),
         Some(device.limits().max_texture_dimension_2d as usize),
     );
-    egui_state.init_accesskit(event_loop, &window, proxy);
+    egui_state.init_accesskit(event_loop, window, proxy);
 
-    let mut egui_renderer = egui_wgpu::Renderer::new(
-        &device,
-        surface_config.format,
-        egui_wgpu::RendererOptions::default(),
-    );
+    let egui_renderer =
+        egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
+    (egui_ctx, egui_state, egui_renderer)
+}
 
-    let atlas = StudioAtlasData::build();
-    let atlas_egui_tex = egui_ctx.load_texture(
-        "patina_studio_pixel_atlas",
-        atlas.to_egui_color_image(),
-        egui::TextureOptions::NEAREST,
-    );
-    let icon_egui_tex = egui_ctx.load_texture(
-        "patina_studio_icon_atlas",
-        crate::theme::load_icon_atlas_image(),
-        egui::TextureOptions::LINEAR,
-    );
-
-    let viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
-    let viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
-
-    Ok(DesktopGpuState {
-        instance,
-        window,
-        surface,
-        device,
-        queue,
-        surface_config,
-        egui_ctx,
-        egui_state,
-        egui_renderer,
-        atlas_egui_tex,
-        icon_egui_tex,
-        viewport_target,
-        viewport_renderer,
-    })
+fn paint_window(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    renderer: &egui_wgpu::Renderer,
+    jobs: &[egui::epaint::ClippedPrimitive],
+    screen: &egui_wgpu::ScreenDescriptor,
+) {
+    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("patina_studio_egui_window_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color {
+                    r: 0.075,
+                    g: 0.086,
+                    b: 0.090,
+                    a: 1.0,
+                }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    renderer.render(&mut pass.forget_lifetime(), jobs, screen);
 }
 
 /// The surface size for a window of `size` on a device whose textures are at most `max` pixels
