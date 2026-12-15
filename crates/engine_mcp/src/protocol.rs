@@ -78,7 +78,9 @@ impl Server {
                             && !self.session.writable());
                     entries.push(json!({
                         "name": tool.name, "description": tool.description, "inputSchema": tool.input,
-                        "annotations": {"readOnlyHint": read, "destructiveHint": false, "openWorldHint": false}
+                        "annotations": {"readOnlyHint": read,
+                            "destructiveHint": !read && !crate::schema::destructive_commands(tool.name).is_empty(),
+                            "openWorldHint": false}
                     }));
                 }
                 json!({"tools":entries})

@@ -2,6 +2,7 @@ use crate::schema::{self, Access};
 use engine_scene::{
     ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError, UndoStack,
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
+    tier::Tier,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -410,11 +411,13 @@ impl Session {
                 .and_then(|f| f.canonicalize().ok())
                 .is_some_and(|f| f.starts_with(&self.root))
     }
-    fn record(&mut self, tool: &str, label: &str) {
+    fn record(&mut self, tool: &str, label: &str, tier: Tier) {
         if self.audit.len() == AUDIT_LIMIT {
             self.audit.pop_front();
         }
-        self.audit.push_back(json!({"actor":self.actor,"tool":tool,"label":label,"revision":self.history.revision().to_string()}));
+        self.audit
+            .push_back(json!({"actor":self.actor,"tool":tool,"label":label,
+            "tier":tier.as_str(),"revision":self.history.revision().to_string()}));
     }
     pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
         if matches!(access, Access::Execute) && !self.execute {
@@ -428,6 +431,13 @@ impl Session {
         if matches!(access, Access::Write) {
             self.require_writer()?;
         }
+        // The tier the audit records for a change this call makes here; transaction_apply and
+        // project_file_edit judge their own.
+        let tier = if matches!(access, Access::Execute) {
+            Tier::Execute
+        } else {
+            Tier::Write
+        };
         if name == "debug_session" {
             let ctx = crate::debugger::DebugContext {
                 project_root: &self.root,
@@ -439,7 +449,7 @@ impl Session {
                 writable: self.writable(),
             };
             let result = crate::debugger::call_session(&mut self.debugger, &ctx, args)?;
-            self.record("debug_session", "Isolated debugger control");
+            self.record("debug_session", "Isolated debugger control", tier);
             return Ok(result);
         }
         if name == "debug_pins" {
@@ -453,7 +463,7 @@ impl Session {
                 writable: self.writable(),
             };
             let result = crate::debugger::call_pins(&mut self.debugger, &ctx, args)?;
-            self.record("debug_pins", "Local debugger world-comment pins");
+            self.record("debug_pins", "Local debugger world-comment pins", tier);
             return Ok(result);
         }
         if name == "crash_inspect" {
@@ -564,7 +574,7 @@ impl Session {
                 &player,
             )
             .map_err(export_failure)?;
-            self.record(name, "Export playable 2D game");
+            self.record(name, "Export playable 2D game", tier);
             return Ok(receipt);
         }
         if matches!(name, "sprite_place" | "sprite_place_tilemap") {
@@ -591,6 +601,7 @@ impl Session {
                         result["source"].as_str().unwrap_or_default(),
                         result["revision"].as_str().unwrap_or_default()
                     ),
+                    tier,
                 );
             }
             return Ok(result);
@@ -608,7 +619,7 @@ impl Session {
             let writable = self.writable();
             let (result, label) = self.loops.call(&self.root, args, writable)?;
             if let Some(label) = label {
-                self.record(name, &label);
+                self.record(name, &label, tier);
             }
             return Ok(result);
         }
@@ -625,6 +636,7 @@ impl Session {
                         result["path"].as_str().unwrap_or(""),
                         result["revision"].as_str().unwrap_or("")
                     ),
+                    tier,
                 );
             }
             return Ok(result);
@@ -765,7 +777,7 @@ impl Session {
                 if self.archive.is_some() {
                     tools.extend(crate::progress::tools());
                 }
-                for tool in tools {
+                for tool in &tools {
                     if [tool.name, tool.description]
                         .iter()
                         .any(|v| v.to_lowercase().contains(&needle))
@@ -773,6 +785,8 @@ impl Session {
                         hits.push(json!({"tool":tool.name,"description":tool.description}));
                     }
                 }
+                let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
+                hits.extend(schema::tier_docs(&needle, &names));
                 Ok(json!({"matches":hits}))
             }
             "animator_sample" => {
@@ -807,6 +821,7 @@ impl Session {
                         "Town Day run {}",
                         report["run_id"].as_str().unwrap_or_default()
                     ),
+                    tier,
                 );
                 Ok(report)
             }
@@ -875,7 +890,7 @@ impl Session {
                         error["code"].as_str().unwrap_or("unknown")
                     ),
                 };
-                self.record(name, &label);
+                self.record(name, &label, tier);
                 result
             }
             "profile_get" => self.playtest.get(args),
@@ -903,7 +918,7 @@ impl Session {
                         "Inspect history_list.",
                     )
                 })?;
-                self.record(name, &label);
+                self.record(name, &label, tier);
                 Ok(json!({"label":label,"revision":self.history.revision().to_string()}))
             }
             "scene_save" => {
@@ -995,15 +1010,24 @@ impl Session {
             other => failure("invalid_transaction", other, "edits", "Use 1..256 edits and a short label."),
         })?;
         let revision = self.history.revision().to_string();
+        // A batch with a destructive edit is destructive as a whole.
+        let tier = if a.edits.iter().any(|e| e.tier() == Tier::Destructive) {
+            Tier::Destructive
+        } else {
+            Tier::Write
+        };
         if a.dry_run {
-            return Ok(json!({"dry_run":true,"revision":revision,"changes":changes}));
+            return Ok(
+                json!({"dry_run":true,"revision":revision,"tier":tier.as_str(),"changes":changes}),
+            );
         }
         let created: Vec<&str> = changes.iter().filter_map(|c| c.entity.as_deref()).collect();
-        let mut result = json!({"dry_run":false,"revision":revision,"applied":u32::try_from(changes.len()).expect("bounded batch")});
+        let mut result = json!({"dry_run":false,"revision":revision,"tier":tier.as_str(),
+            "applied":u32::try_from(changes.len()).expect("bounded batch")});
         if !created.is_empty() {
             result["created_entities"] = json!(created);
         }
-        self.record("transaction_apply", &a.label);
+        self.record("transaction_apply", &a.label, tier);
         if let Some(key) = a.idempotency_key {
             if self.retries.len() == RETRY_LIMIT {
                 self.retries.pop_front();
@@ -1058,7 +1082,11 @@ impl Session {
                 engine_scene::RecoverMapCommand::new(recovered),
             )
             .map_err(scene_error)?;
-        self.record("scene_recover", engine_scene::RecoverMapCommand::LABEL);
+        self.record(
+            "scene_recover",
+            engine_scene::RecoverMapCommand::LABEL,
+            Tier::Write,
+        );
         Ok(
             json!({"dry_run":false,"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"copy":copy}),
         )
@@ -1106,7 +1134,7 @@ impl Session {
         engine_scene::document::clear_map_recovery(&self.opened);
         self.baseline = text;
         self.history.mark_saved();
-        self.record("scene_save", "Save scene");
+        self.record("scene_save", "Save scene", Tier::Write);
         Ok(json!({"revision":self.history.revision().to_string(),"dirty":false}))
     }
 }

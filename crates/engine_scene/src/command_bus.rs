@@ -85,6 +85,18 @@ pub enum SceneEdit {
     UseSlashInAssetPaths {},
 }
 
+impl SceneEdit {
+    /// The edit's permission tier ([`crate::tier`]): `entity.delete` is destructive, every
+    /// other scene edit is a write.
+    #[must_use]
+    pub fn tier(&self) -> crate::tier::Tier {
+        match self {
+            Self::DeleteEntity { .. } => crate::tier::of_change("entity.delete"),
+            _ => crate::tier::Tier::Write,
+        }
+    }
+}
+
 pub(crate) mod entity_string {
     use super::SceneEntityId;
     use serde::{Deserialize, Deserializer, Serializer, de::Error};

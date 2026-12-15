@@ -61,6 +61,7 @@ pub mod starter;
 pub mod starter_art;
 #[cfg(feature = "terrain")]
 pub mod terrain;
+pub mod tier;
 #[cfg(feature = "timeline")]
 pub mod timeline;
 pub mod tween;

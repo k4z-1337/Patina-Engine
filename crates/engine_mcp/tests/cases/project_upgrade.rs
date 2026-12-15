@@ -138,6 +138,7 @@ fn a_preview_1_project_upgrades_over_mcp_then_opens_validates_plays_and_exports(
         json!({"operation": "apply", "plan_id": plan_id}),
         true,
     );
+    assert_eq!(applied["tier"], "destructive");
     tools_changed(&mut c);
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["record"], "1");

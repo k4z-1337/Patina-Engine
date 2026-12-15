@@ -151,7 +151,8 @@ pub(crate) fn call(
                 )
             })?;
             let r = fs::apply(root, &registry, &plan_id, actor).map_err(upgrade_failure)?;
-            let v = json!({"status": "applied", "record": r.record.to_string(), "backup": r.backup,
+            let v = json!({"status": "applied", "tier": engine_scene::tier::of_change("project.upgrade.apply").as_str(),
+                "record": r.record.to_string(), "backup": r.backup,
                 "files": r.files, "report_text": r.plan.to_text()});
             return Ok((v, Effect::FilesChanged));
         }

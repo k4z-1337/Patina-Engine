@@ -435,6 +435,8 @@ mod validate_apply;
 
 #[path = "cases/linked_map_recovery.rs"]
 mod linked_map_recovery;
+#[path = "cases/permission_tiers.rs"]
+mod permission_tiers;
 #[path = "cases/project_upgrade.rs"]
 mod project_upgrade;
 #[path = "cases/save_unknown_keys.rs"]

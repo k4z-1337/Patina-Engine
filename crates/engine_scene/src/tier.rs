@@ -1,0 +1,71 @@
+//! Permission tiers for commands, shared by Studio, MCP and the tests (ADR-0014 (e)).
+//!
+//! Every command declares one: `read` changes nothing; `write` changes a document and can be
+//! undone; `destructive` removes or rewrites what a person made in a way that is harder to get
+//! back (it can still be undone or restored, but loses more if done by mistake); `execute` runs
+//! code. Which commands are destructive is a decision recorded in ADR-0014: the list below is
+//! never widened silently.
+//!
+//! Until proposals exist (ADR-0014 Phase 3), a destructive command runs under the same launch
+//! grant as a write; the tier is declared, reported with each result and audited, and MCP
+//! clients see it as `destructiveHint`.
+
+use serde::{Deserialize, Serialize};
+
+/// A command's permission tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    Read,
+    Write,
+    Destructive,
+    Execute,
+}
+
+impl Tier {
+    /// The tier's stable spelling, as results, audit entries and docs give it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Destructive => "destructive",
+            Self::Execute => "execute",
+        }
+    }
+}
+
+/// A destructive command: its stable ID and what it does, for docs and audits.
+pub struct DestructiveCommand {
+    pub id: &'static str,
+    pub description: &'static str,
+}
+
+/// Today's destructive commands (ADR-0014 (e), as Peter accepted it in hub #2995). Overwriting
+/// a file is in the ADR's list too, but no command does it today: every save writes only its
+/// own document and refuses a file changed on disk since it was read.
+pub const DESTRUCTIVE_COMMANDS: &[DestructiveCommand] = &[
+    DestructiveCommand {
+        id: "entity.delete",
+        description: "Deletes an entity from the open map (a scene edit; Studio's Delete).",
+    },
+    DestructiveCommand {
+        id: "file.trash",
+        description: "Moves a project file to Trash (the Files panel's Trash).",
+    },
+    DestructiveCommand {
+        id: "project.upgrade.apply",
+        description: "Rewrites project files to the current format, with a backup (Project upgrade's Apply).",
+    },
+];
+
+/// The tier of the command with stable ID `id` that is known to change something: destructive
+/// when [`DESTRUCTIVE_COMMANDS`] lists it, otherwise write.
+#[must_use]
+pub fn of_change(id: &str) -> Tier {
+    if DESTRUCTIVE_COMMANDS.iter().any(|c| c.id == id) {
+        Tier::Destructive
+    } else {
+        Tier::Write
+    }
+}

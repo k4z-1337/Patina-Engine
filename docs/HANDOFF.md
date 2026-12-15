@@ -8531,6 +8531,25 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Remain (named):** MCP's upgrade still cannot see Studio's unsaved work. Studio takes no lock while editing, so that waits for Studio to attach to the shared host (Phase 2). Until then, Studio's saves refuse to overwrite the files an upgrade rewrote for maps and scripts (items 190–191) and prefabs (already). Materials and loop sidecars were not checked here.
     - README verified unaffected.
 
+194. **Goal 1, ADR-0014 Phase 0: a `Destructive` permission tier (hub #2995).**
+    - **Shared list:** `engine_scene::tier` holds the `Tier` type (`read`, `write`, `destructive`, `execute`) and `DESTRUCTIVE_COMMANDS`. Today it lists exactly the ADR's examples that exist:
+      - `entity.delete` (`SceneEdit::tier`);
+      - `file.trash` (the Files panel's Trash);
+      - `project.upgrade.apply`.
+    - "Overwriting a file" has no command today: every save writes only its own document and refuses a file changed on disk. Changing the list is an ADR-0014 decision.
+    - **MCP:**
+      - `tools/list` sets `destructiveHint` on `transaction_apply`, `project_file_edit` and `project_upgrade` for a writable session. It was `false` everywhere before. A read-only session lists nothing destructive.
+      - `transaction_apply` reports `tier` in its dry run and its result. A batch with a delete is destructive.
+      - `project_file_edit` reports `tier` (trash is destructive). `project_upgrade` apply reports `destructive`.
+      - `history_list` audit entries carry `tier`; an undo is a write.
+      - `docs_search` lists the destructive commands and their tools.
+    - **Not done (by design):** nothing extra gates the tier. It runs under `--write` until Phase 3's proposals. Studio's own Delete, Trash and Upgrade call the same commands, but Studio keeps no audit, so it shows no tier.
+    - **Proof:**
+      - `permission_tiers.rs` (4 tests): annotations for a writer and for a reader; a delete's dry run, result, audit and undo; trash against rename; `docs_search`.
+      - Schema unit test `each_destructive_command_has_exactly_one_tool`.
+      - The Preview 1 upgrade test asserts the apply's tier.
+    - README updated: the MCP paragraph says which commands are marked destructive and that they still run under `--write`.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8541,7 +8560,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
      - The Cold-lock item was found not reproducible (item 192).
      - An upgrade's reopen keeps the writer lock (item 192).
    - Studio does not upgrade a project an agent can write (item 193). Peter's ruling on the ADR is recorded in ADR-0014 (hub #2995).
-   - Phase 0 next: the Destructive tier (today's commands only), actor and entry IDs on history entries, actor spellings, then Studio's direct call sites onto the serializable path.
+   - The `Destructive` tier is declared, reported and audited (item 194).
+   - Phase 0 next: actor and entry IDs on history entries, actor spellings, then Studio's direct call sites onto the serializable path.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

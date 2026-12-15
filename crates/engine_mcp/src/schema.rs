@@ -78,6 +78,39 @@ pub struct Tool {
     pub access: Access,
     pub input: Value,
 }
+/// The destructive commands ([`engine_scene::tier::DESTRUCTIVE_COMMANDS`]) tool `name` can run.
+/// A tool with any is advertised with `destructiveHint`, and each call reports its own tier.
+#[must_use]
+pub fn destructive_commands(name: &str) -> &'static [&'static str] {
+    match name {
+        "transaction_apply" => &["entity.delete"],
+        "project_file_edit" => &["file.trash"],
+        "project_upgrade" => &["project.upgrade.apply"],
+        _ => &[],
+    }
+}
+
+/// `docs_search` hits for the permission tiers: each destructive command whose ID, description
+/// or tool matches `needle` (lowercase), or all of them for "destructive" or "tier".
+#[must_use]
+pub fn tier_docs(needle: &str, tools: &[&str]) -> Vec<Value> {
+    let all = ["destructive", "tier", "permission"]
+        .iter()
+        .any(|w| w.contains(needle) || needle.contains(w));
+    engine_scene::tier::DESTRUCTIVE_COMMANDS
+        .iter()
+        .filter_map(|c| {
+            let tool = tools
+                .iter()
+                .find(|t| destructive_commands(t).contains(&c.id))?;
+            (all || [c.id, c.description, tool]
+                .iter()
+                .any(|v| v.to_lowercase().contains(needle)))
+            .then(|| json!({"tier":"destructive","command":c.id,"tool":tool,"description":c.description}))
+        })
+        .collect()
+}
+
 pub fn tools() -> Vec<Tool> {
     let none = object(json!({}), &[]);
     let revision = object(
@@ -335,4 +368,31 @@ pub fn tools() -> Vec<Tool> {
     tools.extend(crate::sound_loop::tools());
     tools.push(crate::upgrade::tool());
     tools
+}
+
+#[cfg(test)]
+mod tier_tests {
+    /// Every destructive command is reachable through exactly one MCP tool, and every tool's
+    /// destructive commands are on the shared list: neither can drift from the other.
+    #[test]
+    fn each_destructive_command_has_exactly_one_tool() {
+        let tools = super::tools();
+        for command in engine_scene::tier::DESTRUCTIVE_COMMANDS {
+            let owners: Vec<_> = tools
+                .iter()
+                .filter(|t| super::destructive_commands(t.name).contains(&command.id))
+                .map(|t| t.name)
+                .collect();
+            assert_eq!(owners.len(), 1, "{}: {owners:?}", command.id);
+        }
+        for tool in &tools {
+            for id in super::destructive_commands(tool.name) {
+                assert_eq!(
+                    engine_scene::tier::of_change(id),
+                    engine_scene::tier::Tier::Destructive,
+                    "{id}"
+                );
+            }
+        }
+    }
 }

@@ -325,11 +325,14 @@ fn upgrade_workspace_call(name: &str, args: Value) -> ToolResult {
     if name == "docs_search" {
         let Search { query } = arguments(args)?;
         let query = query.to_lowercase();
-        let hits = upgrade_tools()
-            .into_iter()
+        let tools = upgrade_tools();
+        let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
+        let mut hits = tools
+            .iter()
             .filter(|t| t.name.contains(&query) || t.description.to_lowercase().contains(&query))
             .map(|t| json!({"tool":t.name,"description":t.description}))
             .collect::<Vec<_>>();
+        hits.extend(crate::schema::tier_docs(&query, &names));
         return Ok(json!({"hits":hits}));
     }
     Err(failure(

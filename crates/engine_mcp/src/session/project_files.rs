@@ -480,13 +480,19 @@ impl Session {
                 ("Undo file action", json!({"summary": summary}))
             }
         };
+        let tier = if matches!(a.op, Op::Trash) {
+            engine_scene::tier::of_change("file.trash")
+        } else {
+            engine_scene::tier::Tier::Write
+        };
         let mut out = result;
         out["dry_run"] = json!(a.dry_run);
+        out["tier"] = json!(tier.as_str());
         out["warnings"] = json!(std::mem::take(&mut self.file_warnings));
         out["scene"] = json!(self.active_map());
         out["revision"] = json!(self.history.revision().to_string());
         if !a.dry_run {
-            self.record("project_file_edit", label);
+            self.record("project_file_edit", label, tier);
         }
         Ok(out)
     }
