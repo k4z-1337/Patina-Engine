@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use engine_platform::WinitWindow;
 use glam::UVec2;
@@ -45,6 +46,12 @@ pub enum RenderInitError {
     RequestDevice(String),
     /// The adapter cannot present to the surface.
     SurfaceUnsupported,
+    /// A browser GL context cannot be restored by requesting another WebGPU device.
+    WebGlContextLost,
+    /// The application owns the overlay's GPU objects.
+    OverlayNeedsRebuild,
+    /// A registered post shader failed validation on the replacement device.
+    RestoreShader(String),
 }
 
 impl fmt::Display for RenderInitError {
@@ -53,6 +60,14 @@ impl fmt::Display for RenderInitError {
             Self::CreateSurface(e) => write!(f, "failed to create the window surface: {e}"),
             Self::NoAdapter(e) => write!(f, "no suitable GPU adapter: {e}"),
             Self::RequestDevice(e) => write!(f, "GPU device request failed: {e}"),
+            Self::WebGlContextLost => {
+                write!(f, "WebGL2 context lost: reload the canvas and renderer")
+            }
+            Self::OverlayNeedsRebuild => write!(
+                f,
+                "remove the overlay before recovery and recreate it on the new device"
+            ),
+            Self::RestoreShader(e) => write!(f, "cannot restore post shader: {e}"),
             Self::SurfaceUnsupported => write!(f, "the adapter cannot present to this surface"),
         }
     }
@@ -80,8 +95,30 @@ impl GpuContext {
     /// is really available, otherwise WebGL2.
     pub async fn new_headless(settings: &RenderSettings) -> Result<Self, RenderInitError> {
         let instance = create_instance(None).await;
-        let adapter = request_adapter(&instance, None, settings).await?;
-        let (device, queue) = request_device(&adapter).await?;
+        Self::request(instance, None, settings).await
+    }
+
+    async fn request(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'static>>,
+        settings: &RenderSettings,
+    ) -> Result<Self, RenderInitError> {
+        let mut adapter = request_adapter(&instance, surface, settings).await?;
+        let arrays = sprite_arrays_supported(
+            adapter.get_info().backend,
+            adapter.features(),
+            &adapter.limits(),
+        );
+        let (device, queue) = match request_device(&adapter, arrays).await {
+            Err(error) if arrays => {
+                log::warn!(
+                    "engine_render: optional sprite arrays unavailable ({error}), retrying bounded"
+                );
+                adapter = request_adapter(&instance, surface, settings).await?;
+                request_device(&adapter, false).await?
+            }
+            result => result?,
+        };
         Ok(Self {
             instance,
             adapter,
@@ -110,16 +147,46 @@ impl GpuContext {
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|e| RenderInitError::CreateSurface(e.to_string()))?;
-        let adapter = request_adapter(&instance, Some(&surface), settings).await?;
-        let (device, queue) = request_device(&adapter).await?;
-        let gpu = Self {
-            instance,
-            adapter,
-            device,
-            queue,
-        };
+        let gpu = Self::request(instance, Some(&surface), settings).await?;
         let state = SurfaceState::new(&gpu, window, surface, size, vsync, settings)?;
         Ok((gpu, state))
+    }
+
+    /// The renderer owns the device's loss callback. The callback may run on
+    /// a driver thread, so leave all rebuilding to the next frame boundary.
+    pub(crate) fn watch_loss(&self) -> Arc<AtomicBool> {
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&lost);
+        self.device
+            .set_device_lost_callback(move |reason, message| {
+                flag.store(true, Ordering::Release);
+                log::warn!("engine_render: device lost ({reason:?}): {message}");
+            });
+        lost
+    }
+
+    /// Request a fresh adapter, device and queue on the original instance.
+    /// This keeps a browser canvas on its original backend. External resources
+    /// must be rebuilt on the returned device. See [`crate::Renderer::recreate_device`].
+    pub async fn recreate_device(
+        &self,
+        surface: Option<&SurfaceState>,
+        settings: &RenderSettings,
+    ) -> Result<Self, RenderInitError> {
+        #[cfg(target_family = "wasm")]
+        if self.backend() == wgpu::Backend::Gl {
+            return Err(RenderInitError::WebGlContextLost);
+        }
+        Self::request(self.instance.clone(), surface.map(|s| &s.surface), settings).await
+    }
+
+    /// True only for devices that granted the whole native sprite table.
+    pub fn supports_sprite_arrays(&self) -> bool {
+        sprite_arrays_supported(
+            self.backend(),
+            self.device.features(),
+            &self.device.limits(),
+        )
     }
 
     /// Backend in use (`Dx12`, `Vulkan`, `Metal`, `Gl`, `BrowserWebGpu`).
@@ -194,20 +261,47 @@ fn required_limits(backend: wgpu::Backend, available: wgpu::Limits) -> wgpu::Lim
     }
 }
 
+/// A batching threshold, never an image limit. Larger sets use texture runs.
+pub(crate) const SPRITE_ARRAY_SIZE: u16 = 256;
+
+fn array_features() -> wgpu::Features {
+    wgpu::Features::TEXTURE_BINDING_ARRAY
+        | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+}
+
+fn sprite_arrays_supported(
+    backend: wgpu::Backend,
+    features: wgpu::Features,
+    limits: &wgpu::Limits,
+) -> bool {
+    !cfg!(target_family = "wasm")
+        && matches!(
+            backend,
+            wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal
+        )
+        && features.contains(array_features())
+        && limits.max_binding_array_elements_per_shader_stage >= u32::from(SPRITE_ARRAY_SIZE)
+}
+
 async fn request_device(
     adapter: &wgpu::Adapter,
+    arrays: bool,
 ) -> Result<(wgpu::Device, wgpu::Queue), RenderInitError> {
+    let backend = adapter.get_info().backend;
+    let mut limits = required_limits(backend, adapter.limits());
+    let mut features = wgpu::Features::empty();
+    if cfg!(feature = "profiling") && backend != wgpu::Backend::Gl {
+        features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    }
+    if arrays {
+        features |= array_features();
+        limits.max_binding_array_elements_per_shader_stage = u32::from(SPRITE_ARRAY_SIZE);
+    }
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("engine_render_device"),
-            required_features: if cfg!(feature = "profiling")
-                && adapter.get_info().backend != wgpu::Backend::Gl
-            {
-                adapter.features() & wgpu::Features::TIMESTAMP_QUERY
-            } else {
-                wgpu::Features::empty()
-            },
-            required_limits: required_limits(adapter.get_info().backend, adapter.limits()),
+            required_features: features,
+            required_limits: limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -296,6 +390,21 @@ impl SurfaceState {
             config,
             needs_reconfigure: false,
         })
+    }
+
+    /// Reuse the existing window/canvas, checking the replacement adapter
+    /// before configuring it. Never present with a stale format or alpha mode.
+    pub(crate) fn rebind(&mut self, gpu: &GpuContext) -> Result<(), RenderInitError> {
+        let caps = self.surface.get_capabilities(&gpu.adapter);
+        if !caps.formats.contains(&self.config.format)
+            || !caps.alpha_modes.contains(&self.config.alpha_mode)
+            || self.size().max_element() > gpu.max_texture_dimension()
+        {
+            return Err(RenderInitError::SurfaceUnsupported);
+        }
+        self.surface.configure(&gpu.device, &self.config);
+        self.needs_reconfigure = false;
+        Ok(())
     }
 
     /// Swapchain format.
@@ -392,6 +501,26 @@ mod tests {
         assert_eq!(gl.max_compute_workgroup_size_x, 0);
         assert_eq!(gl.max_storage_buffers_per_shader_stage, 0);
         assert_eq!(gl.max_texture_dimension_2d, 8192);
+    }
+
+    #[test]
+    fn sprite_arrays_require_native_non_uniform_indexing_and_a_full_table() {
+        use wgpu::Backend::{BrowserWebGpu, Gl, Vulkan};
+        let mut limits = wgpu::Limits::default();
+        let features = array_features();
+        assert!(!sprite_arrays_supported(Vulkan, features, &limits));
+        limits.max_binding_array_elements_per_shader_stage = u32::from(SPRITE_ARRAY_SIZE);
+        assert!(!sprite_arrays_supported(Gl, features, &limits));
+        assert!(!sprite_arrays_supported(BrowserWebGpu, features, &limits));
+        assert!(!sprite_arrays_supported(
+            Vulkan,
+            wgpu::Features::TEXTURE_BINDING_ARRAY,
+            &limits
+        ));
+        assert_eq!(
+            sprite_arrays_supported(Vulkan, features, &limits),
+            !cfg!(target_family = "wasm")
+        );
     }
 
     #[test]

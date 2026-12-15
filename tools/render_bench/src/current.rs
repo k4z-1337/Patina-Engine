@@ -14,6 +14,8 @@ use engine_render::{
 };
 use glam::{IVec2, Mat2, UVec2, Vec2, Vec3};
 
+use std::sync::{Arc, OnceLock};
+
 use crate::report::Environment;
 use crate::scene::Scene;
 use crate::{Bench, Options};
@@ -26,6 +28,7 @@ pub struct Current {
     texture: wgpu::Texture,
     target: ExternalTarget,
     last: RenderFrameStats,
+    gpu_error: Arc<OnceLock<String>>,
     /// Sprites only (no lights, no UI): may be resized.
     plain: bool,
 }
@@ -58,6 +61,12 @@ fn output(renderer: &Renderer, size: UVec2) -> (wgpu::Texture, ExternalTarget) {
     (texture, target)
 }
 
+fn watch_errors(device: &wgpu::Device, error: Arc<OnceLock<String>>) {
+    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        let _ = error.set(e.to_string());
+    }));
+}
+
 impl Bench for Current {
     const RENDERER: &'static str = "current";
     type Device = GpuContext;
@@ -78,7 +87,7 @@ impl Bench for Current {
         .map_err(|e| e.to_string())
     }
 
-    fn new(gpu: GpuContext, scene: &Scene, _options: &Options) -> Result<Self, String> {
+    fn new(gpu: GpuContext, scene: &Scene, options: &Options) -> Result<Self, String> {
         let [r, g, b, a] = scene.clear;
         let viewport = ViewportConfig {
             internal_size: UVec2::new(scene.width, scene.height),
@@ -201,7 +210,14 @@ impl Bench for Current {
             },
             viewport: viewport.clone(),
         });
-        let renderer = Renderer::new(gpu, None, &viewport);
+        // Release builds log uncaptured errors, but a benchmark must never
+        // report a fast empty frame after a validation failure.
+        let gpu_error = Arc::new(OnceLock::new());
+        watch_errors(&gpu.device, gpu_error.clone());
+        let mut renderer = Renderer::new(gpu, None, &viewport);
+        if options.table_mode == "bounded" {
+            renderer.use_bounded_sprite_batches();
+        }
         let (texture, target) = output(&renderer, UVec2::new(scene.width, scene.height));
         Ok(Self {
             renderer,
@@ -210,6 +226,7 @@ impl Bench for Current {
             texture,
             target,
             last: RenderFrameStats::default(),
+            gpu_error,
             plain: scene.lights.is_empty() && scene.ui.is_empty(),
         })
     }
@@ -230,7 +247,8 @@ impl Bench for Current {
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .map(|_| ())
-            .map_err(|e| format!("device poll: {e}"))
+            .map_err(|e| format!("device poll: {e}"))?;
+        self.gpu_error.get().map_or(Ok(()), |e| Err(e.clone()))
     }
 
     fn capture(&mut self) -> Result<Vec<u8>, String> {
@@ -240,7 +258,15 @@ impl Bench for Current {
     fn environment(&self) -> Environment {
         Environment::from_adapter(
             &self.renderer.gpu().adapter.get_info(),
-            format!("engine_render (scale {})", self.last.scale),
+            format!(
+                "engine_render (scale {}, {})",
+                self.last.scale,
+                if self.renderer.sprite_batcher().using_texture_array() {
+                    "binding array"
+                } else {
+                    "bounded"
+                }
+            ),
         )
     }
 
@@ -272,6 +298,35 @@ impl Bench for Current {
             .ok_or("no extracted view")?;
         view.viewport.internal_size = size;
         (self.texture, self.target) = output(&self.renderer, size);
+        Ok(())
+    }
+}
+
+impl Current {
+    /// Destroy the actual device, wait for the callback, and replace the
+    /// harness-owned output before allowing another frame.
+    pub fn lose_and_recover_device(&mut self) -> Result<(), String> {
+        let old = self.renderer.gpu().device.clone();
+        old.destroy();
+        self.wait_idle()?;
+        if !self.renderer.is_device_lost() || self.frame().is_ok() {
+            return Err("lost device was not detected or accepted a frame".into());
+        }
+        let viewport = &self
+            .render_world
+            .get::<ExtractedView>()
+            .ok_or("no view")?
+            .viewport;
+        pollster::block_on(
+            self.renderer
+                .recreate_device(&RenderSettings::default(), viewport),
+        )
+        .map_err(|e| e.to_string())?;
+        if self.renderer.is_device_lost() || old == self.renderer.gpu().device {
+            return Err("replacement device unavailable".into());
+        }
+        watch_errors(&self.renderer.gpu().device, self.gpu_error.clone());
+        (self.texture, self.target) = output(&self.renderer, self.target.size);
         Ok(())
     }
 }

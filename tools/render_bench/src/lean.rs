@@ -297,8 +297,7 @@ impl Bench for Lean {
 
 impl Lean {
     /// Loses the device on purpose (`simulate_device_loss`) and recreates it with its resources
-    /// (`recreate_device_blocking`), as lean recovers from a real loss. The current renderer has
-    /// no such path: it recovers a lost surface, never a lost device.
+    /// (`recreate_device_blocking`), as lean recovers from a real loss.
     pub fn lose_and_recover_device(&mut self) -> Result<(), String> {
         self.gpu.simulate_device_loss();
         self.gpu

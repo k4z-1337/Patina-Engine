@@ -186,9 +186,26 @@ fn both_renderers_agree_through_a_resize_and_back() {
     );
 }
 
-/// Lean loses its device on purpose and recovers it with its resources, then draws the same
-/// frame as before and as the current renderer. One-sided: the current renderer has no
-/// device-loss recovery to compare (it recovers a lost surface only).
+/// Exercise a forced wgpu device loss with real textures, UI and lighting.
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn current_recovers_a_lost_device_to_the_same_pixels() {
+    for name in ["textures-256", "ui-hud", "lights-64"] {
+        let scene = render_bench::scene::build(name).expect("known scene");
+        let mut current = Current::new(
+            Current::device(false).expect("device"),
+            &scene,
+            &options(name, "native", false),
+        )
+        .expect("current");
+        let before = draw(&mut current);
+        current.lose_and_recover_device().expect("recovery");
+        let after = draw(&mut current);
+        assert!(before == after, "{name} changed after device recovery");
+        assert_eq!(current.drawn(), u64::try_from(scene.sprites.len()).unwrap());
+    }
+}
+
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn lean_recovers_a_lost_device_to_the_same_pixels() {
@@ -271,4 +288,70 @@ fn pipelined_frames_run_and_gpu_time_is_measured_or_explained() {
         (256, 65_536, 65_536)
     );
     assert_eq!(lean.environment.vendor_id, current.environment.vendor_id);
+}
+
+/// Compare complete readbacks on ordinary (unsorted) input. Include one more
+/// visible image than the table holds so fallback cannot silently drop it.
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn current_texture_arrays_match_bounded_order_and_fall_back_over_capacity() {
+    for name in ["textures-31", "textures-256", "textures-257", "sprites-10k"] {
+        let source = if name == "textures-257" {
+            "textures-256"
+        } else {
+            name
+        };
+        let mut scene = render_bench::scene::build(source).unwrap();
+        if name == "textures-257" {
+            scene.images.push(scene.images[0].clone());
+            scene.sprites.push(render_bench::scene::Sprite {
+                image: 256,
+                pos: [4, 4],
+                id: u64::MAX,
+                layer: 1,
+                ..scene.sprites[0]
+            });
+        }
+        let gpu = Current::device(false).expect("device");
+        let arrays_supported = gpu.supports_sprite_arrays();
+        let arrays = arrays_supported && name != "textures-257";
+        let mut native = Current::new(gpu, &scene, &options(source, "native", false)).unwrap();
+        let mut bounded = Current::new(
+            Current::device(false).unwrap(),
+            &scene,
+            &options(source, "bounded", false),
+        )
+        .unwrap();
+        let reference = draw(&mut bounded);
+        let bounded_draws = bounded.frame().unwrap();
+        let expected = if arrays { 2 } else { bounded_draws };
+        assert!(bounded_draws > 2);
+        for _ in 0..2 {
+            assert_eq!(native.frame().unwrap(), expected, "{name}");
+            native.wait_idle().unwrap();
+            assert_eq!(native.drawn(), u64::try_from(scene.sprites.len()).unwrap());
+            assert!(
+                native.capture().unwrap() == reference,
+                "different pixels in {name}"
+            );
+        }
+        // Cull the 257th image, leaving a smaller table. Expanding the
+        // viewport must select bounded batches again with no stale slots.
+        if name == "textures-257" {
+            for renderer in [&mut native, &mut bounded] {
+                renderer.resize(320, 180).unwrap();
+            }
+            assert!(draw(&mut native) == draw(&mut bounded));
+            assert!(
+                native.drawn() > 16 && native.drawn() < u64::try_from(scene.sprites.len()).unwrap()
+            );
+            if arrays_supported {
+                assert_eq!(native.frame().unwrap(), 2);
+            }
+            native.resize(scene.width, scene.height).unwrap();
+            assert_eq!(native.frame().unwrap(), bounded_draws);
+            native.wait_idle().unwrap();
+            assert!(native.capture().unwrap() == reference);
+        }
+    }
 }

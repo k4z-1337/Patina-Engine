@@ -9469,3 +9469,35 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+### Codex branch: renderer ports (codex-renderer-ports)
+
+Goal 5, 2026-12-15. Ports only, no lean removal.
+
+1. Device recovery. The renderer observes wgpu loss, skips dead frames and
+   rebuilds its passes and caches on a new device. Window rendering uses the
+   async initialization path. Embedders must recreate external views and
+   overlays. WebGL2 context loss needs a reload. Mesa Vulkan and GL passed
+   forced device destruction with byte-identical 256-image, UI, lights and
+   registered post-shader readbacks. Chromium WebGPU replaced the destroyed
+   device, reproduced the sprite-mask frame and accepted input. Chromium
+   WebGPU and WebGL2 both passed the regular mask image and input checks.
+2. Native sprite arrays. The renderer chooses a full 256-view table only
+   for compatible devices and plain runs. Larger sets use bounded draws.
+   Sorting and shadow split boundaries are unchanged. GPU validation errors
+   now fail the current-renderer benchmark. Mesa Vulkan and GL passed the
+   31/256/257-image readbacks, a resize across capacity and the 10k overlap
+   test. All five release scene hashes matched c3b8d12 on each backend.
+   For 256 textures, software Vulkan went from 4,046 draws to two including
+   compositing, with median CPU submit 1,620 to 697 µs and 104 to 83 heap
+   allocations. GL stayed bounded. Chromium WebGPU recovered after a forced
+   loss and both browser backends passed the mask checks.
+3. [Review packet](renderer-head-to-head.md#renderer-ports-on-codex-renderer-ports)
+   for c3b8d12 and 41ce0ac on e930d63. Mesa Vulkan and GL each passed
+   358 renderer/UI/text/tilemap tests, 26 benchmark tests including
+   Meadowbrook, and five area-streaming tests. The standalone post cost
+   benchmark is ignored by default. Workspace fmt and scoped strict Clippy
+   passed native and wasm32. No editor or project format change. Review
+   both commits together and reconcile the README branch label at merge.
+   Hardware, macOS, Windows and full CI remain unverified. Item 222's
+   engine_gpu_2d Metal precision failure is still open. No merge or cut.

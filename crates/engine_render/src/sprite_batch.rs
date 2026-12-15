@@ -1,5 +1,7 @@
 //! Sorted, texture-grouped, instanced sprite drawing into the [`SceneTarget`].
 
+mod texture_array;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -54,7 +56,7 @@ pub struct SpritePrepareStats {
     pub culled: u32,
     /// Sprites skipped because their image is not loaded (or invalid).
     pub missing_image: u32,
-    /// Texture batches (one draw call each).
+    /// Logical texture runs. Native binding arrays can submit several runs in one draw.
     pub batches: u32,
 }
 
@@ -62,7 +64,8 @@ pub struct SpritePrepareStats {
 struct GpuImage {
     #[cfg(feature = "glyph-atlas")]
     msdf: bool,
-    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    array_compatible: bool,
     bind_group: wgpu::BindGroup,
     size: UVec2,
 }
@@ -123,6 +126,9 @@ pub struct SpriteBatcher {
     mask_instances: Vec<SpriteInstance>,
     mask_batches: Vec<MaskBatch>,
     split_batch: usize,
+    pub(crate) arrays_allowed: bool,
+    array: Option<Box<texture_array::TextureArray>>,
+    array_active: bool,
 }
 
 #[cfg(feature = "glyph-atlas")]
@@ -277,12 +283,18 @@ impl SpriteBatcher {
             mask_instances: Vec::new(),
             mask_batches: Vec::new(),
             split_batch: 0,
+            arrays_allowed: gpu.supports_sprite_arrays(),
+            array: None,
+            array_active: false,
         }
     }
 
     /// Drops the cached GPU textures of `image` (RGBA and index uploads; re-uploaded on next
     /// use). Call on `AssetEvent::Modified` / `Unloaded`.
     pub fn invalidate_image(&mut self, image: u64) {
+        if let Some(array) = &mut self.array {
+            array.invalidate(image);
+        }
         self.images.remove(&image);
         #[cfg(feature = "materials")]
         self.source_keys.remove(&image);
@@ -298,6 +310,11 @@ impl SpriteBatcher {
         self.palettes.remove(&palette);
         self.rejected_palettes.remove(&palette);
         self.palette_bind_groups.retain(|(_, p), _| *p != palette);
+    }
+
+    /// Whether this frame uses a native binding array for plain RGBA sprites.
+    pub fn using_texture_array(&self) -> bool {
+        self.array_active
     }
 
     /// Number of images currently resident on the GPU (RGBA and index uploads).
@@ -359,8 +376,18 @@ impl SpriteBatcher {
         keep_visible: bool,
     ) -> SpritePrepareStats {
         self.visible.clear();
+        let Ok(submitted) = u32::try_from(sprites.len()) else {
+            log::error!(
+                "engine_render: {} sprites exceed the u32 instance range",
+                sprites.len()
+            );
+            self.batches.clear();
+            self.split_batch = 0;
+            self.array_active = false;
+            return SpritePrepareStats::default();
+        };
         let mut stats = SpritePrepareStats {
-            submitted: sprites.len() as u32,
+            submitted,
             ..SpritePrepareStats::default()
         };
         gpu.queue.write_buffer(
@@ -405,7 +432,9 @@ impl SpriteBatcher {
                 stats.culled += 1;
                 continue;
             }
-            let slot = self.instances.len() as u32;
+            // At most one packed sprite per checked input.
+            let slot = stats.drawn;
+            stats.drawn += 1;
             self.instances.push(instance);
             if keep_visible {
                 self.visible.push(index);
@@ -429,8 +458,48 @@ impl SpriteBatcher {
         self.order = order;
         self.split_batch = split.unwrap_or(self.batches.len());
 
+        // Avoid the extra table pass on small scenes. Lit/oblique passes
+        // consume the original instance data, and masks need stencil state.
+        const MIN_ARRAY_RUNS: usize = 16;
+        self.array_active = self.arrays_allowed
+            && !keep_visible
+            && self.batches.len() >= MIN_ARRAY_RUNS
+            && self
+                .batches
+                .iter()
+                .all(|b| b.palette.is_none() && !b.mask.is_masked())
+            && self
+                .array
+                .get_or_insert_with(|| {
+                    Box::new(texture_array::TextureArray::new(
+                        &gpu.device,
+                        &self.camera_layout,
+                    ))
+                })
+                .prepare(
+                    &gpu.device,
+                    &self.sampler,
+                    &self.images,
+                    &self.batches,
+                    &mut self.instances,
+                );
+
         if self.instances.len() > self.instance_capacity {
-            self.instance_capacity = self.instances.len().next_power_of_two();
+            let Some(capacity) =
+                instance_capacity(self.instances.len(), gpu.device.limits().max_buffer_size)
+            else {
+                log::error!(
+                    "engine_render: {} visible sprites exceed the device buffer limit",
+                    stats.drawn
+                );
+                self.batches.clear();
+                self.visible.clear();
+                self.split_batch = 0;
+                self.array_active = false;
+                stats.drawn = 0;
+                return stats;
+            };
+            self.instance_capacity = capacity;
             self.instance_buffer = create_instance_buffer(&gpu.device, self.instance_capacity);
         }
         if !self.instances.is_empty() {
@@ -440,8 +509,7 @@ impl SpriteBatcher {
                 bytemuck::cast_slice(&self.instances),
             );
         }
-        stats.drawn = self.instances.len() as u32;
-        stats.batches = self.batches.len() as u32;
+        stats.batches = u32::try_from(self.batches.len()).expect("runs <= submitted sprites");
         stats
     }
 
@@ -462,7 +530,14 @@ impl SpriteBatcher {
         }
         let (view_min, view_max) = view.world_bounds();
         self.mask_order.clear();
-        self.mask_order.extend(0..masks.len() as u32);
+        let Ok(count) = u32::try_from(masks.len()) else {
+            log::error!(
+                "engine_render: {} masks exceed the u32 instance range",
+                masks.len()
+            );
+            return;
+        };
+        self.mask_order.extend(0..count);
         self.mask_order.sort_by(|&a, &b| {
             let (a, b) = (&masks[a as usize], &masks[b as usize]);
             a.channel
@@ -494,7 +569,8 @@ impl SpriteBatcher {
             let channel = mask.channel.min(engine_core::MAX_MASK_CHANNEL);
             let indexed = palette_id.is_some();
             self.ensure_mask_write_pipeline(&gpu.device, indexed, channel, graded);
-            let slot = self.mask_instances.len() as u32;
+            let slot =
+                u32::try_from(self.mask_instances.len()).expect("instances <= checked mask count");
             self.mask_instances.push(instance);
             match self.mask_batches.last_mut() {
                 Some(b)
@@ -515,7 +591,18 @@ impl SpriteBatcher {
             return;
         }
         if self.mask_instances.len() > self.mask_instance_capacity {
-            self.mask_instance_capacity = self.mask_instances.len().next_power_of_two().max(16);
+            let Some(capacity) = instance_capacity(
+                self.mask_instances.len(),
+                gpu.device.limits().max_buffer_size,
+            ) else {
+                log::error!(
+                    "engine_render: {} masks exceed the device buffer limit",
+                    self.mask_instances.len()
+                );
+                self.mask_batches.clear();
+                return;
+            };
+            self.mask_instance_capacity = capacity;
             self.mask_instance_buffer = Some(create_instance_buffer(
                 &gpu.device,
                 self.mask_instance_capacity,
@@ -670,7 +757,29 @@ impl SpriteBatcher {
         let mut draws = 0;
         let mut bound_pipeline: Option<(SpritePipelineKind, Option<u8>)> = None;
         let mut bound_ref: Option<u32> = None;
-        for batch in &self.batches[range.start.min(len)..range.end.min(len)] {
+        let batches = &self.batches[range.start.min(len)..range.end.min(len)];
+        if self.array_active
+            && let Some(array) = &self.array
+            && let Some(group) = array.group()
+            && let (Some(first), Some(last)) = (batches.first(), batches.last())
+        {
+            let start = first.instances.start.max(slots.start);
+            let end = last.instances.end.min(slots.end);
+            if start >= end {
+                return 0;
+            }
+            pass.set_pipeline(&array.pipeline);
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_bind_group(1, group, &[]);
+            pass.set_vertex_buffer(
+                0,
+                self.instance_buffer
+                    .slice(u64::from(start) * stride..u64::from(end) * stride),
+            );
+            pass.draw(0..4, 0..end - start);
+            return 1;
+        }
+        for batch in batches {
             let start = batch.instances.start.max(slots.start);
             let end = batch.instances.end.min(slots.end);
             if start >= end {
@@ -810,9 +919,7 @@ impl SpriteBatcher {
             ))
         } else {
             self.ensure_plain_image(gpu, &s.image, assets)?;
-            let view = self.images[&image]
-                ._texture
-                .create_view(&Default::default());
+            let view = self.images[&image].view.clone();
             Some((view.clone(), view))
         }
     }
@@ -856,7 +963,8 @@ impl SpriteBatcher {
         self.images.insert(
             h.id().raw(),
             GpuImage {
-                _texture: texture,
+                view: view.clone(),
+                array_compatible: false,
                 bind_group,
                 size,
                 #[cfg(feature = "glyph-atlas")]
@@ -904,7 +1012,11 @@ impl SpriteBatcher {
         Some(GpuImage {
             #[cfg(feature = "glyph-atlas")]
             msdf: kind == Some(engine_assets::GlyphImageKind::Msdf),
-            _texture: uploaded.texture,
+            view: uploaded.view,
+            #[cfg(feature = "glyph-atlas")]
+            array_compatible: kind.is_none(),
+            #[cfg(not(feature = "glyph-atlas"))]
+            array_compatible: true,
             bind_group,
             size: uploaded.size,
         })
@@ -1216,7 +1328,7 @@ fn sort_by_binding(
     binding: impl Fn(&ExtractedSprite) -> (u64, Option<u64>),
 ) {
     order.clear();
-    order.extend(0..sprites.len() as u32);
+    order.extend(0..u32::try_from(sprites.len()).expect("checked sprite count"));
     order.sort_by(|&a, &b| {
         let (a, b) = (&sprites[a as usize], &sprites[b as usize]);
         a.sort_key
@@ -1261,10 +1373,28 @@ pub(crate) fn overlaps(a_min: Vec2, a_max: Vec2, b_min: Vec2, b_max: Vec2) -> bo
     a_min.x < b_max.x && a_max.x > b_min.x && a_min.y < b_max.y && a_max.y > b_min.y
 }
 
+// Round up when possible. A device may fit the instances but not the spare slots.
+fn instance_capacity(count: usize, max_bytes: u64) -> Option<usize> {
+    let stride = u64::try_from(size_of::<SpriteInstance>()).ok()?;
+    let limit = (max_bytes / stride).min(u64::from(u32::MAX));
+    if u64::try_from(count).ok()? > limit {
+        return None;
+    }
+    let rounded = count.checked_next_power_of_two().unwrap_or(count).max(16);
+    Some(if u64::try_from(rounded).ok()? <= limit {
+        rounded
+    } else {
+        count
+    })
+}
+
 pub(crate) fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sprite_instances"),
-        size: (capacity.max(1) * std::mem::size_of::<SpriteInstance>()) as u64,
+        size: u64::try_from(capacity.max(1))
+            .expect("instance count")
+            .checked_mul(u64::try_from(size_of::<SpriteInstance>()).expect("instance stride"))
+            .expect("instance buffer size"),
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -1293,6 +1423,20 @@ mod tests {
             stable_id,
             mask_interaction: Default::default(),
         }
+    }
+
+    #[test]
+    fn instance_buffer_sizes_respect_device_and_index_limits() {
+        let stride = u64::try_from(size_of::<SpriteInstance>()).unwrap();
+        let count = usize::try_from((1_u64 << 32) / stride).unwrap();
+        assert_eq!(instance_capacity(count, 1_u64 << 32), Some(count));
+        assert_eq!(instance_capacity(count, (1_u64 << 32) - 1), None);
+        assert_eq!(
+            instance_capacity(count + 1, (1_u64 << 32) + stride),
+            Some(count + 1)
+        );
+        assert_eq!(instance_capacity(17, 32 * stride), Some(32));
+        assert_eq!(instance_capacity(usize::MAX, 1_u64 << 32), None);
     }
 
     #[test]
@@ -1356,7 +1500,7 @@ mod tests {
                 img,
                 pal,
                 SpriteMaskInteraction::NONE,
-                slot as u32,
+                u32::try_from(slot).unwrap(),
             );
         }
         assert_eq!(split, None);

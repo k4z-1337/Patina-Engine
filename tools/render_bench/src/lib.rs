@@ -93,8 +93,8 @@ pub struct Options {
     pub out: Option<String>,
     /// Where to write a PNG of the last frame.
     pub capture: Option<String>,
-    /// Lean only: `native` (the adapter's table mode) or `bounded` (one draw per texture run,
-    /// as the current renderer batches).
+    /// Requested texture mode. `native` follows adapter support and scene
+    /// eligibility. `bounded` forces one draw per texture run.
     pub table_mode: String,
     /// Hand the sprites over already in the current renderer's draw order (layer, foot,
     /// image, id) instead of as generated. Each renderer still sorts them; this isolates its
