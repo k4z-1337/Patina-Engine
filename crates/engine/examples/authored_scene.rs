@@ -1195,8 +1195,10 @@ pub(crate) fn main() {
             app.resources.insert(hit);
         }
         app.run_startup_if_needed();
+        let mut frames: u64 = 0;
         loop {
             app.tick_frame_with_dt(std::time::Duration::from_millis(17));
+            frames = frames.saturating_add(1);
             let ready = app
                 .resources
                 .get::<Cast>()
@@ -1273,6 +1275,21 @@ pub(crate) fn main() {
             }
             if std::time::Instant::now() >= deadline {
                 eprintln!("Timed out waiting for authored scene assets and hitboxes to load");
+                // How far it got, so a timeout on a machine nobody can log into says why.
+                let ticks = app
+                    .resources
+                    .get::<Cast>()
+                    .map_or_else(|| "none".to_owned(), |c| c.ticks.to_string());
+                #[cfg(feature = "destruction-2d")]
+                let destruction = app
+                    .resources
+                    .get::<Destruction2d>()
+                    .map_or_else(|| "not started".to_owned(), |d| d.tick().to_string());
+                #[cfg(not(feature = "destruction-2d"))]
+                let destruction = "not built in";
+                eprintln!(
+                    "after {frames} frames: scene ticks {ticks} of {limit}, destruction ticks {destruction}"
+                );
                 std::process::exit(1);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
