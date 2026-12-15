@@ -433,6 +433,8 @@ mod unreadable_files;
 #[path = "cases/validate_apply.rs"]
 mod validate_apply;
 
+#[path = "cases/history_entries.rs"]
+mod history_entries;
 #[path = "cases/linked_map_recovery.rs"]
 mod linked_map_recovery;
 #[path = "cases/permission_tiers.rs"]

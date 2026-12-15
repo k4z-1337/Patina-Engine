@@ -4,6 +4,8 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::IVec2;
 use serde_json::{Map, Value, json};
@@ -40,6 +42,13 @@ pub trait EditorCommand<D = SceneDocument>: Send + Sync {
 
     /// Downcast helper for `merge_with`.
     fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    /// The paths in the document this command changed, once applied ([`crate::history_path`]).
+    /// The default, the empty path, is the whole document: always safe, as it overlaps every
+    /// other path, so a command only narrows it when it knows exactly what it changed.
+    fn touched(&self) -> Vec<String> {
+        vec![String::new()]
+    }
 }
 
 /// Change the PNG reference of a visual layer as a single reusable undo operation.
@@ -73,6 +82,13 @@ impl SetTilesetCommand {
 impl EditorCommand for SetTilesetCommand {
     fn label(&self) -> &str {
         "Set layer tileset"
+    }
+    fn touched(&self) -> Vec<String> {
+        vec![crate::history_path::path(&[
+            "tile_layers",
+            &self.layer,
+            "tileset",
+        ])]
     }
     fn apply(
         &mut self,
@@ -108,6 +124,9 @@ pub struct PaintTileCommand {
     edits: Vec<(IVec2, i32)>,
     previous: BTreeMap<(i32, i32), i32>,
     label_text: String,
+    /// Painted through a terrain source, which also repaints its display layers.
+    #[cfg(feature = "terrain")]
+    painted_terrain: bool,
 }
 
 impl PaintTileCommand {
@@ -144,6 +163,8 @@ impl PaintTileCommand {
             edits,
             previous: BTreeMap::new(),
             label_text,
+            #[cfg(feature = "terrain")]
+            painted_terrain: false,
         }
     }
 }
@@ -165,6 +186,7 @@ impl EditorCommand for PaintTileCommand {
                 for (p, id) in previous {
                     self.previous.entry(p).or_insert(id);
                 }
+                self.painted_terrain = true;
                 return Ok(());
             }
             if self.terrain_required {
@@ -218,6 +240,17 @@ impl EditorCommand for PaintTileCommand {
         Ok(())
     }
 
+    /// Each painted cell, or the layer's cells when there are more than
+    /// [`crate::history_path::MAX_LISTED_CELLS`]. A terrain paint also repaints display layers,
+    /// so it touches the whole document.
+    fn touched(&self) -> Vec<String> {
+        #[cfg(feature = "terrain")]
+        if self.painted_terrain {
+            return vec![String::new()];
+        }
+        crate::history_path::cells(&self.layer_name, self.previous.keys().copied())
+    }
+
     fn merge_with(&mut self, next: &mut dyn Any) -> bool {
         let Some(other) = next.downcast_mut::<PaintTileCommand>() else {
             return false;
@@ -230,6 +263,10 @@ impl EditorCommand for PaintTileCommand {
                 self.previous.entry(k).or_insert(orig);
             }
             self.edits.extend(other.edits.iter().copied());
+            #[cfg(feature = "terrain")]
+            {
+                self.painted_terrain |= other.painted_terrain;
+            }
             true
         } else {
             false
@@ -301,6 +338,13 @@ impl PlaceEntityCommand {
 impl EditorCommand for PlaceEntityCommand {
     fn label(&self) -> &str {
         &self.label_text
+    }
+
+    fn touched(&self) -> Vec<String> {
+        self.assigned_id.map_or_else(
+            || vec![String::new()],
+            |id| vec![crate::history_path::entity(id)],
+        )
     }
 
     fn apply(
@@ -430,6 +474,23 @@ impl EditorCommand for SetPropertyCommand {
         &self.label_text
     }
 
+    /// The field, or the whole component when this set created the component's entry (its
+    /// undo removes the entry, with any field set on it since).
+    fn touched(&self) -> Vec<String> {
+        if self.had_component_entry {
+            vec![crate::history_path::field(
+                self.entity_id,
+                &self.component_id,
+                &self.field_name,
+            )]
+        } else {
+            vec![crate::history_path::component(
+                self.entity_id,
+                &self.component_id,
+            )]
+        }
+    }
+
     fn apply(
         &mut self,
         doc: &mut SceneDocument,
@@ -537,6 +598,10 @@ impl EditorCommand for DeleteEntityCommand {
         "Delete Entity"
     }
 
+    fn touched(&self) -> Vec<String> {
+        vec![crate::history_path::entity(self.entity_id)]
+    }
+
     fn apply(
         &mut self,
         doc: &mut SceneDocument,
@@ -596,6 +661,13 @@ impl RemoveComponentCommand {
 impl EditorCommand for RemoveComponentCommand {
     fn label(&self) -> &str {
         &self.label_text
+    }
+
+    fn touched(&self) -> Vec<String> {
+        vec![crate::history_path::component(
+            self.entity_id,
+            &self.component_id,
+        )]
     }
 
     fn apply(
@@ -699,12 +771,42 @@ impl EditorCommand for RecoverMapCommand {
 
 // ---------------- UndoStack ----------------
 
+/// One history entry: a command with its session-wide ID and who made it (ADR-0014 (g)).
+struct Entry<D> {
+    id: u64,
+    actor: Option<Arc<str>>,
+    command: Box<dyn EditorCommand<D>>,
+}
+
+/// A history entry as read: its ID, actor, label and the paths it touched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry<'a> {
+    /// Session-wide and never reused: unique across every history in this process.
+    pub id: u64,
+    /// Who made it, when the history was told ([`UndoStack::set_actor`]).
+    pub actor: Option<&'a str>,
+    pub label: &'a str,
+    /// [`EditorCommand::touched`].
+    pub touched: Vec<String>,
+}
+
+// The next entry ID in this process. One process hosts one session, so IDs are session-wide.
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Takes the next ID from `counter`, refusing to wrap.
+fn take_entry_id(counter: &AtomicU64) -> Result<u64, SceneSdkError> {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| SceneSdkError::Io("History entry IDs exhausted".into()))
+}
+
 /// Bounded undo/redo command history tracking save-dirty state (`EDITOR_DESIGN.md` `S7`).
 pub struct UndoStack<D = SceneDocument> {
-    done: Vec<Box<dyn EditorCommand<D>>>,
-    redone: Vec<Box<dyn EditorCommand<D>>>,
+    done: Vec<Entry<D>>,
+    redone: Vec<Entry<D>>,
     saved_depth: Option<usize>,
     revision: u64,
+    actor: Option<Arc<str>>,
 }
 
 // Studio uses Default for a new unsaved document and new() for an already-saved baseline.
@@ -725,7 +827,13 @@ impl<D> UndoStack<D> {
             redone: Vec::new(),
             saved_depth: Some(0),
             revision: 0,
+            actor: None,
         }
+    }
+
+    /// Names who makes the entries recorded from now on.
+    pub fn set_actor(&mut self, actor: &str) {
+        self.actor = Some(Arc::from(actor));
     }
 
     /// Validates and executes `command`. If `apply` returns `Err`, neither `doc` nor `UndoStack`
@@ -748,9 +856,16 @@ impl<D> UndoStack<D> {
         mut command: Box<dyn EditorCommand<D>>,
     ) -> Result<(), SceneSdkError> {
         let revision = self.next_revision()?;
+        let id = take_entry_id(&NEXT_ENTRY_ID)?;
         command.apply(doc, registry, prefabs)?;
-        self.record_applied(command, revision);
+        self.record_applied(command, revision, id);
         Ok(())
+    }
+
+    /// An ID for an entry about to be recorded with [`Self::record_applied`]. Taken before the
+    /// change is made, so recording cannot fail after it.
+    pub(crate) fn take_entry_id() -> Result<u64, SceneSdkError> {
+        take_entry_id(&NEXT_ENTRY_ID)
     }
 
     pub(crate) fn next_revision(&self) -> Result<u64, SceneSdkError> {
@@ -764,7 +879,14 @@ impl<D> UndoStack<D> {
         self.revision
     }
 
-    pub(crate) fn record_applied(&mut self, mut command: Box<dyn EditorCommand<D>>, revision: u64) {
+    /// Records an applied `command` as entry `id`, or merges it into the newest entry (a drag),
+    /// which keeps that entry's ID.
+    pub(crate) fn record_applied(
+        &mut self,
+        mut command: Box<dyn EditorCommand<D>>,
+        revision: u64,
+        id: u64,
+    ) {
         self.revision = revision;
         // A savepoint on the discarded redo branch cannot be reached from this new history.
         if self
@@ -775,14 +897,18 @@ impl<D> UndoStack<D> {
         }
         self.redone.clear();
 
-        let merged = if let Some(top) = self.done.last_mut() {
-            top.merge_with(command.as_any_mut())
-        } else {
-            false
+        // A drag only merges into an entry the same actor made (ADR-0014 (g)).
+        let merged = match self.done.last_mut() {
+            Some(top) if top.actor == self.actor => top.command.merge_with(command.as_any_mut()),
+            _ => false,
         };
 
         if !merged {
-            self.done.push(command);
+            self.done.push(Entry {
+                id,
+                actor: self.actor.clone(),
+                command,
+            });
         } else if self.saved_depth == Some(self.done.len()) {
             // Merging mutated the top entry past the saved state!
             self.saved_depth = None;
@@ -797,15 +923,15 @@ impl<D> UndoStack<D> {
         prefabs: &PrefabRegistry,
     ) -> Result<Option<String>, SceneSdkError> {
         let revision = self.next_revision()?;
-        let Some(mut cmd) = self.done.pop() else {
+        let Some(mut entry) = self.done.pop() else {
             return Ok(None);
         };
-        let label = cmd.label().to_owned();
-        if let Err(error) = cmd.undo(doc, registry, prefabs) {
-            self.done.push(cmd);
+        let label = entry.command.label().to_owned();
+        if let Err(error) = entry.command.undo(doc, registry, prefabs) {
+            self.done.push(entry);
             return Err(error);
         }
-        self.redone.push(cmd);
+        self.redone.push(entry);
         self.revision = revision;
         Ok(Some(label))
     }
@@ -818,15 +944,15 @@ impl<D> UndoStack<D> {
         prefabs: &PrefabRegistry,
     ) -> Result<Option<String>, SceneSdkError> {
         let revision = self.next_revision()?;
-        let Some(mut cmd) = self.redone.pop() else {
+        let Some(mut entry) = self.redone.pop() else {
             return Ok(None);
         };
-        let label = cmd.label().to_owned();
-        if let Err(error) = cmd.apply(doc, registry, prefabs) {
-            self.redone.push(cmd);
+        let label = entry.command.label().to_owned();
+        if let Err(error) = entry.command.apply(doc, registry, prefabs) {
+            self.redone.push(entry);
             return Err(error);
         }
-        self.done.push(cmd);
+        self.done.push(entry);
         self.revision = revision;
         Ok(Some(label))
     }
@@ -853,13 +979,138 @@ impl<D> UndoStack<D> {
 
     /// Ordered list of undo history labels (oldest to newest) for the Undo History panel.
     pub fn history_labels(&self) -> Vec<&str> {
-        self.done.iter().map(|c| c.label()).collect()
+        self.done.iter().map(|e| e.command.label()).collect()
+    }
+
+    /// The ID of the entry Undo would undo next, without reading its touched paths.
+    pub fn next_undo_id(&self) -> Option<u64> {
+        self.done.last().map(|e| e.id)
+    }
+
+    /// The ID of the entry Redo would redo next.
+    pub fn next_redo_id(&self) -> Option<u64> {
+        self.redone.last().map(|e| e.id)
+    }
+
+    /// The entries Undo can reach, oldest first (the next to undo is last). Each entry's
+    /// touched paths are worked out as it is read: read from the back to read only the newest.
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = HistoryEntry<'_>> + ExactSizeIterator {
+        self.done.iter().map(Entry::read)
+    }
+
+    /// The entries Redo can reach, the next to redo last.
+    pub fn redo_entries(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = HistoryEntry<'_>> + ExactSizeIterator {
+        self.redone.iter().map(Entry::read)
+    }
+}
+
+impl<D> Entry<D> {
+    fn read(&self) -> HistoryEntry<'_> {
+        HistoryEntry {
+            id: self.id,
+            actor: self.actor.as_deref(),
+            label: self.command.label(),
+            touched: self.command.touched(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_ids_never_wrap() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(take_entry_id(&counter).unwrap(), u64::MAX - 1);
+        assert!(
+            take_entry_id(&counter).is_err(),
+            "u64::MAX is never handed out"
+        );
+        assert!(take_entry_id(&counter).is_err());
+    }
+
+    /// Entries keep their ID and actor through undo and redo, a drag merged into an entry keeps
+    /// its ID and adds its cells, and a new entry gets a new ID.
+    #[test]
+    fn entries_keep_their_id_actor_and_touched_paths() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Entries", 32);
+        let mut history = UndoStack::new();
+        history.set_actor("stdio:agent");
+        let paint = |x, stroke| PaintTileCommand::single("Ground", IVec2::new(x, 0), 3, stroke);
+        history
+            .execute(&mut doc, &registry, &prefabs, paint(1, Some(9)))
+            .unwrap();
+        history
+            .execute(&mut doc, &registry, &prefabs, paint(2, Some(9)))
+            .unwrap();
+        // Owned, so the history can change afterwards.
+        let read = |e: HistoryEntry<'_>| (e.id, e.actor.map(str::to_owned), e.touched);
+        assert_eq!(history.entries().len(), 1, "the drag is one entry");
+        let first = read(history.entries().next().unwrap());
+        assert_eq!(first.1.as_deref(), Some("stdio:agent"));
+        assert_eq!(
+            first.2,
+            [
+                "/tile_layers/Ground/cells/1,0",
+                "/tile_layers/Ground/cells/2,0"
+            ]
+        );
+        history.set_actor("studio");
+        history
+            .execute(&mut doc, &registry, &prefabs, paint(3, Some(9)))
+            .unwrap();
+        assert_eq!(
+            history.entries().len(),
+            2,
+            "another actor's stroke is not merged into the agent's entry"
+        );
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        history
+            .execute(&mut doc, &registry, &prefabs, paint(5, None))
+            .unwrap();
+        let second = history.entries().last().unwrap().id;
+        assert!(second > first.0);
+        assert_eq!(history.entries().last().unwrap().actor, Some("studio"));
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(history.redo_entries().last().unwrap().id, second);
+        history.redo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(history.entries().last().unwrap().id, second);
+        assert_eq!(read(history.entries().next().unwrap()), first);
+    }
+
+    /// A set that creates the component's entry touches the whole component (its undo removes
+    /// the entry); a set on an entry already there touches only its field.
+    #[test]
+    fn a_set_that_creates_its_component_touches_the_component() {
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Touched", 32);
+        let mut history = UndoStack::new();
+        let mut place = PlaceEntityCommand::custom("Rock", [1.0, 2.0], BTreeMap::new());
+        place.apply(&mut doc, &registry, &prefabs).unwrap();
+        let id = place.entity_id().unwrap();
+        let set =
+            |value: &str| SetPropertyCommand::new(id, "engine.name", "value", json!(value), None);
+        history
+            .execute(&mut doc, &registry, &prefabs, set("Boulder"))
+            .unwrap();
+        history
+            .execute(&mut doc, &registry, &prefabs, set("Pebble"))
+            .unwrap();
+        let touched: Vec<_> = history.entries().map(|e| e.touched).collect();
+        assert_eq!(
+            touched,
+            [
+                vec![crate::history_path::component(id, "engine.name")],
+                vec![crate::history_path::field(id, "engine.name", "value")]
+            ]
+        );
+    }
 
     #[test]
     fn failed_undo_and_redo_preserve_the_command_for_retry() {

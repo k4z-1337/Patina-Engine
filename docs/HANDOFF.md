@@ -8550,6 +8550,28 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The Preview 1 upgrade test asserts the apply's tier.
     - README updated: the MCP paragraph says which commands are marked destructive and that they still run under `--write`.
 
+195. **Goal 1, ADR-0014 Phase 0: history entries carry an entry ID, an actor and the paths they touched.**
+    - **Shared (`engine_scene`):**
+      - Each `UndoStack` entry has a session-wide `u64` ID. IDs come from one process-wide counter, never reused or wrapped, and are taken before the change is made. An entry keeps its ID through undo and redo, and a drag merged into it keeps it too. A drag merges only into an entry the same actor made.
+      - Each entry has an actor, from `UndoStack::set_actor`.
+      - Each entry lists the paths it touched (`EditorCommand::touched`). Paths are documented in `engine_scene::history_path`, with JSON-Pointer escaping and `overlaps`.
+      - The default path is the whole document, which is always safe. Commands that narrow it: tile paint (per cell, or the layer's cells above 4,096), entity place and delete, component set (the whole component when the set creates its entry, since its undo removes it) and remove, scene property (terrain's property is the whole document), set tileset, and batches (the union of their edits).
+      - `HistoryEntry`, `entries()` and `redo_entries()` read them.
+    - **MCP:**
+      - `history_list` lists `entries` and `redo_entries`: the last 128 of each, with `omitted`. Each gives its ID (decimal), actor, label and up to 64 touched paths, with `touched_omitted`.
+      - `transaction_apply`, `undo` and `redo` return their `entry`. It is `null` for a batch that changed nothing.
+      - Reading the next ID or the newest 128 entries never works out older entries' touched paths. Review `wf_b242a7c2-f20` caught that cost, the wrong `entry` on a no-op batch and the narrow component-creating set; all three are fixed and tested.
+      - The scene session's history uses its actor (`stdio`, then `stdio:<client>`).
+    - **Not yet:**
+      - Studio's histories record no actor (`null`); Studio's stacks go away when it attaches to the host in Phase 2.
+      - Undo by entry ID and `undo_conflict` are Phase 1–2.
+      - Non-scene stacks (material, sprite import, save archive) keep whole-document paths.
+    - **Proof:**
+      - `engine_scene` unit tests: `entry_ids_never_wrap` (near `u64::MAX`), `entries_keep_their_id_actor_and_touched_paths`, and `history_path` escaping, overlap and the large-paint cap.
+      - MCP `history_entries.rs`.
+      - `scene_recover.rs` now checks the undo result by field.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8561,11 +8583,16 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
      - An upgrade's reopen keeps the writer lock (item 192).
    - Studio does not upgrade a project an agent can write (item 193). Peter's ruling on the ADR is recorded in ADR-0014 (hub #2995).
    - The `Destructive` tier is declared, reported and audited (item 194).
-   - Phase 0 next: actor and entry IDs on history entries, actor spellings, then Studio's direct call sites onto the serializable path.
+   - History entries carry an entry ID, an actor and their touched paths (item 195).
+   - Peter's rulings (hub #2999): `project_upgrade` restore is destructive too; it is the next slice. There is no separate `--destructive` grant: until proposals exist, the tier is information and audit, not an extra gate.
+   - Phase 0 next: the restore correction, then actor spellings, then Studio's direct call sites onto the serializable path.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
-5. **Renderer decision** waits on Matthew's RTX 5080 result. Lean GPU stays frozen.
+5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
+   - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.
+   - (b) Port device-loss recovery for `GpuContext`, following `engine_gpu`'s `recreate_device`, as a small tested slice.
+   - (c) Only after both ports are proven and CI is green, remove exactly what `docs/renderer-head-to-head.md` names: `engine_gpu_2d`'s duplicated 2D passes, plus whatever of `engine_gpu` only `engine_gpu_2d` uses. Never `engine_gpu_3d` or the `engine_gpu` core it needs. The benchmark harness keeps working or is updated honestly.
 6. **Fresh versioned download** for Windows, macOS and Linux, extracted and smoke-tested, with the README and Studio screenshot current.
 
 Not in this gate: literal console, XR, store programmes, seamless server meshing, Blender-class tools.

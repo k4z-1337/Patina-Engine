@@ -112,10 +112,12 @@ fn mcp_recovers_a_map_copy_as_studio_does_as_one_undoable_entry() {
         )
     );
 
+    let undone = c.call("undo", json!({"expected_revision": "1"}), true);
     assert_eq!(
-        c.call("undo", json!({"expected_revision": "1"}), true),
-        json!({"label": "Recover crash autosave", "revision": "2"})
+        (&undone["label"], &undone["revision"]),
+        (&json!("Recover crash autosave"), &json!("2"))
     );
+    assert!(undone["entry"].is_string(), "{undone}");
     assert_eq!(
         held(&mut c),
         (json!("2"), json!(false), json!(0)),

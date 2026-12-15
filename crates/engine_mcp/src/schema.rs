@@ -326,7 +326,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "history_list",
-            description: "Inspect recent actor-attributed actions and undo/redo availability.",
+            description: "Inspect recent actor-attributed actions, and the undo and redo entries: ID, actor, label and touched paths.",
             access: Access::Read,
             input: none,
         },

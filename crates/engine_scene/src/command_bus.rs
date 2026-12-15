@@ -131,6 +131,15 @@ impl EditorCommand for ScenePropertyEdit {
     fn label(&self) -> &str {
         "Edit scene property"
     }
+    /// The property; terrain's property also repaints its display layers, so it touches the
+    /// whole document.
+    fn touched(&self) -> Vec<String> {
+        #[cfg(feature = "terrain")]
+        if self.field == crate::terrain::PROPERTY.name {
+            return vec![String::new()];
+        }
+        vec![crate::history_path::path(&["properties", &self.field])]
+    }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -352,6 +361,15 @@ impl EditorCommand for AppliedBatch {
     fn label(&self) -> &str {
         &self.label
     }
+    /// Every path its edits touched, each once, in the order first touched.
+    fn touched(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.commands
+            .iter()
+            .flat_map(|c| c.touched())
+            .filter(|p| seen.insert(p.clone()))
+            .collect()
+    }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -445,6 +463,7 @@ impl SceneTransaction<'_> {
             commands.push(cmd);
         }
         if !dry_run && !commands.is_empty() {
+            let id = UndoStack::<SceneDocument>::take_entry_id()?;
             *doc = staged;
             history.record_applied(
                 Box::new(AppliedBatch {
@@ -452,6 +471,7 @@ impl SceneTransaction<'_> {
                     commands,
                 }),
                 revision,
+                id,
             );
         }
         Ok(changes)

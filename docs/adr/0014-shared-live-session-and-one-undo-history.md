@@ -10,7 +10,7 @@ Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992
 - The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
 - (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
 
-Progress is in HANDOFF items 190–194.
+Progress is in HANDOFF items 190–195.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -496,7 +496,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 - The Cold `--write` path takes the lock. The release-and-retake window during an upgrade reopen closes. (The window is closed in HANDOFF item 192. The Cold path writes only through `publish`, which already takes the folder exclusively, and a lock file would break its empty-folder rule; one host per uncreated root moves to Phase 1's rendezvous.)
 - Add a `Destructive` tier. (Done in HANDOFF item 194: `engine_scene::tier` lists `entity.delete`, `file.trash` and `project.upgrade.apply`. No command overwrites a file today. Until proposals exist, the tier is declared, reported and audited, and still runs under `--write`.)
 - Move Studio's direct call sites onto the serializable path, and give the tileset, group and fill commands MCP-expressible forms.
-- Give history entries an actor, an entry ID and their touched paths.
+- Give history entries an actor, an entry ID and their touched paths. (Done in HANDOFF item 195, in the shared `UndoStack`; MCP lists them in `history_list`.)
 - Reconcile the actor spellings.
 
 **1. Headless shared slice.**

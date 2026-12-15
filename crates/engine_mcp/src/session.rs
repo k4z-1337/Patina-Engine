@@ -34,6 +34,33 @@ pub(crate) fn take_writer_lock(root: &Path) -> Result<File, String> {
 thread_local! {
     pub(crate) static LOCKS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+/// The most history entries `history_list` lists, newest kept, and the most touched paths it
+/// lists for one entry; it says how many more there are.
+const ENTRY_LIMIT: usize = AUDIT_LIMIT;
+const TOUCHED_LIMIT: usize = 64;
+/// History entries as `history_list` gives them, oldest first: each one's ID (decimal), actor,
+/// label and touched paths.
+fn entries<'a>(
+    all: impl DoubleEndedIterator<Item = engine_scene::HistoryEntry<'a>> + ExactSizeIterator,
+) -> Value {
+    let omitted = all.len().saturating_sub(ENTRY_LIMIT);
+    // Newest first, so an omitted entry's touched paths are never worked out.
+    let mut newest: Vec<_> = all.rev().take(ENTRY_LIMIT).collect();
+    newest.reverse();
+    let listed = newest
+        .into_iter()
+        .map(|e| {
+            let more = e.touched.len().saturating_sub(TOUCHED_LIMIT);
+            let mut v = json!({"entry":e.id.to_string(),"actor":e.actor,"label":e.label,
+                "touched":e.touched.into_iter().take(TOUCHED_LIMIT).collect::<Vec<_>>()});
+            if more > 0 {
+                v["touched_omitted"] = json!(u64::try_from(more).expect("supported host width"));
+            }
+            v
+        })
+        .collect::<Vec<_>>();
+    json!({"listed":listed,"omitted":u64::try_from(omitted).expect("supported host width")})
+}
 /// An export refusal, pointed at the entity it names when it names one.
 fn export_failure(message: String) -> Value {
     let entity = message
@@ -278,7 +305,11 @@ impl Session {
         Ok(Self {
             archive: None,
             doc,
-            history: UndoStack::new(),
+            history: {
+                let mut history = UndoStack::new();
+                history.set_actor("stdio");
+                history
+            },
             registry,
             prefabs,
             actor: "stdio".into(),
@@ -333,6 +364,7 @@ impl Session {
     }
     pub fn set_actor(&mut self, name: &str) {
         self.actor = format!("stdio:{}", name.chars().take(100).collect::<String>());
+        self.history.set_actor(&self.actor);
     }
     /// The project folder, canonical.
     pub fn root(&self) -> &Path {
@@ -897,12 +929,19 @@ impl Session {
             "history_list" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"revision":self.history.revision().to_string(),"undo_count":u64::try_from(self.history.undo_len()).expect("supported host width"),"redo_count":u64::try_from(self.history.redo_len()).expect("supported host width"),"actions":self.audit}),
+                    json!({"revision":self.history.revision().to_string(),"undo_count":u64::try_from(self.history.undo_len()).expect("supported host width"),"redo_count":u64::try_from(self.history.redo_len()).expect("supported host width"),"actions":self.audit,
+                        "entries":entries(self.history.entries()),"redo_entries":entries(self.history.redo_entries())}),
                 )
             }
             "undo" | "redo" => {
                 let a: Revision = arguments(args)?;
                 self.require_revision(&a.expected_revision)?;
+                let entry = if name == "undo" {
+                    self.history.next_undo_id()
+                } else {
+                    self.history.next_redo_id()
+                }
+                .map(|id| id.to_string());
                 let result = if name == "undo" {
                     self.history
                         .undo(&mut self.doc, &self.registry, &self.prefabs)
@@ -919,7 +958,9 @@ impl Session {
                     )
                 })?;
                 self.record(name, &label, tier);
-                Ok(json!({"label":label,"revision":self.history.revision().to_string()}))
+                Ok(
+                    json!({"label":label,"entry":entry,"revision":self.history.revision().to_string()}),
+                )
             }
             "scene_save" => {
                 let a: Revision = arguments(args)?;
@@ -1022,7 +1063,12 @@ impl Session {
             );
         }
         let created: Vec<&str> = changes.iter().filter_map(|c| c.entity.as_deref()).collect();
-        let mut result = json!({"dry_run":false,"revision":revision,"tier":tier.as_str(),
+        // A batch whose every edit changed nothing records no entry.
+        let entry = (!changes.is_empty())
+            .then(|| self.history.next_undo_id())
+            .flatten()
+            .map(|id| id.to_string());
+        let mut result = json!({"dry_run":false,"revision":revision,"tier":tier.as_str(),"entry":entry,
             "applied":u32::try_from(changes.len()).expect("bounded batch")});
         if !created.is_empty() {
             result["created_entities"] = json!(created);
