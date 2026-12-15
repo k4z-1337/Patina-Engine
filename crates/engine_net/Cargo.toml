@@ -64,6 +64,10 @@ name = "net_soak"
 required-features = ["quic"]
 
 [[example]]
+name = "net_listen"
+required-features = ["quic"]
+
+[[example]]
 name = "net_probe"
 crate-type = ["cdylib"]
 
