@@ -8896,6 +8896,19 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - The failure therefore depends on the hosted runner, and its log needs GitHub auth this machine lacks. The step now runs through `.github/scripts/report-test-failure.py`, as the macOS and Windows steps already do, so the failing test and its panic appear in the public check annotations.
     - README verified unaffected.
 
+212. **Goal 1, ADR-0014 Phase 2, slice S2: Studio's entries carry actor `studio`, and a map's revisions never restart.**
+    - Phase 2 plan, from a workflow (readers, three designs, three judges): Studio keeps its own document and history, and lends the hosted map to an embedded engine_mcp Session for each batch of agent requests. Slices S0–S6 need no ruling. S7 (Studio hosts) waits on Peter's crate-boundary ruling; nine questions are with him (hub #3014).
+    - `UndoStack::continuing()` starts a history above every revision any history in this process has reached (a process-wide high-water mark, as entry IDs already are). Past `u64::MAX` it stays there, and the next edit is refused as exhausted.
+    - Studio makes every fresh map history through `studio_history(saved)`: the sample and template opens, a new blank map, LDtk imports, Open Scene and Open Project, Discard, new map tabs, and Studio's start-up.
+      - Its entries are recorded as `studio` (Studio never set an actor before).
+      - Its revisions continue upward, so an agent's `expected_revision` from a map that was replaced, reopened or discarded never matches again (ADR-0014 (d)).
+    - Tests:
+      - `every_fresh_map_history_is_studios_and_continues_above_the_last`, over ten open paths; it fails without the fix (actor `None`).
+      - `a_continuing_history_starts_above_every_revision_before_it`.
+      - Two tile-chunk tests and an export-panel test assumed Studio's revisions start at 0; they now compare against the revision as opened.
+    - Gates: `engine_scene`, `engine_editor`, `engine_mcp` and `engine_session` suites, 692 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features) and wasm32.
+    - README verified unaffected: the Undo History panel already showed entries without an actor as Studio's.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

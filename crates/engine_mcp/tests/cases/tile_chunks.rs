@@ -93,10 +93,14 @@ fn edited(root: &Path) -> StudioState {
     let mut studio = StudioState::new_with_sample();
     studio.open_project_directory(root).unwrap();
     studio.open_project_file(MAIN);
+    let opened = studio.undo.revision();
     studio
         .paint_specific_tile_at("Collision", IVec2::new(3, 1), 8, None)
         .unwrap();
-    assert_eq!((studio.undo.revision(), studio.undo.is_dirty()), (1, true));
+    assert_eq!(
+        (studio.undo.revision(), studio.undo.is_dirty()),
+        (opened + 1, true)
+    );
     studio
 }
 
@@ -280,7 +284,11 @@ fn studio_and_mcp_refuse_the_same_tile_chunks_in_a_recovery_copy() {
                 assert_eq!(offer, Some(Ok(())), "{what}: Studio's offer");
                 assert_eq!(recovered, Ok(()), "{what}: Studio recovers");
                 assert_eq!(studio.doc, SceneDocument::from_json(&text).unwrap());
-                assert_eq!((studio.undo.revision(), studio.undo.is_dirty()), (2, true));
+                // The recovery is one more entry on the edited map's history.
+                assert_eq!(
+                    (studio.undo.revision(), studio.undo.is_dirty()),
+                    (before.1 + 1, true)
+                );
             }
         }
         assert_eq!(on_disk(), files, "{what}: Studio writes nothing");

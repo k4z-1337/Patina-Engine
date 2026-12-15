@@ -943,6 +943,8 @@ pub struct HistoryEntry<'a> {
 
 // The next entry ID in this process. One process hosts one session, so IDs are session-wide.
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+// The highest revision any history in this process has reached (see `UndoStack::continuing`).
+static REVISION_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
 
 /// Takes the next ID from `counter`, refusing to wrap.
 fn take_entry_id(counter: &AtomicU64) -> Result<u64, SceneSdkError> {
@@ -1072,6 +1074,19 @@ impl<D> UndoStack<D> {
         }
     }
 
+    /// This history, starting above every revision any history in this process has reached:
+    /// for a history that replaces another one of the same map, so an `expected_revision` read
+    /// from the old one can never match a state of the new one.
+    #[must_use]
+    pub fn continuing(mut self) -> Self {
+        // Past `u64::MAX` the start stays there, and the next edit is refused as exhausted.
+        self.revision = REVISION_HIGH_WATER
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
+        REVISION_HIGH_WATER.fetch_max(self.revision, Ordering::Relaxed);
+        self
+    }
+
     /// Names who makes the entries recorded from now on.
     pub fn set_actor(&mut self, actor: &str) {
         self.actor = Some(Arc::from(actor));
@@ -1122,6 +1137,7 @@ impl<D> UndoStack<D> {
 
     fn note(&mut self, revision: u64, entry: u64, kind: ChangeKind) {
         self.revision = revision;
+        REVISION_HIGH_WATER.fetch_max(revision, Ordering::Relaxed);
         if self.log.len() == LOG_LIMIT {
             self.log.pop_front();
             self.log_dropped = self.log_dropped.saturating_add(1);
@@ -1662,6 +1678,41 @@ mod tests {
             history.undo_entry(b1, false, &mut doc, &registry, &prefabs),
             Err(HistoryRefusal::NotFound { .. })
         ));
+    }
+
+    /// A history that replaces another continues above every revision issued before it, so
+    /// a revision read from the old one never names a state of the new one.
+    #[test]
+    fn a_continuing_history_starts_above_every_revision_before_it() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Continue", 32);
+        let paint = |history: &mut UndoStack, doc: &mut SceneDocument, t| {
+            history
+                .execute(
+                    doc,
+                    &registry,
+                    &prefabs,
+                    PaintTileCommand::single("Ground", IVec2::new(0, 0), t, None),
+                )
+                .unwrap();
+        };
+        let mut old: UndoStack = UndoStack::new();
+        for t in 1..4 {
+            paint(&mut old, &mut doc, t);
+        }
+        let fresh: UndoStack = UndoStack::new().continuing();
+        assert!(fresh.revision() > old.revision());
+        assert!(!fresh.is_dirty(), "new() stays the saved baseline");
+        assert!(
+            UndoStack::<SceneDocument>::default()
+                .continuing()
+                .is_dirty()
+        );
+        let mut next: UndoStack = UndoStack::new().continuing();
+        assert!(next.revision() > fresh.revision());
+        paint(&mut next, &mut doc, 5);
+        assert!(UndoStack::<SceneDocument>::new().continuing().revision() > next.revision());
     }
 
     /// A new edit drops its actor's own redo and what builds on it, but not what that redo

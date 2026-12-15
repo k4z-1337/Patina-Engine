@@ -370,7 +370,7 @@ mod tests {
         )
         .unwrap();
         engine_scene::command_bus::SceneTransaction {
-            expected_revision: 0,
+            expected_revision: studio.undo.revision(),
             label: "Place pilot",
             edits: &[edit],
         }

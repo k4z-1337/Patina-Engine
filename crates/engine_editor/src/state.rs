@@ -888,6 +888,21 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
     },
 ];
 
+/// A fresh history for a map Studio holds. Its entries are Studio's, and its revisions continue
+/// above any this process has issued, so an `expected_revision` read before the map was
+/// replaced, reopened or discarded never matches again (ADR-0014 (d)). `saved`: the map as
+/// held is what its file holds.
+pub(crate) fn studio_history(saved: bool) -> UndoStack {
+    let mut history = if saved {
+        UndoStack::new()
+    } else {
+        UndoStack::default()
+    }
+    .continuing();
+    history.set_actor(engine_scene::actor::STUDIO);
+    history
+}
+
 /// Editor-owned state of one open map while a different map occupies the viewport.
 struct MapTabState {
     doc: SceneDocument,
@@ -929,7 +944,7 @@ impl MapTabState {
                 .map(|l| (l.name.clone(), false))
                 .collect(),
             doc,
-            undo: UndoStack::new(),
+            undo: studio_history(true),
             camera: ViewportCamera::default(),
             cursor_tile: IVec2::ZERO,
             pending_fit_to_map: true,
@@ -1208,7 +1223,7 @@ impl StudioState {
             doc,
             registry,
             prefabs,
-            undo: UndoStack::new(),
+            undo: studio_history(true),
             validators: vec![Box::new(StudioSceneValidator)],
             problems: Vec::new(),
             selected_entity: first_npc,
@@ -1618,7 +1633,7 @@ impl StudioState {
             .tile_layers
             .first()
             .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
-        self.undo = UndoStack::default(); // Imported scene starts unsaved until written to `*.scene.json`.
+        self.undo = studio_history(false); // Imported scene starts unsaved until written to `*.scene.json`.
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
@@ -1680,7 +1695,7 @@ impl StudioState {
             .tile_layers
             .first()
             .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
-        self.undo = UndoStack::default();
+        self.undo = studio_history(false);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
@@ -2029,7 +2044,7 @@ impl StudioState {
         }
         self.doc = build_meadowbrook_sample_scene(&self.registry, &self.prefabs);
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().nth(1).copied();
         self.camera.center_world = Vec2::ZERO;
@@ -2084,7 +2099,7 @@ impl StudioState {
         self.scripts.active_script = Some(steward_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(steward_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2153,7 +2168,7 @@ impl StudioState {
         self.scripts.active_script = Some(anchor_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(anchor_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2222,7 +2237,7 @@ impl StudioState {
         self.scripts.active_script = Some(clerk_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(clerk_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2292,7 +2307,7 @@ impl StudioState {
         self.scripts.active_script = Some(gate_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(gate_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2361,7 +2376,7 @@ impl StudioState {
         self.scripts.active_script = Some(digest_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2439,7 +2454,7 @@ impl StudioState {
         self.scripts.active_script = Some(errand_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2508,7 +2523,7 @@ impl StudioState {
         self.scripts.active_script = Some(trial_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(ring_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2575,7 +2590,7 @@ impl StudioState {
             &self.prefabs,
         );
         self.sync_layer_visibility();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
@@ -3819,7 +3834,7 @@ impl StudioState {
         self.scripts.owner_entity = None;
         self.sync_layer_visibility();
         self.scene_path = path.to_path_buf();
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.pending_fit_to_map = true;
@@ -6320,7 +6335,7 @@ end
             }
         }
         self.doc = saved;
-        self.undo = UndoStack::new();
+        self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self
             .selected_entity
@@ -7471,5 +7486,67 @@ mod particle_authoring_tests {
             serde_json::from_value(after_undo[engine_scene::audio_emitter::COMPONENT].clone())
                 .unwrap();
         assert_eq!(reverted.far_px, 240.0);
+    }
+}
+
+#[cfg(test)]
+mod studio_history_tests {
+    use super::*;
+
+    /// Moves the first entity that has a transform, so the history records one entry.
+    fn edit(studio: &mut StudioState) {
+        let id = *studio
+            .doc
+            .entities
+            .iter()
+            .find(|(_, e)| e.components.contains_key("engine.transform"))
+            .expect("a placed entity")
+            .0;
+        studio
+            .set_entity_property(id, "engine.transform", "xy", json!([3.0, 4.0]), None)
+            .unwrap();
+    }
+
+    /// Every way Studio starts a map's history afresh records Studio's entries as `studio`,
+    /// and continues above every revision before it: an agent's `expected_revision` from the
+    /// map it replaced can never match the new one.
+    #[test]
+    fn every_fresh_map_history_is_studios_and_continues_above_the_last() {
+        let mut studio = StudioState::new_with_sample();
+        type Open = fn(&mut StudioState);
+        let opens: [(&str, Open); 10] = [
+            ("sample", StudioState::open_sample_scene),
+            ("trial", StudioState::open_trial_template_scene),
+            ("approach", StudioState::open_approach_template_scene),
+            ("supply", StudioState::open_supply_template_scene),
+            ("roster", StudioState::open_roster_template_scene),
+            ("digest", StudioState::open_digest_template_scene),
+            ("errand", StudioState::open_errand_notice_board_scene),
+            ("practice", StudioState::open_practice_trial_scene),
+            ("blank", |s| s.new_blank_scene("Blank", 16)),
+            ("sample again", StudioState::open_sample_scene),
+        ];
+        edit(&mut studio);
+        let mut highest = studio.undo.revision();
+        assert_eq!(
+            studio.undo.summaries()[0].actor.as_deref(),
+            Some(engine_scene::actor::STUDIO)
+        );
+        for (what, open) in opens {
+            open(&mut studio);
+            assert!(
+                studio.undo.revision() > highest,
+                "{what}: the fresh history starts above {highest}, at {}",
+                studio.undo.revision()
+            );
+            edit(&mut studio);
+            let entries = studio.undo.summaries();
+            assert_eq!(
+                entries.last().unwrap().actor.as_deref(),
+                Some(engine_scene::actor::STUDIO),
+                "{what}"
+            );
+            highest = studio.undo.revision();
+        }
     }
 }
