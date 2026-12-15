@@ -9145,6 +9145,29 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Two behaviour changes. A thumbnail must be a project-relative path. And discarding a dirty prefab tab now removes its recovery copy: before, the discarded edits came back the next time the prefab was opened.
     - Tests: five store tests in `drafts::prefab` (every refusal leaves value, revision and history alone; dry run; stale revision; undo and redo; gesture grouping and the history bound; the save conflict, both ways; no reused revision on reopen). The six `prefab_editor` tests now edit through the shared path. Removing the discard on close, the save's disk check, the dry run's copy or an edit's new revision each failed a test.
     - README verified unaffected: it names placing prefabs, and does not describe the prefab tab.
+244. **Goal 2, MCP parity, prefab editing, slice P2: `prefab_read` and `prefab_edit`, with Studio lending its prefab drafts.** An agent can now do what Studio's prefab tab does.
+    - `prefab_read` (read tier) opens a prefab `project_files` lists, as the tab does: from its file, with unsaved edits from its recovery copy as an undoable edit. It returns the draft: revision, saved, new_file, undo/redo counts, the definition (unknown keys and plugin components kept) and `recovered`.
+    - `prefab_edit` (preview or write) runs one op through `PrefabDrafts::apply` or `save`: display_name, category, thumbnail, field, add_component, remove_component, undo, redo, save. It takes `expected_revision` and `dry_run`. A save makes the saved prefab the map's defaults, as Studio's does. Edits and saves are audited. Full text and refusal codes are in `docs_search`.
+    - The session holds its own `PrefabDrafts`. `unsaved_drafts`, the unsaved summary and Files actions count them: a script rename re-points a held prefab as an unsaved edit and leaves its file alone, a prefab rename carries the draft, and Trash closes it.
+    - While Studio hosts, `LentMap.prefab_drafts` lends Studio's store, so the person and the agent share one revision, one undo and one save. After each pump Studio logs "An agent opened/edited/saved prefab" and refreshes validation.
+    - Fixes from a design review of P1:
+      - The thumbnail is checked when saved, not on each edit, so Studio can type `sprites/hero.png` through `sprites/`.
+      - A dry run returns the held revision, not one that names nothing.
+      - Closing a clean draft, or the next autosave, removes a recovery copy left from edits undone since. Closing a dirty one (its file trashed) keeps it.
+      - An edit may make a prefab of at most 16 MiB, the recovery read limit; a file of up to 32 MiB still opens.
+      - A prefab field gesture no longer registers on the map's undo stack.
+    - tools/list budget: adding the two tools would have left 2 bytes under 32 KiB. Twelve descriptions over 95 characters moved word for word into `docs_search` details (`TOOL_DOCS`), as in item 238. tools/list is 31,975 bytes with `--write --execute`.
+    - Tests:
+      - `prefab_edit` (3, stdio). Every op gives the same prefab as Studio's own apply on a twin project, and both saves write the same bytes. They also cover dry runs, refusals, the read-only session, a save refused over a file changed since it was read, a thumbnail refused at save, and Files actions.
+      - `studio_session::the_person_and_an_agent_share_unsaved_prefab_drafts`.
+      - Two more store tests.
+      - Ten wires were removed one at a time (lend swap, post-pump, register on save, held/relocated prefabs, relocated, unsaved_drafts, dry-run revision, autosave cleanup, thumbnail at save), and each failed a test.
+    - Remains:
+      - The save check compares parsed documents, so a formatting-only change on disk is overwritten. A byte baseline with a Reload op, as scripts have, is the next step.
+      - There is no op to unset a field, so a save refused for an unknown field inside a known component cannot be fixed from either host.
+      - Trashing a dirty prefab drops its draft; its recovery copy is kept, but Undo File Action does not restore the edits.
+      - Studio's open still registers the file's prefab, even when another file shares its `prefab_id`.
+    - README updated: agents can edit a prefab's name, category, thumbnail and component defaults as Studio's prefab tab does, and unsaved prefab edits are shared while Studio hosts. TODO.md MCP-4, ADR-0014's as-built note and the project-files design doc say so.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
@@ -9176,7 +9199,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Phase 2's planned slices are done: Scenario A passed in Linux CI and MCP-4 is "Partly implemented" (235). Remains: Scenario A on macOS and Windows CI (items 222 and 234), lending loop-point drafts, and telling an agent that its change stopped the person's gesture. Phase 3 (leases, scopes, approvals, activity presence) is not started.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only. **In progress.**
    - Script writing is done (items 236–242): `script_edit` edits text and Cards through Studio's own edit path, with dry run, undo, save and reload, and while Studio hosts, on Studio's own drafts.
-   - Prefab editing in progress: P1, the shared prefab draft store, is done (item 243). Next: P2, `prefab_read` and `prefab_edit` over MCP, with Studio lending its prefab drafts.
+   - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Remains, named in item 244: a byte-baseline save check with Reload, unsetting a field, and keeping a trashed dirty prefab's edits in Undo File Action. Next: set-tileset.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.

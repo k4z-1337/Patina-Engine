@@ -1173,7 +1173,8 @@ pub struct StudioState {
     /// An undo or redo from the Undo History panel waiting for the user to confirm that the
     /// entries it needs go too (ADR-0014 (g): a cascade is never silent).
     pub history_prompt: Option<HistoryPrompt>,
-    pub(crate) prefab_drafts: engine_scene::drafts::PrefabDrafts,
+    /// Open prefab tabs' drafts, shared with agents while Studio hosts the map.
+    pub prefab_drafts: engine_scene::drafts::PrefabDrafts,
     /// Cached import checks for the scene's imported sprites and tilemaps (Problems list).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) import_checks: engine_sprite::project_checks::ImportChecks,

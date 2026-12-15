@@ -555,9 +555,24 @@ pub(super) fn studio_sharing_meadowbrook() -> (
     StudioState,
     Client,
 ) {
+    studio_sharing_meadowbrook_with(|_| {})
+}
+
+/// [`studio_sharing_meadowbrook`], with `prepare` adding to the project before Studio and the
+/// agent open it.
+pub(super) fn studio_sharing_meadowbrook_with(
+    prepare: impl FnOnce(&std::path::Path),
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    StudioState,
+    Client,
+) {
     let project = super::meadowbrook::meadowbrook_copy();
     let root = project.path().canonicalize().unwrap();
     std::fs::copy(root.join(MAIN), root.join(NORTH)).unwrap();
+    prepare(&root);
     let sessions = tempfile::tempdir().unwrap();
     let dir = sessions.path().join("s");
     let mut studio = StudioState::new_with_sample();

@@ -13,9 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// How many undo entries one prefab draft keeps; the oldest goes first.
 pub const PREFAB_UNDO_LIMIT: usize = 128;
 
-/// The largest prefab a draft holds or saves, in bytes of the JSON its save writes: the same
-/// limit file actions read prefabs under ([`crate::file_ops::MAX_REFERENCE_MAP_BYTES`]).
+/// The largest prefab file a draft is opened from, in bytes: the limit file actions and the
+/// project's prefab loader read prefabs under ([`crate::file_ops::MAX_REFERENCE_MAP_BYTES`]).
 pub const MAX_PREFAB_BYTES: u64 = crate::file_ops::MAX_REFERENCE_MAP_BYTES;
+
+/// The largest prefab an edit may make, in bytes of the JSON its save writes: the limit a
+/// crash-recovery copy is read back under, so every unsaved prefab can be recovered.
+pub const MAX_PREFAB_EDIT_BYTES: u64 = crate::document::MAX_DRAFT_RECOVERY_BYTES;
 
 /// Hands out prefab draft revisions for every held prefab in this process, so a revision from a
 /// draft that was closed and opened again is never taken for the new one's. In memory only:
@@ -288,18 +292,9 @@ fn changed(
     match op {
         PrefabOp::DisplayName(name) => out.display_name = name,
         PrefabOp::Category(category) => out.category = category,
-        PrefabOp::Thumbnail(None) => out.thumbnail = None,
-        PrefabOp::Thumbnail(Some(path)) => {
-            crate::project_path::validate_rel(&path).map_err(|reason| {
-                PrefabDraftError::new(
-                    "prefab_thumbnail_invalid",
-                    format!("The thumbnail `{path}` is not a path inside the project: {reason}."),
-                    "thumbnail",
-                    "Name an image by its project-relative path, or clear the thumbnail.",
-                )
-            })?;
-            out.thumbnail = Some(path);
-        }
+        // Checked when saved ([`thumbnail_problem`]), not here: a path typed a key at a time
+        // passes through `sprites/` on its way to `sprites/hero.png`.
+        PrefabOp::Thumbnail(path) => out.thumbnail = path,
         PrefabOp::Field {
             component,
             field,
@@ -382,19 +377,37 @@ fn changed(
         })?
         .len();
     let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-    if bytes > MAX_PREFAB_BYTES {
+    if bytes > MAX_PREFAB_EDIT_BYTES {
         return Err(PrefabDraftError {
-            expected: Some(format!("at most {MAX_PREFAB_BYTES} bytes")),
+            expected: Some(format!("at most {MAX_PREFAB_EDIT_BYTES} bytes")),
             actual: Some(bytes.to_string()),
             ..PrefabDraftError::new(
                 "prefab_too_large",
-                format!("The prefab would be {bytes} bytes; at most {MAX_PREFAB_BYTES} are kept."),
+                format!(
+                    "The prefab would be {bytes} bytes; at most {MAX_PREFAB_EDIT_BYTES} are kept."
+                ),
                 "value",
                 "Keep the prefab's data smaller.",
             )
         });
     }
     Ok(out)
+}
+
+/// Why `doc`'s thumbnail may not be saved: it must name a file inside the project.
+#[cfg(not(target_family = "wasm"))]
+fn thumbnail_problem(doc: &PrefabDocument) -> Option<PrefabDraftError> {
+    let path = doc.thumbnail.as_deref()?;
+    let reason = crate::project_path::validate_rel(path).err()?;
+    Some(PrefabDraftError {
+        actual: Some(path.to_owned()),
+        ..PrefabDraftError::new(
+            "prefab_thumbnail_invalid",
+            format!("The thumbnail `{path}` is not a path inside the project: {reason}."),
+            "thumbnail",
+            "Name an image by its project-relative path, or clear the thumbnail.",
+        )
+    })
 }
 
 impl PrefabDrafts {
@@ -500,6 +513,7 @@ impl PrefabDrafts {
             ));
         }
         let held = self.drafts.get_mut(rel).ok_or_else(|| not_open(rel))?;
+        let held_revision = held.revision;
         let mut scratch;
         let draft = if dry_run {
             scratch = held.clone();
@@ -548,10 +562,12 @@ impl PrefabDrafts {
                 changed
             }
         };
-        Ok(Applied {
-            changed,
-            draft: draft.clone(),
-        })
+        let mut draft = draft.clone();
+        if dry_run {
+            // A preview's revision is the held draft's: it names no revision that exists.
+            draft.revision = held_revision;
+        }
+        Ok(Applied { changed, draft })
     }
 
     /// Drops every prefab's unsaved edits and history, and their recovery copies.
@@ -568,10 +584,16 @@ impl PrefabDrafts {
         }
     }
 
-    /// Stops holding prefab `rel` (its tab closed). Unsaved edits are dropped with it; the
-    /// caller asks first.
+    /// Stops holding prefab `rel` (its tab closed, or its file trashed). Unsaved edits are
+    /// dropped with it; the caller asks first. A clean draft's recovery copy goes too, so edits
+    /// undone after an autosave are not offered back; a dirty one's is kept, as the only copy
+    /// of edits its file was trashed with.
     pub fn close(&mut self, rel: &str) {
-        self.drafts.remove(rel);
+        if let Some(mut draft) = self.drafts.remove(rel)
+            && !draft.dirty()
+        {
+            draft.forget_recovery();
+        }
     }
 
     /// Stops holding every prefab (another project opened).
@@ -733,6 +755,9 @@ mod disk {
                     "Reopen the prefab to read the file, then make the edit again.",
                 ));
             }
+            if let Some(problem) = super::thumbnail_problem(&draft.value) {
+                return Err(problem);
+            }
             for (id, fields) in &draft.value.components {
                 if let Some(desc) = registry.get(id) {
                     desc.validate_object(fields).map_err(|e| {
@@ -769,8 +794,12 @@ mod disk {
         }
 
         /// Writes each unsaved prefab's crash-recovery copy in the project at `root`, as
-        /// Studio's one-minute autosave does. Returns a line for each that could not be written.
+        /// Studio's one-minute autosave does, and removes the copy of each draft undone back to
+        /// its file since. Returns a line for each that could not be written.
         pub fn write_recovery_under(&mut self, root: &Path) -> Vec<String> {
+            for draft in self.drafts.values_mut().filter(|d| !d.dirty()) {
+                draft.forget_recovery();
+            }
             let mut failures = Vec::new();
             for (rel, draft) in self.drafts.iter_mut().filter(|(_, d)| d.dirty()) {
                 let written = crate::project_path::confined_join(root, rel).and_then(|path| {
@@ -880,16 +909,12 @@ mod tests {
                 PrefabOp::AddComponent("x.nope".into()),
                 "prefab_component_unknown",
             ),
-            (
-                PrefabOp::Thumbnail(Some("../outside.png".into())),
-                "prefab_thumbnail_invalid",
-            ),
             (PrefabOp::Undo, "nothing_to_undo"),
             (PrefabOp::Redo, "nothing_to_redo"),
         ] {
             assert_eq!(refused(&mut d, op.clone()), code, "{op:?}");
         }
-        let big = "x".repeat(usize::try_from(MAX_PREFAB_BYTES).unwrap());
+        let big = "x".repeat(usize::try_from(MAX_PREFAB_EDIT_BYTES).unwrap());
         assert_eq!(
             refused(&mut d, PrefabOp::DisplayName(big)),
             "prefab_too_large"
@@ -923,6 +948,11 @@ mod tests {
         assert_eq!(
             dry.draft.value().components["engine.collider2d"]["sensor"],
             true
+        );
+        assert_eq!(
+            dry.draft.revision(),
+            r0,
+            "a preview names the held revision"
         );
         assert_eq!(
             d.get(REL).unwrap().revision(),
@@ -1105,6 +1135,82 @@ mod tests {
                 .code,
             "path_outside_project"
         );
+    }
+
+    /// A thumbnail is typed freely, a key at a time, and checked when saved: a path outside
+    /// the project is refused then, and the file is left alone.
+    #[test]
+    fn a_thumbnail_is_checked_when_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("prefabs")).unwrap();
+        crate_prefab().save_to_path(&root.join(REL)).unwrap();
+        let mut d = PrefabDrafts::new();
+        d.open(root, REL, &PrefabRegistry::new(), "prop.crate")
+            .unwrap();
+        let mut typed = String::new();
+        for c in "../x.png".chars() {
+            typed.push(c);
+            let op = PrefabOp::Thumbnail(Some(typed.clone()));
+            d.apply(REL, None, op, &registry(), Some(1), false).unwrap();
+        }
+        let before = std::fs::read(root.join(REL)).unwrap();
+        let refused = d.save(root, REL, None, &registry(), false).unwrap_err();
+        assert_eq!(refused.code, "prefab_thumbnail_invalid");
+        assert_eq!(refused.actual.as_deref(), Some("../x.png"));
+        assert_eq!(std::fs::read(root.join(REL)).unwrap(), before);
+        for c in "sprites/hero.png".chars() {
+            typed = if typed.starts_with('.') {
+                String::new()
+            } else {
+                typed
+            };
+            typed.push(c);
+            let op = PrefabOp::Thumbnail(Some(typed.clone()));
+            d.apply(REL, None, op, &registry(), Some(1), false).unwrap();
+        }
+        assert_eq!(d.get(REL).unwrap().history(), (1, 0), "one gesture");
+        d.save(root, REL, None, &registry(), false).unwrap();
+        let saved = PrefabDocument::from_json(&std::fs::read_to_string(root.join(REL)).unwrap());
+        assert_eq!(
+            saved.unwrap().thumbnail.as_deref(),
+            Some("sprites/hero.png")
+        );
+    }
+
+    /// Edits undone back to the file after an autosave are not offered back: closing the clean
+    /// draft, or the next autosave, removes the recovery copy. Closing a dirty draft (its file
+    /// trashed) keeps it.
+    #[test]
+    fn edits_undone_after_an_autosave_are_not_offered_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("prefabs")).unwrap();
+        let file = root.join(REL);
+        crate_prefab().save_to_path(&file).unwrap();
+        let copy = crate::document::autosave_path_for(&file);
+        let reg = PrefabRegistry::new();
+        for how in ["close", "autosave", "dirty close"] {
+            let mut d = PrefabDrafts::new();
+            d.open(root, REL, &reg, "prop.crate").unwrap();
+            let op = PrefabOp::Category("Mine".into());
+            d.apply(REL, None, op, &registry(), None, false).unwrap();
+            assert!(d.write_recovery_under(root).is_empty());
+            assert!(copy.exists(), "{how}");
+            if how != "dirty close" {
+                d.apply(REL, None, PrefabOp::Undo, &registry(), None, false)
+                    .unwrap();
+            }
+            match how {
+                "autosave" => assert!(d.write_recovery_under(root).is_empty()),
+                _ => d.close(REL),
+            }
+            assert_eq!(copy.exists(), how == "dirty close", "{how}");
+            let mut again = PrefabDrafts::new();
+            let opened = again.open(root, REL, &reg, "prop.crate").unwrap();
+            assert_eq!(opened.recovered, how == "dirty close", "{how}");
+            let _ = std::fs::remove_file(&copy);
+        }
     }
 
     /// A revision from a draft that was closed and opened again is not the new draft's.

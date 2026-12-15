@@ -35,6 +35,7 @@ struct Lender {
     materials: engine_scene::drafts::MaterialDrafts,
     sprites: engine_sprite::project::SpriteDrafts,
     scripts: engine_script::drafts::ScriptDrafts,
+    prefab_drafts: engine_scene::drafts::PrefabDrafts,
     path: PathBuf,
 }
 
@@ -58,6 +59,7 @@ impl Lender {
             scripts: engine_script::drafts::ScriptDrafts::new(
                 engine_script::scene_play::script_registry(),
             ),
+            prefab_drafts: Default::default(),
             path,
         }
     }
@@ -71,6 +73,7 @@ impl Lender {
             materials: &mut self.materials,
             sprites: &mut self.sprites,
             scripts: &mut self.scripts,
+            prefab_drafts: &mut self.prefab_drafts,
             scene_path: &self.path,
         }
     }

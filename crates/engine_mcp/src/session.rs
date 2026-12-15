@@ -416,6 +416,8 @@ pub struct Session {
     materials: crate::material::Materials,
     /// Script drafts `script_read` opened and `script_edit` changes.
     scripts: crate::script::Scripts,
+    /// Prefab drafts `prefab_read` opened and `prefab_edit` changes.
+    prefab_drafts: engine_scene::drafts::PrefabDrafts,
     sprites: crate::sprite::Sprites,
     loops: crate::sound_loop::Loops,
     retries: VecDeque<Retry>,
@@ -646,6 +648,7 @@ impl Session {
             debugger: Default::default(),
             materials: Default::default(),
             scripts,
+            prefab_drafts: Default::default(),
             loops: Default::default(),
             sprites: Default::default(),
             retries: VecDeque::new(),
@@ -671,6 +674,7 @@ impl Session {
         std::mem::swap(self.materials.drafts_mut(), map.materials);
         std::mem::swap(self.sprites.drafts_mut(), map.sprites);
         std::mem::swap(self.scripts.drafts_mut(), map.scripts);
+        std::mem::swap(&mut self.prefab_drafts, map.prefab_drafts);
         *lent = !*lent;
     }
 
@@ -793,7 +797,8 @@ impl Session {
         }
         let drafts = self.materials.unsaved().len()
             + self.sprites.unsaved().len()
-            + self.scripts.unsaved().len();
+            + self.scripts.unsaved().len()
+            + self.prefab_drafts.unsaved().len();
         if drafts > 0 {
             parts.push(format!("{drafts} unsaved draft(s)"));
         }
@@ -1169,10 +1174,14 @@ impl Session {
             let mut drafts = self.materials.unsaved();
             drafts.extend(self.sprites.unsaved());
             drafts.extend(self.scripts.unsaved());
+            drafts.extend(self.prefab_drafts.read_unsaved());
             return Ok(json!({ "drafts": drafts }));
         }
         if name == "script_edit" {
             return self.script_edit(args, tier);
+        }
+        if name == "prefab_edit" {
+            return self.prefab_edit(args, tier);
         }
         if name == "sound_loop" {
             let writable = self.writable();
@@ -1236,6 +1245,13 @@ impl Session {
             "project_files" => self.project_files(args),
             "project_file_edit" => self.project_file_edit(args),
             "script_read" => self.script_read(args),
+            "prefab_read" => crate::prefab::read(
+                &mut self.prefab_drafts,
+                &self.files,
+                &self.root,
+                &self.prefabs,
+                args,
+            ),
             "scene_validate" => {
                 let _: Empty = arguments(args)?;
                 let problems = crate::validate::scene_problems(

@@ -470,3 +470,126 @@ fn the_person_and_an_agent_share_unsaved_script_drafts() {
     assert_eq!(studio.last_error_banner, None);
     assert_eq!(std::fs::read_to_string(root.join(GUIDE)).unwrap(), again);
 }
+
+/// While Studio hosts, a prefab the agent opens and edits is Studio's own draft, and the
+/// person's edits are the agent's: one revision, one undo, one save. The agent's stale revision
+/// is refused; its save makes the prefab the map's defaults in Studio and is shown in the
+/// Console; and the person's next save is not refused for it.
+#[test]
+fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
+    use super::prefab_edit::{CRATE, write_crate};
+    use engine_scene::drafts::PrefabOp;
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            write_crate(root);
+        });
+    let logged = |s: &engine_editor::StudioState, text: &str| {
+        s.console.iter().any(|e| e.text.contains(text))
+    };
+    let sensor = json!({"path": CRATE, "dry_run": false, "op": "field",
+        "component": "engine.collider2d", "field": "sensor", "value": true});
+    let (c, (read, edited)) = agent(&mut studio, c, |c| {
+        let read = c.call("prefab_read", json!({"path": CRATE}), true);
+        let mut args = sensor.clone();
+        args["expected_revision"] = read["revision"].clone();
+        (read, c.call("prefab_edit", args, true))
+    });
+    assert_eq!(read["saved"], true, "{read}");
+    let draft = studio.prefab_drafts.get(CRATE).expect("Studio's own draft");
+    assert_eq!(edited["revision"], draft.revision().to_string());
+    assert_eq!(
+        draft.value().components["engine.collider2d"]["sensor"],
+        true
+    );
+    assert!(draft.dirty());
+    assert!(logged(
+        &studio,
+        "An agent opened prefab `prefabs/crate.prefab.json`"
+    ));
+    assert!(logged(
+        &studio,
+        "An agent edited prefab `prefabs/crate.prefab.json`"
+    ));
+
+    // The person edits in the tab: the agent reads it, and its stale revision is refused.
+    studio.open_project_file(CRATE);
+    let registry = studio.registry.clone();
+    studio
+        .prefab_drafts
+        .apply(
+            CRATE,
+            None,
+            PrefabOp::Category("People".into()),
+            &registry,
+            None,
+            false,
+        )
+        .unwrap();
+    let (c, (stale, now)) = agent(&mut studio, c, |c| {
+        let stale = c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision": edited["revision"], "dry_run": false,
+                "op": "undo"}),
+            false,
+        );
+        (stale, c.call("prefab_read", json!({"path": CRATE}), true))
+    });
+    assert_eq!(stale["code"], "revision_conflict", "{stale}");
+    assert_eq!(now["definition"]["category"], "People");
+    assert_eq!(
+        now["undo"], "2",
+        "one history: the agent's edit and the person's"
+    );
+
+    // One undo: the agent takes back the person's edit, then saves.
+    let (_c, saved) = agent(&mut studio, c, |c| {
+        let undone = c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision": now["revision"], "dry_run": false,
+                "op": "undo"}),
+            true,
+        );
+        c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision": undone["revision"], "dry_run": false,
+                "op": "save"}),
+            true,
+        )
+    });
+    assert_eq!(saved["saved_as"], "written", "{saved}");
+    let draft = studio.prefab_drafts.get(CRATE).unwrap();
+    assert!(!draft.dirty(), "Studio's draft is saved");
+    assert_eq!(
+        draft.value().category,
+        "Props",
+        "the person's edit was undone"
+    );
+    assert_eq!(
+        studio.prefabs.get("prop.crate").unwrap().components["engine.collider2d"]["sensor"],
+        true,
+        "the saved prefab is the map's defaults in Studio"
+    );
+    assert!(logged(
+        &studio,
+        "An agent saved prefab `prefabs/crate.prefab.json`"
+    ));
+
+    // The person's next save is not refused: it was the same draft's.
+    studio
+        .prefab_drafts
+        .apply(
+            CRATE,
+            None,
+            PrefabOp::Category("Mine".into()),
+            &registry,
+            None,
+            false,
+        )
+        .unwrap();
+    studio.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert_eq!(studio.last_error_banner, None);
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(CRATE)).unwrap()).unwrap();
+    assert_eq!(file["category"], "Mine");
+    assert_eq!(file["components"]["engine.collider2d"]["sensor"], true);
+}

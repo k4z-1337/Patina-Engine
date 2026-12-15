@@ -13,6 +13,7 @@ mod material;
 mod navigation;
 mod net;
 mod playtest;
+mod prefab;
 mod progress;
 mod project;
 mod protocol;

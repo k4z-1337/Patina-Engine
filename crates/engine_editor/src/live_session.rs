@@ -245,6 +245,7 @@ impl StudioState {
         // agent's file action.
         let mut sharing = self.sharing.take()?;
         let scripts = self.script_revisions();
+        let prefabs = self.prefab_revisions();
         let origin = sharing.origin;
         let active = self.undo.origin() == origin;
         let report = sharing.host.pump_with(
@@ -288,7 +289,56 @@ impl StudioState {
         }
         self.after_foreign_change(&report, active);
         self.after_foreign_scripts(&scripts);
+        self.after_foreign_prefabs(&prefabs);
         Some(report)
+    }
+
+    /// Each open prefab's revision and what it was last saved as, to tell what a pump changed.
+    fn prefab_revisions(&self) -> BTreeMap<String, (u64, engine_scene::PrefabDocument, bool)> {
+        self.prefab_drafts
+            .iter()
+            .map(|(rel, d)| {
+                (
+                    rel.clone(),
+                    (d.revision(), d.saved().clone(), d.existed_on_disk()),
+                )
+            })
+            .collect()
+    }
+
+    /// Brings Studio up to date with what agents did to its prefab drafts in a pump (`before`
+    /// is [`Self::prefab_revisions`] from before it): the Console says which prefabs an agent
+    /// opened, edited or saved, and validation catches up with a save, which made the saved
+    /// prefab the map's defaults in Studio's own lent registry. The prefab tabs read the draft
+    /// every frame.
+    fn after_foreign_prefabs(
+        &mut self,
+        before: &BTreeMap<String, (u64, engine_scene::PrefabDocument, bool)>,
+    ) {
+        let now = self.prefab_revisions();
+        if &now == before {
+            return;
+        }
+        let mut lines = Vec::new();
+        for (rel, (rev, saved, on_disk)) in &now {
+            let Some((old, was_saved, was_on_disk)) = before.get(rel) else {
+                // Revisions are unique: one held before under another path is a moved draft.
+                if !before.values().any(|(old, ..)| old == rev) {
+                    lines.push(format!("An agent opened prefab `{rel}`."));
+                }
+                continue;
+            };
+            if old != rev {
+                lines.push(format!("An agent edited prefab `{rel}`."));
+            }
+            if (was_saved, was_on_disk) != (saved, on_disk) {
+                lines.push(format!("An agent saved prefab `{rel}`."));
+            }
+        }
+        self.refresh_validation();
+        for line in lines {
+            self.log(LogLevel::Info, line);
+        }
     }
 
     /// Brings Studio up to date with what agents did to its script drafts in a pump (`before`
@@ -495,6 +545,7 @@ impl Lender for SharedMap<'_> {
                 materials: &mut s.material_drafts,
                 sprites: &mut s.sprite_drafts,
                 scripts: &mut s.scripts.drafts,
+                prefab_drafts: &mut s.prefab_drafts,
                 scene_path: &tab.scene_path,
             };
         }
@@ -508,6 +559,7 @@ impl Lender for SharedMap<'_> {
             materials: &mut s.material_drafts,
             sprites: &mut s.sprite_drafts,
             scripts: &mut s.scripts.drafts,
+            prefab_drafts: &mut s.prefab_drafts,
             scene_path: &s.scene_path,
         }
     }

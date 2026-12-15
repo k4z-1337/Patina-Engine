@@ -196,7 +196,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "sprite_place",
-            description: "Place a saved sprite clip on the canvas at world pixel coordinates. Returns the stable scene entity ID.",
+            description: "Place a saved sprite clip on the canvas.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"source":path,"sheet":{"type":"string"},"clip":{"type":"string"},"position":position,"expected_revision":rev,"dry_run":{"type":"boolean"}}),
@@ -274,13 +274,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_reimport",
-            description: "Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest.",
+            description: "Re-cook a sprite's source images.",
             access: Access::Read,
             input: read,
         },
         Tool {
             name: "sprite_import_edit",
-            description: "Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule.",
+            description: "Preview or commit sprite import settings.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"source":path,"expected_revision":rev,"dry_run":{"type":"boolean"},"expected_source_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"edit":{"oneOf":[

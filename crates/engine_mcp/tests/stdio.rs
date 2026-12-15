@@ -458,6 +458,8 @@ mod psd;
 
 #[path = "cases/net.rs"]
 mod net;
+#[path = "cases/prefab_edit.rs"]
+mod prefab_edit;
 #[path = "cases/script_edit.rs"]
 mod script_edit;
 #[path = "cases/tool_docs.rs"]

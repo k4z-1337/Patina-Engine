@@ -133,8 +133,8 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
 
 /// What a rename re-points, for the result: the open map's entities as `references` (as
 /// before), every map with its entities and whether it is rewritten on disk, and every prefab
-/// with whether it is rewritten on disk (MCP holds no prefab drafts, so always), and every
-/// recovery copy rewritten (always on disk) with the map or prefab it recovers.
+/// with whether it is rewritten on disk (or, held open by `prefab_read`, as an unsaved edit to
+/// its draft), and every recovery copy rewritten (always on disk) with the map or prefab it recovers.
 fn listed(
     open_map: &str,
     found: &ScriptReferences,
@@ -208,18 +208,21 @@ impl ProjectFileHost for Session {
         }]
     }
 
-    // MCP holds no prefab drafts: every prefab is rewritten on disk.
-    fn held_prefabs(&self, _script: &str) -> Vec<(String, bool)> {
-        Vec::new()
+    // The prefabs `prefab_read` opened; every other prefab is on disk.
+    fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
+        self.prefab_drafts.uses_script(script)
     }
 
+    // As Studio's prefab tabs: an unsaved, undoable edit to the draft.
     fn relocated_prefabs(
         &mut self,
-        _old: &str,
-        _new: &str,
-        _restrict: Option<&[engine_scene::project_files::PrefabReferences]>,
+        old: &str,
+        new: &str,
+        restrict: Option<&[engine_scene::project_files::PrefabReferences]>,
     ) -> Vec<String> {
-        Vec::new()
+        let only: Option<Vec<&str>> =
+            restrict.map(|only| only.iter().map(|p| p.prefab.as_str()).collect());
+        self.prefab_drafts.point_script(old, new, only.as_deref())
     }
 
     // The files' problems were reported when the session opened.
@@ -242,6 +245,7 @@ impl ProjectFileHost for Session {
         restrict: Option<&[MapReferences]>,
     ) -> Vec<MapReferences> {
         self.scripts.drafts_mut().relocated(old, new);
+        self.prefab_drafts.relocated(old, new);
         if kind == ProjectItemKind::MapScene && self.active_map() == old {
             self.relative = new.into();
             self.path = self.root.join(new);
@@ -277,6 +281,8 @@ impl ProjectFileHost for Session {
 
     fn removed(&mut self, rel: &str) {
         self.scripts.drafts_mut().removed(rel);
+        // As Studio closes the prefab's tab.
+        self.prefab_drafts.close(rel);
     }
 
     fn restored(&mut self, rel: &str, script_source: Option<String>) {
@@ -361,6 +367,34 @@ impl Session {
         let file = opened.as_ref().ok().map(|o| o.text.as_str());
         out["draft"] = crate::script::draft_json(&self.scripts.drafts().documents[&path], file)?;
         Ok(out)
+    }
+
+    /// `prefab_edit`: one op on a prefab draft `prefab_read` opened, through the edit path
+    /// Studio's prefab tab uses; while Studio hosts the map, on Studio's own drafts. A save makes
+    /// the saved prefab the map's defaults, as Studio's does.
+    pub(super) fn prefab_edit(
+        &mut self,
+        args: Value,
+        tier: engine_scene::tier::Tier,
+    ) -> ToolResult {
+        let writable = self.writable();
+        let edited = crate::prefab::edit(
+            &mut self.prefab_drafts,
+            &self.registry,
+            &self.root,
+            args,
+            writable,
+        )?;
+        if edited.saved
+            && let Some(path) = edited.result["path"].as_str()
+            && let Some(draft) = self.prefab_drafts.get(path)
+        {
+            self.prefabs.register(draft.saved().clone());
+        }
+        if let Some(label) = &edited.label {
+            self.record("prefab_edit", label, tier);
+        }
+        Ok(edited.result)
     }
 
     /// `script_edit`: one op on a script draft `script_read` opened, through the edit path

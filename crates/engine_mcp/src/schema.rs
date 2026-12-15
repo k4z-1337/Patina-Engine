@@ -135,6 +135,62 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 /// finds the rest here, returned as the hit's `details`.
 pub const TOOL_DOCS: &[(&str, &str)] = &[
     (
+        "debug_pins",
+        "List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio.",
+    ),
+    (
+        "material_edit",
+        "Create or replace a 2D material after validating its WGSL hooks for WebGPU and WebGL2. Dry-run returns the before/after.",
+    ),
+    (
+        "crash_inspect",
+        "List completed crash captures, or supply a debugger ID for fixed ticks, journal digest, build and hashed panic frames.",
+    ),
+    (
+        "material_read",
+        "Read a 2D material, its shader source, definition schema, revision and undo counts. An unused filename opens empty.",
+    ),
+    (
+        "sprite_import_edit",
+        "Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule.",
+    ),
+    (
+        "project_files",
+        "List project files as Studio's Files panel does, with scan notes and the next Undo File Action. Paged by path.",
+    ),
+    (
+        "nav_path",
+        "Find a bounded path over authored collision, costs, blockers and traversal links. Cell coordinates are signed.",
+    ),
+    (
+        "sprite_place",
+        "Place a saved sprite clip on the canvas at world pixel coordinates. Returns the stable scene entity ID.",
+    ),
+    (
+        "timeline_sample",
+        "Scrub the selected cutscene to a fixed tick: camera, actors, animation, weather, localized subtitle.",
+    ),
+    (
+        "ui_accessibility",
+        "Menu roles, labels, focus, values, captions, contrast and reduced motion after optional UI actions.",
+    ),
+    (
+        "sprite_reimport",
+        "Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest.",
+    ),
+    (
+        "profile_get",
+        "Read paginated CPU timing and invocation counts for the latest captured bot run in this session.",
+    ),
+    (
+        "prefab_read",
+        "Opens a prefab project_files lists (kind prefab) as Studio's prefab tab does, and returns the draft the session holds: revision (decimal), saved, new_file (made from a built-in prefab, no file yet), undo and redo (step counts), definition (prefab_id, display_name, category, thumbnail, components, and any keys this Patina does not know, kept) and recovered (unsaved edits came back from the prefab's crash-recovery copy, as an undoable edit). Disk is untouched. While Studio hosts the map, these are Studio's own prefab drafts. Refusals: not_a_prefab, path_outside_project, prefab_unreadable, prefab_not_found.",
+    ),
+    (
+        "prefab_edit",
+        "One op on a prefab prefab_read opened, at the draft's revision (expected_revision), through the edit path Studio's prefab tab uses; undoable there and here, and checked with dry_run. Ops: display_name and category (text), thumbnail (text, a project-relative image path, checked when saved; empty or absent clears it), field (component, field, value: checked against the component's schema, as schema_describe gives it), add_component (component, with its defaults), remove_component (component), undo, redo, save (writes the file and makes the saved prefab the map's defaults, unless the file changed since the draft read it; saved_as is written or unchanged). Components from a plugin this Patina lacks are kept and cannot be edited or removed. Refusals: prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB, so every unsaved prefab can be recovered), nothing_to_undo, nothing_to_redo, prefab_changed_on_disk, prefab_save_failed. While Studio hosts the map, these are Studio's own drafts: the person and the agent share one revision, one undo and one save.",
+    ),
+    (
         "script_edit",
         "One op on a script draft script_read opened, at the draft's revision (expected_revision), through the edit path Studio's Script view uses; undoable there and here, and checked with dry_run. Ops: text (the whole text, or bytes start..end replaced by text), card_say (a Say card's line: start..end of its literal_span, new text), card_bool (a true/false card: start..end of its value_span, value), card_append (a Say line, text, added to the event group at start..end), quick_fix (the fix of the diagnostic at start..end), undo, redo, save (writes the file unless it changed since the draft read it; saved_as is written, kept or kept_newer), reload (holds the file's current text as saved; undo brings the draft's back). Spans are byte offsets from the draft's diagnostics and cards. Refusals: script_not_held, revision_conflict, script_span_invalid, script_card_not_found, script_cards_stale, script_no_quick_fix, script_nothing_to_undo, script_nothing_to_redo, script_too_large (256 KiB), script_changed_on_disk, script_unchecked_baseline, script_save_failed. While Studio hosts the map, these are Studio's own drafts: the person and the agent share one revision, one undo and one record of the file.",
     ),
@@ -144,7 +200,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "unsaved_drafts",
-        "This session's unsaved material, sprite-source and script drafts (path, revision, text or import settings), as Studio's unsaved-changes prompt reads them.",
+        "This session's unsaved material, sprite-source, script and prefab drafts (path, revision, text, import settings or prefab definition), as Studio's unsaved-changes prompt reads them.",
     ),
     (
         "ai_explain",
@@ -357,7 +413,7 @@ pub fn tools() -> Vec<Tool> {
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
-            description: "List completed crash captures, or supply a debugger ID for fixed ticks, journal digest, build and hashed panic frames.",
+            description: "List crash captures, or inspect one by debugger ID.",
             access: Access::Read,
             input: object(
                 json!({"id":{"type":"string","pattern":"^DBG-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{6}$"}}),
@@ -412,7 +468,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_files",
-            description: "List project files as Studio's Files panel does, with scan notes and the next Undo File Action. Paged by path.",
+            description: "List project files as Studio's Files panel does.",
             access: Access::Read,
             input: object(
                 json!({"after":string(),"limit":{"type":"integer","minimum":1,"maximum":512}}),
@@ -469,7 +525,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "timeline_sample",
-            description: "Scrub the selected cutscene to a fixed tick: camera, actors, animation, weather, localized subtitle.",
+            description: "Scrub the selected cutscene to a fixed tick.",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"tick":{"type":"integer","minimum":0,"maximum":36000}}),
@@ -478,7 +534,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "nav_path",
-            description: "Find a bounded path over authored collision, costs, blockers and traversal links. Cell coordinates are signed.",
+            description: "Find a bounded path over authored collision.",
             access: Access::Read,
             input: object(
                 json!({"from":pair(),"to":pair(),"max_expansions":{"type":"integer","minimum":1,"maximum":crate::navigation::MAX_EXPANSIONS}}),
@@ -511,7 +567,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "profile_get",
-            description: "Read paginated CPU timing and invocation counts for the latest captured bot run in this session.",
+            description: "Read CPU timing of the latest captured bot run.",
             access: Access::Read,
             input: object(
                 json!({"run_id":decimal(),"first_frame":{"type":"integer","minimum":1,"maximum":600},"limit":{"type":"integer","minimum":1,"maximum":16}}),
@@ -558,6 +614,7 @@ pub fn tools() -> Vec<Tool> {
     tools.extend(crate::debugger::tools());
     tools.extend(crate::destruction::tools());
     tools.extend(crate::material::tools());
+    tools.extend(crate::prefab::tools());
     tools.extend(crate::script::tools());
     tools.extend(crate::sprite::tools());
     tools.extend(crate::sound_loop::tools());

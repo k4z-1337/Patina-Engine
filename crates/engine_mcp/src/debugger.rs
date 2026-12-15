@@ -105,7 +105,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "debug_pins",
-            description: "List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio.",
+            description: "Local DBG-* world-comment pins shared with Studio.",
             access: Access::PreviewOrWrite,
             input: json!({
                 "type": "object",

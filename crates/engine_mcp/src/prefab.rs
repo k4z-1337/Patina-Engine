@@ -1,0 +1,251 @@
+//! Prefabs over MCP: `prefab_read` and `prefab_edit`, on the same draft store and edit path as
+//! Studio's prefab tab ([`engine_scene::drafts::PrefabDrafts`]).
+use crate::{
+    schema::{Access, Tool},
+    session::{arguments, decimal, failure},
+};
+use engine_scene::drafts::prefab::SaveOutcome;
+use engine_scene::drafts::{PrefabDraft, PrefabDraftError, PrefabDrafts, PrefabOp};
+use engine_scene::{ComponentRegistry, PrefabRegistry};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// A shared-store refusal as MCP's structured error.
+pub(crate) fn refusal(e: PrefabDraftError) -> Value {
+    let mut v = failure(e.code, e.message, e.field, e.hint);
+    if let Some(expected) = e.expected {
+        v["expected"] = json!(expected);
+    }
+    if let Some(actual) = e.actual {
+        v["actual"] = json!(actual);
+    }
+    v
+}
+
+/// A count as a decimal string, as every MCP count that may grow is sent.
+fn count(n: usize) -> String {
+    u64::try_from(n).map_or_else(|_| u64::MAX.to_string(), |n| n.to_string())
+}
+
+/// The held draft as `prefab_read` and `prefab_edit` return it.
+pub(crate) fn draft_json(draft: &PrefabDraft) -> Value {
+    let (undo, redo) = draft.history();
+    json!({
+        "revision": draft.revision().to_string(),
+        "saved": !draft.dirty(),
+        "new_file": !draft.existed_on_disk(),
+        "undo": count(undo),
+        "redo": count(redo),
+        "definition": draft.value(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    path: String,
+}
+
+/// `prefab_read`: opens prefab `path` as Studio's prefab tab does (with unsaved edits from its
+/// crash-recovery copy as an undoable edit) and returns the draft. Disk is untouched.
+pub(crate) fn read(
+    drafts: &mut PrefabDrafts,
+    files: &engine_scene::project_files::ProjectExplorerState,
+    root: &Path,
+    prefabs: &PrefabRegistry,
+    args: Value,
+) -> Result<Value, Value> {
+    let a: Read = arguments(args)?;
+    let path = a.path.replace('\\', "/");
+    let mut recovered = false;
+    if !drafts.contains(&path) {
+        let entry = files
+            .entries
+            .get(&path)
+            .filter(|e| e.kind == engine_scene::project_files::ProjectItemKind::Prefab)
+            .ok_or_else(|| {
+                failure(
+                    "not_a_prefab",
+                    format!("`{path}` is not a prefab the project lists."),
+                    "path",
+                    "Choose a path project_files lists with kind `prefab`.",
+                )
+            })?;
+        let id = entry
+            .placeable_prefab
+            .clone()
+            .unwrap_or_else(|| path.clone());
+        recovered = drafts
+            .open(root, &path, prefabs, &id)
+            .map_err(refusal)?
+            .recovered;
+    }
+    let draft = drafts.get(&path).ok_or_else(|| refusal_not_open(&path))?;
+    let mut out = draft_json(draft);
+    out["path"] = json!(path);
+    out["recovered"] = json!(recovered);
+    Ok(out)
+}
+
+fn refusal_not_open(path: &str) -> Value {
+    failure(
+        "prefab_not_open",
+        format!("Prefab `{path}` is not open."),
+        "path",
+        "Read it with prefab_read first.",
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Op {
+    DisplayName,
+    Category,
+    Thumbnail,
+    Field,
+    AddComponent,
+    RemoveComponent,
+    Undo,
+    Redo,
+    Save,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    path: String,
+    expected_revision: String,
+    dry_run: bool,
+    op: Op,
+    text: Option<String>,
+    component: Option<String>,
+    field: Option<String>,
+    value: Option<Value>,
+}
+
+fn missing(field: &'static str, op: &str) -> Value {
+    failure(
+        "invalid_arguments",
+        format!("`{op}` needs `{field}`."),
+        field,
+        "Read the tool's input schema in docs_search(\"prefab_edit\").",
+    )
+}
+
+/// What `prefab_edit` returns, its audit-log line when it changed something, and the prefab
+/// it saved, for the session to use as the map's defaults.
+pub(crate) struct Edited {
+    pub(crate) result: Value,
+    pub(crate) label: Option<String>,
+    pub(crate) saved: bool,
+}
+
+/// `prefab_edit`: one op on held prefab `path`, through the shared edit path.
+pub(crate) fn edit(
+    drafts: &mut PrefabDrafts,
+    registry: &ComponentRegistry,
+    root: &Path,
+    args: Value,
+    writable: bool,
+) -> Result<Edited, Value> {
+    let a: Edit = arguments(args)?;
+    if !a.dry_run && !writable {
+        return Err(failure(
+            "permission_denied",
+            "Read-only session",
+            "prefab",
+            "Launch with --write to commit prefab edits.",
+        ));
+    }
+    let rel = a.path.replace('\\', "/");
+    let expected = Some(decimal(&a.expected_revision, "expected_revision")?);
+    let name = match a.op {
+        Op::DisplayName => "display_name",
+        Op::Category => "category",
+        Op::Thumbnail => "thumbnail",
+        Op::Field => "field",
+        Op::AddComponent => "add_component",
+        Op::RemoveComponent => "remove_component",
+        Op::Undo => "undo",
+        Op::Redo => "redo",
+        Op::Save => "save",
+    };
+    let component = || {
+        a.component
+            .clone()
+            .ok_or_else(|| missing("component", name))
+    };
+    let text = || a.text.clone().ok_or_else(|| missing("text", name));
+    let (mut result, changed, saved) = if let Op::Save = a.op {
+        let outcome = drafts
+            .save(root, &rel, expected, registry, a.dry_run)
+            .map_err(refusal)?;
+        let draft = drafts.get(&rel).ok_or_else(|| refusal_not_open(&rel))?;
+        let mut v = draft_json(draft);
+        v["saved_as"] = json!(outcome.as_str());
+        let wrote = outcome == SaveOutcome::Written && !a.dry_run;
+        (v, wrote, wrote)
+    } else {
+        let op = match a.op {
+            Op::DisplayName => PrefabOp::DisplayName(text()?),
+            Op::Category => PrefabOp::Category(text()?),
+            // An empty or absent `text` clears the thumbnail, as emptying Studio's box does.
+            Op::Thumbnail => PrefabOp::Thumbnail(a.text.clone().filter(|t| !t.is_empty())),
+            Op::Field => PrefabOp::Field {
+                component: component()?,
+                field: a.field.clone().ok_or_else(|| missing("field", name))?,
+                value: a.value.clone().ok_or_else(|| missing("value", name))?,
+            },
+            Op::AddComponent => PrefabOp::AddComponent(component()?),
+            Op::RemoveComponent => PrefabOp::RemoveComponent(component()?),
+            Op::Undo => PrefabOp::Undo,
+            _ => PrefabOp::Redo,
+        };
+        let applied = drafts
+            .apply(&rel, expected, op, registry, None, a.dry_run)
+            .map_err(refusal)?;
+        (draft_json(&applied.draft), applied.changed, false)
+    };
+    result["path"] = json!(rel);
+    result["dry_run"] = json!(a.dry_run);
+    result["changed"] = json!(changed);
+    let label = (changed && !a.dry_run).then(|| {
+        format!(
+            "{rel} · prefab {name} · revision {}",
+            result["revision"].as_str().unwrap_or("")
+        )
+    });
+    Ok(Edited {
+        result,
+        label,
+        saved,
+    })
+}
+
+pub fn tools() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "prefab_read",
+            description: "Open a prefab as Studio's prefab tab does and read its draft.",
+            access: Access::Read,
+            input: json!({"type":"object","properties":{"path":{"type":"string"}},
+                "required":["path"],"additionalProperties":false}),
+        },
+        Tool {
+            name: "prefab_edit",
+            description: "Edit, undo or save a prefab read with prefab_read, as Studio's prefab tab does.",
+            access: Access::PreviewOrWrite,
+            input: json!({"type":"object","properties":{
+                "path":{"type":"string"},
+                "expected_revision":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+                "dry_run":{"type":"boolean"},
+                "op":{"enum":["display_name","category","thumbnail","field","add_component","remove_component","undo","redo","save"]},
+                "text":{"type":"string"},
+                "component":{"type":"string"},
+                "field":{"type":"string"},
+                "value":{}},
+                "required":["path","expected_revision","dry_run","op"],"additionalProperties":false}),
+        },
+    ]
+}

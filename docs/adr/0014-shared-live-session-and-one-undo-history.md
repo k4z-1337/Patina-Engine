@@ -74,7 +74,7 @@ Prefabs and scripts are edited as whole-document snapshots:
 
 - Prefab edits go into `PrefabDraft`, a `VecDeque<PrefabDocument>` capped at 128 (`crates/engine_editor/src/prefab_editor.rs:13`, `:72`).
 - Script text goes into `undo_stack: Vec<String>` (`crates/engine_editor/src/script_workspace.rs:296`).
-- MCP has no prefab or script-text editing tool. (As built, 2026-12-15: `script_edit` now edits a script's text and Cards through the draft store and edit path Studio's Script view uses, `engine_script::drafts`; while Studio hosts, it edits Studio's own drafts, lent with the map.) Its `project_file_edit` does rewrite prefab files, and map and prefab recovery copies, when a script is renamed or moved (`crates/engine_mcp/src/schema.rs:197`; `crates/engine_scene/src/file_ops.rs:19-29`).
+- MCP has no prefab or script-text editing tool. (As built, 2026-12-15: `script_edit` now edits a script's text and Cards through the draft store and edit path Studio's Script view uses, `engine_script::drafts`; `prefab_read` and `prefab_edit` edit a prefab through the store and edit path Studio's prefab tab uses, `engine_scene::drafts::PrefabDrafts`. While Studio hosts, both edit Studio's own drafts, lent with the map.) Its `project_file_edit` does rewrite prefab files, and map and prefab recovery copies, when a script is renamed or moved (`crates/engine_mcp/src/schema.rs:197`; `crates/engine_scene/src/file_ops.rs:19-29`).
 
 ### Separate histories
 

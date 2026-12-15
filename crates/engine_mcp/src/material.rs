@@ -143,13 +143,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "material_read",
-            description: "Read a 2D material, its shader source, definition schema, revision and undo counts. An unused filename opens empty.",
+            description: "Read a 2D material, its shader and its revision.",
             access: Access::Read,
             input: json!({"type":"object","properties":{"path":path},"required":["path"],"additionalProperties":false}),
         },
         Tool {
             name: "material_edit",
-            description: "Create or replace a 2D material after validating its WGSL hooks for WebGPU and WebGL2. Dry-run returns the before/after.",
+            description: "Create or replace a 2D material; its WGSL is checked.",
             access: Access::PreviewOrWrite,
             input: json!({"type":"object","properties":{"path":path,"expected_revision":rev,"dry_run":{"type":"boolean"},"edit":{"type":"object","properties":{"op":{"const":"material.replace"},"definition":definition_schema()},"required":["op","definition"],"additionalProperties":false}},"required":["path","expected_revision","dry_run","edit"],"additionalProperties":false}),
         },

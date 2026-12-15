@@ -227,7 +227,8 @@ pub(crate) fn draw_tab(
                                 field,
                                 &current,
                                 ui_state,
-                                &mut || studio.start_gesture(),
+                                // A prefab gesture edits no map: it is not watched there.
+                                &mut || studio.allocate_interaction_group(),
                             ) && field.validate(id, &v).is_ok()
                             {
                                 edits.push((
