@@ -233,7 +233,7 @@ fn a_script_that_is_not_text_is_reported_as_not_compiling() {
 }
 
 /// Every file under `root`, with its bytes, but the MCP session's own lock.
-fn files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+pub(super) fn files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -249,7 +249,7 @@ fn files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>
     out
 }
 
-const NOT_TEXT: [u8; 4] = [0xff, 0xfe, b'o', b'b'];
+pub(super) const NOT_TEXT: [u8; 4] = [0xff, 0xfe, b'o', b'b'];
 
 /// The kit's instance (#12) alone uses `GUIDE`: Rowan (#2) uses a good copy of it elsewhere.
 fn instance_only(root: &Path) {
@@ -6257,7 +6257,7 @@ fn files_metadata(root: &Path) -> Vec<(std::path::PathBuf, u64, bool)> {
 }
 
 /// Makes `path` unreadable: false where this user can read it anyway (root), or off Unix.
-fn make_unreadable(path: &Path) -> bool {
+pub(super) fn make_unreadable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -6271,7 +6271,7 @@ fn make_unreadable(path: &Path) -> bool {
     }
 }
 
-fn restore_permissions(path: &Path) {
+pub(super) fn restore_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

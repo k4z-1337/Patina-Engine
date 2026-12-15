@@ -153,6 +153,25 @@ fn check_rel<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
     crate::project_path::validate_rel(rel).map_err(|reason| path_error(host, reason))
 }
 
+/// Refuses a script path export cannot read (`sprite_source::relative`: no `?`, `#`, `%`, `:`
+/// or control character), so Studio and MCP never create or rename a script to a name their
+/// open, validation and export then refuse.
+fn check_script_name<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    rel: &str,
+) -> Result<(), SceneSdkError> {
+    if rel.to_ascii_lowercase().ends_with(".pscript") && !crate::sprite_source::relative(rel) {
+        return Err(refuse(
+            host,
+            format!(
+                "Script paths may not contain `?`, `#`, `%`, `:` or control characters, which \
+                 export cannot read: `{rel}`."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The path a new script asked for as `rel_path` gets: `.pscript` is added, and a bare name
 /// goes in `behaviors/`.
 pub fn new_script_path(rel_path: &str) -> Result<String, SceneSdkError> {
@@ -222,6 +241,7 @@ pub fn check_create_script<H: ProjectFileHost + ?Sized>(
     norm: &str,
 ) -> Result<(), SceneSdkError> {
     check_rel(host, norm)?;
+    check_script_name(host, norm)?;
     if host.files().entries.contains_key(norm) {
         return Err(refuse(
             host,
@@ -285,6 +305,7 @@ pub fn check_relocate<H: ProjectFileHost + ?Sized>(
 ) -> Result<ProjectFileEntry, SceneSdkError> {
     check_rel(host, old_norm)?;
     check_rel(host, new_norm)?;
+    check_script_name(host, new_norm)?;
     let Some(old_entry) = host.files().entries.get(old_norm).cloned() else {
         return Err(refuse(
             host,

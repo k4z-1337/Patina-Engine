@@ -1374,10 +1374,12 @@ impl StudioState {
     }
 
     /// Refuses opening script `rel` when Studio holds no copy of it because it could not load the
-    /// file (not UTF-8 text, unreadable, over the size cap): the banner and an error log line
-    /// give validation's reason ([`engine_sprite::project_checks::project_script`]), and no draft
-    /// is made up in its place, so Play never runs one and Save never writes one over the file.
-    /// A copy Studio holds, and a script with no file (which opening creates), are not refused.
+    /// file (not UTF-8 text, unreadable, over the size cap, a link) or the file is a link out of
+    /// the project: the banner and an error log line give the reason
+    /// ([`engine_sprite::project_checks::open_script`], which MCP's `script_read` is, built on
+    /// validation's [`engine_sprite::project_checks::project_script`]), and no draft is made up
+    /// in its place, so Play never runs one and Save never writes one over the file. A copy
+    /// Studio holds, and a script with no file (which opening creates), are not refused.
     /// The Files panel (open, "Open beside Map" and "Make an editable copy in Scripts"), the
     /// Inspector's Edit script and its starter templates, and switching to a Script tab all go
     /// through this. Returns the reason when refused.
@@ -1386,10 +1388,14 @@ impl StudioState {
         if self.scripts.documents.contains_key(rel) {
             return Ok(());
         }
-        let root = self.validation_root();
-        let Err(reason) = engine_sprite::project_checks::project_script(root.as_deref(), rel)
-        else {
+        let Some(root) = self.validation_root() else {
             return Ok(());
+        };
+        let reason = match engine_sprite::project_checks::open_script(&root, rel) {
+            Err(refusal) if refusal.code != engine_sprite::project_checks::SCRIPT_FILE_MISSING => {
+                refusal.message
+            }
+            _ => return Ok(()),
         };
         self.last_error_banner = Some(reason.clone());
         self.log(LogLevel::Error, reason.clone());
@@ -5852,6 +5858,13 @@ end
                 }
             }
         } else if norm.ends_with(".pscript") && self.check_project_rel(&norm).is_ok() {
+            // A path the scan does not list is a script to create, unless a file is there that
+            // the scan skipped (a link): that is refused as MCP's `script_read` refuses it,
+            // never covered by a made-up draft.
+            #[cfg(not(target_family = "wasm"))]
+            if self.refuse_unloadable_script(&norm).is_err() {
+                return;
+            }
             self.files.register_script_entry(&norm, false);
             self.files.open_or_focus_tab(OpenTabKind::Script {
                 rel_path: norm.clone(),

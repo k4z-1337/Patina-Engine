@@ -126,7 +126,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "material_read",
-            description: "Read a 2D material, its shader source, definition schema, revision and undo counts. An unused filename opens an empty document.",
+            description: "Read a 2D material, its shader source, definition schema, revision and undo counts. An unused filename opens empty.",
             access: Access::Read,
             input: json!({"type":"object","properties":{"path":path},"required":["path"],"additionalProperties":false}),
         },
@@ -150,7 +150,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "unsaved_drafts",
-            description: "List this session's unsaved material and sprite-source drafts (path, revision, current text or import settings), as Studio's unsaved-changes prompt reads them. Other processes' drafts are not visible.",
+            description: "This session's unsaved material and sprite-source drafts (path, revision, text or import settings), as Studio's unsaved-changes prompt reads them.",
             access: Access::Read,
             input: json!({"type":"object","properties":{},"additionalProperties":false}),
         },

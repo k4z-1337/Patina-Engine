@@ -691,26 +691,10 @@ pub struct ScriptWorkspaceState {
     pub recovered_drafts: Vec<String>,
 }
 
-/// A script draft's crash-recovery file, `<script>.autosave.json`, written while the draft is
-/// unsaved and removed when it is saved or discarded.
+// A script's crash-recovery file is shared with MCP's `script_read`, which reads it as
+// Studio's load does (`engine_sprite::project_checks::open_script`).
 #[cfg(not(target_family = "wasm"))]
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ScriptRecovery {
-    /// Project-relative script path, so a file copied elsewhere is not applied to another.
-    asset: String,
-    /// The unsaved source.
-    source: String,
-}
-
-/// The recovered source for `rel`, if its recovery file is not older than the script on disk
-/// (or the script is gone) and holds something different from `on_disk`.
-#[cfg(not(target_family = "wasm"))]
-fn read_script_recovery(root: &Path, rel: &str, on_disk: Option<&str>) -> Option<String> {
-    let script = engine_scene::project_path::confined_join(root, rel).ok()?;
-    let text = crate::draft_recovery::read(&script, &script)?;
-    let recovery: ScriptRecovery = serde_json::from_str(&text).ok()?;
-    (recovery.asset == rel && Some(recovery.source.as_str()) != on_disk).then_some(recovery.source)
-}
+use engine_scene::document::ScriptRecovery;
 
 impl Default for ScriptWorkspaceState {
     fn default() -> Self {
@@ -1152,12 +1136,13 @@ impl ScriptWorkspaceState {
         referenced_assets: impl IntoIterator<Item = &'a str>,
     ) {
         for rel in referenced_assets {
-            // A scene from an untrusted project may name any path; read only inside it.
-            let Ok(full) = engine_scene::project_path::confined_join(root, rel) else {
-                continue;
-            };
-            if let Ok(text) = std::fs::read_to_string(&full) {
-                let recovered = read_script_recovery(root, rel, Some(&text));
+            // Read as MCP's `script_read`, validation and export read a script: inside the
+            // project, not a link, within the size cap, UTF-8 text. One they refuse is not held,
+            // so opening it, Play and Problems refuse it in their words.
+            if let Ok(engine_sprite::project_checks::OpenedScript {
+                text, recovered, ..
+            }) = engine_sprite::project_checks::open_script(root, rel)
+            {
                 let mut doc =
                     ScriptDocument::new(rel.to_owned(), text, true, &self.behavior_registry);
                 // A draft that was unsaved when Studio stopped comes back unsaved; the file on
@@ -1225,7 +1210,9 @@ mod recovery_tests {
         let mut tries = 0u32;
         while tries < 5_000 || (offered == 0 && std::time::Instant::now() < deadline) {
             tries = tries.saturating_add(1);
-            if let Some(source) = read_script_recovery(root, REL, Some(ON_DISK)) {
+            if let Some(source) =
+                engine_scene::document::read_script_recovery(root, REL, Some(ON_DISK))
+            {
                 assert_eq!(source, EDITED, "only the checked copy is recovered");
                 offered += 1;
             }

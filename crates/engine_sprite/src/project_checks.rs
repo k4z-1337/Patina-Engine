@@ -319,6 +319,79 @@ pub fn project_script(root: Option<&Path>, rel: &str) -> Result<Option<String>, 
     crate::project::export::read_script(root, rel).map(Some)
 }
 
+/// A script opened for its text ([`open_script`]): what Studio's Script view shows when it
+/// opens a script it holds no copy of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedScript {
+    /// The project-relative path, with `/` (Studio's Files key).
+    pub path: String,
+    /// The file's text, as validation and export read it.
+    pub text: String,
+    /// The unsaved source its crash-recovery copy holds, which Studio loads as an unsaved draft
+    /// on opening ([`engine_scene::document::read_script_recovery`]); `None` when there is none.
+    pub recovered: Option<String>,
+}
+
+/// Why [`open_script`] refuses, with a stable code, the reason in Studio's words and a fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptOpenRefusal {
+    /// Stable code: [`SCRIPT_PATH_OUTSIDE`], [`SCRIPT_FILE_MISSING`] or [`SCRIPT_UNLOADABLE`].
+    pub code: &'static str,
+    /// The reason, as Studio's banner or validation words it.
+    pub message: String,
+    /// What to do about it.
+    pub hint: &'static str,
+}
+
+/// The path leaves the project (`..`, an absolute path, or a link out of it).
+pub const SCRIPT_PATH_OUTSIDE: &str = "path_outside_project";
+/// The project has no file at the path.
+pub const SCRIPT_FILE_MISSING: &str = "script_missing";
+/// The file is there but cannot be loaded: unreadable, over the size cap or not UTF-8 text.
+pub const SCRIPT_UNLOADABLE: &str = "script_unloadable";
+
+/// Opens script `rel` of the project at `root` for its text, as Studio loads, holds and opens a
+/// script: `\` is read as `/` (Files' key); a path outside the project, through `..` or a
+/// link, is refused in Studio's banner words; and the file is judged by [`project_script`], the
+/// judgement validation, Play and export share, so a missing, unreadable, over-cap or non-UTF-8
+/// script, a link, a path under a linked folder, or one export's paths refuse (`?`, `#`, `%`) is
+/// refused in validation's words. Any extension: a behavior may name a file that is not a
+/// `.pscript`. MCP's `script_read` opens with this.
+///
+/// # Errors
+/// The refusal, with its code, reason and hint.
+pub fn open_script(root: &Path, rel: &str) -> Result<OpenedScript, ScriptOpenRefusal> {
+    // The project's reads confine against the root's real folder, so a project opened through a
+    // link or a relative spelling is judged as the folder it is.
+    let real = root.canonicalize();
+    let root = real.as_deref().unwrap_or(root);
+    let path = rel.replace('\\', "/");
+    let outside = |reason: String| ScriptOpenRefusal {
+        code: SCRIPT_PATH_OUTSIDE,
+        message: format!("Project files stay inside the project: {reason}."),
+        hint: "Use a project-relative path from project_files, without `..`, an absolute root or a link out of the project.",
+    };
+    engine_scene::project_path::validate_rel(&path).map_err(outside)?;
+    engine_scene::project_path::confined_join(root, &path).map_err(outside)?;
+    match project_script(Some(root), &path) {
+        Ok(Some(text)) => Ok(OpenedScript {
+            recovered: engine_scene::document::read_script_recovery(root, &path, Some(&text)),
+            path,
+            text,
+        }),
+        Ok(None) => Err(ScriptOpenRefusal {
+            code: SCRIPT_FILE_MISSING,
+            message: format!("The project has no script `{path}`."),
+            hint: "Check the path against project_files, or create it with project_file_edit op `create`.",
+        }),
+        Err(reason) => Err(ScriptOpenRefusal {
+            code: SCRIPT_UNLOADABLE,
+            message: reason,
+            hint: "Make the file readable UTF-8 text within the script size cap, or remove it; Studio refuses to open it too.",
+        }),
+    }
+}
+
 /// Whether the project at `root` has script file `rel`, whether or not it can be read or
 /// compiled: the line between a missing script and one validation reads ([`project_script`]).
 /// Studio's Files panel marks a script it holds no copy of as missing only when this is false,
@@ -840,5 +913,48 @@ mod project_script_tests {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert!(project_script(Some(here), "Cargo.toml").unwrap().is_some());
         assert_eq!(project_script(Some(here), "no-such.pscript"), Ok(None));
+    }
+
+    /// A script swapped for a link to a file outside the project while it is opened is never
+    /// read through the link: every open gives the script's own text or a refusal. A swap that
+    /// lands between the path's check and its open used to read the other file.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_swapped_for_a_link_while_opened_is_never_read_through_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let secret = elsewhere.path().join("secret.txt");
+        std::fs::write(&secret, "not the script").unwrap();
+        let script = root.join("guide.pscript");
+        let (real, link) = (root.join("real.tmp"), root.join("link.tmp"));
+        std::fs::write(&script, "object Guide\nend\n").unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, script, real, link, secret) = (
+                stop.clone(),
+                script.clone(),
+                real.clone(),
+                link.clone(),
+                secret.clone(),
+            );
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::fs::write(&real, "object Guide\nend\n").unwrap();
+                    std::fs::rename(&real, &script).unwrap();
+                    let _ = std::fs::remove_file(&link);
+                    std::os::unix::fs::symlink(&secret, &link).unwrap();
+                    std::fs::rename(&link, &script).unwrap();
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            if let Ok(opened) = super::open_script(&root, "guide.pscript") {
+                assert_eq!(opened.text, "object Guide\nend\n");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
     }
 }

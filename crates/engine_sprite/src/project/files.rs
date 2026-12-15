@@ -33,10 +33,21 @@ pub(super) fn resolve(root: &Path, name: &str, may_create: bool) -> Result<PathB
         Err(format!("missing or invalid sprite file: {name}"))
     }
 }
-/// Opens the project file `name` for reading, as [`read`] does before it reads anything.
+/// Opens the project file `name` for reading, as [`read`] does before it reads anything. The
+/// file opened must be the regular file [`resolve`] checked: one swapped for a link or another
+/// file in between is refused, never read in its place.
 pub(super) fn open(root: &Path, name: &str) -> Result<fs::File, String> {
     let path = resolve(root, name, false)?;
-    fs::File::open(&path).map_err(|e| format!("{name}: {e}"))
+    let checked = fs::symlink_metadata(&path).map_err(|e| format!("{name}: {e}"))?;
+    let file = fs::File::open(&path).map_err(|e| format!("{name}: {e}"))?;
+    let opened = file.metadata().map_err(|e| format!("{name}: {e}"))?;
+    if !checked.is_file()
+        || !opened.is_file()
+        || !engine_scene::document::same_file(&checked, &opened)
+    {
+        return Err(format!("{name}: it changed while it was being read"));
+    }
+    Ok(file)
 }
 pub(super) fn read(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();

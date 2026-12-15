@@ -220,7 +220,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_import_stage",
-            description: "Prepare one native source or ordered project PNGs in a new sprites/name asset bundle; save publishes all original files and metadata together.",
+            description: "Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together.",
             access: Access::Read,
             input: object(
                 json!({"name":{"type":"string"},"paths":{"type":"array","minItems":1,"maxItems":256,"items":path}}),
@@ -257,7 +257,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_reimport",
-            description: "Re-cook current source images and return stable frame and clip IDs, durations, atlas pixel digests and source digest.",
+            description: "Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest.",
             access: Access::Read,
             input: read,
         },

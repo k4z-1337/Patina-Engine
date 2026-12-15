@@ -20,7 +20,7 @@ Much of what follows landed on `main` after Preview 1, so the download does not 
 - **2D runtime.** Fixed-tick collision, area streaming, positional audio, weather, particles and sprite lighting, plus optional navigation, save slots and in-game accessibility (`nav`, `save` and `accessibility` features).
 - **Destruction (built into Studio and MCP; the `destruction-2d` feature for Rust games, off by default).** Make 2D structures destructible, then check and preview them in Studio or over MCP. They break when a script hits them in Play and in exported games, and an agent can hit them in a debug session. 3D destruction is groundwork only, with no Studio or MCP surface yet.
 - **3D rendering (optional `mesh3d` feature).** Binary glTF (`.glb`) models, PBR and cel-banded materials, directional cascaded shadows, point and spot lights, a sky dome and height fog. Studio has no 3D view, and MCP has no 3D tools yet.
-- **Agents.** Over MCP, an agent can create a project and edit scenes as transactions with dry-run, undo and save. It can import and place sprites, author materials and sound loops, validate a scene, playtest it with a bot, drive a fixed-tick debug session, inspect crashes, export the game and upgrade a project made with an older Patina.
+- **Agents.** Over MCP, an agent can create a project and edit scenes as transactions with dry-run, undo and save. It can import and place sprites, author materials and sound loops, read a script's text as Studio opens it, validate a scene, playtest it with a bot, drive a fixed-tick debug session, inspect crashes, export the game and upgrade a project made with an older Patina.
 
 ## Run from source
 

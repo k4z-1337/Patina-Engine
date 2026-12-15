@@ -273,7 +273,75 @@ impl ProjectFileHost for Session {
     fn restored(&mut self, _rel: &str, _script_source: Option<String>) {}
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptPath {
+    path: String,
+}
+
+/// `text`'s length and SHA-256, as decimal and hex strings: a length is fixed-width (`u64`)
+/// on the wire and a decimal string, as revisions are.
+fn measured(text: &str) -> Result<Value, Value> {
+    let bytes = u64::try_from(text.len()).map_err(|_| {
+        failure(
+            "script_unloadable",
+            "The script's length does not fit 64 bits.",
+            "path",
+            "Choose a smaller script.",
+        )
+    })?;
+    Ok(json!({"text": text, "bytes": bytes.to_string(),
+        "sha256": engine_core::digest::sha256_hex(text.as_bytes())}))
+}
+
 impl Session {
+    /// A script's text as Studio's Script view opens it ([`engine_sprite::project_checks::open_script`]).
+    /// MCP holds no script drafts, so this is the file and, when Studio would load one, the
+    /// unsaved source of its crash-recovery copy.
+    pub(super) fn script_read(&self, args: Value) -> ToolResult {
+        let a: ScriptPath = arguments(args)?;
+        let path = a.path.replace('\\', "/");
+        if !path.to_ascii_lowercase().ends_with(".pscript")
+            && !self.attached_scripts().contains(&path)
+        {
+            return Err(failure(
+                "not_a_script",
+                format!(
+                    "`{path}` is not a script: scripts are `.pscript` files or files the open map's behaviors name."
+                ),
+                "path",
+                "Choose a path project_files lists with kind `script`, or a behavior's asset.",
+            ));
+        }
+        let opened = engine_sprite::project_checks::open_script(&self.root, &path)
+            .map_err(|r| failure(r.code, r.message, "path", r.hint))?;
+        let mut out = measured(&opened.text)?;
+        out["path"] = json!(opened.path);
+        out["recovered"] = match &opened.recovered {
+            Some(source) => measured(source)?,
+            None => Value::Null,
+        };
+        Ok(out)
+    }
+
+    /// The scripts the open map's behaviors name, as validation finds them
+    /// ([`engine_scene::preview::script_problems`]): Studio's Inspector opens these whatever
+    /// their extension.
+    fn attached_scripts(&self) -> std::collections::BTreeSet<String> {
+        let mut used = std::collections::BTreeSet::new();
+        engine_scene::preview::script_problems(
+            &self.doc,
+            &self.registry,
+            &self.prefabs,
+            &mut |found| {
+                used.clone_from(found);
+                std::collections::BTreeMap::new()
+            },
+            &mut Vec::new(),
+        );
+        used
+    }
+
     pub(super) fn project_files(&self, args: Value) -> ToolResult {
         let a: List = arguments(args)?;
         let limit = match a.limit {

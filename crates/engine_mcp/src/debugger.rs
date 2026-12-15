@@ -65,7 +65,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "debug_session",
-            description: "Drive an isolated fixed-tick debugger without editing the scene; hit strikes a destructible. capture is a deterministic CPU schematic (cpu_schematic_2d), not GPU pixels.",
+            description: "Drive an isolated fixed-tick debugger without editing the scene; hit strikes a destructible. capture is a CPU schematic (cpu_schematic_2d), not GPU pixels.",
             access: Access::Execute,
             input: json!({
                 "type": "object",
@@ -105,7 +105,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "debug_pins",
-            description: "List, read, create, edit, export ZIP bundles for, or deterministically verify replays of local DBG-* world-comment pins shared with Studio.",
+            description: "List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio.",
             access: Access::PreviewOrWrite,
             input: json!({
                 "type": "object",

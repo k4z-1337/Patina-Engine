@@ -843,6 +843,28 @@ pub fn read_draft_recovery(file: &Path, reference: &Path) -> Option<String> {
         .flatten()
 }
 
+/// A script draft's crash-recovery file, `<script>.autosave.json`, which Studio writes while
+/// the draft is unsaved and removes when it is saved or discarded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRecovery {
+    /// Project-relative script path, so a file copied elsewhere is not applied to another.
+    pub asset: String,
+    /// The unsaved source.
+    pub source: String,
+}
+
+/// The unsaved source script `rel` of the project at `root` recovers to, as Studio loads it
+/// when it opens the script: its recovery file ([`read_draft_recovery`], not older than the
+/// script on disk, or the script is gone) names `rel` and holds something other than
+/// `on_disk`. Studio's Script Workspace and MCP's `script_read` both read it with this.
+#[cfg(not(target_family = "wasm"))]
+pub fn read_script_recovery(root: &Path, rel: &str, on_disk: Option<&str>) -> Option<String> {
+    let script = crate::project_path::confined_join(root, rel).ok()?;
+    let text = read_draft_recovery(&script, &script)?;
+    let recovery: ScriptRecovery = serde_json::from_str(&text).ok()?;
+    (recovery.asset == rel && Some(recovery.source.as_str()) != on_disk).then_some(recovery.source)
+}
+
 /// Largest map recovery copy (`<scene>.autosave.json`) read back, in bytes: the size a script
 /// rename reads a map's recovery copy at (`file_ops::MAX_REFERENCE_MAP_BYTES`), which is the
 /// size MCP opens a scene at. A policy limit. Studio writes a map's copy at any size; one over
@@ -998,14 +1020,15 @@ fn read_bounded(reader: impl std::io::Read, max: u64) -> std::io::Result<Option<
 }
 
 /// Whether `a` and `b` describe the same file: on Unix its device and inode, so a file swapped
-/// in after `a` was taken is not taken for it.
+/// in after `a` was taken is not taken for it. Elsewhere it cannot tell, and says yes.
 #[cfg(all(not(target_family = "wasm"), unix))]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+pub fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.dev() == b.dev() && a.ino() == b.ino()
 }
+/// Whether `a` and `b` describe the same file. Off Unix it cannot tell, and says yes.
 #[cfg(all(not(target_family = "wasm"), not(unix)))]
-fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+pub fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
     true
 }
 

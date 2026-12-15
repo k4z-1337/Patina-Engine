@@ -649,6 +649,7 @@ impl Session {
             }
             "project_files" => self.project_files(args),
             "project_file_edit" => self.project_file_edit(args),
+            "script_read" => self.script_read(args),
             "scene_validate" => {
                 let _: Empty = arguments(args)?;
                 let problems = crate::validate::scene_problems(

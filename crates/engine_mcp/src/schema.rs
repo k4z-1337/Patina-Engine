@@ -139,7 +139,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "animator_sample",
-            description: "Replay a sprite animator from its project source with tick-scheduled parameters. Read the state, transition, frame events and pixel digest.",
+            description: "Replay a sprite animator from its project source with tick-scheduled parameters: state, transition, frame events, pixel digest.",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"definition":{"type":"object","description":"Optional validated draft animator definition."},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0},"description":"Optional [x,y,width,height] crop. At most 65536 pixels."},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
@@ -185,7 +185,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_files",
-            description: "List the project's files as Studio's Files panel does, notes on what the scan skipped and the next Undo File Action. Paged by path.",
+            description: "List project files as Studio's Files panel does, with scan notes and the next Undo File Action. Paged by path.",
             access: Access::Read,
             input: object(
                 json!({"after":string(),"limit":{"type":"integer","minimum":1,"maximum":512}}),
@@ -194,7 +194,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_file_edit",
-            description: "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable) and Undo File Action. A moved script is re-pointed in every map, prefab and recovery copy. Paths stay inside the project. Supports dry_run.",
+            description: "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Supports dry_run.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo"]},"path":string(),"new_name":string(),"folder":string()}),
@@ -202,8 +202,14 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "script_read",
+            description: "A script's text as Studio opens it, plus any unsaved crash-recovery source it would load. Refusals use Studio's words.",
+            access: Access::Read,
+            input: object(json!({"path":string()}), &["path"]),
+        },
+        Tool {
             name: "scene_validate",
-            description: "List the open scene's problems, unsaved edits included, as Studio's Problems panel does (built-in, starter and project asset checks).",
+            description: "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them.",
             access: Access::Read,
             input: none.clone(),
         },
@@ -236,7 +242,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "timeline_sample",
-            description: "Scrub the selected cutscene to a fixed tick and read its camera, actors, animation, weather and localized subtitle.",
+            description: "Scrub the selected cutscene to a fixed tick: camera, actors, animation, weather, localized subtitle.",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"tick":{"type":"integer","minimum":0,"maximum":36000}}),

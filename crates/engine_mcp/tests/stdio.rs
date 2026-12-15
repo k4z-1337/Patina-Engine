@@ -414,6 +414,8 @@ mod rename_recovery_references;
 mod rename_references;
 #[path = "cases/script_params.rs"]
 mod script_params;
+#[path = "cases/script_read.rs"]
+mod script_read;
 #[path = "cases/sound_loop.rs"]
 mod sound_loop;
 #[path = "cases/sound_sidecars.rs"]
