@@ -125,11 +125,17 @@ fn guide_trace_conformance_multi_worker_checkpoint_and_redelivery() {
             );
 
             // Multi-worker tick 12 touches Guide 8 twice in the same tick -> conflict replay!
-            if step.tick == 12 && worker_opt.unwrap_or(0) >= 2 {
-                assert!(
-                    out.speculative_replays >= 1,
-                    "expected speculative conflict replay on Guide 8 at tick 12 with {worker_opt:?} workers"
-                );
+            // Only with two workers that really run: a pool asked for two on a target without
+            // threads (wasm32-wasip1) runs one, and then nothing is replayed.
+            if step.tick == 12 {
+                if pool_opt.as_ref().is_some_and(|p| p.worker_count() >= 2) {
+                    assert!(
+                        out.speculative_replays >= 1,
+                        "expected speculative conflict replay on Guide 8 at tick 12 with {worker_opt:?} workers"
+                    );
+                } else {
+                    assert_eq!(out.speculative_replays, 0, "{worker_opt:?} workers");
+                }
             }
 
             // Deliver cues to client inbox (redelivering twice on configured ticks!).
@@ -944,8 +950,14 @@ fn camera_cues_match_across_workers_survive_checkpoint_and_dedupe_on_redelivery(
                 assert_eq!(cue.tick, *tick);
                 assert_eq!(cue.kind, shake("tremor"));
             }
-            if *tick == 12 && workers.unwrap_or(0) >= 2 {
-                assert!(out.speculative_replays >= 1, "{workers:?}");
+            // Speculation needs two workers that really run: a pool asked for two on a target
+            // without threads (wasm32-wasip1) runs one, and then nothing is replayed.
+            if *tick == 12 {
+                if pool.as_ref().is_some_and(|p| p.worker_count() >= 2) {
+                    assert!(out.speculative_replays >= 1, "{workers:?}");
+                } else {
+                    assert_eq!(out.speculative_replays, 0, "{workers:?}");
+                }
             }
 
             for cue in &out.dialogue {
