@@ -89,6 +89,10 @@ pub trait ProjectFileHost {
     fn files_mut(&mut self) -> &mut ProjectExplorerState;
     /// Project-relative path of the open map, which cannot be trashed.
     fn active_map(&self) -> String;
+    /// Unsaved tab edits that Undo File Action cannot restore (maps and sound loops).
+    fn trash_would_lose_edits(&self, _rel: &str) -> bool {
+        false
+    }
     /// The text of `rel` as the host holds it open, unsaved edits included.
     fn script_source(&self, rel: &str) -> Option<String>;
     /// Whether an entity in the open map still uses `rel` as its script.
@@ -98,6 +102,10 @@ pub trait ProjectFileHost {
     /// [`script_reference_targets`]). These are re-pointed by [`Self::relocated`]; every other
     /// map is rewritten on disk.
     fn held_maps(&self, script: &str) -> Vec<MapReferences>;
+    /// The host's script editor. Text-only hosts use `script_source` and `restored`.
+    fn script_drafts(&mut self) -> Option<&mut dyn crate::drafts::ScriptTrash> {
+        None
+    }
     /// The host's open prefab drafts. Hosts without a prefab editor have none.
     fn prefab_drafts(&mut self) -> Option<&mut crate::drafts::PrefabDrafts> {
         None
@@ -1383,6 +1391,14 @@ pub fn check_trash<H: ProjectFileHost + ?Sized>(
             "Cannot delete the currently active map scene.".to_owned(),
         ));
     }
+    if host.trash_would_lose_edits(norm) {
+        return Err(refuse(
+            host,
+            format!(
+                "Cannot trash `{norm}` with unsaved edits. Save or discard them in its tab first."
+            ),
+        ));
+    }
     #[cfg(not(target_family = "wasm"))]
     if let Some(root) = host.files().project_root.clone() {
         crate::project_path::confined_join(&root, norm)
@@ -1405,7 +1421,10 @@ pub fn trash<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
     } else {
         Vec::new()
     };
-    let script_source = host.script_source(&norm);
+    let (script, script_source) = match host.script_drafts() {
+        Some(drafts) => (drafts.take_for_trash(&norm), None),
+        None => (None, host.script_source(&norm)),
+    };
     let prefab = host
         .prefab_drafts()
         .and_then(|drafts| drafts.take_for_trash(&norm));
@@ -1426,6 +1445,7 @@ pub fn trash<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
     files.file_undo_stack.push(FileUndoRecord::Trashed {
         entry,
         script_source,
+        script,
         prefab,
         trashed,
         kept_as_missing,
@@ -1590,14 +1610,16 @@ fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<Strin
         FileUndoRecord::Trashed {
             mut entry,
             script_source,
+            script,
             prefab,
             trashed,
             kept_as_missing,
         } => {
             let rel = entry.rel_path.clone();
             // Something new at the path is never overwritten: the record stays for later.
-            let occupied = (prefab.is_some()
-                && host.prefab_drafts().is_none_or(|d| d.contains(&rel)))
+            let occupied = (script.is_some()
+                && (host.script_drafts().is_none() || host.script_source(&rel).is_some()))
+                || (prefab.is_some() && host.prefab_drafts().is_none_or(|d| d.contains(&rel)))
                 || host
                     .files()
                     .entries
@@ -1628,6 +1650,7 @@ fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<Strin
                     .push(FileUndoRecord::Trashed {
                         entry,
                         script_source,
+                        script,
                         prefab,
                         trashed,
                         kept_as_missing,
@@ -1639,6 +1662,9 @@ fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<Strin
             files.entries.insert(rel.clone(), entry);
             files.selected_row_key = Some(format!("file:{rel}"));
             if let (Some(draft), Some(drafts)) = (prefab, host.prefab_drafts()) {
+                drafts.restore_trashed(&rel, *draft);
+            }
+            if let (Some(draft), Some(drafts)) = (script, host.script_drafts()) {
                 drafts.restore_trashed(&rel, *draft);
             }
             host.restored(&rel, script_source);

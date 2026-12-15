@@ -2,7 +2,8 @@
 //! never overwrites a newer file, and undoing a create never deletes an edited script.
 #![cfg(not(target_family = "wasm"))]
 
-use engine_editor::StudioState;
+use engine_editor::{CommandAction, StudioState};
+use engine_script::drafts::ScriptOp;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,59 @@ fn undoing_trash_never_overwrites_a_new_file_at_the_same_path() {
     fs::rename(&full, proj.join("behaviors/newer.pscript")).unwrap();
     studio.undo_file_operation().unwrap();
     assert!(full.is_file());
+}
+
+#[test]
+fn undo_trash_protects_both_the_script_draft_and_a_later_external_save() {
+    let outer = tempfile::tempdir().unwrap();
+    let (mut studio, proj) = open_sample(outer.path());
+    let rel = studio.create_project_script("behaviors/lantern").unwrap();
+    let path = proj.join(&rel);
+    let saved = fs::read_to_string(&path).unwrap();
+    let local = format!("{saved}\n# local edit\n");
+    let external = format!("{saved}\n# external edit\n");
+    studio.update_active_script_source(local.clone());
+    studio.trash_project_file(&rel).unwrap();
+    studio.undo_file_operation().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+
+    fs::write(&path, &external).unwrap();
+    studio.execute_command_action(CommandAction::SaveAll);
+    assert_eq!(fs::read_to_string(&path).unwrap(), external);
+    assert!(
+        studio
+            .last_error_banner
+            .as_deref()
+            .is_some_and(|e| e.contains(&rel))
+    );
+    assert_eq!(studio.scripts.drafts.documents[&rel].source, local);
+    assert!(studio.is_project_path_dirty(&rel));
+
+    studio
+        .scripts
+        .drafts
+        .apply(&rel, None, ScriptOp::Undo, false)
+        .unwrap();
+    assert_eq!(studio.scripts.drafts.documents[&rel].source, saved);
+    assert!(!studio.is_project_path_dirty(&rel));
+}
+
+#[test]
+fn undo_trash_keeps_an_intentionally_empty_script_edit_for_save_all() {
+    let outer = tempfile::tempdir().unwrap();
+    let (mut studio, proj) = open_sample(outer.path());
+    let rel = studio.create_project_script("behaviors/lantern").unwrap();
+    let path = proj.join(&rel);
+    assert!(!fs::read(&path).unwrap().is_empty());
+    assert!(!studio.is_project_path_dirty(&rel));
+    studio.update_active_script_source(String::new());
+    assert!(studio.is_project_path_dirty(&rel));
+    studio.trash_project_file(&rel).unwrap();
+    studio.undo_file_operation().unwrap();
+    assert!(studio.is_project_path_dirty(&rel));
+    studio.execute_command_action(CommandAction::SaveAll);
+    assert!(fs::read(&path).unwrap().is_empty());
+    assert!(!studio.is_project_path_dirty(&rel));
 }
 
 #[test]

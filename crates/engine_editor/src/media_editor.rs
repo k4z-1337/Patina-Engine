@@ -234,6 +234,40 @@ mod tests {
     use engine_audio::decode_audio;
     use std::fs;
     #[test]
+    fn trash_keeps_unsaved_loop_points_and_their_history_in_the_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel = "sounds/pond.wav";
+        let src = root.join(rel);
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&root.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        fs::write(&src, encode_wav(&[0.0; 8], 2, 8000)).unwrap();
+        studio.open_project_directory(root).unwrap();
+        studio.open_project_file(rel);
+        let (_, mut draft) = LoopPanel::load(root, rel).unwrap();
+        draft.edit(0, 2, true);
+        draft.finish_drag();
+        studio.loop_drafts.insert(rel.into(), draft);
+        assert!(studio.is_project_path_dirty(rel));
+        let result = studio.trash_project_file(rel);
+        if result.is_ok() {
+            studio.undo_file_operation().unwrap();
+        }
+        assert!(studio.is_project_path_dirty(rel), "lost the loop edit");
+        assert!(result.is_err());
+        assert!(src.is_file());
+        assert_eq!(studio.loop_drafts[rel].range(), [2, 4]);
+        studio.undo().unwrap();
+        assert_eq!(studio.loop_drafts[rel].range(), [0, 4]);
+        studio.trash_project_file(rel).unwrap();
+        assert!(!src.exists());
+    }
+
+    #[test]
     fn unsaved_loop_points_are_autosaved_recovered_and_cleared_by_save_or_discard() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

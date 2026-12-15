@@ -261,8 +261,10 @@ pub enum FileUndoRecord {
     Trashed {
         /// Previous `ProjectFileEntry`.
         entry: ProjectFileEntry,
-        /// Optional in-memory `.pscript` source before trashing.
+        /// Text for hosts without a script draft store.
         script_source: Option<String>,
+        /// Script edits, history and disk baseline for hosts with a draft store.
+        script: Option<Box<crate::drafts::TrashedScript>>,
         /// Unsaved prefab edits, their undo history, disk baseline and recovery ownership.
         prefab: Option<Box<crate::drafts::PrefabDraft>>,
         /// Where each trashed file now lives: `(project-relative path, path in the project's

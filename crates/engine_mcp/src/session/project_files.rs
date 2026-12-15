@@ -208,6 +208,10 @@ impl ProjectFileHost for Session {
         }]
     }
 
+    fn script_drafts(&mut self) -> Option<&mut dyn engine_scene::drafts::ScriptTrash> {
+        Some(self.scripts.drafts_mut())
+    }
+
     fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
         Some(&mut self.prefab_drafts)
     }
@@ -738,6 +742,9 @@ impl ProjectFileHost for AgentFiles<'_> {
     fn active_map(&self) -> String {
         self.inner.active_map()
     }
+    fn trash_would_lose_edits(&self, rel: &str) -> bool {
+        self.inner.trash_would_lose_edits(rel)
+    }
     fn script_source(&self, rel: &str) -> Option<String> {
         self.inner.script_source(rel)
     }
@@ -747,6 +754,10 @@ impl ProjectFileHost for AgentFiles<'_> {
     fn held_maps(&self, script: &str) -> Vec<MapReferences> {
         self.inner.held_maps(script)
     }
+    fn script_drafts(&mut self) -> Option<&mut dyn engine_scene::drafts::ScriptTrash> {
+        self.inner.script_drafts()
+    }
+
     fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
         self.inner.prefab_drafts()
     }

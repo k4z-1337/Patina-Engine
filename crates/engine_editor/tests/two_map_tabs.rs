@@ -441,6 +441,51 @@ fn changing_projects_does_not_reuse_cached_maps_with_the_same_relative_path() {
 }
 
 #[test]
+fn trash_refuses_a_dirty_parked_map_and_preserves_its_history_until_saved() {
+    let project = Project::new();
+    let mut studio = project.open();
+    let before = project.files();
+    let tile = IVec2::new(42, -9);
+    studio
+        .paint_specific_tile_at("Ground", tile, 4, None)
+        .unwrap();
+    studio.open_project_file(B);
+    assert!(studio.is_project_path_dirty(A));
+    assert!(!studio.is_project_path_dirty(B));
+
+    if studio.trash_project_file(A).is_ok() {
+        // Undo used to bring back the saved file but lose the edit made before autosave.
+        studio.undo_file_operation().unwrap().unwrap();
+        studio.open_project_file(A);
+        assert_eq!(studio.scene_path, project.0.join(A));
+        assert_eq!(
+            studio.doc.layer("Ground").unwrap().get_tile(tile),
+            4,
+            "Undo File Action lost the unsaved tile"
+        );
+        panic!("Trash must refuse a parked map with unsaved edits");
+    }
+    assert_eq!(project.files(), before);
+    assert_eq!(studio.scene_path, project.0.join(B));
+    assert!(studio.files.file_undo_stack.is_empty());
+    assert!(studio.is_project_path_dirty(A));
+    studio.activate_open_tab(tab(&studio, A));
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 4);
+    studio.undo().unwrap();
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 0);
+    studio.redo().unwrap();
+    studio.save_scene().unwrap();
+    studio.open_project_file(B);
+    assert!(!studio.is_project_path_dirty(A));
+    studio.trash_project_file(A).unwrap();
+    assert!(!project.0.join(A).exists());
+    studio.undo_file_operation().unwrap().unwrap();
+    studio.open_project_file(A);
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 4);
+    assert!(!studio.is_project_path_dirty(A));
+}
+
+#[test]
 fn autosave_protects_a_dirty_parked_map_while_the_active_map_is_clean() {
     let project = Project::new();
     let mut studio = project.open();
