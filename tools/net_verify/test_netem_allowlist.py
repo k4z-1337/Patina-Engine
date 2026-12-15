@@ -1,11 +1,51 @@
-"""Check the command boundary itself. No executable, snapshot or namespace is used."""
+"""Check the command boundary without running a workload or entering a namespace."""
+import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import netem_execution as driver
 import netem_plan as plan
+
+
+class ChildLauncher(unittest.TestCase):
+    def run_child(self, folder, uid, euid):
+        # Run the exact launcher with its usual argv. The child can only report
+        # the attempted exec, and its working directory has no workload binary.
+        prelude = """
+import json, os, sys
+uid, euid = map(int, sys.argv[1:3])
+del sys.argv[1:3]
+os.getuid = lambda: uid
+os.geteuid = lambda: euid
+def blocked_exec(path, args):
+    print(json.dumps([os.getpid(), path, args]))
+os.execv = blocked_exec
+"""
+        return subprocess.run(
+            [sys.executable, "-I", "-B", "-c", prelude + plan.LAUNCH,
+             str(uid), str(euid), "child.pid", "./never-run", "arg"],
+            cwd=folder, capture_output=True, text=True, timeout=10, check=False,
+        )
+
+    def test_root_or_mismatched_ids_refused_before_pid_or_exec(self):
+        for uid, euid in ((0, 0), (0, 1001), (1001, 0), (1001, 1002)):
+            with self.subTest(uid=uid, euid=euid), tempfile.TemporaryDirectory() as folder:
+                result = self.run_child(folder, uid, euid)
+                self.assertFalse((Path(folder) / "child.pid").exists())
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.strip(), "expected unprivileged child")
+
+    def test_matching_nonzero_ids_record_child_pid_and_forward_argv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = self.run_child(folder, 1001, 1001)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pid = int((Path(folder) / "child.pid").read_text())
+            self.assertEqual(json.loads(result.stdout), [pid, "./never-run", ["./never-run", "arg"]])
 
 
 class CommandBoundary(unittest.TestCase):

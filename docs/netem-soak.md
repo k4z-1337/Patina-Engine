@@ -17,7 +17,9 @@ Build the release dedicated server with `cargo build --locked --release -p engin
 
 Before setup record host links, addresses, IPv4 and IPv6 routes, rules, qdiscs, namespace list and DBZFE and Clipper process IDs. Require both services present. Refuse an existing patina-a, patina-b, pa0, pb0 or overlapping 10.99.0.0/24 host address. Load only sch_netem and veth using noninteractive sudo modprobe. Create patina-a and patina-b, record each namespace identity as it succeeds, and create one veth pair directly between them. Only bring up pa0 (10.99.0.1/24) in patina-a and pb0 (10.99.0.2/24) in patina-b. Only apply root netem on those two ends, with a 10,000 packet limit. The clean phase uses zero loss.
 
-No changes to existing interfaces, namespaces or qdiscs, enp6s0, br-winvm, the Windows VM, DBZFE, Clipper, host routes, firewall, nftables, sysctls or packages. No public endpoint. The dedicated FPS host runs as the invoking user inside patina-a on 10.99.0.1:4433 with a pinned development certificate and replay export. Twelve native QUIC bots in patina-b send movement at 60 Hz. No WebSocket fallback or metrics listener. Browser TLS, physical Safari, two real machines and public endpoint acceptance remain separate external gates.
+The loopback interface (`lo`) stays down in both namespaces. Neither workload uses it. The server binds to 10.99.0.1:4433 and the bots dial that address over the veth pair. `localhost` is only the TLS server name. The driver drops the old veth ping and checks server readiness and bot joins to establish connectivity.
+
+No changes to existing interfaces, namespaces or qdiscs, enp6s0, br-winvm, the Windows VM, DBZFE, Clipper, host routes, firewall, nftables, sysctls or packages. No public endpoint. The dedicated FPS host runs as the invoking user inside patina-a with a pinned development certificate and replay export. Twelve native QUIC bots in patina-b send movement at 60 Hz. No WebSocket fallback or metrics listener. Browser TLS, physical Safari, two real machines and public endpoint acceptance remain separate external gates.
 
 ## Three consecutive hours
 

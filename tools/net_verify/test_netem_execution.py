@@ -1,4 +1,5 @@
 """Synthetic failure injection. Never enter the execution CLI or a real namespace."""
+from contextlib import ExitStack
 import io
 import json
 from pathlib import Path
@@ -9,6 +10,40 @@ from unittest.mock import patch, call
 
 import netem_execution as driver
 import netem_plan as plan
+
+
+class OperatorIdentity(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path("/synthetic/checkout")
+        stack.enter_context(patch.object(driver.Path, "resolve",
+                                         return_value=self.root / "tools/net_verify/netem_execution.py"))
+        self.uid = stack.enter_context(patch.object(driver.os, "getuid", create=True))
+        self.euid = stack.enter_context(patch.object(driver.os, "geteuid", create=True))
+        self.chdir = stack.enter_context(patch.object(driver.os, "chdir",
+                                                      side_effect=AssertionError("stop at chdir")))
+        # Both pidfd capabilities must be present so only the identity check can refuse.
+        for module, name in ((driver.os, "pidfd_open"), (driver.signal, "pidfd_send_signal"),
+                             (driver, "read"), (driver.subprocess, "check_output"),
+                             (driver.subprocess, "run"), (driver.subprocess, "Popen")):
+            blocked = stack.enter_context(patch.object(module, name, create=True,
+                                                       side_effect=AssertionError(name)))
+            self.addCleanup(blocked.assert_not_called)
+
+    def test_root_and_mismatched_ids_stop_before_chdir(self):
+        for uid, euid in ((0, 0), (0, 1001), (1001, 0), (1001, 1002)):
+            with self.subTest(uid=uid, euid=euid):
+                self.uid.return_value, self.euid.return_value = uid, euid
+                with self.assertRaisesRegex(RuntimeError, "unprivileged Linux operator"):
+                    driver.run()
+                self.chdir.assert_not_called()
+
+    def test_matching_unprivileged_ids_reach_mocked_chdir(self):
+        self.uid.return_value = self.euid.return_value = 1001
+        with self.assertRaisesRegex(AssertionError, "stop at chdir"):
+            driver.run()
+        self.chdir.assert_called_once_with(self.root)
 
 
 class ServiceSnapshots(unittest.TestCase):
