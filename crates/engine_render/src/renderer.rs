@@ -292,6 +292,11 @@ impl Renderer {
         }
     }
 
+    /// Force one draw per texture run, for comparisons with the portable path.
+    pub fn use_bounded_sprite_batches(&mut self) {
+        self.sprites.arrays_allowed = false;
+    }
+
     /// Most recent asynchronous duration for the main World2d submission, in nanoseconds.
     /// Available after readback on a backend that granted timestamp queries.
     #[cfg(feature = "profiling")]
@@ -339,6 +344,9 @@ impl Renderer {
             .recreate_device(self.surface.as_ref(), settings)
             .await?;
         let mut next = Self::new(gpu, None, viewport);
+        if !self.sprites.arrays_allowed && self.gpu.supports_sprite_arrays() {
+            next.use_bounded_sprite_batches();
+        }
         next.post_registry
             .restore(&next.gpu.device, &self.post_registry)
             .await?;

@@ -17,8 +17,8 @@ pub struct Report {
     pub harness_version: u32,
     /// `"current"` or `"lean"`.
     pub renderer: String,
-    /// Lean's texture-table mode asked for (`native` or `bounded`); `native` for the current
-    /// renderer, which has one mode.
+    /// Requested texture mode. `native` follows adapter support and scene
+    /// eligibility. `bounded` forces one draw per texture run.
     pub table_mode: String,
     /// Whether the sprites were handed over in the current renderer's draw order.
     pub presorted: bool,

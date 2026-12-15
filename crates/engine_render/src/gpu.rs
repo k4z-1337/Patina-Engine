@@ -95,8 +95,30 @@ impl GpuContext {
     /// is really available, otherwise WebGL2.
     pub async fn new_headless(settings: &RenderSettings) -> Result<Self, RenderInitError> {
         let instance = create_instance(None).await;
-        let adapter = request_adapter(&instance, None, settings).await?;
-        let (device, queue) = request_device(&adapter).await?;
+        Self::request(instance, None, settings).await
+    }
+
+    async fn request(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'static>>,
+        settings: &RenderSettings,
+    ) -> Result<Self, RenderInitError> {
+        let mut adapter = request_adapter(&instance, surface, settings).await?;
+        let arrays = sprite_arrays_supported(
+            adapter.get_info().backend,
+            adapter.features(),
+            &adapter.limits(),
+        );
+        let (device, queue) = match request_device(&adapter, arrays).await {
+            Err(error) if arrays => {
+                log::warn!(
+                    "engine_render: optional sprite arrays unavailable ({error}), retrying bounded"
+                );
+                adapter = request_adapter(&instance, surface, settings).await?;
+                request_device(&adapter, false).await?
+            }
+            result => result?,
+        };
         Ok(Self {
             instance,
             adapter,
@@ -125,14 +147,7 @@ impl GpuContext {
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|e| RenderInitError::CreateSurface(e.to_string()))?;
-        let adapter = request_adapter(&instance, Some(&surface), settings).await?;
-        let (device, queue) = request_device(&adapter).await?;
-        let gpu = Self {
-            instance,
-            adapter,
-            device,
-            queue,
-        };
+        let gpu = Self::request(instance, Some(&surface), settings).await?;
         let state = SurfaceState::new(&gpu, window, surface, size, vsync, settings)?;
         Ok((gpu, state))
     }
@@ -162,15 +177,16 @@ impl GpuContext {
         if self.backend() == wgpu::Backend::Gl {
             return Err(RenderInitError::WebGlContextLost);
         }
-        let instance = self.instance.clone();
-        let adapter = request_adapter(&instance, surface.map(|s| &s.surface), settings).await?;
-        let (device, queue) = request_device(&adapter).await?;
-        Ok(Self {
-            instance,
-            adapter,
-            device,
-            queue,
-        })
+        Self::request(self.instance.clone(), surface.map(|s| &s.surface), settings).await
+    }
+
+    /// True only for devices that granted the whole native sprite table.
+    pub fn supports_sprite_arrays(&self) -> bool {
+        sprite_arrays_supported(
+            self.backend(),
+            self.device.features(),
+            &self.device.limits(),
+        )
     }
 
     /// Backend in use (`Dx12`, `Vulkan`, `Metal`, `Gl`, `BrowserWebGpu`).
@@ -245,20 +261,47 @@ fn required_limits(backend: wgpu::Backend, available: wgpu::Limits) -> wgpu::Lim
     }
 }
 
+/// A batching threshold, never an image limit. Larger sets use texture runs.
+pub(crate) const SPRITE_ARRAY_SIZE: u16 = 256;
+
+fn array_features() -> wgpu::Features {
+    wgpu::Features::TEXTURE_BINDING_ARRAY
+        | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+}
+
+fn sprite_arrays_supported(
+    backend: wgpu::Backend,
+    features: wgpu::Features,
+    limits: &wgpu::Limits,
+) -> bool {
+    !cfg!(target_family = "wasm")
+        && matches!(
+            backend,
+            wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal
+        )
+        && features.contains(array_features())
+        && limits.max_binding_array_elements_per_shader_stage >= u32::from(SPRITE_ARRAY_SIZE)
+}
+
 async fn request_device(
     adapter: &wgpu::Adapter,
+    arrays: bool,
 ) -> Result<(wgpu::Device, wgpu::Queue), RenderInitError> {
+    let backend = adapter.get_info().backend;
+    let mut limits = required_limits(backend, adapter.limits());
+    let mut features = wgpu::Features::empty();
+    if cfg!(feature = "profiling") && backend != wgpu::Backend::Gl {
+        features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    }
+    if arrays {
+        features |= array_features();
+        limits.max_binding_array_elements_per_shader_stage = u32::from(SPRITE_ARRAY_SIZE);
+    }
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("engine_render_device"),
-            required_features: if cfg!(feature = "profiling")
-                && adapter.get_info().backend != wgpu::Backend::Gl
-            {
-                adapter.features() & wgpu::Features::TIMESTAMP_QUERY
-            } else {
-                wgpu::Features::empty()
-            },
-            required_limits: required_limits(adapter.get_info().backend, adapter.limits()),
+            required_features: features,
+            required_limits: limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -458,6 +501,26 @@ mod tests {
         assert_eq!(gl.max_compute_workgroup_size_x, 0);
         assert_eq!(gl.max_storage_buffers_per_shader_stage, 0);
         assert_eq!(gl.max_texture_dimension_2d, 8192);
+    }
+
+    #[test]
+    fn sprite_arrays_require_native_non_uniform_indexing_and_a_full_table() {
+        use wgpu::Backend::{BrowserWebGpu, Gl, Vulkan};
+        let mut limits = wgpu::Limits::default();
+        let features = array_features();
+        assert!(!sprite_arrays_supported(Vulkan, features, &limits));
+        limits.max_binding_array_elements_per_shader_stage = u32::from(SPRITE_ARRAY_SIZE);
+        assert!(!sprite_arrays_supported(Gl, features, &limits));
+        assert!(!sprite_arrays_supported(BrowserWebGpu, features, &limits));
+        assert!(!sprite_arrays_supported(
+            Vulkan,
+            wgpu::Features::TEXTURE_BINDING_ARRAY,
+            &limits
+        ));
+        assert_eq!(
+            sprite_arrays_supported(Vulkan, features, &limits),
+            !cfg!(target_family = "wasm")
+        );
     }
 
     #[test]

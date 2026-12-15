@@ -9394,4 +9394,14 @@ Goal 5, 2026-12-15. Ports only, no lean removal.
    registered post-shader readbacks. Chromium WebGPU replaced the destroyed
    device, reproduced the sprite-mask frame and accepted input. Chromium
    WebGPU and WebGL2 both passed the regular mask image and input checks.
-   Next are native texture batching and the combined proof packet.
+2. Native sprite arrays. The renderer chooses a full 256-view table only
+   for compatible devices and plain runs. Larger sets use bounded draws.
+   Sorting and shadow split boundaries are unchanged. GPU validation errors
+   now fail the current-renderer benchmark. Mesa Vulkan and GL passed the
+   31/256/257-image readbacks, a resize across capacity and the 10k overlap
+   test. All five release scene hashes matched c3b8d12 on each backend.
+   For 256 textures, software Vulkan went from 4,046 draws to two including
+   compositing, with median CPU submit 1,620 to 697 µs and 104 to 83 heap
+   allocations. GL stayed bounded. Chromium WebGPU recovered after a forced
+   loss and both browser backends passed the mask checks. Combined gates
+   and the measurement table follow in the proof packet.
