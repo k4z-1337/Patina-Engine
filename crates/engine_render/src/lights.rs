@@ -9,8 +9,14 @@ use crate::look::{ExtractedLight, LightCone};
 use crate::math::SceneView;
 use crate::post::PostTarget;
 
+/// `patina_light_glow`, the WGSL of [`light_glow`], for any pass that draws the same glow (Studio's
+/// viewport does).
+pub const LIGHT_GLOW_WGSL: &str = include_str!("shaders/light_glow.wgsl");
+
 pub(crate) const LIGHTS_WGSL: &str = concat!(
     include_str!("shaders/post_common.wgsl"),
+    "\n",
+    include_str!("shaders/light_glow.wgsl"),
     "\n",
     include_str!("shaders/lights.wgsl")
 );
@@ -37,6 +43,30 @@ pub struct LightInstance {
 }
 
 impl LightInstance {
+    /// `light` as drawn at whole-texel `zoom`: its centre snapped to whole scene texels exactly
+    /// like sprite origins (`instance.rs`), and `global` intensity baked into its colour.
+    pub fn new(light: &ExtractedLight, global: f32, zoom: u32) -> Self {
+        let z = zoom.max(1) as f32;
+        let center = (light.position * z + Vec2::splat(0.5)).floor() / z;
+        Self {
+            center: center.to_array(),
+            radius: light.radius,
+            bands: light.bands.max(1) as f32,
+            color: [
+                light.color[0] * global,
+                light.color[1] * global,
+                light.color[2] * global,
+                1.0,
+            ],
+            cone: light
+                .cone
+                .map_or([0.0; 4], |c| [c.cos_inner, c.cos_outer, c.height, 1.0]),
+            axis: light
+                .cone
+                .map_or([0.0; 4], |c| c.axis.extend(0.0).to_array()),
+        }
+    }
+
     pub const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
         0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4
     ];
@@ -100,7 +130,8 @@ pub(crate) fn light_instances(
     let z = view.zoom.max(1) as f32;
     let (min, max) = view.world_bounds();
     for l in lights {
-        let center = (l.position * z + Vec2::splat(0.5)).floor() / z;
+        let instance = LightInstance::new(l, global, view.zoom);
+        let center = Vec2::from_array(instance.center);
         let reach = l.radius + 1.0 / z;
         if center.x + reach <= min.x
             || center.x - reach >= max.x
@@ -109,21 +140,7 @@ pub(crate) fn light_instances(
         {
             continue;
         }
-        out.push(LightInstance {
-            center: center.to_array(),
-            radius: l.radius,
-            bands: l.bands.max(1) as f32,
-            color: [
-                l.color[0] * global,
-                l.color[1] * global,
-                l.color[2] * global,
-                1.0,
-            ],
-            cone: l
-                .cone
-                .map_or([0.0; 4], |c| [c.cos_inner, c.cos_outer, c.height, 1.0]),
-            axis: l.cone.map_or([0.0; 4], |c| c.axis.extend(0.0).to_array()),
-        });
+        out.push(instance);
     }
 }
 

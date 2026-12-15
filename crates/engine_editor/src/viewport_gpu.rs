@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::{Entity, Transform};
+use engine_render::{ExtractedLight, LightInstance};
+use engine_scene::lights2d::{point_light, spot_light};
 use glam::{IVec2, Vec2};
 use serde_json::Value;
 use wgpu::util::DeviceExt;
@@ -405,6 +407,71 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     return out_col;
+}
+"#;
+
+/// The point- and spot-light glow the exported game's `PostLights` pass draws, added in the
+/// viewport's gamma (byte) space as the game adds it, and evaluated per world texel with
+/// `engine_render`'s `patina_light_glow` (prepended at pipeline creation).
+const VIEWPORT_GLOW_WGSL: &str = r#"
+struct GlowView {
+    camera_center: vec2<f32>,
+    viewport_size: vec2<f32>,
+    zoom_scale: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(0) var<uniform> g_view: GlowView;
+
+struct GlowIn {
+    @location(0) center: vec2<f32>,
+    @location(1) radius_bands: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) cone: vec4<f32>,
+    @location(4) axis: vec4<f32>,
+};
+
+struct GlowOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) @interpolate(flat) center: vec2<f32>,
+    @location(1) @interpolate(flat) radius_bands: vec2<f32>,
+    @location(2) @interpolate(flat) color: vec4<f32>,
+    @location(3) @interpolate(flat) cone: vec4<f32>,
+    @location(4) @interpolate(flat) axis: vec4<f32>,
+};
+
+@vertex
+fn vs_glow(@builtin(vertex_index) vid: u32, light: GlowIn) -> GlowOut {
+    // The light's reach (radius + 1 texel) about its centre, as the game's light quad.
+    let corner = vec2<f32>(f32(vid & 1u), f32((vid >> 1u) & 1u));
+    let reach = light.radius_bands.x + 1.0;
+    let world = light.center + (corner * 2.0 - vec2<f32>(1.0)) * reach;
+    let screen = (world - g_view.camera_center) * g_view.zoom_scale + g_view.viewport_size * 0.5;
+    var out: GlowOut;
+    out.clip_pos = vec4<f32>(
+        screen.x / g_view.viewport_size.x * 2.0 - 1.0,
+        1.0 - screen.y / g_view.viewport_size.y * 2.0,
+        0.0,
+        1.0,
+    );
+    out.center = light.center;
+    out.radius_bands = light.radius_bands;
+    out.color = light.color;
+    out.cone = light.cone;
+    out.axis = light.axis;
+    return out;
+}
+
+@fragment
+fn fs_glow(in: GlowOut) -> @location(0) vec4<f32> {
+    // The centre of the world texel shown at this pixel: bands step on texel edges.
+    let world = (in.clip_pos.xy - g_view.viewport_size * 0.5) / g_view.zoom_scale
+        + g_view.camera_center;
+    let w = floor(world) + vec2<f32>(0.5);
+    let glow = patina_light_glow(w, in.center, in.radius_bands, in.cone, in.axis);
+    return vec4<f32>(in.color.rgb * glow, 0.0);
 }
 "#;
 
@@ -849,6 +916,197 @@ pub struct WgpuViewportRenderer {
     external_probes: HashMap<String, ExternalProbe>,
     /// The project or scene the external textures were loaded for.
     external_scope: String,
+    /// The light glow pass ([`VIEWPORT_GLOW_WGSL`]) and this frame's lights.
+    glow: GlowPass,
+}
+
+/// Draws the scene's point and spot lights as the exported game's `PostLights` pass does.
+struct GlowPass {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    buffer: wgpu::Buffer,
+    /// Lights `buffer` holds.
+    capacity: u64,
+    lights: Vec<LightInstance>,
+}
+
+/// Bytes of one [`LightInstance`].
+const GLOW_INSTANCE_BYTES: u64 = 64;
+const _: () = assert!(std::mem::size_of::<LightInstance>() == 64);
+
+impl GlowPass {
+    fn new(device: &wgpu::Device, uniform_buffer: &wgpu::Buffer) -> Self {
+        let source = format!("{}\n{VIEWPORT_GLOW_WGSL}", engine_render::LIGHT_GLOW_WGSL);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("patina_studio_viewport_glow_shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("patina_studio_viewport_glow_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("patina_studio_viewport_glow_bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("patina_studio_viewport_glow_pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        const ADD: wgpu::BlendComponent = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("patina_studio_viewport_glow_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_glow"),
+                buffers: &[Some(LightInstance::layout())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_glow"),
+                // The gamma-space view: the glow adds to the bytes, as the game's does.
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: ADD,
+                        alpha: ADD,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let capacity = 16;
+        Self {
+            pipeline,
+            bind_group,
+            buffer: Self::buffer(device, capacity),
+            capacity,
+            lights: Vec::new(),
+        }
+    }
+
+    fn buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("patina_studio_viewport_glow_instances"),
+            size: capacity.saturating_mul(GLOW_INSTANCE_BYTES),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// The glow of each visible point and spot light of the scene, at its live position in
+    /// Play: what the exported game draws (`ExtractedLight::point` and `spot` over the scene's
+    /// own component decoders, at the game's default light intensity and whole-texel zoom).
+    fn gather(&mut self, studio: &StudioState, live: &HashMap<engine_scene::SceneEntityId, Vec2>) {
+        self.lights.clear();
+        let global = engine_render::LightSettings::default().intensity;
+        for (id, record) in &studio.doc.entities {
+            let Ok(values) = record.resolve_components(&studio.registry, &studio.prefabs) else {
+                continue;
+            };
+            if values
+                .get("engine.visibility")
+                .and_then(|v| v["visible"].as_bool())
+                == Some(false)
+            {
+                continue;
+            }
+            let at = live.get(id).copied().unwrap_or_else(|| extract_xy(&values));
+            let point = values
+                .get("engine.point_light2d")
+                .and_then(|v| point_light(v).ok())
+                .and_then(|l| ExtractedLight::point(&l, at));
+            let spot = values
+                .get("engine.spot_light2d")
+                .and_then(|v| spot_light(v).ok())
+                .and_then(|l| ExtractedLight::spot(&l, at, None));
+            self.lights.extend(
+                point
+                    .into_iter()
+                    .chain(spot)
+                    .map(|l| LightInstance::new(&l, global, 1)),
+            );
+        }
+    }
+
+    /// Adds this frame's glow to `view` (the target's gamma-space view). More lights than a
+    /// buffer can count are refused with a log line, none drawn, rather than cut short.
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+    ) {
+        if self.lights.is_empty() {
+            return;
+        }
+        let (Ok(count), Ok(wanted)) = (
+            u32::try_from(self.lights.len()),
+            u64::try_from(self.lights.len()),
+        ) else {
+            log::error!(
+                "{} lights are more than the viewport can count",
+                self.lights.len()
+            );
+            return;
+        };
+        if wanted > self.capacity {
+            self.capacity = wanted.next_power_of_two();
+            self.buffer = Self::buffer(device, self.capacity);
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.lights));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("patina_studio_viewport_glow_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.buffer.slice(..wanted * GLOW_INSTANCE_BYTES));
+        pass.draw(0..4, 0..count);
+    }
 }
 
 impl WgpuViewportRenderer {
@@ -1009,6 +1267,7 @@ impl WgpuViewportRenderer {
             mapped_at_creation: false,
         });
 
+        let glow = GlowPass::new(device, &uniform_buffer);
         Self {
             pipeline,
             bgl,
@@ -1023,6 +1282,7 @@ impl WgpuViewportRenderer {
             external_textures: HashMap::new(),
             external_probes: HashMap::new(),
             external_scope: String::new(),
+            glow,
         }
     }
 
@@ -1827,6 +2087,14 @@ impl WgpuViewportRenderer {
                     extra_pie_actors.push(p);
                 }
             }
+        }
+
+        // The light glow the exported game draws, from the same entities and live positions.
+        // The isometric grid has no ground plane the game draws, so it shows no glow.
+        if is_iso {
+            self.glow.lights.clear();
+        } else {
+            self.glow.gather(studio, &live_positions);
         }
 
         // Resolve deterministic shared SortingGroup anchors (lowest SceneEntityId per group_id).
@@ -2954,6 +3222,8 @@ impl WgpuViewportRenderer {
                 pass.draw(0..6, range.clone());
             }
         }
+        drop(pass);
+        self.glow.encode(device, queue, encoder, &target.egui_view);
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -3390,5 +3660,164 @@ mod external_png_tests {
         assert_eq!(rgba_len(8192, 8192), Some(8192 * 8192 * 4));
         // (2^32 - 1)^2 * 4 overflows u64 at every pointer width.
         assert_eq!(rgba_len(u32::MAX, u32::MAX), None);
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod glow_tests {
+    use super::*;
+    use engine_render::light_glow;
+    use serde_json::json;
+
+    fn light(
+        studio: &mut StudioState,
+        at: Vec2,
+        name: &str,
+        value: Value,
+    ) -> engine_scene::SceneEntityId {
+        let id = studio.doc.allocate_entity_id();
+        let mut components = std::collections::BTreeMap::new();
+        components.insert("engine.transform".to_owned(), json!({"xy": at.to_array()}));
+        components.insert(name.to_owned(), value);
+        studio.doc.entities.insert(
+            id,
+            engine_scene::EntityRecord {
+                extra: Default::default(),
+                id,
+                prefab: None,
+                components,
+            },
+        );
+        id
+    }
+
+    /// Studio's game frame glows where the exported game's `PostLights` does: every pixel is
+    /// the backdrop plus each light's colour times `light_glow`, in byte space, in Edit and in
+    /// Play. Skipped without a GPU adapter.
+    #[test]
+    fn the_viewport_glows_with_the_games_point_and_spot_lights() {
+        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut renderer = WgpuViewportRenderer::new(device, queue, &StudioAtlasData::build());
+        let mut studio = StudioState::new_with_sample();
+        studio.doc.entities.clear();
+        for layer in &mut studio.doc.tile_layers {
+            layer.chunks.clear();
+        }
+        let o = studio.clamped_game_camera_center().round();
+        // A blue point light, a torch on the ground aimed along +X, and a lamp 24 px up aimed down.
+        light(
+            &mut studio,
+            o + Vec2::new(-200.0, -60.0),
+            "engine.point_light2d",
+            json!({"color": [0.0, 0.2, 0.8, 1.0], "radius": 40}),
+        );
+        let torch = light(
+            &mut studio,
+            o + Vec2::new(-80.0, 60.0),
+            "engine.spot_light2d",
+            json!({"color": [0.8, 0.6, 0.2, 1.0], "radius": 150, "intensity": 0.75,
+                "direction": [1.0, 0.0, 0.0], "inner_deg": 15, "outer_deg": 25}),
+        );
+        light(
+            &mut studio,
+            o + Vec2::new(160.0, -100.0),
+            "engine.spot_light2d",
+            json!({"color": [0.3, 0.8, 0.3, 1.0], "radius": 64, "height": 24,
+                "direction": [0.0, 0.0, -1.0], "inner_deg": 20, "outer_deg": 30}),
+        );
+        // What the game draws, with the torch moved by `shift`.
+        let glows = |studio: &StudioState, shift: Vec2| -> Vec<ExtractedLight> {
+            studio
+                .doc
+                .entities
+                .values()
+                .filter_map(|r| {
+                    let at =
+                        extract_xy(&r.components) + if r.id == torch { shift } else { Vec2::ZERO };
+                    r.components.get("engine.point_light2d").map_or_else(
+                        || {
+                            ExtractedLight::spot(
+                                &spot_light(&r.components["engine.spot_light2d"]).unwrap(),
+                                at,
+                                None,
+                            )
+                        },
+                        |v| ExtractedLight::point(&point_light(v).unwrap(), at),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(glows(&studio, Vec2::ZERO).len(), 3);
+
+        let check = |renderer: &mut WgpuViewportRenderer,
+                     studio: &StudioState,
+                     lights: &[ExtractedLight],
+                     label: &str| {
+            let tex = renderer.render_game_frame_to_texture(device, queue, studio, 640, 360);
+            let px = engine_render::read_texture_rgba8(&gpu, &tex).unwrap();
+            let cam = if studio.pie.is_some() {
+                studio.camera.center_world
+            } else {
+                studio.clamped_game_camera_center()
+            };
+            let ink = [26.0f32, 22.0, 38.0];
+            let (mut lit, mut dark, mut behind) = (0, 0, 0);
+            for y in 0..360u32 {
+                for x in 0..640u32 {
+                    let i = usize::try_from((y * 640 + x) * 4).unwrap();
+                    let world =
+                        Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - Vec2::new(320.0, 180.0) + cam;
+                    let w = world.floor() + Vec2::splat(0.5);
+                    // Play spawns a starter player at the camera's centre, drawn over the map.
+                    if studio.pie.is_some() && (world - cam).abs().max_element() < 40.0 {
+                        continue;
+                    }
+                    let mut want = ink;
+                    for l in lights {
+                        let g = light_glow(w, l);
+                        for k in 0..3 {
+                            want[k] += 255.0 * l.color[k] * g;
+                        }
+                    }
+                    for k in 0..3 {
+                        assert!(
+                            (f32::from(px[i + k]) - want[k].min(255.0)).abs() <= 1.5,
+                            "{label}: pixel ({x}, {y}) world {w:?} ch {k}: got {:?}, want {want:?}",
+                            &px[i..i + 3]
+                        );
+                    }
+                    let raised = (0..3).any(|k| want[k] > ink[k] + 2.0);
+                    lit += usize::from(raised);
+                    dark += usize::from(!raised);
+                    // Nothing behind the torch is lit by it.
+                    behind += usize::from(w.x < o.x - 82.0 && w.y > o.y + 40.0 && !raised);
+                }
+            }
+            assert!(
+                lit > 2000 && dark > 100_000 && behind > 30_000,
+                "{label}: lit {lit}, dark {dark}, behind {behind}"
+            );
+        };
+        check(&mut renderer, &studio, &glows(&studio, Vec2::ZERO), "edit");
+        studio.start_play().unwrap();
+        check(&mut renderer, &studio, &glows(&studio, Vec2::ZERO), "play");
+        // In Play the glow follows the light where the running game moves it.
+        let pie = studio.pie.as_mut().unwrap();
+        let e = pie.session.map.scene_to_ecs[&torch];
+        pie.session
+            .world_mut()
+            .get::<&mut Transform>(e)
+            .unwrap()
+            .position += glam::Vec3::new(0.0, 30.0, 0.0);
+        check(
+            &mut renderer,
+            &studio,
+            &glows(&studio, Vec2::new(0.0, 30.0)),
+            "moved",
+        );
     }
 }

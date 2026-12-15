@@ -44,26 +44,6 @@ fn fs_light(in: LightOut) -> @location(0) vec4<f32> {
     // Evaluated at the centre of the art texel shown at this pixel: bands step on texel edges.
     let p = post_frag_pixel(in.clip_position);
     let w = post_texel_to_world(floor(post_scene_texel(p)) + vec2<f32>(0.5));
-    if in.cone.w == 0.0 {
-        let t = clamp(1.0 - distance(w, in.center) / max(in.radius_bands.x, 0.0001), 0.0, 1.0);
-        let bands = max(in.radius_bands.y, 1.0);
-        let q = ceil(t * bands) / bands;
-        return vec4<f32>(in.color.rgb * q, 0.0);
-    }
-    // A spot light lights the ground: the texel is the ground point (w, 0) in lighting space,
-    // the light stands `height` above its ground point `center` (mirror of `light_glow`).
-    let delta = vec3<f32>(in.center - w, in.cone.z);
-    let dist = sqrt((delta.x * delta.x + delta.y * delta.y) + delta.z * delta.z);
-    let t = clamp(1.0 - dist / max(in.radius_bands.x, 0.0001), 0.0, 1.0);
-    let bands = max(in.radius_bands.y, 1.0);
-    let q = ceil(t * bands) / bands;
-    let cosine = dot(-delta / max(dist, 0.000001), in.axis.xyz);
-    var cone = 0.0;
-    if in.cone.x <= in.cone.y + 0.00001 {
-        cone = select(0.0, 1.0, cosine >= in.cone.y);
-    } else {
-        let s = clamp((cosine - in.cone.y) / (in.cone.x - in.cone.y), 0.0, 1.0);
-        cone = s * s * (3.0 - 2.0 * s);
-    }
-    return vec4<f32>(in.color.rgb * (q * cone), 0.0);
+    let glow = patina_light_glow(w, in.center, in.radius_bands, in.cone, in.axis);
+    return vec4<f32>(in.color.rgb * glow, 0.0);
 }

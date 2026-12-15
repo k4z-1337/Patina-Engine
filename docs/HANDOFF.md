@@ -9272,6 +9272,18 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Mutations: a shader ignoring the cone or the height, spots packed as points, and a spot glowing at its drawn point were each caught.
     - Remains: Studio's map viewport draws no light glow yet, point or spot (next slice). `Lit` shading of spots in exported games stays unbuilt (no light rig).
     - README updated: the export line lists spot lights, as glows bounded by their cones, and no longer says they are refused. `docs/sprite-import.md` and `tools/export_verify/README.md` say so.
+252. **Goal 3, slice X6: Studio's viewport draws the light glow the game draws.** Studio's map viewport drew no light, so the exported game showed more than Studio. Peter chose to teach Studio's own viewport (hub #3046, decision 2a), point lights first. Spot lights came with them, since they share the glow.
+    - One definition of the glow. `engine_render::LIGHT_GLOW_WGSL` (`patina_light_glow`) is the glow function `lights.wgsl` now calls, and Studio's viewport prepends it to its own glow pass. `LightInstance::new` packs a light as the game draws it: centre snapped to whole texels, global intensity baked in. `ExtractedLight::point` and `ExtractedLight::spot` build a light from its components; the game's extraction and Studio both use them. The CPU mirror `light_glow` is unchanged.
+    - `viewport_gpu::GlowPass` takes the same entities and live Play positions the viewport draws. It decodes their `engine.point_light2d` and `engine.spot_light2d` with the scene's own decoders, at the game's default light intensity (`LightSettings::default`). It adds the glow through the target's gamma-space `Rgba8Unorm` view, so it adds to the bytes as the game's `Rgba8Unorm` post target does, per world texel, after the scene pass. The isometric grid draws no glow. More lights than the pass can count are refused with a log line, never cut short.
+    - Read path for agents: lights are components that agents read and edit over MCP. The CLI's `patina-studio --headless --screenshot-game-frame` renders this same frame, glow included, via `render_game_frame_to_texture`. MCP's own debugger capture is a schematic and draws no sprites or lights, as before.
+    - Proof:
+      - `viewport_gpu::glow_tests::the_viewport_glows_with_the_games_point_and_spot_lights` renders Studio's 640×360 game frame with a point light, a torch and a lamp. Every pixel is the backdrop plus each light's colour times `light_glow`, within 1.5 of 255, checked three times: in edit, in Play, and in Play after the running game moves the torch.
+      - The game's `gpu_spot_glow` and `gpu_look_post` still pass: the glow function moved and the point path is unchanged.
+      - The headless game frame of the `spot` export scene shows the same torch wedge and lamp pool as the exported game.
+      - Mutations: Play positions ignored, spots dropped, double intensity and no glow pass were each caught.
+    - Found, not caused by this slice: Studio's viewport texture needs `VIEW_FORMATS`, so its GPU tests fail on native GL (llvmpipe), the existing destruction draw test too. Vulkan, Metal and DX12 have it. The viewport is native-only, so web Studio does not draw it.
+    - Remains: 2D materials in the viewport (next, as its own slice); glow in the isometric view.
+    - README updated: the Studio line says the map shows point and spot lights glowing as in exported games, in edit and in Play. `docs/sprite-import.md` says so.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
@@ -9312,7 +9324,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Validation reports what export refuses about an own-tileset layer, and a script's unknown shake preset (item 249).
    - The scene's game menu is the exported game's pause menu (item 250): Esc or a gamepad's Start opens it over the paused game, F1 in Studio's Play, through one shared host (Peter, hub #3037).
    - Spot lights export as additive glows bounded by their cones (item 251; Peter's decision 1a, hub #3046).
-   - Next: Studio's own viewport draws the point- and spot-light glow from the shared light data, then 2D materials as their own slice (Peter's decision 2a, hub #3046).
+   - Studio's viewport draws the point- and spot-light glow the game draws, in edit and in Play, from one glow shader and the shared light constructors (item 252; Peter's decision 2a, hub #3046).
+   - Next: 2D materials in Studio's viewport, as their own slice, if their authored definition is unambiguous.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.

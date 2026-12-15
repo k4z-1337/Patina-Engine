@@ -171,7 +171,7 @@ pub use lighting::{
     ReceiverMask, SkyLight, SpotLight, SpriteEmissive, extract_lighting, from_shadow_screen_angle,
     light_direction, shadow_ground_point, shadow_offset_per_height,
 };
-pub use lights::{LightInstance, cone_falloff, light_band, light_glow};
+pub use lights::{LIGHT_GLOW_WGSL, LightInstance, cone_falloff, light_band, light_glow};
 pub use look::{
     ActiveLook, BloomSettings, ExtractedLight, ExtractedLights, ExtractedLook,
     ExtractedShadowCaster, ExtractedShadowCasters, FogSettings, FrameGlobals, GradeSettings,
