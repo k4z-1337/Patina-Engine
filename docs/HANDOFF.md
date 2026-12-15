@@ -9695,6 +9695,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - the map save applying its animators;
         - the hosted `unsaved_drafts` lender call.
       - Gap: the recovery prompt's two UI branches were untested. Removing `!recovering` from Discard (which drops every other map's drafts) or the recovery branch from Save still passed all 236 `engine_editor` tests. The recovery test drives the state API, not the prompt.
+      - Follow-up commit: `recovery_prompt_leaves_another_maps_animator_draft_alone` (`ui.rs`) clicks each prompt button with a draft on a second open map. The map recovers, the other map's draft stays unapplied, and its file stays byte for byte. Each of those two reverts now fails it.
       - Tests on the merged tree: `engine_editor`, `engine_scene` and `engine_mcp`: 790 passed, 2 ignored, 0 failed, with both the animator and the Play x2 tests.
       - wasm32-wasip1 under Wasmtime: `engine_editor` and `engine_scene` `--lib --tests`, 108 passed. Codex's base could not build the editor's integration tests for WASI; item 281's gating on main fixed that.
       - Lints: fmt; Clippy `-D warnings` on 1.98.1 and 1.100.1 for the workspace, all targets with CI's features; CI's wasm32-unknown-unknown workspace Clippy; `engine_editor`/`engine_scene` Clippy on wasip1; `engine_mcp` checks on wasip1.

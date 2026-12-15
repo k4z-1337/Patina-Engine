@@ -6749,6 +6749,67 @@ mod place_browser_tests {
         assert!(studio.unsaved_drafts().is_empty());
     }
 
+    /// Recovering the crash autosave replaces only the active map: neither button of the prompt
+    /// applies or drops another open map's unapplied animator draft.
+    #[test]
+    fn recovery_prompt_leaves_another_maps_animator_draft_alone() {
+        use engine_scene::drafts::UnsavedDraft;
+        const SECOND: &str = "scenes/second.scene.json";
+        for button in ["Discard Unsaved Changes", "Save & Continue"] {
+            let project = meadowbrook();
+            std::fs::copy(
+                project.path().join("scenes/meadowbrook.scene.json"),
+                project.path().join(SECOND),
+            )
+            .unwrap();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(project.path()).unwrap();
+            let id = *studio.doc.entities.keys().next().unwrap();
+            let def = serde_json::to_value(engine_core::animator::Definition::default()).unwrap();
+            // An unapplied draft on each map, with Meadowbrook active and the second parked.
+            for (map, clip) in [(SECOND, "run"), ("scenes/meadowbrook.scene.json", "walk")] {
+                studio.open_project_file(map);
+                studio
+                    .set_entity_property(id, "engine.animator", "definition", def.clone(), None)
+                    .unwrap();
+                studio.save_scene().unwrap();
+                studio.animator_drafts.select(id, &def).unwrap();
+                let draft = studio.animator_drafts.draft_mut();
+                draft.states.get_mut("idle").unwrap().clip = clip.into();
+            }
+            let second = std::fs::read(project.path().join(SECOND)).unwrap();
+            let unsaved = studio.unsaved_drafts();
+            let parked: Vec<_> = unsaved
+                .iter()
+                .filter(|d| matches!(d, UnsavedDraft::Animator { path, .. } if path == SECOND))
+                .cloned()
+                .collect();
+            assert_eq!((unsaved.len(), parked.len()), (2, 1), "{button}");
+            let sidecar = engine_scene::document::autosave_path_for(&studio.scene_path);
+            let mut recovered = studio.doc.clone();
+            recovered.name = "Recovered".into();
+            recovered.save_to_path(&sidecar).unwrap();
+            studio.request_recover_autosave().unwrap();
+            let mut w = Window::new(
+                |_, ctx, studio, state| draw_active_modal(ctx, studio, state),
+                egui::vec2(800.0, 600.0),
+            );
+            w.wait(&mut studio, 2);
+            w.click(&mut studio, button);
+            assert!(
+                studio.modal.is_none(),
+                "{button}: {:?}",
+                studio.last_error_banner
+            );
+            assert_eq!(studio.doc.name, "Recovered", "{button}");
+            assert_eq!(studio.unsaved_drafts(), parked, "{button}");
+            // Still unapplied, so its tab still shows unsaved work.
+            assert!(studio.is_project_path_dirty(SECOND), "{button}");
+            let after = std::fs::read(project.path().join(SECOND)).unwrap();
+            assert_eq!(after, second, "{button}");
+        }
+    }
+
     /// Draws one Studio panel into a window.
     type DrawPanel = fn(&mut egui::Ui, &egui::Context, &mut StudioState, &mut StudioUiInteraction);
 
