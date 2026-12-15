@@ -95,7 +95,7 @@ A head-to-head of `engine_gpu_2d` against the current renderer on the same scene
 
 ## Project guides
 
-- Build, use and verify the combined Studio and SDK download. [Distribution guide](tools/distribution/README.md)
+- [Build and verify the combined Studio and SDK download](tools/distribution/README.md). Bundles built on `codex-download-linux-smoke` include separate copies of Meadowbrook and the starter replay for the SDK tests, so you can edit the starter project independently.
 - Choose runtime crates and features, or inspect the frame lifecycle. [Architecture](ARCHITECTURE.md)
 - Import PNG, native Aseprite, and layered PSD sprites with hitboxes, particles, audio and unified export. [Sprite import & export](docs/sprite-import.md)
 - Rig 2D skeletal characters (FK, 2-bone IK, skinning, sprite swaps) and sculpt 2D spline terrain. [2D rigging](docs/rig2d.md) · [Spline terrain](docs/spline-terrain.md)

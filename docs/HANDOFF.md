@@ -9469,3 +9469,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — Linux download smoke
+
+On `codex-download-linux-smoke` from 64e3d60 (hub #3073), packing just the outputs named in the old instructions failed at the missing dynamics web player. The guide now builds all three native and web players. The SDK copy failed to compile the script tests because it lacked Meadowbrook. Both that template and the starter replay are now included at the paths the workspace uses. The quickstart points to the shipped guides and shows how to export Meadowbrook directly. Its MCP preview runs in bundle verification.
+
+The seven original distribution tests passed before the changes. The added checks failed first and all ten tests now pass. Linux x86-64 local archive only, extracted outside the checkout. Checksum, MCP, standalone export, three destruction smokes, dynamics, 60-tick Studio replay, 640×360 headless Play and the extracted SDK web probe passed. The installed tools also exported Meadowbrook for Linux and web. The extracted SDK passed 17 script tests, seven starter tilemap tests and the bundled replay test. README updated for the branch. No published release, browser run or other OS verification in this slice.
