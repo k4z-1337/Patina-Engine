@@ -38,7 +38,7 @@ scripthit: the brick wall of `wall` (scene entity 1) with its foot at (160, 200)
 cues:    a player spawn at (64, 96) beside a signpost bell (scene entity 2) at (32, 96). On interact
          the bell's script commits every built-in effect (CUES_SCRIPT); its tween clip
          "swing" moves it to (32, 32) over 20 script ticks, the scene's camera shake "tremor"
-         (a kick) holds the view 4 px right for 40 script ticks, and what the game cannot play
+         (a kick) holds the view 4 px right for 160 script ticks, and what the game cannot play
          is reported (tools/export_verify/cues.mjs).
 menu:    the starter meadow with a player spawn at (64, 96) and a game menu (the scene property
          accessible_menu, MENU) in deep violet (40, 20, 80): its starting page "main" holds a
@@ -293,7 +293,7 @@ elif kind == "cues":
         f.write(CUES_SCRIPT)
     edits += [paint("Ground", x, y, 1) for y in range(-2, 9) for x in range(-2, 24)]
     edits += [{"op": "scene.property.set", "field": "camera_shakes",
-               "value": {"tremor": {"kind": "kick", "x": [4], "hold_ticks": 40}}}]
+               "value": {"tremor": {"kind": "kick", "x": [4], "hold_ticks": 160}}}]
     edits += [spawn(64.0, 96.0, "Hero", "player.spawn"),
               {"op": "entity.spawn", "position": [32.0, 96.0], "name": "Bell", "prefab": "prop.signpost",
                "components": {

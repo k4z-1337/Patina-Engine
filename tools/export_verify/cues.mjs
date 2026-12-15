@@ -8,7 +8,9 @@
 // The scene (build_scenes.py cues) keeps the camera on the player at (64, 96), so the bell at
 // world (32, 96) is drawn at about (101..121, 60..86) and its clip moves it 64 px up, to the
 // top of the view. Its wood (184, 144, 94) is drawn nowhere else. The scene's "tremor" kick holds
-// the camera 4 px right for 40 script ticks (2 s), so the wood is drawn 4 px left, then back.
+// the camera 4 px right for 160 script ticks (8 s), so the wood is drawn 4 px left, then back.
+// The hold outlasts the 1 s swing by 7 s, so a slow software GPU, whose frame reads can take a
+// second or more, still sees the swung bell while the view is shaken.
 import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
