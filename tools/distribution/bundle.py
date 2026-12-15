@@ -47,7 +47,7 @@ DYNAMICS_PLAYER_FILES = ("index.html", "authored_scene_dynamics.js", "authored_s
 SDK_FILES = {
     "docs/frame-budgets.md", "docs/material-authoring.md", "docs/destruction.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
     "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/networking.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",
-    "docs/renderer-head-to-head.md",
+    "docs/renderer-head-to-head.md", "docs/netem-soak.md",
     ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md",
     "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "STATUS.md", "TODO.md",
     "CONTRIBUTING.md", "AGENTS.md", "docs/HANDOFF.md", "docs/LOCALIZATION.md", "docs/save-slots.md",

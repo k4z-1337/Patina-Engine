@@ -9870,6 +9870,14 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - Strict Clippy on 1.98.1 and 1.100.1, for `engine_net` with QUIC across all targets and for the workspace with CI's features, plus CI's wasm32-unknown-unknown Clippy, which builds `net_probe`.
     - README verified unaffected: it describes no listen-host browser test.
 
+298. **Download: the SDK ships the soak plan that README and the networking guide link** (Peter, hub #3224). Pushing `550805c` turned the Patina download workflow red (run 49670122399).
+    - The README sentence from `0cb9729` links `docs/netem-soak.md`, which `tools/distribution/bundle.py` did not copy into the SDK. `test_download_includes_readme_guides_and_their_local_links` failed on that link.
+    - The fix adds the file to `SDK_FILES`, so README's link resolves in the download. So does the shipped `docs/networking.md` link to the same plan.
+    - The doc claims no run result and links nothing.
+    - Untested gap: the test checks links only from README, CONTRIBUTING, STATUS, ARCHITECTURE and three design guides. `docs/networking.md` and the other shipped docs are not checked, which is how that second dead link went unnoticed.
+    - Gate: the full `tools/distribution` unittest, 10 tests, passes on a clean tree.
+    - README verified unaffected: the link stays and now resolves in the download.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
