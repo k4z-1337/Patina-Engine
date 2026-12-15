@@ -8866,6 +8866,31 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Local gates now also run on the CI toolchain.
     - **README verified unaffected.**
 
+210. **Goal 1, ADR-0014 Phase 1: the shared session on Windows over a named pipe (CI-tested only), and a handshake in which each side proves the token.**
+    - **Transport.** `engine_session`'s Windows transport (`windows.rs`) is a named pipe, `\\.\pipe\patina-session-<key>-<nonce>`. It has the default security descriptor, the first instance is exclusive, and remote clients are rejected (Peter's ADR-0014 (a), hub #2995).
+      - The nonce is random, fresh for each host, and separate from the token, so the name cannot be taken before the host makes it. It is not a secret: any local process can list pipe names.
+      - The record sits in `%LOCALAPPDATA%\Patina\sessions`, under the user profile's own ACL.
+      - No `unsafe`: tokio's safe pipe API (tokio is already in the lock; `engine_session` gains one dependency edge, Windows only) runs on a current-thread runtime driven on one background thread. Reads, writes, connects and accepts block through `Handle::block_on`, so the crate's API is unchanged.
+      - Two instances listen at once, so a client arriving while another is accepted never finds no pipe and takes the host for gone. `accept` keeps every instance's connect alive until one finishes (a dropped one takes its waker with it), and replaces an instance whose client left before it was served.
+      - `check_client` takes the endpoint as optional, since on Windows it is known only once the record is read. A record must name a pipe for its own key with a hex nonce.
+    - **Handshake version 2, both transports.** The token never crosses the connection.
+      - The client sends its hello with a random challenge. The host answers with its own challenge and an HMAC-SHA-256 under the token of both challenges, labelled `host`. The client checks that before it proves anything back (the same, labelled `client`), and only then does the host accept or refuse.
+      - A process that took a dead host's endpoint (a Windows pipe name is free once the host dies, and Ctrl+C skips the record's removal) cannot prove the token, so the client refuses it with `session_host_unverified`.
+      - Windows `bind` uses the same proof to tell a live host from a squatter or a closing instance, so neither blocks a new host.
+      - A hello of another version is named as such.
+    - **The bridge's end of input.** A pipe has no half-close, so at the end of a client's input `bridge` sends `END_OF_INPUT` (a line that is not JSON). The host answers everything before it, then closes the connection, and the bridge's relay ends with the last answer. This works the same on Unix.
+      - Answers with a null ID (a parse error) are no longer cut off.
+      - A final line without a newline gets one, as a stdio session reads it, and is answered instead of waiting forever.
+      - A client line equal to the marker is answered with the host's parse error, never passed on.
+    - **Proof:**
+      - Linux, new: `both_sides_prove_the_token_without_sending_it`, `a_squatter_on_the_endpoint_is_refused`, `another_handshake_version_is_named`; the wrong-token test now refuses with `session_host_unverified`.
+      - `shared_session::every_line_is_answered_however_the_input_ends` fails without the fix: it hangs without the newline, and gets 2 of 3 answers without the marker.
+      - `engine_session::windows_tests`, run by CI's Windows job: attach; one host per root; the record goes with the host; four clients arriving together are all served; a wrong token is refused; a stale record is replaced by a fresh pipe name; a host that never answers times out; a record naming another pipe is refused. `engine_mcp`'s `shared_session` cases run on Windows too.
+      - Here: clippy `-D warnings` on 1.100.1 for `x86_64-pc-windows-msvc` (`engine_session`, `engine_mcp`, `engine_editor`, all targets) and for the Linux workspace as CI runs it; `engine_session`, `engine_mcp` and `engine_editor` suites: 597 passed.
+      - A review workflow found 6 issues. The `accept` hang, the token prefix in the pipe name, both bridge losses, the squatter and a test race are fixed here. A seventh finding, that a planted record reaches another user, was refuted: the default ACL refuses their write.
+    - **Not verified here:** nothing runs on Windows on this machine, and the Windows VM is off-limits. The CI run on this push is the check, and the README says nothing new about Windows until it passes.
+    - **README verified unaffected** for now: it still says Windows is not supported yet, until CI confirms.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

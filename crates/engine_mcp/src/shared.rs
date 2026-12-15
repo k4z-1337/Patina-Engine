@@ -15,7 +15,9 @@ use crate::{
     protocol::{self, Server},
 };
 use engine_scene::ComponentRegistry;
-use engine_session::{Endpoint, Hello, Incoming, Request, SessionError, Stream, Welcome};
+use engine_session::{
+    END_OF_INPUT, Endpoint, Hello, Incoming, Request, SessionError, Stream, Welcome,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,6 +46,9 @@ enum Event {
         grant: Permissions,
     },
     Frame(u64, Vec<u8>),
+    /// The client sent its last frame: once everything before is answered, its connection
+    /// closes.
+    End(u64),
     Closed(u64),
     Stop,
 }
@@ -170,10 +175,15 @@ pub fn host_session(
                 control,
                 grant,
             } => {
-                let (answers, queue) = mpsc::sync_channel::<Value>(ANSWER_QUEUE);
+                let (answers, queue) = mpsc::sync_channel::<Option<Value>>(ANSWER_QUEUE);
                 thread::spawn(move || {
                     let mut writer = writer;
                     for answer in queue {
+                        let Some(answer) = answer else {
+                            // The client's end of input: everything before it is written.
+                            let _ = writer.shutdown(Shutdown::Both);
+                            break;
+                        };
                         if write_line(&mut writer, &answer).is_err() {
                             break;
                         }
@@ -198,26 +208,11 @@ pub fn host_session(
                 if !named {
                     unique_name(&mut clients, id);
                 }
-                let Some(response) = response else {
-                    continue;
-                };
-                let Some(client) = clients.get_mut(&id) else {
-                    continue;
-                };
-                match client.answers.try_send(response) {
-                    Ok(()) => {}
-                    Err(mpsc::TrySendError::Full(_)) => {
-                        eprintln!(
-                            "patina-mcp: a client stopped reading its answers; disconnecting it"
-                        );
-                        let _ = client.control.shutdown(Shutdown::Both);
-                        clients.remove(&id);
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        clients.remove(&id);
-                    }
+                if let Some(response) = response {
+                    answer(&mut clients, id, Some(response));
                 }
             }
+            Event::End(id) => answer(&mut clients, id, None),
             Event::Closed(id) => {
                 clients.remove(&id);
             }
@@ -226,6 +221,25 @@ pub fn host_session(
     }
     endpoint.withdraw();
     Ok(())
+}
+
+/// Queues `answer` for client `id` (`None`: close once the answers before it are written). A
+/// client whose queue is full has stopped reading and is disconnected.
+fn answer(clients: &mut BTreeMap<u64, Client>, id: u64, answer: Option<Value>) {
+    let Some(client) = clients.get_mut(&id) else {
+        return;
+    };
+    match client.answers.try_send(answer) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => {
+            eprintln!("patina-mcp: a client stopped reading its answers; disconnecting it");
+            let _ = client.control.shutdown(Shutdown::Both);
+            clients.remove(&id);
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            clients.remove(&id);
+        }
+    }
 }
 
 /// Keeps each connected client's actor its own: one that names itself as another connected
@@ -268,7 +282,7 @@ fn unique_name(clients: &mut BTreeMap<u64, Client>, id: u64) {
 
 struct Client {
     server: Server,
-    answers: mpsc::SyncSender<Value>,
+    answers: mpsc::SyncSender<Option<Value>>,
     control: Stream,
 }
 
@@ -306,10 +320,12 @@ fn connection(
     let mut frame = Vec::new();
     // An oversized frame ends the connection, as it ends a stdio session.
     while let Ok(true) = protocol::read_frame(&mut reader, &mut frame) {
-        if tx
-            .send(Event::Frame(id, std::mem::take(&mut frame)))
-            .is_err()
-        {
+        let event = if frame == END_OF_INPUT {
+            Event::End(id)
+        } else {
+            Event::Frame(id, std::mem::take(&mut frame))
+        };
+        if tx.send(event).is_err() {
             return;
         }
     }
@@ -371,6 +387,18 @@ pub fn bridge(
     };
     let mut frame = Vec::new();
     while protocol::read_frame(&mut input, &mut frame)? {
+        // A last line without its newline is still a line, as a stdio session reads it.
+        if frame.last() != Some(&b'\n') {
+            frame.push(b'\n');
+        }
+        if frame == END_OF_INPUT {
+            // Not JSON, so answered here as the host would answer it, never passed on.
+            write_line(
+                &mut *lock(&output),
+                &protocol::error(&Value::Null, -32700, "Parse error"),
+            )?;
+            continue;
+        }
         let id = answered_id(&frame);
         let key = id.as_ref().map(Value::to_string);
         let gone = {
@@ -398,9 +426,12 @@ pub fn bridge(
             }
         }
     }
-    // The client is done: let the host see it, and pass on what it still sends back.
-    let _ = to_host.shutdown(Shutdown::Write);
+    // The client is done. A Windows pipe has no half-close for the host to read as the end, so
+    // the bridge says so: the host answers everything before, then closes the connection, and
+    // the relay ends with the last answer.
+    let _ = to_host.write_all(END_OF_INPUT);
     let _ = from_host.join();
+    let _ = to_host.shutdown(Shutdown::Both);
     Ok(())
 }
 
@@ -446,6 +477,7 @@ fn relay_answers(stream: Stream, output: &Mutex<impl Write>, waiting: &Mutex<Wai
         }
         let mut out = lock(output);
         if out.write_all(&frame).and_then(|()| out.flush()).is_err() {
+            lock(waiting).gone = true;
             return;
         }
     }

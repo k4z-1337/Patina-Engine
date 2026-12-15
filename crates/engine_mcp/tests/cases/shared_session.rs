@@ -553,3 +553,54 @@ fn scenario_b_two_agents() {
     let r = revision(&mut b);
     b.call("scene_save", json!({"expected_revision": r}), true);
 }
+
+/// A client's input that ends without a final newline, or holds lines the host answers with a
+/// null ID (a parse error, the bridge's own end-of-input line), is answered in full, and the
+/// client exits: nothing waits on an answer that cannot be matched, and nothing is cut off.
+#[test]
+fn every_line_is_answered_however_the_input_ends() {
+    use std::io::{Read, Write};
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut child = client(root, &sessions, false)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"garbage\n").unwrap();
+    input.write_all(engine_session::END_OF_INPUT).unwrap();
+    input
+        .write_all(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        .unwrap();
+    drop(input);
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("the client hung after its input ended");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let answers: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 3, "{out}");
+    assert_eq!(answers[0]["error"]["code"], -32700);
+    assert_eq!(answers[0]["id"], Value::Null);
+    assert_eq!(answers[1]["error"]["code"], -32700);
+    assert_eq!(answers[2]["id"], 1);
+    assert!(answers[2].get("result").is_some(), "{out}");
+}

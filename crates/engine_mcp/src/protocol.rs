@@ -19,7 +19,7 @@ pub(crate) struct Server {
     /// What this client was launched to do; the host's own grant still applies.
     grant: Permissions,
 }
-fn error(id: &Value, code: i32, message: &str) -> Value {
+pub(crate) fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 fn reply(id: &Value, result: Value) -> Value {

@@ -10,7 +10,7 @@ Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992
 - The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
 - (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
 
-Progress is in HANDOFF items 190–208.
+Progress is in HANDOFF items 190–210.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -258,7 +258,7 @@ A human in Studio and agents over MCP cannot edit one project live:
   - a small reviewed `unsafe` island in the new crate;
   - a reviewed crate;
   - accepting the default ACL plus the token.
-- **The token** is a same-user guard, not authentication of people.
+- **The token** is a same-user guard, not authentication of people. (Item 210: it never crosses the connection. Host and client each prove it with an HMAC over the other's challenge, so a process that takes a dead host's endpoint is refused.)
 - **Change feed.** No event cursor exists today; this ADR adds one. Agents poll it first. Per ADR-0012:11, attaching Studio sessions (Phase 2) is when the MCP SDK must be re-evaluated, not later.
 
 ### (b) Leases
@@ -501,7 +501,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 
 **1. Headless shared slice.**
 
-- A headless host serves several stdio bridges over local IPC, for one map. (Done in HANDOFF item 206 as `patina-mcp --host` and the `engine_session` crate, on Unix; Windows named pipes remain.)
+- A headless host serves several stdio bridges over local IPC, for one map. (Done in HANDOFF item 206 as `patina-mcp --host` and the `engine_session` crate, on Unix; Windows named pipes in item 210, with the default ACL plus the token, tested by CI only.)
 - One session log with actors; document-level conflict detection with rejection; undo by entry ID across clients; an in-memory audit. (Done in HANDOFF item 207, with one difference from (g) named there: an undo is recorded as a change in the session log, not as a new entry.)
 - Scenario B passes. This does not count toward MCP-4. (Done in HANDOFF item 208, without the lease step, which is Phase 3.)
 
