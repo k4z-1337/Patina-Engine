@@ -97,14 +97,15 @@ impl TextureArray {
             let slot = match self.slots.entry(batch.image) {
                 std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let Some(image) = images.get(&batch.image) else {
-                        return false;
-                    };
-                    if !image.array_compatible || next >= usize::from(SPRITE_ARRAY_SIZE) {
+                    // Views may already differ from the bound group: drop both.
+                    let Some(image) = images
+                        .get(&batch.image)
+                        .filter(|i| i.array_compatible && next < usize::from(SPRITE_ARRAY_SIZE))
+                    else {
                         self.group = None;
                         self.views.clear();
                         return false;
-                    }
+                    };
                     if self.views.get(next) != Some(&image.view) {
                         self.views.truncate(next);
                         self.views.push(image.view.clone());
