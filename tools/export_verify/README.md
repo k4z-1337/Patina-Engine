@@ -60,6 +60,13 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
   `script.runtime_error`), each once, and no tween failure. Natively,
   `--smoke-ticks 200 --smoke-interact` prints the same lines and
   `PATINA_SCRIPTED entity=2 at=32,32`.
+- `menu` / `menu.mjs`: the starter meadow with a game menu (`accessible_menu`) in deep violet.
+  In the browser the check presses Esc and sees the menu fill the view, Tabs from the name
+  field to Options and presses Enter, sees the `chime` cue reported once as not played, then
+  steps back and closes with Esc. Every `PATINA_MENU` line carries the same fixed tick, so no
+  tick ran while the menu was open. A second later, Esc reopens it at a later tick. Natively,
+  `--smoke-ticks 60 --smoke-menu` opens the menu at tick 10, holds it for 30 frames and closes
+  it: both lines say `fixed_tick=10`.
 - `meadowbrook` / `meadowbrook.mjs`: the bundled template exported unchanged; the player walks
   to Rowan, the talk hint shows, **E** runs `behaviors/guide.pscript`, and the greeting shows
   in the dialogue banner.

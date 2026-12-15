@@ -15,6 +15,8 @@ mod animator_panel;
 mod destruction_panel;
 #[path = "export_panel.rs"]
 mod export_panel;
+#[path = "game_menu_ui.rs"]
+mod game_menu_ui;
 #[path = "material_editor.rs"]
 mod material_editor;
 #[path = "menu_access.rs"]
@@ -575,6 +577,11 @@ fn handle_global_shortcuts(
             ui_state.focused_before_modal = ctx.memory(|m| m.focused());
             studio.open_modal(StudioModal::ControlsHelp);
         }
+        return;
+    }
+    // In Play, F1 is the scene's game menu, as Esc or Start is in the exported game.
+    if f1 && studio.pie.as_ref().is_some_and(|p| p.game_menu.is_some()) {
+        studio.game_menu_key();
         return;
     }
     if f1 {
@@ -3846,6 +3853,7 @@ fn draw_central_workspace(
                 map_focused_now,
                 pointer_at_cursor,
             );
+            game_menu_ui::draw(ui, rect, studio);
         });
 }
 
@@ -4635,6 +4643,11 @@ fn draw_viewport_overlays(
         let fork_us = pie.session.fork_duration_us;
         let discarded = pie.discarded_edit_notice.clone();
         let interaction = pie.active_interaction.clone();
+        let menu_hint = if pie.game_menu.is_some() {
+            " · F1 game menu"
+        } else {
+            ""
+        };
 
         let top_banner = Rect::from_min_size(
             Pos2::new(rect.min.x + 12.0, rect.min.y + 12.0),
@@ -4648,7 +4661,7 @@ fn draw_viewport_overlays(
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "Playing isolated preview ({fork_us} µs fork) · Esc or Stop returns to editor"
+                            "Playing isolated preview ({fork_us} µs fork) · Esc or Stop returns to editor{menu_hint}"
                         ))
                         .strong()
                         .size(12.5)

@@ -3,6 +3,7 @@ use crate::{Node, UiId, UiTree, Widget};
 pub use engine_platform::ui_access::{AccessNode, AccessTree, Bridge, Input, Request, Role};
 mod entry;
 pub mod menu;
+pub mod pause;
 pub mod preferences;
 pub use entry::TextEntry;
 

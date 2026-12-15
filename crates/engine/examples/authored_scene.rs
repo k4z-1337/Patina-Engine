@@ -23,11 +23,14 @@ use engine::{
     },
     text::{BmFont, FixedGridFont, Font, Fonts, Text2d, TextPlugin},
     tilemap::{self, TilemapPlugin},
+    ui::UiPlugin,
 };
 #[cfg(not(target_family = "wasm"))]
 use engine::{physics2d::ColliderParts2d, tilemap::Tilemap};
 #[path = "common/pixel_glyphs.rs"]
 mod pixel_glyphs;
+#[path = "common/scene_menu.rs"]
+mod scene_menu;
 
 #[derive(serde::Deserialize)]
 struct Project {
@@ -174,6 +177,7 @@ fn load(world: &mut World, res: &mut Resources) {
             let scripts = scripts.clone();
             let tile_size = doc.tile_size;
             let shakes = engine::scene_sdk::camera_shakes::profile(doc);
+            let menu = doc.properties.get("accessible_menu").cloned();
             let bounds = starter::painted_bounds_px(doc);
             let manifest = manifest.clone();
             let assets = res.get_mut::<AssetServer>().unwrap();
@@ -208,6 +212,10 @@ fn load(world: &mut World, res: &mut Resources) {
                 res.insert(look);
             }
             res.insert(AudioListener2d::from_xy(center.x, center.y));
+            if menu.is_some() {
+                install_font(res);
+                scene_menu::install(res, menu.as_ref(), "patina-ui");
+            }
             match attachments {
                 Ok(attachments) if !attachments.is_empty() => {
                     let map = engine::scene_sdk::InstantiatedScene {
@@ -596,6 +604,9 @@ fn in_reach(world: &World, scripts: &Scripts) -> Option<(u64, Entity)> {
 
 /// E or Space talks to the nearest scripted entity in reach, on the next script tick.
 fn talk(world: &mut World, res: &mut Resources) {
+    if scene_menu::is_open(res) {
+        return;
+    }
     let pressed = res
         .get::<InputState>()
         .is_some_and(|i| i.key_just_pressed(KeyCode::KeyE) || i.key_just_pressed(KeyCode::Space));
@@ -847,6 +858,9 @@ fn interact(world: &mut World, res: &mut Resources) {
 }
 
 fn select_actor(world: &mut World, res: &mut Resources) {
+    if scene_menu::is_open(res) {
+        return;
+    }
     if !res
         .get::<InputState>()
         .is_some_and(|i| i.key_just_pressed(KeyCode::Tab))
@@ -1289,10 +1303,13 @@ pub(crate) fn main() {
         })
         .add_plugin(TilemapPlugin)
         .add_plugin(TextPlugin)
+        .add_plugin(UiPlugin)
         .add_plugin(engine::render::material::MaterialPlugin)
         .add_plugin(SpriteAnimationPlugin)
         .add_plugin(Physics2dPlugin)
         .add_system(Stage::Startup, begin)
+        // After input's own PreUpdate, so the pause holds before this frame's fixed steps.
+        .add_system(Stage::PreUpdate, scene_menu::keys)
         .add_system(Stage::Update, load)
         .add_system(Stage::Update, spawn_own_tilesets)
         .add_system(Stage::Update, select_actor)
@@ -1300,6 +1317,8 @@ pub(crate) fn main() {
         .add_system(Stage::Update, shake_camera)
         .add_system(Stage::Update, talk)
         .add_system(Stage::Update, draw_banner)
+        // After the UI's update, which reports the menu's pressed buttons.
+        .add_system(Stage::Update, scene_menu::pages)
         .add_system(Stage::FixedUpdate, run_scripts)
         .add_system(Stage::FixedUpdate, interact)
         .add_system(Stage::FixedUpdate, patrol);
@@ -1324,6 +1343,10 @@ pub(crate) fn main() {
         }
         if std::env::args().any(|a| a == "--smoke-interact") {
             app.resources.insert(SmokeInteract);
+        }
+        if std::env::args().any(|a| a == "--smoke-menu") {
+            app.resources
+                .insert(scene_menu::SmokeMenu { frames_open: 0 });
         }
         #[cfg(feature = "destruction-2d")]
         if let Some(hit) = destruction::smoke_hit_arg() {

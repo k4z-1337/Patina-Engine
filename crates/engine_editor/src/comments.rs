@@ -162,7 +162,8 @@ impl StudioComments {
             play.writer = None;
             play.recording_error=Some("The preview changed through a temporary property edit or a hot-reloaded script. This pin contains a screenshot only.".to_owned());
         }
-        if self.paused || !dt.is_finite() {
+        // Under the scene's game menu, Play stands still: no fixed or script tick runs.
+        if self.paused || studio.game_menu_open() || !dt.is_finite() {
             return;
         }
         play.accumulator += f64::from(dt.clamp(0., 0.1));
@@ -527,6 +528,68 @@ mod tests {
         assert!(dock.play.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
+    /// F1 opens the scene's game menu over Play, which then stands still however long frames
+    /// run, through the host the exported game drives: pages, Back, the unplayed cue, and
+    /// closing on the starting page, after which Play runs on.
+    #[test]
+    fn under_the_game_menu_play_stands_still_until_back_closes_it() {
+        use engine_ui::accessibility::{Input, pause::MenuChange};
+        let mut studio = StudioState::new_with_sample();
+        studio.doc.properties.insert(
+            "accessible_menu".into(),
+            serde_json::from_str(include_str!("../../../testdata/accessibility/menu.json"))
+                .unwrap(),
+        );
+        studio.start_play().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("studio-comments-menu-{}", std::process::id()));
+        let mut dock = StudioComments {
+            data: Some(root.clone()),
+            ..Default::default()
+        };
+        let ticks = |dock: &StudioComments, studio: &StudioState| {
+            (
+                dock.play.as_ref().unwrap().tick,
+                studio.pie.as_ref().unwrap().script_tick,
+            )
+        };
+        let run = |dock: &mut StudioComments, studio: &mut StudioState| {
+            for _ in 0..4 {
+                dock.advance(studio, 0.1, Vec2::X, false);
+            }
+        };
+        run(&mut dock, &mut studio);
+        let before = ticks(&dock, &studio);
+        assert_eq!(before.0, 8);
+        assert!(!studio.game_menu_open());
+        assert_eq!(studio.game_menu_key(), Some(MenuChange::Opened));
+        assert!(studio.game_menu_open());
+        for _ in 0..20 {
+            dock.advance(&mut studio, 0.1, Vec2::X, true);
+        }
+        assert_eq!(ticks(&dock, &studio), before, "no tick runs under the menu");
+        assert_eq!(
+            studio.game_menu_act("speak", Input::Activate),
+            Ok(Some(MenuChange::Page))
+        );
+        let cue = studio.console.iter().rev().find(|e| e.text.contains("cue"));
+        assert_eq!(
+            cue.map(|e| e.text.as_str()),
+            Some(
+                "Game menu cue \"bell\" on page ferry is not played: scenes cannot name menu sounds yet."
+            )
+        );
+        assert_eq!(studio.game_menu_key(), Some(MenuChange::Page), "F1 is Back");
+        assert_eq!(studio.game_menu_back(), Some(MenuChange::Closed));
+        assert!(!studio.game_menu_open());
+        run(&mut dock, &mut studio);
+        assert_eq!(ticks(&dock, &studio).0, 16, "Play runs on once it closes");
+        studio.stop_play();
+        assert_eq!(studio.game_menu_key(), None, "no menu outside Play");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn uneven_frames_capture_exact_play_ticks_and_reopen_a_comment_at_its_scene_entity() {
         let mut studio = StudioState::new_with_sample();

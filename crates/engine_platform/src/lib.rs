@@ -9,7 +9,7 @@ pub mod gesture;
 
 use std::sync::{Arc, Mutex};
 
-use engine_core::{App, AppConfig, DebugPause, Plugin, Resources, Stage, Time};
+use engine_core::{App, AppConfig, DebugPause, GamePause, Plugin, Resources, Stage, Time};
 use glam::{UVec2, Vec2};
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
@@ -346,16 +346,29 @@ pub fn dispatch_platform_window_event(
 }
 
 /// Applies window visibility/occlusion (`visible = !occluded`) while respecting [`DebugPause`]
-/// so alt-tabbing out and back never unpauses an active debugger pause (`ADR-0011` `S1`).
+/// and [`GamePause`] so alt-tabbing out and back never unpauses an active debugger pause
+/// (`ADR-0011` `S1`) or a game paused under its menu.
 pub fn apply_window_visibility(res: &mut Resources, visible: bool) {
     if let Some(win) = res.get_mut::<WindowResource>() {
         win.visible = visible;
     }
-    let debug_paused = DebugPause::is_active(res);
+    let held = DebugPause::is_active(res) || GamePause::is_active(res);
     if let Some(time) = res.get_mut::<Time>() {
-        time.set_paused(!visible || debug_paused);
+        time.set_paused(!visible || held);
     }
     res.send_event(WindowLifecycleEvent::VisibilityChanged(visible));
+}
+
+/// Holds (`true`) or releases the game's own pause ([`GamePause`]), such as while its pause
+/// menu is open: `Time` is paused while held, so no fixed step runs. Released, time runs again
+/// unless the window is hidden or a debugger pause is active.
+pub fn hold_game_pause(res: &mut Resources, held: bool) {
+    res.insert(GamePause { held });
+    let hidden = res.get::<WindowResource>().is_some_and(|w| !w.visible);
+    let keep = held || hidden || DebugPause::is_active(res);
+    if let Some(time) = res.get_mut::<Time>() {
+        time.set_paused(keep);
+    }
 }
 
 /// Feeds a synthetic [`PlatformHookInput`] through the exact [`WindowEventHook`] pre-`send_event`
@@ -946,5 +959,40 @@ mod debug_hook_tests {
         );
         assert!(!DebugPause::is_active(&app.resources));
         assert!(!app.resources.get::<Time>().unwrap().is_paused());
+    }
+}
+
+#[cfg(test)]
+mod game_pause_tests {
+    use super::*;
+
+    /// A game paused under its menu stays paused when its window is hidden and shown again, so
+    /// no fixed step runs meanwhile.
+    #[test]
+    fn showing_the_window_does_not_resume_a_game_paused_under_its_menu() {
+        let mut res = Resources::new();
+        res.insert(Time::default());
+        let paused = |res: &Resources| res.get::<Time>().unwrap().is_paused();
+        hold_game_pause(&mut res, true);
+        assert!(paused(&res));
+        apply_window_visibility(&mut res, false);
+        apply_window_visibility(&mut res, true);
+        assert!(paused(&res), "showing the window keeps the menu's pause");
+        let time = res.get_mut::<Time>().unwrap();
+        time.advance_by(std::time::Duration::from_secs(1));
+        assert!(!time.consume_fixed_step(), "no fixed step while it is held");
+        hold_game_pause(&mut res, false);
+        assert!(!paused(&res));
+        // A debugger pause outlives the menu's.
+        hold_game_pause(&mut res, true);
+        res.insert(DebugPause::new());
+        let mut debug = res.remove::<DebugPause>().unwrap();
+        debug.pause(res.get_mut::<Time>());
+        res.insert(debug);
+        hold_game_pause(&mut res, false);
+        assert!(
+            paused(&res),
+            "released under a debugger pause, it waits for the debugger"
+        );
     }
 }

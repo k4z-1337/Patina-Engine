@@ -428,6 +428,11 @@ pub struct LivePieRuntime {
     /// The scene's camera shakes, played on the player's camera from script cues
     /// (`engine_script::camera`), as the exported game plays them.
     pub(crate) scene_camera: engine_script::camera::SceneCamera,
+    /// The scene's game menu (`accessible_menu`), which F1 opens over the paused Play through
+    /// the host the exported game drives (`engine_ui::accessibility::pause`). `None` when the
+    /// scene has none, or it does not read. Studio on the web has no game menu in Play.
+    #[cfg(not(target_family = "wasm"))]
+    pub game_menu: Option<engine_ui::accessibility::pause::DetachedMenu>,
     /// The shake offset (view px) added to the camera centre on the last frame, taken back off
     /// before the follow, so the follow never sees it.
     pub(crate) camera_shake: Vec2,
@@ -4541,6 +4546,22 @@ impl StudioState {
             }
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        let game_menu = match self.doc.properties.get("accessible_menu").map(|v| {
+            serde_json::from_value(v.clone())
+                .map_err(|e| e.to_string())
+                .and_then(engine_ui::accessibility::pause::DetachedMenu::new)
+        }) {
+            Some(Ok(menu)) => Some(menu),
+            Some(Err(e)) => {
+                self.log(
+                    LogLevel::Warn,
+                    format!("The scene's game menu is left out of Play: {e}"),
+                );
+                None
+            }
+            None => None,
+        };
         let (client_transport, server_transport) = LoopbackTransport::pair(256);
         let _ = client_transport.poll_events();
         let _ = server_transport.poll_events();
@@ -4560,6 +4581,8 @@ impl StudioState {
             scene_tweens: Default::default(),
             scene_camera: engine_script::camera::SceneCamera::new(&self.doc, player_scene_u64),
             camera_shake: Vec2::ZERO,
+            #[cfg(not(target_family = "wasm"))]
+            game_menu,
             running_script_revs,
             script_tick: 1,
             sensor_reader: Default::default(),
@@ -4596,6 +4619,80 @@ impl StudioState {
             ),
         );
         Ok(fork_us)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    /// Whether Play is paused under the scene's game menu: no fixed or script tick runs.
+    pub fn game_menu_open(&self) -> bool {
+        self.pie
+            .as_ref()
+            .and_then(|p| p.game_menu.as_ref())
+            .is_some_and(|m| m.menu().is_open())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    /// F1 in Play: opens the scene's game menu over the paused game, or is Back in it (closing
+    /// it on its starting page), as Esc or Start is in the exported game. `None` when Play is
+    /// not running or the scene has no game menu.
+    pub fn game_menu_key(&mut self) -> Option<engine_ui::accessibility::pause::MenuChange> {
+        let change = self.pie.as_mut()?.game_menu.as_mut()?.pause_key();
+        self.report_game_menu(change);
+        change
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    /// Back in the open game menu (its Back button in Studio).
+    pub fn game_menu_back(&mut self) -> Option<engine_ui::accessibility::pause::MenuChange> {
+        let change = self.pie.as_mut()?.game_menu.as_mut()?.back();
+        self.report_game_menu(change);
+        change
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    /// Performs `input` on item `key` of the game menu's page shown (a button pressed, a value
+    /// typed), as the exported game's menu takes it.
+    ///
+    /// # Errors
+    /// Play is not running, the scene has no game menu, or as
+    /// [`engine_ui::accessibility::pause::PauseMenu::act`].
+    pub fn game_menu_act(
+        &mut self,
+        key: &str,
+        input: engine_ui::accessibility::Input,
+    ) -> Result<Option<engine_ui::accessibility::pause::MenuChange>, String> {
+        let menu = self
+            .pie
+            .as_mut()
+            .and_then(|p| p.game_menu.as_mut())
+            .ok_or_else(|| "Play is not running a scene with a game menu".to_owned())?;
+        let change = menu.act(key, input)?;
+        self.report_game_menu(change);
+        Ok(change)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    /// Logs a game-menu change, as the exported game prints it, and each caption cue of a page
+    /// shown as not played: a scene cannot name the sound a menu cue is yet.
+    fn report_game_menu(&mut self, change: Option<engine_ui::accessibility::pause::MenuChange>) {
+        let (Some(change), Some(menu)) =
+            (change, self.pie.as_ref().and_then(|p| p.game_menu.as_ref()))
+        else {
+            return;
+        };
+        let page = menu.menu().page().to_owned();
+        let cues: Vec<String> = menu.menu().cues().into_iter().map(str::to_owned).collect();
+        self.log(
+            LogLevel::Info,
+            format!("Game menu {}: page {page}", change.as_str()),
+        );
+        for cue in cues {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Game menu cue \"{cue}\" on page {page} is not played: scenes cannot name menu sounds yet."
+                ),
+            );
+        }
     }
 
     /// Steps the isolated Play-In-Editor world by `dt_secs` with normalized/raw `move_input` (`WASD`/Arrows).

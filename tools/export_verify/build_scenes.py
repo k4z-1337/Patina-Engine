@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|material|wall|cooked|scripthit|cues|yard|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|material|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -35,6 +35,10 @@ cues:    a player spawn at (64, 96) beside a signpost bell (scene entity 2) at (
          "swing" moves it to (32, 32) over 20 script ticks, the scene's camera shake "tremor"
          (a kick) holds the view 4 px right for 40 script ticks, and what the game cannot play
          is reported (tools/export_verify/cues.mjs).
+menu:    the starter meadow with a player spawn at (64, 96) and a game menu (the scene property
+         accessible_menu, MENU) in deep violet (40, 20, 80): its starting page "main" holds a
+         name field and an Options button, which leads to "options", whose caption has the cue
+         "chime" (tools/export_verify/menu.mjs).
 yard:    testdata's crate yard (testdata/dynamics/yard), exported unchanged: a fixed floor, two
          crates and a ball that fall onto it, and a bob hung by a hinge from a fixed pin. It
          exports with the dynamics player, and its PATINA_DYNAMICS lines must match the digests
@@ -161,6 +165,20 @@ CUES_SCRIPT = """object Bell
 end
 """
 
+# The `menu` scene's game menu: Esc or Start opens it over the paused game.
+MENU = {
+    "title": "Pause", "start": "main",
+    "foreground": [255, 240, 200], "background": [40, 20, 80],
+    "pages": {
+        "main": {"heading": "Paused", "items": [
+            {"role": "text_input", "id": "name", "label": "Name", "value": "Ari"},
+            {"role": "button", "id": "options", "label": "Options", "to": "options"}]},
+        "options": {"heading": "Options", "items": [
+            {"role": "caption", "id": "chime", "speaker": "Bell", "text": "A chime.", "cue": "chime"},
+            {"role": "button", "id": "back", "label": "Back to the menu", "to": "main"}]},
+    },
+}
+
 def paint(layer, x, y, tile):
     return {"op": "tile.paint", "layer": layer, "cell": [x, y], "tile": tile}
 
@@ -261,6 +279,10 @@ elif kind == "cues":
                    "engine.tweens": {"clips": {"swing": {"span": {
                        "target": {"component": "engine.transform", "field": "xy"},
                        "from": [32, 96], "to": [32, 32], "ticks": 20, "ease": "linear"}}}}}}]
+elif kind == "menu":
+    edits += [paint("Ground", x, y, 1) for y in range(-2, 14) for x in range(-2, 24)]
+    edits += [{"op": "scene.property.set", "field": "accessible_menu", "value": MENU}]
+    edits += [spawn(64.0, 96.0, "Hero", "player.spawn")]
 elif kind == "cooked":
     os.makedirs(os.path.join(root, "art"), exist_ok=True)
     os.makedirs(os.path.join(root, "structures"), exist_ok=True)

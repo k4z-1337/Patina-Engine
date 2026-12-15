@@ -35,8 +35,7 @@ const DESTRUCTIBLE: &str = "engine.destructible";
 /// The authored rigid body and hinge joint components, which the solver steps.
 const DYNAMICS: [&str; 2] = ["engine.rigid_body_2d", "engine.joint_2d"];
 /// The features each player is built with.
-const PLAYER_FEATURES: &str =
-    "scene aseprite-native sprite-import input tilemap animator script text materials";
+const PLAYER_FEATURES: &str = "scene aseprite-native sprite-import input tilemap animator script text materials accessibility";
 
 /// Which player a scene needs, from what it carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -112,7 +112,7 @@ jobs:
           python3 tools/distribution/authored_smoke.py target/debug/patina-mcp target/authored-project testdata/aseprite > target/authored-export-path.txt
           # Every built-in script effect: the tween and the scene's camera shake play, what the
           # game cannot play is reported.
-          cargo build --locked -p engine --example authored_scene --features "scene aseprite-native sprite-import input tilemap animator script text materials"
+          cargo build --locked -p engine --example authored_scene --features "scene aseprite-native sprite-import input tilemap animator script text materials accessibility"
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cues-web cues web > target/cues-export-path.txt
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cues-linux cues linux)
           "$native/cues" --smoke-ticks 200 --smoke-interact | tee target/cues-native.txt
@@ -128,12 +128,19 @@ jobs:
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tileset-linux tileset linux)
           "$native/tileset" --smoke-ticks 6 | tee target/tileset-native.txt
           grep -q "PATINA_AUTHORED_SCENE_READY .*tilemaps=2" target/tileset-native.txt
+          # The scene's game menu: no fixed tick runs while it is open.
+          PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/menu-web menu web > target/menu-export-path.txt
+          native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/menu-linux menu linux)
+          "$native/menu" --smoke-ticks 60 --smoke-menu | tee target/menu-native.txt
+          opened=$(sed -n 's/^PATINA_MENU opened page=main fixed_tick=\([0-9]*\)$/\1/p' target/menu-native.txt)
+          closed=$(sed -n 's/^PATINA_MENU closed page=main fixed_tick=\([0-9]*\)$/\1/p' target/menu-native.txt)
+          test -n "$opened" && test "$opened" = "$closed"
       - name: Export the destructible wall, and break it natively
         if: matrix.example == 'authored_scene_destruction'
         run: |
           sudo apt-get install -y pkg-config libudev-dev libasound2-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev
           cargo build --locked -p engine_mcp --bin patina-mcp
-          cargo build --locked -p engine --example authored_scene_destruction --features "scene aseprite-native sprite-import input tilemap animator script text materials destruction-2d"
+          cargo build --locked -p engine --example authored_scene_destruction --features "scene aseprite-native sprite-import input tilemap animator script text materials accessibility destruction-2d"
           PATINA_WEB_PLAYER_DESTRUCTION=target/web-dist/authored_scene_destruction python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/wall-web wall web > target/wall-export-path.txt
           native=$(PATINA_NATIVE_PLAYER_DESTRUCTION=target/debug/examples/authored_scene_destruction python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/wall-linux wall linux)
           "$native/wall" --smoke-ticks 600 --smoke-hit 1,100,90,explosive,60000 | tee target/wall-native.txt
@@ -154,7 +161,7 @@ jobs:
         run: |
           sudo apt-get install -y pkg-config libudev-dev libasound2-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev
           cargo build --locked -p engine_mcp --bin patina-mcp
-          cargo build --locked -p engine --example authored_scene_dynamics --features "scene aseprite-native sprite-import input tilemap animator script text materials dynamic-physics"
+          cargo build --locked -p engine --example authored_scene_dynamics --features "scene aseprite-native sprite-import input tilemap animator script text materials accessibility dynamic-physics"
           PATINA_WEB_PLAYER_DYNAMICS=target/web-dist/authored_scene_dynamics python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/yard-web yard web > target/yard-export-path.txt
           native=$(PATINA_NATIVE_PLAYER_DYNAMICS=target/debug/examples/authored_scene_dynamics python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/yard-linux yard linux)
           "$native/yard" --smoke-ticks 600 | tee target/yard-native.txt
@@ -162,7 +169,7 @@ jobs:
           python3 -c "import json,sys; d=json.load(open('testdata/dynamics/yard/digests.json'))['digests']; t=open('target/yard-native.txt').read(); sys.exit(any(f'PATINA_DYNAMICS steps={k} bodies=6 digest={v}' not in t for k,v in d.items()))"
           grep -q "dynamics=$(python3 -c "import json; print(json.load(open('testdata/dynamics/yard/digests.json'))['digests']['600'])") dynamics_steps=600 bodies=6" target/yard-native.txt
           # The plain player carries no physics solver, natively or on the web.
-          plain="scene aseprite-native sprite-import input tilemap animator script text materials"
+          plain="scene aseprite-native sprite-import input tilemap animator script text materials accessibility"
           cargo tree --locked -p engine -e normal --features "$plain" > target/plain-tree-native.txt
           cargo tree --locked -p engine -e normal --features "$plain" --target wasm32-unknown-unknown > target/plain-tree-wasm.txt
           test -s target/plain-tree-native.txt && test -s target/plain-tree-wasm.txt
@@ -204,6 +211,15 @@ jobs:
       - name: Verify an exported layer drawn from its own tileset on fallback WebGL2
         if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.tilesetgpu.outcome == 'success' || steps.tilesetgpu.outcome == 'failure') }}
         run: node tools/export_verify/tileset.mjs "$(cat target/tileset-export-path.txt)" webgl2
+      - name: Verify an exported game menu pausing the game on WebGPU
+        id: menugpu
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' }}
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/menu.mjs target/web-dist/authored_scene webgpu
+      - name: Verify an exported game menu pausing the game on fallback WebGL2
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.menugpu.outcome == 'success' || steps.menugpu.outcome == 'failure') }}
+        run: node tools/export_verify/menu.mjs target/web-dist/authored_scene webgl2
       - name: Verify a script breaking the exported wall on WebGPU
         id: scripthitgpu
         if: ${{ !cancelled() && matrix.example == 'authored_scene_destruction' }}

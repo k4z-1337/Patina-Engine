@@ -17,6 +17,7 @@ pub mod debug_pause;
 pub mod digest;
 pub mod environment;
 pub mod events;
+pub mod game_pause;
 pub mod jobs;
 pub mod lights2d;
 pub mod logging;
@@ -51,6 +52,7 @@ pub use environment::{
 pub use events::{
     EventReader, EventSeq, EventSeqGenerator, Events, SeqDeduper, SequencedEvent, SimTick,
 };
+pub use game_pause::GamePause;
 pub use hecs::{Entity, World};
 pub use jobs::{
     AccessFootprint, DeterministicBatchReport, JobCancelToken, JobError, JobHandle, JobPool,

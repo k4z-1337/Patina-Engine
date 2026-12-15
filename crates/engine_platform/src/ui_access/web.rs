@@ -7,6 +7,7 @@ use std::{
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{
     CompositionEvent, Document, Element, Event, HtmlElement, HtmlInputElement, InputEvent,
+    KeyboardEvent, KeyboardEventInit,
 };
 
 type Listener = (&'static str, Closure<dyn FnMut(Event)>);
@@ -22,6 +23,8 @@ pub(crate) struct Mirror {
     elements: BTreeMap<String, (Role, Element)>,
     composing: Rc<RefCell<BTreeSet<String>>>,
     listeners: Vec<Listener>,
+    /// Escape handed to the canvas: `keydown` on the mirror, `keyup` on the document.
+    escape: Vec<Listener>,
 }
 impl Mirror {
     pub fn new(bridge: Bridge, canvas_id: &str) -> Result<Self, JsValue> {
@@ -45,6 +48,7 @@ impl Mirror {
             elements: BTreeMap::new(),
             composing: Default::default(),
             listeners: Vec::new(),
+            escape: Vec::new(),
         };
         for name in [
             "focusin",
@@ -132,6 +136,45 @@ impl Mirror {
                 .root
                 .add_event_listener_with_callback(name, f.as_ref().unchecked_ref())?;
             mirror.listeners.push((name, f));
+        }
+        // Escape is the game's own key (a pause menu's Back): pressed on a mirrored control, it
+        // is handed to the canvas as the same key, unless it ends an IME composition. Its
+        // release is handed on wherever focus is by then, as the control may be gone (the menu
+        // closed), so the game never holds a key that is up.
+        let held = Rc::new(std::cell::Cell::new(false));
+        for name in ["keydown", "keyup"] {
+            let canvas = mirror.canvas.clone();
+            let held = held.clone();
+            let f = Closure::wrap(Box::new(move |e: Event| {
+                let Some(key) = e.dyn_ref::<KeyboardEvent>() else {
+                    return;
+                };
+                if key.code() != "Escape" {
+                    return;
+                }
+                if name == "keydown" {
+                    if key.is_composing() {
+                        return;
+                    }
+                    held.set(true);
+                } else if !held.replace(false) {
+                    return;
+                }
+                let init = KeyboardEventInit::new();
+                init.set_key("Escape");
+                init.set_code("Escape");
+                init.set_repeat(key.repeat());
+                if let Ok(forward) = KeyboardEvent::new_with_keyboard_event_init_dict(name, &init) {
+                    let _ = canvas.dispatch_event(&forward);
+                }
+            }) as Box<dyn FnMut(Event)>);
+            let target: &web_sys::EventTarget = if name == "keydown" {
+                &mirror.root
+            } else {
+                &mirror.doc
+            };
+            target.add_event_listener_with_callback(name, f.as_ref().unchecked_ref())?;
+            mirror.escape.push((name, f));
         }
         Ok(mirror)
     }
@@ -251,6 +294,15 @@ impl Drop for Mirror {
             let _ = self
                 .root
                 .remove_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
+        }
+        for (name, listener) in &self.escape {
+            let target: &web_sys::EventTarget = if *name == "keydown" {
+                &self.root
+            } else {
+                &self.doc
+            };
+            let _ =
+                target.remove_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
         }
         self.root.remove();
     }

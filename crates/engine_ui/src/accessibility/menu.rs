@@ -14,16 +14,66 @@ pub struct MenuSession {
 }
 impl MenuSession {
     pub fn new(def: MenuDef, tree: &mut UiTree) -> Result<Self, String> {
+        let mut s = Self::hidden(def)?;
+        s.install(tree);
+        Ok(s)
+    }
+    /// A session over `def` on its starting page that adds nothing to a tree until
+    /// [`Self::show`].
+    ///
+    /// # Errors
+    /// `def`'s validation error.
+    pub fn hidden(def: MenuDef) -> Result<Self, String> {
         def.validate()?;
-        let mut s = Self {
+        Ok(Self {
             page: def.start.clone(),
             def,
             root: None,
             items: Default::default(),
             answers: Default::default(),
-        };
-        s.install(tree);
-        Ok(s)
+        })
+    }
+    /// Whether the menu is in a tree.
+    pub fn is_shown(&self) -> bool {
+        self.root.is_some()
+    }
+    /// Shows `page` in `tree`, in place of the page shown, whose typed values are kept.
+    ///
+    /// # Errors
+    /// `page` is not one of the menu's pages.
+    pub fn show(&mut self, tree: &mut UiTree, page: &str) -> Result<(), String> {
+        if !self.def.pages.contains_key(page) {
+            return Err(format!("the menu has no page {page}"));
+        }
+        self.keep_answers(tree);
+        page.clone_into(&mut self.page);
+        self.install(tree);
+        Ok(())
+    }
+    /// Takes the menu out of `tree`, keeping what was typed on the page shown.
+    pub fn hide(&mut self, tree: &mut UiTree) {
+        self.keep_answers(tree);
+        if let Some(root) = self.root.take() {
+            tree.remove(root);
+        }
+        self.items.clear();
+    }
+    /// The value typed into text input `key` of `page`, if one was typed and kept.
+    pub fn answer(&self, page: &str, key: &str) -> Option<&str> {
+        self.answers
+            .get(&(page.to_owned(), key.to_owned()))
+            .map(String::as_str)
+    }
+    fn keep_answers(&mut self, tree: &UiTree) {
+        if self.root.is_none() {
+            return;
+        }
+        for (key, id) in &self.items {
+            if let Some(text) = tree.text_value(*id) {
+                self.answers
+                    .insert((self.page.clone(), key.clone()), text.into());
+            }
+        }
     }
     pub fn page(&self) -> &str {
         &self.page
@@ -46,12 +96,7 @@ impl MenuSession {
                 _ => None,
             });
         if let Some(dest) = dest {
-            for (key, id) in &self.items {
-                if let Some(text) = tree.text_value(*id) {
-                    self.answers
-                        .insert((self.page.clone(), key.clone()), text.into());
-                }
-            }
+            self.keep_answers(tree);
             self.page = dest;
             self.install(tree);
             true
@@ -125,6 +170,31 @@ impl MenuSession {
     }
 }
 
+/// The theme and the 6 x 10 grid font (no glyph images) a menu is laid out with away from a
+/// game: in [`preview`] and Studio's Play.
+pub(crate) fn layout_kit(
+    menu: &MenuSession,
+    high_contrast: bool,
+) -> Result<(crate::UiTheme, engine_text::Fonts), String> {
+    let mut theme = crate::UiTheme::default();
+    menu.apply_palette_for(&mut theme, high_contrast);
+    let metrics = engine_text::BmFont::fixed_grid(&engine_text::FixedGridFont {
+        page: "preview".into(),
+        cell_size: glam::UVec2::new(6, 10),
+        columns: 16,
+        ..Default::default()
+    })
+    .map_err(|err| err.to_string())?;
+    let mut fonts = engine_text::Fonts::new();
+    fonts.insert("preview", engine_text::Font::new(metrics, vec![]));
+    theme
+        .text_styles
+        .entry("access_text".into())
+        .or_default()
+        .font = "preview".into();
+    Ok((theme, fonts))
+}
+
 /// One isolated run of the retained menu for authoring clients. The same UiTree receives
 /// semantic actions from desktop assistive technology and native browser controls.
 #[derive(serde::Deserialize)]
@@ -152,22 +222,7 @@ pub fn preview(
             .map(|ratio| (ratio * 1000.).round() as u32);
     let mut tree = UiTree::new();
     let mut menu = MenuSession::new(def, &mut tree)?;
-    let mut theme = crate::UiTheme::default();
-    menu.apply_palette_for(&mut theme, settings.high_contrast);
-    let metrics = engine_text::BmFont::fixed_grid(&engine_text::FixedGridFont {
-        page: "preview".into(),
-        cell_size: glam::UVec2::new(6, 10),
-        columns: 16,
-        ..Default::default()
-    })
-    .map_err(|err| err.to_string())?;
-    let mut fonts = engine_text::Fonts::new();
-    fonts.insert("preview", engine_text::Font::new(metrics, vec![]));
-    theme
-        .text_styles
-        .entry("access_text".into())
-        .or_default()
-        .font = "preview".into();
+    let (theme, fonts) = layout_kit(&menu, settings.high_contrast)?;
     let ctx = crate::UiContext {
         theme: &theme,
         fonts: &fonts,
