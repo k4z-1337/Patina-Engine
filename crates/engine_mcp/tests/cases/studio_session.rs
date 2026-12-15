@@ -362,3 +362,111 @@ fn the_person_and_an_agent_share_unsaved_material_and_sprite_drafts() {
             .unapplied()
     );
 }
+
+/// While Studio hosts, the agent's script edits are Studio's own drafts and the person's are
+/// the agent's: one revision, one undo, one record of the file. The agent's stale revision is
+/// refused; an edit it makes hot-reloads into Play and shows in the Console; and its save leaves
+/// Studio's next save unrefused, as the person's own save would.
+#[test]
+fn the_person_and_an_agent_share_unsaved_script_drafts() {
+    const GUIDE: &str = "behaviors/guide.pscript";
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let held = |s: &engine_editor::StudioState| s.scripts.drafts.documents[GUIDE].clone();
+    let (c, read) = agent(&mut studio, c, |c| {
+        c.call("script_read", json!({"path": GUIDE}), true)
+    });
+    let doc = held(&studio);
+    assert_eq!(
+        read["draft"]["revision"],
+        doc.draft_rev.to_string(),
+        "Studio's own draft"
+    );
+
+    // The agent's edit, in Play, of a script the person does not have open: Studio's draft,
+    // hot-reloaded and logged.
+    studio.scripts.active_script = None;
+    studio.start_play().unwrap();
+    let say = doc
+        .cards
+        .iter()
+        .flat_map(|g| &g.cards)
+        .find_map(|c| match &c.kind {
+            engine_script::ScriptCardKind::If { then_cards, .. } => {
+                then_cards.iter().find_map(|c| match &c.kind {
+                    engine_script::ScriptCardKind::Say { literal_span, .. } => *literal_span,
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap();
+    let (c, edited) = agent(&mut studio, c, |c| {
+        c.call(
+            "script_edit",
+            json!({"path": GUIDE, "expected_revision": read["draft"]["revision"], "dry_run": false,
+                "op": "card_say", "start": say.start, "end": say.end, "text": "Hello from an agent"}),
+            true,
+        )
+    });
+    let doc = held(&studio);
+    assert!(doc.source.contains("Hello from an agent"));
+    assert_eq!(edited["revision"], doc.draft_rev.to_string());
+    assert_eq!(
+        studio.pie.as_ref().unwrap().running_script_revs.get(GUIDE),
+        Some(&doc.draft_rev),
+        "the agent's edit runs in Play"
+    );
+    assert!(studio.console.iter().any(|e| {
+        e.text
+            .contains("An agent edited script `behaviors/guide.pscript`")
+    }));
+    studio.stop_play();
+
+    // The person's edit: the agent reads it, and its stale revision is refused.
+    studio.open_project_file(GUIDE);
+    let person = doc
+        .source
+        .replace("Hello from an agent", "Hello from the person");
+    studio.update_active_script_source(person.clone());
+    let (c, (read, stale)) = agent(&mut studio, c, |c| {
+        (
+            c.call("script_read", json!({"path": GUIDE}), true),
+            c.call(
+                "script_edit",
+                json!({"path": GUIDE, "expected_revision": edited["revision"], "dry_run": false, "op": "undo"}),
+                false,
+            ),
+        )
+    });
+    assert_eq!(read["draft"]["text"], person.as_str());
+    assert_eq!(stale["code"], "revision_conflict", "{stale}");
+
+    // One undo: the agent takes back the person's edit, and the person's Undo the agent's.
+    let (c, undone) = agent(&mut studio, c, |c| {
+        c.call(
+            "script_edit",
+            json!({"path": GUIDE, "expected_revision": read["draft"]["revision"], "dry_run": false, "op": "undo"}),
+            true,
+        )
+    });
+    assert!(
+        held(&studio).source.contains("Hello from an agent"),
+        "{undone}"
+    );
+
+    // The agent saves; the person's next save is not refused, as it was the same draft's.
+    let (_c, saved) = agent(&mut studio, c, |c| {
+        c.call(
+            "script_edit",
+            json!({"path": GUIDE, "expected_revision": undone["revision"], "dry_run": false, "op": "save"}),
+            true,
+        )
+    });
+    assert_eq!(saved["saved_as"], "written");
+    assert!(!held(&studio).is_dirty(), "Studio's draft is saved");
+    let again = held(&studio).source.replace("an agent", "both");
+    studio.update_active_script_source(again.clone());
+    studio.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert_eq!(studio.last_error_banner, None);
+    assert_eq!(std::fs::read_to_string(root.join(GUIDE)).unwrap(), again);
+}

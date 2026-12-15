@@ -20,6 +20,7 @@ use engine_mcp::{
 };
 use engine_scene::{ChangeKind, UndoStack, file_ops::ProjectFileHost};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -243,6 +244,7 @@ impl StudioState {
         // Taken out for the pump, so Studio itself can be lent: its map, and its project for an
         // agent's file action.
         let mut sharing = self.sharing.take()?;
+        let scripts = self.script_revisions();
         let origin = sharing.origin;
         let active = self.undo.origin() == origin;
         let report = sharing.host.pump_with(
@@ -285,7 +287,46 @@ impl StudioState {
             }
         }
         self.after_foreign_change(&report, active);
+        self.after_foreign_scripts(&scripts);
         Some(report)
+    }
+
+    /// Brings Studio up to date with what agents did to its script drafts in a pump (`before`
+    /// is [`Self::script_revisions`] from before it): a script an agent edited hot-reloads into
+    /// Play as the person's own edit does, its problems are shown, validation catches up, and
+    /// the Console says what changed. The script boxes catch up by themselves, as they key on
+    /// the draft's revision.
+    fn after_foreign_scripts(&mut self, before: &BTreeMap<String, (u64, Option<u64>)>) {
+        let now = self.script_revisions();
+        if &now == before {
+            return;
+        }
+        let mut lines = Vec::new();
+        for (rel, &(rev, saved)) in &now {
+            let was = before.get(rel);
+            // Revisions are unique: one held before under another path is a moved draft (the
+            // Files action says so itself), and a new one with no path before was opened.
+            let moved = was.is_none() && before.values().any(|&(old, _)| old == rev);
+            if !moved && was.is_none_or(|&(old, _)| old != rev) {
+                if self.scripts.active_script.as_deref() == Some(rel.as_str()) {
+                    self.sync_active_script_after_edit(rel);
+                } else {
+                    self.hot_reload_script(rel);
+                }
+                lines.push(if was.is_some() {
+                    format!("An agent edited script `{rel}`.")
+                } else {
+                    format!("An agent opened script `{rel}`.")
+                });
+            }
+            if saved.is_some() && saved == Some(rev) && was.is_some_and(|&(_, s)| s != saved) {
+                lines.push(format!("An agent saved script `{rel}`."));
+            }
+        }
+        self.refresh_validation();
+        for line in lines {
+            self.log(LogLevel::Info, line);
+        }
     }
 
     /// `path` relative to the open project, `/`-separated; `None` outside it.
@@ -453,6 +494,7 @@ impl Lender for SharedMap<'_> {
                 known: &mut s.known_maps,
                 materials: &mut s.material_drafts,
                 sprites: &mut s.sprite_drafts,
+                scripts: &mut s.scripts.drafts,
                 scene_path: &tab.scene_path,
             };
         }
@@ -465,6 +507,7 @@ impl Lender for SharedMap<'_> {
             known: &mut s.known_maps,
             materials: &mut s.material_drafts,
             sprites: &mut s.sprite_drafts,
+            scripts: &mut s.scripts.drafts,
             scene_path: &s.scene_path,
         }
     }

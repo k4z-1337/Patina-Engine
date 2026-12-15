@@ -670,6 +670,7 @@ impl Session {
         std::mem::swap(known, map.known);
         std::mem::swap(self.materials.drafts_mut(), map.materials);
         std::mem::swap(self.sprites.drafts_mut(), map.sprites);
+        std::mem::swap(self.scripts.drafts_mut(), map.scripts);
         *lent = !*lent;
     }
 

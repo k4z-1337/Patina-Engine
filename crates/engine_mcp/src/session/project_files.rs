@@ -312,8 +312,8 @@ impl Session {
     /// the file and, when Studio would load one, the unsaved source of its crash-recovery copy,
     /// plus the `draft` the session holds for it, which `script_edit` changes. The first read
     /// opens the draft, as Studio's load does: from the file, with a recovered source as an
-    /// unsaved, undoable edit. Disk is untouched. While Studio hosts the map, its Script view
-    /// holds the drafts and `draft` is null.
+    /// unsaved, undoable edit. Disk is untouched. While Studio hosts the map, these are its
+    /// Script view's own drafts, lent with the map.
     pub(super) fn script_read(&mut self, args: Value) -> ToolResult {
         let a: ScriptPath = arguments(args)?;
         let path = a.path.replace('\\', "/");
@@ -350,14 +350,13 @@ impl Session {
             Err(problem) => return Err(problem.clone()),
         };
         out["path"] = json!(path);
-        if self.is_lent() {
-            out["draft"] = Value::Null;
-            return Ok(out);
-        }
         if let (false, Ok(opened)) = (held, &opened) {
-            let drafts = self.scripts.drafts_mut();
-            drafts.hold_loaded(&path, &opened.text, opened.recovered.clone());
-            drafts.loaded_from(&self.root);
+            self.scripts.drafts_mut().hold_read(
+                &self.root,
+                &path,
+                &opened.text,
+                opened.recovered.clone(),
+            );
         }
         let file = opened.as_ref().ok().map(|o| o.text.as_str());
         out["draft"] = crate::script::draft_json(&self.scripts.drafts().documents[&path], file)?;
@@ -365,21 +364,12 @@ impl Session {
     }
 
     /// `script_edit`: one op on a script draft `script_read` opened, through the edit path
-    /// Studio's Script view uses. Refused while Studio hosts the map: its Script view holds the
-    /// drafts there.
+    /// Studio's Script view uses; while Studio hosts the map, on Studio's own drafts.
     pub(super) fn script_edit(
         &mut self,
         args: Value,
         tier: engine_scene::tier::Tier,
     ) -> ToolResult {
-        if self.is_lent() {
-            return Err(failure(
-                "script_held_by_studio",
-                "Studio hosts this map, and its Script view holds the project's script drafts.",
-                "path",
-                "Edit the script in Studio's Script view.",
-            ));
-        }
         let writable = self.writable();
         let root = self.root.clone();
         let open = |rel: &str| {

@@ -48,6 +48,9 @@ pub struct LentMap<'a> {
     /// tools edit these, so each side sees the other's unsaved edits and saves them alike.
     pub materials: &'a mut engine_scene::drafts::MaterialDrafts,
     pub sprites: &'a mut engine_sprite::project::SpriteDrafts,
+    /// The program's script drafts: an agent's `script_read` and `script_edit` hold and edit
+    /// these, as the program's Script view does.
+    pub scripts: &'a mut engine_script::drafts::ScriptDrafts,
     /// The file the program holds `doc` as now. A pump lends nothing when it is not the map
     /// hosting started on (the program opened or saved another map since): see
     /// [`PumpReport::closed`].
@@ -451,6 +454,9 @@ mod tests {
             known: &mut known,
             materials: &mut Default::default(),
             sprites: &mut Default::default(),
+            scripts: &mut engine_script::drafts::ScriptDrafts::new(
+                engine_script::scene_play::script_registry(),
+            ),
             scene_path: &path,
         };
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

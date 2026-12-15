@@ -5473,23 +5473,43 @@ impl StudioState {
         self.edit_active_script(engine_script::drafts::ScriptOp::Redo)
     }
 
-    fn sync_active_script_after_edit(&mut self, active_path: &str) {
+    pub(crate) fn sync_active_script_after_edit(&mut self, active_path: &str) {
         let Some(doc) = self.scripts.drafts.documents.get(active_path) else {
             return;
         };
         if doc.error_count() == 0 {
             self.scripts.blocked_play_banner = None;
             self.scripts.selected_diagnostic = None;
-            // Live preview hot-reload at tick boundary when valid & compatible!
-            if let (Some(pie), Some(art)) = (&mut self.pie, doc.compile.artifact.clone())
-                && pie.script_runtime.hot_reload_behavior(art).is_ok()
-            {
-                pie.running_script_revs
-                    .insert(active_path.to_owned(), doc.draft_rev);
-            }
+            self.hot_reload_script(active_path);
         } else {
             self.scripts.selected_diagnostic = Some(0);
         }
+    }
+
+    /// Hot-reloads held script `path` into a running Play at its next tick boundary when its
+    /// draft compiles and stays compatible; otherwise Play keeps the last good revision.
+    pub(crate) fn hot_reload_script(&mut self, path: &str) {
+        let Some(doc) = self.scripts.drafts.documents.get(path) else {
+            return;
+        };
+        if doc.error_count() == 0
+            && let (Some(pie), Some(art)) = (&mut self.pie, doc.compile.artifact.clone())
+            && pie.script_runtime.hot_reload_behavior(art).is_ok()
+        {
+            pie.running_script_revs
+                .insert(path.to_owned(), doc.draft_rev);
+        }
+    }
+
+    /// Each held script's revision and saved revision, to tell what a pump changed.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn script_revisions(&self) -> BTreeMap<String, (u64, Option<u64>)> {
+        self.scripts
+            .drafts
+            .documents
+            .iter()
+            .map(|(rel, d)| (rel.clone(), (d.draft_rev, d.saved_rev)))
+            .collect()
     }
 
     /// Prepares the Studio Script Workspace showcase (`--script-cards` / `--script-text`):

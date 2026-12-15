@@ -706,6 +706,18 @@ impl ScriptDrafts {
         self.documents.insert(rel.to_owned(), doc);
     }
 
+    /// Holds `rel` as an agent's read opened it from project `root` ([`Self::hold_loaded`]),
+    /// recompiling the held scripts together. `root` becomes where recovery copies live only
+    /// when no host recorded one: a lending host keeps its own.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn hold_read(&mut self, root: &Path, rel: &str, text: &str, recovered: Option<String>) {
+        self.hold_loaded(rel, text, recovered);
+        if self.recovery_root.is_none() {
+            self.recovery_root = Some(root.to_path_buf());
+        }
+        self.recompile_all_package();
+    }
+
     /// Records `root` as the project the held scripts were loaded from, where their
     /// crash-recovery files live, and recompiles them together.
     #[cfg(not(target_family = "wasm"))]

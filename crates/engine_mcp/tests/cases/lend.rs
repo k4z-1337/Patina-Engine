@@ -34,6 +34,7 @@ struct Lender {
     known: KnownMapFiles,
     materials: engine_scene::drafts::MaterialDrafts,
     sprites: engine_sprite::project::SpriteDrafts,
+    scripts: engine_script::drafts::ScriptDrafts,
     path: PathBuf,
 }
 
@@ -54,6 +55,9 @@ impl Lender {
             known,
             materials: Default::default(),
             sprites: Default::default(),
+            scripts: engine_script::drafts::ScriptDrafts::new(
+                engine_script::scene_play::script_registry(),
+            ),
             path,
         }
     }
@@ -66,6 +70,7 @@ impl Lender {
             known: &mut self.known,
             materials: &mut self.materials,
             sprites: &mut self.sprites,
+            scripts: &mut self.scripts,
             scene_path: &self.path,
         }
     }
@@ -346,11 +351,11 @@ fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
     );
 }
 
-/// While a program hosts the map, its Script view holds the project's script drafts, which are
-/// not lent yet: the agent reads the script's file with no `draft`, and `script_edit` is refused
-/// with a code saying where to edit it, writing nothing.
+/// While a program hosts the map, an agent's `script_read` and `script_edit` hold and edit the
+/// program's own script drafts, lent with the map: the draft is in the program's store, edited
+/// there and unsaved, and the file is untouched until a save.
 #[test]
-fn a_script_is_edited_in_the_host_while_it_lends_its_map() {
+fn a_script_is_edited_in_the_host_s_own_drafts_while_it_lends_its_map() {
     let project = tempfile::tempdir().unwrap();
     let sessions = tempfile::tempdir().unwrap();
     let sessions = sessions.path().join("s");
@@ -380,17 +385,20 @@ fn a_script_is_edited_in_the_host_while_it_lends_its_map() {
     let mut cmd = command(&root, MAP, true);
     cmd.env(SESSION_DIR_ENV, &sessions);
     let (c, _) = pump_while(&mut host, &mut lender, || Client::launch(cmd));
-    let (_c, (read, refused), _) = agent(&mut host, &mut lender, c, |c| {
+    let edited = "object Guide\n  # the agent's\nend\n";
+    let (_c, (read, out), _) = agent(&mut host, &mut lender, c, |c| {
         let read = c.call("script_read", json!({"path": script}), true);
-        let refused = c.call(
+        let out = c.call(
             "script_edit",
-            json!({"path": script, "expected_revision": "1", "dry_run": false, "op": "text", "text": "object X\nend\n"}),
-            false,
+            json!({"path": script, "expected_revision": read["draft"]["revision"], "dry_run": false, "op": "text", "text": edited}),
+            true,
         );
-        (read, refused)
+        (read, out)
     });
     assert_eq!(read["text"], text);
-    assert_eq!(read["draft"], Value::Null);
-    assert_eq!(refused["code"], "script_held_by_studio", "{refused}");
+    let doc = &lender.scripts.documents[script];
+    assert_eq!(doc.source, edited, "the program's own draft");
+    assert!(doc.is_dirty());
+    assert_eq!(out["revision"], doc.draft_rev.to_string());
     assert_eq!(std::fs::read_to_string(root.join(script)).unwrap(), text);
 }
