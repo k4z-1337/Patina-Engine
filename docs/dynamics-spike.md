@@ -10,6 +10,47 @@ The scene registry exposes `engine.rigid_body_2d` and `engine.joint_2d` in Studi
 
 The physics world exposes sorted contact/sensor pairs and enter/exit events, raycasts, impulses, surface changes and kinematic targets through Patina types. Rapier 0.36.1 uses its single-threaded enhanced-determinism implementation. The default game dependency graph and Wasm exports exclude the solver. Patina Studio (`View → Physics gizmos`) renders rotated box/circle colliders (color-coded by dynamic/kinematic/fixed/sensor), Edit-mode velocity vectors, and hinge-joint anchor tethers/rings (flagging missing or misaligned endpoints), and steps an isolated 60 Hz `DynamicsWorld` during Play-In-Editor (`F5`) without mutating the authored scene. MCP's isolated `debug_session` runs the same fixed-tick solver, streams `dynamic_contact` events, reports `dynamics_issues`, renders matching collider/hinge gizmos into `capture` PNGs, and verifies deterministic `DBG-*` pin replays over stdio. [Rapier determinism](https://rapier.rs/docs/user_guides/rust/determinism/)
 
+## Exported games (hub #2977)
+
+Studio's **File → Export game…** and MCP's `scene_export` call the same `preflight_export` and `export_scene`. A scene with an authored `engine.rigid_body_2d` or `engine.joint_2d` and no destructibles exports with the **dynamics player**, `authored_scene_dynamics`: the plain player's code built with `dynamic-physics`. A scene with destructibles keeps the destruction player, which steps authored bodies in the same solver. Every other scene keeps the plain `authored_scene` player, which carries no solver: with its features, `cargo tree` shows no rapier on native or `wasm32`, and the browser workflow checks that.
+
+- **Before (reproduced over stdio):** `scene_export` refused any rigid body: "Scene entity 1 uses engine.rigid_body_2d, which needs a game-specific engine entry point." The same scene played in Studio.
+- **What the game runs:** `DynamicsPlugin`, as Studio's Play and MCP's `debug_session` do: the same settings (32 px per metre, gravity 320 px/s² down) and one solver step per 60 Hz fixed tick. The scene stands in a fresh solver world when it loads, as in Play and `debug_session`, not in the one that has stepped empty since the game started (its broad phase counts those steps). The solver writes back the transforms of dynamic bodies, and the player draws each body's sprite at its position and rotation. Dynamic and fixed bodies are not actors: the arrow keys and Tab never drive them. A kinematic body with a sprite stays an actor that the arrow keys can drive. Scripts get no new physics API; they reach bodies only as in Play.
+- **The same steps (proven):** `testdata/dynamics/yard` is a crate yard: a fixed floor, two crates (one turned), a ball thrown left, and a bob on a hinge from a fixed pin. `DynamicsWorld::digest` hashes every body's position, rotation, velocity and angular velocity in ID order, and `testdata/dynamics/yard/digests.json` pins it after each second of steps for ten seconds. These all reach every pinned digest:
+  - Studio's Play (`step_play` at 1/60 s);
+  - MCP's `debug_session` at `hz` 60 (`step`, `step_until`, `scrub`, `hit` and `inspect` return `dynamics`: `steps`, `bodies` and `digest`);
+  - the exported Linux game (`PATINA_DYNAMICS` lines, and `--smoke-ticks 600`);
+  - the exported web game in Chromium on WebGPU and on the WebGL2 fallback (console lines).
+- **Checked before anything is written:** export judges the scene's bodies and hinges together with `engine_scene::dynamics::findings`, the check that `scene_validate` and Studio's Problems list report (problem code `scene.dynamics_dropped`). It finds what the solver would drop, in the solver's own words (MCP's `dynamics_issues`):
+
+  | Finding | The solver's words | Where |
+  |---|---|---|
+  | `dynamics.no_transform` | `physics body {id} has no transform` | the entity's `engine.transform` |
+  | `dynamics.duplicate_body` | `duplicate body ID {id}` (every body with it) | `settings/id` |
+  | `dynamics.too_many_bodies` | `invalid or duplicate body {id}` (past 4,096 bodies, in ID order) | `settings/id` |
+  | `dynamics.out_of_range` | `invalid or duplicate body {id}` (placed beyond 1,000,000 px on an axis, or not finite) | the entity's `engine.transform/xy` |
+  | `dynamics.duplicate_joint` | `duplicate joint {id}` (every joint with it) | `settings/id` |
+  | `dynamics.too_many_joints` | `{joint}: invalid or duplicate joint` (past 4,096 attached hinges, in ID order) | `settings/id` |
+  | `dynamics.missing_endpoint` | `{joint}: missing first joint endpoint` (or second) | `settings/first` or `settings/second` |
+
+  Export refuses with the first, as `Scene entity {n} component {component}: {words} ({code} at {path}, expected …, got …). {fix}`; validation's message ends with the same text. Settings a component refuses (a negative half-extent, an unknown field) are refused first, in the component's own words, as for every component export carries. The solver used to skip a body without a transform silently; it now reports it.
+- **Wrong player:** a scene with bodies refuses the plain player, a scene without destructibles refuses the destruction player, and a scene without bodies or hinges refuses the dynamics player. A build of export without `engine_sprite`'s `dynamics` feature cannot judge bodies, so it refuses them; Studio and patina-mcp enable it, and no player does.
+- **Players:** the web player is at `player-dynamics/` in the SDK, `target/web-dist/authored_scene_dynamics`, or `PATINA_WEB_PLAYER_DYNAMICS`. The native player is at `player/patina-player-dynamics`, the built example, or `PATINA_NATIVE_PLAYER_DYNAMICS`, and its file name must end in `dynamics`. The SDK bundle and `release.yml` package it, and the bundle's own check exports the yard with the installed tools and steps it to the pinned digest.
+- **Size:** measured on Homebase (Ryzen 7 9700X, Linux, rustc 1.98.1) at this slice's code, as [destruction](destruction.md) measures its player: `xtask web-build --release` (`wasm-release`, no `wasm-opt`, Brotli quality 11, window 22; KB is 1,024 bytes) and `cargo build --release` for the desktop player. Only scenes with bodies or hinges pay it.
+
+  | Player | Wasm | Brotli | Desktop |
+  |---|--:|--:|--:|
+  | `authored_scene` (plain) | 7,928,570 B | 1,596.5 KB | 15,339,528 B |
+  | `authored_scene_dynamics` | 9,397,853 B | 1,943.8 KB | 17,260,392 B |
+  | Dynamics adds | 1,469,283 B | 347.3 KB | 1,920,864 B |
+  | `authored_scene_destruction`, for comparison | 9,871,523 B | 2,023.3 KB | 17,940,176 B |
+
+  The plain release Wasm and desktop player contain no `rapier` string; the dynamics player's contain 128 and 100 lines with it.
+- **Not judged before Play, and not proven:**
+  - a hinge to a body destruction makes (`destruct-…`), an authored ID that clashes with one, and the 4,096-body cap counted with destructible pieces. Play's `dynamics_issues` still reports them.
+  - a character pushing bodies. The player moves characters after the solver step (`Physics2dPlugin` in `FixedPostUpdate`); Studio's Play moves its walker before. The digests are proven only for scenes in which no character touches a body.
+  - speed on real GPUs, Safari, and physical devices.
+
 ## Convex polygon colliders
 
 A collider shape can be `{"kind":"polygon","points":[[x,y], ...]}`, giving corners in pixels local to the body (before `offset`), in either winding. `check_polygon` refuses with a reason anything the solver would reshape or reject:

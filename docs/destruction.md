@@ -397,7 +397,7 @@ The counts were taken on Vulkan llvmpipe (Mesa 26.2.4, LLVM 22.1.2). The game re
 
 ### Exported games (2D, hub #2621 and #2625)
 
-Studio's **File → Export game…** and MCP's `scene_export` call the same `preflight_export` and `export_scene`. A scene with at least one `engine.destructible` exports with the **destruction player**, `authored_scene_destruction`. Every other scene keeps the plain `authored_scene` player. `player_for_scene` names the choice; `template_for_scene` locates that player. No MCP tool, argument or plan field was added.
+Studio's **File → Export game…** and MCP's `scene_export` call the same `preflight_export` and `export_scene`. A scene with at least one `engine.destructible` exports with the **destruction player**, `authored_scene_destruction`. A scene with authored rigid bodies or hinge joints and no destructibles exports with the dynamics player, `authored_scene_dynamics` ([dynamics](dynamics-spike.md#exported-games-hub-2977)); every other scene keeps the plain `authored_scene` player. The destruction player steps authored bodies too, in the same solver, judged by the same check. `player_for_scene` names the choice; `template_for_scene` locates that player. No MCP tool, argument or plan field was added.
 
 - **What it runs:** the plain player's code (`#[path]` to `authored_scene.rs`), plus, with `destruction-2d`:
   - `DynamicsPlugin`, `Destruction2dPlugin` and `DestructionSpritesPlugin`;
