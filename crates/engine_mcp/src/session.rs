@@ -432,6 +432,7 @@ pub struct Session {
 
 /// An agent connected to a shared session: its actor and what it was launched to do.
 pub(crate) struct Present {
+    pub(crate) notices: std::sync::Weak<engine_scene::commands::GestureNotices>,
     pub(crate) actor: String,
     pub(crate) grant: crate::Permissions,
 }
@@ -728,6 +729,32 @@ impl Session {
     pub(crate) fn set_grant(&mut self, grant: crate::Permissions) {
         self.grant = grant;
     }
+    pub(crate) fn map_revision(&self) -> u64 {
+        self.history.revision()
+    }
+
+    /// Only this caller's connection. Nothing is persisted in the scene or history.
+    fn gesture_notices(&self) -> Vec<Value> {
+        let Some(inbox) = self
+            .present
+            .iter()
+            .flatten()
+            .find(|a| a.actor == self.actor)
+            .and_then(|a| a.notices.upgrade())
+        else {
+            return Vec::new();
+        };
+        inbox.recent().into_iter().map(|(id, path)| {
+            let what = if path.is_empty() {
+                "the map".to_owned()
+            } else {
+                format!("`{path}`")
+            };
+            let message = format!("You changed {what}. The person's gesture stopped there and your change was kept.");
+            json!({"id": id.to_string(), "path": path, "what": what, "message": message})
+        }).collect()
+    }
+
     /// The agents connected to the shared session, as its hub sees them now.
     pub(crate) fn set_present(&mut self, present: Vec<Present>) {
         self.present = Some(present);
@@ -1234,7 +1261,7 @@ impl Session {
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence()}),
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"gesture_notices":self.gesture_notices()}),
                 )
             }
             "scene_properties" => {

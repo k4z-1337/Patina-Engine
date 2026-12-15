@@ -970,7 +970,7 @@ fn newest_actor(studio: &StudioState) -> Option<String> {
 /// Rowan from where the agent put it.
 #[test]
 fn an_agents_move_during_the_persons_drag_stops_the_drag_there() {
-    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    let (_p, sessions, root, mut studio, c) = studio_sharing_meadowbrook();
     let rowan = engine_scene::SceneEntityId(2);
     let drag = studio.start_gesture();
     studio
@@ -978,7 +978,16 @@ fn an_agents_move_during_the_persons_drag_stops_the_drag_there() {
         .unwrap();
     let dragged = xy(&studio, 2);
     let mine = studio.undo.entries().last().unwrap().id;
-    let (_c, _) = agent(&mut studio, c, |c| set_xy(c, 2, [480.0, 480.0]));
+    let mut command = command(&root, MAIN, true);
+    command.env(SESSION_DIR_ENV, sessions.path().join("s"));
+    let other = pump_while(&mut studio, || Client::launch_as(command, "observer"));
+    let notices =
+        |c: &mut Client| c.call("session_info", json!({}), true)["gesture_notices"].clone();
+    let (c, before) = agent(&mut studio, c, |c| {
+        set_xy(c, 2, [480.0, 480.0]);
+        notices(c)
+    });
+    assert_eq!(before, json!([]));
     let agents = newest_actor(&studio).unwrap();
     assert!(agents.starts_with("stdio:"), "{agents}");
     let entries = studio.undo.undo_len();
@@ -1007,6 +1016,30 @@ fn an_agents_move_during_the_persons_drag_stops_the_drag_there() {
 
     // The pointer released, a new drag.
     studio.undo.end_gesture(drag);
+    let (c, seen) = agent(&mut studio, c, notices);
+    let all = seen.as_array().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].as_object().unwrap().len(), 4);
+    assert_eq!(
+        all[0]["what"],
+        "`/entities/2/components/engine.transform/xy`"
+    );
+    assert_eq!(all[0]["path"], "/entities/2/components/engine.transform/xy");
+    assert!(all[0]["id"].as_str().unwrap().parse::<u64>().unwrap() > 0);
+    assert!(
+        all[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("gesture stopped")
+    );
+    assert!(
+        all[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("your change was kept")
+    );
+    assert_eq!(agent(&mut studio, other, notices).1, json!([]));
+    assert_eq!(agent(&mut studio, c, notices).1, seen);
     let again = studio.start_gesture();
     studio
         .move_entity_to(rowan, glam::Vec2::new(192.0, 96.0), Some(again))

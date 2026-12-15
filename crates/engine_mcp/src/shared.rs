@@ -299,6 +299,24 @@ impl Stopper {
 }
 
 impl Hub {
+    /// The actor must still own this connection. A client can reuse a name
+    /// after a disconnect, even during the pump that produced the change.
+    pub(crate) fn gesture_recipient(
+        &self,
+        actor: &str,
+        revision: u64,
+    ) -> Option<Arc<engine_scene::commands::GestureNotices>> {
+        self.clients
+            .values()
+            .find(|c| {
+                c.joined_at < revision
+                    && c.server
+                        .client()
+                        .is_some_and(|name| engine_scene::actor::stdio(name) == actor)
+            })
+            .map(|c| c.notices.clone())
+    }
+
     /// Serves `endpoint`: each client is checked against `admission`, and `wake` is called
     /// when events arrive for the owner.
     pub(crate) fn start(endpoint: Endpoint, admission: Admission, wake: Wake) -> Self {
@@ -420,6 +438,8 @@ impl Hub {
                 clients.insert(
                     id,
                     Client {
+                        joined_at: host.session_mut().map_or(0, |s| s.map_revision()),
+                        notices: Arc::default(),
                         server,
                         answers,
                         control,
@@ -437,6 +457,7 @@ impl Hub {
                             Some(crate::session::Present {
                                 actor: engine_scene::actor::stdio(c.server.client()?),
                                 grant: c.server.grant(),
+                                notices: Arc::downgrade(&c.notices),
                             })
                         })
                         .collect(),
@@ -546,6 +567,8 @@ fn unique_name(clients: &mut BTreeMap<u64, Client>, id: u64) {
 }
 
 struct Client {
+    joined_at: u64,
+    notices: Arc<engine_scene::commands::GestureNotices>,
     server: Server,
     answers: mpsc::SyncSender<Option<Value>>,
     control: Stream,
