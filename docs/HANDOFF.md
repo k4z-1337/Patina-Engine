@@ -8928,6 +8928,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Gates: `engine_scene`, `engine_editor` and `engine_mcp` suites, 685 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features) and wasm32; fmt.
     - README verified unaffected.
 
+215. **Goal 1, ADR-0014 Phase 2, slice S4: Play keeps the map it started on.**
+    - `step_play` read the authoring map's tile size, painted bounds and Collision layer on every step. Once an agent edits the map while Studio plays (ADR-0014 (i): the host keeps accepting edits during Play), the game would have walked into walls the agent painted.
+    - `start_play` now takes `PlayMap` into `LivePieRuntime`: the tile size, the bounds, and the Collision layer behind an `Arc`, so a step copies nothing. `step_play` reads only that.
+    - Studio's own edits, Undo and Redo during Play stay refused as before.
+    - Test: `play_keeps_the_map_it_started_on` walks 240 steps. After the first step, an agent's edits paint walls all around the player, add a tile far out and double the tile size. Every step is where an unchanged run puts it. It fails without the fix (step 1 is blocked).
+    - The replay digest gate is not affected: the Play recorder's fingerprint is taken at Play entry (`replay::starting_save`). The test is native only; wasm32 is clippy-checked.
+    - Gates: `engine_editor` and `engine_mcp` suites, 591 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features) and wasm32; fmt.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

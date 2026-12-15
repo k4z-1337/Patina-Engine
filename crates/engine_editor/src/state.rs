@@ -468,6 +468,19 @@ pub struct LivePieRuntime {
     pub temp_overrides: BTreeMap<SceneEntityId, BTreeMap<String, Value>>,
     /// Number of temporary Inspector tweaks applied during Play mode.
     pub temp_tweak_count: usize,
+    /// The map as Play started on it, which Play keeps (ADR-0014 (i)).
+    map: PlayMap,
+}
+
+/// What of the map Play reads each step, taken when Play starts: an agent's edit during Play
+/// changes the map, not the game being played.
+struct PlayMap {
+    /// The map's tile size in pixels, at least 1.
+    tile_size: f32,
+    /// The painted map's bounds in world pixels, `(min, max)`.
+    bounds: (Vec2, Vec2),
+    /// The `Collision` layer, if the map had one; shared so a step need not copy it.
+    collision: Option<std::sync::Arc<engine_scene::TileLayerDoc>>,
 }
 
 /// Not-played script effect reports a Play session keeps.
@@ -4501,6 +4514,14 @@ impl StudioState {
             loopback_frames_exchanged: 0,
             temp_overrides: BTreeMap::new(),
             temp_tweak_count: 0,
+            map: PlayMap {
+                tile_size: self.doc.tile_size.max(1) as f32,
+                bounds: self.map_bounds_px(),
+                collision: self
+                    .doc
+                    .layer("Collision")
+                    .map(|l| std::sync::Arc::new(l.clone())),
+            },
             #[cfg(not(target_family = "wasm"))]
             pending_hits: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
@@ -4519,14 +4540,14 @@ impl StudioState {
     /// Steps the isolated Play-In-Editor world by `dt_secs` with normalized/raw `move_input` (`WASD`/Arrows).
     /// Never mutates `self.doc`!
     pub fn step_play(&mut self, dt_secs: f32, move_input: Vec2) {
-        let ts = self.doc.tile_size.max(1) as f32;
-        let (min_w, max_w) = self.map_bounds_px();
-        // Pre-borrow collision layer immutably from authoring doc (tiles are static in E1).
-        let collision_layer = self.doc.layer("Collision");
-
         let Some(pie) = &mut self.pie else {
             return;
         };
+        // The map as Play started on it, not as edited since.
+        let ts = pie.map.tile_size;
+        let (min_w, max_w) = pie.map.bounds;
+        let collision = pie.map.collision.clone();
+        let collision_layer = collision.as_deref();
         let clamp_dt = if dt_secs.is_finite() {
             dt_secs.clamp(0.0, 0.1)
         } else {
@@ -7587,5 +7608,84 @@ mod studio_history_tests {
             );
             highest = studio.undo.revision();
         }
+    }
+}
+
+#[cfg(test)]
+mod play_snapshot_tests {
+    use super::*;
+
+    /// The player's position after each Play step of a walk right, down, left and up, with
+    /// `during` run on the map after the first step.
+    fn walk(during: impl FnOnce(&mut StudioState)) -> Vec<Vec2> {
+        let mut studio = StudioState::new_with_sample();
+        studio.start_play().unwrap();
+        let moves = [Vec2::X, Vec2::Y, Vec2::NEG_X, Vec2::NEG_Y];
+        let mut during = Some(during);
+        let mut path = Vec::new();
+        for i in 0..240_usize {
+            studio.step_play(0.05, moves[(i / 60) % moves.len()]);
+            if let Some(f) = during.take() {
+                f(&mut studio);
+            }
+            let pie = studio.pie.as_ref().unwrap();
+            let at = pie
+                .session
+                .world()
+                .get::<&Transform>(pie.player_entity)
+                .unwrap()
+                .position
+                .truncate();
+            path.push(at);
+        }
+        path
+    }
+
+    /// An agent's edits during Play change the map, not the game being played (ADR-0014 (i)):
+    /// walls painted all around the player, a tile far out that widens the map's bounds, and a
+    /// new tile size leave every step of the walk where it was on the map Play started on.
+    #[test]
+    fn play_keeps_the_map_it_started_on() {
+        let unchanged = walk(|_| {});
+        let edited = walk(|studio| {
+            let pie = studio.pie.as_ref().unwrap();
+            let at = pie
+                .session
+                .world()
+                .get::<&Transform>(pie.player_entity)
+                .unwrap()
+                .position
+                .truncate();
+            let ts = studio.doc.tile_size.max(1) as f32;
+            let tile = IVec2::new((at.x / ts).floor() as i32, (at.y / ts).floor() as i32);
+            studio.undo.set_actor("stdio:agent-a");
+            for dx in -20..=20 {
+                for dy in -20..=20 {
+                    if (dx, dy) != (0, 0) {
+                        let cell = tile + IVec2::new(dx, dy);
+                        let paint =
+                            engine_scene::PaintTileCommand::single("Collision", cell, 1, Some(41));
+                        studio
+                            .undo
+                            .execute(&mut studio.doc, &studio.registry, &studio.prefabs, paint)
+                            .unwrap();
+                    }
+                }
+            }
+            let far =
+                engine_scene::PaintTileCommand::single("Ground", IVec2::new(500, 500), 3, None);
+            studio
+                .undo
+                .execute(&mut studio.doc, &studio.registry, &studio.prefabs, far)
+                .unwrap();
+            // As a recovered map can.
+            studio.doc.tile_size *= 2;
+            studio.undo.set_actor(engine_scene::actor::STUDIO);
+        });
+        assert_eq!(edited.len(), unchanged.len());
+        for (step, (e, u)) in edited.iter().zip(&unchanged).enumerate() {
+            assert_eq!(e, u, "step {step}");
+        }
+        assert_ne!(unchanged.first(), unchanged.last(), "the walk moves");
     }
 }
