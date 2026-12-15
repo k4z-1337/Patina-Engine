@@ -9907,6 +9907,19 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Gates: strict Clippy on 1.98.1 and 1.100.1, plus the Windows target.
       - Proof on macOS comes only from the next pushed CI run.
 
+    - **Fixed, `engine_mcp` `scene_spelling`: macOS `realpath` accepts a separator after a file name.**
+      - Apple's libc `realpath(3)` passes over an empty or `.` segment without checking that the part before it is a folder. So `canonicalize` accepted `scenes/meadowbrook.scene.json/` and `.../meadowbrook.scene.json/.`, and MCP opened that map, where glibc refuses with ENOTDIR.
+      - Studio's `default_scene_in` relied on the same refusal. On macOS it would have opened such a manifest's map instead of its fallback map, which the test's last assertion checks. That failure was masked behind MCP's.
+      - Now MCP's `MapPaths::check` stats the path as written before resolving it, and `default_scene_in` requires the written path to be a regular file. Stat refuses the separator with ENOTDIR on every Unix. No cfg is needed, and the error words are unchanged.
+      - New unit test `a_separator_after_the_default_scene_names_no_map`.
+      - Simulated on Linux by resolving the path with the separator stripped, as Apple's realpath does:
+        - without the fix, MCP's test fails at its "must be refused" assertion and Studio's unit test fails;
+        - with it, both pass.
+      - Gates:
+        - tests: `engine_scene` 70, `engine_mcp` stdio 450, `engine_editor` open_project 2;
+        - strict Clippy on 1.98.1 and 1.100.1, and on wasm32-unknown-unknown for `engine_scene`.
+      - Windows-target Clippy cannot build `ring` and `aws-lc-sys` on this host, so it did not run here.
+      - Proof on macOS comes only from the next pushed CI run.
     - **Not fixed, `engine_net` `ws_adapter`: the cause is unproven, and the panic messages are missing.** The CI annotation kept only the last 12 detail lines, so neither test's panic message survived.
       - Plausible for the slow-server test, but timing-sensitive. On non-Linux targets, `bound_unsent_bytes` caps the client's `SO_SNDBUF` at 16 KiB. That counts bytes in flight too, and macOS loopback's MTU is 16384. With the worker's 2 ms sleep while backlogged, about 15 MiB may not arrive within the 10 s deadline.
       - The stalled-server test's cause is unknown. The proposed delayed-ACK mechanism does not follow from XNU's ACK rules.

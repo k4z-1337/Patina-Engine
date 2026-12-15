@@ -278,8 +278,10 @@ pub fn default_scene_in(root: &Path, rel: &str) -> Option<PathBuf> {
     let real = path.canonicalize().ok()?;
     let folder = path.parent()?.canonicalize().ok()?;
     let inside = real.starts_with(&real_root) && folder.starts_with(&real_root);
-    // Checked as written; opened as Files spells it, so the map is keyed by the name Files lists.
-    if !(inside && real.is_file()) {
+    // A regular file as written, so a separator after the file name is no map (macOS
+    // realpath(3) passes over it); opened as Files spells it, so the map is keyed by the name
+    // Files lists.
+    if !(inside && path.is_file() && real.is_file()) {
         return None;
     }
     Some(root.join(crate::project_path::plain_rel(rel)?))
@@ -294,6 +296,22 @@ pub use storage::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A separator after the map's file name names no map, on every platform.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_separator_after_the_default_scene_names_no_map() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("scenes")).unwrap();
+        std::fs::write(dir.path().join("scenes/a.scene.json"), "{}").unwrap();
+        assert_eq!(
+            default_scene_in(dir.path(), "scenes/a.scene.json"),
+            Some(dir.path().join("scenes/a.scene.json"))
+        );
+        for rel in ["scenes/a.scene.json/", "scenes/a.scene.json/."] {
+            assert_eq!(default_scene_in(dir.path(), rel), None, "{rel}");
+        }
+    }
 
     /// The creation draft's revision counter refuses its last step rather than wrap, and
     /// changes nothing when it does.

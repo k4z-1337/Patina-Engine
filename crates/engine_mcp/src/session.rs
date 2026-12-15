@@ -477,8 +477,10 @@ impl MapPaths {
         let plain = engine_scene::project_path::plain_rel(relative)
             .ok_or("scene must be a relative *.scene.json inside the project")?;
         let root = root.canonicalize()?;
-        // Checked as written, so a spelling the file system refuses (a separator after the file
-        // name) is refused as before.
+        // Read as written, so a spelling the file system refuses (a separator after the file
+        // name) is refused as before. Resolving alone would not refuse it on macOS, whose
+        // realpath(3) passes over an empty or `.` segment after a file.
+        std::fs::metadata(root.join(relative))?;
         let path = root.join(relative).canonicalize()?;
         // The map's recovery copy sits beside the map as opened, so that folder must be in the
         // project too, not only the map a link leads to.
