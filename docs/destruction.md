@@ -505,6 +505,37 @@ Studio's **File → Export game…** and MCP's `scene_export` call the same `pre
     - the release job's bundle verify, which has not run on a tag yet;
     - CI results, which cannot be read from Homebase (no `gh`).
 
+#### Profiling the exported wall
+
+Use a release build of `authored_scene_destruction` and the same wall export as the
+download smoke. Run its executable with `--smoke-ticks 600 --smoke-hit 1,100,90,explosive,60000`.
+Check destruction tick 600, digest `0xf3a52dd6e81add87`, 180 intact pieces, none
+falling and 70 rubble. The smoke deliberately sleeps 5 ms between frames. On a
+Linux Ryzen 7 9700X, four uninstrumented runs at the baseline took 3.10 s each,
+including startup and sleeps. Median process CPU time divided by 600 was 212 µs.
+
+For a breakdown, locally build with `profiling`, insert `FrameProfiler::default()`
+before startup and collect the latest report after each smoke frame. Keep report
+serialization and sleep outside the measured frame. The wall ran 590 frames,
+with 601 app fixed steps and 600 destruction ticks. Compare per-frame system times separately from
+process time per requested tick. The first trace spent 286 µs per frame updating
+piece sprites, 94 µs stepping dynamics and 22 µs in the destruction step.
+
+The sprite update now walks the already ordered structure and piece IDs beside
+the live sprites. If the keys change or an entity disappears it reconciles the
+sets as before. Every frame still reads current crops, poses and sag.
+
+In eight concurrent pairs under build load, the old and new players traded
+logical CPUs 3 and 7 each round. Mean `destruction.sprites` time was lower
+in every pair, with a median paired reduction of 16.4%. After local builds finished,
+all eight further pairs improved too (median paired reduction 15.0%, median
+run means 208 to 180 µs). Sequential runs also
+showed lower median sprite time (190 to 181 µs unpinned, 391 to 350 µs pinned,
+six runs per build in each set). The whole-frame medians moved in opposite
+directions in those sets. All runs matched the digest and piece counts above.
+This measures one system on Linux. The roughly 23 ms per tick inferred from
+the hosted macOS arm64 timeout still needs a profile on that runner.
+
 ### Script hits (2D, single-player, hub #2629)
 
 A `.pscript` behavior hits a destructible with one action, registered with the other built-in actions in `BehaviorRegistry::with_patina_defaults`:

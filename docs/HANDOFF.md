@@ -9469,3 +9469,10 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — destruction wall tick cost
+
+On `codex-wall-tick` from 64e3d60 (item 246), the 250-piece exported wall spent more time updating sprites than stepping physics. Reuse piece order for live sprites and query both components together. Retain reconciliation for changed keys and lost entities. No deadline, simulation, budget, command or format changed.
+
+- [Method and local measurements](destruction.md#profiling-the-exported-wall). The release export and all comparison runs hit `0xf3a52dd6e81add87` at destruction tick 600. Observed speedup is specific to sprite sync. The hosted macOS arm64 timing still needs profiling there.
+- Linux formatting, strict engine Clippy, six destruction sprite and startup tests, 22 release blast and dollhouse tests including timing and 32 Wasmtime tests passed. Chromium SwiftShader WebGPU and WebGL2 both drew 5,333 brick and 2,859 mortar pixels and passed scripted breakage checks. Physical GPUs and hosted jobs untested. README verified unaffected.

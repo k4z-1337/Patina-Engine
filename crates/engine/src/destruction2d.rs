@@ -301,8 +301,7 @@ pub fn sync_destruction_sprites(world: &mut World, res: &mut Resources) {
     let Some(sprites) = res.get::<DestructionSprites>() else {
         return;
     };
-    let mut want: BTreeMap<(StructureId, PieceId), (Sprite, Transform, Option<RenderLayer>)> =
-        BTreeMap::new();
+    let mut want = Vec::with_capacity(sprites.drawn.len());
     for (&structure, source) in &sprites.sources {
         let Some(view) = d.view(structure) else {
             continue;
@@ -330,9 +329,25 @@ pub fn sync_destruction_sprites(world: &mut World, res: &mut Resources) {
             sprite.pivot = Vec2::from(q.half);
             let tf = Transform::from_xyz(q.centre[0], q.centre[1], source.z)
                 .with_rotation_2d(q.rotation);
-            want.insert((structure, q.piece), (sprite, tf, source.layer));
+            want.push(((structure, q.piece), (sprite, tf, source.layer)));
         }
     }
+    // Sources and art_quads are already in (structure, piece) order. Moving
+    // pieces usually keep their IDs, so walk the two sequences together and
+    // only build a lookup table when the set of live entities changes.
+    if sprites.drawn.len() == want.len()
+        && sprites
+            .drawn
+            .iter()
+            .zip(&want)
+            .all(|((key, &e), (next, _))| key == next && world.contains(e))
+    {
+        for (&e, (_, (sprite, tf, _))) in sprites.drawn.values().zip(want) {
+            update_piece(world, e, sprite, tf);
+        }
+        return;
+    }
+    let want: BTreeMap<_, _> = want.into_iter().collect();
     let Some(mut sprites) = res.remove::<DestructionSprites>() else {
         return;
     };
@@ -350,12 +365,7 @@ pub fn sync_destruction_sprites(world: &mut World, res: &mut Resources) {
     for (k, (sprite, tf, layer)) in want {
         match sprites.drawn.get(&k) {
             Some(&e) if world.contains(e) => {
-                if let Ok(mut s) = world.get::<&mut Sprite>(e) {
-                    *s = sprite;
-                }
-                if let Ok(mut t) = world.get::<&mut Transform>(e) {
-                    *t = tf;
-                }
+                update_piece(world, e, sprite, tf);
             }
             _ => {
                 let e = match layer {
@@ -367,6 +377,17 @@ pub fn sync_destruction_sprites(world: &mut World, res: &mut Resources) {
         }
     }
     res.insert(sprites);
+}
+
+fn update_piece(world: &mut World, e: Entity, sprite: Sprite, tf: Transform) {
+    if let Ok((s, t)) = world.query_one_mut::<(Option<&mut Sprite>, Option<&mut Transform>)>(e) {
+        if let Some(s) = s {
+            *s = sprite;
+        }
+        if let Some(t) = t {
+            *t = tf;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +441,36 @@ mod tests {
         res.insert(DynamicsWorld::new(Settings::default()).unwrap());
         let ids = map.scene_to_ecs.iter().map(|(k, v)| (k.0, *v)).collect();
         (world, res, ids, e)
+    }
+
+    #[test]
+    fn syncing_the_same_pieces_refreshes_art_and_pose_and_replaces_only_missing_entities() {
+        let (mut world, mut res, ids, _) = wall(0.0);
+        start(&mut world, &mut res, &ids, None).unwrap();
+        sync_destruction_sprites(&mut world, &mut res);
+        let drawn = res.get::<DestructionSprites>().unwrap().drawn().clone();
+        let (&piece, &e) = drawn.first_key_value().unwrap();
+        let pose = *world.get::<&Transform>(e).unwrap();
+        let crop = world.get::<&Sprite>(e).unwrap().source_rect.unwrap();
+        world.get::<&mut Transform>(e).unwrap().position.x += 1.0;
+        world.get::<&mut Sprite>(e).unwrap().source_rect = None;
+        sync_destruction_sprites(&mut world, &mut res);
+        assert_eq!(&drawn, res.get::<DestructionSprites>().unwrap().drawn());
+        assert_eq!(*world.get::<&Transform>(e).unwrap(), pose);
+        assert_eq!(world.get::<&Sprite>(e).unwrap().source_rect, Some(crop));
+
+        world.despawn(e).unwrap();
+        sync_destruction_sprites(&mut world, &mut res);
+        let repaired = res.get::<DestructionSprites>().unwrap().drawn();
+        assert_eq!(repaired.len(), drawn.len());
+        for (key, previous) in drawn {
+            if key == piece {
+                assert_ne!(repaired[&key], previous);
+                assert_eq!(*world.get::<&Transform>(repaired[&key]).unwrap(), pose);
+            } else {
+                assert_eq!(repaired[&key], previous);
+            }
+        }
     }
 
     #[test]
