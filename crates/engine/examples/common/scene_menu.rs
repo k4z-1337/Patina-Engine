@@ -2,9 +2,10 @@
 //! menu, through the shared host Studio's Play drives too (`engine_ui`'s `PauseMenu`).
 //!
 //! Esc or a gamepad's Start opens it over the paused game: while it is open the game holds its
-//! pause (`engine_platform::hold_game_pause`), so no fixed step and no script tick runs, and
-//! replays and digests are unaffected. Esc, a gamepad's B (East) or Back is Back, which closes
-//! the menu on its starting page. Arrows or the pad move focus, and Enter or A presses.
+//! pause (`engine_platform::hold_game_pause`), so no fixed step and no script tick runs.
+//! Scripts see the kept answers when play resumes. Esc, a gamepad's B (East) or Back returns
+//! to the previous page or closes the menu on its starting page. Arrows or the pad move
+//! focus, and Enter or A presses.
 use engine::{
     core::GamePause,
     input::{ActionMap, GamepadButtonKind, InputBinding, InputState, KeyCode},
@@ -101,6 +102,13 @@ pub(crate) fn keys(_: &mut World, res: &mut Resources) {
             None
         };
         res.insert(tree);
+        if change == Some(MenuChange::Closed)
+            && let Some(scripts) = res.get_mut::<super::Scripts>()
+        {
+            scripts
+                .play
+                .set_menu_answers(game.menu.session().answers().clone());
+        }
         report(res, &game.menu, change);
     }
     if game.menu.is_open() != is_open(res) {
@@ -179,4 +187,71 @@ fn smoke_key(res: &mut Resources, game: &GameMenu) -> bool {
         return true;
     }
     false
+}
+
+#[test]
+fn menu_answer_pair_in_exported_player() {
+    use super::{SceneCamera, ScenePlay, Scripts, scene_play};
+    use engine::{input::ActiveInputDevice, ui::accessibility::Input};
+
+    let mut world = World::new();
+    let mut res = Resources::new();
+    let def =
+        serde_json::from_str(include_str!("../../../../testdata/accessibility/menu.json")).unwrap();
+    install(&mut res, Some(&def), "patina-ui");
+    res.insert(UiTree::new());
+    let source = include_str!("../../../../testdata/accessibility/menu_answers.pscript");
+    let reader = scene_play::Attachment {
+        entity: 2,
+        asset: "reader.pscript".into(),
+        params: Default::default(),
+    };
+    let sources = [(reader.asset.clone(), source.to_owned())].into();
+    res.insert(Scripts {
+        play: ScenePlay::start(&sources, &[reader], 1).unwrap(),
+        tweens: Default::default(),
+        registry: Default::default(),
+        map: Default::default(),
+        pending_ns: 0,
+        scripted: Vec::new(),
+        player: world.spawn(()),
+        tile_size: 16.,
+        camera: SceneCamera::with_profile(Ok(Default::default()), 1),
+    });
+    let read = |res: &mut Resources| {
+        let play = &mut res.get_mut::<Scripts>().unwrap().play;
+        play.interact(2);
+        play.step().dialogue.remove(0).text
+    };
+    let mut escape = |res: &mut Resources| {
+        let mut input = InputState::default();
+        input.set_binding_state(
+            InputBinding::key(KeyCode::Escape),
+            true,
+            ActiveInputDevice::KeyboardMouse,
+        );
+        res.insert(input);
+        keys(&mut world, res);
+    };
+    assert_eq!(read(&mut res), "absent");
+    for (input, expected) in [
+        (None, "Ari"),
+        (Some(" Zoë "), " Zoë "),
+        (Some(""), "cleared"),
+    ] {
+        escape(&mut res);
+        assert!(is_open(&res));
+        if let Some(text) = input {
+            let mut tree = res.remove::<UiTree>().unwrap();
+            res.get_mut::<GameMenu>()
+                .unwrap()
+                .menu
+                .act(&mut tree, "name", Input::SetValue { value: text.into() })
+                .unwrap();
+            res.insert(tree);
+        }
+        escape(&mut res);
+        assert!(!is_open(&res));
+        assert_eq!(read(&mut res), expected);
+    }
 }

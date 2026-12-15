@@ -303,3 +303,77 @@ pub fn tools() -> Vec<Tool> {
             "required":["path","expected_revision","dry_run","op"],"additionalProperties":false}),
     }]
 }
+
+#[test]
+fn menu_answer_pair_in_the_manual_and_script_drafts() {
+    use engine_scene::{ComponentRegistry, SceneDocument};
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let map = Path::new("menu.scene.json");
+    let path = "reader.pscript";
+    std::fs::write(
+        root.join(map),
+        SceneDocument::new_template("Menu", 16)
+            .to_json_pretty()
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.join(path), "object Reader\nend\n").unwrap();
+    let mut host = crate::project::Host::open(
+        root,
+        Some(map),
+        None,
+        crate::Permissions {
+            write: true,
+            execute: false,
+        },
+        ComponentRegistry::with_engine_defaults(),
+    )
+    .unwrap();
+    let mut call = |name: &str, args: Value| {
+        let access = host.tools().iter().find(|t| t.name == name).unwrap().access;
+        host.call(name, access, args).unwrap()
+    };
+    let docs = call("docs_search", json!({"query":"menu_answer"}));
+    for (name, ty) in [("has_menu_answer", "Bool"), ("menu_answer", "Text")] {
+        let signature = format!("patina.{name}(page: Text, key: Text) -> {ty}");
+        assert!(
+            docs["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["signature"] == signature)
+        );
+    }
+    let read = json!({"path":path});
+    let original = call("script_read", read.clone());
+    let source = include_str!("../../../testdata/accessibility/menu_answers.pscript");
+    let edit = |text: &str, dry_run: bool| {
+        json!({"op":"text","dry_run":dry_run,"path":path,
+        "expected_revision":original["draft"]["revision"],"text":text})
+    };
+    let bad = call(
+        "script_edit",
+        edit(&source.replace("key: \"name\"", "key: 1"), true),
+    );
+    assert_eq!(bad["diagnostics"][0]["code"], "PS0104", "{bad}");
+    let preview = call("script_edit", edit(source, true));
+    assert_eq!(preview["diagnostics"], json!([]));
+    assert_eq!(
+        call("script_read", read.clone())["draft"],
+        original["draft"]
+    );
+    let wrote = call("script_edit", edit(source, false));
+    assert_eq!(wrote["text"], source);
+    assert_eq!(wrote["diagnostics"], json!([]));
+    assert_eq!(call("script_read", read.clone())["draft"]["text"], source);
+    let undone = call(
+        "script_edit",
+        json!({"path":path,"op":"undo","dry_run":false,"expected_revision":wrote["revision"]}),
+    );
+    assert_eq!(undone["sha256"], original["draft"]["sha256"]);
+    assert_eq!(
+        call("script_read", read)["draft"]["sha256"],
+        original["draft"]["sha256"]
+    );
+}

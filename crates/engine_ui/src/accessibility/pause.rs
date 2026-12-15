@@ -31,7 +31,7 @@ impl MenuChange {
 /// A scene's game menu ([`MenuDef`]) opened over the paused game.
 ///
 /// Back returns to the page shown before; on the starting page it closes the menu. Values typed
-/// into text inputs stay in the menu, kept across pages and openings: nothing reads them yet.
+/// into text inputs stay in the menu, kept across pages and openings. Hosts can read them on close.
 pub struct PauseMenu {
     session: MenuSession,
     /// Pages shown before the current one since the menu last showed its starting page.

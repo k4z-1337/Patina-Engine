@@ -9469,3 +9469,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — script reads of kept menu answers
+
+On `codex-menu-script-values` from 64e3d60 (item 250, hub #3072 and #3074), desktop Studio Play and the exported player give scripts the menu's kept text when it closes. `patina.has_menu_answer` and `patina.menu_answer` are read-only SharedWorld queries. Custom hosts replaying these inputs need to provide the same snapshots at the same tick boundaries. The pause rules, menu sound cues, web Studio and MCP's `ui_accessibility` preview are unchanged.
+
+Both host tests returned “absent” instead of “Ari” before wiring. Both now pass on Linux with the default, exact Unicode text, a kept empty string and absent page or key. The shared script test also passes under Wasmtime on wasm32-wasip1. MCP's manual discovery, invalid argument, dry run, edit, readback and undo passed along with the registered component and stdio suites. No browser or physical-device run for this script change. README updated for this branch.
+
+Strict Clippy including editor tests stops at the existing `needless_range_loop` in `crates/engine_editor/src/viewport_gpu.rs:3782` (9a44b0c, Rust 1.98.1). The viewport is in Claude's lane.

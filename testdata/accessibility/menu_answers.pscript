@@ -1,0 +1,21 @@
+object Reader
+  on interact(player)
+    if patina.has_menu_answer(page: "other", key: "name") or patina.menu_answer(page: "other", key: "name") != ""
+      say "unexpected page" to player
+    else
+      if patina.has_menu_answer(page: "welcome", key: "other") or patina.menu_answer(page: "welcome", key: "other") != ""
+        say "unexpected key" to player
+      else
+        if patina.has_menu_answer(page: "welcome", key: "name")
+          if patina.menu_answer(page: "welcome", key: "name") == ""
+            say "cleared" to player
+          else
+            say patina.menu_answer(page: "welcome", key: "name") to player
+          end
+        else
+          say "absent" to player
+        end
+      end
+    end
+  end
+end
