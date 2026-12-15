@@ -747,12 +747,20 @@ fn the_scan_reads_art_folders_and_notes_what_it_cannot_read() {
     let root = dir.path();
     write(root, "art/source.note.json", r#"{"version":9}"#);
     write(root, "sprites/hd/big.note.json", r#"{"version":9}"#);
+    // Apple file systems keep names as UTF-8 and refuse any other name with EILSEQ (92 on
+    // Apple platforms), so there is no such file to skip. Elsewhere any failure still fails.
     #[cfg(unix)]
-    {
+    let unreadable_name = {
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::OsStr::from_bytes(b"bad\xffname.note.json");
-        std::fs::write(root.join("notes").join(name), "{}").unwrap();
-    }
+        match std::fs::write(root.join("notes").join(name), "{}") {
+            Ok(()) => true,
+            Err(e) if cfg!(target_vendor = "apple") && e.raw_os_error() == Some(92) => false,
+            Err(e) => panic!("could not create a file whose name is not UTF-8: {e}"),
+        }
+    };
+    #[cfg(not(unix))]
+    let unreadable_name = false;
     let inspection = fs::inspect(root, &registry()).unwrap();
     for path in ["art/source.note.json", "sprites/hd/big.note.json"] {
         let f = inspection.plan.files.iter().find(|f| f.path == path);
@@ -763,9 +771,8 @@ fn the_scan_reads_art_folders_and_notes_what_it_cannot_read() {
         );
     }
     assert_eq!(inspection.plan.status, PlanStatus::Blocked);
-    #[cfg(unix)]
-    {
-        assert_eq!(inspection.skipped_count, 1);
+    assert_eq!(inspection.skipped_count, u64::from(unreadable_name));
+    if unreadable_name {
         assert!(inspection.skipped[0].reason.contains("not UTF-8"));
     }
 }

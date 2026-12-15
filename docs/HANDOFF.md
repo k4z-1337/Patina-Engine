@@ -9885,6 +9885,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - `engine_session` lib: `tests::a_client_attaches_with_the_token_and_the_record_goes_with_the_host`.
     - `engine_upgrade --test core`: `the_scan_reads_art_folders_and_notes_what_it_cannot_read`. It panics at `core.rs:754` with "Illegal byte sequence" (os error 92) while creating a file whose name is not UTF-8, which APFS refuses.
 
+    - **Fixed, `engine_upgrade`: the test assumed every Unix file system accepts any name.**
+      - Now: if creating the non-UTF-8 file fails on an Apple target with EILSEQ (92), there is no such file to skip, and the test expects nothing skipped. Every other assertion still runs.
+      - Elsewhere, any failure to create the file still fails the test, and Linux still asserts the one skipped entry.
+      - Controls, all on Linux:
+        - Removing the scanner's non-UTF-8 note fails the test.
+        - A simulated APFS refusal on an Apple target passes.
+        - The same refusal on Linux fails.
+      - Gates: 19 tests in `engine_upgrade`, and strict Clippy on 1.98.1 and 1.100.1, plus the Windows target.
+      - Proof on macOS comes only from the next pushed CI run.
+
     Until item 287, cargo stopped at the item 222 binary on macOS. This run is therefore the first time those four binaries ran on macOS since item 209. Whether they failed before is not proven. Linux and Windows pass them. Fixes come one per proven cause. The pushed CI run is the only macOS proof available, because no Mac is available here.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
