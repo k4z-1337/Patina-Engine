@@ -9825,3 +9825,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — replay journal limits
+
+On `codex-net-journal-limits` from 0e40730, a 4,000-entity insert or dense edit left only tick 3 of three. At 7,000 entities a 266,022-byte checkpoint stopped recording and a verified replay ended at tick 1. The server now [reports missing ticks](networking.md#replay-coverage-and-recovery), holds one prior nonempty segment, retries failed captures and refuses stale or empty exports. The 64 KiB frame and 256 KiB checkpoint limits still apply. No segment can reconstruct missed ticks. Custom checkpoint errors stay out of metrics.
+
+Passed 179 native networking tests with test hooks, 102 WASI tests, four networking MCP stdio tests, formatting and strict Clippy including the browser library. Version 3 and 4 complete export hashes match the unchanged base on native and WASI. Regression cases cover repeated gaps, both sides of recovery, legacy metrics and custom simulation failures. The release cost test on the base still expected a restart at tick 1. All 128 joins, the v4 patch and 128 inputs fit (64,016 bytes). The test now checks those events and their replay, with zero restarts or missing ticks.

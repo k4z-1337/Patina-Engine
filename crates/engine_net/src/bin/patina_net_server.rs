@@ -7,6 +7,8 @@
 //! `--dev-browser-cert` for a 13-day development certificate browsers can pin), optionally serves a bounded read-only localhost HTTP Prometheus `/metrics`
 //! and `/metrics.json` endpoint (zero phone-home, zero write/admin endpoints), and optionally
 //! exports a privacy-redacted `NetReplayJournal` evidence bundle on clean shutdown.
+//! A partial recording is reported on stderr. Export requires at least one retained frame
+//! and an active journal through the last completed tick.
 //!
 //! `--ws-fallback-bind` adds the degraded WebSocket fallback. It admits browsers only from
 //! `--ws-origin` pages (repeatable; defaults to the `--webtransport-origin` list) and refuses
@@ -624,18 +626,37 @@ mod native {
             }
         }
 
+        stop_flag.store(true, Ordering::Release);
+        if let Some(h) = metrics_handle {
+            let _ = h.join();
+        }
+
+        let status = host.journal_status();
+        if status.paused
+            || status.missed_ticks != 0
+            || status.checkpoint_failures != 0
+            || status.event_overflows != 0
+            || (args.export_replay.is_some()
+                && (status.first_tick != Some(1) || status.last_tick != Some(host.tick)))
+        {
+            // Keep the ready line alone on stdout and simulation error details out of the report.
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "patina_replay_coverage_warning",
+                    "ticks_completed": host.tick,
+                    "journal": status,
+                })
+            );
+        }
         if let Some(replay_path) = &args.export_replay {
             let json_str = host
-                .journal
+                .journal_for_export()
+                .map_err(|e| format!("replay export refused: {e}"))?
                 .to_json_string()
                 .map_err(|e| format!("failed serializing replay journal: {e}"))?;
             std::fs::write(replay_path, json_str)
                 .map_err(|e| format!("failed writing replay journal: {e}"))?;
-        }
-
-        stop_flag.store(true, Ordering::Release);
-        if let Some(h) = metrics_handle {
-            let _ = h.join();
         }
         Ok(())
     }

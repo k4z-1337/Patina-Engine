@@ -269,6 +269,17 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     let ded = c.call("net_preset", json!({"op": "dedicated_metrics"}), true);
     assert_eq!(ded["passed"], true);
     assert_eq!(ded["replay_verified"], true);
+    let metrics = &ded["metrics"];
+    assert_eq!(metrics["journal"]["paused"], false);
+    assert_eq!(metrics["journal"]["missed_ticks"], 0);
+    assert_eq!(metrics["journal"]["first_tick"], 1);
+    assert_eq!(metrics["journal"]["last_tick"], metrics["ticks_completed"]);
+    assert!(
+        ded["prometheus_text"]
+            .as_str()
+            .unwrap()
+            .contains("patina_net_journal_missed_ticks_total 0")
+    );
     assert!(
         ded["prometheus_text"]
             .as_str()
