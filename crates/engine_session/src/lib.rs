@@ -1324,10 +1324,19 @@ mod windows_tests {
             });
             assert_eq!(welcome.scene, "scenes/a.scene.json");
             assert_eq!(line, "after\n", "the protocol starts after the handshake");
-            assert!(
-                matches!(Endpoint::bind_in(sessions, root), Err(e) if e.code == "session_already_hosted"),
-                "one host per root"
-            );
+            // A second host asks the first to prove the token, so the first must be accepting,
+            // as a real host always is (each connection's handshake runs on its own thread).
+            thread::scope(|s| {
+                let answering = s.spawn(|| {
+                    let mut probe = host.accept().unwrap();
+                    let _ = probe.hello();
+                });
+                assert!(
+                    matches!(Endpoint::bind_in(sessions, root), Err(e) if e.code == "session_already_hosted"),
+                    "one host per root"
+                );
+                answering.join().unwrap();
+            });
             let record = sessions.join(format!("{}.json", key(root)));
             drop(host);
             assert!(!record.exists(), "the record goes with the host");
