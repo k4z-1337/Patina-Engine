@@ -129,6 +129,61 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     browser demo, which runs its server and both clients in one page over `SimulatedLink`, verified
     on real Chromium WebGPU and WebGL2.
 
+## Native QUIC key exchange on `codex-quic-hybrid`
+
+The native client and server pass the same explicit AWS-LC provider to rustls.
+They prefer [X25519MLKEM768](https://docs.rs/rustls/0.23.46/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)
+and also accept X25519. The negotiated group depends on what both peers offer.
+The hybrid protects key exchange only. Patina still signs development certificates
+with classical ECDSA P-256, verifies the TLS 1.3 handshake signature and requires
+the native client's SHA-256 certificate pin. A failed pin check still fails the connection.
+Browser WebTransport uses browser TLS. The WebSocket fallback has separate security
+requirements. Native builds with `quic` need a C toolchain for AWS-LC.
+
+Run `cargo test --locked -p engine_net --features test-hooks --lib pinned_` to inspect
+the actual negotiated groups through Quinn's test instrumentation. This checks
+the default pair, clients restricted to either group and a classical-only server.
+Keep `test-hooks` out of production builds. In the [browser checks](#measured-foundation-numbers-homebase-linux-x86_64),
+set `PATINA_EXPECT_WEBTRANSPORT_KX=X25519MLKEM768` to require that group on each
+of the three echo sessions. Without that setting the test accepts either supported
+group and records what the server observed.
+
+### Loopback cost
+
+Linux x86-64, Ryzen 7 9700X, release builds, shared host. The baseline was the
+Ring provider at `c39a75a`. Each column gives the median, p95 and p99 pooled across
+the runs. Times are in microseconds. These are local measurements on the branch.
+
+| Measurement | Ring | AWS-LC with hybrid |
+|---|---:|---:|
+| Fresh client ready (µs) | 945 / 3,089 / 5,553 | 910 / 3,796 / 5,894 |
+| Setup traffic, both directions (bytes) | 15,581 / 15,613 / 15,623 | 17,987 / 18,015 / 18,023 |
+| One unreliable input (µs) | 8.53 / 240 / 1,010 | 8.59 / 146 / 1,040 |
+| One input, sent UDP payload (bytes) | 54 / 54 / 64 | 54 / 54 / 64 |
+| Burst of 64, average µs per input | 0.471 / 3.82 / 17.86 | 0.486 / 2.21 / 15.06 |
+
+Each build opened 200 fresh connections. Ready time includes adapter and thread
+startup. The client counted UDP payload through 50 ms of quiet after connection,
+including QUIC acknowledgements, tickets and MTU probes. This measures setup
+traffic beyond the TLS handshake. Median setup grew by 2,406 bytes and two UDP
+datagrams. The steady-state test timed send through validated server receipt
+of 40,000 individual 25-byte movement frames and 40,000 bursts per build.
+Burst timings divide total delivery time by 64. The single-input byte distribution
+stayed the same. Latency varied across blocks and repeats, especially in the tails.
+These results cannot establish a latency bound for gameplay or adverse networks.
+
+Build each revision with
+`cargo test --locked --release -p engine_net --features quic --lib --no-run`
+and keep the printed test executables as `target/before` and `target/after`.
+Run the following from the newer checkout with no competing builds. Select
+three separate physical cores for the poller, server and client on Linux.
+The script alternates both test orders and prints every run and the aggregate.
+
+```sh
+python3 tools/net_verify/quic_cost.py target/before target/after --case connect --blocks 2
+python3 tools/net_verify/quic_cost.py target/before target/after --case inputs --blocks 40 --cores 3 4 5
+```
+
 ## Dedicated host sessions
 
 `DedicatedServerHost` admits players only through the session handshake in `session.rs`:

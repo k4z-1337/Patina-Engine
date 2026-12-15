@@ -34,6 +34,7 @@
 //     again; disconnecting while a reconnect is pending cancels its timer and frees everything.
 //
 // usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
+// Set PATINA_EXPECT_WEBTRANSPORT_KX to X25519MLKEM768 or X25519 to require it on all three echo sessions per browser.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
@@ -49,6 +50,7 @@ const playwright = require(path.join(pwRoot, 'node_modules/playwright'));
 const [echoBinary, probeDir, ...requested] = process.argv.slice(2);
 assert.ok(echoBinary && probeDir, 'usage: browser_transports.mjs <echo binary> <probe dir> [browsers]');
 const browsers = requested.length ? requested : ['chromium', 'firefox'];
+const expectedKx = process.env.PATINA_EXPECT_WEBTRANSPORT_KX;
 
 // Pages come from real loopback HTTP servers, not Playwright request interception: in Firefox,
 // interception also captures the WebTransport CONNECT channel and aborts it.
@@ -500,6 +502,11 @@ function check(result, transport) {
     assert.equal(result.stats.degraded, transport === 'websocket');
     if (transport === 'webtransport') {
         assert.ok(result.server.connected.every(r => r.includes('webtransport /patina origin ' + ALLOWED)));
+        for (const [index, group] of result.server.keyExchangeGroups.entries()) {
+            assert.ok(group === 'X25519MLKEM768' || group === 'X25519',
+                `Missing or unknown key exchange group on ${result.server.connected[index]}`);
+            if (expectedKx !== undefined) assert.equal(group, expectedKx);
+        }
         // The page's disconnect reason reaches the server in the session close.
         assert.ok(result.server.disconnected.some(r => r.includes('closed by the page')), JSON.stringify(result.server.disconnected));
     }
@@ -536,6 +543,10 @@ try {
                         bigMessageBytes: seen().find(e => e.event === 'message' && e.lane === 1 && e.len > 1000)?.len,
                         disconnected: seen().filter(e => e.event === 'disconnected').map(e => e.reason),
                     };
+                    if (transport === 'webtransport') {
+                        // The echo server reports the negotiated TLS group for each accepted session.
+                        result.server.keyExchangeGroups = result.server.connected.map(r => / kx=(\S+)$/.exec(r)?.[1] ?? null);
+                    }
                     result.pageErrors = allowed.errors;
                     await allowed.context.close();
                     check(result, transport);

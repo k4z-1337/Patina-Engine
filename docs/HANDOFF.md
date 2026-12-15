@@ -9490,4 +9490,8 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 
 ## Codex branch — hybrid QUIC key exchange
 
-The ignored release tests in `quic_adapter/tests/transport_cost.rs` measure setup separately from delivery of unreliable gameplay inputs. Use `tools/net_verify/quic_cost.py` on matched builds. This checkpoint retains the original Ring provider for comparison.
+Native QUIC on this branch uses an explicit rustls AWS-LC provider and prefers X25519MLKEM768 with X25519 fallback. Development certificates retain classical ECDSA signatures. Browser TLS stays with the browser. No game protocol or durable format changes.
+
+First pass against ff69270 passed 150 native tests, 151 with test hooks, strict Clippy and 75 WASI tests. The negotiated-group assertion failed when the production client offered only X25519 and passed after restoration. Chromium 159 and Firefox 159 each negotiated hybrid on three WebTransport sessions and passed two-player checks. Firefox's later inbound flood connection timed out on both providers in the original test order. Physical Safari remains untested.
+
+See [the comparison](networking.md#loopback-cost) for setup and input costs and the Ring baseline at c39a75a. Tail timings vary on this shared host. Repeat on the combined tree after integrating 723a9a6 before treating the networking change as verified.

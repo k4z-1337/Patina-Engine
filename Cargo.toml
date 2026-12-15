@@ -97,8 +97,8 @@ tungstenite = "0.30"
 socket2 = { version = "0.6.5", features = ["all"] }
 ring = { version = "0.17.14", default-features = false }
 # Native QUIC + TLS 1.3 (quarantined inside optional `engine_net/quic` feature; never linked into Wasm)
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "sync", "time"] }
 
 # Native OS accessibility queries (already locked in Cargo.lock)

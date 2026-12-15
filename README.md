@@ -104,6 +104,7 @@ Native adapters that grant non-uniform texture indexing and 256 bindings draw pl
 - Import PNG, native Aseprite, and layered PSD sprites with hitboxes, particles, audio and unified export. [Sprite import & export](docs/sprite-import.md)
 - Rig 2D skeletal characters (FK, 2-bone IK, skinning, sprite swaps) and sculpt 2D spline terrain. [2D rigging](docs/rig2d.md) · [Spline terrain](docs/spline-terrain.md)
 - Build co-op, rollback, lockstep, or dedicated-server multiplayer with Patina's built-in QUIC TLS 1.3, WebTransport, and WebSocket fallback — or plug in your own transport, authentication and server simulation through public hooks, no fork required. [Networking](docs/networking.md)
+  On the `codex-quic-hybrid` branch, native QUIC prefers hybrid X25519 + ML-KEM-768 key exchange and accepts X25519-only peers. Development certificates still use classical ECDSA signatures. Browsers choose their own TLS groups. Native QUIC builds need a C toolchain for AWS-LC.
 - Make structures that break, crumble and settle. [Destruction](docs/destruction.md)
 - Connect an agent to the local MCP server: tools, permissions, transactions and undo. [Command interface](docs/adr/0012-local-scene-command-transport.md)
 - Capture a local Rust panic and replay the last completed fixed tick. [Crash replay](docs/crash-replay.md)

@@ -213,7 +213,7 @@ net_sim ──► net_core only; net_testkit, net_bots ──► everything they
 | `net_codec_derive` | `#[derive(Net)]` proc macro: stable name and canonical field list in N1-core; bit-packing attributes later. | both | N1-core, N1-plus |
 | `net_session` | Lanes (`Lanes<C>`: sequence numbers, acks, resends, ordering, fragmentation, coalescing for game lanes, drop reports), handshake, auth request/resolve, keepalive, reconnect, resume tokens and the `SessionStore` trait, clock sync, `ClientSession`, multi-listener `ServerSession`. Implements `Endpoint`. | both | N1-core (stream mode), N2 (datagram mode) |
 | `net_ws` | WebSocket client (`web-sys` on wasm, `tokio-tungstenite` on native), native server listener, `axum` adapter feature. | both / server | N1-core |
-| `net_wt` | WebTransport client (`web-sys`, unstable API cfg, on wasm; `web-transport-quinn` on native) and native server. | both / server | N2 |
+| `net_wt` | Browser WebTransport client and native server. The server uses `web-transport-proto` on the shared Quinn endpoint. | both / server | N2 |
 | `net_quic` | Native QUIC on `quinn`: client, server, and one shared UDP endpoint that routes by ALPN to raw QUIC or to `net_wt`. | native | N2 |
 | `net_webrtc` | P2P sockets through `matchbox_socket` (wasm and native), `signal-server` feature, TURN configuration. | both / server | N3 |
 | `net_steam` | Steam Networking Sockets: P2P, SDR, lanes, auth tickets. Uses the client from `engine_steam`. | desktop | N4 |
@@ -377,7 +377,7 @@ Notes per transport:
 
 - **WebSocket.** One TCP stream, so total head-of-line blocking under loss. The browser API cannot set headers, so auth goes in the first message, never the URL. Browsers block `ws://` from `https://` pages, and self-signed certificates do not work for WS in browsers. The native client refuses `ws://` to non-loopback hosts unless the `insecure-dev` feature is on, which release builds forbid. The server sets `TCP_NODELAY`. Back-pressure on the web uses `bufferedAmount`.
 - **WebTransport.** Still a W3C Working Draft over an IETF draft protocol, so pin crate versions and test every browser in CI. Pass `requireUnreliable: true` when the game needs datagrams, but do not rely on it: Firefox (114+) and Safari (26.4+) honour it, Chrome does not implement the option (Chrome only speaks HTTP/3, so it always has datagrams). After `ready`, read `transport.reliability` (`"supports-unreliable"` or `"reliable-only"`; Chrome 157+, Firefox 114+, Safari 26.4+ per MDN's browser-compat-data, https://raw.githubusercontent.com/mdn/browser-compat-data/main/api/WebTransport.json) to set `Effective`. Where `reliability` is missing, send one datagram `Ping` and treat datagrams as available only when its `Pong` arrives. The QUIC 1,200-byte minimum applies to the whole UDP payload; after the QUIC header, the AEAD tag and the WebTransport stream-ID prefix, the usable DATAGRAM payload is smaller (RFC 9221, https://www.rfc-editor.org/rfc/rfc9221). Default the datagram budget to 1,100 bytes and always read `maxDatagramSize` (web) or quinn's `Connection::max_datagram_size()` (native). On wasm, `web-sys` WebTransport needs `--cfg=web_sys_unstable_apis` in `.cargo/config.toml` for the wasm target, and `web-sys` may lag new members such as `reliability` and `getStats`, so `net_wt` adds hand-written `wasm-bindgen` externs for those.
-- **QUIC.** One UDP port serves both browsers and desktop clients. The server's `quinn::Endpoint` advertises ALPNs `h3` and `engine-net/1`. After the handshake, `net_quic` reads the negotiated ALPN: `h3` connections go to `web_transport_quinn::Request::accept(conn)`, and `engine-net/1` connections become raw QUIC (`web-transport-quinn` 0.14 has `Server::new(quinn::Endpoint)` and `Request::accept(quinn::Connection)`: https://docs.rs/web-transport-quinn/latest/web_transport_quinn/struct.Request.html). QUIC 0-RTT is disabled for game traffic because it can be replayed.
+- **QUIC.** The native server advertises `patina-1` for game traffic. With WebTransport enabled the same Quinn endpoint also advertises `h3` on that UDP port. The negotiated ALPN routes browsers to the HTTP/3 WebTransport handshake. The client and server disable 0-RTT to prevent replay of early game traffic.
 - **WebRTC.** The only browser-to-browser path and the only way a browser can host. Setup is slow (signaling, ICE, DTLS, SCTP). Keep messages small: large messages block other channels without SCTP interleaving. Use `negotiated: true` channels with fixed IDs. Support `relay_only` (`iceTransportPolicy: "relay"`, https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection/RTCPeerConnection) to hide player IPs. `matchbox_socket` 0.15's `WebRtcSocketBuilder` has no ICE transport policy setting (only `ice_server`), so `net_webrtc` needs an upstream PR or a pinned patch (section 16).
 - **Steam.** Needs Steam running. SDR hides server IPs and absorbs DDoS. The open-source GameNetworkingSockets has no SDR, so use the `steamworks` crate (https://partner.steamgames.com/doc/features/multiplayer/steamdatagramrelay). `steamworks` 0.13 wraps lanes, P2P and hosted dedicated listen sockets, but its `networking_sockets` module shows no relay-ticket calls (such as `ReceivedRelayAuthTicket`). The game-coordinator ticket flow for SDR dedicated servers will likely need raw `steamworks-sys` bindings; confirm at N4 kickoff.
 - **Raw UDP.** We must add everything: connect tokens fetched over HTTPS, challenge/response, AEAD (`chacha20poly1305`), replay protection and small replies. Optional, because QUIC covers most of the same need.
@@ -418,7 +418,7 @@ let plan = ConnectPlan::new()
 | Browser, client-server, reliable only | `wss://` on 443 |
 | Browser, client-server, fast action | WebTransport (`requireUnreliable`, then the datagram check in section 4.3), then WebSocket after 2.5 s or a failure |
 | Browser P2P | WebRTC direct, then TURN UDP, then TURN TLS/443, then server `Relay` space over WebSocket |
-| Desktop, not Steam | QUIC (`engine-net/1`), then WebSocket on 443 |
+| Desktop, not Steam | QUIC (`patina-1`), then WebSocket on 443 |
 | Desktop or Steam Deck, Steam build | Steam (SDR, or P2P for listen servers), then QUIC, then WebSocket; the game sets the order |
 | Server | All enabled listeners at once, feeding one `ServerSession` and one `PeerId` space |
 
@@ -430,22 +430,18 @@ The winner is remembered so the next launch does not wait 2.5 s. A remembered fa
 |---|---|---|
 | WebSocket | TLS 1.2+/1.3, terminated in rustls or at an L7 proxy | Web PKI certificate on a DNS name |
 | WebTransport | TLS 1.3 | Web PKI certificate, or `serverCertificateHashes` for short-lived match servers: ECDSA P-256 (never RSA), valid at most 14 days, hash handed out by the game's HTTPS matchmaker. Test against the game's Content Security Policy. |
-| QUIC (desktop) | TLS 1.3 | Web PKI, or a pinned self-signed certificate (native clients can pin) |
+| QUIC (desktop) | TLS 1.3 with `X25519MLKEM768` preferred and `X25519` fallback | Required SHA-256 pin of the DER leaf certificate and TLS handshake signature verification |
 | WebRTC | DTLS 1.2+ | Self-signed per peer; fingerprint in the signaled SDP |
 | Steam | AES-GCM-256, Curve25519 key exchange | Steam-managed; SDR server certs from the game coordinator |
 | UDP | AEAD (XChaCha20-Poly1305) | Keys from connect tokens sealed by the backend |
 | Server to server | QUIC with mutual TLS | Private CA owned by ops |
 | In-memory | none | tests and in-process hosts only |
 
-Rustls uses the `ring` provider (`Apache-2.0 AND ISC`, both on the `deny.toml` allowlist; https://lib.rs/crates/ring), not `aws-lc-rs`, which needs a C toolchain and carries OpenSSL-style terms. Native clients verify certificates with the OS verifier (`rustls-platform-verifier`) instead of `webpki-roots`, whose licence is `CDLA-Permissive-2.0` and is not on the allowlist (https://lib.rs/crates/webpki-roots). The wasm build carries no TLS or QUIC crates: the browser does that work.
+The native `engine_net` feature `quic` enables Quinn's `rustls-aws-lc-rs` with default features off. Both TLS builders take an explicit rustls `aws_lc_rs` provider. Keep Quinn's `rustls-ring` feature off, including its `rustls` alias. If Cargo unifies both provider features, Quinn's provider helper selects Ring.
 
-Provider rules, because feature unification can otherwise leave zero providers (a runtime panic) or pull in `aws-lc-rs` silently:
+The provider lists exactly two key exchange groups in preference order. `X25519MLKEM768` combines X25519 and ML-KEM-768. Peers that support only classical X25519 can negotiate `X25519` in the same TLS 1.3 handshake. Rustls and AWS-LC implement the exchange and derive the keys. The browser controls its own WebTransport and WebSocket TLS stack and negotiated groups. The Wasm build excludes the native QUIC dependencies.
 
-- `web-transport-quinn` 0.14 turns off quinn's default features and enables no rustls provider (https://docs.rs/crate/web-transport-quinn/latest/source/Cargo.toml.orig). `net_quic` enables quinn's `rustls-ring` feature itself.
-- Every rustls config is built with an explicit provider (`ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())`, and the same for servers). Nothing relies on a process-wide default.
-- `deny.toml` bans `aws-lc-rs` and `aws-lc-sys`.
-- `rustls-platform-verifier` is a `cfg(not(target_arch = "wasm32"))` dependency only: on wasm32 it depends on `webpki-root-certs` (`CDLA-Permissive-2.0`) (https://docs.rs/crate/rustls-platform-verifier/latest/source/Cargo.toml.orig).
-- `rcgen` 0.14 defaults to `ring`, which is fine (https://docs.rs/crate/rcgen/latest/features).
+The native client checks the server's leaf certificate against the configured SHA-256 pin. Rustls verifies the TLS 1.3 handshake signature with the same provider. A pin mismatch fails the connection. The development certificate still uses a classical ECDSA P-256 signature. `ring` generates and signs that certificate and computes the development and loopback pins. The hybrid protection applies to key exchange alone.
 
 ### 4.8 How I/O runs on each target
 
@@ -1713,7 +1709,7 @@ The dilation factor and a simple connection-quality value (from RTT, jitter and 
 
 ## 16. Rust crates to build on or learn from
 
-Licences from lib.rs, docs.rs or the repositories; `cargo-deny` confirms them in CI. "wasm" means `wasm32-unknown-unknown` in a browser.
+The native QUIC rows give the SPDX expressions from the resolved crate manifests. Native builds with QUIC need a C toolchain for AWS-LC. The workspace `deny.toml` checks a permissive licence allowlist and has no package ban on AWS-LC. It sets `all-features = false`, so check the graph with `engine_net/quic` enabled. The manifest declarations alone do not establish licence approval. The wasm column refers to browser builds.
 
 | Crate | Licence | wasm | Decision | Why |
 |---|---|---|---|---|
@@ -1725,13 +1721,13 @@ Licences from lib.rs, docs.rs or the repositories; `cargo-deny` confirms them in
 | `bytes`, `bitflags`, `glam` | MIT; MIT OR Apache-2.0 | yes | use | Buffers, flags, maths (glam already chosen) |
 | `hecs` | MIT OR Apache-2.0 | yes | use only in `net_app` | The engine's world model (ADR-0001) |
 | `serde`, `postcard` | MIT OR Apache-2.0 | yes | use | Byte-aligned codec escape hatch with a documented wire format |
-| `quinn` 0.11 | MIT OR Apache-2.0 | no | use, with feature `rustls-ring` enabled explicitly | QUIC client, server, WT host, backplane; custom connection-ID generator for QUIC-LB |
-| `rustls` with `ring` | Apache-2.0 OR ISC OR MIT; ring `Apache-2.0 AND ISC` | not needed | use (ring provider, passed explicitly to every config builder) | Allowlisted licences, no C toolchain (section 4.7) |
-| `aws-lc-rs`, `aws-lc-sys` | includes OpenSSL-style terms | no | ban in `deny.toml` | Not on the allowlist; needs a C toolchain; could arrive silently through feature unification |
-| `rustls-platform-verifier` 0.7 | MIT OR Apache-2.0 | not needed | use for native clients, as a `cfg(not(target_arch = "wasm32"))` dependency only | OS trust store; avoids `webpki-roots` (`CDLA-Permissive-2.0`, not allowlisted). On wasm32 it would pull `webpki-root-certs` (`CDLA-Permissive-2.0`) |
+| `quinn` 0.11.12 | MIT OR Apache-2.0 | no | use `rustls-aws-lc-rs` | Native QUIC and WebTransport host |
+| `rustls` 0.23.46 | Apache-2.0 OR ISC OR MIT | no | use `aws_lc_rs` | Explicit TLS 1.3 provider and key exchange groups (section 4.7) |
+| `aws-lc-rs` 1.20.0 | ISC AND (Apache-2.0 OR ISC) | no | use via Quinn and rustls | Hybrid key exchange and TLS cryptography |
+| `aws-lc-sys` 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | no | use via `aws-lc-rs` | Native AWS-LC bindings |
+| `ring` 0.17.14 | Apache-2.0 AND ISC | no | use directly | Development certificate generation and SHA-256 pins |
 | `ipnet` | MIT OR Apache-2.0 | yes | use in `net_core` | Trusted-proxy lists and IPv6 prefix keys for `ClientIpSource` |
-| `rcgen` | MIT OR Apache-2.0 | no | use (server) | Short-lived ECDSA certificates for WT cert hashes and dev |
-| `web-transport-quinn` 0.14 | MIT OR Apache-2.0 | no | wrap (pinned) | Native WT server and client on our own quinn endpoint (`Request::accept(conn)` enables the shared port) |
+| `web-transport-proto` 0.7.0 | MIT OR Apache-2.0 | no | use (pinned) | HTTP/3 settings, CONNECT and capsules on the shared Quinn endpoint |
 | `web-transport` / `web-transport-wasm` | MIT OR Apache-2.0 | yes (unstable cfg) | learn | Frequent breaking releases; our wasm client binds `web-sys` directly (about six calls) |
 | `wtransport` 0.7 | MIT OR Apache-2.0 | no | learn (fallback option) | Good server crate, but owns its endpoint, which complicates port sharing |
 | `matchbox_socket` 0.15 | MIT OR Apache-2.0 | yes | wrap on wasm; on native only through a pinned patch (see below) | WebRTC P2P on both targets, optional GGRS integration. Native build problems: it enables `async-tungstenite` with `futures-rustls-webpki-roots` (brings `webpki-roots`, `CDLA-Permissive-2.0`) and runs `webrtc` and `async-tungstenite` on the smol runtime, a second executor next to tokio (https://github.com/johanhelsing/matchbox/blob/main/matchbox_socket/Cargo.toml). Its builder also has no ICE transport policy, which `relay_only` needs |
@@ -1997,7 +1993,7 @@ v2 applies two reviews of v1: netcode correctness (NC) and coverage and modulari
 | NC19 | NC, should-fix | WebTransport `getStats()` unusable in Chrome and Firefox | Applied: re-checked in MDN browser-compat-data (Chrome preview only; Firefox throws; Safari 26.4); wasm budget from engine signals, `getStats` feature-detected | 5.9, 14.1, 15.1 |
 | NC20 | NC, should-fix | Playwright WebKit on Linux cannot test WebTransport | Applied: real Safari via `safaridriver` on macOS runners; Playwright WebKit for WebSocket only; prove before N2 | 13.7, 17.2, 17.4 |
 | NC21 | NC, minor | Chrome ignores `requireUnreliable`; usable datagram size overstated | Applied: re-checked (Chrome: not supported; `reliability` in Chrome 157+, Firefox 114+, Safari 26.4+); datagram probe fallback; 1,100-byte default; hand-written externs | 2.2, 4.3, 4.6, 5.8, 15.1 |
-| NC22 | NC, minor | Crypto provider could end up missing or `aws-lc-rs` | Applied: quinn `rustls-ring`, explicit provider per config, deny bans, native-only platform verifier | 4.7, 16 |
+| NC22 | NC, minor | Cargo features can select the wrong QUIC provider | Set the AWS-LC provider explicitly on both TLS builders and enable only Quinn's `rustls-aws-lc-rs` provider feature | 4.7, 16 |
 | NC23 | NC, minor | `steamworks` lacks relay-ticket calls | Applied: plan on `steamworks-sys`, confirm at N4 kickoff | 4.3, 15.3, 17.6 |
 | NC24 | NC, minor | TURN share misquoted | Applied: "about 20% (22% of conferences, 2015–16 callstats.io data)", sized from own metrics | 2.10 |
 | NC25 | NC, minor | AWS NLB QUIC claim unverified | Applied and re-checked: NLB routes by an 8-byte server ID and requires 17-byte target connection IDs (AWS NLB guide); the server ID's byte position is still unconfirmed, so the generator is configurable and checked at N5 kickoff | 11.3 |
@@ -2025,7 +2021,7 @@ v2 applies two reviews of v1: netcode correctness (NC) and coverage and modulari
 | CM16 | CM, should-fix | Test tooling belongs to Codex | Applied: `net_sim` crate, `net_bots`, vectors, `net-conform`, fuzz marked Codex-owned; seams pinned as hub decisions | header, 3.1, 3.2, 13, 17.2 |
 | CM17 | CM, should-fix | Unmeasurable or contradictory targets (a)–(i) | Applied: (a) measurement point named, p99 = budget; (b) "bogus" defined, budget given, mode 2 covered; (c) dedicated runner, regression-relative on PRs; (d) macOS Safari; (e) rewind formula and separate clamp test; (f) adaptive delay; (g) stalls and frame time instead of depth; (h) N4 is a manual checklist; (i) 64 visible entities fixed | 13.7, 17.2–17.6 |
 | CM18 | CM, should-fix | Requirements with no test | Applied: hotspot, wire-capture visibility, hibernate → restart → resume, lobby → match, `coop()` under `bad_wifi`, embedding, wasm size assertion | 12.1, 15.1, 17.2–17.4 |
-| CM19 | CM, should-fix | cargo-deny misses optional features; matchbox, GGRS, signaling problems | Applied and re-checked against the manifests: per-feature-set cargo-deny with advisories; matchbox native patch plan (TLS roots, ICE policy, tokio), smol contained if needed; GGRS PR or fork with dated ignores; own signaling route; platform verifier native-only; explicit ring | 4.7, 13.7, 16, 18 |
+| CM19 | CM, should-fix | Optional dependencies can escape cargo-deny checks | Check the licence and advisory rules for each feature set. See the native WebRTC and GGRS patch plans and the explicit QUIC provider selection. | 4.7, 13.7, 16, 18 |
 | CM20 | CM, should-fix | `Send` bounds block browser hosts | Applied: `MaybeSend`/`MaybeSync`/`MaybeBoxFuture` on `Authenticator`, `SpaceLogic`, `defer`, `SessionStore`, `IdBlockSource`; wasm compile test | 4.1, 5.4, 10.4 |
 | CM21 | CM, should-fix | No stages for first/last in `FixedUpdate`; hidden-tab rules assume the tick runs | Applied: `FixedPreUpdate`/`FixedPostUpdate` as N0 items; callbacks send `Hidden` and enforce the queue cap. Note: `engine_core/src/app.rs` now exists with a `Stage` enum, which lacks these stages, so the change is to that enum | 3.5, 4.8, 5.5, 8.11 |
 | CM22 | CM, minor | Small leaks and inconsistencies | Applied: `WinnerStore`; `NetInstant` in `net_space`; `EndpointEvent` and `SessionEvent` names; "construction-time" lane error; world units; ADR for the tokio network thread; header says "as planned" | header, 3.3, 3.5, 4.6, 5.4, 7.7, 9.2, 11.5, 16 |
