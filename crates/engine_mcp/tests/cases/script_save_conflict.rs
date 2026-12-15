@@ -4,16 +4,16 @@
 //! refuses when the script has unsaved edits, and skips the write when it has none. The newer
 //! bytes stay, Studio keeps the edits unsaved and writes them to the script's crash-recovery
 //! copy, the other documents still save, and the banner says what happened and what to do:
-//! Discard lets Studio's older copy go, so opening the script again loads the newer file. MCP
-//! holds no script drafts and has no tool that writes a script's text, so the reverse cannot
-//! overwrite Studio's save: MCP reads the file and refuses to create or rename over it. A script
-//! whose file did not change saves as before, byte for byte.
+//! Discard lets Studio's older copy go, so opening the script again loads the newer file. MCP's
+//! `script_edit` saves through the same check the other way round: its save is refused over a
+//! script Studio saved after MCP read it, and Studio's over one MCP saved; MCP also refuses to
+//! create or rename over it. A script whose file did not change saves as before, byte for byte.
 use super::Client;
 use super::meadowbrook::meadowbrook_copy;
 use engine_editor::{BehaviorTemplateKind, CommandAction, EDITABLE_LIBRARY_COPY, StudioState};
 use engine_scene::SceneEntityId;
 use engine_scene::document::{MAP_CHANGED_ON_DISK, read_script_recovery};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const MAIN: &str = "scenes/meadowbrook.scene.json";
@@ -267,20 +267,69 @@ fn a_new_draft_is_not_saved_over_a_script_mcp_created_at_its_path() {
     }
 }
 
-/// MCP holds no script drafts and has no tool that writes a script's text: it reads what Studio
-/// saved, refuses to create or move a script over it, and lists only `script_read` for scripts.
+/// Neither host writes over a script the other saved after it read it: MCP's save is refused
+/// over Studio's, and after MCP reloads and saves, Studio's is refused over MCP's. MCP also
+/// refuses to create or move a script over it.
 #[test]
-fn mcp_never_writes_over_a_script_studio_saved() {
+fn neither_host_writes_over_a_script_the_other_saved() {
     let (_p, root) = project();
     let mut s = studio(&root);
     let other = s.create_project_script("other").unwrap();
     let mut c = Client::launch(super::command(&root, MAIN, true));
+    let read = c.call("script_read", json!({"path": GUIDE}), true);
     edit(&mut s, GUIDE, EDITED);
     s.execute_command_action(CommandAction::SaveAll);
     assert_eq!(s.last_error_banner, None);
     assert_eq!(text(&root, GUIDE), EDITED);
-    let read = c.call("script_read", json!({"path": GUIDE}), true);
-    assert_eq!(read["text"], EDITED);
+
+    let agent = "object Guide\n  # the agent's edit\nend\n";
+    let script_edit = |c: &mut Client, revision: &Value, op: &str, more: Value, ok: bool| {
+        let mut args =
+            json!({"path": GUIDE, "expected_revision": revision, "dry_run": false, "op": op});
+        for (k, v) in more.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        c.call("script_edit", args, ok)
+    };
+    let mine = script_edit(
+        &mut c,
+        &read["draft"]["revision"],
+        "text",
+        json!({"text": agent}),
+        true,
+    );
+    let refused = script_edit(&mut c, &mine["revision"], "save", json!({}), false);
+    assert_eq!(refused["code"], "script_changed_on_disk", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains(MAP_CHANGED_ON_DISK)
+    );
+    assert_eq!(text(&root, GUIDE), EDITED, "Studio's save stays");
+    assert_eq!(
+        c.call("script_read", json!({"path": GUIDE}), true)["text"],
+        EDITED
+    );
+    let reloaded = script_edit(&mut c, &mine["revision"], "reload", json!({}), true);
+    let again = script_edit(&mut c, &reloaded["revision"], "undo", json!({}), true);
+    let saved = script_edit(&mut c, &again["revision"], "save", json!({}), true);
+    assert_eq!(saved["saved_as"], "written");
+    assert_eq!(text(&root, GUIDE), agent);
+
+    edit(
+        &mut s,
+        GUIDE,
+        "object Guide\n  # Studio's second edit\nend\n",
+    );
+    s.execute_command_action(CommandAction::SaveAll);
+    let banner = s
+        .last_error_banner
+        .clone()
+        .expect("Studio's save is refused");
+    assert!(banner.contains(MAP_CHANGED_ON_DISK), "{banner}");
+    assert_eq!(text(&root, GUIDE), agent, "the agent's save stays");
+
     for op in [
         json!({"op":"create","path":GUIDE}),
         json!({"op":"rename","path":other,"new_name":"guide"}),
@@ -294,16 +343,7 @@ fn mcp_never_writes_over_a_script_studio_saved() {
         assert!(message.contains("already exists"), "{message}");
     }
     assert!(root.join(&other).is_file());
-    assert_eq!(text(&root, GUIDE), EDITED);
-    let tools = c.rpc("tools/list", json!({}));
-    let script_tools: Vec<_> = tools["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .filter(|n| n.contains("script"))
-        .collect();
-    assert_eq!(script_tools, ["script_read"]);
+    assert_eq!(text(&root, GUIDE), agent);
 }
 
 /// A script whose file did not change saves as before, byte for byte (a byte-order mark and

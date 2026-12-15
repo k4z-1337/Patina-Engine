@@ -3,7 +3,8 @@
 //! A draft store holds every file of one kind an editor has open: its document with applied
 //! revisions and the editor's edits not yet applied. Studio's state and an MCP session each
 //! own the same stores (`MaterialDrafts` here, with `material-authoring`,
-//! `engine_sprite::project::SpriteDrafts` for sprite sources) and create, edit, save, discard
+//! `engine_sprite::project::SpriteDrafts` for sprite sources, `engine_script::drafts::ScriptDrafts`
+//! for scripts) and create, edit, save, discard
 //! and read drafts through the same methods. [`UnsavedDraft`] is the read: what each unsaved
 //! draft is and the content the editor shows for it. Drafts are in-memory state of the process
 //! that holds them; one process cannot read another's.
@@ -51,6 +52,18 @@ pub enum UnsavedDraft {
         /// Whether `settings` has edits not yet applied to the document.
         unapplied: bool,
         /// The document's revision, as for materials.
+        #[serde(serialize_with = "decimal")]
+        revision: u64,
+    },
+    /// A script with edits not yet written, or a new script never saved.
+    Script {
+        /// Project-relative path of the script.
+        path: String,
+        /// The script's text in the editor.
+        text: String,
+        /// Whether the script has no file yet: it was made in the editor and never saved.
+        new_file: bool,
+        /// The draft's revision, as `script_read` and `script_edit` give it.
         #[serde(serialize_with = "decimal")]
         revision: u64,
     },

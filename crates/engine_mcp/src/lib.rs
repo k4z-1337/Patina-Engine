@@ -17,6 +17,7 @@ mod progress;
 mod project;
 mod protocol;
 mod schema;
+mod script;
 mod session;
 mod shared;
 mod sound_loop;

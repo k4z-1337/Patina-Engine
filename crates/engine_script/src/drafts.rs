@@ -716,7 +716,9 @@ impl ScriptDrafts {
 }
 
 /// One edit of a held script, as Studio's Script view and MCP's `script_edit` both make it.
-/// Spans are those the held draft's diagnostics and cards report for its current revision.
+/// Spans are those the held draft's diagnostics and cards report for its current revision; only
+/// their bytes (`start`, `end`) are compared, so a caller that knows only those may leave the
+/// line and column fields at zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptOp {
     /// Replaces the bytes of `span` with `text`; the whole text when `span` is `None`.
@@ -912,7 +914,7 @@ impl ScriptDocument {
                 if self.cards_stale {
                     return Err(stale());
                 }
-                if !say.iter().any(|s| same_bytes(*s, *span)) {
+                let Some(found) = say.iter().find(|s| same_bytes(**s, *span)) else {
                     return Err(ScriptDraftError::new(
                         "script_card_not_found",
                         format!(
@@ -923,14 +925,14 @@ impl ScriptDocument {
                         "Name a Say card's literal span from the script's cards.",
                     )
                     .comparing(listed(&say), format!("{}..{}", span.start, span.end)));
-                }
-                Ok(crate::apply_card_say_edit(&self.source, *span, text))
+                };
+                Ok(crate::apply_card_say_edit(&self.source, *found, text))
             }
             ScriptOp::CardBool { span, value } => {
                 if self.cards_stale {
                     return Err(stale());
                 }
-                if !bools.iter().any(|s| same_bytes(*s, *span)) {
+                let Some(found) = bools.iter().find(|s| same_bytes(**s, *span)) else {
                     return Err(ScriptDraftError::new(
                         "script_card_not_found",
                         format!(
@@ -941,15 +943,15 @@ impl ScriptDocument {
                         "Name a set-state card's value span whose value is true or false.",
                     )
                     .comparing(listed(&bools), format!("{}..{}", span.start, span.end)));
-                }
-                Ok(crate::apply_card_bool_toggle(&self.source, *span, *value))
+                };
+                Ok(crate::apply_card_bool_toggle(&self.source, *found, *value))
             }
             ScriptOp::CardAppend { handler, text } => {
                 if self.cards_stale {
                     return Err(stale());
                 }
                 let handlers: Vec<Span> = self.cards.iter().map(|g| g.span).collect();
-                if !handlers.iter().any(|s| same_bytes(*s, *handler)) {
+                let Some(found) = handlers.iter().find(|s| same_bytes(**s, *handler)) else {
                     return Err(ScriptDraftError::new(
                         "script_card_not_found",
                         format!(
@@ -963,8 +965,8 @@ impl ScriptDocument {
                         listed(&handlers),
                         format!("{}..{}", handler.start, handler.end),
                     ));
-                }
-                let next = crate::append_say_card_to_handler(&self.source, *handler, text);
+                };
+                let next = crate::append_say_card_to_handler(&self.source, *found, text);
                 if next == self.source {
                     return Err(ScriptDraftError::new(
                         "script_card_not_found",
@@ -1048,28 +1050,7 @@ impl ScriptDrafts {
         op: ScriptOp,
         dry_run: bool,
     ) -> Result<Applied, ScriptDraftError> {
-        let Some(doc) = self.documents.get(rel) else {
-            return Err(ScriptDraftError::new(
-                "script_not_held",
-                format!("No open script `{rel}`."),
-                "path",
-                "Read the script first; that opens it for editing.",
-            ));
-        };
-        if let Some(expected) = expected
-            && expected != doc.draft_rev
-        {
-            return Err(ScriptDraftError::new(
-                "revision_conflict",
-                format!(
-                    "Script `{rel}` is at revision {}, not {expected}: it was edited since.",
-                    doc.draft_rev
-                ),
-                "expected_revision",
-                "Read the script again and plan the edit against its current text.",
-            )
-            .comparing(expected, doc.draft_rev));
-        }
+        let doc = self.checked(rel, expected)?;
         if revisions_exhausted() {
             return Err(ScriptDraftError::new(
                 "script_revision_exhausted",
@@ -1152,6 +1133,269 @@ impl ScriptDrafts {
             changed,
             document: store.documents[rel].clone(),
         })
+    }
+}
+
+/// What [`ScriptDrafts::save`] did, or on a dry run would do.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The draft was written to its file.
+    Written,
+    /// Nothing written: the draft has no unsaved edits and its file is no longer UTF-8 text,
+    /// so its bytes are kept.
+    Kept,
+    /// Nothing written: the draft has no unsaved edits and its file changed since it was read,
+    /// so the newer file is kept. `reload` holds it.
+    KeptNewer,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl SaveOutcome {
+    /// The outcome as MCP spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Written => "written",
+            Self::Kept => "kept",
+            Self::KeptNewer => "kept_newer",
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ScriptDrafts {
+    /// Saves held script `rel` to its file under project `root`, as Studio's Save does for one
+    /// script, checked against `expected` and refused with a structured reason: a file another
+    /// program or host changed since this draft read it is not written over
+    /// (`script_changed_on_disk`; a real save keeps the edits in the script's crash-recovery
+    /// copy, as Studio's does), and neither is a file this draft never read
+    /// (`script_unchecked_baseline`). A dry run writes nothing, recovery copy included.
+    ///
+    /// # Errors
+    /// No such draft, a stale revision, either refusal above, or the write failed
+    /// (`script_save_failed`).
+    pub fn save(
+        &mut self,
+        root: &Path,
+        rel: &str,
+        expected: Option<u64>,
+        dry_run: bool,
+    ) -> Result<SaveOutcome, ScriptDraftError> {
+        let doc = self.checked(rel, expected)?;
+        let failed = |message: String| {
+            ScriptDraftError::new(
+                "script_save_failed",
+                message,
+                "path",
+                "Check the script's folder exists and can be written, then save again.",
+            )
+        };
+        let path = engine_scene::project_path::confined_join(root, rel)
+            .map_err(|reason| failed(format!("Not saving script `{rel}`: {reason}.")))?;
+        if doc.on_disk == ScriptOnDisk::Unknown {
+            return Err(ScriptDraftError::new(
+                "script_unchecked_baseline",
+                format!(
+                    "Not saving script `{rel}`: this draft was not read from its file, so a newer \
+                     file there could not be told apart from its own."
+                ),
+                "path",
+                "Save it in Studio, or copy its text, reload the script and edit it again.",
+            ));
+        }
+        if !doc.is_dirty() && is_present_non_text(&path) {
+            return Ok(SaveOutcome::Kept);
+        }
+        if doc.changed_on_disk(&path).map_err(failed)? {
+            if !doc.is_dirty() {
+                if !dry_run {
+                    self.kept_newer.push(rel.to_owned());
+                }
+                return Ok(SaveOutcome::KeptNewer);
+            }
+            let message = if dry_run {
+                format!(
+                    "Not saving script `{rel}`: the script on disk changed since this draft read \
+                     it; another program or an agent saved it."
+                )
+            } else {
+                let doc = self.documents.get_mut(rel).expect("checked above");
+                match doc.save_under(root, true, false) {
+                    Err(message) => message,
+                    Ok(_) => {
+                        return Err(failed(format!(
+                            "Script `{rel}` changed on disk while it was being saved; save again."
+                        )));
+                    }
+                }
+            };
+            return Err(ScriptDraftError::new(
+                "script_changed_on_disk",
+                message,
+                "path",
+                "Read the script for the newer file's text, then `reload` to hold it (undo brings \
+                 your edits back) or save after reloading.",
+            ));
+        }
+        if dry_run {
+            return Ok(SaveOutcome::Written);
+        }
+        let doc = self.documents.get_mut(rel).expect("checked above");
+        match doc.save_under(root, true, false).map_err(failed)? {
+            Saved::Written => Ok(SaveOutcome::Written),
+            Saved::Kept => Ok(SaveOutcome::Kept),
+            Saved::KeptNewer => {
+                self.kept_newer.push(rel.to_owned());
+                Ok(SaveOutcome::KeptNewer)
+            }
+        }
+    }
+
+    /// Holds `text`, read from `rel`'s file just now, as the saved script: an edit to the
+    /// held draft when the text differs (so undo brings the draft's own text back), and the
+    /// file's text as what its next save is checked against. Its crash-recovery copy goes, as
+    /// Studio's Discard removes it. A dry run changes nothing and returns the script as it would
+    /// be. Returns whether the held text or its saved state changed.
+    ///
+    /// # Errors
+    /// No such draft, a stale revision, a file over the script size cap or the revision clock
+    /// run out.
+    pub fn reload(
+        &mut self,
+        rel: &str,
+        expected: Option<u64>,
+        text: String,
+        dry_run: bool,
+    ) -> Result<Applied, ScriptDraftError> {
+        let doc = self.checked(rel, expected)?;
+        let unchanged =
+            doc.source == text && !doc.is_dirty() && doc.on_disk == ScriptOnDisk::text(&text);
+        if unchanged {
+            return Ok(Applied {
+                changed: false,
+                document: doc.clone(),
+            });
+        }
+        let mut out = if doc.source == text {
+            Applied {
+                changed: true,
+                document: doc.clone(),
+            }
+        } else {
+            let mut applied = self.apply(
+                rel,
+                None,
+                ScriptOp::Text {
+                    span: None,
+                    text: text.clone(),
+                },
+                dry_run,
+            )?;
+            applied.changed = true;
+            applied
+        };
+        out.document.found_on_disk(&text);
+        out.document.saved_source.clone_from(&text);
+        out.document.saved_rev = Some(out.document.draft_rev);
+        if !dry_run {
+            let held = self.documents.get_mut(rel).expect("checked above");
+            held.found_on_disk(&text);
+            held.saved_source = text;
+            held.saved_rev = Some(held.draft_rev);
+            self.forget_recovery(rel);
+        }
+        Ok(out)
+    }
+}
+
+impl ScriptDrafts {
+    /// The held draft `rel`, checked against the revision the caller last read.
+    ///
+    /// # Errors
+    /// No such draft (`script_not_held`), or it is at another revision (`revision_conflict`).
+    pub fn checked(
+        &self,
+        rel: &str,
+        expected: Option<u64>,
+    ) -> Result<&ScriptDocument, ScriptDraftError> {
+        let doc = self.documents.get(rel).ok_or_else(|| {
+            ScriptDraftError::new(
+                "script_not_held",
+                format!("No open script `{rel}`."),
+                "path",
+                "Read the script first; that opens it for editing.",
+            )
+        })?;
+        match expected {
+            Some(expected) if expected != doc.draft_rev => Err(ScriptDraftError::new(
+                "revision_conflict",
+                format!(
+                    "Script `{rel}` is at revision {}, not {expected}: it was edited since.",
+                    doc.draft_rev
+                ),
+                "expected_revision",
+                "Read the script again and plan the edit against its current text.",
+            )
+            .comparing(expected, doc.draft_rev)),
+            _ => Ok(doc),
+        }
+    }
+
+    /// Files made script `rel` with `source` (written to disk when `wrote_disk`): hold it, as
+    /// both hosts' Files actions do.
+    pub fn created(&mut self, rel: &str, source: &str, wrote_disk: bool) {
+        let mut doc =
+            ScriptDocument::new(rel.to_owned(), source, !wrote_disk, &self.behavior_registry);
+        if wrote_disk {
+            doc.found_on_disk(source);
+        }
+        self.documents.insert(rel.to_owned(), doc);
+        self.recompile_all_package();
+    }
+
+    /// Script `old` was renamed or moved to `new`: its held draft, unsaved edits and record of
+    /// its file go with it. Its recovery copy at the old name is removed; the next autosave
+    /// writes one at the new name. Returns whether a draft was held.
+    pub fn relocated(&mut self, old: &str, new: &str) -> bool {
+        let Some(mut doc) = self.documents.remove(old) else {
+            return false;
+        };
+        self.forget_recovery(old);
+        doc.asset_path = new.to_owned();
+        self.documents.insert(new.to_owned(), doc);
+        self.recompile_all_package();
+        true
+    }
+
+    /// Script `rel` left the project (Trash, or Undo of its creation): its draft is dropped.
+    pub fn removed(&mut self, rel: &str) {
+        if self.documents.remove(rel).is_some() {
+            self.recompile_all_package();
+        }
+    }
+
+    /// A trashed script `rel` is back with `source`, the text it had held when trashed: held
+    /// again, unsaved.
+    pub fn restored(&mut self, rel: &str, source: String) {
+        let doc = ScriptDocument::new(rel.to_owned(), source, false, &self.behavior_registry);
+        self.documents.insert(rel.to_owned(), doc);
+        self.recompile_all_package();
+    }
+
+    /// Every unsaved script draft, as the unsaved-changes prompt counts it, in path order.
+    #[must_use]
+    pub fn read_unsaved(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
+        self.documents
+            .iter()
+            .filter(|(_, d)| d.is_dirty())
+            .map(|(rel, d)| engine_scene::drafts::UnsavedDraft::Script {
+                path: rel.clone(),
+                text: d.source.clone(),
+                new_file: d.saved_rev.is_none(),
+                revision: d.draft_rev,
+            })
+            .collect()
     }
 }
 

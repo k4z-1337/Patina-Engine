@@ -94,6 +94,21 @@ pub fn destructive_commands(name: &str) -> &'static [&'static str] {
 /// growing `tools/list`. `(tool, field, description)`.
 pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
+        "script_read",
+        "draft",
+        "The draft the session holds, which script_edit changes (null while Studio hosts the map): revision (decimal), saved (no unsaved edits), new_file (never saved), bytes, sha256, text (the draft's text when it differs from the file's, else null), undo and redo (step counts), diagnostics, cards (event groups, each card with its spans) and cards_stale (the text does not parse; cards are from before). script_edit returns the same fields with path, changed and dry_run.",
+    ),
+    (
+        "script_read",
+        "file_problem",
+        "When the session holds a draft whose file cannot be opened now: the refusal opening it gives (code, message, hint). text, bytes and sha256 are then null.",
+    ),
+    (
+        "script_edit",
+        "saved_as",
+        "For op save: written (the file now holds the draft), kept (a clean draft over a file that is no longer text; nothing written) or kept_newer (a clean draft over a newer file; nothing written, reload holds it).",
+    ),
+    (
         "session_info",
         "hosted_by",
         "\"studio\" when Studio hosts the map and lends it to agents between frames; null otherwise.",
@@ -119,6 +134,18 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 /// within its 32 KiB budget, and an agent searching for a tool's operation, option or limit
 /// finds the rest here, returned as the hit's `details`.
 pub const TOOL_DOCS: &[(&str, &str)] = &[
+    (
+        "script_edit",
+        "One op on a script draft script_read opened, at the draft's revision (expected_revision), through the edit path Studio's Script view uses; undoable there and here, and checked with dry_run. Ops: text (the whole text, or bytes start..end replaced by text), card_say (a Say card's line: start..end of its literal_span, new text), card_bool (a true/false card: start..end of its value_span, value), card_append (a Say line, text, added to the event group at start..end), quick_fix (the fix of the diagnostic at start..end), undo, redo, save (writes the file unless it changed since the draft read it; saved_as is written, kept or kept_newer), reload (holds the file's current text as saved; undo brings the draft's back). Spans are byte offsets from the draft's diagnostics and cards. Refusals: script_not_held, revision_conflict, script_span_invalid, script_card_not_found, script_cards_stale, script_no_quick_fix, script_nothing_to_undo, script_nothing_to_redo, script_too_large (256 KiB), script_changed_on_disk, script_unchecked_baseline, script_save_failed, script_held_by_studio (Studio hosts the map; edit in its Script view).",
+    ),
+    (
+        "script_read",
+        "A script's text as Studio opens it, plus any unsaved crash-recovery source it would load. Refusals use Studio's words. The first read opens the script's draft (a recovered source becomes an unsaved, undoable edit); disk is untouched.",
+    ),
+    (
+        "unsaved_drafts",
+        "This session's unsaved material, sprite-source and script drafts (path, revision, text or import settings), as Studio's unsaved-changes prompt reads them.",
+    ),
     (
         "ai_explain",
         "Inspect an exact tick of a retained run: actions, utility scores, blackboard, sight/hearing/damage memory, weather and position.",
@@ -403,7 +430,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "script_read",
-            description: "A script's text as Studio opens it, plus any unsaved crash-recovery source it would load. Refusals use Studio's words.",
+            description: "A script's file text and the draft script_edit changes, as Studio's Script view opens them.",
             access: Access::Read,
             input: object(json!({"path":string()}), &["path"]),
         },
@@ -531,6 +558,7 @@ pub fn tools() -> Vec<Tool> {
     tools.extend(crate::debugger::tools());
     tools.extend(crate::destruction::tools());
     tools.extend(crate::material::tools());
+    tools.extend(crate::script::tools());
     tools.extend(crate::sprite::tools());
     tools.extend(crate::sound_loop::tools());
     tools.push(crate::upgrade::tool());

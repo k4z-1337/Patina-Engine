@@ -15,6 +15,7 @@ pub(crate) fn scene_problems(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
+    scripts: &engine_script::drafts::ScriptDrafts,
     checks: &mut ImportChecks,
 ) -> Vec<ValidationProblem> {
     shared_scene_problems(
@@ -23,8 +24,9 @@ pub(crate) fn scene_problems(
         registry,
         prefabs,
         &[&StarterSceneValidator],
-        // MCP holds no script drafts: a script is the project's file, compiled as export does.
-        &|_| None,
+        // A script the session holds a draft of is checked as that draft, as Studio checks its
+        // own; any other is the project's file, compiled as export does.
+        &|rel| scripts.documents.get(rel).map(|d| &d.compile),
         checks,
     )
 }

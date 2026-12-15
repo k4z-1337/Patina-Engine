@@ -414,6 +414,8 @@ pub struct Session {
     ai: crate::ai::Captures,
     debugger: crate::debugger::DebuggerState,
     materials: crate::material::Materials,
+    /// Script drafts `script_read` opened and `script_edit` changes.
+    scripts: crate::script::Scripts,
     sprites: crate::sprite::Sprites,
     loops: crate::sound_loop::Loops,
     retries: VecDeque<Retry>,
@@ -614,6 +616,7 @@ impl Session {
             opened,
         } = paths;
         let files = project_files::scan(&root, &relative.to_string_lossy().replace('\\', "/"));
+        let scripts = crate::script::Scripts::open(&root);
         Self {
             archive: None,
             doc,
@@ -642,6 +645,7 @@ impl Session {
             ai: Default::default(),
             debugger: Default::default(),
             materials: Default::default(),
+            scripts,
             loops: Default::default(),
             sprites: Default::default(),
             retries: VecDeque::new(),
@@ -786,7 +790,9 @@ impl Session {
         if self.history.is_dirty() {
             parts.push("the map's unsaved edits".to_owned());
         }
-        let drafts = self.materials.unsaved().len() + self.sprites.unsaved().len();
+        let drafts = self.materials.unsaved().len()
+            + self.sprites.unsaved().len()
+            + self.scripts.unsaved().len();
         if drafts > 0 {
             parts.push(format!("{drafts} unsaved draft(s)"));
         }
@@ -1161,7 +1167,11 @@ impl Session {
             let _: Empty = arguments(args)?;
             let mut drafts = self.materials.unsaved();
             drafts.extend(self.sprites.unsaved());
+            drafts.extend(self.scripts.unsaved());
             return Ok(json!({ "drafts": drafts }));
+        }
+        if name == "script_edit" {
+            return self.script_edit(args, tier);
         }
         if name == "sound_loop" {
             let writable = self.writable();
@@ -1232,6 +1242,7 @@ impl Session {
                     &self.doc,
                     &self.registry,
                     &self.prefabs,
+                    self.scripts.drafts(),
                     &mut self.import_checks,
                 );
                 Ok(crate::validate::report(&problems, self.history.revision()))

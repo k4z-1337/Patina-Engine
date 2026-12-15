@@ -187,9 +187,12 @@ impl ProjectFileHost for Session {
         self.relative.to_string_lossy().replace('\\', "/")
     }
 
-    // MCP holds no script drafts: a script's text is the file on disk.
-    fn script_source(&self, _rel: &str) -> Option<String> {
-        None
+    fn script_source(&self, rel: &str) -> Option<String> {
+        self.scripts
+            .drafts()
+            .documents
+            .get(rel)
+            .map(|d| d.source.clone())
     }
 
     fn has_dependents(&self, rel: &str) -> bool {
@@ -227,7 +230,9 @@ impl ProjectFileHost for Session {
     // Refusals are returned as structured errors instead of a banner.
     fn refused(&mut self, _banner: String) {}
 
-    fn created_script(&mut self, _rel: &str, _source: &str, _wrote_disk: bool) {}
+    fn created_script(&mut self, rel: &str, source: &str, wrote_disk: bool) {
+        self.scripts.drafts_mut().created(rel, source, wrote_disk);
+    }
 
     fn relocated(
         &mut self,
@@ -236,6 +241,7 @@ impl ProjectFileHost for Session {
         kind: ProjectItemKind,
         restrict: Option<&[MapReferences]>,
     ) -> Vec<MapReferences> {
+        self.scripts.drafts_mut().relocated(old, new);
         if kind == ProjectItemKind::MapScene && self.active_map() == old {
             self.relative = new.into();
             self.path = self.root.join(new);
@@ -269,9 +275,15 @@ impl ProjectFileHost for Session {
         }]
     }
 
-    fn removed(&mut self, _rel: &str) {}
+    fn removed(&mut self, rel: &str) {
+        self.scripts.drafts_mut().removed(rel);
+    }
 
-    fn restored(&mut self, _rel: &str, _script_source: Option<String>) {}
+    fn restored(&mut self, rel: &str, script_source: Option<String>) {
+        if let Some(source) = script_source {
+            self.scripts.drafts_mut().restored(rel, source);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -296,13 +308,18 @@ fn measured(text: &str) -> Result<Value, Value> {
 }
 
 impl Session {
-    /// A script's text as Studio's Script view opens it ([`engine_sprite::project_checks::open_script`]).
-    /// MCP holds no script drafts, so this is the file and, when Studio would load one, the
-    /// unsaved source of its crash-recovery copy.
-    pub(super) fn script_read(&self, args: Value) -> ToolResult {
+    /// A script's text as Studio's Script view opens it ([`engine_sprite::project_checks::open_script`]):
+    /// the file and, when Studio would load one, the unsaved source of its crash-recovery copy,
+    /// plus the `draft` the session holds for it, which `script_edit` changes. The first read
+    /// opens the draft, as Studio's load does: from the file, with a recovered source as an
+    /// unsaved, undoable edit. Disk is untouched. While Studio hosts the map, its Script view
+    /// holds the drafts and `draft` is null.
+    pub(super) fn script_read(&mut self, args: Value) -> ToolResult {
         let a: ScriptPath = arguments(args)?;
         let path = a.path.replace('\\', "/");
-        if !path.to_ascii_lowercase().ends_with(".pscript")
+        let held = self.scripts.drafts().documents.contains_key(&path);
+        if !held
+            && !path.to_ascii_lowercase().ends_with(".pscript")
             && !self.attached_scripts().contains(&path)
         {
             return Err(failure(
@@ -315,14 +332,66 @@ impl Session {
             ));
         }
         let opened = engine_sprite::project_checks::open_script(&self.root, &path)
-            .map_err(|r| failure(r.code, r.message, "path", r.hint))?;
-        let mut out = measured(&opened.text)?;
-        out["path"] = json!(opened.path);
-        out["recovered"] = match &opened.recovered {
-            Some(source) => measured(source)?,
-            None => Value::Null,
+            .map_err(|r| failure(r.code, r.message, "path", r.hint));
+        let mut out = match &opened {
+            Ok(opened) => {
+                let mut out = measured(&opened.text)?;
+                out["recovered"] = match &opened.recovered {
+                    Some(source) => measured(source)?,
+                    None => Value::Null,
+                };
+                out
+            }
+            // A draft the session holds is read whatever became of its file.
+            Err(problem) if held => {
+                json!({"text": null, "bytes": null, "sha256": null, "recovered": null,
+                    "file_problem": problem})
+            }
+            Err(problem) => return Err(problem.clone()),
         };
+        out["path"] = json!(path);
+        if self.is_lent() {
+            out["draft"] = Value::Null;
+            return Ok(out);
+        }
+        if let (false, Ok(opened)) = (held, &opened) {
+            let drafts = self.scripts.drafts_mut();
+            drafts.hold_loaded(&path, &opened.text, opened.recovered.clone());
+            drafts.loaded_from(&self.root);
+        }
+        let file = opened.as_ref().ok().map(|o| o.text.as_str());
+        out["draft"] = crate::script::draft_json(&self.scripts.drafts().documents[&path], file)?;
         Ok(out)
+    }
+
+    /// `script_edit`: one op on a script draft `script_read` opened, through the edit path
+    /// Studio's Script view uses. Refused while Studio hosts the map: its Script view holds the
+    /// drafts there.
+    pub(super) fn script_edit(
+        &mut self,
+        args: Value,
+        tier: engine_scene::tier::Tier,
+    ) -> ToolResult {
+        if self.is_lent() {
+            return Err(failure(
+                "script_held_by_studio",
+                "Studio hosts this map, and its Script view holds the project's script drafts.",
+                "path",
+                "Edit the script in Studio's Script view.",
+            ));
+        }
+        let writable = self.writable();
+        let root = self.root.clone();
+        let open = |rel: &str| {
+            engine_sprite::project_checks::open_script(&root, rel)
+                .map(|o| o.text)
+                .map_err(|r| failure(r.code, r.message, "path", r.hint))
+        };
+        let edited = crate::script::edit(&mut self.scripts, &root, args, writable, &open)?;
+        if let Some(label) = &edited.label {
+            self.record("script_edit", label, tier);
+        }
+        Ok(edited.result)
     }
 
     /// The scripts the open map's behaviors name, as validation finds them

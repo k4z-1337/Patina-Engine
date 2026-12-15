@@ -167,7 +167,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "unsaved_drafts",
-            description: "This session's unsaved material and sprite-source drafts (path, revision, text or import settings), as Studio's unsaved-changes prompt reads them.",
+            description: "This session's unsaved drafts, as Studio's unsaved-changes prompt reads them.",
             access: Access::Read,
             input: json!({"type":"object","properties":{},"additionalProperties":false}),
         },

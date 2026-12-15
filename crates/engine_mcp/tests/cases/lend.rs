@@ -345,3 +345,52 @@ fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
         "the hosted map's file is untouched"
     );
 }
+
+/// While a program hosts the map, its Script view holds the project's script drafts, which are
+/// not lent yet: the agent reads the script's file with no `draft`, and `script_edit` is refused
+/// with a code saying where to edit it, writing nothing.
+#[test]
+fn a_script_is_edited_in_the_host_while_it_lends_its_map() {
+    let project = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let sessions = sessions.path().join("s");
+    let root = project.path().canonicalize().unwrap();
+    SceneDocument::new_template("Lent", 16)
+        .save_to_path(&root.join(MAP))
+        .unwrap();
+    let script = "behaviors/guide.pscript";
+    let text = "object Guide\nend\n";
+    std::fs::create_dir_all(root.join("behaviors")).unwrap();
+    std::fs::write(root.join(script), text).unwrap();
+    let mut lender = Lender::open(&root);
+    let writer = engine_scene::project::take_writer_lock(&root).unwrap();
+    let mut host = EmbeddedHost::start(
+        &root,
+        Path::new(MAP),
+        writer,
+        Permissions {
+            write: true,
+            execute: false,
+        },
+        Some(&sessions),
+        Arc::new(|| {}),
+    )
+    .map_err(|e| e.error)
+    .unwrap();
+    let mut cmd = command(&root, MAP, true);
+    cmd.env(SESSION_DIR_ENV, &sessions);
+    let (c, _) = pump_while(&mut host, &mut lender, || Client::launch(cmd));
+    let (_c, (read, refused), _) = agent(&mut host, &mut lender, c, |c| {
+        let read = c.call("script_read", json!({"path": script}), true);
+        let refused = c.call(
+            "script_edit",
+            json!({"path": script, "expected_revision": "1", "dry_run": false, "op": "text", "text": "object X\nend\n"}),
+            false,
+        );
+        (read, refused)
+    });
+    assert_eq!(read["text"], text);
+    assert_eq!(read["draft"], Value::Null);
+    assert_eq!(refused["code"], "script_held_by_studio", "{refused}");
+    assert_eq!(std::fs::read_to_string(root.join(script)).unwrap(), text);
+}

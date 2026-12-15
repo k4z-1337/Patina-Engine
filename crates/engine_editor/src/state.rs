@@ -6053,6 +6053,7 @@ end
         let mut drafts = self.material_drafts.read_unsaved();
         drafts.extend(self.sprite_drafts.read_unsaved());
         drafts.extend(self.animator_drafts.read_unsaved());
+        drafts.extend(self.scripts.drafts.read_unsaved());
         drafts
     }
 
@@ -7318,17 +7319,7 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
     }
 
     fn created_script(&mut self, rel: &str, source: &str, wrote_disk: bool) {
-        let mut doc = ScriptDocument::new(
-            rel.to_owned(),
-            source,
-            !wrote_disk,
-            &self.scripts.drafts.behavior_registry,
-        );
-        if wrote_disk {
-            doc.found_on_disk(source);
-        }
-        self.scripts.drafts.documents.insert(rel.to_owned(), doc);
-        self.scripts.recompile_all_package();
+        self.scripts.drafts.created(rel, source, wrote_disk);
         self.open_project_file(rel);
     }
 
@@ -7339,19 +7330,12 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         kind: ProjectItemKind,
         restrict: Option<&[engine_scene::project_files::MapReferences]>,
     ) -> Vec<engine_scene::project_files::MapReferences> {
-        // Update script workspace document & active_script
-        if let Some(mut sdoc) = self.scripts.drafts.documents.remove(old_norm) {
-            // The next autosave writes the draft's recovery file under its new name.
-            self.scripts.forget_recovery(old_norm);
-            sdoc.asset_path = new_norm.to_owned();
-            self.scripts
-                .drafts
-                .documents
-                .insert(new_norm.to_owned(), sdoc);
-            if self.scripts.active_script.as_deref() == Some(old_norm) {
-                self.scripts.active_script = Some(new_norm.to_owned());
-            }
-            self.scripts.recompile_all_package();
+        // The script's draft goes with it; the next autosave writes its recovery file under
+        // its new name.
+        if self.scripts.drafts.relocated(old_norm, new_norm)
+            && self.scripts.active_script.as_deref() == Some(old_norm)
+        {
+            self.scripts.active_script = Some(new_norm.to_owned());
         }
         if let Some(mut draft) = self.prefab_drafts.remove(old_norm) {
             draft.forget_recovery();
@@ -7465,12 +7449,11 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
     }
 
     fn removed(&mut self, rel: &str) {
-        self.scripts.drafts.documents.remove(rel);
+        self.scripts.drafts.removed(rel);
         if self.scripts.active_script.as_deref() == Some(rel) {
             self.scripts.active_script = self.scripts.drafts.documents.keys().next().cloned();
             self.scripts.surface = WorkspaceSurface::Map;
         }
-        self.scripts.recompile_all_package();
         if let Some(tab_idx) = self
             .files
             .open_tabs
@@ -7484,14 +7467,7 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
 
     fn restored(&mut self, rel: &str, script_source: Option<String>) {
         if let Some(src) = script_source {
-            let doc = ScriptDocument::new(
-                rel.to_owned(),
-                src,
-                false,
-                &self.scripts.drafts.behavior_registry,
-            );
-            self.scripts.drafts.documents.insert(rel.to_owned(), doc);
-            self.scripts.recompile_all_package();
+            self.scripts.drafts.restored(rel, src);
         }
         self.refresh_validation();
     }
