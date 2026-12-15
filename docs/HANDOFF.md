@@ -9825,3 +9825,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — hybrid soak plan
+
+On `codex-net-soak-plan` from 0e40730 the [hybrid QUIC plan](netem-soak.md) and replacement driver default to an offline JSON preview. The explicit run remains gated on hosted proof and separate operator authorization. No namespace setup, netem run or live timing evidence here. The optional test client records actual TLS group and bidirectional DATAGRAM frame counts per connection.
+
+Passed 18 offline planner, ownership and receipt tests, the shell dry run, three synthetic Rust example tests with each of quic and test-hooks, formatting, strict native Clippy and browser-target library Clippy. Live workload supervision, cleanup and the three-hour schedule remain unexecuted.

@@ -10,12 +10,18 @@
 //! ```text
 //! net_soak --ready-file ready.json --bots 12 --ws-bots 4 --duration-secs 7200 \
 //!     [--server-addr 10.99.0.1:4433] [--ws-url ws://10.99.0.1:4434/] \
-//!     [--metrics-addr 10.99.0.1:9100] [--profile-file profile.txt] [--join-events]
+//!     [--metrics-addr 10.99.0.1:9100] [--profile-file profile.txt] [--join-events] [--transport-events]
 //! ```
 //!
 //! `--join-events` adds a `soak_welcome` and a `soak_first_state` JSON line per join.
 //! Times are milliseconds since the bots started. Bot numbers start at 1. A welcome's
 //! `resumed` marks a resume attempt, so compare player IDs to check identity.
+//!
+//! With `test-hooks`, `--transport-events` reports `soak_transport` once per welcomed QUIC
+//! connection when Quinn has sent and received DATAGRAM frames. It also enriches any join
+//! lines with the transport, monotonic time since the connect attempt, negotiated group
+//! and connection frame counts. Group and counts are null when unavailable, including on WS.
+//! Times are sampled on the bot poll, so they include scheduling and session setup.
 //!
 //! `net_soak --verify-replay replay.json` replays a journal `patina-net-server --export-replay`
 //! wrote and prints the verification as JSON, exiting non-zero if it does not verify.
@@ -46,6 +52,7 @@ const RECONNECT_AFTER_MS: u64 = 1_000;
 
 struct Args {
     join_events: bool,
+    transport_events: bool,
     ready_file: String,
     server_addr: Option<String>,
     ws_url: Option<String>,
@@ -60,6 +67,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         join_events: false,
+        transport_events: false,
         ready_file: String::new(),
         server_addr: None,
         ws_url: None,
@@ -75,6 +83,14 @@ fn parse_args() -> Result<Args, String> {
     while i < raw.len() {
         if raw[i] == "--join-events" {
             args.join_events = true;
+            i += 1;
+            continue;
+        }
+        if raw[i] == "--transport-events" {
+            if !cfg!(feature = "test-hooks") {
+                return Err("--transport-events requires the test-hooks feature".into());
+            }
+            args.transport_events = true;
             i += 1;
             continue;
         }
@@ -210,12 +226,23 @@ enum Transport {
     Ws(WsFallbackAdapter),
 }
 
+/// Negotiated group and cumulative QUIC DATAGRAM frames sent and received.
+type QuicStats = (String, u64, u64);
+
 impl Transport {
     fn adapter(&mut self) -> &mut dyn TransportAdapter {
         match self {
             Self::Quic(a) => a,
             Self::Ws(a) => a,
         }
+    }
+
+    fn quic_stats(&self) -> Option<QuicStats> {
+        #[cfg(feature = "test-hooks")]
+        if let Self::Quic(client) = self {
+            return client.soak_stats();
+        }
+        None
     }
 }
 
@@ -225,6 +252,7 @@ struct Bot {
     nonce_seed: u8,
     link: Option<(Transport, SessionClient)>,
     started_connect_ms: u64,
+    transport_reported: bool,
     reconnect_at_ms: Option<u64>,
     welcomed: bool,
     player: Option<u64>,
@@ -236,6 +264,7 @@ struct Bot {
 
 struct Ctx {
     join_events: bool,
+    transport_events: bool,
     target: SessionTarget,
     invite: PinnedInviteCode,
     ws_url: Option<String>,
@@ -249,6 +278,7 @@ impl Bot {
             nonce_seed: u8::try_from((id - 1) % 251).expect("remainder fits u8") + 1,
             link: None,
             started_connect_ms: 0,
+            transport_reported: false,
             reconnect_at_ms: Some(0),
             welcomed: false,
             player: None,
@@ -274,6 +304,27 @@ impl Bot {
             }
             _ => None,
         }
+    }
+
+    fn add_transport(&self, line: &mut Value, now_ms: u64, stats: Option<&QuicStats>) {
+        line["transport"] = json!(if self.ws { "ws" } else { "quic" });
+        line["connect_started_ms"] = json!(self.started_connect_ms);
+        line["since_connect_ms"] = json!(now_ms.saturating_sub(self.started_connect_ms));
+        line["negotiated_group"] = json!(stats.map(|s| &s.0));
+        line["datagrams_sent"] = json!(stats.map(|s| s.1));
+        line["datagrams_received"] = json!(stats.map(|s| s.2));
+    }
+
+    fn transport_event(&mut self, now_ms: u64, stats: &QuicStats) -> Option<Value> {
+        if !self.welcomed || self.transport_reported || stats.1 == 0 || stats.2 == 0 {
+            return None;
+        }
+        let mut line = json!({
+            "event": "soak_transport", "bot": self.id, "player": self.player?, "now_ms": now_ms,
+        });
+        self.add_transport(&mut line, now_ms, Some(stats));
+        self.transport_reported = true;
+        Some(line)
     }
 
     fn connect(&mut self, ctx: &Ctx, now_ms: u64, tally: &mut Tally) {
@@ -319,6 +370,7 @@ impl Bot {
     fn drop_link(&mut self, now_ms: u64) {
         self.link = None;
         self.welcomed = false;
+        self.transport_reported = false;
         self.reconnect_at_ms = Some(now_ms + RECONNECT_AFTER_MS);
     }
 
@@ -355,11 +407,20 @@ impl Bot {
         }
         session.poll(transport.adapter(), now_ms, events);
         let new_secret = session.session().resume_secret;
+        let stats =
+            if ctx.transport_events && (!self.transport_reported || self.last_state_ms.is_none()) {
+                transport.quic_stats()
+            } else {
+                None
+            };
         let mut lost = None;
         for event in events.drain(..) {
             if ctx.join_events
-                && let Some(line) = self.join_event(&event, now_ms)
+                && let Some(mut line) = self.join_event(&event, now_ms)
             {
+                if ctx.transport_events {
+                    self.add_transport(&mut line, now_ms, stats.as_ref());
+                }
                 println!("{line}");
             }
             match event {
@@ -407,6 +468,11 @@ impl Bot {
                 }
                 SessionEvent::Disconnected { reason } => lost = Some(reason),
             }
+        }
+        if let Some(stats) = stats
+            && let Some(line) = self.transport_event(now_ms, &stats)
+        {
+            println!("{line}");
         }
         if let Some(reason) = lost {
             let kind = short_reason(&reason);
@@ -529,6 +595,7 @@ fn run() -> Result<(), String> {
     }
     let ctx = Ctx {
         join_events: args.join_events,
+        transport_events: args.transport_events,
         target: session_target(&ready)?,
         invite,
         ws_url: args.ws_url.clone(),
@@ -728,6 +795,56 @@ fn join_trace_distinguishes_bots_and_omits_secrets_and_state_payloads() {
     );
     bot.last_state_ms = Some(21);
     assert!(bot.join_event(&state, 22).is_none());
+}
+
+#[test]
+fn transport_trace_waits_for_both_directions_once_per_connection() {
+    let mut bot = Bot::new(3, false);
+    let stats = ("X25519MLKEM768".to_owned(), 2, 3);
+    let start = u64::from(u32::MAX) + 1;
+    bot.started_connect_ms = start;
+    bot.player = Some(42);
+    bot.resume_secret = Some([13; 16]);
+    assert!(bot.transport_event(start, &stats).is_none());
+    bot.welcomed = true;
+    for (tx, rx) in [(0, 3), (2, 0)] {
+        assert!(
+            bot.transport_event(start, &(stats.0.clone(), tx, rx))
+                .is_none()
+        );
+    }
+    assert_eq!(
+        bot.transport_event(start + 83, &stats),
+        Some(json!({
+            "event": "soak_transport", "bot": 3, "player": 42, "now_ms": start + 83,
+            "transport": "quic", "connect_started_ms": start, "since_connect_ms": 83,
+            "negotiated_group": "X25519MLKEM768", "datagrams_sent": 2, "datagrams_received": 3,
+        }))
+    );
+    assert!(bot.transport_event(start + 90, &stats).is_none());
+    bot.drop_link(start + 100);
+    bot.started_connect_ms = start + 1_100;
+    bot.welcomed = true;
+    let resumed = bot
+        .transport_event(start + 1_150, &("X25519".into(), 1, 1))
+        .unwrap();
+    assert_eq!(resumed["since_connect_ms"], 50);
+    assert_eq!(resumed["negotiated_group"], "X25519");
+}
+
+#[test]
+fn websocket_join_does_not_claim_quic_telemetry() {
+    let bot = Bot::new(4, true);
+    let mut line = json!({"event": "soak_welcome"});
+    bot.add_transport(&mut line, 20, None);
+    assert_eq!(
+        line,
+        json!({
+            "event": "soak_welcome", "transport": "ws", "connect_started_ms": 0,
+            "since_connect_ms": 20, "negotiated_group": null, "datagrams_sent": null,
+            "datagrams_received": null,
+        })
+    );
 }
 
 fn main() -> std::process::ExitCode {

@@ -630,7 +630,7 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     retrying the refused resume. Now the server waits (at most 1 s) for queued reliable
     messages to be acknowledged before closing, the QUIC client reports the server's close
     reason, and `SessionClient` turns a "rejected: <code>" close reason into `Rejected`. Test:
-    `tests/quic_refused_resume.rs`. A netem re-run needs separate approval.
+    `tests/quic_refused_resume.rs`. A netem re-run needs separate approval. The [hybrid QUIC soak plan](netem-soak.md) replaces the old positional shell arguments. Its default prints the fixed plan offline.
 - **Multiplayer replay evidence, desync bisection, & integrity seam (`run_replay_evidence_check`):**
   - 30-tick 2-player privacy-redacted version 2 `NetReplayJournal` with embedded per-tick
     telemetry: `10,013 B` JSON bundle, bit-identical SHA-256 `bundle_digest`
