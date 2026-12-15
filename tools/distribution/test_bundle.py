@@ -1,6 +1,8 @@
+import json
 import os
 import plistlib
 import re
+import shlex
 import tarfile
 import tempfile
 import zipfile
@@ -45,10 +47,57 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 check_archive(archive)
 
+    def test_local_instructions_build_every_player_before_packing(self):
+        guide = (bundle.HERE / "README.md").read_text(encoding="utf-8")
+        instructions = guide.split("## Verify locally", 1)[1].split("bundle.py pack", 1)[0]
+        native, web = set(), set()
+        for line in instructions.splitlines():
+            if not line.strip().startswith("cargo "):
+                continue
+            args = shlex.split(line)
+            if "--example" not in args:
+                continue
+            example = args[args.index("--example") + 1]
+            if args[1] == "build" and "--release" in args:
+                native.add(example)
+            if "web-build" in args and "--release" in args[args.index("web-build") + 1:]:
+                web.add(example)
+        for files in (bundle.PLAYER_FILES, bundle.DYNAMICS_PLAYER_FILES, bundle.DESTRUCTION_PLAYER_FILES):
+            example = files[1].removesuffix(".js")
+            for target, built in (("native", native), ("web", web)):
+                with self.subTest(example=example, target=target):
+                    self.assertIn(example, built)
+
+    def test_quickstart_previews_the_starter_export_without_writes(self):
+        guide = (bundle.HERE / "QUICKSTART.md").read_text(encoding="utf-8")
+        batches = [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", guide, re.S)]
+        self.assertIn([bundle.STARTER_PREVIEW], batches)
+
+    def test_sdk_includes_starter_files_used_by_workspace_tests(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            sdk = Path(temporary) / "sdk"
+            bundle.copy_sdk(sdk)
+            for name in ("templates/Meadowbrook/patina.project.json",
+                         "templates/Meadowbrook/behaviors/guide.pscript",
+                         "templates/Meadowbrook/scenes/meadowbrook.scene.json",
+                         "replay/session_journal.jsonl", "replay/starting_save_redacted.json",
+                         "replay/comment.json", "replay/frame_clean.png", "replay/frame_annotated.png"):
+                with self.subTest(name=name):
+                    installed = sdk / "tools/distribution" / name
+                    self.assertTrue(installed.is_file(), name)
+                    self.assertEqual(installed.read_bytes(), (bundle.HERE / name).read_bytes())
+
     def test_download_includes_readme_guides_and_their_local_links(self):
         with tempfile.TemporaryDirectory() as temporary:
             sdk = Path(temporary) / "sdk"
             bundle.copy_sdk(sdk)
+            # QUICKSTART becomes README at the archive root, one level above the SDK.
+            quickstart = (bundle.HERE / "QUICKSTART.md").read_text(encoding="utf-8")
+            paths = re.findall(r"`(sdk/[^`]+\.md)`", quickstart)
+            paths += re.findall(r"\]\((sdk/[^)]+)\)", quickstart)
+            for path in paths:
+                with self.subTest(guide="QUICKSTART.md", path=path):
+                    self.assertTrue((sdk.parent / path.partition("#")[0]).is_file())
             for guide in ["README.md", "CONTRIBUTING.md", "STATUS.md", "ARCHITECTURE.md",
                           "docs/design/EDITOR_DESIGN.md", "docs/design/SCRIPTING_DESIGN.md",
                           "docs/design/NETWORKING_DESIGN.md"]:

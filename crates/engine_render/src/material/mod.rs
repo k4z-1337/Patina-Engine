@@ -2,6 +2,7 @@
 //! registered pass using typed overrides. Desktop asset revisions use the same path.
 mod assets;
 mod gpu;
+mod shade;
 mod surface;
 use crate::{RegisteredPostPass, RenderPhase};
 pub use assets::MaterialPlugin;
@@ -12,6 +13,8 @@ pub use engine_material::{
     UniformDef,
 };
 pub(crate) use gpu::{PipelineUpdates, SurfacePrograms};
+pub(crate) use shade::surface_layout;
+pub use shade::{SURFACE_PAGE_FORMAT, SurfaceParams, SurfaceProgram, SurfaceShader};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},

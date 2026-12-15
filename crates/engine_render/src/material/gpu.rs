@@ -1,8 +1,9 @@
-use super::{MaterialLibrary, Request};
+use super::{MaterialDef, MaterialLibrary};
 use crate::{
     GpuContext, PostTarget, post::fullscreen_pipeline, post_registry::CustomProgram,
-    sprite_batch::upload_texture,
+    sprite_batch::upload_texture_on,
 };
+use engine_assets::ImageAsset;
 use engine_material::Blend;
 use glam::UVec2;
 use std::{
@@ -83,7 +84,15 @@ impl PipelineUpdates {
             } else {
                 layout
             };
-            let result = compile(gpu, group, req);
+            let result = compile(
+                &gpu.device,
+                &gpu.queue,
+                gpu.backend(),
+                group,
+                &req.def,
+                &req.source,
+                &req.images,
+            );
             let finish = async move {
                 let result = match result {
                     Ok(f) => f.await,
@@ -133,29 +142,34 @@ impl PipelineUpdates {
     }
 }
 
-fn compile(
-    gpu: &GpuContext,
+/// Compiles material `def` with its WGSL hook `source` and textures `images` against `layout`,
+/// validating the hook for `backend`. Shared by the game's library and [`super::SurfaceShader`].
+pub(super) fn compile(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    backend: wgpu::Backend,
     layout: &wgpu::BindGroupLayout,
-    req: &Request,
+    def: &MaterialDef,
+    source: &str,
+    images: &[ImageAsset],
 ) -> Result<impl Future<Output = Result<CustomProgram, String>> + use<>, String> {
-    let def = &req.def;
-    if gpu.adapter.get_info().backend == wgpu::Backend::Gl {
-        def.validate_webgl2_hook(&req.source)?;
+    if backend == wgpu::Backend::Gl {
+        def.validate_webgl2_hook(source)?;
     } else {
-        def.validate_hook(&req.source)?;
+        def.validate_hook(source)?;
     }
-    let source = def.compose(&req.source)?;
-    let device = &gpu.device;
+    let source = def.compose(source)?;
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(&def.id),
         source: wgpu::ShaderSource::Wgsl(source.wgsl.into()),
     });
     let mut textures = Vec::new();
-    for (t, img) in def.textures.iter().zip(&req.images) {
+    for (t, img) in def.textures.iter().zip(images) {
         textures.push(
-            upload_texture(
-                gpu,
+            upload_texture_on(
+                device,
+                queue,
                 &t.name,
                 UVec2::new(img.width, img.height),
                 wgpu::TextureFormat::Rgba8Unorm,

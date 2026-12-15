@@ -584,6 +584,26 @@ xvfb-run -a node tools/sprite_mask_verify/masks.mjs "$bundle" webgpu
 node tools/sprite_mask_verify/masks.mjs "$bundle" webgl2
 ```
 
+### Repeated recovery with only the current renderer
+
+The independent `current_ports` test runs without the comparison renderer.
+Use the Mesa environment above and repeat for `gl` with surfaceless EGL.
+
+```sh
+ENGINE_GPU_TESTS=1 WGPU_BACKEND=vulkan PATINA_EXPECT_GPU_BACKEND=vulkan \
+  cargo test --locked -p render_bench --features current --test current_ports -- --nocapture --test-threads=1
+```
+
+On the ports branch and against main at `ff69270`, both Mesa backends kept
+identical pixels through two forced device losses, shrinking and then restoring
+the viewport. With all 256 images visible, Vulkan drew 4,096 sprites in two draws
+including compositing. The forced bounded path kept 4,046 draws before and after
+the recovery at full size. With a 257th visible image both paths used 4,047 draws.
+Shrinking to 320 × 180 left 310 sprites visible and restored the Vulkan array
+path. GL stayed bounded. The test checks the backend, mode, draw counts,
+sprite counts and complete readbacks. This exercises deliberate device
+destruction on software drivers. Physical resets remain untested.
+
 ### Integration limits
 
 The runtime change is shared by offscreen and window rendering. It adds no

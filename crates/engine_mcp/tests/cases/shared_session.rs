@@ -643,6 +643,10 @@ fn agents_see_who_shares_the_map() {
     let own = meadowbrook_copy();
     let mut alone = Client::launch(command(own.path(), MAP, true));
     assert_eq!(
+        alone.call("session_info", json!({}), true)["gesture_notices"],
+        json!([])
+    );
+    assert_eq!(
         alone.call("session_info", json!({}), true)["session"],
         Value::Null
     );
@@ -717,6 +721,7 @@ fn a_conflict_names_where_the_edits_met_the_change() {
     for (query, output) in [
         ("conflict_path", "conflict_path"),
         ("who shares", "session"),
+        ("gesture_notices", "gesture_notices"),
     ] {
         let hits = b.call("docs_search", json!({"query": query}), true)["matches"].clone();
         assert!(

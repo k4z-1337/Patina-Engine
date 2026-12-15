@@ -120,6 +120,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "session_info",
+        "gesture_notices",
+        "The latest 16 times your change stopped the person's gesture in Studio, oldest first. Your change was kept. Each notice gives id (increasing decimal string for this connection), path (empty for the whole map), what changed and message. Reading keeps them. Only named agents see them and they disappear on disconnect. An empty array means none, including in a standalone session.",
+    ),
+    (
+        "session_info",
         "session",
         "Who shares the map now: host (\"studio\" or \"patina-mcp\") and actors, each with actor, kind (\"person\" or \"agent\"), write and execute. When Studio hosts, the person (\"studio\") comes first; patina-mcp itself is never listed. Then each connected agent, in the order it connected. Null outside a shared session. Presence only: no leases, selection or activity.",
     ),
@@ -193,7 +198,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "prefab_edit",
-        "One op on a prefab prefab_read opened, at the draft's revision (expected_revision), through the edit path Studio's prefab tab uses; undoable there and here, and checked with dry_run. Ops: display_name and category (text), thumbnail (text, a project-relative image path, checked when saved; empty or absent clears it), field (component, field, value: checked against the component's schema, as schema_describe gives it), add_component (component, with its defaults), remove_component (component), undo, redo, save (writes the file and makes the saved prefab the map's defaults, unless the file changed since the draft read it; saved_as is written or unchanged). Components from a plugin this Patina lacks are kept and cannot be edited or removed. Refusals: prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB, so every unsaved prefab can be recovered), nothing_to_undo, nothing_to_redo, prefab_changed_on_disk, prefab_save_failed. While Studio hosts the map, these are Studio's own drafts: the person and the agent share one revision, one undo and one save.",
+        "Use prefab_read first and pass its revision as expected_revision. Preview with dry_run. Studio and MCP share one draft, revision and undo history while Studio hosts. Use display_name or category with text. For thumbnail supply a project-relative image path in text or clear it with empty or absent text. Use field with component, field and value (see schema_describe). Use unset_field with component and field to remove a stored key, including an unknown field blocking a save. An absent key makes no change. Use add_component for defaults or remove_component to remove a component. Unavailable plugin components stay intact. Use undo or redo for draft edits. Save checks the exact bytes last read or written, updates map defaults and returns saved_as written or unchanged. After prefab_changed_on_disk use reload to adopt the file and clear the draft's recovery copy. Undo restores prior edits against the new disk baseline. Reload never writes the prefab. A changed prefab_id is refused. Other refusals include prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_invalid, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB edit limit), nothing_to_undo, nothing_to_redo, prefab_unreadable, prefab_not_found, prefab_id_changed and prefab_save_failed.",
     ),
     (
         "script_edit",
@@ -205,7 +210,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "unsaved_drafts",
-        "This session's unsaved material, sprite-source, script and prefab drafts (path, revision, text, import settings or prefab definition), as Studio's unsaved-changes prompt reads them.",
+        "This session's unsaved material, sprite-source, script, prefab and hosted sound_loop drafts (path, revision, text, import settings, prefab definition or loop frame pair), as Studio's unsaved-changes prompt reads them.",
     ),
     (
         "ai_explain",
@@ -237,7 +242,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "project_file_edit",
-        "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Supports dry_run.",
+        "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores unsaved prefab edits with the file during this session. Supports dry_run.",
     ),
     (
         "project_upgrade",
@@ -249,7 +254,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sound_loop",
-        "Studio's loop tab: read a track's loop (sample frames) and revision, set it at that revision, or undo the last set. Supports dry_run.",
+        "Studio's loop tab uses sample frames with an exclusive end. Use read with path. While Studio hosts, draft is true. The first read opens the shared draft, including valid recovery as one undoable edit. Use path and expected_revision from read for set (loop pair), undo, redo or save. Only save writes metadata. Use dry_run to preview. A stale revision returns revision_conflict. On sound_loop_refused check the track length and metadata. Outside Studio, set with path, loop and expected_revision writes immediately and undo takes back the latest save. Separate save and redo need lent drafts.",
     ),
     (
         "sprite_import_stage",

@@ -86,7 +86,12 @@ def workspace_data(sdk, full=False):
 def copy_sdk(sdk):
     members = [Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix() + "/"
                for p in workspace_data(ROOT)["packages"]]
-    prefixes = tuple(members + ["testdata/", "docs/adr/", "docs/studio-design/", "docs/screenshots/", "docs/design/studio-"])
+    # Rust tests load the starter and its replay relative to the SDK workspace.
+    # The editable project at the archive root can be moved or changed independently.
+    prefixes = tuple(members + [
+        "testdata/", "docs/adr/", "docs/studio-design/", "docs/screenshots/", "docs/design/studio-",
+        "tools/distribution/templates/", "tools/distribution/replay/",
+    ])
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
     for name in files:
         if name in SDK_FILES or name.startswith(prefixes):
@@ -220,6 +225,12 @@ def check_archive(path):
         raise ValueError(f"SHA-256 mismatch for {path.name}")
 
 
+# Keep the Quickstart's read-only export example covered by the extracted bundle smoke.
+STARTER_PREVIEW = {"name": "scene_export", "arguments": {
+    "expected_revision": "0", "target": "web", "dry_run": True,
+}}
+
+
 def verify_mcp(executable, project, cwd):
     scene = "scenes/meadowbrook.scene.json"
     requests = [
@@ -229,6 +240,7 @@ def verify_mcp(executable, project, cwd):
         }},
         {"method": "notifications/initialized"},
         {"id": 2, "method": "tools/call", "params": {"name": "scene_summary", "arguments": {}}},
+        {"id": 3, "method": "tools/call", "params": STARTER_PREVIEW},
     ]
     payload = "".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests)
     result = subprocess.run(
@@ -236,7 +248,10 @@ def verify_mcp(executable, project, cwd):
         cwd=cwd, input=payload, text=True, stdout=subprocess.PIPE, check=True, timeout=30,
     )
     responses = [json.loads(line) for line in result.stdout.splitlines()]
-    summary = responses[-1]["result"]["structuredContent"]
+    results = {r["id"]: r["result"]["structuredContent"] for r in responses if r.get("id") in (2, 3)}
+    summary, plan = results[2], results[3]
+    if not (plan["dry_run"] and plan["ready"] and "behaviors/guide.pscript" in plan["scripts"]):
+        raise ValueError(f"the bundled starter is not ready for web export: {plan}")
     template = json.loads((project / scene).read_text(encoding="utf-8"))
     if summary["name"] != template["name"] or summary["entity_count"] != len(template["entities"]):
         raise ValueError("the MCP server did not inspect the bundled scene")

@@ -931,21 +931,8 @@ impl SpriteBatcher {
         size: UVec2,
         sort: (u64, Option<u64>),
     ) -> wgpu::TextureView {
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("material albedo atlas"),
-            size: wgpu::Extent3d {
-                width: size.x,
-                height: size.y,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
+        let view = crate::material::SurfaceShader::page(&gpu.device, size)
+            .create_view(&Default::default());
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material albedo"),
             layout: &self.texture_layout,
@@ -1112,7 +1099,19 @@ pub(crate) fn upload_texture(
     format: wgpu::TextureFormat,
     texels: &[u8],
 ) -> Option<GpuTexture> {
-    let max = gpu.max_texture_dimension();
+    upload_texture_on(&gpu.device, &gpu.queue, label, size, format, texels)
+}
+
+/// [`upload_texture`] on any device.
+pub(crate) fn upload_texture_on(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    size: UVec2,
+    format: wgpu::TextureFormat,
+    texels: &[u8],
+) -> Option<GpuTexture> {
+    let max = device.limits().max_texture_dimension_2d;
     let bytes_per_texel = format.block_copy_size(None).unwrap_or(4);
 
     if size.x == 0 || size.y == 0 || size.x > max || size.y > max {
@@ -1138,7 +1137,7 @@ pub(crate) fn upload_texture(
         height: size.y,
         depth_or_array_layers: 1,
     };
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: extent,
         mip_level_count: 1,
@@ -1148,7 +1147,7 @@ pub(crate) fn upload_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    gpu.queue.write_texture(
+    queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
             mip_level: 0,

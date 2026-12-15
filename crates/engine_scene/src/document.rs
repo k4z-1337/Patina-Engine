@@ -89,9 +89,17 @@ impl PrefabDocument {
     /// Atomically writes an authored prefab to disk.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
+        self.save_with_text(path).map(drop)
+    }
+
+    /// Return the exact bytes we wrote so an open draft can check its next
+    /// save without a second serialization or a racy read after replacement.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn save_with_text(&self, path: &Path) -> Result<String, SceneSdkError> {
         let text = self.to_json_pretty()?;
         write_replacement(path, |file| file.write_all(text.as_bytes()))
-            .map_err(|err| SceneSdkError::Io(err.to_string()))
+            .map_err(|err| SceneSdkError::Io(err.to_string()))?;
+        Ok(text)
     }
 
     /// Adds or replaces a default component JSON object on this prefab.

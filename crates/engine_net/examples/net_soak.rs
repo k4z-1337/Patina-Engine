@@ -10,8 +10,12 @@
 //! ```text
 //! net_soak --ready-file ready.json --bots 12 --ws-bots 4 --duration-secs 7200 \
 //!     [--server-addr 10.99.0.1:4433] [--ws-url ws://10.99.0.1:4434/] \
-//!     [--metrics-addr 10.99.0.1:9100] [--profile-file profile.txt]
+//!     [--metrics-addr 10.99.0.1:9100] [--profile-file profile.txt] [--join-events]
 //! ```
+//!
+//! `--join-events` adds a `soak_welcome` and a `soak_first_state` JSON line per join.
+//! Times are milliseconds since the bots started. Bot numbers start at 1. A welcome's
+//! `resumed` marks a resume attempt, so compare player IDs to check identity.
 //!
 //! `net_soak --verify-replay replay.json` replays a journal `patina-net-server --export-replay`
 //! wrote and prints the verification as JSON, exiting non-zero if it does not verify.
@@ -41,6 +45,7 @@ const TICK_HZ: u64 = 60;
 const RECONNECT_AFTER_MS: u64 = 1_000;
 
 struct Args {
+    join_events: bool,
     ready_file: String,
     server_addr: Option<String>,
     ws_url: Option<String>,
@@ -54,6 +59,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
+        join_events: false,
         ready_file: String::new(),
         server_addr: None,
         ws_url: None,
@@ -67,6 +73,11 @@ fn parse_args() -> Result<Args, String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < raw.len() {
+        if raw[i] == "--join-events" {
+            args.join_events = true;
+            i += 1;
+            continue;
+        }
         let value = raw
             .get(i + 1)
             .cloned()
@@ -169,15 +180,23 @@ impl ByTransport {
     }
 }
 
+/// Counts from one in-memory collection fit u64 on all supported targets.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).expect("collection length fits u64")
+}
+
 fn percentiles(samples: &[u64]) -> Value {
     if samples.is_empty() {
         return json!({ "samples": 0 });
     }
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
-    let at = |q: usize| sorted[(sorted.len() - 1) * q / 1000];
+    let at = |q: usize| {
+        let last = sorted.len() - 1;
+        sorted[(last / 1000) * q + (last % 1000) * q / 1000]
+    };
     json!({
-        "samples": sorted.len(),
+        "samples": count(sorted.len()),
         "p50": at(500),
         "p95": at(950),
         "p99": at(990),
@@ -201,6 +220,7 @@ impl Transport {
 }
 
 struct Bot {
+    id: u32,
     ws: bool,
     nonce_seed: u8,
     link: Option<(Transport, SessionClient)>,
@@ -215,12 +235,47 @@ struct Bot {
 }
 
 struct Ctx {
+    join_events: bool,
     target: SessionTarget,
     invite: PinnedInviteCode,
     ws_url: Option<String>,
 }
 
 impl Bot {
+    fn new(id: u32, ws: bool) -> Self {
+        Self {
+            id,
+            ws,
+            nonce_seed: u8::try_from((id - 1) % 251).expect("remainder fits u8") + 1,
+            link: None,
+            started_connect_ms: 0,
+            reconnect_at_ms: Some(0),
+            welcomed: false,
+            player: None,
+            resume_secret: None,
+            tick: 0,
+            last_state_ms: None,
+            min_offset_ms: None,
+        }
+    }
+
+    /// Called before applying the event, while we still know how this bot connected.
+    fn join_event(&self, event: &SessionEvent, now_ms: u64) -> Option<Value> {
+        match event {
+            SessionEvent::Welcomed { player, .. } => Some(json!({
+                "event": "soak_welcome", "bot": self.id, "player": player.0,
+                "now_ms": now_ms, "resumed": self.resume_secret.is_some(),
+            })),
+            SessionEvent::State { tick, .. } if self.welcomed && self.last_state_ms.is_none() => {
+                Some(json!({
+                    "event": "soak_first_state", "bot": self.id, "player": self.player?,
+                    "now_ms": now_ms, "tick": tick,
+                }))
+            }
+            _ => None,
+        }
+    }
+
     fn connect(&mut self, ctx: &Ctx, now_ms: u64, tally: &mut Tally) {
         self.started_connect_ms = now_ms;
         self.welcomed = false;
@@ -299,11 +354,18 @@ impl Bot {
             }
         }
         session.poll(transport.adapter(), now_ms, events);
+        let new_secret = session.session().resume_secret;
         let mut lost = None;
         for event in events.drain(..) {
+            if ctx.join_events
+                && let Some(line) = self.join_event(&event, now_ms)
+            {
+                println!("{line}");
+            }
             match event {
                 SessionEvent::Welcomed { player, .. } => {
                     self.welcomed = true;
+                    self.last_state_ms = None;
                     tally.welcomes += 1;
                     tally
                         .welcome_ms
@@ -316,7 +378,7 @@ impl Bot {
                         }
                     }
                     self.player = Some(player.0);
-                    self.resume_secret = session.session().resume_secret;
+                    self.resume_secret = new_secret;
                     self.min_offset_ms = None;
                 }
                 SessionEvent::State { tick, .. } => {
@@ -466,28 +528,17 @@ fn run() -> Result<(), String> {
         invite.addr.clone_from(addr);
     }
     let ctx = Ctx {
+        join_events: args.join_events,
         target: session_target(&ready)?,
         invite,
         ws_url: args.ws_url.clone(),
     };
 
-    let total = args.bots + args.ws_bots;
-    let mut bots: Vec<Bot> = (0..total)
-        .map(|i| Bot {
-            ws: i >= args.bots,
-            // Distinct nonces per bot; the value only needs to differ.
-            nonce_seed: u8::try_from(i % 251).unwrap_or(0) + 1,
-            link: None,
-            started_connect_ms: 0,
-            reconnect_at_ms: Some(0),
-            welcomed: false,
-            player: None,
-            resume_secret: None,
-            tick: 0,
-            last_state_ms: None,
-            min_offset_ms: None,
-        })
-        .collect();
+    let total = args
+        .bots
+        .checked_add(args.ws_bots)
+        .ok_or("combined bot count exceeds u32")?;
+    let mut bots: Vec<Bot> = (1..=total).map(|id| Bot::new(id, id > args.bots)).collect();
 
     let started = Instant::now();
     let metrics = args
@@ -595,7 +646,7 @@ fn run() -> Result<(), String> {
         "duration_secs": args.duration_secs,
         "quic_bots": args.bots,
         "ws_bots": args.ws_bots,
-        "bots_welcomed_at_end": bots.iter().filter(|b| b.welcomed).count(),
+        "bots_welcomed_at_end": count(bots.iter().filter(|b| b.welcomed).count()),
         "per_profile": per_profile.iter().map(|(k, v)| (k.clone(), v.to_json())).collect::<BTreeMap<_, _>>(),
         "overall": overall.to_json(),
         // A fresh scrape: the run is over, so waiting for it stalls nothing.
@@ -617,7 +668,7 @@ fn print_interval(
         "event": "soak_interval",
         "t_secs": now_ms / 1_000,
         "profile": profile,
-        "bots_welcomed": bots.iter().filter(|b| b.welcomed).count(),
+        "bots_welcomed": count(bots.iter().filter(|b| b.welcomed).count()),
         "client_late_ticks": late_ticks,
         "tally": tally.to_json(),
         "server": latest(metrics),
@@ -637,12 +688,46 @@ fn verify_replay(path: &str) -> Result<bool, String> {
             "event": "replay_verification",
             "format_version": journal.format_version,
             "sim_id": journal.sim_id,
-            "frames": journal.frames.len(),
-            "journal_bytes": text.len(),
+            "frames": count(journal.frames.len()),
+            "journal_bytes": count(text.len()),
             "result": result,
         })
     );
     Ok(result.verified)
+}
+
+#[test]
+fn join_trace_distinguishes_bots_and_omits_secrets_and_state_payloads() {
+    let mut bot = Bot::new(252, false);
+    let player = u64::MAX;
+    let welcome = SessionEvent::Welcomed {
+        player: engine_net::PlayerId(player),
+        controlled_entity: None,
+        replication_epoch: 2,
+    };
+    let state = SessionEvent::State {
+        tick: 99,
+        payload: vec![42],
+    };
+    assert_eq!(bot.join_event(&welcome, 5).unwrap()["resumed"], false);
+    assert!(bot.join_event(&state, 6).is_none());
+    bot.resume_secret = Some([13; 16]);
+    assert_eq!(
+        bot.join_event(&welcome, 20),
+        Some(json!({
+            "event": "soak_welcome", "bot": 252, "player": player, "now_ms": 20, "resumed": true
+        }))
+    );
+    bot.welcomed = true;
+    bot.player = Some(player);
+    assert_eq!(
+        bot.join_event(&state, 21),
+        Some(json!({
+            "event": "soak_first_state", "bot": 252, "player": player, "now_ms": 21, "tick": 99
+        }))
+    );
+    bot.last_state_ms = Some(21);
+    assert!(bot.join_event(&state, 22).is_none());
 }
 
 fn main() -> std::process::ExitCode {

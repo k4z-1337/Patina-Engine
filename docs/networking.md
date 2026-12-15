@@ -150,29 +150,40 @@ group and records what the server observed.
 
 ### Loopback cost
 
-Linux x86-64, Ryzen 7 9700X, release builds, shared host. The baseline was the
-Ring provider at `c39a75a`. Each column gives the median, p95 and p99 pooled across
+Linux x86-64, Ryzen 7 9700X, Rust 1.98.1 release builds on a shared host. Both
+builds include main at `723a9a6`. The control adds just the measurement tests from
+`c39a75a` to that revision. Each column gives the median, p95 and p99 pooled across
 the runs. Times are in microseconds. These are local measurements on the branch.
 
 | Measurement | Ring | AWS-LC with hybrid |
 |---|---:|---:|
-| Fresh client ready (µs) | 945 / 3,089 / 5,553 | 910 / 3,796 / 5,894 |
-| Setup traffic, both directions (bytes) | 15,581 / 15,613 / 15,623 | 17,987 / 18,015 / 18,023 |
-| One unreliable input (µs) | 8.53 / 240 / 1,010 | 8.59 / 146 / 1,040 |
+| Fresh client ready (µs) | 661 / 1,994 / 3,535 | 764 / 2,585 / 3,373 |
+| Setup traffic, both directions (bytes) | 15,587 / 15,617 / 15,623 | 17,987 / 18,017 / 18,023 |
+| One unreliable input (µs) | 7.805 / 13.936 / 35.717 | 7.884 / 15.409 / 38.602 |
 | One input, sent UDP payload (bytes) | 54 / 54 / 64 | 54 / 54 / 64 |
-| Burst of 64, average µs per input | 0.471 / 3.82 / 17.86 | 0.486 / 2.21 / 15.06 |
+| Burst of 64, average µs per input | 0.422 / 0.770 / 1.271 | 0.424 / 0.884 / 5.818 |
 
 Each build opened 200 fresh connections. Ready time includes adapter and thread
 startup. The client counted UDP payload through 50 ms of quiet after connection,
 including QUIC acknowledgements, tickets and MTU probes. This measures setup
-traffic beyond the TLS handshake. Median setup grew by 2,406 bytes and two UDP
+traffic beyond the TLS handshake. Median setup grew by 2,400 bytes and two UDP
 datagrams. The steady-state test timed send through validated server receipt
 of 40,000 individual 25-byte movement frames and 40,000 bursts per build.
-Burst timings divide total delivery time by 64. The single-input byte distribution
-stayed the same. Latency varied across blocks and repeats, especially in the tails.
-These results cannot establish a latency bound for gameplay or adverse networks.
+Burst timings divide total delivery time by 64. Both builds sent a median 54 bytes per individual input
+and 28.81 bytes per input in a burst. The hybrid run had higher pooled p95 and p99
+delivery times, particularly for bursts. Median delivery times differed by less than
+0.1 µs. The tail varied widely across blocks. These measurements leave steady-state
+latency non-regression unproven, especially under load.
 
-Build each revision with
+In a separate 150 s FPS game on the loopback relay, all 12 bots resumed their
+original player after a 15 s outage. First state arrived 2,186–2,419 ms after
+restoration. Across 94,311 consecutive state intervals within sessions, p95
+and p99 were both 34 ms, the same as in the earlier Ring run on the resume
+branch. The relay adds seeded loss and jitter. Real packet arrival order varies
+and the two runs used different revisions, so this is a gameplay check only.
+
+For the control, apply just the two Rust files from the diff of `c39a75a`
+to `723a9a6`. Build each revision with
 `cargo test --locked --release -p engine_net --features quic --lib --no-run`
 and keep the printed test executables as `target/before` and `target/after`.
 Run the following from the newer checkout with no competing builds. Select
@@ -216,12 +227,91 @@ transport's slots and lock players out.
 A refused peer gets a `Reject` and is disconnected with the reason
 `rejected: <code>: <detail>`, because some transports drop unsent data when they close.
 
+To rejoin as the same player, use `SessionClient::resuming` with the secret from the latest
+`Welcome`. The dedicated host starts `ServerPolicy::resume_ttl_ms` (120 s by default) when
+it observes the transport disconnect. Time spent playing does not count against that window.
+Custom hosts should pass the disconnect time to `ServerSessionManager::on_disconnected_at`.
+The untimed `on_disconnected` uses the last message time for that peer.
+
+The server keeps up to 4,096 pending resumes. If all records are still live after expiry
+cleanup, the next disconnected player gets no resume slot. The server keeps the existing
+windows and increments `resume_capacity_drops` in its JSON metrics
+(`patina_net_resume_capacity_drops_total` in Prometheus). This counter has no player or
+token labels. Duplicate disconnects and disabled resume windows do not increment it.
+
+A successful resume keeps the player and
+session IDs, increments the replication epoch and issues a new single-use secret. The game
+admits the player again and decides what happens to their avatar. A secret for a still-active
+peer, a peer removed by the host's integrity hook, or an expired or consumed resume returns
+`ResumeInvalid`. A refused placement leaves the original deadline in force.
+
 Clients use `SessionClient` over any transport: it sends `ClientHello` when the transport
 connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` and
 `Disconnected` events. `patina-net-server` prints what clients need in its ready line: `session`
 (protocol version, schema and content hashes as 16-digit hex strings, mode ID). It also prints
 `"authenticator": "allow_all_local_dev"`, because the binary has no game authenticator, and
 `allow_unencrypted`, which is true only when its WebSocket fallback is bound to loopback.
+
+### Checking QUIC resume on Linux loopback
+
+Run this from the repository root with a new output directory.
+
+```sh
+cargo build --locked --release -p engine_net --features quic --bin patina-net-server --example net_soak
+python3 tools/net_verify/resume_loopback.py target/resume-trial
+```
+
+The driver starts an FPS server and 12 bots on ephemeral localhost ports. A userspace UDP
+relay draws 1% loss and 10–30 ms delay per direction with seed 3073, then drops both
+directions from second 125 through second 140. This ages the original welcome past the
+120-second window before the outage. Scheduling and arrival order vary across runs.
+
+`net_soak --join-events` adds the welcome and first received state for each connection to
+the usual JSON lines. The driver checks the same player came back using a resume, received
+new state and sent input. In `report.json`, `welcome_ms` and `state_ms` measure from the
+scheduled restoration using the client clock, which starts just after the relay clock.
+Allow for process startup and the 60 Hz polling interval. The ordinary `welcome_ms` tally
+instead measures from the most recent connection attempt.
+
+The driver stops the dedicated host after 150 seconds, verifies its retained journal
+with `net_soak --verify-replay` and checks it covers pre-outage inputs, disconnects,
+the returning players and their new inputs. The journal holds at most 2,048 frames.
+The separate `resume_adverse` test advances simulated time on a seeded BadMobile link
+to deliver a ticket 1 ms before expiry and exactly at expiry. The `quic_resume_replay`
+test removes an accepted move to check the verifier reports the first divergent tick.
+
+### Beacon Pair
+
+[Beacon Pair](../crates/engine/examples/beacon_pair.rs)
+runs a Patina game in each of two browser windows. Both join the same local dedicated server.
+Build with the matching wasm-bindgen CLI and launch with Node from the repository root.
+
+```sh
+cargo build --locked -p engine_net --features quic --bin patina-net-server
+cargo build --locked -p engine --example beacon_pair --no-default-features --features net,render,input --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir target/beacon-pair target/wasm32-unknown-unknown/debug/examples/beacon_pair.wasm
+node tools/net_verify/beacon_pair.mjs target/debug/patina-net-server target/beacon-pair play
+```
+
+Open the printed URL in two visible windows. Click a board to focus it. The white pointer marks
+your robot. Tap an arrow once per tile, waiting for each move to finish. Land the teal robot on
+the upper left pad and the coral robot on the lower right pad. The diamond turns gold while both
+occupy their pads. Stop with Ctrl+C and restart the launcher for a fresh pair.
+
+The game sends movement inputs through `SessionClient`. Patina sprites, the local pointer and
+the shared win condition use the server's replicated positions. The server runs its built-in
+movement simulation. The pads and beacon are visual rules in the game. The launcher binds only
+to loopback with a pinned development certificate and no game authentication. `FallbackClient`
+tries WebTransport first and can fall back to unencrypted local WebSocket after three seconds.
+The console reports the selected path. The example assumes two players and a local connection.
+Lost inputs can shorten a move.
+
+With Playwright Chromium installed, point `PATINA_PLAYWRIGHT_ROOT` at the directory containing
+`node_modules/playwright`. Replace `play` with `webgpu` and then `webgl2` for the two-window test.
+Set `PATINA_SOFTWARE_GPU=1` for software adapters. Each run checks both WebTransport joins,
+the selected rendering backend in both windows, two active peers in server metrics, and the
+presented canvas pixels after each key press. Screenshots go to `target/beacon-proof`. The
+separate `browser_session.mjs` probe exercises the dropped-UDP fallback.
 
 ### Running your game's simulation (`DedicatedSimHook`)
 
@@ -248,21 +338,33 @@ players whose inputs the integrity hook rejects, steps, and sends snapshots. Cha
 outside of inputs, such as spawning a pickup or taking over a player from another shard, with
 `host.edit_sim(|sim| ...)`, so the journal records the state after the change.
 
-The host records a version 3 `NetReplayJournal`: the `sim_id`, a starting checkpoint, and per
-tick the joins, inputs, leaves and edits in the order the simulation received them, then the
-checksum. `verify_and_bisect_replay_with(&journal, &mut sim)` replays it with a fresh `sim` and
-returns the first tick whose checksum differs, with that tick's events.
-`verify_and_bisect_replay` replays journals of the built-in simulation and versions 1 and 2, and
-reports a game's journal as `unverifiable`. Input payloads are recorded as sent, so do not put
-anything in an input that must not appear in a replay file.
+The host starts a version 3 `NetReplayJournal` with a simulation ID and an initial checkpoint.
+Each frame holds the joins, inputs, leaves and edits in order, followed by the tick checksum.
+Recording the first `Patch` event advances the recording to version 4. The reader accepts
+versions 1 to 4 and refuses newer ones. Recordings are evidence of one run
+and are never rewritten by project upgrades.
+
+For `edit_sim` the host captures the checkpoint before and after the edit. A patch stores changed
+byte ranges and can move an unchanged suffix after an insertion or deletion. If a full restore
+is as small or smaller, the host keeps it. Game hooks need to reproduce the same checkpoint bytes
+at the same point in the event stream. During replay, the verifier applies each patch to a fresh
+capture at that point and checks the resulting SHA-256 before restoring it. A malformed range
+or a mismatched result stops verification. Capturing and comparing large checkpoints still takes
+time even for a one-byte edit.
+
+Use `verify_and_bisect_replay_with(&journal, &mut sim)` with a fresh simulation to locate the
+first tick whose checksum differs. `verify_and_bisect_replay` supports the built-in simulation
+and legacy formats 1 and 2. It reports a custom game's journal as `unverifiable` without that
+game's simulation. Never put private data in inputs or checkpoints.
 
 The journal keeps the newest `max_frames` ticks (2,048 by default) and at most 16 MiB of
 recorded events, whichever is less. It takes a checkpoint every `max_frames / 32` ticks (1 to
-64) and drops old ticks up to one. A tick that records more than 64 KiB, such as a large world
-edit, starts the journal again from the state after it (`journal_restarts()`). If the simulation
-cannot give a checkpoint, recording stops and `journal_error()` says why; play goes on. Loading
-refuses bundles over 32 MiB, mixed version 2 and 3 data, an invalid `sim_id`, and inputs,
-checkpoints or ticks over their caps.
+64) and drops old ticks up to one. A tick that records more than 64 KiB, such as an edit that
+replaces most of a large world, starts the journal again from the state after it
+(`journal_restarts()`). If the simulation cannot give a checkpoint after an edit, recording
+stops and `journal_error()` says why. Play continues. Loading refuses bundles over 32 MiB,
+legacy rosters mixed with simulation events, patches before version 4, an invalid `sim_id`,
+and inputs, checkpoints or ticks over their caps.
 
 ### Falling back when UDP is blocked
 
@@ -397,11 +499,20 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     verified, tampered tick-18 bisected cleanly to `first_divergent_tick = Some(18)`, and optional
     game-owned `IntegrityHook` seam verified (`NoOpIntegrityHook` default +
     `ReplayReviewIntegrityHook` flagging/refusal + 4 KiB payload cap).
-  - The version 3 journal a dedicated host records, for a 30-tick match of the built-in
+  - The version 3 reference journal, for a 30-tick match of the built-in
     simulation with two joins, a world edit and a leave: `11,048 B` JSON, digest
     **`b427a5805858d687…`** on native and `wasm32-wasip1` (`sim_*` fields of the report), clean
     replay 30/30, tampered tick 18 bisected to `Some(18)`. Studio shows it as a second line under
     **Replay Evidence**.
+  - Version 4 on Homebase (AMD Ryzen 7 9700X, release). One position edit
+    per tick on 1,800 entities cost **220/384/394 µs p50/p95/p99** in `edit_sim` across
+    512 samples after 32 warm-up ticks (2026-12-15; a rerun at merge measured 212/240/259 µs). The edit cost 164 bytes against the event budget.
+    All 544 frames replayed. This measures recording the edit, excluding the server step
+    and network I/O. Reproduce with `cargo test --release -p engine_net --lib large_world_edit_cost -- --ignored --nocapture`.
+  - In the 24-tick regression with a player sending input, version 3 restarted every tick
+    on a 68,422-byte starting checkpoint. The patched journal kept all 24 frames with
+    zero restarts. Native and wasm32-wasip1 produced identical 101,437-byte JSON and
+    canonical digest `76f533cc2ca6ebad…`.
   - Recording cost (Homebase, Ryzen 7 9700X, release, `v3_journal_cost`): with 64 players each
     sending an input every tick and 1,024 entities, a host step takes about 2.0 ms at p50 with
     recording on or off, before and after the 2,048-frame cap; the difference is within
@@ -502,8 +613,7 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
-- The version 2 journal's canonical digest leaves out the starting roster and entities. Version 3, which the host now writes, covers every field.
-- A world edit through `edit_sim` records the whole state. On a world over about 48,000 bytes of checkpoint (about 1,200 built-in entities), every edit restarts the journal, so a host that edits a large world every tick keeps no replay history. The built-in simulation's checkpoint holds at most about 6,800 entities; past that, recording stops.
+- Version 2's canonical digest omits the starting roster and entities. Version 3 covers the simulation checkpoint and events but omits the impairment profile and frame retention limit. Version 4 includes those header fields too. Older digests stay unchanged.
+- A tick over the 64 KiB event limit still restarts recording. Checkpoints over 256 KiB stop recording (about 6,800 built-in entities).
 - `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
-- The browser players in `browser_session.mjs` are the `net_probe` test client, not a game example.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.

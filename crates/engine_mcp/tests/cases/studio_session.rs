@@ -542,7 +542,7 @@ fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
     );
 
     // One undo: the agent takes back the person's edit, then saves.
-    let (_c, saved) = agent(&mut studio, c, |c| {
+    let (c, saved) = agent(&mut studio, c, |c| {
         let undone = c.call(
             "prefab_edit",
             json!({"path": CRATE, "expected_revision": now["revision"], "dry_run": false,
@@ -592,4 +592,373 @@ fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
         serde_json::from_str(&std::fs::read_to_string(root.join(CRATE)).unwrap()).unwrap();
     assert_eq!(file["category"], "Mine");
     assert_eq!(file["components"]["engine.collider2d"]["sensor"], true);
+
+    // An agent unsets the person's stored field. The person can undo it.
+    let revision = studio
+        .prefab_drafts
+        .get(CRATE)
+        .unwrap()
+        .revision()
+        .to_string();
+    let (_c, unset) = agent(&mut studio, c, |c| {
+        c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision": revision, "dry_run": false,
+                "op": "unset_field", "component":"engine.collider2d", "field":"sensor"}),
+            true,
+        )
+    });
+    let draft = studio.prefab_drafts.get(CRATE).unwrap();
+    assert_eq!(unset["revision"], draft.revision().to_string());
+    assert!(
+        draft.value().components["engine.collider2d"]
+            .get("sensor")
+            .is_none()
+    );
+    studio
+        .prefab_drafts
+        .apply(CRATE, None, PrefabOp::Undo, &registry, None, false)
+        .unwrap();
+    assert!(!studio.prefab_drafts.get(CRATE).unwrap().dirty());
+}
+
+#[test]
+fn an_agent_reloads_studios_prefab_and_the_person_can_undo() {
+    use super::prefab_edit::{CRATE, write_crate};
+    use engine_scene::drafts::PrefabOp;
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            write_crate(root);
+        });
+    studio.open_project_file(CRATE);
+    let registry = studio.registry.clone();
+    let edit = studio
+        .prefab_drafts
+        .apply(
+            CRATE,
+            None,
+            PrefabOp::Category("Person".into()),
+            &registry,
+            None,
+            false,
+        )
+        .unwrap();
+    let file = root.join(CRATE);
+    let mut disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    disk["category"] = json!("Disk");
+    std::fs::write(&file, serde_json::to_vec(&disk).unwrap()).unwrap();
+    let revision = edit.draft.revision().to_string();
+    let go = |c: &mut super::Client, dry| {
+        c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision":revision, "op":"reload","dry_run":dry}),
+            true,
+        )
+    };
+    let (c, preview) = agent(&mut studio, c, |c| go(c, true));
+    assert_eq!(preview["definition"], disk);
+    assert_eq!(studio.prefabs.get("prop.crate").unwrap().category, "Props");
+    let (_c, outcome) = agent(&mut studio, c, |c| go(c, false));
+    assert_eq!(outcome["saved"], true);
+    assert_eq!(studio.prefabs.get("prop.crate").unwrap().category, "Disk");
+    assert!(
+        studio
+            .console
+            .iter()
+            .any(|e| e.text.contains("An agent reloaded prefab"))
+    );
+    let undone = studio
+        .prefab_drafts
+        .apply(CRATE, None, PrefabOp::Undo, &registry, None, false)
+        .unwrap();
+    assert_eq!(undone.draft.value().category, "Person");
+    assert!(undone.draft.dirty());
+    studio.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert_eq!(studio.last_error_banner, None);
+    let written: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(written["category"], "Person");
+    assert_eq!(written["x_tool"], disk["x_tool"]);
+}
+
+#[test]
+fn shared_trash_undo_restores_dirty_prefabs_without_overwriting_the_file() {
+    use super::prefab_edit::{CRATE, write_crate};
+    use engine_scene::drafts::PrefabOp;
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            write_crate(root);
+        });
+    let file = root.join(CRATE);
+    let bytes = std::fs::read(&file).unwrap();
+    let action = |c: &mut super::Client, trash: bool, ok| {
+        let mut args = json!({"op":"undo","expected_revision":revision(c),"dry_run":false});
+        if trash {
+            args["op"] = json!("trash");
+            args["path"] = json!(CRATE);
+        }
+        c.call("project_file_edit", args, ok)
+    };
+    // An agent's draft is held by Studio even when the person has no prefab tab.
+    let (c, _) = agent(&mut studio, c, |c| {
+        let draft = c.call("prefab_read", json!({"path":CRATE}), true);
+        c.call(
+            "prefab_edit",
+            json!({"op":"category","text":"Agent","path":CRATE,
+            "expected_revision":draft["revision"],"dry_run":false}),
+            true,
+        );
+        action(c, true, true)
+    });
+    assert!(!studio.prefab_drafts.contains(CRATE));
+    assert!(!file.exists());
+    studio.undo_file_operation().unwrap();
+    assert_eq!(
+        studio.prefab_drafts.get(CRATE).unwrap().value().category,
+        "Agent"
+    );
+    assert!(studio.is_project_path_dirty(CRATE));
+    studio.open_project_file(CRATE);
+    let (c, refused) = agent(&mut studio, c, |c| action(c, true, false));
+    assert_eq!(refused["code"], "file_open_in_studio");
+    studio.tick_autosave(61.0);
+    let sidecar = engine_scene::document::autosave_path_for(&file);
+    let copy = std::fs::read(&sidecar).unwrap();
+    let registry = studio.registry.clone();
+    studio
+        .prefab_drafts
+        .apply(
+            CRATE,
+            None,
+            PrefabOp::Category("Person".into()),
+            &registry,
+            None,
+            false,
+        )
+        .unwrap();
+    studio.trash_project_file(CRATE).unwrap();
+    assert!(!studio.prefab_drafts.contains(CRATE));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), copy);
+    // A newly occupied destination refuses undo, without consuming the record.
+    std::fs::write(&file, b"other").unwrap();
+    assert!(studio.undo_file_operation().is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"other");
+    std::fs::rename(&file, root.join("other.txt")).unwrap();
+    let (_c, restored) = agent(&mut studio, c, |c| {
+        action(c, false, true);
+        c.call("prefab_read", json!({"path":CRATE}), true)
+    });
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(restored["definition"]["category"], "Person");
+    assert_eq!(restored["saved"], false);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), copy);
+    // The restored draft still protects even formatting-only changes.
+    let mut formatted = bytes.clone();
+    formatted.push(b' ');
+    std::fs::write(&file, &formatted).unwrap();
+    let drafts = &mut studio.prefab_drafts;
+    assert_eq!(
+        drafts
+            .save(&root, CRATE, None, &registry, false)
+            .unwrap_err()
+            .code,
+        "prefab_changed_on_disk"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), formatted);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), copy);
+    std::fs::write(&file, &bytes).unwrap();
+    drafts.save(&root, CRATE, None, &registry, false).unwrap();
+    assert!(!sidecar.exists());
+}
+
+const BELL: &str = "sounds/bell.wav";
+
+#[test]
+fn a_person_and_an_agent_share_unsaved_loop_points() {
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            std::fs::create_dir_all(root.join("sounds")).unwrap();
+            std::fs::write(root.join(BELL), super::sound_loop::wav(8)).unwrap();
+        });
+    let side = root.join(BELL).with_added_extension("meta.json");
+    let (c, edited) = agent(&mut studio, c, |c| {
+        let tools = c.rpc("tools/list", json!({}));
+        let tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "sound_loop")
+            .unwrap();
+        assert!(
+            tool["inputSchema"]["properties"]["op"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("save"))
+        );
+        let read = bell(c);
+        let mut args = json!({"op":"set","path":BELL,"loop":[1,6],"expected_revision":read["revision"],"dry_run":true});
+        let preview = c.call("sound_loop", args.clone(), true);
+        assert_eq!(preview["loop"], json!([1, 6]));
+        assert_eq!(bell(c), read);
+        args["dry_run"] = json!(false);
+        c.call("sound_loop", args, true)
+    });
+    assert!(
+        !side.exists(),
+        "a hosted set must leave the unsaved edit in Studio"
+    );
+    assert!(studio.is_project_path_dirty(BELL));
+    let draft = &studio.loop_drafts[BELL];
+    assert_eq!(draft.range(), [1, 6]);
+    assert_eq!(edited["revision"], draft.revision().to_string());
+    assert_eq!(edited["saved"], false);
+    assert_eq!(draft.history(), (1, 0));
+    studio.open_project_file(BELL);
+    assert_eq!(studio.undo().unwrap().as_deref(), Some("Edit loop points"));
+    assert!(!studio.is_project_path_dirty(BELL));
+    let (c, after_undo) = agent(&mut studio, c, bell);
+    assert_eq!(after_undo["loop"], json!([0, 8]));
+    assert_eq!(after_undo["redo"], "1");
+
+    // One drag in the tab, one undo by the agent. Preview and stale writes
+    // must leave the recovery file alone.
+    let d = studio.loop_drafts.get_mut(BELL).unwrap();
+    d.edit(0, 2, true);
+    d.edit(0, 3, true);
+    d.finish_drag();
+    let revision = d.revision().to_string();
+    studio.tick_autosave(61.0);
+    let copy = engine_scene::document::autosave_path_for(&side);
+    assert!(copy.is_file());
+    let listed = serde_json::to_value(studio.unsaved_drafts()).unwrap();
+    let (c, undone) = agent(&mut studio, c, |c| {
+        let now = bell(c);
+        assert_eq!(now["loop"], json!([3, 8]));
+        assert_eq!(now["revision"], revision);
+        assert_eq!(now["undo"], "1");
+        assert_eq!(c.call("unsaved_drafts", json!({}), true)["drafts"], listed);
+        assert_eq!(listed[0]["kind"], "sound_loop");
+        let stale = loop_op(c, &edited, "undo", false, false);
+        assert_eq!(stale["code"], "revision_conflict");
+        assert_eq!(stale["actual"], revision);
+        let preview = loop_op(c, &now, "undo", true, true);
+        assert_eq!(preview["loop"], json!([0, 8]));
+        assert!(copy.is_file());
+        assert_eq!(bell(c), now);
+        loop_op(c, &now, "undo", false, true)
+    });
+    assert_eq!(studio.loop_drafts[BELL].range(), [0, 8]);
+    assert!(!copy.exists() && !side.exists());
+    let (c, redone) = agent(&mut studio, c, |c| loop_op(c, &undone, "redo", false, true));
+    assert_eq!(studio.loop_drafts[BELL].range(), [3, 8]);
+    studio.tick_autosave(61.0);
+    assert!(copy.is_file());
+    let (c, saved) = agent(&mut studio, c, |c| {
+        loop_op(c, &redone, "save", true, true);
+        assert!(copy.is_file() && !side.exists());
+        let saved = loop_op(c, &redone, "save", false, true);
+        let history = c.call("history_list", json!({}), true);
+        let actions: Vec<_> = history["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["tool"] == "sound_loop")
+            .collect();
+        assert_eq!(actions.len(), 4, "{actions:?}");
+        assert!(
+            actions
+                .iter()
+                .all(|a| a["tier"] == "write" && a["actor"].is_string())
+        );
+        saved
+    });
+    for action in ["opened", "edited", "saved"] {
+        let message = format!("An agent {action} loop points for `{BELL}`.");
+        assert!(
+            studio.console.iter().any(|e| e.text == message),
+            "{message}"
+        );
+    }
+    assert!(side.exists() && !copy.exists());
+    assert_eq!(saved["saved"], true);
+    assert!(!studio.is_project_path_dirty(BELL));
+    assert_eq!(
+        engine_sprite::project::sound_loop::read(&root, BELL)
+            .unwrap()
+            .range(),
+        [3, 8]
+    );
+    // A save from the other side uses the very same disk baseline.
+    let draft = studio.loop_drafts.get_mut(BELL).unwrap();
+    draft.edit(1, 7, false);
+    draft.save().unwrap();
+    let (_, now) = agent(&mut studio, c, bell);
+    assert_eq!(now["saved"], true);
+    assert_eq!(now["loop"], json!([3, 7]));
+}
+
+fn bell(c: &mut super::Client) -> Value {
+    c.call("sound_loop", json!({"op":"read","path":BELL}), true)
+}
+
+fn loop_op(c: &mut super::Client, draft: &Value, op: &str, dry: bool, ok: bool) -> Value {
+    c.call(
+        "sound_loop",
+        json!({"op":op,"path":BELL,"expected_revision":draft["revision"],"dry_run":dry}),
+        ok,
+    )
+}
+
+#[test]
+fn hosted_loop_recovery_survives_failed_saves() {
+    use std::fs;
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            fs::create_dir_all(root.join("sounds")).unwrap();
+            let path = root.join(BELL);
+            fs::write(&path, super::sound_loop::wav(8)).unwrap();
+            let side = path.with_added_extension("meta.json");
+            fs::write(&side, r#"{"volume_db":-2,"extra":42}"#).unwrap();
+            fs::write(
+                engine_scene::document::autosave_path_for(&side),
+                r#"{"loop_start_samples":1,"loop_end_samples":7}"#,
+            )
+            .unwrap();
+        });
+    let path = root.join(BELL);
+    let side = path.with_added_extension("meta.json");
+    let copy = engine_scene::document::autosave_path_for(&side);
+    let original = fs::read(&side).unwrap();
+    let (c, opened) = agent(&mut studio, c, bell);
+    assert_eq!(opened["recovered"], true);
+    assert_eq!(opened["loop"], json!([1, 7]));
+    assert_eq!(opened["undo"], "1");
+    let (c, ()) = agent(&mut studio, c, |c| {
+        for range in [[2, 2], [1, 9]] {
+            let err=c.call("sound_loop",json!({"op":"set","path":BELL,"loop":range,"expected_revision":opened["revision"],"dry_run":false}),false);
+            assert_eq!(err["code"], "sound_loop_refused");
+        }
+        fs::write(&path, super::sound_loop::wav(4)).unwrap();
+        for dry in [true, false] {
+            assert_eq!(
+                loop_op(c, &opened, "save", dry, false)["code"],
+                "sound_loop_refused"
+            );
+        }
+        assert_eq!(fs::read(&side).unwrap(), original);
+        fs::write(&path, super::sound_loop::wav(8)).unwrap();
+        fs::write(&side, b"{}").unwrap();
+        assert_eq!(
+            loop_op(c, &opened, "save", false, false)["code"],
+            "sound_loop_refused"
+        );
+        assert_eq!(fs::read(&side).unwrap(), b"{}");
+        assert_eq!(bell(c)["revision"], opened["revision"]);
+    });
+    assert!(copy.is_file() && studio.is_project_path_dirty(BELL));
+    fs::write(&side, original).unwrap();
+    let _ = agent(&mut studio, c, |c| loop_op(c, &opened, "save", false, true));
+    let metadata: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+    assert_eq!(metadata["extra"], 42);
+    assert_eq!(metadata["loop_end_samples"], 7);
+    assert!(!copy.exists());
 }

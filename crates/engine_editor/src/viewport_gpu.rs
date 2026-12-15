@@ -9,6 +9,7 @@
 //!   with Aseprite JSON frame-0 & slice-pivot parity, Y-sorted draw layers, and non-character missing-asset pins).
 
 mod imported;
+mod surfaces;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -772,6 +773,8 @@ const EXTERNAL_RECHECK: std::time::Duration = std::time::Duration::from_millis(5
 const EXTERNAL_MISSING_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct ExternalTextureGpu {
+    /// The `Rgba8UnormSrgb` texture, kept for surface materials to copy from.
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
@@ -918,6 +921,10 @@ pub struct WgpuViewportRenderer {
     external_scope: String,
     /// The light glow pass ([`VIEWPORT_GLOW_WGSL`]) and this frame's lights.
     glow: GlowPass,
+    /// The built-in atlas, kept for surface materials to copy from.
+    atlas_texture: wgpu::Texture,
+    /// Surface materials, shaded as the game shades them.
+    surfaces: surfaces::Surfaces,
 }
 
 /// Draws the scene's point and spot lights as the exported game's `PostLights` pass does.
@@ -1128,7 +1135,9 @@ impl WgpuViewportRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         queue.write_texture(
@@ -1283,6 +1292,8 @@ impl WgpuViewportRenderer {
             external_probes: HashMap::new(),
             external_scope: String::new(),
             glow,
+            atlas_texture: atlas_tex,
+            surfaces: surfaces::Surfaces::default(),
         }
     }
 
@@ -1321,8 +1332,9 @@ impl WgpuViewportRenderer {
         // Textures of a project or scene no longer open would otherwise stay on the GPU (and
         // their pixels in memory) for the rest of the session. Imports manage their own.
         if self.external_scope != scope_prefix {
+            // Surface pages (`surface::`) follow the project in `surfaces`.
             self.external_textures
-                .retain(|k, _| k.starts_with("import/"));
+                .retain(|k, _| k.starts_with("import/") || k.starts_with("surface::"));
             self.external_probes.clear();
             self.external_scope.clone_from(&scope_prefix);
         }
@@ -1437,6 +1449,33 @@ impl WgpuViewportRenderer {
         probe.missing || !probe.settled || probe.files.iter().any(|(p, t)| imported::stamp(p) != *t)
     }
 
+    /// The quad pipeline's bind group drawing from `texture`.
+    fn texture_bind_group(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("patina_external_texture_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                },
+            ],
+        })
+    }
+
     fn upload_external(
         &self,
         device: &wgpu::Device,
@@ -1461,7 +1500,9 @@ impl WgpuViewportRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         queue.write_texture(
@@ -1483,26 +1524,9 @@ impl WgpuViewportRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("patina_external_texture_bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
-                },
-            ],
-        });
+        let bg = self.texture_bind_group(device, &tex);
         ExternalTextureGpu {
+            texture: tex,
             bind_group: bg,
             width: w,
             height: h,
@@ -2073,6 +2097,11 @@ impl WgpuViewportRenderer {
             .as_ref()
             .map(|p| (p.elapsed_secs.max(0.0) * 1000.0) as u64);
         let mut drawables: Vec<DrawableEntity> = Vec::new();
+        // Entities with an authored 2D material, shaded below where it is a surface material.
+        let mut surface_materials: HashMap<
+            engine_scene::SceneEntityId,
+            engine_render::material::MaterialInstance2d,
+        > = HashMap::new();
 
         // Unified entity collector so Studio Edit and Studio Play (`PreviewSession`) resolve IDENTICAL sprites/props!
         let mut live_positions: HashMap<engine_scene::SceneEntityId, Vec2> = HashMap::new();
@@ -2243,6 +2272,16 @@ impl WgpuViewportRenderer {
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| extract_xy(&resolved));
+            // A tile surface filter's tiles are not drawn shaded here (see `surfaces`).
+            if let Some(raw) = resolved.get(engine_scene::material::COMPONENT)
+                && !resolved.contains_key(engine_scene::material::TILE_FILTER)
+                && let Ok(instance) = serde_json::from_value::<
+                    engine_render::material::MaterialInstance2d,
+                >(raw.clone())
+                && !instance.material.is_empty()
+            {
+                surface_materials.insert(id, instance);
+            }
             if let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
                 && let Ok(cfg) = serde_json::from_value::<engine_core::ParticleEmitterConfig2d>(
                     raw_particles.clone(),
@@ -2780,6 +2819,33 @@ impl WgpuViewportRenderer {
                     sample_oval_shadow: true,
                 },
             });
+        }
+
+        if !surface_materials.is_empty()
+            && let Some(root) = Self::infer_project_root(studio)
+        {
+            let mut shading = self.begin_surfaces();
+            for d in &mut drawables {
+                if let (Some(id), EntityVisual::Quad { atlas_key, uv, .. }) =
+                    (d.scene_id, &mut d.visual)
+                    && let Some(instance) = surface_materials.get(&id)
+                    && let Some(shaded) = self.shade_quad(
+                        device,
+                        queue,
+                        &mut shading,
+                        &root,
+                        instance,
+                        atlas_key.as_deref(),
+                        uv,
+                    )
+                {
+                    *atlas_key = Some(shaded);
+                }
+            }
+            self.finish_surfaces(queue, shading);
+        } else {
+            let shading = self.begin_surfaces();
+            self.finish_surfaces(queue, shading);
         }
 
         drawables.sort_by(|a, b| {
@@ -3779,8 +3845,8 @@ mod glow_tests {
                     let mut want = ink;
                     for l in lights {
                         let g = light_glow(w, l);
-                        for k in 0..3 {
-                            want[k] += 255.0 * l.color[k] * g;
+                        for (v, c) in want.iter_mut().zip(l.color) {
+                            *v += 255.0 * c * g;
                         }
                     }
                     for k in 0..3 {

@@ -1,24 +1,20 @@
 //! Cache authored frame-space albedo, then let the normal sprite, palette and tile
 //! ordering, shadow and lighting passes consume it using the original atlas coordinates.
-use super::{MaterialLibrary, Parameter, Stage};
-use crate::{
-    ExtractedSprite, GpuContext, SpriteBatcher, SpriteRect, post_registry::PostPassRegistry,
-};
+use super::{MaterialLibrary, Parameter, Stage, SurfaceParams};
+use crate::{ExtractedSprite, GpuContext, SpriteBatcher, post_registry::PostPassRegistry};
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     sync::Arc,
 };
-use wgpu::util::DeviceExt;
 
 /// Resolved shader version and uniform parameters. Equal applications can share an atlas.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SurfaceBinding {
     program: Arc<str>,
     version: u64,
-    lanes: [[u32; 4]; 2],
-    blend: u8,
+    params: SurfaceParams,
 }
 impl MaterialLibrary {
     pub fn surface(
@@ -36,17 +32,10 @@ impl MaterialLibrary {
             .as_ref()
             .filter(|d| d.stage == Stage::Surface)
             .ok_or_else(|| format!("{id} is not a ready surface material"))?;
-        let lanes = def.parameters(overrides)?.map(|c| c.map(f32::to_bits));
-        let blend = match def.blend {
-            super::Blend::Replace => 0,
-            super::Blend::Alpha => 1,
-            super::Blend::Add => 2,
-        };
         Ok(SurfaceBinding {
             program: format!("material/{id}").into(),
             version: entry.generation,
-            lanes,
-            blend,
+            params: SurfaceParams::new(def, overrides)?,
         })
     }
     pub fn entity_surface(&self, entity: engine_core::Entity) -> Option<&SurfaceBinding> {
@@ -221,15 +210,14 @@ impl SurfaceCache {
                     let encoder = encoder.get_or_insert_with(|| {
                         gpu.device.create_command_encoder(&Default::default())
                     });
-                    let row = sprite.palette.as_ref().map_or(-1., |p| p.row as f32);
-                    paint(
-                        gpu,
+                    super::shade::paint(
+                        &gpu.device,
                         encoder,
                         layout,
                         program,
-                        binding,
+                        &binding.params,
                         rect,
-                        row,
+                        sprite.palette.as_ref().map(|p| p.row),
                         [&input, &palette],
                         &page.view,
                     );
@@ -255,80 +243,4 @@ impl SurfaceCache {
         self.warned_budget = exceeded;
         output
     }
-}
-#[allow(clippy::too_many_arguments)]
-fn paint(
-    gpu: &GpuContext,
-    enc: &mut wgpu::CommandEncoder,
-    layout: &wgpu::BindGroupLayout,
-    program: &crate::post_registry::CustomProgram,
-    binding: &SurfaceBinding,
-    rect: SpriteRect,
-    row: f32,
-    [source, palette]: [&wgpu::TextureView; 2],
-    target: &wgpu::TextureView,
-) {
-    let mut uniform = [[0f32; 4]; 35];
-    uniform[0] = binding.lanes[1].map(f32::from_bits);
-    uniform[1] = binding.lanes[0].map(f32::from_bits);
-    uniform[2] = [
-        rect.x as f32,
-        rect.y as f32,
-        rect.width as f32,
-        rect.height as f32,
-    ];
-    uniform[3] = [row, f32::from(binding.blend), 0., 0.];
-    let buffer = gpu
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("surface frame settings"),
-            contents: bytemuck::cast_slice(&uniform),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("surface source"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(source),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(palette),
-            },
-        ],
-    });
-    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("shade sprite frame"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: target,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        ..Default::default()
-    });
-    pass.set_viewport(
-        rect.x as f32,
-        rect.y as f32,
-        rect.width as f32,
-        rect.height as f32,
-        0.,
-        1.,
-    );
-    pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
-    pass.set_pipeline(&program.pipeline);
-    pass.set_bind_group(0, &group, &[]);
-    if let Some(images) = &program.textures {
-        pass.set_bind_group(1, images, &[]);
-    }
-    pass.draw(0..3, 0..1);
 }

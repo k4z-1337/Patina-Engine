@@ -110,6 +110,23 @@ impl StudioState {
         Ok(())
     }
 
+    /// Adopt the disk version with the same undoable operation as MCP.
+    #[cfg(not(target_family = "wasm"))]
+    fn reload_prefab_draft(&mut self, path: &str) -> Result<(), SceneSdkError> {
+        let root =
+            self.files.project_root.as_deref().ok_or_else(|| {
+                SceneSdkError::Io("Open a project folder to reload a prefab".into())
+            })?;
+        let applied = self
+            .prefab_drafts
+            .reload(root, path, None, false)
+            .map_err(|e| SceneSdkError::Io(e.message))?;
+        if applied.changed {
+            self.after_prefab_saved(path);
+        }
+        Ok(())
+    }
+
     /// Registers saved prefab `path`'s new defaults for the map, and checks the map again.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn after_prefab_saved(&mut self, path: &str) {
@@ -143,6 +160,16 @@ pub(crate) fn draw_tab(
             {
                 studio.last_error_banner =
                     studio.save_prefab_draft(path).err().map(|e| e.to_string());
+            }
+            if ui
+                .button("Reload")
+                .on_hover_text("Read the prefab from disk. Undo restores your edits.")
+                .clicked()
+            {
+                studio.last_error_banner = studio
+                    .reload_prefab_draft(path)
+                    .err()
+                    .map(|e| e.to_string());
             }
             if ui
                 .add_enabled(undo > 0, egui::Button::new("Undo"))
@@ -213,9 +240,38 @@ pub(crate) fn draw_tab(
                             edits.push((PrefabOp::RemoveComponent(id.clone()), None));
                         }
                     });
+                    let unset = |name: &str| {
+                        (
+                            PrefabOp::UnsetField {
+                                component: id.clone(),
+                                field: name.to_owned(),
+                            },
+                            None,
+                        )
+                    };
+                    if let Some(fields) = obj.as_object() {
+                        for name in fields.keys().filter(|name| desc.field(name).is_none()) {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    format!("Unknown field {name:?}"),
+                                );
+                                if ui.small_button("Unset").clicked() {
+                                    edits.push(unset(name));
+                                }
+                            });
+                        }
+                    }
                     for field in desc.fields.iter().filter(|f| !f.hidden) {
                         ui.push_id(field.name, |ui| {
-                            ui.label(field.label);
+                            ui.horizontal(|ui| {
+                                ui.label(field.label);
+                                if obj.get(field.name).is_some()
+                                    && ui.small_button("Unset").clicked()
+                                {
+                                    edits.push(unset(field.name));
+                                }
+                            });
                             let current = obj
                                 .get(field.name)
                                 .cloned()
@@ -566,6 +622,40 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), text);
     }
 
+    #[test]
+    fn reload_after_a_formatting_conflict_keeps_the_previous_draft_undoable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "prefabs/villager.prefab.json";
+        let file = dir.path().join(path);
+        let mut studio = studio_with_prefab_file(dir.path(), path);
+        let original = villager_with_unknown_keys(&studio, &file);
+        studio.open_project_file(path);
+        set_name(&mut studio, path, "Mine");
+        let mine = value(&studio, path);
+        studio.tick_autosave(61.0);
+        let sidecar = engine_scene::document::autosave_path_for(&file);
+        let recovery = fs::read(&sidecar).unwrap();
+        let bytes = serde_json::to_vec(&original).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let refused = studio.save_prefab_draft(path).unwrap_err();
+        assert!(refused.to_string().contains("changed on disk"));
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(fs::read(&sidecar).unwrap(), recovery);
+        studio.reload_prefab_draft(path).unwrap();
+        assert!(!sidecar.exists());
+        assert!(!studio.is_project_path_dirty(path));
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(
+            studio.prefabs.get("npc.villager"),
+            Some(&value(&studio, path))
+        );
+        studio.edit_prefab(path, PrefabOp::Undo, None).unwrap();
+        assert_eq!(value(&studio, path), mine);
+        studio.save_prefab_draft(path).unwrap();
+        assert_eq!(read_json(&file), serde_json::to_value(mine).unwrap());
+        assert_eq!(unknown(&read_json(&file)), unknown(&original));
+    }
+
     /// A field Patina does not know inside a component it does know is refused on save by the
     /// component's validation, as before: the save stops with the field named, and the file,
     /// the recovery file and the unsaved draft are left as they were. Nothing is dropped.
@@ -598,5 +688,30 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), on_disk);
         assert!(sidecar.exists());
         assert!(studio.is_project_path_dirty(path));
+
+        studio
+            .edit_prefab(
+                path,
+                PrefabOp::UnsetField {
+                    component: "sample.npc".into(),
+                    field: "x_mood".into(),
+                },
+                None,
+            )
+            .unwrap();
+        studio.edit_prefab(path, PrefabOp::Undo, None).unwrap();
+        assert_eq!(
+            value(&studio, path).components["sample.npc"]["x_mood"],
+            0.25
+        );
+        studio.edit_prefab(path, PrefabOp::Redo, None).unwrap();
+        studio.save_prefab_draft(path).unwrap();
+        v["components"]["sample.npc"]
+            .as_object_mut()
+            .unwrap()
+            .remove("x_mood");
+        v["category"] = json!("People");
+        assert_eq!(read_json(&file), v);
+        assert!(!sidecar.exists());
     }
 }

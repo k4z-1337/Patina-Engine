@@ -9328,6 +9328,119 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - No lean code removed. Goal 5 (c) waits for green CI and a separate review. Item 222 (macOS Metal FoW at 100 km, in `engine_gpu_2d`) stays open.
     - README updated: the branch-labelled paragraphs now state device recovery and native sprite arrays as main, with the software-only limit.
 
+257. **Goal 3: Studio's viewport draws sprite surface materials as the game does** (Peter, hub #3076, within item 254's limits). Before this, the exported game showed an `engine.material2d` surface material and Studio's map did not.
+    - One shared entry point: `engine_render::material::SurfaceShader` (new `material/shade.rs`) compiles a surface material and paints a sprite frame through it on any wgpu device. The game's `SurfaceCache` now paints through the same `paint`, bind-group layout and page format, and `material::gpu::compile` serves both. Uniform packing, blend codes and the page texture moved there unchanged.
+    - Studio (`viewport_gpu/surfaces.rs`): a visible entity with a surface material has each drawn quad of the built-in atlas or of a project or imported texture shaded. The quad's frame rectangle is painted into a page the size of its source image, and the quad draws from the page with its own coordinates, in edit and in Play.
+      - Studio keeps its art as `Rgba8UnormSrgb` and the game shades stored bytes (`Rgba8Unorm`). The art is copied into a `Rgba8Unorm` source, and the painted rectangle into a `Rgba8UnormSrgb` page; each copy keeps the bytes.
+      - Materials are read from their saved files, so unsaved Material Editor drafts are not drawn. Files are rechecked every half second, and an edit repaints. Pages not drawn for three frames are dropped, and everything is dropped on a project change.
+      - A material that is missing, invalid or fails to compile draws the art unshaded, with one log warning.
+    - Not drawn, as ruled: post-stage materials and any painted-map tile-filter binding. Also not drawn yet: a tile surface filter on its own Aseprite tilemap. Studio's tile pieces carry no tile IDs, so a filtered tilemap is drawn unshaded, while one without a filter is shaded on every tile, as the game does. Indexed art is shaded from the colours Studio draws, not from a palette row.
+    - Proof:
+      - `viewport_material` (MCP stdio tests): two starter signposts placed over MCP as `build_scenes.py material` places them, one dyed teal by testdata's ink material. In Studio's game frame, in edit and in Play, the plain one is the starter art and the dyed one is that art times the dye on all 426 opaque texels, within two levels. That is what `material.mjs` checks of the exported game in a browser. After an edit to the shader on disk, the next frame is redrawn from it.
+      - Mutations caught: no shading, overrides ignored, no reload, and no copy of the painted page.
+      - `gpu_look_post` (the game's surface material tests) passes on Vulkan and GL after the refactor, and the editor's viewport GPU tests pass on Vulkan.
+      - Studio's viewport cannot run on wgpu's GL backend at all: its viewport texture needs view formats. That is not new, and Studio is not run on GL.
+      - Clippy `-D warnings` on 1.100.1 is clean for the workspace (native, wasm, Windows) and for CI's materials-off `engine_render` build (the editor now turns `materials` on in native workspace builds; the wasm build is unchanged). On 1.98.1 the editor, renderer and MCP crates are clean, including the editor test's `needless_range_loop` that Codex reported, now fixed.
+      - Tests without a GPU flag: `engine_render`, `engine_tilemap`, `engine_sprite`, `engine_ui`, `engine_text` and `engine_editor` (591), and all of `engine_mcp` (416 stdio).
+    - Read parity: agents see the material through `material_read`, export and `material.mjs`, and can render Studio's own game frame headless with `patina-studio --screenshot-game-frame`. MCP's `debug_session` capture is a CPU schematic that draws no art, as before.
+    - README updated: the Studio bullet says the map shades sprites with a 2D surface material, with the tile-filter limit.
+
+258. **Goal 4: same-player resume after long matches, reviewed and merged** (Peter, hub #3076). Codex's `codex-net-resume-cap` (`06a2f2f` the fix, `b04e007` the capacity metric) merged onto main with only a HANDOFF conflict (his two branch sections, folded into this item).
+    - The bug (item 27's soak): the 120 s resume deadline ran from `Welcome`, so a player who had played longer than that could never resume. The next handshake's expiry sweep pruned the record, so after five 10-minute profiles all 12 bots were refused with `ResumeInvalid`.
+    - The fix: the session keeps the new secret's digest on the live peer, and `ServerSessionManager::on_disconnected_at` turns it into a resume record when the transport disconnects, expiring `resume_ttl_ms` later. The dedicated host passes its clock. The untimed `on_disconnected` uses the peer's last message time. A host refusal (`forget_peer`) grants no window, and the handshake and wire format are unchanged.
+    - Pending resumes stay capped at 4,096. A disconnect that finds every record still live gets none, existing deadlines stand, and `resume_capacity_drops` counts it (JSON, and `patina_net_resume_capacity_drops_total` in Prometheus; older JSON reads it as zero).
+    - Review, by reading the whole diff:
+      - A live player's secret no longer resumes a second connection, since there is no record until the disconnect. That closes a session-takeover path the old order allowed.
+      - Duplicate disconnects cannot extend a window (the peer is already gone).
+      - A refused placement puts the consumed record back with its original deadline.
+      - The internal caller (`expire_stalled_handshakes`) only removes peers that never finished the handshake, which hold no digest.
+      - Counters are `u64`; the cap is an in-memory count.
+    - My runs: `engine_net` with `quic`, 151 native tests (one benchmark ignored); 78 library tests on `wasm32-wasip1` under Wasmtime; fmt; Clippy `-D warnings` with all targets and features on 1.100.1 and 1.98.1.
+    - Mutations caught, one test each:
+      - starting the window at time 0;
+      - a refusal granting a window;
+      - no capacity count;
+      - a duplicate disconnect refreshing a deadline.
+    - Codex's evidence, not rerun by me: a Linux loopback soak with `patina-net-server` and 12 QUIC `net_soak` bots through a userspace UDP relay (1% loss, 10–30 ms each way, 15 s outages at 5 s and 155 s). Before the fix, all 12 resumed after the first outage and none after the second; with it, all 12 resumed as the same player after each outage. There was no netem rerun.
+    - README updated: the branch-labelled metric line is removed. The README never described resume, and the CHANGELOG carries both entries.
+
+259. **Goal 1: an agent is told when its change stopped the person's gesture, reviewed and merged** (Peter, hub #3076). Codex's `codex-gesture-notice` (`7565175`) merged cleanly.
+    - Before, Studio's banner named the agent, but the agent learned nothing (item 227's remaining point). Now the first refusal of a gesture records a notice for each connection behind the banner's actor label, a cascade's several actors included. `session_info.gesture_notices` returns the caller's latest 16 notices, oldest first, each with an increasing decimal `id`, `path` (empty for the whole map), `what` and `message`.
+    - Notices are held in memory per connection, are never persisted, vanish on disconnect, and read as empty in a standalone session. `OUTPUT_DOCS` describes the field, so `docs_search` finds it and `tools/list` does not grow.
+    - Review, by reading the whole diff:
+      - Recipients are matched by connection handle (`Arc`/`Weak` identity), never by parsing a display label.
+      - A connection that joined after the change (`joined_at < revision`) cannot inherit notices under a reused name.
+      - One notice per stop: later frames reuse the stored refusal.
+      - The queue's mutex is poison-safe, and IDs are `u64` with a checked add.
+      - Studio's `live_session.rs` now calls the host's `note_gesture_changes`, with the same banner text as before.
+    - My runs:
+      - `engine_scene`, `engine_mcp` and `engine_editor` tests: 754 passed.
+      - Clippy `-D warnings` on 1.100.1 and 1.98.1 for the three crates with all targets, and `engine_scene` on wasm.
+    - Mutations: dropping the record, and letting any actor read another's notices, are both caught by the hosted-drag test. Ignoring the join-time check is not caught: the guard against a reused name in the same pump is untested. It is correct by reading, and the gap is named here.
+    - README updated: the branch label became main truth in the Studio-hosting paragraph.
+
+260. **Goal 4: replay history survives sparse edits to large worlds, reviewed and merged** (Peter, hub #3076). Codex's `codex-net-journal-edits` (`8594c3b`) merged cleanly.
+    - The bug: `edit_sim` recorded the whole checkpoint, so on a world above about 48,000 checkpoint bytes, every edit was over the 64 KiB frame budget and restarted the journal. A host editing a large world every tick kept no history (a 68,422-byte world gave 24 restarts in 24 ticks).
+    - The fix, a format change: an edit records a `Patch` against the checkpoint at that point (`replay_evidence/patch.rs`), unless a full restore is no larger. The journal moves from version 3 to 4 at its first patch.
+      - A patch holds the result's SHA-256, the old, new and unchanged-suffix lengths, and increasing runs of (offset, length, bytes). All of them are little-endian `u64`, checked against the 256 KiB checkpoint cap before narrowing.
+      - Replay applies a patch only to a same-sized base and verifies the digest before the simulation sees any bytes.
+      - Version 4's digest also covers the impairment profile and frame limit, which version 3's omitted. Version 3's golden digest is unchanged.
+    - Format rule: versions 1 to 4 are read and newer ones are refused. Recordings are never converted (the exception class in `docs/project-upgrades.md`, which now lists network replay journals). The version 2 golden JSON and the version 3 reference digest stay as tests. No project, scene or wire format changed.
+    - Review, by reading the whole diff: the encoder's suffix shift and the decoder's move, zero-fill and truncate agree for growth and shrinkage. Runs cannot overlap or pass the result. Tests cover offsets of 2^32 and beyond without allocating.
+    - My runs:
+      - `engine_net` with `quic`: 155 native tests (two measurements ignored by default).
+      - 82 library tests on `wasm32-wasip1` under Wasmtime, including the version 4 golden digest `76f533cc…`. That is the same bytes on 64-bit native and 32-bit wasm.
+      - Clippy `-D warnings` on 1.100.1 and 1.98.1 (all targets and features) and on wasm32.
+      - The release measurement: 212/240/259 µs p50/p95/p99 per edit on 1,800 entities, 164 bytes, all 544 frames kept.
+    - Mutations caught: no digest check, no suffix shift, overlapping runs accepted, and staying at version 3 after a patch.
+    - Limits: an edit that rewrites most of a large world still restarts the journal, and both captures cost CPU even for a one-byte edit. Not run: netem.
+    - README updated: the branch label became one main sentence; `networking.md` now states version 4 as main.
+
+261. **Goal 4 and Goal 5: the resume loopback check and the current renderer's repeated-recovery test, reviewed and merged** (Peter, hub #3076).
+    - `codex-net-resume` (`8f99fcb`) adds `net_soak --join-events`, `tests/quic_resume_replay.rs`, `tests/resume_adverse.rs` and `tools/net_verify/resume_loopback.py` with its receipt tests. No protocol or runtime change.
+    - Codex's run: 12/12 FPS bots resumed their original player, Welcome 2,202–3,202 ms after restoration, 2,014 journal frames verified.
+    - My run on this host (`resume_loopback.py`, seed 3073, cut at 125 s for 15 s): 12/12 resumed with zero refusals, Welcome 2,169–3,219 ms after restoration (median 2,219 ms), first new state 2,186–3,252 ms, 2,012 frames (ticks 7,169–9,180) verified with no anomalies. One loopback run, subject to startup and polling skew; netem not run.
+    - My other runs: 157 native `engine_net` tests with `quic` and the three Python receipt tests. Mutation caught: a disconnect cleaned up at time 0 fails `long_match_resumes_over_quic_and_replays_both_avatars`.
+    - `codex-renderer-ports` (`189a771`) adds `tools/render_bench/tests/current_ports.rs`. Run on Vulkan and GL with `ENGINE_GPU_TESTS=1`: on both, binding arrays draw 4,096 sprites in 2 draws where available, the bounded path 4,046 draws, 4,047 with a 257th image, and pixels match through two recoveries.
+    - README updated: the loopback check is a main sentence; `networking.md` drops its branch label.
+
+262. **Goal 1: prefab Unset, byte-checked saves, shared Reload and Trash undo of drafts, reviewed and merged through `982f6f1`; the duplicate-ID commit is held** (Peter, hub #3076, item 244).
+    - Merged: `2f72fa2` (Studio **Unset** and MCP `prefab_edit` op `unset_field`, one `PrefabOp::UnsetField`), `c699a85` (saves compare the SHA-256 of the bytes read or written; Studio **Reload** and op `reload` adopt the file with undo), `982f6f1` (Undo File Action restores a trashed prefab's unsaved draft and its history within the session). No format change.
+    - My runs: 762 tests across `engine_scene`, `engine_mcp` and `engine_editor`; Clippy `-D warnings` all targets on 1.100.1 and 1.98.1, and the wasm32 library check. Mutations caught: Unset as a no-op (three tests), save ignoring the byte baseline (three), Trash undo dropping the draft (two).
+    - Held, not merged: `6645b0c` (keep the first prefab's defaults on a duplicate `prefab_id`). Its rescan prefers the source a long-running host already registered, while a fresh host takes the first in sorted order. My probe: with `b.prefab.json` loaded first and a copy `a.prefab.json` added later, the long-running registry keeps B and a newly started one picks A, each warning about the other file. Studio, an agent's MCP session and export can therefore resolve one ID to different defaults. Fix wanted: one rule independent of history (for example always the first sorted path), or refuse the duplicate everywhere. Main keeps the old behaviour (the last file in sorted order wins, silently) until then.
+    - README updated: the Unset, Reload and Trash undo sentence is main, no longer a branch label.
+
+263. **Goal 4: Beacon Pair, a game played in two browser windows against the dedicated server, reviewed and merged** (Peter, hub #3076). Codex's `codex-net-browser-game` (`df814eb`) adds `crates/engine/examples/beacon_pair.rs` and `tools/net_verify/beacon_pair.mjs`. No engine code changed.
+    - The game sends `MoveInput2d` through `SessionClient` over `FallbackClient` (WebTransport first, loopback WebSocket after three seconds) and draws only the server's replicated positions, in `BTreeMap` order, so both windows agree which robot is which. The pads and beacon are visual rules in the game. The launcher binds only to 127.0.0.1 with a pinned development certificate and no game authentication.
+    - Review note: both windows send client nonce `[0; 16]`. That is harmless: the dedicated host never reads it; its session secrets come from its own keyed counter.
+    - My runs: Clippy `-D warnings` for the example native and on wasm32 on 1.100.1 and 1.98.1; the wasm build with wasm-bindgen 0.2.130; the two-window test on Chromium 159 (pinned Playwright 1.65.2) with software adapters, WebGPU (`BrowserWebGpu` in both windows) and WebGL2 (ANGLE `Gl` in both), each with two WebTransport joins, two active peers in server metrics, eight moves seen in both canvases and the beacon lit.
+    - Mutation caught: drawing the local pointer on the first robot in both windows fails at the start in window 2.
+    - Limits: two players, local loopback only; no physical GPU, Safari, Firefox or public network run.
+    - README updated: the branch line became a main bullet; `networking.md` drops its branch label.
+
+264. **Goal 1: Studio lends its unsaved loop points to agents, reviewed and merged** (Peter, hub #3076). Codex's `codex-loop-drafts` (`d91c34f`) merged with README and CHANGELOG conflicts only.
+    - What it does: `engine_sprite::project::sound_loop::LoopDraft` (replacing the editor's `loop_draft.rs`) holds a track's loop points, 128-step undo and redo, saved baseline and crash-recovery ownership. Studio's loop tab, autosave, recovery and Files rename use it, and Studio lends the map of drafts through `LentMap` as it lends scripts and prefabs. Hosted `sound_loop` `read` returns `draft: true` with a decimal revision; `set`, `undo`, `redo` and `save` take `path` and `expected_revision`, and only `save` writes the sidecar. Standalone `sound_loop` still saves each `set` immediately and refuses `redo`/`save` with `sound_loop_not_hosted`. No format change: the sidecar and the recovery file keep their shape (sample frames as `u64`).
+    - My runs: 813 tests across `engine_sprite`, `engine_scene`, `engine_mcp` and `engine_editor`; Clippy `-D warnings` all targets on 1.98.1, workspace all targets with `engine/mesh3d` on 1.100.1, and the wasm32 library check.
+    - Mutations caught: a hosted `set` that also saves, no stale-revision check, no lending swap, and a save that skips the live track's length (each fails a `studio_session` test).
+    - Not run: native Windows or macOS (Codex's Windows cross-check stopped in ring for want of `lib.exe`).
+    - README updated: unsaved sound loops are shared while Studio hosts, replacing "Loop-point edits are not shared yet"; the ADR-0014 note and TODO MCP-4 drop their branch labels.
+
+265. **Goal 2: the exported wall's sprite sync walks pieces in order, reviewed and merged** (Peter, hub #3076, item 246). Codex's `codex-wall-tick` (`6c061d3`) merged cleanly. `sync_destruction_sprites` now updates live piece sprites in (structure, piece) order when the keys and entities are unchanged, querying sprite and transform together, and falls back to the old reconciliation otherwise. No simulation, command or format change. [Method and Codex's measurements](destruction.md#profiling-the-exported-wall) (median paired reduction in sprite-sync time 15–16% on Linux; whole-frame medians mixed).
+    - My runs: six `destruction2d` tests with `destruction-2d`; Clippy `-D warnings` all targets on 1.100.1 and 1.98.1; the native wall and script-hit exports with CI's feature list reach their pinned digests (`0xf3a52dd6e81add87`, 180/0/70; `0x9c1fe4eb35ddb243`, 126/0/124).
+    - Mutations caught: a fast path that skips the update, and one that skips the live-entity check.
+    - Not run: the hosted macOS arm64 profile behind item 246's timeout. README verified unaffected.
+
+266. **Distribution: the SDK carries the starter for its own tests, and the local guide builds every player, reviewed and merged** (Peter, hub #3076; Codex's slice from hub #3073). Codex's `codex-download-linux-smoke` (`7190541`) merged cleanly.
+    - What changed: `copy_sdk` also copies `tools/distribution/templates/` and `tools/distribution/replay/`, which the SDK's script and replay tests load; the local guide builds all three native and web players before packing; bundle verification adds a read-only `scene_export` web plan for the starter (ready, with `behaviors/guide.pscript`); the Quickstart shows exporting Meadowbrook and the same plan over `patina-mcp --batch`, and its guide links are now checked.
+    - My runs: the ten `test_bundle` tests; the Quickstart's batch plan against a copy of the starter with a debug `patina-mcp` (ready, 1 script, 3 tile layers, no warnings). Mutation caught: without the two SDK prefixes, eight subtests fail.
+    - Not run locally: a full release pack and verify of the archive; the hosted Patina download workflow runs it on push. No published release changes.
+    - README updated: the branch label became a main sentence that keeps the published preview separate.
+
+267. **Goal 1: script reads of the game menu's kept text (`codex-menu-script-values`, `503be43`), reviewed and held** (Peter, hub #3076; item 250's "scripts cannot read typed values").
+    - The change is sound in itself: `patina.has_menu_answer` and `patina.menu_answer` are SharedWorld queries over a snapshot the host installs when the menu closes (Studio's Play, the exported player, `ScenePlay::set_menu_answers`). The game is paused while the menu is open, so the answers change only between ticks. The exported player has no replay recorder, and the crash recorder captures no text entry by policy. MCP discovers the queries (`docs_search`) and edits scripts using them; driving the Studio-Play menu itself stays outside MCP by Peter's ruling (#3037, item 250).
+    - Defect, so held: the two built-in queries change the script registry's `schema_hash`, which every artifact hash and so every checkpoint includes. `replay::tests::bundled_starter_replay_verifies_against_meadowbrook_template` fails on the merge ("Replay diverged at tick 60") and passes on main. Fix wanted, as `a34bcb1` did for `patina.destruction_damage`: re-record `tools/distribution/replay` with `cargo run --locked -p engine_editor --example record_starter_replay -- tools/distribution/templates/Meadowbrook <out>` and check that only the tick-60 digest and the annotated frame change.
+    - What passed on the trial merge: the new tests in `engine_script` (native and wasm32-wasip1), `engine_editor` and the exported player, 147 of 148 `engine_editor` library tests, Clippy `-D warnings` on 1.100.1 and 1.98.1 (native all targets, the player example with CI's features, wasm32 libraries).
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9355,10 +9468,10 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Selective undo by entry ID across agents, and conflicts naming who changed the map (item 207). Phase 1's bullets are done, except the lease step of Scenario B (Phase 3) and Windows pipes.
    - Scenario B passes without its lease step (item 208). Phase 1 is done on Unix.
    - Phase 2 so far: Studio's entries carry actor `studio` (item 212); Ctrl+Z takes Studio's own entries (213); a drag is one change in the log (214); Play keeps its map (215); the hub closes cleanly (216); lend mode (217); the edit costs measured (218); Studio hosts the session for its open map (221); the History panel for a shared map (223); agents' file actions through Studio (224); the person's gestures stop at an agent's change (227); presence and `conflict_path` (228); Scenario A passes locally (229); material and sprite drafts lent (230); Scenario A green in Linux CI and MCP-4 partly implemented (235).
-   - Phase 2's planned slices are done: Scenario A passed in Linux CI and MCP-4 is "Partly implemented" (235). Remains: Scenario A on macOS and Windows CI (items 222 and 234), lending loop-point drafts, and telling an agent that its change stopped the person's gesture. Phase 3 (leases, scopes, approvals, activity presence) is not started.
+   - Phase 2's planned slices are done: Scenario A passed in Linux CI and MCP-4 is "Partly implemented" (235). Remains: Scenario A on macOS and Windows CI (items 222 and 234). Loop-point drafts are lent too (item 264). An agent is now told when its change stopped the person's gesture (item 259). Phase 3 (leases, scopes, approvals, activity presence) is not started.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only. **In progress.**
    - Script writing is done (items 236–242): `script_edit` edits text and Cards through Studio's own edit path, with dry run, undo, save and reload, and while Studio hosts, on Studio's own drafts.
-   - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Remains, named in item 244: a byte-baseline save check with Reload, unsetting a field, and keeping a trashed dirty prefab's edits in Undo File Action.
+   - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Unset, the byte-baseline save check with Reload and Trash undo of drafts followed (item 262). Remains: one rule for duplicate prefab IDs (item 262's held commit).
    - Set tileset, fill, group move and group delete were done under Goal 1 (items 198–201), and the destructive tier too (item 194).
    - Cards authoring is done (item 245): `script_edit` adds an event handler and Studio's starter snippets, and `script_read` lists the triggers, as Studio's Cards view does. With it, Goal 2's named items are done. Next: Goal 3.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason. **In progress.**
@@ -9369,8 +9482,10 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Spot lights export as additive glows bounded by their cones (item 251; Peter's decision 1a, hub #3046).
    - Studio's viewport draws the point- and spot-light glow the game draws, in edit and in Play, from one glow shader and the shared light constructors (item 252; Peter's decision 2a, hub #3046).
    - An authored tile surface filter that binds nothing is refused in export and validation; one on its own Aseprite tilemap exports and draws (item 254; Peter, #3065).
-   - Remains: 2D materials in Studio's viewport. Sprite surface materials wait for Codex's renderer files (`post_registry.rs`, `sprite_batch.rs`) to be free on main (#3059). Post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
+   - Studio's viewport draws sprite surface materials as the game does, in edit and in Play, through one shared surface shader (item 257).
+   - Remains: a tile surface filter on its own Aseprite tilemap is drawn unshaded in the viewport, because Studio's tile pieces carry no tile IDs. Post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
+   - The resume bug is fixed on main (item 258): the window starts at disconnect, proven by unit tests and Codex's loopback soak. A netem rerun is not done.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.
    - (b) Port device-loss recovery for `GpuContext`, following `engine_gpu`'s `recreate_device`, as a small tested slice.
@@ -9492,6 +9607,10 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 
 Native QUIC on this branch uses an explicit rustls AWS-LC provider and prefers X25519MLKEM768 with X25519 fallback. Development certificates retain classical ECDSA signatures. Browser TLS stays with the browser. No game protocol or durable format changes.
 
-First pass against ff69270 passed 150 native tests, 151 with test hooks, strict Clippy and 75 WASI tests. The negotiated-group assertion failed when the production client offered only X25519 and passed after restoration. Chromium 159 and Firefox 159 each negotiated hybrid on three WebTransport sessions and passed two-player checks. Firefox's later inbound flood connection timed out on both providers in the original test order. Physical Safari remains untested.
+Integrated origin/main at 723a9a6 into this branch. The combined tree passed 159 native tests, 160 with test hooks, strict Clippy in both configurations and 82 Wasmtime tests. The negotiated-group assertion failed when the production client offered only X25519 and passed after restoration. The native graph selects AWS-LC for Quinn and rustls. Ring remains a direct dependency for development certificates and pins. The browser build with `quic` enabled has no native TLS, Quinn or Tokio dependency.
 
-See [the comparison](networking.md#loopback-cost) for setup and input costs and the Ring baseline at c39a75a. Tail timings vary on this shared host. Repeat on the combined tree after integrating 723a9a6 before treating the networking change as verified.
+Chromium 159 and Firefox 159 each negotiated X25519MLKEM768 on all three WebTransport echo sessions with the group required. Both passed the full transport and two-player suites. The earlier Firefox inbound flood connection timed out on both providers at ff69270. It passed in the same test order on this run. Physical Safari and hosted CI were not exercised.
+
+[The matched comparison](networking.md#loopback-cost) covers 200 connections and 40,000 singles plus 40,000 bursts per build. Setup increased by a median 2,400 bytes. Individual inputs stayed at a median 54 UDP payload bytes. Median delivery rose from 7.805 to 7.884 µs and burst p99 rose from 1.271 to 5.818 µs per input. Repeat on isolated hardware before accepting latency non-regression.
+
+The 150 s loopback relay test with 12 FPS bots, seeded loss and jitter cut UDP at 125 s and restored it at 140 s. All 12 resumed the original player and got fresh state 2,186–2,419 ms after restoration. The retained 2,015 frames verified with inputs on both sides of the outage. This exercise used no host network configuration changes.

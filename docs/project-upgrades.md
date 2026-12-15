@@ -42,7 +42,7 @@ Other durable data is not covered yet:
 - Scripts (`.pscript`) have no version, so their compiler reports anything it no longer accepts.
 - Save archives keep their own per-game migrations (`engine_save::Migrations`).
 - Cooked destruction structures (`*.structure.json`) are not registered. They have no version field, and adding one is a format change of its own, with its step. No older project holds one, because destruction landed on main after Preview 1, so for now the cook and its shared check (which refuses unknown fields) are the guard.
-- Recordings are not registered: destruction journals and save diffs (binary, with a magic number and a version byte), camera replays (`ReplayHeader::version`) and debug replays (`schema_version`). Each refuses a version it does not read. A recording captures one build's simulation, so converting it would not reproduce the same run. The binary ones also fall outside the registry, whose steps read and write JSON documents.
+- Recordings are not registered: destruction journals and save diffs (binary, with a magic number and a version byte), camera replays (`ReplayHeader::version`), debug replays (`schema_version`) and network replay journals (`NetReplayJournal::format_version`; versions 1 to 4 are read). Each refuses a version it does not read. A recording captures one build's simulation, so converting it would not reproduce the same run. The binary ones also fall outside the registry, whose steps read and write JSON documents.
 
 ## How an upgrade runs
 
