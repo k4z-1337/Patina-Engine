@@ -204,3 +204,7 @@ required-features = ["sprite-import", "render", "input"]
 [[example]]
 name = "coop_relay"
 required-features = ["net", "render", "input"]
+
+[[example]]
+name = "beacon_pair"
+required-features = ["net", "render", "input"]

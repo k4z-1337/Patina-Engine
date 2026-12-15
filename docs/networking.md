@@ -214,6 +214,39 @@ The separate `resume_adverse` test advances simulated time on a seeded BadMobile
 to deliver a ticket 1 ms before expiry and exactly at expiry. The `quic_resume_replay`
 test removes an accepted move to check the verifier reports the first divergent tick.
 
+### Beacon Pair
+
+[Beacon Pair](../crates/engine/examples/beacon_pair.rs)
+runs a Patina game in each of two browser windows. Both join the same local dedicated server.
+Build with the matching wasm-bindgen CLI and launch with Node from the repository root.
+
+```sh
+cargo build --locked -p engine_net --features quic --bin patina-net-server
+cargo build --locked -p engine --example beacon_pair --no-default-features --features net,render,input --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir target/beacon-pair target/wasm32-unknown-unknown/debug/examples/beacon_pair.wasm
+node tools/net_verify/beacon_pair.mjs target/debug/patina-net-server target/beacon-pair play
+```
+
+Open the printed URL in two visible windows. Click a board to focus it. The white pointer marks
+your robot. Tap an arrow once per tile, waiting for each move to finish. Land the teal robot on
+the upper left pad and the coral robot on the lower right pad. The diamond turns gold while both
+occupy their pads. Stop with Ctrl+C and restart the launcher for a fresh pair.
+
+The game sends movement inputs through `SessionClient`. Patina sprites, the local pointer and
+the shared win condition use the server's replicated positions. The server runs its built-in
+movement simulation. The pads and beacon are visual rules in the game. The launcher binds only
+to loopback with a pinned development certificate and no game authentication. `FallbackClient`
+tries WebTransport first and can fall back to unencrypted local WebSocket after three seconds.
+The console reports the selected path. The example assumes two players and a local connection.
+Lost inputs can shorten a move.
+
+With Playwright Chromium installed, point `PATINA_PLAYWRIGHT_ROOT` at the directory containing
+`node_modules/playwright`. Replace `play` with `webgpu` and then `webgl2` for the two-window test.
+Set `PATINA_SOFTWARE_GPU=1` for software adapters. Each run checks both WebTransport joins,
+the selected rendering backend in both windows, two active peers in server metrics, and the
+presented canvas pixels after each key press. Screenshots go to `target/beacon-proof`. The
+separate `browser_session.mjs` probe exercises the dropped-UDP fallback.
+
 ### Running your game's simulation (`DedicatedSimHook`)
 
 `DedicatedServerHost::new` runs the built-in 2D movement simulation (`BuiltInMoveSim`,
@@ -517,5 +550,4 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 - Version 2's canonical digest omits the starting roster and entities. Version 3 covers the simulation checkpoint and events but omits the impairment profile and frame retention limit. Version 4 includes those header fields too. Older digests stay unchanged.
 - A tick over the 64 KiB event limit still restarts recording. Checkpoints over 256 KiB stop recording (about 6,800 built-in entities).
 - `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
-- The browser players in `browser_session.mjs` are the `net_probe` test client, not a game example.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.

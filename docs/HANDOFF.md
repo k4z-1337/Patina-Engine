@@ -9410,6 +9410,14 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Held, not merged: `6645b0c` (keep the first prefab's defaults on a duplicate `prefab_id`). Its rescan prefers the source a long-running host already registered, while a fresh host takes the first in sorted order. My probe: with `b.prefab.json` loaded first and a copy `a.prefab.json` added later, the long-running registry keeps B and a newly started one picks A, each warning about the other file. Studio, an agent's MCP session and export can therefore resolve one ID to different defaults. Fix wanted: one rule independent of history (for example always the first sorted path), or refuse the duplicate everywhere. Main keeps the old behaviour (the last file in sorted order wins, silently) until then.
     - README updated: the Unset, Reload and Trash undo sentence is main, no longer a branch label.
 
+263. **Goal 4: Beacon Pair, a game played in two browser windows against the dedicated server, reviewed and merged** (Peter, hub #3076). Codex's `codex-net-browser-game` (`df814eb`) adds `crates/engine/examples/beacon_pair.rs` and `tools/net_verify/beacon_pair.mjs`. No engine code changed.
+    - The game sends `MoveInput2d` through `SessionClient` over `FallbackClient` (WebTransport first, loopback WebSocket after three seconds) and draws only the server's replicated positions, in `BTreeMap` order, so both windows agree which robot is which. The pads and beacon are visual rules in the game. The launcher binds only to 127.0.0.1 with a pinned development certificate and no game authentication.
+    - Review note: both windows send client nonce `[0; 16]`. That is harmless: the dedicated host never reads it; its session secrets come from its own keyed counter.
+    - My runs: Clippy `-D warnings` for the example native and on wasm32 on 1.100.1 and 1.98.1; the wasm build with wasm-bindgen 0.2.130; the two-window test on Chromium 159 (pinned Playwright 1.65.2) with software adapters, WebGPU (`BrowserWebGpu` in both windows) and WebGL2 (ANGLE `Gl` in both), each with two WebTransport joins, two active peers in server metrics, eight moves seen in both canvases and the beacon lit.
+    - Mutation caught: drawing the local pointer on the first robot in both windows fails at the start in window 2.
+    - Limits: two players, local loopback only; no physical GPU, Safari, Firefox or public network run.
+    - README updated: the branch line became a main bullet; `networking.md` drops its branch label.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
