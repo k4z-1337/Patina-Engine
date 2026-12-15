@@ -74,6 +74,27 @@ MCP exposes `sprite_place`, `sprite_tilemap`, `sprite_place_tilemap`, `scene_exp
 
 The export returns the entry path and SHA-256 of every published file. Identical input reuses the verified export. Original project media and previous export directories remain available.
 
+## Verify Meadowbrook
+
+Open a copy of `tools/distribution/templates/Meadowbrook` in Studio. **File → Export game…** checks the 11 entities, three painted layers and `behaviors/guide.pscript` before export. Choose Web or the desktop target for your host and press **Export**. In the game, walk west along the path, then north to Rowan at the cottage. Press **E** for the greeting and **Space** to hear about the tall grass.
+
+With the [players and tools built](../tools/distribution/README.md#verify-locally), compare the actual Linux and web exports from Studio’s Export button and MCP on two clean copies. The test checks the preflight results, the SHA-256 receipts and every file.
+
+```sh
+PATINA_NATIVE_PLAYER="$PWD/target/release/examples/authored_scene" \
+PATINA_WEB_PLAYER="$PWD/target/web-dist/authored_scene" \
+cargo test --locked -p engine_editor --lib installed_players_export_meadowbrook_identically_in_studio_and_mcp -- --ignored --nocapture
+```
+
+On Linux, run the exported executable with `--smoke-ticks 115 --smoke-move -11,-6 --smoke-interact --smoke-interact`. Each interaction waits for a separate script tick within reach. The guide greets the player, then gives the hint. Movement stops against the painted wall at y = −8. The download check runs this on a relocated copy of the exported game.
+
+For web, pass the exported directory to both checks in the browser verification environment with Playwright installed. Each checks the selected backend, the visible map, the player stopped at the cottage and both lines of dialogue.
+
+```sh
+node tools/browser_verify/meadowbrook.mjs "$WEB_EXPORT" webgpu
+node tools/browser_verify/meadowbrook.mjs "$WEB_EXPORT" webgl2
+```
+
 ## Start with an empty project
 
 In Studio, choose **File → New empty project**, enter a name and tile size, and choose a new or empty directory. **Stage empty project** lets you inspect or undo the draft. **Save and open project** publishes `patina.project.json` and `scenes/main.scene.json`. The map starts with empty Ground, Decor and Collision layers. Drop your PNG onto the canvas to start placing art.

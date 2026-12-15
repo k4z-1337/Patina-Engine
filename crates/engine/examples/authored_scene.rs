@@ -48,7 +48,7 @@ struct Cast {
     /// The player made from a starter scene's player spawn, which walks at its own speed.
     starter_player: Option<(Entity, f32)>,
     #[cfg(not(target_family = "wasm"))]
-    ticks: u32,
+    ticks: u64,
 }
 
 fn asset_base_dir() -> String {
@@ -71,19 +71,22 @@ fn asset_base_dir() -> String {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn smoke_ticks_arg() -> Option<u32> {
+fn smoke_ticks_arg() -> Option<u64> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--smoke-ticks" {
-            return args.next().and_then(|v| v.parse::<u32>().ok());
+            return args.next().and_then(|v| v.parse::<u64>().ok());
         }
     }
     None
 }
 
-/// `--smoke-interact`: press the talk key once, as soon as a scripted entity is in reach.
+/// One talk per `--smoke-interact`, on separate script ticks while someone is in reach.
 #[cfg(not(target_family = "wasm"))]
-struct SmokeInteract;
+struct SmokeInteract {
+    remaining: u64,
+    last_tick: Option<u64>,
+}
 
 /// `--smoke-move X,Y`: hold this movement direction for the whole smoke run.
 #[cfg(not(target_family = "wasm"))]
@@ -613,25 +616,29 @@ fn talk(world: &mut World, res: &mut Resources) {
     let pressed = res
         .get::<InputState>()
         .is_some_and(|i| i.key_just_pressed(KeyCode::KeyE) || i.key_just_pressed(KeyCode::Space));
-    #[cfg(not(target_family = "wasm"))]
-    let smoke = res.get::<SmokeInteract>().is_some();
-    #[cfg(target_family = "wasm")]
-    let smoke = false;
     let Some(scripts) = res.get::<Scripts>() else {
         return;
     };
     let target = in_reach(world, scripts);
+    #[cfg(not(target_family = "wasm"))]
+    let tick = scripts.play.ticks();
     let hint = target.map(|(id, e)| format!("E: talk to {}", speaker_name(world, e, id)));
     if let Some(banner) = res.get_mut::<Banner>() {
         banner.hint = hint;
     }
-    if (pressed || smoke)
-        && let Some((id, _)) = target
-    {
+    let Some((id, _)) = target else { return };
+    #[cfg(not(target_family = "wasm"))]
+    let pressed = pressed
+        || res.get_mut::<SmokeInteract>().is_some_and(|smoke| {
+            if smoke.remaining == 0 || smoke.last_tick == Some(tick) {
+                return false;
+            }
+            smoke.remaining -= 1;
+            smoke.last_tick = Some(tick);
+            true
+        });
+    if pressed {
         res.get_mut::<Scripts>().unwrap().play.interact(id);
-        // The smoke run talks once, as soon as someone is in reach.
-        #[cfg(not(target_family = "wasm"))]
-        res.remove::<SmokeInteract>();
     }
 }
 
@@ -1129,9 +1136,8 @@ mod destruction {
 
     /// Whether `limit` of destruction's ticks have run, once it has started.
     #[cfg(not(target_family = "wasm"))]
-    pub fn ready(res: &Resources, limit: u32) -> Option<bool> {
-        res.get::<Destruction2d>()
-            .map(|d| d.tick() >= u64::from(limit))
+    pub fn ready(res: &Resources, limit: u64) -> Option<bool> {
+        res.get::<Destruction2d>().map(|d| d.tick() >= limit)
     }
 
     /// The smoke report's destruction fields: the runtime's digest and its sections.
@@ -1278,7 +1284,7 @@ pub(crate) fn main() {
     #[cfg(not(target_family = "wasm"))]
     let smoke_ticks = smoke_ticks_arg();
     #[cfg(target_family = "wasm")]
-    let smoke_ticks: Option<u32> = None;
+    let smoke_ticks: Option<u64> = None;
 
     if smoke_ticks.is_none() {
         app.add_plugin(PlatformPlugin {
@@ -1335,7 +1341,7 @@ pub(crate) fn main() {
     if let Some(limit) = smoke_ticks {
         #[cfg(feature = "dynamic-physics")]
         app.resources.insert(dynamics::Smoke {
-            limit: u64::from(limit),
+            limit,
             at_limit: None,
         });
         // A liveness guard, not a speed gate: the hosted macOS runner ran the destruction wall at
@@ -1344,8 +1350,16 @@ pub(crate) fn main() {
         if let Some(direction) = smoke_move_arg() {
             app.resources.insert(SmokeMove(direction));
         }
-        if std::env::args().any(|a| a == "--smoke-interact") {
-            app.resources.insert(SmokeInteract);
+        let talks = std::env::args().filter(|a| a == "--smoke-interact").count();
+        if talks != 0 {
+            let Ok(remaining) = u64::try_from(talks) else {
+                eprintln!("Too many --smoke-interact arguments");
+                std::process::exit(2);
+            };
+            app.resources.insert(SmokeInteract {
+                remaining,
+                last_tick: None,
+            });
         }
         if std::env::args().any(|a| a == "--smoke-menu") {
             app.resources
@@ -1404,10 +1418,16 @@ pub(crate) fn main() {
                 if destruction_done
                     || dynamics_done
                     || (hitboxes > 0 && tilemaps > 0)
-                    || app
-                        .resources
-                        .get::<Cast>()
-                        .is_some_and(|c| c.ticks >= limit + 120)
+                    || app.resources.get::<Cast>().is_some_and(|c| {
+                        // Starter actors have their collision shapes on spawn. Waiting for
+                        // imported sprite hitboxes here walks a starter 120 ticks too far.
+                        (c.starter_player.is_some()
+                            && c.actors.len() == 1
+                            && app.resources.get::<OwnTilesets>().is_none())
+                            || c.ticks
+                                .checked_sub(limit)
+                                .is_some_and(|elapsed| elapsed >= 120)
+                    })
                 {
                     // Where each scripted entity ended up, so tweens can be checked.
                     if let Some(scripts) = app.resources.get::<Scripts>() {

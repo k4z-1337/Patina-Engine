@@ -320,6 +320,58 @@ def verify_dynamics_export(bundle, where, suffix):
     print(f"Exported and stepped the crate yard at {desktop}: {smoke.strip().splitlines()[-1]}")
 
 
+def verify_meadowbrook(bundle, where, suffix):
+    """Export a fresh starter with the installed MCP server and play the relocated desktop game."""
+    project = where / "Meadowbrook"
+    shutil.copytree(bundle / "templates" / "Meadowbrook", project)
+    host = HOST_DESKTOP_TARGETS[platform.system()]
+    calls = [{"name": "scene_export", "arguments": {"expected_revision": "0", "target": target}}
+             for target in ("web", host)]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PATINA_WEB_PLAYER", "PATINA_NATIVE_PLAYER"))}
+    web, native = json.loads(subprocess.check_output(
+        [bundle / ("patina-mcp" + suffix), "--batch", "--project", project, "--write"],
+        input=json.dumps(calls), cwd=where, env=env, text=True, timeout=120, stderr=subprocess.PIPE))
+    site = project / web["directory"]
+    desktop = project / native["directory"]
+    game = where / "standalone-meadowbrook"
+    shutil.copytree(desktop, game)
+    entry = game / (project / native["entry"]).relative_to(desktop)
+    if host == "macos":
+        binary, = [game / path for path in native["files"] if "/Contents/MacOS/" in path]
+        assets = entry / "Contents" / "Resources" / "assets"
+    else:
+        binary = entry
+        assets = game / "assets"
+    for exported, installed in [(site / "authored_scene_bg.wasm", "authored_scene_bg.wasm"),
+                                (binary, "patina-player" + suffix)]:
+        if checksum(exported) != checksum(bundle / "player" / installed):
+            raise ValueError(f"Meadowbrook export did not use the bundled {installed}")
+    for name in ("scene.json", "patina/starter_atlas.png"):
+        if checksum(assets / name) != checksum(site / "assets" / name):
+            raise ValueError(f"Meadowbrook web and desktop exports disagree on {name}")
+    scene = json.loads((assets / "scene.json").read_text(encoding="utf-8"))
+    original = json.loads((project / "scenes/meadowbrook.scene.json").read_text(encoding="utf-8"))
+    guide = "behaviors/guide.pscript"
+    if (scene["scene"]["tile_layers"] != original["tile_layers"]
+            or scene["scene"]["entities"].keys() != original["entities"].keys()
+            or scene["scripts"][guide].encode("utf-8") != (project / guide).read_bytes()):
+        raise ValueError("Meadowbrook export changed the starter map, entity IDs or guide script")
+
+    # Walk diagonally past Rowan into the painted wall below the cottage.
+    smoke = subprocess.check_output([binary, "--smoke-ticks", "115", "--smoke-move", "-11,-6",
+                                     "--smoke-interact", "--smoke-interact"],
+                                    cwd=where, text=True, timeout=120, stderr=subprocess.PIPE)
+    if re.findall(r"^PATINA_DIALOGUE (.*)$", smoke, re.MULTILINE) != [
+        "Rowan: Welcome to Meadowbrook! The old bridge is east of here.",
+        "Rowan: Take care near the tall grass north of the path!",
+    ]:
+        raise ValueError(f"Meadowbrook guide did not greet then give the hint: {smoke}")
+    player = re.search(r"^PATINA_AUTHORED_SCENE_READY .* player=([^,\s]+),(\S+)", smoke, re.MULTILINE)
+    if not player or not -192 <= float(player[1]) <= -170 or float(player[2]) != -8:
+        raise ValueError(f"Meadowbrook player did not stop at the painted wall: {smoke}")
+    print(f"Exported Meadowbrook for web and {host} and played the standalone game: {smoke.strip()}")
+
+
 def verify(tag, archives, scratch, render):
     archive = archives / archive_name(tag)
     check_archive(archive)
@@ -359,6 +411,7 @@ def verify(tag, archives, scratch, render):
         print(f"Packaged and reloaded authored scenes at {game} and {desktop}: {smoke.strip()}")
         verify_destruction_export(bundle, where, suffix)
         verify_dynamics_export(bundle, where, suffix)
+        verify_meadowbrook(bundle, where, suffix)
         report = subprocess.check_output([studio, "--project", project, "--verify-replay",
                                           bundle / "examples" / "starter-replay"], cwd=where, text=True)
         if "Verified 1 checkpoints across 60 fixed ticks." not in report:
