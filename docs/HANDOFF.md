@@ -9018,6 +9018,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - That crate is the new renderer's, not yet wired into the engine; the test passes on Linux here. It is left for the renderer goal (Goal 5), as the SwiftShader frame-budget failure is, and is named here so it is not mistaken for a Phase 2 regression.
     - README verified unaffected.
 
+223. **Goal 1, ADR-0014 Phase 2, slice S8: the Undo History panel for a shared map, and the window's wake proven.**
+    - The panel's first row says "Sharing `<map>` · <agents>" (the agents with entries in its history) or "Not shared with agents", with Share with agents / Stop sharing: `CommandAction::ToggleSharingWithAgents`, the Command Palette's command, in the session folder the last share named. "Only Studio's entries" hides agents' entries (`StudioState::history_only_studio`). `ui::map_history_panel_tests::the_history_panel_shares_names_agents_and_filters_studios_entries` clicks each; removing the filter, or the agents' names, fails it.
+    - A map reloaded or discarded at the same path has a new history, which agents were not editing: sharing now ends then too. `UndoStack::origin()` is the revision a history started at, unique in the process for a `continuing()` history; Studio keeps the shared map's origin and `holds_shared_map` compares it. The pump checks it before lending, so a stale share never answers. Without the comparison `studio_hosts::studios_view_follows_what_agents_change` fails.
+    - `studio_hosts::a_backlog_of_agent_requests_drains_over_several_frames`: 100 pipelined requests wake Studio once; each pump answers at most 32 and says more is waiting, and all 100 are answered in order over at least four pumps. With the per-frame cap lifted it fails.
+    - The windowed runner's wake, which S7 could not test: `tools/share_verify/studio_window.py` runs `patina-studio --share` on an Xvfb display, nobody touches the window, and a `patina-mcp --stdio --write` agent is answered (p50 4.4 ms, p95 4.9 ms on the 9700X), paints under its own actor, and is told `session_host_gone` when Studio closes. A minimized window was not tried (no window manager on Xvfb). The headless capture runner draws seven frames and pumps each, too few for an agent to join, so it has no test.
+    - `session_host_gone`'s hint names Studio's sharing as well as `patina-mcp --host`.
+    - Gates: engine_mcp, engine_editor, engine_scene, engine_script and engine_session tests (825 passed); clippy `-D warnings` on 1.100.1 for the workspace (CI features), wasm32 and `x86_64-pc-windows-msvc`; fmt.
+    - README updated: the Undo History panel's sharing row and filter, and sharing ending when the map is reloaded or discarded.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9044,8 +9053,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Phase 1: a headless host serves several agents on one map (item 206).
    - Selective undo by entry ID across agents, and conflicts naming who changed the map (item 207). Phase 1's bullets are done, except the lease step of Scenario B (Phase 3) and Windows pipes.
    - Scenario B passes without its lease step (item 208). Phase 1 is done on Unix.
-   - Phase 2 so far: Studio's entries carry actor `studio` (item 212); Ctrl+Z takes Studio's own entries (213); a drag is one change in the log (214); Play keeps its map (215); the hub closes cleanly (216); lend mode (217); the edit costs measured (218); Studio hosts the session for its open map (221).
-   - Next in Phase 2: the History panel for a shared map (S8), agents' file actions through Studio (S9), the gesture guard (S10), presence and `conflict_path` (S11), then Scenario A, MCP-4 and the docs (S12).
+   - Phase 2 so far: Studio's entries carry actor `studio` (item 212); Ctrl+Z takes Studio's own entries (213); a drag is one change in the log (214); Play keeps its map (215); the hub closes cleanly (216); lend mode (217); the edit costs measured (218); Studio hosts the session for its open map (221); the History panel for a shared map (223).
+   - Next in Phase 2: agents' file actions through Studio (S9), the gesture guard (S10), presence and `conflict_path` (S11), then Scenario A, MCP-4 and the docs (S12).
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

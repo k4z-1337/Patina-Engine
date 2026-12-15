@@ -1049,6 +1049,8 @@ pub struct UndoStack<D = SceneDocument> {
     /// saved state can be reached by undo and redo.
     saved: Option<Vec<u64>>,
     revision: u64,
+    /// The revision this history started at ([`Self::origin`]).
+    origin: u64,
     actor: Option<Arc<str>>,
     log: std::collections::VecDeque<Change>,
     log_dropped: u64,
@@ -1072,6 +1074,7 @@ impl<D> UndoStack<D> {
             redone: Vec::new(),
             saved: Some(Vec::new()),
             revision: 0,
+            origin: 0,
             actor: None,
             log: std::collections::VecDeque::new(),
             log_dropped: 0,
@@ -1088,7 +1091,15 @@ impl<D> UndoStack<D> {
             .load(Ordering::Relaxed)
             .saturating_add(1);
         REVISION_HIGH_WATER.fetch_max(self.revision, Ordering::Relaxed);
+        self.origin = self.revision;
         self
+    }
+
+    /// The revision this history started at. A history [`Self::continuing`] made has an origin
+    /// no other history in this process has, so a holder can tell that a map's history was
+    /// replaced (the map reloaded or discarded) even when its file is the same.
+    pub fn origin(&self) -> u64 {
+        self.origin
     }
 
     /// Names who makes the entries recorded from now on.

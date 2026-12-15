@@ -674,7 +674,7 @@ fn relay_answers(stream: Stream, output: &Mutex<impl Write>, waiting: &Mutex<Wai
 fn host_gone(id: &Value) -> Value {
     let (message, hint) = (
         "The shared session's host has stopped, or disconnected this client after it stopped reading its answers.",
-        "Check the host is running (`patina-mcp --host`), then restart this MCP server to attach again.",
+        "Check the host is running (`patina-mcp --host`, or Studio sharing the map: Command Palette, Share Map with Agents), then restart this MCP server to attach again.",
     );
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000,
         "message": format!("session_host_gone: {message}"),

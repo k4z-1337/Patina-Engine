@@ -32,6 +32,9 @@ pub(crate) struct Sharing {
     host: EmbeddedHost,
     /// The shared map, as Studio held it when sharing started.
     map: PathBuf,
+    /// The origin of the shared map's history ([`engine_scene::UndoStack::origin`]): a map
+    /// reloaded or discarded at the same path has a new history, and agents are not editing it.
+    origin: u64,
     /// The map's project-relative path, `/`-separated.
     relative: String,
     /// Requests were still waiting when the last pump ended.
@@ -54,7 +57,8 @@ impl StudioState {
     /// Starts sharing the open map with agents on this computer. `wake` is called, from another
     /// thread, when agent requests arrive: the window should then call
     /// [`Self::pump_shared_session`] on its UI thread. The session folder is the user's own
-    /// unless `session_dir` names one.
+    /// unless `session_dir` names one; sharing again from the Command Palette or the History
+    /// panel uses the same folder.
     ///
     /// # Errors
     /// Refused, with nothing changed, when Studio already shares; when no project is open or
@@ -116,6 +120,7 @@ impl StudioState {
             }
         };
         let relative = relative.to_string_lossy().replace('\\', "/");
+        self.session_dir = session_dir.map(Path::to_path_buf);
         self.log(
             LogLevel::Info,
             format!(
@@ -126,6 +131,7 @@ impl StudioState {
         self.sharing = Some(Sharing {
             host,
             map: self.scene_path.clone(),
+            origin: self.undo.origin(),
             relative,
             more: false,
         });
@@ -149,7 +155,8 @@ impl StudioState {
             self.stop_sharing();
         } else {
             let wake = self.session_wake.clone().unwrap_or_else(|| Arc::new(|| {}));
-            let _ = self.start_sharing(None, wake);
+            let dir = self.session_dir.clone();
+            let _ = self.start_sharing(dir.as_deref(), wake);
         }
     }
 
@@ -165,14 +172,22 @@ impl StudioState {
         }
     }
 
-    /// Whether Studio still holds the shared map, active or in a map tab. Another spelling of
-    /// the same file counts, and is remembered so the next check is a plain comparison.
+    /// Whether Studio still holds the shared map, with the history agents are editing, active
+    /// or in a map tab. Another spelling of the same file counts, and is remembered so the next
+    /// check is a plain comparison.
     fn holds_shared_map(&mut self) -> bool {
         let Some(sharing) = self.sharing.as_mut() else {
             return false;
         };
-        let held = std::iter::once(&self.scene_path)
-            .chain(self.parked_maps.values().map(|tab| &tab.scene_path));
+        let origin = sharing.origin;
+        let held = std::iter::once((&self.scene_path, self.undo.origin()))
+            .chain(
+                self.parked_maps
+                    .values()
+                    .map(|tab| (&tab.scene_path, tab.undo.origin())),
+            )
+            .filter(|(_, o)| *o == origin)
+            .map(|(path, _)| path);
         if held.clone().any(|path| *path == sharing.map) {
             return true;
         }
@@ -184,7 +199,8 @@ impl StudioState {
     }
 
     /// Stops sharing when Studio no longer holds the shared map: it opened another map in its
-    /// place, saved it under another name, closed its tab or opened another project. Agents are
+    /// place, saved it under another name, closed its tab, reloaded or discarded it (a new
+    /// history at the same path), or opened another project. Agents are
     /// told the session has gone, and the banner says why. Called every frame.
     pub fn end_sharing_if_map_gone(&mut self) {
         if self.sharing.is_some() && !self.holds_shared_map() {
@@ -198,7 +214,7 @@ impl StudioState {
         };
         self.stop_sharing();
         self.last_error_banner = Some(format!(
-            "Stopped sharing `{map}`: it is no longer open in Studio. Share it again to let agents back in."
+            "Stopped sharing `{map}`: Studio no longer holds the map agents were editing (closed, replaced or reloaded). Share it again to let agents back in."
         ));
     }
 
@@ -219,6 +235,8 @@ impl StudioState {
     /// holds it: the active map, or one in another tab. When Studio no longer holds it, sharing
     /// stops and the banner says why. `None` when Studio does not share.
     pub fn pump_shared_session(&mut self) -> Option<PumpReport> {
+        // A map reloaded at the same path must not be lent as the one agents were editing.
+        self.end_sharing_if_map_gone();
         let sharing = self.sharing.as_mut()?;
         let active = same_file(&self.scene_path, &sharing.map);
         let report = if active {

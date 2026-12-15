@@ -1081,6 +1081,8 @@ pub struct StudioState {
     /// Whether Place offers the starter prefabs: in projects that include the sample assets, and
     /// once the person picks a sample or template map. They resolve in every project either way.
     pub place_offers_starter: bool,
+    /// The Undo History panel lists only Studio's own map entries.
+    pub history_only_studio: bool,
     /// Snap entity placement and dragging to `doc.tile_size`.
     pub snap_to_grid: bool,
     /// Simple (3-tab) or Advanced (docked panels) UI layout.
@@ -1163,6 +1165,10 @@ pub struct StudioState {
     /// Wakes Studio's window when agent requests arrive; set by the window that runs Studio.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) session_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// The session folder the last share named, used again when the person shares from the
+    /// Command Palette or the History panel; `None` is the user's own.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) session_dir: Option<std::path::PathBuf>,
     pub(crate) loop_drafts: BTreeMap<String, crate::loop_draft::LoopDraft>,
     /// An undo or redo from the Undo History panel waiting for the user to confirm that the
     /// entries it needs go too (ADR-0014 (g): a cascade is never silent).
@@ -1268,6 +1274,7 @@ impl StudioState {
             selected_prefab_id: FRESH_PLACE_PREFAB.to_owned(),
             place_category_filter: FRESH_PLACE_CATEGORY.to_owned(),
             place_offers_starter: true,
+            history_only_studio: false,
             snap_to_grid: true,
             ui_mode: UiMode::Simple, // Simple Mode by default; Advanced Dock opt-in (`#190`/`#195`)
             simple_tab: SimpleTab::Tiles,
@@ -1314,6 +1321,8 @@ impl StudioState {
             sharing: None,
             #[cfg(not(target_family = "wasm"))]
             session_wake: None,
+            #[cfg(not(target_family = "wasm"))]
+            session_dir: None,
             prefab_drafts: BTreeMap::new(),
             history_prompt: None,
             #[cfg(not(target_family = "wasm"))]

@@ -305,11 +305,11 @@ fn sharing_ends_when_studio_no_longer_holds_the_map() {
 
     let elsewhere = root.join(Path::new(&relative).with_file_name("elsewhere.scene.json"));
     studio.save_scene_to(&elsewhere).unwrap();
-    let report = studio.pump_shared_session().unwrap();
-    assert!(report.closed, "{report:?}");
+    // An agent request arriving before the next frame finds the share already ended.
+    assert!(studio.pump_shared_session().is_none());
     assert_eq!(studio.sharing_status(), None);
     let banner = studio.last_error_banner.clone().unwrap();
-    assert!(banner.contains("no longer open in Studio"), "{banner}");
+    assert!(banner.contains("no longer holds the map"), "{banner}");
     let mut c = c;
     let gone = c.rpc(
         "tools/call",
@@ -356,7 +356,7 @@ fn sharing_ends_when_studio_no_longer_holds_the_map() {
     studio.end_sharing_if_map_gone();
     assert_eq!(studio.sharing_status(), None);
     let banner = studio.last_error_banner.clone().unwrap();
-    assert!(banner.contains("no longer open in Studio"), "{banner}");
+    assert!(banner.contains("no longer holds the map"), "{banner}");
     let mut c = c;
     let gone = c.rpc(
         "tools/call",
@@ -422,7 +422,7 @@ fn studios_view_follows_what_agents_change() {
     .unwrap();
     studio.recover_autosave().unwrap();
     studio.layer_visibility.insert("Ground".into(), false);
-    let (_c, undone) = agent(&mut studio, c, |c| {
+    let (c, undone) = agent(&mut studio, c, |c| {
         let expected = revision(c);
         c.call(
             "undo",
@@ -436,4 +436,105 @@ fn studios_view_follows_what_agents_change() {
         "{undone}"
     );
     assert_eq!(studio.layer_visibility.get("Ground"), Some(&true));
+
+    // Reloaded from disk, the map has a new history at the same path: agents were editing the
+    // old one, so sharing ends.
+    studio.save_scene().unwrap();
+    let path = studio.scene_path.clone();
+    studio.open_scene_from(&path).unwrap();
+    assert_eq!(studio.scene_path, path);
+    studio.end_sharing_if_map_gone();
+    assert_eq!(studio.sharing_status(), None);
+    let mut c = c;
+    let gone = c.rpc(
+        "tools/call",
+        json!({"name": "session_info", "arguments": {}}),
+    );
+    assert_eq!(gone["error"]["data"]["code"], "session_host_gone", "{gone}");
+}
+
+/// A burst of agent requests wakes Studio's window once; Studio answers at most its per-frame
+/// share each pump and says more is waiting, so a backlog drains over several frames rather
+/// than holding one.
+#[test]
+fn a_backlog_of_agent_requests_drains_over_several_frames() {
+    let project = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let sessions = sessions.path().join("s");
+    let root = project.path().canonicalize().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.bootstrap_and_open_sample_project(&root).unwrap();
+    let relative = studio
+        .scene_path
+        .canonicalize()
+        .unwrap()
+        .strip_prefix(&root)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let wakes = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&wakes);
+    studio
+        .start_sharing(
+            Some(&sessions),
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+    let mut cmd = command(&root, &relative, true);
+    cmd.env(SESSION_DIR_ENV, &sessions);
+    let mut c = pump_while(&mut studio, || Client::launch(cmd));
+    while studio.pump_shared_session().is_some_and(|r| r.answered > 0) {}
+    wakes.store(0, Ordering::SeqCst);
+
+    const SENT: u32 = 100;
+    let first = c.id + 1;
+    for _ in 0..SENT {
+        c.id += 1;
+        c.send(&json!({"jsonrpc": "2.0", "id": c.id, "method": "ping"}));
+    }
+    // Read the answers as they come, so the agent's pipe never fills.
+    let reader = thread::spawn(move || {
+        let ids: Vec<Value> = (0..SENT)
+            .map(|_| {
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut c.output, &mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()["id"].clone()
+            })
+            .collect();
+        (c, ids)
+    });
+    let waited = std::time::Instant::now();
+    while wakes.load(Ordering::SeqCst) == 0 {
+        assert!(waited.elapsed() < Duration::from_secs(10), "no wake");
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Let the whole burst arrive before Studio's next frame.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "one wake for the burst");
+
+    let mut pumps = Vec::new();
+    let mut answered = 0;
+    while answered < SENT {
+        assert!(waited.elapsed() < Duration::from_secs(20), "{pumps:?}");
+        let report = studio.pump_shared_session().unwrap();
+        answered += report.answered;
+        pumps.push((
+            report.answered,
+            report.more,
+            studio.shared_session_has_more(),
+        ));
+    }
+    assert!(
+        pumps.iter().all(|(n, ..)| *n <= 32),
+        "a frame's share: {pumps:?}"
+    );
+    assert!(pumps.len() >= 4, "several frames: {pumps:?}");
+    assert_eq!(pumps[0], (32, true, true), "more is waiting: {pumps:?}");
+    // No further wake for the backlog: the window pumps again because more is waiting.
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    let (_c, ids) = reader.join().unwrap();
+    let expected: Vec<Value> = (first..first + SENT).map(Value::from).collect();
+    assert_eq!(ids, expected, "every request answered, in order");
 }

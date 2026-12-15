@@ -3506,6 +3506,8 @@ fn draw_undo_history_panel(ui: &mut Ui, studio: &mut StudioState) {
 /// each undoable or redoable on its own; one that other entries build on asks first.
 fn draw_map_history(ui: &mut Ui, studio: &mut StudioState) {
     studio.drop_stale_history_prompt();
+    #[cfg(not(target_family = "wasm"))]
+    draw_sharing_row(ui, studio);
     let name = |e: &engine_scene::EntryRef| {
         format!(
             "#{}  {}  ({})",
@@ -3539,10 +3541,19 @@ fn draw_map_history(ui: &mut Ui, studio: &mut StudioState) {
         });
         ui.separator();
     }
-    let (live, undone) = studio.map_history_rows();
+    let (mut live, mut undone) = studio.map_history_rows();
     if live.is_empty() && undone.is_empty() {
         ui.label(RichText::new("No commands recorded yet.").small());
         return;
+    }
+    ui.checkbox(&mut studio.history_only_studio, "Only Studio's entries")
+        .on_hover_text("Hide the entries agents made; Ctrl+Z only ever takes Studio's own.");
+    if studio.history_only_studio {
+        let mine = |e: &engine_scene::EntryRef| {
+            e.actor.as_deref().unwrap_or(engine_scene::actor::STUDIO) == engine_scene::actor::STUDIO
+        };
+        live.retain(mine);
+        undone.retain(mine);
     }
     for e in &live {
         ui.horizontal(|ui| {
@@ -3572,6 +3583,53 @@ fn draw_map_history(ui: &mut Ui, studio: &mut StudioState) {
             });
         }
     }
+}
+
+/// The History panel's sharing row (ADR-0014 Phase 2): whether Studio shares the map with
+/// agents, the agents whose entries are in its history, and the same Share / Stop sharing
+/// command as the Command Palette and `--share`.
+#[cfg(not(target_family = "wasm"))]
+fn draw_sharing_row(ui: &mut Ui, studio: &mut StudioState) {
+    let sharing = studio.sharing_status();
+    ui.horizontal_wrapped(|ui| {
+        match &sharing {
+            Some(s) => {
+                let mut agents: Vec<String> = studio
+                    .undo
+                    .entries()
+                    .chain(studio.undo.redo_entries())
+                    .filter_map(|e| e.actor.map(str::to_owned))
+                    .filter(|a| a != engine_scene::actor::STUDIO)
+                    .collect();
+                agents.sort();
+                agents.dedup();
+                let who = if agents.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", agents.join(", "))
+                };
+                ui.label(RichText::new(format!("Sharing {}{who}", s.map)).small());
+            }
+            None => {
+                ui.label(RichText::new("Not shared with agents").small().weak());
+            }
+        }
+        let (text, hover) = if sharing.is_some() {
+            (
+                "Stop sharing",
+                "Agents are told the session has gone; their entries stay in this history.",
+            )
+        } else {
+            (
+                "Share with agents",
+                "Agents on this computer that start patina-mcp --stdio on this project join this map.",
+            )
+        };
+        if ui.small_button(text).on_hover_text(hover).clicked() {
+            studio.execute_command_action(CommandAction::ToggleSharingWithAgents);
+        }
+    });
+    ui.separator();
 }
 
 fn draw_console_panel(ui: &mut Ui, studio: &StudioState) {
@@ -10721,6 +10779,66 @@ mod map_history_panel_tests {
         assert!(shared(&header(&studio)));
         studio.execute_command_action(CommandAction::ToggleSharingWithAgents);
         assert!(!shared(&header(&studio)));
+    }
+
+    #[test]
+    fn the_history_panel_shares_names_agents_and_filters_studios_entries() {
+        let project = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let entity = *studio.doc.entities.keys().next().unwrap();
+        let set = |studio: &mut StudioState, actor: &str, value: [f32; 2]| {
+            studio.undo.set_actor(actor);
+            studio
+                .set_entity_property(entity, "engine.transform", "xy", json!(value), None)
+                .unwrap();
+            studio.undo.set_actor(engine_scene::actor::STUDIO);
+        };
+        set(&mut studio, engine_scene::actor::STUDIO, [1.0, 1.0]);
+        set(&mut studio, "stdio:agent-a", [2.0, 2.0]);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let has = |nodes: &[(String, egui::Pos2)], f: &dyn Fn(&str) -> bool| {
+            nodes.iter().any(|(l, _)| f(l))
+        };
+
+        // Shared (as `--share` does), stopped and shared again from the panel: the same command
+        // as the Command Palette, in the same session folder.
+        studio
+            .start_sharing(Some(&sessions.path().join("s")), std::sync::Arc::new(|| {}))
+            .unwrap();
+        let nodes = click(&ctx, &mut studio, &mut time, "Stop sharing", 0);
+        assert_eq!(studio.sharing_status(), None);
+        assert!(has(&nodes, &|l| l == "Not shared with agents"), "{nodes:?}");
+        let nodes = click(&ctx, &mut studio, &mut time, "Share with agents", 0);
+        let relative = studio.sharing_status().expect("shared from the panel").map;
+        assert!(
+            has(&nodes, &|l| l
+                == format!("Sharing {relative} · stdio:agent-a")),
+            "the agents whose entries are in the history: {nodes:?}"
+        );
+        assert!(
+            has(&nodes, &|l| l.ends_with("(stdio:agent-a)")),
+            "{nodes:?}"
+        );
+
+        // Only Studio's entries: the agent's is hidden, Studio's stays.
+        let nodes = click(&ctx, &mut studio, &mut time, "Only Studio's entries", 0);
+        assert!(studio.history_only_studio);
+        assert!(
+            !has(&nodes, &|l| l.ends_with("(stdio:agent-a)")),
+            "{nodes:?}"
+        );
+        assert!(has(&nodes, &|l| l.ends_with("(studio)")), "{nodes:?}");
+
+        let nodes = click(&ctx, &mut studio, &mut time, "Stop sharing", 0);
+        assert_eq!(studio.sharing_status(), None);
+        assert!(has(&nodes, &|l| l == "Not shared with agents"), "{nodes:?}");
+        drop(sessions);
     }
 
     #[test]
