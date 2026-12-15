@@ -1054,6 +1054,48 @@ pub struct UndoStack<D = SceneDocument> {
     actor: Option<Arc<str>>,
     log: std::collections::VecDeque<Change>,
     log_dropped: u64,
+    /// The person's gestures in progress that Studio watches, by gesture ID.
+    gestures: BTreeMap<u64, GestureGuard>,
+}
+
+/// The most paths a watched gesture keeps of what others changed during it. Past it, the whole
+/// map counts as changed, so the gesture's next edit is refused: a cap we can raise by decision,
+/// against a gesture left open (a field kept focused) while agents paint for hours.
+pub const MAX_GESTURE_PATHS: u32 = 65_536;
+
+/// The base check on a person's gesture in Studio (ADR-0014 (d)): what other actors changed
+/// since the gesture began. The gesture's edit that touches any of it is undone at once and
+/// refused, and so is the rest of that gesture; edits elsewhere carry on. Only gestures Studio
+/// watches ([`UndoStack::watch_gesture`]) are checked: an edit that uses a gesture ID only to
+/// merge into one entry, or has none (a transaction), never is.
+#[derive(Default)]
+struct GestureGuard {
+    /// What each other actor changed since the gesture began, in the order first seen.
+    foreign: Vec<(String, PathSet)>,
+    /// Paths noted, against [`MAX_GESTURE_PATHS`].
+    noted: u32,
+    /// Why the gesture was refused, once it was; and whether that was taken to be shown.
+    refused: Option<(Refusal, bool)>,
+}
+
+/// A refused gesture's [`SceneSdkError::ChangedDuringGesture`].
+struct Refusal {
+    path: String,
+    by: String,
+}
+
+impl Refusal {
+    fn error(&self) -> SceneSdkError {
+        SceneSdkError::ChangedDuringGesture {
+            what: if self.path.is_empty() {
+                "the map".to_owned()
+            } else {
+                format!("`{}`", self.path)
+            },
+            path: self.path.clone(),
+            by: self.by.clone(),
+        }
+    }
 }
 
 // Studio uses Default for a new unsaved document and new() for an already-saved baseline.
@@ -1078,6 +1120,7 @@ impl<D> UndoStack<D> {
             actor: None,
             log: std::collections::VecDeque::new(),
             log_dropped: 0,
+            gestures: BTreeMap::new(),
         }
     }
 
@@ -1102,6 +1145,110 @@ impl<D> UndoStack<D> {
         self.origin
     }
 
+    /// Starts checking the person's gesture `gesture` (a drag, a stroke, typing in a field)
+    /// against what other actors change from now on, until [`Self::end_gesture`].
+    pub fn watch_gesture(&mut self, gesture: u64) {
+        self.gestures.entry(gesture).or_default();
+    }
+
+    /// The gesture ended (the pointer released, the field left): what others changed during it
+    /// is forgotten.
+    pub fn end_gesture(&mut self, gesture: u64) {
+        self.gestures.remove(&gesture);
+    }
+
+    /// Every watched gesture ended.
+    pub fn end_all_gestures(&mut self) {
+        self.gestures.clear();
+    }
+
+    /// Notes that `actor` changed `touched` (paths in [`crate::history_path`]'s spelling): each
+    /// watched gesture refuses any further edit that touches them.
+    pub fn note_foreign(&mut self, actor: &str, touched: &[String]) {
+        if touched.is_empty() {
+            return;
+        }
+        for guard in self.gestures.values_mut() {
+            if guard.refused.is_some() {
+                continue;
+            }
+            let at = match guard.foreign.iter().position(|(a, _)| a == actor) {
+                Some(at) => at,
+                None => {
+                    guard.foreign.push((actor.to_owned(), PathSet::default()));
+                    guard.foreign.len() - 1
+                }
+            };
+            let Some((_, paths)) = guard.foreign.get_mut(at) else {
+                continue;
+            };
+            let count = u32::try_from(touched.len()).unwrap_or(u32::MAX);
+            match guard.noted.checked_add(count) {
+                Some(noted) if noted <= MAX_GESTURE_PATHS => {
+                    paths.extend(touched);
+                    guard.noted = noted;
+                }
+                // Past the cap: the whole map, which overlaps every path.
+                _ => {
+                    *paths = PathSet::default();
+                    paths.insert("");
+                    guard.noted = MAX_GESTURE_PATHS;
+                }
+            }
+        }
+    }
+
+    /// Why a watched gesture was refused, the first time it is asked after the refusal; `None`
+    /// otherwise. For a banner shown once.
+    pub fn take_gesture_refusal(&mut self) -> Option<SceneSdkError> {
+        self.gestures
+            .values_mut()
+            .find_map(|g| match &mut g.refused {
+                Some((r, shown)) if !*shown => {
+                    *shown = true;
+                    Some(r.error())
+                }
+                _ => None,
+            })
+    }
+
+    /// Whether an edit made with `gesture` must be checked once applied: Studio watches it and
+    /// something else changed during it. Refuses at once a gesture already refused.
+    pub(crate) fn begin_gesture(&self, gesture: Option<u64>) -> Result<bool, SceneSdkError> {
+        let Some(guard) = gesture.and_then(|g| self.gestures.get(&g)) else {
+            return Ok(false);
+        };
+        if let Some((refusal, _)) = &guard.refused {
+            return Err(refusal.error());
+        }
+        Ok(!guard.foreign.is_empty())
+    }
+
+    /// Refuses gesture `gesture`'s edit, already applied, that touched what another actor
+    /// changed during it; the caller takes it back. The gesture ends refused.
+    pub(crate) fn check_gesture(
+        &mut self,
+        gesture: Option<u64>,
+        touched: &[String],
+    ) -> Result<(), SceneSdkError> {
+        let Some(guard) = gesture.and_then(|g| self.gestures.get_mut(&g)) else {
+            return Ok(());
+        };
+        // Named as the other actor changed it: the whole map, when that is what changed.
+        let found = guard.foreign.iter().find_map(|(actor, paths)| {
+            let reached = touched.iter().find(|p| paths.overlaps(p))?;
+            let path = if paths.contains("") { "" } else { reached };
+            Some((actor.clone(), path.to_owned()))
+        });
+        let Some((by, path)) = found else {
+            return Ok(());
+        };
+        let refusal = Refusal { path, by };
+        let err = refusal.error();
+        guard.refused = Some((refusal, false));
+        Err(err)
+    }
+
     /// Names who makes the entries recorded from now on.
     pub fn set_actor(&mut self, actor: &str) {
         self.actor = Some(Arc::from(actor));
@@ -1124,11 +1271,29 @@ impl<D> UndoStack<D> {
         doc: &mut D,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
-        mut command: Box<dyn EditorCommand<D>>,
+        command: Box<dyn EditorCommand<D>>,
     ) -> Result<(), SceneSdkError> {
+        self.execute_checked(doc, registry, prefabs, command, None)
+    }
+
+    /// [`Self::execute_boxed`], checking `gesture` when Studio watches it: an edit touching
+    /// what another actor changed during it is taken back and refused.
+    pub(crate) fn execute_checked(
+        &mut self,
+        doc: &mut D,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        mut command: Box<dyn EditorCommand<D>>,
+        gesture: Option<u64>,
+    ) -> Result<(), SceneSdkError> {
+        let guarded = self.begin_gesture(gesture)?;
         let revision = self.next_revision()?;
         let id = take_entry_id(&NEXT_ENTRY_ID)?;
         command.apply(doc, registry, prefabs)?;
+        if guarded && let Err(refused) = self.check_gesture(gesture, &command.touched()) {
+            command.undo(doc, registry, prefabs)?;
+            return Err(refused);
+        }
         self.record_applied(command, revision, id);
         Ok(())
     }

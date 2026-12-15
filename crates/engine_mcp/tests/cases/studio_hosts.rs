@@ -903,3 +903,205 @@ fn an_undo_warns_only_about_maps_studio_still_holds() {
     );
     assert_eq!(rowan(&mut studio, MAIN).0, GUIDE);
 }
+
+fn xy(studio: &StudioState, id: u64) -> Value {
+    studio
+        .doc
+        .get_effective_property(
+            engine_scene::SceneEntityId(id),
+            "engine.transform",
+            "xy",
+            &studio.registry,
+            &studio.prefabs,
+        )
+        .unwrap()
+        .unwrap_or(Value::Null)
+}
+
+fn set_xy(c: &mut Client, id: u64, to: [f64; 2]) -> Value {
+    let expected = revision(c);
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision": expected, "label": "Move", "dry_run": false,
+            "edits": [{"op": "component.set", "entity": id.to_string(),
+                "component": "engine.transform", "field": "xy", "value": to}]}),
+        true,
+    )
+}
+
+/// Another of Meadowbrook's entities than Rowan (2).
+fn other_entity(studio: &StudioState) -> u64 {
+    studio
+        .doc
+        .entities
+        .keys()
+        .map(|e| e.0)
+        .find(|&e| e != 2)
+        .unwrap()
+}
+
+fn newest_actor(studio: &StudioState) -> Option<String> {
+    studio
+        .undo
+        .entries()
+        .last()
+        .and_then(|e| e.actor.map(str::to_owned))
+}
+
+/// The person drags Rowan; an agent moves Rowan meanwhile. The drag's next frame is refused:
+/// the agent's position and entry stay, the drag's earlier frames stay as the person's entry,
+/// the refusal names the agent once, and the rest of the drag is refused too. A new drag moves
+/// Rowan from where the agent put it.
+#[test]
+fn an_agents_move_during_the_persons_drag_stops_the_drag_there() {
+    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    let rowan = engine_scene::SceneEntityId(2);
+    let drag = studio.start_gesture();
+    studio
+        .move_entity_to(rowan, glam::Vec2::new(96.0, 96.0), Some(drag))
+        .unwrap();
+    let dragged = xy(&studio, 2);
+    let mine = studio.undo.entries().last().unwrap().id;
+    let (_c, _) = agent(&mut studio, c, |c| set_xy(c, 2, [480.0, 480.0]));
+    let agents = newest_actor(&studio).unwrap();
+    assert!(agents.starts_with("stdio:"), "{agents}");
+    let entries = studio.undo.undo_len();
+
+    let refused = studio
+        .move_entity_to(rowan, glam::Vec2::new(128.0, 96.0), Some(drag))
+        .unwrap_err();
+    assert!(
+        matches!(&refused, engine_scene::SceneSdkError::ChangedDuringGesture { by, path, .. }
+            if *by == agents && path == "/entities/2/components/engine.transform/xy"),
+        "{refused:?}"
+    );
+    assert_eq!(xy(&studio, 2), json!([480.0, 480.0]));
+    assert_eq!(studio.undo.undo_len(), entries);
+    assert_eq!(newest_actor(&studio), Some(agents.clone()));
+    assert!(studio.undo.entries().any(|e| e.id == mine));
+    let shown = studio.undo.take_gesture_refusal().unwrap().to_string();
+    assert!(shown.starts_with(&format!("{agents} changed `")), "{shown}");
+    assert!(studio.undo.take_gesture_refusal().is_none(), "shown once");
+    assert!(
+        studio
+            .move_entity_to(rowan, glam::Vec2::new(160.0, 96.0), Some(drag))
+            .is_err()
+    );
+    assert_eq!(xy(&studio, 2), json!([480.0, 480.0]));
+
+    // The pointer released, a new drag.
+    studio.undo.end_gesture(drag);
+    let again = studio.start_gesture();
+    studio
+        .move_entity_to(rowan, glam::Vec2::new(192.0, 96.0), Some(again))
+        .unwrap();
+    assert_ne!(xy(&studio, 2), json!([480.0, 480.0]));
+    assert_ne!(xy(&studio, 2), dragged);
+}
+
+/// What an agent changes elsewhere does not stop the person's drag, however long: 600 frames,
+/// with the agent moving another entity and painting meanwhile. The agent's entries split the
+/// drag, and Ctrl+Z takes back only the person's part, leaving the agent's changes.
+#[test]
+fn a_long_drag_goes_on_while_an_agent_works_elsewhere() {
+    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    let rowan = engine_scene::SceneEntityId(2);
+    let other = other_entity(&studio);
+    let drag = studio.start_gesture();
+    let mut c = Some(c);
+    let mut frame_xy = Vec::new();
+    for frame in 0..600_u16 {
+        let x = f32::from(frame % 300) * 2.0;
+        studio
+            .move_entity_to(rowan, glam::Vec2::new(x, 32.0), Some(drag))
+            .unwrap_or_else(|e| panic!("frame {frame}: {e}"));
+        frame_xy.push(xy(&studio, 2));
+        if frame % 150 == 75 {
+            let n = f64::from(frame);
+            let (back, _) = agent(&mut studio, c.take().unwrap(), |c| {
+                set_xy(c, other, [n, n]);
+                let expected = revision(c);
+                paint(c, [-20, -20], 3, &expected, true)
+            });
+            c = Some(back);
+        }
+    }
+    let last = frame_xy.last().unwrap().clone();
+    assert_eq!(xy(&studio, 2), last);
+    // The person's newest part of the drag began after the agent's last change, at frame 526.
+    studio.undo().unwrap();
+    assert_eq!(xy(&studio, 2), frame_xy[525]);
+    assert_eq!(xy(&studio, other), json!([525.0, 525.0]));
+    assert_eq!(tile(&studio, [-20, -20]), 3);
+}
+
+/// A brush stroke stops at a cell an agent painted during it: the cells stroked before stay
+/// the person's, the agent's cell keeps the agent's tile, and nothing more of the stroke lands.
+#[test]
+fn a_stroke_stops_at_a_cell_an_agent_painted_during_it() {
+    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    studio.active_layer = "Ground".into();
+    studio.brush_footprint = 1;
+    studio.stamp_enabled = false;
+    studio.selected_tile_id = 5;
+    let stroke = studio.start_gesture();
+    for x in 0..3 {
+        studio
+            .paint_tile_at(IVec2::new(x, 0), Some(stroke))
+            .unwrap();
+    }
+    let (_c, _) = agent(&mut studio, c, |c| {
+        let expected = revision(c);
+        paint(c, [3, 0], 9, &expected, true)
+    });
+    assert!(
+        studio
+            .paint_tile_at(IVec2::new(3, 0), Some(stroke))
+            .is_err()
+    );
+    assert!(
+        studio
+            .paint_tile_at(IVec2::new(4, 0), Some(stroke))
+            .is_err()
+    );
+    assert_eq!(
+        (0..5).map(|x| tile(&studio, [x, 0])).collect::<Vec<_>>()[..4],
+        [5, 5, 5, 9]
+    );
+    assert_ne!(tile(&studio, [4, 0]), 5);
+}
+
+/// An agent's rename re-points the shared map's references to the script under an entry of its
+/// own, merged by a group of its own. That neither ends nor takes over the person's drag: the
+/// drag's next frame over what the agent moved meanwhile is still refused.
+#[test]
+fn an_agents_rename_does_not_end_the_persons_drag() {
+    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    let rowan = engine_scene::SceneEntityId(2);
+    let drag = studio.start_gesture();
+    studio
+        .move_entity_to(rowan, glam::Vec2::new(96.0, 96.0), Some(drag))
+        .unwrap();
+    let (_c, _) = agent(&mut studio, c, |c| {
+        set_xy(c, 2, [480.0, 480.0]);
+        file_edit(
+            c,
+            json!({"op": "rename", "path": GUIDE, "new_name": "mentor"}),
+            true,
+        )
+    });
+    assert_eq!(rowan_asset(&studio), MENTOR);
+    assert!(
+        studio
+            .move_entity_to(rowan, glam::Vec2::new(128.0, 96.0), Some(drag))
+            .is_err()
+    );
+    assert_eq!(xy(&studio, 2), json!([480.0, 480.0]));
+}
+
+fn rowan_asset(studio: &StudioState) -> String {
+    studio.doc.entities[&engine_scene::SceneEntityId(2)].components["patina.behavior"]["asset"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}

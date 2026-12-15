@@ -61,6 +61,21 @@ pub enum SceneSdkError {
     /// A command that would change nothing refused, saying why; nothing was changed.
     #[error("{0}")]
     NothingToChange(String),
+    /// Studio's gesture (a drag, a stroke, typing in a field) reached what another actor
+    /// changed after it began: this edit and the rest of the gesture were refused, and the
+    /// other change stays (ADR-0014 (d)).
+    #[error(
+        "{by} changed {what} while you were editing it, so your edit stopped there and kept their change. Start again to edit it."
+    )]
+    ChangedDuringGesture {
+        /// The path the edit reached, in [`crate::history_path`]'s spelling (empty: the whole
+        /// map).
+        path: String,
+        /// `path` for people.
+        what: String,
+        /// Who changed it.
+        by: String,
+    },
     /// A map's tile layer holds a chunk that is not [`crate::TILE_CHUNK_SIDE`] squared cells
     /// ([`crate::document::check_tile_chunks`], [`crate::TileLayerDoc::check_chunk_at`]); the
     /// layer is named. Nothing was opened, recovered or written.

@@ -1386,6 +1386,15 @@ impl StudioState {
         id
     }
 
+    /// A gesture of the person's (a drag, a stroke, typing in a field): its edits merge into one
+    /// entry, and the open map's history watches it, so its edit reaching what an agent changed
+    /// after it began is refused (ADR-0014 (d)). End it with `self.undo.end_gesture`.
+    pub fn start_gesture(&mut self) -> u64 {
+        let id = self.allocate_interaction_group();
+        self.undo.watch_gesture(id);
+        id
+    }
+
     /// Appends a message to the Studio Console.
     pub fn log(&mut self, level: LogLevel, msg: impl Into<String>) {
         let text = msg.into();
@@ -3267,6 +3276,8 @@ impl StudioState {
                 self.refresh_validation();
                 Ok(())
             }
+            // Not invalid: another actor changed it during the edit; the frame says so once.
+            Err(err @ SceneSdkError::ChangedDuringGesture { .. }) => Err(err),
             Err(err) => {
                 let msg = err.to_string();
                 self.last_error_banner = Some(msg.clone());

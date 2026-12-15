@@ -53,6 +53,9 @@ use crate::viewport_gpu::{AtlasUv, atlas_uvs};
 pub struct StudioUiInteraction {
     /// Active stroke/drag group ID while primary mouse button is held in Viewport or Inspector sliders.
     pub active_pointer_group: Option<u64>,
+    /// The Inspector text field being typed in, and its gesture: one while it keeps focus, so
+    /// its keystrokes are one entry, checked against others' changes from the first on.
+    pub focus_group: Option<(Id, u64)>,
     /// Last tile painted during the current brush/eraser drag to avoid redundant commands per frame.
     pub last_painted_tile: Option<(i32, i32)>,
     /// Entity currently being dragged in Viewport (`Move` tool).
@@ -430,8 +433,11 @@ fn draw_studio_ui_frame(
     draw_active_modal(&ctx, studio, ui_state);
     crate::files_ui::draw_dirty_tab_close_modal(&ctx, studio);
 
+    settle_gestures(&ctx, studio, ui_state);
     if ctx.input(|i| !i.pointer.any_down()) {
-        ui_state.active_pointer_group = None;
+        if let Some(gesture) = ui_state.active_pointer_group.take() {
+            studio.undo.end_gesture(gesture);
+        }
         ui_state.last_painted_tile = None;
         ui_state.dragging_entity = None;
         if ui_state.dragging_prefab.is_some()
@@ -2729,7 +2735,7 @@ fn draw_inspector_panel(
                             field,
                             &current,
                             ui_state,
-                            &mut || studio.allocate_interaction_group(),
+                            &mut || studio.start_gesture(),
                         )
                     })
                     .inner;
@@ -3038,7 +3044,7 @@ fn draw_inspector_panel(
                             field,
                             &current_val,
                             ui_state,
-                            &mut || studio.allocate_interaction_group(),
+                            &mut || studio.start_gesture(),
                         )
                     })
                     .inner
@@ -3056,6 +3062,46 @@ fn draw_inspector_panel(
         let _ = studio.reset_property_to_default(entity_id, &cid, &fname);
     } else if let Some((cid, fname, val, grp)) = pending_edit {
         let _ = studio.set_entity_property(entity_id, &cid, &fname, val, grp);
+    }
+}
+
+/// After a frame's input: a gesture refused for reaching what another actor changed during it
+/// says so once, and typing whose field lost focus ends. (A pointer gesture ends when the
+/// pointer is released.)
+pub(crate) fn settle_gestures(
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+) {
+    if let Some(refused) = studio.undo.take_gesture_refusal() {
+        let msg = refused.to_string();
+        studio.last_error_banner = Some(msg.clone());
+        studio.log(LogLevel::Warn, msg);
+    }
+    if let Some((id, gesture)) = ui_state.focus_group
+        && !ctx.memory(|m| m.has_focus(id))
+    {
+        ui_state.focus_group = None;
+        studio.undo.end_gesture(gesture);
+    }
+    // No gesture of the person's is live: none is left watched (one begun on another tab's
+    // map, say).
+    if ui_state.active_pointer_group.is_none() && ui_state.focus_group.is_none() {
+        studio.undo.end_all_gestures();
+    }
+}
+
+impl StudioUiInteraction {
+    /// The gesture of typing into field `id`, the same while it keeps focus.
+    fn typing_group(&mut self, id: Id, alloc: &mut dyn FnMut() -> u64) -> u64 {
+        match self.focus_group {
+            Some((field, group)) if field == id => group,
+            _ => {
+                let group = alloc();
+                self.focus_group = Some((id, group));
+                group
+            }
+        }
     }
 }
 
@@ -3214,11 +3260,7 @@ pub(crate) fn render_field_widget(
                     .id_salt(("str_field", entity_id.0, comp_id, field.name)),
             );
             if resp.changed() && s != orig {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.typing_group(resp.id, alloc_group));
                 return Some((json!(s), grp));
             }
         }
@@ -3232,11 +3274,7 @@ pub(crate) fn render_field_widget(
                     .id_salt(("txt_field", entity_id.0, comp_id, field.name)),
             );
             if resp.changed() && s != orig {
-                let grp = Some(
-                    *ui_state
-                        .active_pointer_group
-                        .get_or_insert_with(alloc_group),
-                );
+                let grp = Some(ui_state.typing_group(resp.id, alloc_group));
                 return Some((json!(s), grp));
             }
         }
@@ -3314,6 +3352,8 @@ pub(crate) fn render_field_widget(
                 } else {
                     let mut updated_map = obj.clone();
                     let mut any_changed = false;
+                    // The text field typed in, if any: typing is a gesture while it has focus.
+                    let mut typed = None;
                     for (k, v) in obj {
                         ui.horizontal(|ui| {
                             ui.monospace(format!("{k}:"));
@@ -3362,6 +3402,7 @@ pub(crate) fn render_field_widget(
                                     if r.changed() && &buf != st {
                                         updated_map.insert(k.clone(), Value::String(buf));
                                         any_changed = true;
+                                        typed = Some(r.id);
                                     }
                                 }
                                 _ => {
@@ -3371,11 +3412,12 @@ pub(crate) fn render_field_widget(
                         });
                     }
                     if any_changed {
-                        let grp = Some(
-                            *ui_state
+                        let grp = Some(match typed {
+                            Some(id) => ui_state.typing_group(id, alloc_group),
+                            None => *ui_state
                                 .active_pointer_group
                                 .get_or_insert_with(alloc_group),
-                        );
+                        });
                         return Some((Value::Object(updated_map), grp));
                     }
                 }
@@ -3393,11 +3435,7 @@ pub(crate) fn render_field_widget(
                     && raw != orig
                     && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
                 {
-                    let grp = Some(
-                        *ui_state
-                            .active_pointer_group
-                            .get_or_insert_with(alloc_group),
-                    );
+                    let grp = Some(ui_state.typing_group(resp.id, alloc_group));
                     return Some((parsed, grp));
                 }
             }
@@ -4282,7 +4320,7 @@ fn handle_viewport_authoring_pointer(
                     let grp = Some(
                         *ui_state
                             .active_pointer_group
-                            .get_or_insert_with(|| studio.allocate_interaction_group()),
+                            .get_or_insert_with(|| studio.start_gesture()),
                     );
                     let _ = studio.paint_tile_at(tc, grp);
                     ui_state.last_painted_tile = Some((tc.x, tc.y));
@@ -4302,7 +4340,7 @@ fn handle_viewport_authoring_pointer(
                     let grp = Some(
                         *ui_state
                             .active_pointer_group
-                            .get_or_insert_with(|| studio.allocate_interaction_group()),
+                            .get_or_insert_with(|| studio.start_gesture()),
                     );
                     let _ = studio.erase_tile_at(tc, grp);
                     ui_state.last_painted_tile = Some((tc.x, tc.y));
@@ -4348,7 +4386,7 @@ fn handle_viewport_authoring_pointer(
                 let grp = Some(
                     *ui_state
                         .active_pointer_group
-                        .get_or_insert_with(|| studio.allocate_interaction_group()),
+                        .get_or_insert_with(|| studio.start_gesture()),
                 );
                 let ts = studio.doc.tile_size.max(1) as f32;
                 let centered_target = world_pos - Vec2::splat(ts * 0.5);
@@ -10998,5 +11036,240 @@ mod map_history_panel_tests {
         studio.request_map_history_step(first, true);
         assert_eq!(studio.history_prompt, None);
         assert_eq!(studio.map_history_rows().0.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod inspector_gesture_tests {
+    use super::*;
+    use engine_scene::command_bus::{SceneEdit, SceneTransaction};
+    use serde_json::json;
+
+    const NAME: (&str, &str) = ("sample.npc", "display_name");
+
+    /// One frame of an Inspector showing the villager's name field, applying what it edits as
+    /// the Inspector does, then settling gestures as Studio's frame does.
+    fn frame(
+        ctx: &egui::Context,
+        studio: &mut StudioState,
+        ui_state: &mut StudioUiInteraction,
+        id: SceneEntityId,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) {
+        *time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 200.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let fields: &'static [FieldSpec] = studio.registry.get(NAME.0).unwrap().fields;
+        let field = fields.iter().find(|f| f.name == NAME.1).unwrap();
+        let current = name(studio, id);
+        let mut edited = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            edited = render_field_widget(
+                ui,
+                id,
+                NAME.0,
+                field,
+                &json!(current),
+                ui_state,
+                &mut || studio.start_gesture(),
+            );
+        });
+        out.textures_delta.clear();
+        if let Some((value, group)) = edited {
+            let _ = studio.set_entity_property(id, NAME.0, NAME.1, value, group);
+        }
+        settle_gestures(ctx, studio, ui_state);
+    }
+
+    fn name(studio: &StudioState, id: SceneEntityId) -> String {
+        studio
+            .doc
+            .get_effective_property(id, NAME.0, NAME.1, &studio.registry, &studio.prefabs)
+            .unwrap()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    fn click(at: egui::Pos2) -> Vec<egui::Event> {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(at), press(true), press(false)]
+    }
+
+    fn typed(text: &str) -> Vec<egui::Event> {
+        vec![egui::Event::Text(text.into())]
+    }
+
+    /// An agent's change to the villager's name, as the shared session's pump records it.
+    fn agent_renames(studio: &mut StudioState, id: SceneEntityId, to: &str) {
+        agent_sets(studio, id, NAME, json!(to));
+    }
+
+    fn agent_sets(studio: &mut StudioState, id: SceneEntityId, at: (&str, &str), to: Value) {
+        studio.undo.set_actor("stdio:agent-a");
+        SceneTransaction {
+            expected_revision: studio.undo.revision(),
+            label: "Agent's edit",
+            edits: &[SceneEdit::Set {
+                entity: id,
+                component: at.0.into(),
+                field: at.1.into(),
+                value: to,
+            }],
+        }
+        .run(
+            &mut studio.doc,
+            &mut studio.undo,
+            &studio.registry,
+            &studio.prefabs,
+            false,
+        )
+        .unwrap();
+        studio.undo.set_actor(engine_scene::actor::STUDIO);
+        let entry = studio.undo.entries().last().unwrap().id;
+        let touched = studio.undo.touched_of(entry).unwrap();
+        studio.undo.note_foreign("stdio:agent-a", &touched);
+    }
+
+    /// Typing in an Inspector field is one gesture while the field keeps focus: its keystrokes
+    /// are one entry, and once an agent changes the field, the next keystroke is refused, the
+    /// agent's value and entry stay, and a banner names the agent once. Leaving the field and
+    /// typing again edits the agent's value.
+    #[test]
+    fn typing_over_a_field_an_agent_changed_meanwhile_is_refused() {
+        let ctx = egui::Context::default();
+        let mut studio = StudioState::new_with_sample();
+        let id = studio
+            .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+            .unwrap();
+        let mut ui_state = StudioUiInteraction::default();
+        let mut time = 0.0;
+        let field_at = egui::pos2(300.0, 10.0);
+        frame(&ctx, &mut studio, &mut ui_state, id, Vec::new(), &mut time);
+        frame(
+            &ctx,
+            &mut studio,
+            &mut ui_state,
+            id,
+            click(field_at),
+            &mut time,
+        );
+        let before = studio.undo.undo_len();
+        let original = name(&studio, id);
+        for key in ["x", "w"] {
+            frame(&ctx, &mut studio, &mut ui_state, id, typed(key), &mut time);
+        }
+        let mine = name(&studio, id);
+        assert!(
+            mine.len() == original.len() + 2 && mine != original,
+            "{mine}"
+        );
+        assert_eq!(
+            studio.undo.undo_len(),
+            before + 1,
+            "one entry for the typing"
+        );
+
+        agent_renames(&mut studio, id, "Agent's name");
+        let agents = studio.undo.entries().last().unwrap().id;
+        // A drag elsewhere while the field keeps focus does not end the typing's check.
+        let drag = studio.start_gesture();
+        studio
+            .move_entity_to(id, Vec2::new(0.0, 64.0), Some(drag))
+            .unwrap();
+        studio.undo.end_gesture(drag);
+        let entries = studio.undo.undo_len();
+        frame(&ctx, &mut studio, &mut ui_state, id, typed("y"), &mut time);
+        assert_eq!(name(&studio, id), "Agent's name", "the agent's value stays");
+        assert_eq!(studio.undo.undo_len(), entries);
+        assert!(studio.undo.entries().any(|e| e.id == agents));
+        let banner = studio.last_error_banner.clone().unwrap_or_default();
+        assert!(
+            banner.starts_with("stdio:agent-a changed `/entities/")
+                && banner.contains("Start again"),
+            "{banner}"
+        );
+        // The rest of the typing is refused too, without a second banner.
+        studio.last_error_banner = None;
+        frame(&ctx, &mut studio, &mut ui_state, id, typed("q"), &mut time);
+        assert_eq!(name(&studio, id), "Agent's name");
+        assert_eq!(studio.last_error_banner, None);
+
+        // Left and typed into again: a new gesture, over the agent's value.
+        frame(
+            &ctx,
+            &mut studio,
+            &mut ui_state,
+            id,
+            click(egui::pos2(300.0, 180.0)),
+            &mut time,
+        );
+        assert_eq!(ui_state.focus_group, None);
+        frame(
+            &ctx,
+            &mut studio,
+            &mut ui_state,
+            id,
+            click(field_at),
+            &mut time,
+        );
+        frame(&ctx, &mut studio, &mut ui_state, id, typed("z"), &mut time);
+        let again = name(&studio, id);
+        assert!(
+            again.len() == "Agent's name".len() + 1 && again.contains('z'),
+            "{again}"
+        );
+        assert_eq!(
+            studio.undo.entries().last().unwrap().actor,
+            Some(engine_scene::actor::STUDIO)
+        );
+    }
+
+    /// Leaving a field ends only its typing: a drag still going stays checked.
+    #[test]
+    fn leaving_a_field_does_not_end_a_drag_in_progress() {
+        let ctx = egui::Context::default();
+        let mut studio = StudioState::new_with_sample();
+        let id = studio
+            .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+            .unwrap();
+        let mut ui_state = StudioUiInteraction::default();
+        let typing = studio.start_gesture();
+        ui_state.focus_group = Some((Id::unique("a field no longer focused"), typing));
+        let drag = studio.start_gesture();
+        ui_state.active_pointer_group = Some(drag);
+        studio
+            .move_entity_to(id, Vec2::new(0.0, 64.0), Some(drag))
+            .unwrap();
+        agent_sets(
+            &mut studio,
+            id,
+            ("engine.transform", "xy"),
+            json!([320.0, 320.0]),
+        );
+        settle_gestures(&ctx, &mut studio, &mut ui_state);
+        assert_eq!(ui_state.focus_group, None);
+        let refused = studio
+            .move_entity_to(id, Vec2::new(32.0, 64.0), Some(drag))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                engine_scene::SceneSdkError::ChangedDuringGesture { .. }
+            ),
+            "{refused:?}"
+        );
     }
 }

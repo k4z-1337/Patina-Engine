@@ -431,7 +431,7 @@ impl SceneEdit {
             prefabs,
         )
         .map_err(|(_, e)| e)?;
-        history.execute_boxed(doc, registry, prefabs, self.command(gesture))
+        history.execute_checked(doc, registry, prefabs, self.command(gesture), gesture)
     }
 
     /// Several interactive edits as one atomic undo entry, labelled `label`: Studio's brush
@@ -462,6 +462,9 @@ impl SceneEdit {
         #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
         crate::material::project::validate_bindings(doc, edits, registry, prefabs)
             .map_err(|(_, e)| e)?;
+        // A watched gesture's edits that reach what another actor changed during it are taken
+        // back.
+        let guarded = history.begin_gesture(gesture)?;
         let revision = history.next_revision()?;
         let mut commands: Vec<Box<dyn EditorCommand>> = Vec::new();
         let mut i = 0;
@@ -488,13 +491,25 @@ impl SceneEdit {
                 i += 1;
             }
         }
+        let check = |history: &mut UndoStack, commands: &[Box<dyn EditorCommand>]| {
+            if !guarded {
+                return Ok(());
+            }
+            let touched: Vec<String> = commands.iter().flat_map(|c| c.touched()).collect();
+            history.check_gesture(gesture, &touched)
+        };
         if let [only] = commands.as_mut_slice() {
             only.apply(doc, registry, prefabs)?;
+            if let Err(refused) = check(history, std::slice::from_ref(only)) {
+                only.undo(doc, registry, prefabs)?;
+                return Err(refused);
+            }
         } else {
             let mut staged = doc.clone();
             for cmd in &mut commands {
                 cmd.apply(&mut staged, registry, prefabs)?;
             }
+            check(history, &commands)?;
             *doc = staged;
         }
         let id = UndoStack::<SceneDocument>::take_entry_id()?;
@@ -721,6 +736,90 @@ mod tests {
             );
         }
     }
+    /// Studio's gesture guard (ADR-0014 (d)): once another actor changed a path during a
+    /// watched gesture, the gesture's next edit reaching it is taken back and refused (on a
+    /// staged batch of several commands too), naming who changed that path, and so is the rest
+    /// of that gesture. An edit without a gesture, with one Studio does not watch (a merge
+    /// only), or in another watched gesture is not refused by it.
+    #[test]
+    fn a_gesture_reaching_what_another_actor_changed_is_refused() {
+        let mut doc = SceneDocument::new_template("garden", 16);
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let mut history = UndoStack::new();
+        let paint = |layer: &str, x, tile| SceneEdit::Paint {
+            layer: layer.into(),
+            cell: [x, 0],
+            tile,
+        };
+        let run = |history: &mut UndoStack,
+                   doc: &mut SceneDocument,
+                   edits: &[SceneEdit],
+                   gesture: Option<u64>| {
+            SceneEdit::execute_all(edits, "Paint", history, doc, &registry, &prefabs, gesture)
+        };
+        let both = |x, tile| [paint("Ground", x, tile), paint("Decor", x, tile)];
+        // Before any gesture: nothing is kept.
+        history.note_foreign("agent", &[String::new()]);
+        history.watch_gesture(7);
+        history.watch_gesture(9);
+        run(&mut history, &mut doc, &both(0, 3), Some(7)).unwrap();
+        history.note_foreign(
+            "painter",
+            &crate::history_path::cells("Ground", [(9, 0)].into_iter()),
+        );
+        history.note_foreign(
+            "agent",
+            &crate::history_path::cells("Decor", [(1, 0)].into_iter()),
+        );
+        // A merge-only gesture is not checked, and does not disturb gesture 7.
+        run(&mut history, &mut doc, &[paint("Decor", 1, 2)], Some(8)).unwrap();
+        let before = (doc.clone(), history.revision(), history.entries().len());
+        let refused = run(&mut history, &mut doc, &both(1, 4), Some(7)).unwrap_err();
+        assert!(
+            matches!(&refused, SceneSdkError::ChangedDuringGesture { path, by, .. }
+                if path == "/tile_layers/Decor/cells/1,0" && by == "agent"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            (doc.clone(), history.revision(), history.entries().len()),
+            before
+        );
+        assert!(run(&mut history, &mut doc, &[paint("Ground", 2, 4)], Some(7)).is_err());
+        assert!(history.take_gesture_refusal().is_some());
+        assert!(history.take_gesture_refusal().is_none());
+        assert_eq!(doc, before.0);
+        // Gesture 9, watched as long, is refused at what it reaches, and goes on elsewhere.
+        run(&mut history, &mut doc, &[paint("Ground", 3, 4)], Some(9)).unwrap();
+        let painted = run(&mut history, &mut doc, &[paint("Ground", 9, 4)], Some(9)).unwrap_err();
+        assert!(
+            matches!(&painted, SceneSdkError::ChangedDuringGesture { by, .. } if by == "painter"),
+            "{painted:?}"
+        );
+        // Without a gesture, and in one that ended and began again, nothing is checked.
+        paint("Decor", 1, 5)
+            .execute(&mut history, &mut doc, &registry, &prefabs, None)
+            .unwrap();
+        history.end_gesture(7);
+        history.watch_gesture(7);
+        run(&mut history, &mut doc, &both(1, 6), Some(7)).unwrap();
+        assert_eq!(
+            doc.layer("Decor").unwrap().get_tile(glam::IVec2::new(1, 0)),
+            6
+        );
+        // Past the cap, the whole map counts as changed.
+        history.watch_gesture(10);
+        let many: Vec<String> = (0..=crate::commands::MAX_GESTURE_PATHS)
+            .map(|i| format!("/tile_layers/Decor/cells/{i},99"))
+            .collect();
+        history.note_foreign("agent", &many);
+        let capped = run(&mut history, &mut doc, &[paint("Ground", 0, 9)], Some(10)).unwrap_err();
+        assert!(
+            matches!(&capped, SceneSdkError::ChangedDuringGesture { path, .. } if path.is_empty()),
+            "{capped:?}"
+        );
+    }
+
     /// Studio's brush footprint: several edits as one atomic entry, merged within a gesture.
     #[test]
     fn edits_run_together_are_atomic_and_merge_within_a_gesture() {

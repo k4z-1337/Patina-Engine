@@ -290,7 +290,7 @@ pub(crate) fn draw_tab(
                                 field,
                                 &current,
                                 ui_state,
-                                &mut || studio.allocate_interaction_group(),
+                                &mut || studio.start_gesture(),
                             ) && field.validate(id, &v).is_ok()
                             {
                                 obj[field.name] = v;

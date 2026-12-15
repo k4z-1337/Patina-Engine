@@ -117,6 +117,17 @@ impl PathSet {
         self.covered.contains(path) || ancestors_and_self(path).any(|p| self.exact.contains(p))
     }
 
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    /// Whether `path` itself is in the set.
+    #[must_use]
+    pub fn contains(&self, path: &str) -> bool {
+        self.exact.contains(path)
+    }
+
     /// Whether any of `paths` overlaps a path in the set.
     #[must_use]
     pub fn overlaps_any(&self, paths: &[String]) -> bool {
