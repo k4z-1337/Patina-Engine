@@ -258,9 +258,16 @@ fn a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_m
         e,
         "This scene has 7 rigid bod(ies) or hinge joint(s), which only the player built with dynamics runs; export it with authored_scene_dynamics."
     );
+    // The desktop player alike, where a Linux game can be built at all.
+    let linux = |refusal: &str| {
+        ExportTarget::Linux
+            .unavailable_reason()
+            .unwrap_or(refusal)
+            .to_owned()
+    };
     assert_eq!(
         refuse(&doc, ExportTarget::Linux, "PATINA_NATIVE_PLAYER"),
-        e,
+        linux(&e),
         "the desktop player alike"
     );
     assert_eq!(
@@ -283,7 +290,9 @@ fn a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_m
     );
     assert_eq!(
         refuse(&plain, ExportTarget::Linux, "PATINA_NATIVE_PLAYER_DYNAMICS"),
-        "This scene has no rigid bodies or hinge joints; export it with the authored_scene player, which carries no physics solver."
+        linux(
+            "This scene has no rigid bodies or hinge joints; export it with the authored_scene player, which carries no physics solver."
+        )
     );
     assert_eq!(tree(root.path()), before, "refusals write nothing");
 }
