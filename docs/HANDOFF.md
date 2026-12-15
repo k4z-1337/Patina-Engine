@@ -9602,3 +9602,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — shifted world edits
+
+On 723a9a6 a single replacement across 3,200 sorted entities restarted recording at tick 2. If the direct edit would overflow the frame, the built-in simulation now tries two existing v4 patches through a temporary checkpoint with the departing world entity removed. Both must fit the remaining budget. Custom simulations and the 64 KiB restart policy are unchanged.
+
+The five-tick input replay and its reverse replacement verified on native and Wasmtime with identical JSON hash `80688a1106026518…` and canonical digest `85f1cadc099f3146…`. Tests cover a damaged second patch, exact budget and one byte short, custom hooks and checkpoint eviction. 160 native QUIC and 85 Wasmtime tests passed, plus strict Clippy and formatting. The [release test](networking.md#measured-foundation-numbers-homebase-linux-x86_64) kept 544 ticks with zero restarts, 400 bytes for the first shifted edit and 1,163 µs median recording time on the Ryzen 7 9700X.

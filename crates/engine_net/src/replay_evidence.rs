@@ -119,14 +119,49 @@ pub enum ReplayEvent {
 }
 
 impl ReplayEvent {
-    pub(crate) fn world_edit(before: Option<&[u8]>, after: &[u8]) -> Result<Self, NetError> {
+    /// Keep the original encoding when it fits. A single replacement can
+    /// shift thousands of sorted records while leaving the byte length fixed.
+    /// In that case each half can use v4's existing suffix alignment.
+    pub(crate) fn world_edit(
+        sim_id: &str,
+        before: Option<&[u8]>,
+        after: &[u8],
+        remaining: usize,
+    ) -> Result<(Self, Option<Self>), NetError> {
         check_checkpoint_len(after.len())?;
-        if let Some(delta) = before.and_then(|old| patch::encode(old, after)) {
-            return Ok(Self::Patch { delta });
+        let direct = before
+            .and_then(|old| patch::encode(old, after))
+            .map(|delta| Self::Patch { delta });
+        let fits = match &direct {
+            Some(event) => event.cost() <= remaining,
+            // Base64 needs four bytes per group of three checkpoint bytes.
+            None => remaining
+                .checked_sub(REPLAY_EVENT_OVERHEAD_BYTES)
+                .is_some_and(|room| after.len().div_ceil(3) <= room / 4),
+        };
+        if !fits
+            && sim_id == BUILTIN_MOVE2D_SIM_ID
+            && let Some(old) = before
+            && old.len() == after.len()
+            && let Some(mid) = BuiltInMoveSim::removal_checkpoint(old, after)
+            && let Some(first) = patch::encode(old, &mid)
+            && let Some(second) = patch::encode(&mid, after)
+        {
+            let a = Self::Patch { delta: first };
+            let b = Self::Patch { delta: second };
+            if a.cost()
+                .checked_add(b.cost())
+                .is_some_and(|total| total <= remaining)
+            {
+                return Ok((a, Some(b)));
+            }
         }
-        Ok(Self::Restore {
-            checkpoint: encode_b64(after),
-        })
+        Ok((
+            direct.unwrap_or_else(|| Self::Restore {
+                checkpoint: encode_b64(after),
+            }),
+            None,
+        ))
     }
 
     /// Bytes this event is charged against a frame's budget.
