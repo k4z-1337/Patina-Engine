@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Studio animator drafts
+
+- Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.
+
 ### Networking
 
 - Dedicated server replay journals use version 4 on the first checkpoint patch. Versions 1 through 3 still load and replay. Rust consumers matching `ReplayEvent` should handle `Patch { delta }` and use the replay verifier to reconstruct state. `REPLAY_JOURNAL_FORMAT_VERSION` names the newest readable version. A journal without patches can still be version 3.

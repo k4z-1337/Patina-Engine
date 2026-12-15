@@ -551,6 +551,10 @@ impl LentFiles for SharedMap<'_> {
 }
 
 impl Lender for SharedMap<'_> {
+    fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
+        self.studio.unsaved_animators()
+    }
+
     fn lend(&mut self) -> LentMap<'_> {
         let s = &mut *self.studio;
         if s.undo.origin() != self.origin

@@ -6008,7 +6008,12 @@ fn draw_active_modal(
                         .fill(PLAY_EMERALD);
                         let s_r = ui.add(save_btn);
                         paint_focus_ring(ui, &s_r, studio.theme);
-                        if s_r.clicked() {
+                        let recovering =
+                            matches!(pending, PendingDestructiveAction::RecoverAutosave);
+                        if s_r.clicked() && recovering {
+                            // Recovery saves only the map being replaced, after validating its sidecar.
+                            let _ = studio.confirm_save_and_continue();
+                        } else if s_r.clicked() {
                             // Panel drafts first: if one cannot be saved, nothing is closed.
                             match ui_state.save_unsaved_drafts(studio) {
                                 Ok(()) => {
@@ -6023,9 +6028,12 @@ fn draw_active_modal(
                         let d_r =
                             ui.button(RichText::new("Discard Unsaved Changes").color(ALERT_CORAL));
                         paint_focus_ring(ui, &d_r, studio.theme);
-                        if d_r.clicked() {
+                        // A failed open leaves the prompt and the current map in place.
+                        if d_r.clicked()
+                            && studio.confirm_discard_and_continue().is_ok()
+                            && !recovering
+                        {
                             ui_state.discard_unsaved_drafts(studio);
-                            let _ = studio.confirm_discard_and_continue();
                         }
                         let c_r = ui.button("Cancel (Keep Editing)");
                         paint_focus_ring(ui, &c_r, studio.theme);
@@ -6664,6 +6672,47 @@ mod place_browser_tests {
         studio.open_project_directory(b.path()).unwrap();
         assert!(!pane(&window_labels(&mut fresh)), "a fresh open draws none");
         assert!(!pane(&window_labels(&mut studio)), "as a fresh open");
+    }
+
+    #[test]
+    fn failed_open_keeps_animator_drafts_until_discard_succeeds() {
+        let project = meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        let id = *studio.doc.entities.keys().next().unwrap();
+        let def = serde_json::to_value(engine_core::animator::Definition::default()).unwrap();
+        studio
+            .set_entity_property(id, "engine.animator", "definition", def.clone(), None)
+            .unwrap();
+        studio.save_scene().unwrap();
+        studio.animator_drafts.select(id, &def).unwrap();
+        studio
+            .animator_drafts
+            .draft_mut()
+            .states
+            .get_mut("idle")
+            .unwrap()
+            .clip = "walk".into();
+        let drafts = studio.unsaved_drafts();
+        assert_eq!(drafts.len(), 1);
+        let next = project.path().join("scenes/missing.scene.json");
+        studio
+            .request_open_scene(next.display().to_string())
+            .unwrap();
+        let mut w = Window::new(
+            |_, ctx, studio, state| draw_active_modal(ctx, studio, state),
+            egui::vec2(800.0, 600.0),
+        );
+        w.wait(&mut studio, 2);
+        w.click(&mut studio, "Discard Unsaved Changes");
+        assert!(studio.last_error_banner.is_some());
+        assert!(studio.modal.is_some());
+        assert_eq!(studio.unsaved_drafts(), drafts);
+        std::fs::copy(&studio.scene_path, &next).unwrap();
+        w.wait(&mut studio, 2);
+        w.click(&mut studio, "Discard Unsaved Changes");
+        assert_eq!(studio.scene_path, next);
+        assert!(studio.unsaved_drafts().is_empty());
     }
 
     /// Draws one Studio panel into a window.

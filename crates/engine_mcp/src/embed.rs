@@ -82,6 +82,12 @@ pub trait LentFiles {
 pub trait Lender: LentFiles {
     /// The map to lend now: the one hosting started on, wherever the program holds it.
     fn lend(&mut self) -> LentMap<'_>;
+
+    /// Unapplied animators across the program's open maps. Only requested for
+    /// `unsaved_drafts`, between lends, so idle pumps never copy definitions.
+    fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
+        Vec::new()
+    }
 }
 
 /// One change an agent made to the lent map during a pump.
@@ -236,20 +242,35 @@ impl EmbeddedHost {
         };
         let before = report.revision_before;
         loop {
-            let file_call = {
+            let call = {
                 let mut lent = lender.lend();
                 self.drain(&mut lent, &mut report, start, budget, max, true)
             };
-            let Some(event) = file_call else {
+            let Some((event, kind)) = call else {
                 break;
             };
-            let files: &mut dyn LentFiles = lender;
-            self.hub.handle_with(event, &mut self.host, Some(files));
-            report.answered = report.answered.saturating_add(1);
-            if let Some(moved) = self.host.session_mut().and_then(Session::take_moved) {
-                self.hub.hosted_map_moved(&moved);
-                report.moved_to = Some(moved);
+            match kind {
+                LenderCall::FileEdit => {
+                    let files: &mut dyn LentFiles = lender;
+                    self.hub.handle_with(event, &mut self.host, Some(files));
+                    if let Some(moved) = self.host.session_mut().and_then(Session::take_moved) {
+                        self.hub.hosted_map_moved(&moved);
+                        report.moved_to = Some(moved);
+                    }
+                }
+                LenderCall::UnsavedDrafts => {
+                    // Read every map while the program has them all, then lend
+                    // the hosted map again for the other shared draft stores.
+                    let animators = lender.unsaved_animators();
+                    with_lent(&mut self.host, &mut lender.lend(), |host| {
+                        if let Some(session) = host.session_mut() {
+                            session.lend_animators(animators);
+                        }
+                        self.hub.handle(event, host);
+                    });
+                }
             }
+            report.answered = report.answered.saturating_add(1);
         }
         let lent = lender.lend();
         report.revision_after = lent.history.revision();
@@ -281,7 +302,7 @@ impl EmbeddedHost {
     }
 
     /// Answers waiting requests against `lent` until none is waiting or the budget is spent;
-    /// with `files`, stops at a file action and returns it unanswered, with the map handed back.
+    /// with a lender, returns any request needing the whole project with the map handed back.
     fn drain(
         &mut self,
         lent: &mut LentMap<'_>,
@@ -289,11 +310,11 @@ impl EmbeddedHost {
         start: Instant,
         budget: Duration,
         max: u32,
-        files: bool,
-    ) -> Option<Event> {
+        has_lender: bool,
+    ) -> Option<(Event, LenderCall)> {
         let hub = &mut self.hub;
         with_lent(&mut self.host, lent, |host| {
-            let file_call = loop {
+            let call = loop {
                 if report.answered >= max || start.elapsed() >= budget {
                     report.more = true;
                     break None;
@@ -301,8 +322,8 @@ impl EmbeddedHost {
                 let Some(event) = hub.try_recv() else {
                     break None;
                 };
-                if files && is_file_call(&event) {
-                    break Some(event);
+                if has_lender && let Some(kind) = lender_call(&event) {
+                    break Some((event, kind));
                 }
                 let frame = matches!(event, Event::Frame(..));
                 // A stop never comes here: only the program stops its hosting.
@@ -312,7 +333,7 @@ impl EmbeddedHost {
                 }
             };
             report.saved |= host.session_mut().is_some_and(Session::take_saved);
-            file_call
+            call
         })
     }
 
@@ -362,13 +383,25 @@ fn with_lent<R>(host: &mut Host, lent: &mut LentMap<'_>, f: impl FnOnce(&mut Hos
     f(lend.host)
 }
 
-/// Whether `event` is a `project_file_edit` call, answered against the lender's project.
-fn is_file_call(event: &Event) -> bool {
+enum LenderCall {
+    FileEdit,
+    UnsavedDrafts,
+}
+
+/// Calls that need the program's other maps as well as the one it hosts.
+fn lender_call(event: &Event) -> Option<LenderCall> {
     let Event::Frame(_, frame) = event else {
-        return false;
+        return None;
     };
-    serde_json::from_slice::<serde_json::Value>(frame)
-        .is_ok_and(|v| v["method"] == "tools/call" && v["params"]["name"] == "project_file_edit")
+    let request = serde_json::from_slice::<serde_json::Value>(frame).ok()?;
+    if request["method"] != "tools/call" {
+        return None;
+    }
+    match request["params"]["name"].as_str()? {
+        "project_file_edit" => Some(LenderCall::FileEdit),
+        "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),
+        _ => None,
+    }
 }
 
 /// Whether `a` and `b` name the same file: the same spelling, or the same file resolved.

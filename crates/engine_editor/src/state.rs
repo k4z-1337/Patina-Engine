@@ -944,6 +944,8 @@ pub(crate) struct MapTabState {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) scene_path: PathBuf,
     pub(crate) undo: UndoStack,
+    #[cfg(not(target_family = "wasm"))]
+    animator_drafts: crate::animator_drafts::AnimatorDrafts,
     camera: ViewportCamera,
     selected_entity: Option<SceneEntityId>,
     secondary_selection: BTreeSet<SceneEntityId>,
@@ -958,6 +960,14 @@ pub(crate) struct MapTabState {
 }
 
 impl MapTabState {
+    fn dirty(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if self.animator_drafts.is_dirty() {
+            return true;
+        }
+        self.undo.is_dirty()
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn new(doc: SceneDocument, scene_path: PathBuf) -> Self {
         Self {
@@ -980,6 +990,7 @@ impl MapTabState {
                 .collect(),
             doc,
             undo: studio_history(true),
+            animator_drafts: Default::default(),
             camera: ViewportCamera::default(),
             cursor_tile: IVec2::ZERO,
             pending_fit_to_map: true,
@@ -995,6 +1006,8 @@ impl MapTabState {
         #[cfg(not(target_family = "wasm"))]
         swap(&mut self.scene_path, &mut active.scene_path);
         swap(&mut self.undo, &mut active.undo);
+        #[cfg(not(target_family = "wasm"))]
+        swap(&mut self.animator_drafts, &mut active.animator_drafts);
         swap(&mut self.camera, &mut active.camera);
         swap(&mut self.selected_entity, &mut active.selected_entity);
         swap(
@@ -1247,6 +1260,23 @@ pub struct BehaviorCard {
 pub const EDITABLE_LIBRARY_COPY: &str = "behaviors/dialogue_kit_local.pscript";
 
 impl StudioState {
+    // The scene-local entity IDs of an unrelated map must not inherit these drafts.
+    fn reset_map_history(&mut self, saved: bool) {
+        self.undo = studio_history(saved);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.animator_drafts = Default::default();
+        }
+    }
+
+    fn active_map_dirty(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if self.animator_drafts.is_dirty() {
+            return true;
+        }
+        self.undo.is_dirty()
+    }
+
     /// Creates a new `StudioState` initialized with engine defaults, the Studio sample pack,
     /// and the `"Meadowbrook Sample"` starter scene.
     pub fn new_with_sample() -> Self {
@@ -1559,7 +1589,7 @@ impl StudioState {
 
     /// Window title reflecting Patina Studio branding, scene name, dirty marker, and Play state.
     pub fn window_title(&self) -> String {
-        let dirty = if self.undo.is_dirty() { " •" } else { "" };
+        let dirty = if self.active_map_dirty() { " •" } else { "" };
         let mode = if self.pie.is_some() { " [PLAYING]" } else { "" };
         format!("Patina Studio — {}{}{}", self.doc.name, dirty, mode)
     }
@@ -1716,7 +1746,7 @@ impl StudioState {
             .tile_layers
             .first()
             .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
-        self.undo = studio_history(false); // Imported scene starts unsaved until written to `*.scene.json`.
+        self.reset_map_history(false); // Imported scene starts unsaved until written to `*.scene.json`.
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
@@ -1778,7 +1808,7 @@ impl StudioState {
             .tile_layers
             .first()
             .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
-        self.undo = studio_history(false);
+        self.reset_map_history(false);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
@@ -1893,7 +1923,7 @@ impl StudioState {
     /// Requests recovering `.autosave.json`, prompting `Save / Discard / Cancel` if newer unsaved edits exist (`#195`).
     #[cfg(not(target_family = "wasm"))]
     pub fn request_recover_autosave(&mut self) -> Result<(), SceneSdkError> {
-        if self.undo.is_dirty() {
+        if self.active_map_dirty() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::RecoverAutosave,
             });
@@ -1926,6 +1956,7 @@ impl StudioState {
         };
         if pending == PendingDestructiveAction::RecoverAutosave {
             let recovered = self.read_recovery()?;
+            self.apply_map_animators()?;
             // Both revisions must survive a crash between saving this work and adopting recovery.
             if let Err(err) = self.known_maps.write(&self.doc, &self.scene_path) {
                 let msg = format!("Failed to save `{}`: {err}", self.scene_path.display());
@@ -2125,7 +2156,7 @@ impl StudioState {
         }
         self.doc = build_meadowbrook_sample_scene(&self.registry, &self.prefabs);
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().nth(1).copied();
         self.camera.center_world = Vec2::ZERO;
@@ -2180,7 +2211,7 @@ impl StudioState {
         self.scripts.active_script = Some(steward_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(steward_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2249,7 +2280,7 @@ impl StudioState {
         self.scripts.active_script = Some(anchor_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(anchor_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2318,7 +2349,7 @@ impl StudioState {
         self.scripts.active_script = Some(clerk_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(clerk_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2388,7 +2419,7 @@ impl StudioState {
         self.scripts.active_script = Some(gate_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(gate_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2457,7 +2488,7 @@ impl StudioState {
         self.scripts.active_script = Some(digest_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2535,7 +2566,7 @@ impl StudioState {
         self.scripts.active_script = Some(errand_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2604,7 +2635,7 @@ impl StudioState {
         self.scripts.active_script = Some(trial_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(ring_id);
         self.camera.center_world = Vec2::ZERO;
@@ -2671,7 +2702,7 @@ impl StudioState {
             &self.prefabs,
         );
         self.sync_layer_visibility();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
@@ -3764,6 +3795,8 @@ impl StudioState {
             self.last_error_banner = Some(err.to_string());
             return Err(err);
         }
+        self.apply_map_animators()
+            .inspect_err(|err| self.last_error_banner = Some(err.to_string()))?;
         let old_path = self.current_map_path();
         // The project the held scripts belong to, as Save on a script's tab finds it; the map's
         // scripts are its own when they go to the same folder, however the path spells it.
@@ -3863,7 +3896,7 @@ impl StudioState {
             }
             self.prefab_drafts.discard_all();
             self.parked_maps
-                .retain(|name, map| name != &key && !map.undo.is_dirty());
+                .retain(|name, map| name != &key && !map.dirty());
         }
         // A loose scene opened by desktop --scene has no explicit Files project. Its script
         // paths belong to the scene's inferred root, just like an explicitly opened project's.
@@ -3878,7 +3911,7 @@ impl StudioState {
             if self.scripts.has_dirty_scripts()
                 || self.has_dirty_loops()
                 || self.prefab_drafts.any_dirty()
-                || self.parked_maps.values().any(|map| map.undo.is_dirty())
+                || self.parked_maps.values().any(MapTabState::dirty)
             {
                 return Err(self.map_change_error(
                     "Save or discard edits in the other open documents before changing projects.",
@@ -3975,7 +4008,7 @@ impl StudioState {
         self.scripts.owner_entity = None;
         self.sync_layer_visibility();
         self.scene_path = path.to_path_buf();
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.pending_fit_to_map = true;
@@ -4067,6 +4100,7 @@ impl StudioState {
             self.log(LogLevel::Error, message);
             return Err(err);
         }
+        self.animator_drafts = Default::default();
         self.adopt_replaced_map();
         self.autosave_timer_secs = 0.0;
         self.last_error_banner = None;
@@ -6017,11 +6051,7 @@ end
         spelled: &Path,
     ) -> Result<(), SceneSdkError> {
         let key = self.written_map_key(spelled);
-        if self
-            .parked_maps
-            .get(&key)
-            .is_some_and(|map| map.undo.is_dirty())
-        {
+        if self.parked_maps.get(&key).is_some_and(MapTabState::dirty) {
             return Err(
                 self.map_change_error(format!("Map {key} has unsaved edits in another tab."))
             );
@@ -6091,7 +6121,7 @@ end
                 (
                     key.clone(),
                     map.scene_path.clone(),
-                    map.undo.is_dirty(),
+                    map.dirty(),
                     map.undo.undo_len(),
                     map.doc.entities.len(),
                 )
@@ -6104,10 +6134,10 @@ end
         let mut paths: Vec<_> = self
             .parked_maps
             .iter()
-            .filter(|(_, map)| map.undo.is_dirty())
+            .filter(|(_, map)| map.dirty())
             .map(|(path, _)| path.clone())
             .collect();
-        if self.undo.is_dirty() {
+        if self.active_map_dirty() {
             paths.push(self.current_map_path());
         }
         paths
@@ -6147,7 +6177,7 @@ end
         }
         // A freshly created or Save-As map can still be the viewport document before Files has
         // registered it. Give unsaved edits an addressable tab before parking them.
-        if self.undo.is_dirty()
+        if self.active_map_dirty()
             && !self
                 .files
                 .open_tabs
@@ -6186,7 +6216,7 @@ end
         self.undo.is_dirty()
             || self.has_dirty_loops()
             || self.prefab_drafts.any_dirty()
-            || self.parked_maps.values().any(|map| map.undo.is_dirty())
+            || self.parked_maps.values().any(MapTabState::dirty)
             || self.scripts.has_dirty_scripts()
             || self.has_unsaved_editor_drafts()
     }
@@ -6195,12 +6225,52 @@ end
     fn has_unsaved_editor_drafts(&self) -> bool {
         !self.material_drafts.unsaved().is_empty()
             || !self.sprite_drafts.unsaved().is_empty()
-            || !self.animator_drafts.unsaved().is_empty()
+            || self.animator_drafts.is_dirty()
     }
 
     #[cfg(target_family = "wasm")]
     fn has_unsaved_editor_drafts(&self) -> bool {
         false
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
+        let current = self.current_map_path();
+        let mut maps: Vec<_> = self
+            .parked_maps
+            .iter()
+            .map(|(key, map)| (key.as_str(), &map.animator_drafts))
+            .collect();
+        maps.push((&current, &self.animator_drafts));
+        maps.sort_unstable_by_key(|(key, _)| *key);
+        maps.into_iter()
+            .flat_map(|(key, drafts)| drafts.read_unsaved(key))
+            .collect()
+    }
+
+    // Save during Play must never route a draft into temporary property overrides.
+    // Check before switching tabs too, as switching the displayed map stops Play.
+    #[cfg(not(target_family = "wasm"))]
+    fn guard_animator_saves(&mut self) -> Result<(), SceneSdkError> {
+        if self.pie.is_some()
+            && (self.animator_drafts.is_dirty()
+                || self
+                    .parked_maps
+                    .values()
+                    .any(|tab| tab.animator_drafts.is_dirty()))
+        {
+            self.guard_not_playing("Save animator drafts")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn apply_map_animators(&mut self) -> Result<(), SceneSdkError> {
+        if self.animator_drafts.is_dirty() {
+            self.guard_not_playing("Save animator drafts")?;
+            crate::animator_drafts::save_unsaved(self).map_err(SceneSdkError::Io)?;
+        }
+        Ok(())
     }
 
     /// Every unsaved editor draft Studio holds, with the content Studio shows for it.
@@ -6209,7 +6279,7 @@ end
     pub fn unsaved_drafts(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         let mut drafts = self.material_drafts.read_unsaved();
         drafts.extend(self.sprite_drafts.read_unsaved());
-        drafts.extend(self.animator_drafts.read_unsaved());
+        drafts.extend(self.unsaved_animators());
         drafts.extend(self.scripts.drafts.read_unsaved());
         drafts.extend(self.prefab_drafts.read_unsaved());
         drafts.extend(engine_sprite::project::sound_loop::unsaved(
@@ -6222,9 +6292,20 @@ end
     /// first that fails, leaving the rest unsaved.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_unsaved_drafts(&mut self) -> Result<(), String> {
+        self.guard_animator_saves().map_err(|e| e.to_string())?;
         self.material_drafts.save_unsaved()?;
         self.sprite_drafts.save_unsaved()?;
-        crate::animator_drafts::save_unsaved(self)
+        let paths: Vec<_> = self
+            .parked_maps
+            .iter()
+            .filter(|(_, tab)| tab.animator_drafts.is_dirty())
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in paths {
+            self.with_map_document(&path, Self::apply_map_animators)
+                .map_err(|e| format!("{path}: {e}"))?;
+        }
+        self.apply_map_animators().map_err(|e| e.to_string())
     }
 
     /// Drop every unsaved editor draft, as the unsaved-changes prompt's Discard does.
@@ -6233,6 +6314,9 @@ end
         self.material_drafts.discard_unsaved();
         self.sprite_drafts.discard_unsaved();
         self.animator_drafts.discard_unsaved();
+        for tab in self.parked_maps.values_mut() {
+            tab.animator_drafts.discard_unsaved();
+        }
     }
 
     /// What the Inspector's behavior card shows for `behavior` (an entity's resolved
@@ -6283,12 +6367,9 @@ end
         let norm = rel_path.replace('\\', "/");
         if norm.ends_with(".scene.json") {
             if norm == self.current_map_path() {
-                return self.undo.is_dirty();
+                return self.active_map_dirty();
             }
-            return self
-                .parked_maps
-                .get(&norm)
-                .is_some_and(|map| map.undo.is_dirty());
+            return self.parked_maps.get(&norm).is_some_and(MapTabState::dirty);
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(draft) = self.loop_drafts.get(&norm) {
@@ -6583,6 +6664,7 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_map_document(&mut self) -> Result<(), SceneSdkError> {
+        self.apply_map_animators()?;
         self.known_maps
             .save(&self.doc, &self.scene_path)
             .map_err(|err| {
@@ -6618,7 +6700,7 @@ end
             }
         }
         self.doc = saved;
-        self.undo = studio_history(true);
+        self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self
             .selected_entity
@@ -6633,6 +6715,13 @@ end
     fn save_document(&mut self, tab: &OpenTabKind) -> Result<(), SceneSdkError> {
         match tab {
             OpenTabKind::MapScene { rel_path } => {
+                if self
+                    .parked_maps
+                    .get(rel_path)
+                    .is_some_and(|tab| tab.animator_drafts.is_dirty())
+                {
+                    self.guard_not_playing("Save animator drafts")?;
+                }
                 self.with_map_document(rel_path, Self::save_map_document)
             }
             OpenTabKind::Script { rel_path } => {
@@ -6666,6 +6755,7 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
+        self.guard_animator_saves()?;
         let active = self.current_map_path();
         for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
             draft.save().map_err(SceneSdkError::Io)?;

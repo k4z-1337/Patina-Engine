@@ -10,40 +10,48 @@ use engine_scene::{SceneEntityId, drafts::UnsavedDraft};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Every animator draft Studio holds: the selected entity's and the parked ones.
+/// One map's animator drafts: the selected entity's and the parked ones.
 #[derive(Default)]
 pub struct AnimatorDrafts {
     /// The entity being edited and the applied definition its draft was taken from.
     selection: Option<(SceneEntityId, Value)>,
     draft: Definition,
     /// Unapplied edits of entities no longer selected, restored when they are selected again.
-    parked: BTreeMap<SceneEntityId, Definition>,
+    parked: BTreeMap<SceneEntityId, (Value, Definition)>,
 }
 
 impl AnimatorDrafts {
-    /// Edit `id`'s animator, whose applied definition is `applied`. On selecting another
-    /// entity, or when the applied definition changed under the draft, returns `Some(true)`:
-    /// an unapplied draft of the previous entity is parked and `id`'s parked draft, if any,
-    /// comes back. `None` when `applied` is not a valid definition.
+    /// Return true when the preview needs resetting. Hold the original applied
+    /// value alongside each draft so an intervening edit cannot be lost on Save.
     pub fn select(&mut self, id: SceneEntityId, applied: &Value) -> Option<bool> {
-        if self
-            .selection
-            .as_ref()
-            .is_some_and(|(old, def)| *old == id && def == applied)
+        if let Some((old, base)) = &self.selection
+            && *old == id
+            && (base == applied || self.selected_unsaved().is_some())
         {
             return Some(false);
         }
         let def = serde_json::from_value(applied.clone()).ok()?;
-        if let Some(previous) = self.selected_unsaved()
-            && previous != id
+        if self.selected_unsaved().is_some()
+            && let Some((previous, base)) = self.selection.take()
         {
             self.parked
-                .insert(previous, std::mem::take(&mut self.draft));
+                .insert(previous, (base, std::mem::take(&mut self.draft)));
         }
-        self.draft = self.parked.remove(&id).unwrap_or(def);
-        self.selection = Some((id, applied.clone()));
+        let (base, draft) = self
+            .parked
+            .remove(&id)
+            .unwrap_or_else(|| (applied.clone(), def));
+        self.draft = draft;
+        self.selection = Some((id, base));
         Some(true)
     }
+
+    pub(crate) fn changed_under_draft(&self, applied: &Value) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|(_, base)| base != applied)
+    }
+
     /// The selected entity's draft.
     #[must_use]
     pub fn draft(&self) -> &Definition {
@@ -56,6 +64,13 @@ impl AnimatorDrafts {
     /// Forget `id`'s parked draft: its definition is being applied.
     pub fn forget(&mut self, id: SceneEntityId) {
         self.parked.remove(&id);
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|(selected, _)| *selected == id)
+        {
+            self.selection = None;
+        }
     }
     /// The selected entity, if its draft has edits not yet applied.
     fn selected_unsaved(&self) -> Option<SceneEntityId> {
@@ -63,6 +78,9 @@ impl AnimatorDrafts {
             .as_ref()
             .filter(|(_, applied)| serde_json::to_value(&self.draft).ok().as_ref() != Some(applied))
             .map(|(id, _)| *id)
+    }
+    pub(crate) fn is_dirty(&self) -> bool {
+        !self.parked.is_empty() || self.selected_unsaved().is_some()
     }
     /// Entities whose animators have edits not yet applied, the selected one included.
     #[must_use]
@@ -81,12 +99,13 @@ impl AnimatorDrafts {
     }
     /// What each unapplied animator draft holds, by entity.
     #[must_use]
-    pub fn read_unsaved(&self) -> Vec<UnsavedDraft> {
+    pub fn read_unsaved(&self, path: &str) -> Vec<UnsavedDraft> {
         let read = |entity: SceneEntityId, def: &Definition| UnsavedDraft::Animator {
+            path: path.to_owned(),
             entity: entity.0,
             definition: serde_json::to_value(def).unwrap_or(Value::Null),
         };
-        let mut out: Vec<_> = self.parked.iter().map(|(id, d)| (*id, d)).collect();
+        let mut out: Vec<_> = self.parked.iter().map(|(id, (_, d))| (*id, d)).collect();
         out.extend(self.selected_unsaved().map(|id| (id, &self.draft)));
         out.sort_unstable_by_key(|(id, _)| *id);
         out.into_iter().map(|(id, d)| read(id, d)).collect()
@@ -96,16 +115,21 @@ impl AnimatorDrafts {
 /// Apply every unapplied animator draft through the undoable property command, one undo step
 /// each, parked drafts first in entity order; stops at the first that fails.
 pub(crate) fn save_unsaved(studio: &mut StudioState) -> Result<(), String> {
-    while let Some((&id, def)) = studio.animator_drafts.parked.first_key_value() {
-        let def = def.clone();
-        apply_definition(studio, id, &def)?;
+    while let Some((&id, (base, def))) = studio.animator_drafts.parked.first_key_value() {
+        let (base, def) = (base.clone(), def.clone());
+        apply_definition(studio, id, &base, &def)?;
         studio.animator_drafts.parked.remove(&id);
     }
-    let Some(id) = studio.animator_drafts.selected_unsaved() else {
+    let Some((id, base)) = studio
+        .animator_drafts
+        .selection
+        .clone()
+        .filter(|_| studio.animator_drafts.selected_unsaved().is_some())
+    else {
         return Ok(());
     };
     let def = studio.animator_drafts.draft.clone();
-    let value = apply_definition(studio, id, &def)?;
+    let value = apply_definition(studio, id, &base, &def)?;
     studio.animator_drafts.selection = Some((id, value));
     Ok(())
 }
@@ -114,11 +138,31 @@ pub(crate) fn save_unsaved(studio: &mut StudioState) -> Result<(), String> {
 fn apply_definition(
     studio: &mut StudioState,
     id: SceneEntityId,
+    base: &Value,
     def: &Definition,
 ) -> Result<Value, String> {
     def.validate()
         .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
     let value = serde_json::to_value(def).map_err(|e| e.to_string())?;
+    let current = studio
+        .doc
+        .get_effective_property(
+            id,
+            "engine.animator",
+            "definition",
+            &studio.registry,
+            &studio.prefabs,
+        )
+        .map_err(|err| err.to_string())?;
+    if current.as_ref() == Some(&value) {
+        return Ok(value);
+    }
+    if current.as_ref() != Some(base) {
+        return Err(format!(
+            "Animator on entity #{} changed while this draft was open. Review the change, then use Apply animator to replace it or discard the draft.",
+            id.0
+        ));
+    }
     studio
         .set_entity_property(id, "engine.animator", "definition", value.clone(), None)
         .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;

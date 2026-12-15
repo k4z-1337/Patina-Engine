@@ -9692,3 +9692,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — animator draft safety
+
+On `codex-animator-map-drafts` from aa94370, Studio keeps unapplied animator definitions with each map and exposes the map path and entity through hosted MCP. Closing, saving and recovering an autosave respect the owning tab. Save refuses Play and conflicting edits. Failed opens preserve drafts. See [sprite animator](sprite-animator.md).
+
+Reproduced the Play and same-ID failures before the fix. Editor, scene and MCP native suites passed (779 tests including attached stdio), as did formatting, strict Clippy, 58 WASI library tests and browser-target library Clippy. The broader WASI editor integration build on this base imports desktop UI in `studio_practice_trial_recipe.rs`. Reconcile the map history resets with Play pair resets at integration.
