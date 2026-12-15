@@ -22,6 +22,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Editor and MCP
 
+- Studio's isometric view now draws point and spot light glow, in edit and in Play. Each light keeps the flat glow unskewed at its projected position, as sprites do. This is an authoring schematic, not the game's look, because games have no isometric view.
+
 - When several project files share a prefab ID, every host uses the last file in path order, as before, and now says so: discovery reports each shadowed file naming the one used, and Studio and MCP refuse to open a shadowed file (`prefab_id_duplicate`, both paths). Rescans after file actions keep long-running hosts in step with new ones.
 
 - Undo File Action now restores a trashed prefab's unsaved edits and draft history in Studio and MCP. Hosts with prefab drafts expose them through `ProjectFileHost::prefab_drafts`. Rust matches on `FileUndoRecord::Trashed` can use `..` to ignore its new `prefab` field.

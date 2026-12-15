@@ -9769,6 +9769,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The soak stays held: it needs proof of the hybrid group on hosted CI and a separate explicit go.
     - README updated: the preview sentence is now main wording.
 
+293. **Goal 3: Studio's isometric view draws the light glow as a billboard schematic.** Item 252 left the isometric view without glow. Measured on local main: a chrome-on 640×360 isometric viewport changed only 281 pixels in edit for a point and a spot light, all on their pins, and none in Play. The flat view changed about 55,000. Lighting a 2:1 ground plane is ambiguous, because the game has no isometric view to match. Peter chose the billboard option (hub #3204, answering #3202) and ruled out sheared ground-plane ellipses, which would need a second glow evaluation.
+    - `GlowPass::gather` takes the view's projection. The flat view passes the identity and its glow is unchanged. The isometric view passes `logical_to_view`, so each light draws the unchanged flat circle or cone, in screen pixels, at its projected position. This is the same billboard rule its sprites follow. `LightInstance::new` still snaps the centre to whole texels. Spot directions keep their authored screen direction, and the glow does not lie on the diamond tiles. The shader, `patina_light_glow`, the light constructors and the instance limit are unchanged. The game frame is always flat.
+    - Parity: lights remain components that agents read and edit over MCP, and this adds no state. The isometric projection itself is existing Studio camera state (the I key, toolbar or `--iso`), and MCP cannot select or capture it; this is a known gap, not new.
+    - Proof:
+      - `viewport_gpu::glow_tests::the_isometric_view_glows_at_each_lights_projected_position` renders the chrome-on isometric viewport twice, with the flat test's three lights and with them blacked out, so pins and grid are identical. It checks every pixel, within 1.5 of 255, against the dark frame plus each light's colour times `light_glow` about its snapped projected centre. It runs in edit, in Play, and after the running game moves the torch. The blue light's centroid lies within 1.5 px of its projected centre, and over 3,000 pixels on the torch's row behind it stay dark.
+      - It ran on lavapipe Vulkan. Native GL still lacks the viewport's `VIEW_FORMATS` (item 252), and the test skips without an adapter.
+      - Mutations: flat positions in the isometric view, the old no-glow isometric view, spots dropped, offset to the pin's tile centre, and Play positions ignored were each caught. The flat game-frame test still passes.
+    - Not run: web Studio (the viewport is native-only), WebGPU and WebGL2 browsers, and a desktop screenshot. Neither the sample scene nor a CLI flag provides a lit scene for `--iso --screenshot`.
+    - README verified unaffected: its lighting line says the map glows as exported games do, in edit and in Play, which still holds for the flat view, and it does not mention the isometric view. `docs/sprite-import.md` and the CHANGELOG now say the isometric glow is a schematic.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9809,6 +9819,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - The scene's game menu is the exported game's pause menu (item 250): Esc or a gamepad's Start opens it over the paused game, F1 in Studio's Play, through one shared host (Peter, hub #3037).
    - Spot lights export as additive glows bounded by their cones (item 251; Peter's decision 1a, hub #3046).
    - Studio's viewport draws the point- and spot-light glow the game draws, in edit and in Play, from one glow shader and the shared light constructors (item 252; Peter's decision 2a, hub #3046).
+   - The isometric view draws that glow as an unskewed billboard at each light's projected position, labelled a schematic (item 293; Peter's ruling, hub #3204).
    - An authored tile surface filter that binds nothing is refused in export and validation; one on its own Aseprite tilemap exports and draws (item 254; Peter, #3065).
    - Studio's viewport draws sprite surface materials as the game does, in edit and in Play, through one shared surface shader (item 257).
    - Studio's viewport shades a tile surface filter's tiles on its own Aseprite tilemap as the game does (item 271).

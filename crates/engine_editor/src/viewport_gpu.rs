@@ -1034,7 +1034,15 @@ impl GlowPass {
     /// The glow of each visible point and spot light of the scene, at its live position in
     /// Play: what the exported game draws (`ExtractedLight::point` and `spot` over the scene's
     /// own component decoders, at the game's default light intensity and whole-texel zoom).
-    fn gather(&mut self, studio: &StudioState, live: &HashMap<engine_scene::SceneEntityId, Vec2>) {
+    /// `project` maps a light's position to the view: the identity in the flat view, and
+    /// `logical_to_view` in the isometric one, where the same glow is a billboard like the
+    /// sprites (a schematic; the game has no isometric view).
+    fn gather(
+        &mut self,
+        studio: &StudioState,
+        live: &HashMap<engine_scene::SceneEntityId, Vec2>,
+        project: impl Fn(Vec2) -> Vec2,
+    ) {
         self.lights.clear();
         let global = engine_render::LightSettings::default().intensity;
         for (id, record) in &studio.doc.entities {
@@ -1048,7 +1056,7 @@ impl GlowPass {
             {
                 continue;
             }
-            let at = live.get(id).copied().unwrap_or_else(|| extract_xy(&values));
+            let at = project(live.get(id).copied().unwrap_or_else(|| extract_xy(&values)));
             let point = values
                 .get("engine.point_light2d")
                 .and_then(|v| point_light(v).ok())
@@ -2125,12 +2133,15 @@ impl WgpuViewportRenderer {
         }
 
         // The light glow the exported game draws, from the same entities and live positions.
-        // The isometric grid has no ground plane the game draws, so it shows no glow.
-        if is_iso {
-            self.glow.lights.clear();
-        } else {
-            self.glow.gather(studio, &live_positions);
-        }
+        // The isometric view draws the same unskewed glow at each light's projected position,
+        // as it draws sprites: a schematic, since the game has no isometric view.
+        self.glow.gather(studio, &live_positions, |p| {
+            if is_iso {
+                studio.camera.logical_to_view(p, ts)
+            } else {
+                p
+            }
+        });
 
         // Resolve deterministic shared SortingGroup anchors (lowest SceneEntityId per group_id).
         let mut shared_group_anchors: std::collections::BTreeMap<
@@ -3904,6 +3915,200 @@ mod glow_tests {
             &studio,
             &glows(&studio, Vec2::new(0.0, 30.0)),
             "moved",
+        );
+    }
+
+    /// The isometric view draws the same glow as a billboard, like its sprites: each light's
+    /// unskewed circle or cone at its projected position, over the chrome-on viewport, in Edit
+    /// and in Play. A schematic, since the game has no isometric view. Every pixel is the same
+    /// view with black lights (identical pins and grid) plus each light's colour times
+    /// `light_glow` about `logical_to_view` of its position. Skipped without a GPU adapter.
+    #[test]
+    fn the_isometric_view_glows_at_each_lights_projected_position() {
+        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut renderer = WgpuViewportRenderer::new(device, queue, &StudioAtlasData::build());
+        let mut studio = StudioState::new_with_sample();
+        studio.doc.entities.clear();
+        for layer in &mut studio.doc.tile_layers {
+            layer.chunks.clear();
+        }
+        let ts = f32::from(u16::try_from(studio.doc.tile_size.max(1)).unwrap());
+        studio.camera.projection = GridProjection::Isometric2to1;
+        studio.camera.zoom_index = 1;
+        studio.camera.pixels_per_point = 1.0;
+        let o = studio.clamped_game_camera_center().round();
+        // The flat test's lights: a blue point light, a torch aimed along +X, a lamp aimed down.
+        let lights = [
+            light(
+                &mut studio,
+                o + Vec2::new(-200.0, -60.0),
+                "engine.point_light2d",
+                json!({"color": [0.0, 0.2, 0.8, 1.0], "radius": 40}),
+            ),
+            light(
+                &mut studio,
+                o + Vec2::new(-80.0, 60.0),
+                "engine.spot_light2d",
+                json!({"color": [0.8, 0.6, 0.2, 1.0], "radius": 150, "intensity": 0.75,
+                    "direction": [1.0, 0.0, 0.0], "inner_deg": 15, "outer_deg": 25}),
+            ),
+            light(
+                &mut studio,
+                o + Vec2::new(160.0, -100.0),
+                "engine.spot_light2d",
+                json!({"color": [0.3, 0.8, 0.3, 1.0], "radius": 64, "height": 24,
+                    "direction": [0.0, 0.0, -1.0], "inner_deg": 20, "outer_deg": 30}),
+            ),
+        ];
+        let torch = lights[1];
+        studio.camera.center_world = studio.camera.logical_to_view(o, ts).round();
+        let zoom = studio.camera.effective_px_scale();
+        assert!((zoom - 1.0).abs() < f32::EPSILON);
+
+        let shot = |renderer: &mut WgpuViewportRenderer, studio: &StudioState| -> Vec<u8> {
+            let (texture, render_view, egui_view) =
+                create_viewport_texture_and_views(device, 640, 360);
+            let target = ViewportRenderTarget {
+                texture,
+                render_view,
+                egui_view,
+                egui_texture_id: egui::TextureId::default(),
+                width: 640,
+                height: 360,
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(device, queue, &mut encoder, &target, studio, None);
+            queue.submit(std::iter::once(encoder.finish()));
+            engine_render::read_texture_rgba8(&gpu, &target.texture).unwrap()
+        };
+        // The lights' projected glow, with the torch moved by `shift` in the logical plane.
+        let glows = |studio: &StudioState, shift: Vec2| -> Vec<ExtractedLight> {
+            lights
+                .iter()
+                .filter_map(|id| {
+                    let r = &studio.doc.entities[id];
+                    let at =
+                        extract_xy(&r.components) + if *id == torch { shift } else { Vec2::ZERO };
+                    // Projected centres can fall on half texels; `LightInstance::new` snaps
+                    // them to whole texels, as sprite origins are.
+                    let at = (studio.camera.logical_to_view(at, ts) + Vec2::splat(0.5)).floor();
+                    r.components.get("engine.point_light2d").map_or_else(
+                        || {
+                            ExtractedLight::spot(
+                                &spot_light(&r.components["engine.spot_light2d"]).unwrap(),
+                                at,
+                                None,
+                            )
+                        },
+                        |v| ExtractedLight::point(&point_light(v).unwrap(), at),
+                    )
+                })
+                .collect()
+        };
+
+        let check = |renderer: &mut WgpuViewportRenderer,
+                     studio: &mut StudioState,
+                     shift: Vec2,
+                     label: &str| {
+            let want_lights = glows(studio, shift);
+            assert_eq!(want_lights.len(), 3);
+            let lit_px = shot(renderer, studio);
+            let colours: Vec<Value> = lights
+                .iter()
+                .map(|id| {
+                    let c = studio.doc.entities.get_mut(id).unwrap();
+                    let v = c.components.values_mut().find(|v| v.get("color").is_some());
+                    std::mem::replace(&mut v.unwrap()["color"], json!([0.0, 0.0, 0.0, 1.0]))
+                })
+                .collect();
+            let dark_px = shot(renderer, studio);
+            for (id, colour) in lights.iter().zip(colours) {
+                let c = studio.doc.entities.get_mut(id).unwrap();
+                let v = c.components.values_mut().find(|v| v.get("color").is_some());
+                v.unwrap()["color"] = colour;
+            }
+            let cam = studio.camera.center_world;
+            let torch_at = studio.camera.world_to_screen(
+                extract_xy(&studio.doc.entities[&torch].components) + shift,
+                Vec2::new(640.0, 360.0),
+                ts,
+            );
+            let (mut lit, mut behind) = (0, 0);
+            // Blue-weighted centroid of where blue rises most: only the point light is blue.
+            let (mut blue_sum, mut blue_at) = (0.0f32, Vec2::ZERO);
+            for y in 0..360u32 {
+                for x in 0..640u32 {
+                    let i = usize::try_from((y * 640 + x) * 4).unwrap();
+                    let screen = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let view = (screen - Vec2::new(320.0, 180.0)) / zoom + cam;
+                    let w = view.floor() + Vec2::splat(0.5);
+                    let mut want = [0.0f32; 3];
+                    for (k, v) in want.iter_mut().enumerate() {
+                        *v = f32::from(dark_px[i + k]);
+                    }
+                    for l in &want_lights {
+                        let g = light_glow(w, l);
+                        for (v, c) in want.iter_mut().zip(l.color) {
+                            *v += 255.0 * c * g;
+                        }
+                    }
+                    for k in 0..3 {
+                        assert!(
+                            (f32::from(lit_px[i + k]) - want[k].min(255.0)).abs() <= 1.5,
+                            "{label}: pixel ({x}, {y}) view {w:?} ch {k}: got {:?}, want {want:?}",
+                            &lit_px[i..i + 3]
+                        );
+                    }
+                    let raised = (0..3).any(|k| lit_px[i + k] > dark_px[i + k].saturating_add(2));
+                    lit += usize::from(raised);
+                    // Nothing behind the torch is lit, on its row and beyond the other lights.
+                    let d = screen - torch_at;
+                    behind +=
+                        usize::from(d.x < -2.0 && d.x > -150.0 && d.y.abs() <= 15.0 && !raised);
+                    let rise = |k: usize| f32::from(lit_px[i + k]) - f32::from(dark_px[i + k]);
+                    if rise(2) > rise(0).max(rise(1)) {
+                        blue_sum += rise(2);
+                        blue_at += screen * rise(2);
+                    }
+                }
+            }
+            // The blue point light centres on its projected position, not its flat one.
+            let point_at = studio.camera.world_to_screen(
+                extract_xy(&studio.doc.entities[&lights[0]].components),
+                Vec2::new(640.0, 360.0),
+                ts,
+            );
+            let centroid = blue_at / blue_sum;
+            assert!(
+                blue_sum > 0.0 && (centroid - point_at).length() <= 1.5,
+                "{label}: blue centres on {centroid:?}, projected position {point_at:?}"
+            );
+            assert!(
+                lit > 2000 && behind > 3000,
+                "{label}: lit {lit}, behind {behind}"
+            );
+        };
+        check(&mut renderer, &mut studio, Vec2::ZERO, "iso edit");
+        studio.start_play().unwrap();
+        studio.camera.center_world = studio.camera.logical_to_view(o, ts).round();
+        check(&mut renderer, &mut studio, Vec2::ZERO, "iso play");
+        // In Play the glow follows the light where the running game moves it.
+        let pie = studio.pie.as_mut().unwrap();
+        let e = pie.session.map.scene_to_ecs[&torch];
+        pie.session
+            .world_mut()
+            .get::<&mut Transform>(e)
+            .unwrap()
+            .position += glam::Vec3::new(0.0, 30.0, 0.0);
+        check(
+            &mut renderer,
+            &mut studio,
+            Vec2::new(0.0, 30.0),
+            "iso moved",
         );
     }
 }
