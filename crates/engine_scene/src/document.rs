@@ -917,6 +917,187 @@ pub fn load_map(path: &Path) -> Result<SceneDocument, SceneSdkError> {
     Ok(doc)
 }
 
+/// The words a host's map save is refused with when the map's file changed after the host
+/// read or last wrote it: MCP's `scene_save` (`external_change`) and Studio's saves both say it.
+pub const MAP_CHANGED_ON_DISK: &str = "changed since opening or saving";
+
+/// The map files a host has read or written, each with a digest of the map it last read or
+/// wrote there, so a save never silently replaces a map another host (MCP, another Studio, an
+/// editor) saved since. The digest is of the map's content, as the one serializer writes it
+/// ([`SceneDocument::to_json_pretty`]), so a save of the same map in another layout (a trailing
+/// line break, another host's save of an unedited map) is not a change, and replacing it loses
+/// nothing; a file that does not parse is judged by its bytes. Keyed by the file's real path, so every spelling of one file is one
+/// entry. A file the host never read or wrote is not checked: saving there is the user's choice
+/// (Save As onto a file). Studio keeps one for every map it opens or saves; MCP keeps the map's
+/// text itself and refuses in the same words ([`MAP_CHANGED_ON_DISK`]).
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, Default)]
+pub struct KnownMapFiles {
+    digests: BTreeMap<PathBuf, String>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl KnownMapFiles {
+    /// What a known path held when the host last looked: no file at all.
+    const ABSENT: &'static str = "absent";
+
+    /// Opens map `path` as [`load_map`] does, remembering the bytes it parsed.
+    ///
+    /// # Errors
+    /// As [`load_map`]: the file cannot be read, is not UTF-8, does not parse, or its tile chunks
+    /// are not [`TILE_CHUNK_SIDE`] squared.
+    pub fn load(&mut self, path: &Path) -> Result<SceneDocument, SceneSdkError> {
+        let bytes = std::fs::read(path).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| SceneSdkError::Io("stream did not contain valid UTF-8".to_owned()))?;
+        let doc = SceneDocument::from_json(text)?;
+        check_tile_chunks(&doc)?;
+        self.remember(path, &bytes);
+        Ok(doc)
+    }
+
+    /// Remembers `bytes` as what is in map file `path` now (just read or written there).
+    pub fn remember(&mut self, path: &Path, bytes: &[u8]) {
+        if let Some(key) = Self::key(path) {
+            self.digests.insert(key, Self::digest(bytes));
+        }
+    }
+
+    /// Remembers what is at `path` now, as a host that picked it as a map's new home without
+    /// reading it (a new map, a template, an import named after its level): a map that appears
+    /// there later, saved by another host, is then not overwritten. A file already there is
+    /// remembered as it is.
+    pub fn expect(&mut self, path: &Path) {
+        match std::fs::read(path) {
+            Ok(bytes) => self.remember(path, &bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(key) = Self::key(path) {
+                    self.digests.insert(key, Self::ABSENT.to_owned());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Carries what is known of map file `from` to `to`, where the host just moved it (a rename
+    /// or move in Files, or its undo). Whatever was known of `to` before is forgotten.
+    pub fn moved(&mut self, from: &Path, to: &Path) {
+        let known = Self::key(from).and_then(|key| self.digests.remove(&key));
+        if let Some(key) = Self::key(to) {
+            self.digests.remove(&key);
+            if let Some(known) = known {
+                self.digests.insert(key, known);
+            }
+        }
+    }
+
+    /// The real path `path` names, also when no file is there: its folder resolved, then its
+    /// name.
+    fn key(path: &Path) -> Option<PathBuf> {
+        path.canonicalize().ok().or_else(|| {
+            let name = path.file_name()?;
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.canonicalize().ok()?,
+                _ => std::env::current_dir().ok()?,
+            };
+            Some(parent.join(name))
+        })
+    }
+
+    /// The digest of map file bytes: of the map as the serializer writes it when they parse as
+    /// one, else of the bytes themselves.
+    fn digest(bytes: &[u8]) -> String {
+        let canonical = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| SceneDocument::from_json(text).ok())
+            .and_then(|doc| doc.to_json_pretty().ok());
+        match canonical {
+            Some(text) => engine_core::digest::sha256_hex(text.as_bytes()),
+            None => format!("bytes:{}", engine_core::digest::sha256_hex(bytes)),
+        }
+    }
+
+    /// Refuses saving over map file `path` when this host read, wrote or picked it and it holds
+    /// another map now: another host saved it since (or made it, where there was none). A file
+    /// this host does not know, or one that is gone, is not refused.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::Io`] saying nothing was written because the map [`MAP_CHANGED_ON_DISK`];
+    /// or that the file could not be read to check it.
+    pub fn check(&self, path: &Path) -> Result<(), SceneSdkError> {
+        let Some(known) = Self::key(path).and_then(|key| self.digests.get(&key)) else {
+            return Ok(());
+        };
+        let now = match std::fs::read(path) {
+            Ok(now) => now,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(SceneSdkError::Io(format!(
+                    "nothing was written: the map could not be read to check it is unchanged: {e}"
+                )));
+            }
+        };
+        if Self::digest(&now) == *known {
+            return Ok(());
+        }
+        Err(SceneSdkError::Io(format!(
+            "nothing was written: the map on disk {MAP_CHANGED_ON_DISK}; another program or an \
+             agent saved it."
+        )))
+    }
+
+    /// Saves `doc` as map `path` as [`SceneDocument::save_to_path`] does (writing it and
+    /// clearing its recovery copy) once [`Self::check`] passes, and remembers what it wrote.
+    /// When the check refuses, `doc` is written to the map's recovery copy instead
+    /// ([`SceneDocument::write_autosave`]), so the unsaved edits survive a crash, and the refusal
+    /// says so and what to do.
+    ///
+    /// # Errors
+    /// [`Self::check`]'s refusal, with the map not written; or the write's failure.
+    pub fn save(&mut self, doc: &SceneDocument, path: &Path) -> Result<(), SceneSdkError> {
+        if let Err(SceneSdkError::Io(refused)) = self.check(path) {
+            let kept = match doc.write_autosave(path) {
+                Ok(_) => "Your edits are kept unsaved and in its recovery copy.".to_owned(),
+                Err(e) => format!(
+                    "Your edits are kept unsaved, but its recovery copy could not be written: {e}."
+                ),
+            };
+            return Err(SceneSdkError::Io(format!(
+                "{refused} {kept} Save Scene As to keep them in another file, or reopen the map \
+                 to load the newer one."
+            )));
+        }
+        self.write_checked(doc, path)?;
+        clear_map_recovery(path);
+        Ok(())
+    }
+
+    /// Writes `doc` as map `path` as [`SceneDocument::write_snapshot_to`] does (its recovery
+    /// copy is left as it is) once [`Self::check`] passes, and remembers what it wrote.
+    ///
+    /// # Errors
+    /// [`Self::check`]'s refusal, with nothing written; or the write's failure.
+    pub fn write(&mut self, doc: &SceneDocument, path: &Path) -> Result<(), SceneSdkError> {
+        if let Err(SceneSdkError::Io(refused)) = self.check(path) {
+            return Err(SceneSdkError::Io(format!(
+                "{refused} Your edits are kept unsaved, and the recovery copy is left as it was. \
+                 Save Scene As to keep them in another file, or reopen the map to load the newer \
+                 one."
+            )));
+        }
+        self.write_checked(doc, path)
+    }
+
+    fn write_checked(&mut self, doc: &SceneDocument, path: &Path) -> Result<(), SceneSdkError> {
+        self.check(path)?;
+        let text = doc.to_json_pretty()?;
+        write_replacement(path, |file| file.write_all(text.as_bytes()))
+            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        self.remember(path, text.as_bytes());
+        Ok(())
+    }
+}
+
 /// Map `scene`'s recovery copy as Studio recovers it: read with [`read_map_recovery`], parsed
 /// with [`SceneDocument::from_json`], then refused when its tile chunks are not
 /// [`TILE_CHUNK_SIDE`] squared ([`check_tile_chunks`]), as opening such a map is. `None` when
@@ -1035,6 +1216,69 @@ pub fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod disk_tests {
     use super::*;
+
+    /// What `KnownMapFiles` refuses: only a file it read or wrote that holds another map now. A
+    /// file it never knew, one that is gone, another layout of the same map, and the same file
+    /// through a link are not; a file that no longer parses is.
+    #[test]
+    fn known_map_files_refuse_only_another_map_in_a_file_they_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.scene.json");
+        let first = SceneDocument::new_template("A", 16);
+        first.save_to_path(&path).unwrap();
+        let mut known = KnownMapFiles::default();
+        let other = dir.path().join("b.scene.json");
+        std::fs::write(&other, "not a map").unwrap();
+        assert!(known.check(&other).is_ok(), "never read: the user's choice");
+        let doc = known.load(&path).unwrap();
+        assert!(known.check(&path).is_ok(), "unchanged");
+        let mut text = std::fs::read(&path).unwrap();
+        text.extend_from_slice(b"\n\n");
+        std::fs::write(&path, &text).unwrap();
+        assert!(known.check(&path).is_ok(), "the same map in another layout");
+        SceneDocument::new_template("B", 16)
+            .save_to_path(&path)
+            .unwrap();
+        let refused = known.save(&doc, &path).unwrap_err().to_string();
+        assert!(refused.contains(MAP_CHANGED_ON_DISK), "{refused}");
+        assert_eq!(load_map(&path).unwrap().name, "B", "nothing written");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.scene.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(known.check(&link).is_err(), "one file, every spelling");
+        }
+        std::fs::write(&path, "{ broken").unwrap();
+        assert!(known.check(&path).is_err(), "no longer a map");
+        std::fs::remove_file(&path).unwrap();
+        assert!(known.check(&path).is_ok(), "gone: nothing to lose");
+        known.save(&doc, &path).unwrap();
+        assert!(known.check(&path).is_ok(), "its own save is known");
+        assert_eq!(load_map(&path).unwrap().name, "A");
+
+        // Moved with the file: checked at the new path, forgotten at the old one.
+        let moved = dir.path().join("moved.scene.json");
+        std::fs::rename(&path, &moved).unwrap();
+        known.moved(&path, &moved);
+        assert!(known.check(&moved).is_ok());
+        SceneDocument::new_template("C", 16)
+            .save_to_path(&moved)
+            .unwrap();
+        assert!(known.check(&moved).is_err(), "checked where it went");
+        SceneDocument::new_template("D", 16)
+            .save_to_path(&path)
+            .unwrap();
+        assert!(known.check(&path).is_ok(), "nothing known where it was");
+
+        // Picked with no file there: a map made there later is another host's.
+        let picked = dir.path().join("new.scene.json");
+        known.expect(&picked);
+        assert!(known.check(&picked).is_ok(), "still nothing there");
+        SceneDocument::new_template("E", 16)
+            .save_to_path(&picked)
+            .unwrap();
+        assert!(known.check(&picked).is_err(), "made by another host");
+    }
 
     #[test]
     fn incomplete_replacement_preserves_the_last_complete_file() {

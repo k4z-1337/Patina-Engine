@@ -153,14 +153,16 @@ fn check_rel<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
     crate::project_path::validate_rel(rel).map_err(|reason| path_error(host, reason))
 }
 
-/// Refuses a script path export cannot read (`sprite_source::relative`: no `?`, `#`, `%`, `:`
+/// Refuses a script path export cannot read (`project_path::portable_asset_path`: no `?`, `#`, `%`, `:`
 /// or control character), so Studio and MCP never create or rename a script to a name their
 /// open, validation and export then refuse.
 fn check_script_name<H: ProjectFileHost + ?Sized>(
     host: &mut H,
     rel: &str,
 ) -> Result<(), SceneSdkError> {
-    if rel.to_ascii_lowercase().ends_with(".pscript") && !crate::sprite_source::relative(rel) {
+    if rel.to_ascii_lowercase().ends_with(".pscript")
+        && !crate::project_path::portable_asset_path(rel)
+    {
         return Err(refuse(
             host,
             format!(

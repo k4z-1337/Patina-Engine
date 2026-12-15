@@ -396,6 +396,8 @@ mod export_transforms;
 mod file_caps;
 #[path = "cases/map_recovery_offer.rs"]
 mod map_recovery_offer;
+#[path = "cases/map_save_conflict.rs"]
+mod map_save_conflict;
 #[path = "cases/material_files.rs"]
 mod material_files;
 #[path = "cases/material_invalid.rs"]

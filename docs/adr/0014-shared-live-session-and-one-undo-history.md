@@ -166,7 +166,7 @@ They cross only through files.
   - Studio ignores MCP's lock, so a Studio write can land between that compare and the replace.
 - **Studio's map saves do not check the disk.** `save_scene_to` writes at `state.rs:3440`, and `save_map_document` (`state.rs:5973-5980`) serves per-tab save (`:6022`) and Save All (`:6082`).
   - Their only pre-save check is another dirty tab of the same map (`state.rs:5467-5478`).
-  - A Studio save after an MCP save therefore silently overwrites the MCP edits, while an MCP save after a Studio save is refused.
+  - A Studio save after an MCP save therefore silently overwrites the MCP edits, while an MCP save after a Studio save is refused. (Since fixed: Studio's map saves now check the disk, HANDOFF item 190.)
   - A Studio map save also saves every referenced script draft (`save_all_drafts_under`, `state.rs:3440-3462`). Script saves check nothing on disk (`script_workspace.rs:500-516`). Prefab saves check for "changed on disk" (`prefab_editor.rs:177`).
 - **Recovery copies are shared by design.** Every host's save clears the saved map's recovery copy (`SceneDocument::save_to_path` → `clear_map_recovery`, `document.rs:642-644`, `:916-922`). MCP offers and recovers it too (`scene_recover`). ADR-0012 accepted this "as Studio's save does" (`0012:22`, `:24`, `:38`).
   - Studio rewrites map, script, prefab and loop recovery copies every 60 s (`state.rs:3804`, `:3822-3840`, `:3846`).
@@ -193,7 +193,7 @@ A human in Studio and agents over MCP cannot edit one project live:
 - They hold separate copies and separate histories.
 - An agent edit cannot be undone in Studio, and a Studio edit cannot be undone over MCP. AGENTS.md MCP rule 5 calls both bugs.
 - A conflict between them is not detected as a conflict.
-- Studio can silently overwrite a map an agent saved.
+- Studio could silently overwrite a map an agent saved (fixed by HANDOFF item 190; the local disk check is not a shared session).
 
 ## Goals
 
@@ -481,7 +481,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 
 **0. Prerequisites.** Each one is useful alone.
 
-- Studio's map saves (`save_scene_to` and `save_map_document`) check the disk against a baseline, as MCP's does. This ends today's silent overwrite of a map an agent saved. It is a reproducible data-loss bug and could be a slice on its own (see "Found while drafting").
+- Studio's map saves (`save_scene_to` and `save_map_document`) check the disk against a baseline, as MCP's does. This ends today's silent overwrite of a map an agent saved. It is a reproducible data-loss bug and could be a slice on its own (see "Found while drafting"). Done in HANDOFF item 190.
 - `project_upgrade` learns that another host holds unsaved work, or refuses while another host is attached.
 - The Cold `--write` path takes the lock. The release-and-retake window during an upgrade reopen closes.
 - Add a `Destructive` tier.
@@ -562,7 +562,7 @@ README and HANDOFF change in each phase that changes what users see. The README'
 
 These are reported for Peter. Nothing was changed.
 
-- **Silent overwrite.** A Studio map save overwrites a map an MCP session saved, with no check (`state.rs:3440`, `:5973-5980`). Not yet reproduced by a test.
+- **Silent overwrite.** A Studio map save overwrites a map an MCP session saved, with no check (`state.rs:3440`, `:5973-5980`). Reproduced and fixed since, in HANDOFF item 190.
 - **Upgrade blind spot.** `project_upgrade` cannot see a running Studio's unsaved work (`crates/engine_mcp/src/project.rs:228-231`).
 - **Unlocked writer.** A Cold `--write` MCP host writes project files without the writer lock (`project.rs:71-81`).
 - **Unchecked counter.** `ProjectDraft`'s revision counter increments unchecked (`crates/engine_scene/src/project/mod.rs:75`).

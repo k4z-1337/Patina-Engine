@@ -1105,6 +1105,10 @@ pub struct StudioState {
     /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
     pub files: ProjectExplorerState,
     parked_maps: BTreeMap<String, MapTabState>,
+    /// The map files Studio read or wrote, with what it last read or wrote there, so a save never
+    /// silently replaces a map another host saved since (`engine_scene::document::KnownMapFiles`).
+    #[cfg(not(target_family = "wasm"))]
+    known_maps: engine_scene::document::KnownMapFiles,
     pub(crate) loop_drafts: BTreeMap<String, crate::loop_draft::LoopDraft>,
     pub(crate) prefab_drafts: BTreeMap<String, crate::prefab_editor::PrefabDraft>,
     /// Cached import checks for the scene's imported sprites and tilemaps (Problems list).
@@ -1244,6 +1248,8 @@ impl StudioState {
             scripts,
             files: ProjectExplorerState::new_with_sample(),
             parked_maps: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            known_maps: Default::default(),
             prefab_drafts: BTreeMap::new(),
             #[cfg(not(target_family = "wasm"))]
             import_checks: Default::default(),
@@ -1806,7 +1812,7 @@ impl StudioState {
         if pending == PendingDestructiveAction::RecoverAutosave {
             let recovered = self.read_recovery()?;
             // Both revisions must survive a crash between saving this work and adopting recovery.
-            if let Err(err) = self.doc.write_snapshot_to(&self.scene_path) {
+            if let Err(err) = self.known_maps.write(&self.doc, &self.scene_path) {
                 let msg = format!("Failed to save `{}`: {err}", self.scene_path.display());
                 self.last_error_banner = Some(msg.clone());
                 self.log(LogLevel::Error, msg);
@@ -2569,6 +2575,9 @@ impl StudioState {
         if self.prefabs.get("player.spawn").is_none() {
             register_studio_sample_pack(&mut self.registry, &mut self.prefabs);
         }
+        // A map another host makes there before this one is saved is not overwritten.
+        #[cfg(not(target_family = "wasm"))]
+        self.known_maps.expect(&target);
         self.scene_path = target;
         true
     }
@@ -3443,7 +3452,7 @@ impl StudioState {
             .project_root
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
-        if let Err(err) = self.doc.save_to_path(path) {
+        if let Err(err) = self.known_maps.save(&self.doc, path) {
             let msg = format!("Failed to save `{}`: {err}", path.display());
             self.last_error_banner = Some(msg.clone());
             self.log(LogLevel::Error, msg);
@@ -3508,7 +3517,7 @@ impl StudioState {
             self.modal = None;
             return Ok(());
         }
-        let loaded = match engine_scene::document::load_map(path) {
+        let loaded = match self.known_maps.load(path) {
             Ok(d) => d,
             Err(err) => {
                 let msg = format!("Failed to open `{}`: {err}", path.display());
@@ -5589,7 +5598,7 @@ end
                     .project_root
                     .as_ref()
                     .map_or_else(|| PathBuf::from(rel), |root| root.join(rel));
-                let doc = engine_scene::document::load_map(&path)?;
+                let doc = self.known_maps.load(&path)?;
                 let referenced = self.referenced_scripts(&doc);
                 let root = self
                     .files
@@ -5984,12 +5993,14 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_map_document(&mut self) -> Result<(), SceneSdkError> {
-        self.doc.save_to_path(&self.scene_path).map_err(|err| {
-            SceneSdkError::Io(format!(
-                "Failed saving map `{}`: {err}",
-                self.scene_path.display()
-            ))
-        })?;
+        self.known_maps
+            .save(&self.doc, &self.scene_path)
+            .map_err(|err| {
+                SceneSdkError::Io(format!(
+                    "Failed saving map `{}`: {err}",
+                    self.scene_path.display()
+                ))
+            })?;
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
         self.e1_progress.saved_scene = true;
@@ -5999,7 +6010,7 @@ end
     #[cfg(not(target_family = "wasm"))]
     fn discard_map_document(&mut self) -> Result<(), SceneSdkError> {
         // Reopen only scene data. Loading the whole project would replace sibling script drafts.
-        let saved = engine_scene::document::load_map(&self.scene_path).map_err(|err| {
+        let saved = self.known_maps.load(&self.scene_path).map_err(|err| {
             SceneSdkError::Io(format!(
                 "Failed restoring map `{}`: {err}",
                 self.scene_path.display()
@@ -6329,7 +6340,7 @@ end
                 "Save or discard the current project's edits before opening another project.",
             ));
         }
-        let loaded = engine_scene::document::load_map(&scene_to_open)?;
+        let loaded = self.known_maps.load(&scene_to_open)?;
         self.clear_project_documents();
         // A new project starts with its own asset catalog. Legacy sample projects list the
         // built-in library and prefabs. Files start from the built-in folders, and a sample
@@ -6926,6 +6937,16 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         // Update active map path or parked map if a scene was renamed
         #[cfg(not(target_family = "wasm"))]
         if kind == ProjectItemKind::MapScene {
+            // What Studio knows of the map's file moves with it, so its next save is checked
+            // at the new path, and a later file at the old one is not judged by it.
+            let full = |rel: &str| {
+                self.files
+                    .project_root
+                    .as_ref()
+                    .map_or_else(|| PathBuf::from(rel), |root| root.join(rel))
+            };
+            let (from, to) = (full(old_norm), full(new_norm));
+            self.known_maps.moved(&from, &to);
             if self.current_map_path() == old_norm {
                 if let Some(ref root) = self.files.project_root {
                     self.scene_path = root.join(new_norm);

@@ -227,6 +227,17 @@ fn collect_files_by_name_recursive(
     }
 }
 
+/// Whether `path` is a project-relative asset path export reads (sprite sources, scripts):
+/// `/`-separated, no empty, `.` or `..` segment, no `\`, `:`, NUL, `?`, `#`, `%` or control
+/// character, and at most 1024 bytes. `sprite_source::relative` is this.
+pub fn portable_asset_path(path: &str) -> bool {
+    !path.contains(['\\', ':', '\0', '?', '#', '%'])
+        && path.len() <= 1024
+        && path
+            .split('/')
+            .all(|c| !matches!(c, "" | "." | "..") && !c.chars().any(char::is_control))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

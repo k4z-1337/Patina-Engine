@@ -6,11 +6,7 @@ use serde_json::{Value, json};
 pub const COMPONENT: &str = "engine.sprite_source";
 
 pub fn relative(path: &str) -> bool {
-    !path.contains(['\\', ':', '\0', '?', '#', '%'])
-        && path.len() <= 1024
-        && path
-            .split('/')
-            .all(|c| !matches!(c, "" | "." | "..") && !c.chars().any(char::is_control))
+    crate::project_path::portable_asset_path(path)
 }
 pub fn native(path: &str) -> bool {
     let suffix = path.rsplit('.').next().unwrap_or("");
