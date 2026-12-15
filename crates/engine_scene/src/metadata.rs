@@ -24,6 +24,7 @@ pub const SCENE_ID: FieldSpec = FieldSpec {
 
 pub const FIELDS: &[FieldSpec] = &[
     SCENE_ID,
+    crate::camera_shakes::PROPERTY,
     #[cfg(feature = "accessibility")]
     crate::menu_access::PROPERTY,
     #[cfg(feature = "terrain")]

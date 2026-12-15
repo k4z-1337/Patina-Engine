@@ -12,6 +12,7 @@ pub mod asset_paths;
 pub mod audio_emitter;
 #[cfg(feature = "ai")]
 pub mod brain;
+pub mod camera_shakes;
 mod collider;
 pub mod command_bus;
 pub mod commands;

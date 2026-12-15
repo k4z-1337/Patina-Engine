@@ -58,6 +58,7 @@ pub mod num;
 mod pose;
 mod replay;
 mod rig;
+mod screen_shake;
 mod shake;
 mod shot;
 mod trace;
@@ -80,6 +81,10 @@ pub use replay::{
     REPLAY_FORMAT, REPLAY_VERSION, RecordedRig, ReplayEvent, ReplayHeader, ReplayLog, replay,
 };
 pub use rig::{CameraRig, RigSnapshot, RigStats};
+pub use screen_shake::{
+    MAX_NAMED_SHAKES, MAX_RUMBLE_EXPONENT, MAX_RUMBLE_OFFSET_PX, MAX_SHAKE_NAME_BYTES, NamedShake,
+    ScreenShake, ShakeProfile, ShakeStart,
+};
 pub use trace::{CameraTrace, TraceParseError, TraceRecord, records_to_text};
 pub use zoom::{
     ZoomResolution, ZoomScales, allowed_zoom_scales, resolve_zoom, zoom_step_count, zoomed_scale,

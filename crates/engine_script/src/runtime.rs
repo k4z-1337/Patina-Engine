@@ -206,9 +206,10 @@ pub struct DialogueCue {
 /// What a script camera cue asks the recipient's camera to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptCameraKind {
-    /// `patina.camera_shake`: play the named shake preset of the game's camera profile.
+    /// `patina.camera_shake`: play the scene's named camera shake (`crate::camera`).
     Shake {
-        /// Preset name. Game data: the engine ships no named presets and never checks it.
+        /// Shake name, from the scene property `camera_shakes`. The runtime never checks it; the
+        /// scene host does (`crate::camera::SceneCamera::check`).
         preset: String,
     },
 }

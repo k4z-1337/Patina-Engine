@@ -32,8 +32,9 @@ scripthit: the brick wall of `wall` (scene entity 1) with its foot at (160, 200)
          y = 288, so the camera stays on the wall (tools/export_verify/scripthit.mjs).
 cues:    a player spawn at (64, 96) beside a signpost bell (scene entity 2) at (32, 96). On interact
          the bell's script commits every built-in effect (CUES_SCRIPT); its tween clip
-         "swing" moves it to (32, 32) over 20 script ticks, and what the game cannot play is
-         reported (tools/export_verify/cues.mjs).
+         "swing" moves it to (32, 32) over 20 script ticks, the scene's camera shake "tremor"
+         (a kick) holds the view 4 px right for 40 script ticks, and what the game cannot play
+         is reported (tools/export_verify/cues.mjs).
 yard:    testdata's crate yard (testdata/dynamics/yard), exported unchanged: a fixed floor, two
          crates and a ball that fall onto it, and a bob hung by a hinge from a fixed pin. It
          exports with the dynamics player, and its PATINA_DYNAMICS lines must match the digests
@@ -139,7 +140,7 @@ with open(os.path.join(root, "scene.scene.json"), "w") as f:
     json.dump(doc, f)
 
 # The `cues` bell commits every built-in script effect on interact: a line, a keyed line, a
-# camera shake, haptics, a tween, and two ticks later a runtime error.
+# camera shake of the scene's "tremor", haptics, a tween, and two ticks later a runtime error.
 CUES_SCRIPT = """object Bell
   state zero: Int = 0
   state n: Int = 0
@@ -251,6 +252,8 @@ elif kind == "cues":
     with open(os.path.join(root, "behaviors/bell.pscript"), "w") as f:
         f.write(CUES_SCRIPT)
     edits += [paint("Ground", x, y, 1) for y in range(-2, 9) for x in range(-2, 24)]
+    edits += [{"op": "scene.property.set", "field": "camera_shakes",
+               "value": {"tremor": {"kind": "kick", "x": [4], "hold_ticks": 40}}}]
     edits += [spawn(64.0, 96.0, "Hero", "player.spawn"),
               {"op": "entity.spawn", "position": [32.0, 96.0], "name": "Bell", "prefab": "prop.signpost",
                "components": {

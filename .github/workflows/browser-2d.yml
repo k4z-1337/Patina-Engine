@@ -110,16 +110,19 @@ jobs:
           sudo apt-get install -y pkg-config libudev-dev libasound2-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev
           cargo build --locked -p engine_mcp --bin patina-mcp
           python3 tools/distribution/authored_smoke.py target/debug/patina-mcp target/authored-project testdata/aseprite > target/authored-export-path.txt
-          # Every built-in script effect: the tween plays, what the game cannot play is reported.
+          # Every built-in script effect: the tween and the scene's camera shake play, what the
+          # game cannot play is reported.
           cargo build --locked -p engine --example authored_scene --features "scene aseprite-native sprite-import input tilemap animator script text materials"
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cues-web cues web > target/cues-export-path.txt
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cues-linux cues linux)
           "$native/cues" --smoke-ticks 200 --smoke-interact | tee target/cues-native.txt
           grep -q "PATINA_SCRIPTED entity=2 at=32,32" target/cues-native.txt
-          for code in message_unlocalized camera_not_played haptic_not_played runtime_error; do
+          for code in message_unlocalized haptic_not_played runtime_error; do
             test "$(grep -c "PATINA_SCRIPT_NOT_PLAYED .* code=script.$code:" target/cues-native.txt)" = 1
           done
           ! grep -q "code=script.tween_failed" target/cues-native.txt
+          ! grep -q "code=script.camera_not_played" target/cues-native.txt
+          test "$(grep -c "PATINA_CAMERA_SHAKE tick=.* entity=2 preset=tremor start=started" target/cues-native.txt)" = 1
           # A layer drawn from its own tileset: the starter map and the own-tileset map both stand.
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tileset-web tileset web > target/tileset-export-path.txt
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tileset-linux tileset linux)

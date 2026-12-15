@@ -53,10 +53,12 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
   `--smoke-ticks 600` ends with `dynamics=0x5fe996d29dd0f508 dynamics_steps=600 bodies=6`.
 - `cues` / `cues.mjs`: a signpost bell whose script commits every built-in effect on interact.
   In the browser the check presses E and sees the bell's tween clip (`engine.tweens`) move it
-  64 px up through the shared tween host. It also sees exactly four reports
-  (`PATINA_SCRIPT_NOT_PLAYED`: `script.message_unlocalized`, `script.camera_not_played`,
-  `script.haptic_not_played`, `script.runtime_error`), each once, and no tween failure.
-  Natively, `--smoke-ticks 200 --smoke-interact` prints the same reports and
+  64 px up through the shared tween host, and the scene's camera shake `tremor` (a kick in
+  `camera_shakes`) draw it 4 px left while it plays and back after, with one
+  `PATINA_CAMERA_SHAKE` line. It also sees exactly three reports
+  (`PATINA_SCRIPT_NOT_PLAYED`: `script.message_unlocalized`, `script.haptic_not_played`,
+  `script.runtime_error`), each once, and no tween failure. Natively,
+  `--smoke-ticks 200 --smoke-interact` prints the same lines and
   `PATINA_SCRIPTED entity=2 at=32,32`.
 - `meadowbrook` / `meadowbrook.mjs`: the bundled template exported unchanged; the player walks
   to Rowan, the talk hint shows, **E** runs `behaviors/guide.pscript`, and the greeting shows

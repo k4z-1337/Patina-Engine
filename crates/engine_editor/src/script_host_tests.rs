@@ -1,5 +1,6 @@
 //! Studio's Play and the exported game play a script tick through the same shared hosts. A
-//! tween moves the same entity the same way in both, and what neither plays is reported alike
+//! tween moves the same entity the same way in both, a camera shake moves the view the same way
+//! on the same script tick (`engine_script::camera`), and what neither plays is reported alike
 //! (`engine_script::unplayed`).
 use crate::state::StudioState;
 use engine_core::{Transform, World};
@@ -7,6 +8,7 @@ use engine_scene::{
     ComponentRegistry, EntityRecord, PrefabRegistry, SceneEntityId, starter, tween::SceneTweens,
 };
 use engine_script::{
+    camera::SceneCamera,
     scene_play::{self, ScenePlay},
     unplayed::{self, NotPlayed},
 };
@@ -35,9 +37,14 @@ end
 const TICKS: usize = 25;
 
 /// The sample scene with a bell at (32, 96) whose script swings it to (32, 32) over 20 ticks
-/// on interact, and commits every other built-in.
+/// on interact, shakes the camera with the scene's `tremor` kick, and commits every other
+/// built-in.
 fn belled() -> (StudioState, SceneEntityId) {
     let mut studio = StudioState::new_with_sample();
+    studio.doc.properties.insert(
+        engine_scene::camera_shakes::FIELD.to_owned(),
+        json!({"tremor": {"kind": "kick", "x": [3, -2], "y": [0, 1], "hold_ticks": 2}}),
+    );
     let id = studio.doc.allocate_entity_id();
     let mut components = BTreeMap::new();
     components.insert("engine.transform".to_owned(), json!({"xy": [32.0, 96.0]}));
@@ -95,16 +102,26 @@ fn untimed(
         .collect()
 }
 
+/// What a host showed: the bell's path, the camera's shake after each step, and its reports.
+type Played = (Vec<[f32; 2]>, Vec<glam::Vec2>, Vec<NotPlayed>);
+
 /// Studio's Play: interact with the bell, then one script tick per step.
-fn studio_play() -> (Vec<[f32; 2]>, Vec<NotPlayed>) {
+fn studio_play() -> Played {
     let (mut studio, bell) = belled();
     studio.start_play().unwrap();
     let mut path = Vec::new();
+    let mut shakes = Vec::new();
     studio.interact_with_entity_in_play(bell);
     for _ in 0..TICKS {
         let pie = studio.pie.as_ref().unwrap();
         path.push(xy(pie.session.world(), pie.session.map.scene_to_ecs[&bell]));
+        let before = studio.camera.center_world - pie.camera_shake;
         studio.step_play(0.05, glam::Vec2::ZERO);
+        let shake = studio.pie.as_ref().unwrap().camera_shake;
+        // The view is the follow plus the shake. The player stands still, so the follow is
+        // where it was.
+        assert_eq!(studio.camera.center_world - shake, before);
+        shakes.push(shake);
     }
     let reports = studio
         .pie
@@ -114,13 +131,14 @@ fn studio_play() -> (Vec<[f32; 2]>, Vec<NotPlayed>) {
         .iter()
         .cloned()
         .collect();
-    (path, reports)
+    (path, shakes, reports)
 }
 
 /// What the exported player does with the same scene (`authored_scene.rs`): instantiate it with
 /// the engine's and the starter pack's registry, run `ScenePlay`, and give each script tick to
-/// the shared tween host and `not_played`.
-fn exported_player() -> (Vec<[f32; 2]>, Vec<NotPlayed>) {
+/// the shared tween host, the shared camera and `not_played`, showing the shake after each
+/// fixed step's script ticks.
+fn exported_player() -> Played {
     let (studio, bell) = belled();
     let doc = &studio.doc;
     let mut registry = ComponentRegistry::with_engine_defaults();
@@ -147,27 +165,48 @@ fn exported_player() -> (Vec<[f32; 2]>, Vec<NotPlayed>) {
         .map(|(id, _)| id.0)
         .unwrap();
     let mut play = ScenePlay::start(&sources, &attachments, player).unwrap();
+    let mut camera = SceneCamera::new(doc, player);
     let mut tweens = SceneTweens::default();
     let mut path = Vec::new();
+    let mut shakes = Vec::new();
     let mut reports = Vec::new();
     play.interact(bell.0);
     for _ in 0..TICKS {
         let out = play.step();
         let result = engine_script::tween::step(&out, &mut tweens, &registry, &map, &mut world);
+        camera.play(&out);
         reports.extend(unplayed::tween_failures(out.tick, result.errors));
-        reports.extend(unplayed::not_played(&out));
+        reports.extend(unplayed::not_played(&out, &camera));
         path.push(xy(&world, map.scene_to_ecs[&bell]));
+        shakes.push(camera.shown());
     }
-    (path, reports)
+    (path, shakes, reports)
 }
 
 /// A tween a script plays moves the bell along the same path in Studio's Play and in the
-/// exported game, and the built-ins neither plays are reported alike, once each.
+/// exported game, its camera shake moves the view alike, and the built-ins neither plays are
+/// reported alike, once each.
 #[test]
 fn studio_play_and_the_exported_game_play_and_report_a_script_tick_alike() {
-    let (studio_path, studio_reports) = studio_play();
-    let (game_path, game_reports) = exported_player();
+    let (studio_path, studio_shakes, studio_reports) = studio_play();
+    let (game_path, game_shakes, game_reports) = exported_player();
     assert_eq!(studio_path, game_path);
+    // Studio runs the interaction's tick as E is pressed, so after its step k it has run one
+    // script tick more than the game after its step k: the same shake, one sample sooner.
+    assert_eq!(studio_shakes[..TICKS - 1], game_shakes[1..]);
+    // The kick holds each offset 2 script ticks from the interaction's tick, then ends.
+    let v = glam::Vec2::new;
+    assert_eq!(
+        game_shakes[..6],
+        [
+            v(3.0, 0.0),
+            v(3.0, 0.0),
+            v(-2.0, 1.0),
+            v(-2.0, 1.0),
+            v(0.0, 0.0),
+            v(0.0, 0.0)
+        ]
+    );
     // Sampled before each later tick: the interaction's tick starts the swing at its first
     // key, and 20 ticks later it is there.
     assert_eq!(game_path[0], [32.0, 96.0]);
@@ -181,7 +220,6 @@ fn studio_play_and_the_exported_game_play_and_report_a_script_tick_alike() {
         codes,
         [
             unplayed::MESSAGE_UNLOCALIZED,
-            unplayed::CAMERA_NOT_PLAYED,
             unplayed::HAPTIC_NOT_PLAYED,
             unplayed::RUNTIME_ERROR,
         ]

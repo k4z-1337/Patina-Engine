@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "maxProperties": 32,
+  "propertyNames": {"minLength": 1, "maxLength": 64, "pattern": "\\S"},
+  "additionalProperties": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": {"const": "kick"},
+          "x": {"type": "array", "maxItems": 16, "items": {"type": "integer", "minimum": -128, "maximum": 127}},
+          "y": {"type": "array", "maxItems": 16, "items": {"type": "integer", "minimum": -128, "maximum": 127}},
+          "hold_ticks": {"type": "integer", "minimum": 2, "maximum": 255}
+        },
+        "required": ["kind", "hold_ticks"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": {"const": "rumble"},
+          "trauma": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+          "max_offset_px": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 64}},
+          "decay_per_tick": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+          "step_ticks": {"type": "integer", "minimum": 4, "maximum": 255},
+          "exponent": {"type": "integer", "minimum": 0, "maximum": 4}
+        },
+        "required": ["kind", "trauma", "max_offset_px", "decay_per_tick", "step_ticks"],
+        "additionalProperties": false
+      }
+    ]
+  }
+}

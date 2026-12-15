@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod camera;
 pub mod cards;
 pub mod compiler;
 pub mod damage;

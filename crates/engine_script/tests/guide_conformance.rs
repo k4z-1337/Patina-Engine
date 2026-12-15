@@ -1243,7 +1243,7 @@ fn camera_shake_is_a_built_in_presentation_cue_within_the_effect_cap() {
         params,
         vec![("to", ScriptType::Entity), ("preset", ScriptType::Text)]
     );
-    assert!(action.help.contains("camera profile") && action.help.contains("no named presets"));
+    assert!(action.help.contains("camera_shakes") && action.help.contains("is reported"));
 
     // The F1 manual lists it with a runnable example using the generic preset "tremor".
     let manual = registry.offline_manual();

@@ -420,6 +420,9 @@ mod timeline;
 #[path = "cases/accessibility.rs"]
 mod accessibility;
 
+#[path = "cases/camera_shakes.rs"]
+mod camera_shakes;
+
 #[path = "cases/sprite.rs"]
 mod sprite;
 

@@ -425,6 +425,12 @@ pub struct LivePieRuntime {
     /// Authoritative fixed-tick Patina Script runtime (`S1`).
     pub script_runtime: ScriptRuntime,
     scene_tweens: engine_scene::tween::SceneTweens,
+    /// The scene's camera shakes, played on the player's camera from script cues
+    /// (`engine_script::camera`), as the exported game plays them.
+    pub(crate) scene_camera: engine_script::camera::SceneCamera,
+    /// The shake offset (view px) added to the camera centre on the last frame, taken back off
+    /// before the follow, so the follow never sees it.
+    pub(crate) camera_shake: Vec2,
     /// Map of `asset_path -> running draft_rev` currently active in `script_runtime`.
     pub running_script_revs: BTreeMap<String, u64>,
     /// Monotonic simulation tick counter for `script_runtime`.
@@ -578,7 +584,7 @@ impl LivePieRuntime {
     }
 
     /// Play a committed script tick's effects beyond dialogue, as the exported game does:
-    /// tweens, destructible hits, then a report of everything not played
+    /// tweens, destructible hits, camera shakes, then a report of everything not played
     /// (`engine_script::unplayed`), logged and kept.
     fn apply_script_tick(
         &mut self,
@@ -593,9 +599,15 @@ impl LivePieRuntime {
             &mut self.session.app.world,
         );
         self.apply_destruction_damage(tick);
+        for shake in self.scene_camera.play(tick) {
+            log::info!("Script camera shake: {shake}");
+        }
         for n in engine_script::unplayed::tween_failures(tick.tick, result.errors)
             .into_iter()
-            .chain(engine_script::unplayed::not_played(tick))
+            .chain(engine_script::unplayed::not_played(
+                tick,
+                &self.scene_camera,
+            ))
         {
             log::warn!("Script effect not played: {n}");
             if self.script_not_played.len() == SCRIPT_NOT_PLAYED_REPORTS {
@@ -4535,6 +4547,8 @@ impl StudioState {
             active_interaction: None,
             script_runtime,
             scene_tweens: Default::default(),
+            scene_camera: engine_script::camera::SceneCamera::new(&self.doc, player_scene_u64),
+            camera_shake: Vec2::ZERO,
             running_script_revs,
             script_tick: 1,
             sensor_reader: Default::default(),
@@ -4836,7 +4850,11 @@ impl StudioState {
         );
         let follow_alpha = (dt * 8.0).clamp(0.0, 1.0);
         let target_view = self.camera.logical_to_view(clamped, ts);
-        self.camera.center_world = self.camera.center_world.lerp(target_view, follow_alpha);
+        // The script shake is taken off before the follow and added back after this step's
+        // script ticks, so the follow never sees it.
+        self.camera.center_world =
+            (self.camera.center_world - pie.camera_shake).lerp(target_view, follow_alpha);
+        pie.camera_shake = Vec2::ZERO;
 
         // 3. Advance deterministic 20 Hz (`0.05 s`) fixed ticks on `script_runtime` so `after N ticks emit` timers fire!
         pie.fixed_tick_accum += dt;
@@ -4856,6 +4874,9 @@ impl StudioState {
                 pie.scripted_dialogue = Some((speaker, cue.text));
             }
         }
+        // The shake after the last script tick, as the exported game shows it.
+        pie.camera_shake = pie.scene_camera.shown();
+        self.camera.center_world += pie.camera_shake;
 
         // 4. Check proximity to scripted objects, NPCs, and Signposts for live speech bubble!
         let mut nearest_scripted: Option<(f32, SceneEntityId, String)> = None;

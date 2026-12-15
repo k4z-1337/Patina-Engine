@@ -1,18 +1,19 @@
 //! What a scene host does not play from a committed script tick, so it can report each one
 //! instead of dropping it.
 //!
-//! Studio's Play and the exported game play `say` lines, tweens (`crate::tween`) and
-//! destructible hits (`crate::damage`). [`not_played`] names everything else a tick
-//! committed, once per occurrence and in a fixed order, with a stable code and the reason. It
-//! reads the outcome and changes nothing.
+//! Studio's Play and the exported game play `say` lines, tweens (`crate::tween`),
+//! destructible hits (`crate::damage`) and the scene's camera shakes (`crate::camera`).
+//! [`not_played`] names everything else a tick committed, once per occurrence and in a fixed
+//! order, with a stable code and the reason. It reads the outcome and changes nothing.
 use crate::{
-    CAMERA_SHAKE_ACTION, DESTRUCTION_DAMAGE_ACTION, HAPTIC_ACTION, PLAY_TWEEN_ACTION,
-    ScriptCameraKind, ScriptValue, TickOutcome,
+    CAMERA_SHAKE_ACTION, DESTRUCTION_DAMAGE_ACTION, HAPTIC_ACTION, PLAY_TWEEN_ACTION, ScriptValue,
+    TickOutcome, camera::SceneCamera,
 };
 
 /// A keyed line (`patina.show_message`) was shown as its key, not as localized text.
 pub const MESSAGE_UNLOCALIZED: &str = "script.message_unlocalized";
-/// A camera cue (`patina.camera_shake`) was not played.
+/// A camera cue (`patina.camera_shake`) was not played: not to the player, or naming no shake
+/// of the scene ([`SceneCamera::check`]).
 pub const CAMERA_NOT_PLAYED: &str = "script.camera_not_played";
 /// A camera cue was dropped by the runtime's per-recipient rate limit.
 pub const CAMERA_RATE_LIMITED: &str = "script.camera_rate_limited";
@@ -45,10 +46,10 @@ pub struct NotPlayed {
     pub why: String,
 }
 
-/// Everything `tick` committed that a scene host does not play. The order is fixed: keyed
-/// lines, camera cues, rate-limited camera cues, commands, then runtime errors, each in commit
-/// order.
-pub fn not_played(tick: &TickOutcome) -> Vec<NotPlayed> {
+/// Everything `tick` committed that a scene host with `camera` does not play. The order is
+/// fixed: keyed lines, camera cues, rate-limited camera cues, commands, then runtime errors,
+/// each in commit order.
+pub fn not_played(tick: &TickOutcome, camera: &SceneCamera) -> Vec<NotPlayed> {
     let mut out = Vec::new();
     for cue in &tick.dialogue {
         if let Some(key) = &cue.key {
@@ -65,16 +66,15 @@ pub fn not_played(tick: &TickOutcome) -> Vec<NotPlayed> {
         }
     }
     for cue in &tick.camera {
-        let ScriptCameraKind::Shake { preset } = &cue.kind;
-        out.push(NotPlayed {
-            tick: cue.tick,
-            source: cue.from,
-            code: CAMERA_NOT_PLAYED,
-            action: CAMERA_SHAKE_ACTION.to_owned(),
-            why: format!(
-                "shake preset \"{preset}\" is game data, and this game has no camera profile that names presets"
-            ),
-        });
+        if let Err(why) = camera.check(cue) {
+            out.push(NotPlayed {
+                tick: cue.tick,
+                source: cue.from,
+                code: CAMERA_NOT_PLAYED,
+                action: CAMERA_SHAKE_ACTION.to_owned(),
+                why,
+            });
+        }
     }
     for cue in &tick.camera_dropped {
         out.push(NotPlayed {
@@ -173,7 +173,8 @@ mod tests {
     say \"Bong\" to player
     do patina.show_message(key: \"bell-rings\", to: player)
     do patina.camera_shake(to: player, preset: \"tremor\")
-    do patina.camera_shake(to: player, preset: \"tremor\")
+    do patina.camera_shake(to: player, preset: \"quake\")
+    do patina.camera_shake(to: self, preset: \"tremor\")
     do patina.camera_shake(to: player, preset: \"tremor\")
     do patina.camera_shake(to: player, preset: \"tremor\")
     do patina.haptic(to: player, pattern: \"bell\")
@@ -214,21 +215,33 @@ end
             .collect()
     }
 
+    /// The scene's one shake, `tremor`, for the player (entity 7).
+    fn camera() -> SceneCamera {
+        let mut doc = engine_scene::SceneDocument::new_template("Bell", 16);
+        doc.properties.insert(
+            engine_scene::camera_shakes::FIELD.into(),
+            serde_json::json!({"tremor": {"kind": "kick", "x": [2], "hold_ticks": 2}}),
+        );
+        SceneCamera::new(&doc, 7)
+    }
+
     /// Every built-in a scene host does not play is reported once, in order, with its code;
-    /// what the hosts play (the line, the tween, the hit) is not.
+    /// what the hosts play (the line, the shake of the scene's preset to the player, the
+    /// tween, the hit) is not.
     #[test]
     fn every_built_in_a_scene_host_does_not_play_is_reported_once() {
         let ticks = ticks();
+        let camera = camera();
         let reported: Vec<_> = ticks
             .iter()
-            .flat_map(not_played)
+            .flat_map(|t| not_played(t, &camera))
             .map(|n| (n.tick, n.source, n.code, n.action))
             .collect();
         assert_eq!(
             reported,
             [
                 (0, 2, MESSAGE_UNLOCALIZED, "patina.show_message".to_owned()),
-                (0, 2, CAMERA_NOT_PLAYED, CAMERA_SHAKE_ACTION.to_owned()),
+                // An unknown preset and a cue to an entity that is not the player.
                 (0, 2, CAMERA_NOT_PLAYED, CAMERA_SHAKE_ACTION.to_owned()),
                 (0, 2, CAMERA_NOT_PLAYED, CAMERA_SHAKE_ACTION.to_owned()),
                 // The engine's default limit: 3 camera cues per recipient in 60 ticks.
@@ -237,16 +250,21 @@ end
                 (2, 0, RUNTIME_ERROR, "runtime".to_owned()),
             ]
         );
-        let why: Vec<_> = ticks.iter().flat_map(not_played).map(|n| n.why).collect();
-        assert!(why[1].contains("\"tremor\""), "{why:?}");
-        assert!(why[5].contains("\"bell\""), "{why:?}");
+        let why: Vec<_> = ticks
+            .iter()
+            .flat_map(|t| not_played(t, &camera))
+            .map(|n| n.why)
+            .collect();
+        assert!(why[1].contains("\"quake\" is not one of"), "{why:?}");
+        assert!(why[2].contains("entity 2 is not the player"), "{why:?}");
+        assert!(why[4].contains("\"bell\""), "{why:?}");
         assert!(
-            why[6].starts_with("PS0201 at line 20: Division by zero"),
+            why[5].starts_with("PS0201 at line 21: Division by zero"),
             "{why:?}"
         );
         // Reading the outcome changes nothing.
-        let again: Vec<_> = ticks.iter().flat_map(not_played).collect();
-        assert_eq!(again.len(), 7);
+        let again: Vec<_> = ticks.iter().flat_map(|t| not_played(t, &camera)).collect();
+        assert_eq!(again.len(), 6);
     }
 
     /// Every action in Patina's built-in registry is either played by the scene hosts, a line,

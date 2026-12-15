@@ -39,6 +39,7 @@ engine_nav = { workspace = true, optional = true }
 engine_net = { workspace = true, optional = true }
 engine_save = { workspace = true, optional = true }
 engine_destruction = { workspace = true, optional = true }
+engine_camera.workspace = true
 engine_core.workspace = true
 engine_upgrade.workspace = true
 png = { workspace = true, optional = true }

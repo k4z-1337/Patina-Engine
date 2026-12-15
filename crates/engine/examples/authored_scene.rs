@@ -12,7 +12,10 @@ use engine::{
     scene_sdk::{
         ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT, starter,
     },
-    script::scene_play::{self, ScenePlay},
+    script::{
+        camera::SceneCamera,
+        scene_play::{self, ScenePlay},
+    },
     sprite::{
         SpriteAnimationPlugin, drive_actor,
         starter_play::{spawn_starter_actors, speaker_name, step_starter_npcs},
@@ -170,6 +173,7 @@ fn load(world: &mut World, res: &mut Resources) {
             };
             let scripts = scripts.clone();
             let tile_size = doc.tile_size;
+            let shakes = engine::scene_sdk::camera_shakes::profile(doc);
             let bounds = starter::painted_bounds_px(doc);
             let manifest = manifest.clone();
             let assets = res.get_mut::<AssetServer>().unwrap();
@@ -217,7 +221,7 @@ fn load(world: &mut World, res: &mut Resources) {
                         &attachments,
                         starter_player,
                         tile_size,
-                        (registry.clone(), map),
+                        (registry.clone(), map, shakes),
                     );
                 }
                 Ok(_) => {}
@@ -391,8 +395,9 @@ fn follow_camera(world: &mut World, res: &mut Resources) {
     let target = starter_camera_target(world, active, camera.tile_size, camera.bounds);
     let dt = res.get::<Time>().map_or(0.0, |t| t.delta_secs());
     let alpha = (dt * 8.0).clamp(0.0, 1.0);
+    let shake = res.get::<CameraShake>().map_or(Vec2::ZERO, |s| s.0);
     for cam in world.query::<&mut Camera2d>().iter() {
-        cam.position = cam.position.lerp(target, alpha);
+        cam.position = (cam.position - shake).lerp(target, alpha) + shake;
     }
 }
 
@@ -417,7 +422,15 @@ struct Scripts {
     scripted: Vec<(u64, Entity)>,
     player: Entity,
     tile_size: f32,
+    /// The scene's camera shakes, played on the player's camera through the same shared host
+    /// as Studio's Play, stepped once per script tick.
+    camera: SceneCamera,
 }
+
+/// The script shake (world px) last added to the camera, taken back off before the follow so
+/// the follow never sees it. Nothing in simulation reads the camera.
+#[derive(Default)]
+struct CameraShake(Vec2);
 
 /// The dialogue banner: the line on screen, until which script tick, and its entities.
 struct Banner {
@@ -438,7 +451,11 @@ fn start_scripts(
     attachments: &[scene_play::Attachment],
     starter_player: Option<(Entity, f32)>,
     tile_size: u32,
-    (registry, map): (ComponentRegistry, engine::scene_sdk::InstantiatedScene),
+    (registry, map, shakes): (
+        ComponentRegistry,
+        engine::scene_sdk::InstantiatedScene,
+        Result<engine::camera::ShakeProfile, String>,
+    ),
 ) {
     // Scene IDs in the document's order.
     let mut scene_ids: Vec<(u64, Entity)> =
@@ -497,7 +514,9 @@ fn start_scripts(
         scripted,
         player,
         tile_size,
+        camera: SceneCamera::with_profile(shakes, player_id),
     });
+    res.insert(CameraShake::default());
     res.insert(Banner {
         line: None,
         until_tick: 0,
@@ -630,9 +649,12 @@ fn run_scripts(world: &mut World, res: &mut Resources) {
             &scripts.map,
             world,
         );
+        for shake in scripts.camera.play(&out) {
+            report_camera_shake(&shake.to_string());
+        }
         for n in engine::script::unplayed::tween_failures(out.tick, tweens.errors)
             .into_iter()
-            .chain(engine::script::unplayed::not_played(&out))
+            .chain(engine::script::unplayed::not_played(&out, &scripts.camera))
         {
             report_not_played(&n.to_string());
         }
@@ -668,6 +690,29 @@ fn run_scripts(world: &mut World, res: &mut Resources) {
     if let Some(banner) = res.get_mut::<Banner>() {
         banner.line = Some(line);
         banner.until_tick = tick + BANNER_TICKS;
+    }
+}
+
+/// Print one line about a camera shake a script started (`engine_script::camera`).
+fn report_camera_shake(line: &str) {
+    #[cfg(not(target_family = "wasm"))]
+    println!("PATINA_CAMERA_SHAKE {line}");
+    #[cfg(target_family = "wasm")]
+    engine::log::info!("PATINA_CAMERA_SHAKE {line}");
+}
+
+/// Move the camera by the script shake after the last script tick, as Studio's Play does.
+fn shake_camera(world: &mut World, res: &mut Resources) {
+    let shown = res
+        .get::<Scripts>()
+        .map_or(Vec2::ZERO, |s| s.camera.shown());
+    let Some(applied) = res.get_mut::<CameraShake>() else {
+        return;
+    };
+    let delta = shown - applied.0;
+    applied.0 = shown;
+    for cam in world.query::<&mut Camera2d>().iter() {
+        cam.position += delta;
     }
 }
 
@@ -733,6 +778,8 @@ fn draw_banner(world: &mut World, res: &mut Resources) {
     let Some(camera) = camera else {
         return;
     };
+    // The banner stays still while the view shakes.
+    let camera = camera - res.get::<CameraShake>().map_or(Vec2::ZERO, |s| s.0);
     // The 320 x 180 view's bottom edge is 90 px below the camera; the banner sits 4 px above it.
     let origin = (camera + Vec2::new(-152.0, 52.0)).round();
     for (entity, offset) in [
@@ -818,8 +865,9 @@ fn select_actor(world: &mut World, res: &mut Resources) {
         .ok()
         .map(|t| t.position.truncate());
     if let Some(position) = position {
+        let shake = res.get::<CameraShake>().map_or(Vec2::ZERO, |s| s.0);
         for cam in world.query::<&mut Camera2d>().iter() {
-            cam.position = position;
+            cam.position = position + shake;
         }
     }
 }
@@ -1249,6 +1297,7 @@ pub(crate) fn main() {
         .add_system(Stage::Update, spawn_own_tilesets)
         .add_system(Stage::Update, select_actor)
         .add_system(Stage::Update, follow_camera)
+        .add_system(Stage::Update, shake_camera)
         .add_system(Stage::Update, talk)
         .add_system(Stage::Update, draw_banner)
         .add_system(Stage::FixedUpdate, run_scripts)

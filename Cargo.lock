@@ -1648,6 +1648,7 @@ name = "engine_scene"
 version = "0.1.0"
 dependencies = [
  "engine_ai",
+ "engine_camera",
  "engine_core",
  "engine_destruction",
  "engine_ecs",
@@ -1672,6 +1673,7 @@ dependencies = [
 name = "engine_script"
 version = "0.1.0"
 dependencies = [
+ "engine_camera",
  "engine_core",
  "engine_scene",
  "glam 0.34.3",

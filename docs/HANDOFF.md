@@ -9209,6 +9209,26 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Remains: Studio skips a tile outside its image, and export refuses it; validation does not report it yet.
     - README updated: export carries painted layers drawn from the starter art or their own tileset image. `docs/sprite-import.md` and `tools/export_verify/README.md` say so.
 
+248. **Goal 3, slice X2: script camera shakes play, from the scene's named shakes.** `patina.camera_shake(to, preset)` was reported as `script.camera_not_played` by Studio's Play and by exports: "presets are game data", and nothing named them.
+    - **Shakes as scene data:** the registered scene property `camera_shakes` (`engine_scene::camera_shakes`) holds named shakes. A `kick` holds whole-pixel offsets `x`/`y` for `hold_ticks` each. A `rumble` is the rig's decaying noise (`trauma`, `max_offset_px`, `decay_per_tick`, `step_ticks`, `exponent`).
+      - Studio's Inspector shows it, and MCP's `scene_properties` and `transaction_apply` (`scene.property.set`) discover, preview, write and undo it by registration, with no camera-specific MCP code.
+      - Values the shake would clamp are refused, naming the shake and field (`engine_camera::ShakeProfile::check`): hold under 2, step under 4, trauma or decay outside (0, 1], offsets past 64 px, more than 32 shakes. So are unknown fields.
+      - An additive property, as `accessible_menu` and `network_session` were, so there is no format bump. An older Patina keeps it as an unknown property.
+    - **One shake host:** `engine_camera::ScreenShake` runs the rig's own kick, rumble, start limit (3 a second), 4 px cap and hold without a rig, for hosts that move their own camera.
+      - `engine_script::camera::SceneCamera` plays a cue when it is to the player and names a scene shake, seeding a rumble's noise from the cue's delivery ID. It steps the shake once per script tick (20 Hz), so both hosts show the same offset after the same tick, whatever their frame pacing.
+      - `unplayed::not_played` now takes it, and reports a cue to anyone but the player, or naming no shake, with the reason. A hand-edited invalid property is reported rather than played.
+    - **Hosts:** Studio's Play and `authored_scene` add the offset to the view after the follow and take it back off before the next follow, so the follow never sees it. The banner stays still. Nothing in simulation reads the camera. The game prints `PATINA_CAMERA_SHAKE tick=… entity=… preset=… start=started|merged|dropped`; Studio logs the same line.
+    - **Proof:**
+      - Unit tests: 5 in `engine_camera::screen_shake` (kick values and end, rumble inside the cap and repeatable from its seed, `Off`, the start limit, refusals, unknown JSON fields); 2 in `engine_scene::camera_shakes` (apply, refusal, undo, hand-edited file; the schema's limits equal the code's); 2 in `engine_script::camera`; and `unplayed`'s report test, now with an unknown preset, a cue to a non-player and the rate limit.
+      - `script_host_tests`: Studio's Play and the exported player's host give the same offset per script tick, and Studio's view is the follow plus the shake.
+      - `camera_shakes` (stdio): an agent discovers the property, a clamped value and a typo are refused as `invalid_edit`, a dry run writes nothing, the write equals Studio's `set_scene_property`, and undo removes it.
+      - Browser: `build_scenes.py cues` gives the scene a 4 px, 40-tick `tremor` kick. `cues.mjs` sees the swung bell drawn 4 px left during the shake and back after, and one `PATINA_CAMERA_SHAKE` line, on WebGPU (SwiftShader, `PATINA_SOFTWARE_GPU=1`) and fallback WebGL2 (ANGLE SwiftShader) locally. Browser 2D CI runs both, and its native step checks the shake line and that no `script.camera_not_played` is printed.
+      - Mutations, each caught: Studio not adding the offset (`script_host_tests`), the property unregistered (`camera_shakes` stdio), a cue to anyone treated as the player (`camera`/`unplayed` tests), and the game without its `shake_camera` system (`cues.mjs`: `bell-swung-shaken` missing).
+    - Remains:
+      - Shakes play at full strength: neither host has a reduced-motion setting to pass `ShakeLevel::Low`/`Off` yet. The rig's photosensitivity guards (hold, step, cap) apply.
+      - Scene validation does not yet warn about a literal preset name the scene lacks; the run-time report names it.
+    - README updated: scripts can shake the player's camera with the scene's named shakes, edited alike in Studio and by agents. `docs/sprite-import.md`, `SCRIPTING_DESIGN.md`, the action's help text and `tools/export_verify/README.md` say so.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9243,7 +9263,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Set tileset, fill, group move and group delete were done under Goal 1 (items 198–201), and the destructive tier too (item 194).
    - Cards authoring is done (item 245): `script_edit` adds an event handler and Studio's starter snippets, and `script_read` lists the triggers, as Studio's Cards view does. With it, Goal 2's named items are done. Next: Goal 3.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason. **In progress.**
-   - Custom tileset layers export (item 247), drawn and stacked as Studio draws them. Next: script camera cues.
+   - Custom tileset layers export (item 247), drawn and stacked as Studio draws them.
+   - Script camera cues play in Studio's Play and in exports (item 248), from the scene's named camera shakes. Next: UI menus in authored export.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.
