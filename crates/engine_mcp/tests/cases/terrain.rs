@@ -24,21 +24,31 @@ fn brush_paints_terrain_intent_undoes_and_rebuilds_atlas_on_reopen() {
     let tile = |client: &mut Client, layer: &str| {
         client.call("tile_get", json!({"layer":layer,"cell":[-1,0]}), true)["tile"].clone()
     };
+    // Each refusal names the field the agent sent, with its value.
     let mut bad = tx.clone();
     bad["edits"][1]["terrain"] = json!(99);
-    assert!(
-        client
-            .call("transaction_apply", bad, false)
-            .to_string()
-            .contains("unknown terrain ID")
+    let refused = client.call("transaction_apply", bad, false);
+    assert!(refused.to_string().contains("unknown terrain ID"));
+    assert_eq!(
+        (&refused["path"], &refused["got"]),
+        (&json!("edits[1].terrain"), &json!(99))
     );
     let mut bad = tx.clone();
     bad["edits"][1]["layer"] = json!("Ground");
-    assert!(
-        client
-            .call("transaction_apply", bad, false)
-            .to_string()
-            .contains("authoritative terrain layer")
+    let refused = client.call("transaction_apply", bad, false);
+    assert!(refused.to_string().contains("authoritative terrain layer"));
+    assert_eq!(
+        (&refused["path"], &refused["got"]),
+        (&json!("edits[1].layer"), &json!("Ground"))
+    );
+    // A fill reaches the terrain brush too, and is refused the same way.
+    let mut bad = tx.clone();
+    bad["edits"][1] = json!({"op":"tile.fill","layer":"Collision","cell":[-1,0],"tile":99});
+    let refused = client.call("transaction_apply", bad, false);
+    assert_eq!(
+        (&refused["path"], &refused["got"]),
+        (&json!("edits[1].tile"), &json!(99)),
+        "{refused}"
     );
     client.call("transaction_apply", tx.clone(), true);
     assert_eq!(tile(&mut client, "Ground"), 0);

@@ -248,11 +248,8 @@ pub struct ViewportCamera {
 /// Supported pixel-clean logical zoom multipliers (`0.5x` overview + `1x..4x` integer pixel steps).
 pub const ZOOM_SCALES: [f32; 5] = [0.5, 1.0, 2.0, 3.0, 4.0];
 
-/// Flood fill reaches this many tiles before its start, along each axis. With
-/// [`FLOOD_FILL_AHEAD`] it bounds one fill to a 32 × 32 window, so a fill on an open map ends.
-pub const FLOOD_FILL_BEHIND: i32 = 15;
-/// Flood fill reaches this many tiles past its start, along each axis.
-pub const FLOOD_FILL_AHEAD: i32 = 16;
+/// The fill window, shared with MCP's `tile.fill`.
+pub use engine_scene::{FLOOD_FILL_AHEAD, FLOOD_FILL_BEHIND};
 
 impl Default for ViewportCamera {
     fn default() -> Self {
@@ -2933,62 +2930,33 @@ impl StudioState {
         self.paint_specific_tile_at(&self.active_layer.clone(), coord, 0, stroke_group)
     }
 
-    /// Bounded 4-neighbour flood fill (`±16` tile radius cap around `start_coord`) via `PaintTileCommand::batch`.
+    /// Flood-fills from `start_coord` on the active layer with the selected tile, as the shared
+    /// `tile.fill` edit ([`engine_scene::flood_fill_cells`]: 4-connected, within a 32 × 32 window).
     pub fn flood_fill_at(&mut self, start_coord: IVec2) -> Result<usize, SceneSdkError> {
         self.guard_not_playing("Flood Fill")?;
         let layer_name = self.active_layer.clone();
         self.guard_layer_writable(&layer_name)?;
-        let fill_id = self.selected_tile_id;
         let Some(layer) = self.doc.layer(&layer_name) else {
             return Err(SceneSdkError::UnknownLayer(layer_name));
         };
-        let target_id = layer.get_tile(start_coord);
-        if target_id == fill_id {
+        // A fill whose start already holds the tile records nothing, as a transaction skips it.
+        let count = engine_scene::flood_fill_cells(layer, start_coord, self.selected_tile_id).len();
+        if count == 0 {
             return Ok(0);
         }
-
-        // The fill window, clipped where it meets the edge of tile space.
-        let min_c = start_coord.saturating_sub(IVec2::splat(FLOOD_FILL_BEHIND));
-        let max_c = start_coord.saturating_add(IVec2::splat(FLOOD_FILL_AHEAD));
-        let mut visited = std::collections::HashSet::new();
-        let mut queue = VecDeque::new();
-        let mut edits = Vec::new();
-
-        visited.insert(start_coord);
-        queue.push_back(start_coord);
-
-        while let Some(c) = queue.pop_front() {
-            if layer.get_tile(c) != target_id {
-                continue;
-            }
-            edits.push((c, fill_id));
-            for delta in [
-                IVec2::new(1, 0),
-                IVec2::new(-1, 0),
-                IVec2::new(0, 1),
-                IVec2::new(0, -1),
-            ] {
-                let Some(n) = c.checked_add(delta) else {
-                    continue;
-                };
-                if n.x >= min_c.x
-                    && n.x <= max_c.x
-                    && n.y >= min_c.y
-                    && n.y <= max_c.y
-                    && visited.insert(n)
-                {
-                    queue.push_back(n);
-                }
-            }
+        // The serializable edit MCP's `transaction_apply` runs as `tile.fill`.
+        SceneEdit::Fill {
+            layer: layer_name.clone(),
+            cell: start_coord.into(),
+            tile: self.selected_tile_id,
         }
-
-        if edits.is_empty() {
-            return Ok(0);
-        }
-        let count = edits.len();
-        let cmd = PaintTileCommand::batch(layer_name.clone(), edits, None);
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        .execute(
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            None,
+        )?;
         self.e1_progress.tiles_painted += count;
         self.last_error_banner = None;
         self.refresh_validation();

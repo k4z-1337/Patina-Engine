@@ -307,6 +307,127 @@ impl EditorCommand for PaintTileCommand {
     }
 }
 
+/// Flood fill reaches this many tiles before its start, along each axis. With
+/// [`FLOOD_FILL_AHEAD`] it bounds one fill to a 32 × 32 window, so a fill on an open map ends.
+pub const FLOOD_FILL_BEHIND: i32 = 15;
+/// Flood fill reaches this many tiles past its start, along each axis.
+pub const FLOOD_FILL_AHEAD: i32 = 16;
+
+/// The cells a flood fill from `start` paints on `layer`: those 4-connected to it that hold the
+/// start's tile, inside the [`FLOOD_FILL_BEHIND`]/[`FLOOD_FILL_AHEAD`] window (clipped at the
+/// edge of tile space), in breadth-first order. Empty when the start already holds `tile`.
+#[must_use]
+pub fn flood_fill_cells(layer: &crate::TileLayerDoc, start: IVec2, tile: i32) -> Vec<IVec2> {
+    let target = layer.get_tile(start);
+    if target == tile {
+        return Vec::new();
+    }
+    let min = start.saturating_sub(IVec2::splat(FLOOD_FILL_BEHIND));
+    let max = start.saturating_add(IVec2::splat(FLOOD_FILL_AHEAD));
+    let mut visited = std::collections::HashSet::from([start]);
+    let mut queue = std::collections::VecDeque::from([start]);
+    let mut cells = Vec::new();
+    while let Some(c) = queue.pop_front() {
+        if layer.get_tile(c) != target {
+            continue;
+        }
+        cells.push(c);
+        for delta in [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {
+            let Some(n) = c.checked_add(delta) else {
+                continue;
+            };
+            if n.cmpge(min).all() && n.cmple(max).all() && visited.insert(n) {
+                queue.push_back(n);
+            }
+        }
+    }
+    cells
+}
+
+/// Flood-fills from one cell as one undo entry ([`flood_fill_cells`]). The cells are found when
+/// it is first applied, against the document it is applied to; redo paints those same cells.
+pub struct FloodFillCommand {
+    layer_name: String,
+    start: IVec2,
+    tile: i32,
+    label_text: String,
+    paint: Option<PaintTileCommand>,
+}
+
+impl FloodFillCommand {
+    pub fn new(layer_name: impl Into<String>, start: IVec2, tile: i32) -> Self {
+        let layer_name = layer_name.into();
+        let label_text = format!("Fill Tiles ({layer_name})");
+        Self {
+            layer_name,
+            start,
+            tile,
+            label_text,
+            paint: None,
+        }
+    }
+
+    /// How many cells the fill painted, once applied.
+    #[must_use]
+    pub fn painted(&self) -> usize {
+        self.paint.as_ref().map_or(0, |p| p.edits.len())
+    }
+}
+
+impl EditorCommand for FloodFillCommand {
+    fn label(&self) -> &str {
+        &self.label_text
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if self.paint.is_none() {
+            let layer = doc
+                .layer(&self.layer_name)
+                .ok_or_else(|| SceneSdkError::UnknownLayer(self.layer_name.clone()))?;
+            let cells = flood_fill_cells(layer, self.start, self.tile)
+                .into_iter()
+                .map(|c| (c, self.tile))
+                .collect();
+            self.paint = Some(PaintTileCommand::batch(
+                self.layer_name.clone(),
+                cells,
+                None,
+            ));
+        }
+        self.paint
+            .as_mut()
+            .expect("set above")
+            .apply(doc, registry, prefabs)
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        match &mut self.paint {
+            Some(paint) => paint.undo(doc, registry, prefabs),
+            None => Ok(()),
+        }
+    }
+
+    fn touched(&self) -> Vec<String> {
+        self.paint
+            .as_ref()
+            .map_or_else(Vec::new, EditorCommand::touched)
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 // ---------------- 2. PlaceEntityCommand ----------------
 
 /// Places a new entity (from a prefab or standalone component map) at `position_xy`

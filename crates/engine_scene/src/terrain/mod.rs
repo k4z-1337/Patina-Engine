@@ -217,6 +217,10 @@ pub fn palette(doc: &SceneDocument, name: &str) -> Option<Vec<(u16, String)>> {
     Some(list)
 }
 
+/// How a paint naming a terrain its set does not have is refused, so a host can point at the
+/// value painted rather than the layer.
+pub const UNKNOWN_TERRAIN: &str = "unknown terrain ID";
+
 /// Run a shared Studio/MCP brush. Only the edited cells and their one-cell halo are touched.
 pub(crate) fn paint(
     doc: &mut SceneDocument,
@@ -247,7 +251,7 @@ pub(crate) fn paint(
                 .ok()
                 .is_none_or(|id| bind.set.terrain(id).is_none())
         {
-            return Err(error(format!("unknown terrain ID {v}")));
+            return Err(error(format!("{UNKNOWN_TERRAIN} {v}")));
         }
         orig.entry((p.x, p.y))
             .or_insert_with(|| doc.layer(name).unwrap().get_tile(p));

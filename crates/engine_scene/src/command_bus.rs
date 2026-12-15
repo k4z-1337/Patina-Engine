@@ -58,6 +58,15 @@ pub enum SceneEdit {
         cell: [i32; 2],
         tile: i32,
     },
+    /// Flood-fills from `cell` with `tile`, as Studio's Fill tool: the 4-connected cells holding
+    /// the start's tile, within a 32 × 32 window ([`crate::flood_fill_cells`]). One edit,
+    /// however many cells it paints.
+    #[serde(rename = "tile.fill")]
+    Fill {
+        layer: String,
+        cell: [i32; 2],
+        tile: i32,
+    },
     #[serde(rename = "entity.spawn")]
     SpawnEntity {
         position: [f32; 2],
@@ -237,6 +246,11 @@ impl SceneEdit {
                 *tile,
                 gesture,
             )),
+            Self::Fill { layer, cell, tile } => Box::new(crate::FloodFillCommand::new(
+                layer.clone(),
+                (*cell).into(),
+                *tile,
+            )),
             Self::SpawnEntity {
                 position,
                 name,
@@ -302,7 +316,7 @@ impl SceneEdit {
             Self::Terrain { layer, cell, .. } => {
                 doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
             }
-            Self::Paint { layer, cell, .. } => {
+            Self::Paint { layer, cell, .. } | Self::Fill { layer, cell, .. } => {
                 doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
             }
             Self::SpawnEntity { .. } => None,
@@ -460,7 +474,8 @@ impl SceneTransaction<'_> {
             let before = edit.before(&staged, registry, prefabs);
             // An edit that would leave its target as it is records nothing.
             let unchanged = match edit {
-                SceneEdit::Paint { tile, .. } => {
+                // A fill whose start already holds its tile paints nothing.
+                SceneEdit::Paint { tile, .. } | SceneEdit::Fill { tile, .. } => {
                     before.as_ref().and_then(Value::as_i64) == Some(i64::from(*tile))
                 }
                 SceneEdit::SetTileset { path, .. } => before == Some(json!(path)),

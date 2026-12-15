@@ -34,6 +34,41 @@ pub(crate) fn take_writer_lock(root: &Path) -> Result<File, String> {
 thread_local! {
     pub(crate) static LOCKS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+/// For a refused `tile.paint`, `tile.fill` or `terrain.paint`: the field the agent sent that
+/// the refusal is about, its value, and what was expected. `None` for any other edit or error.
+fn tile_refusal(
+    edit: &SceneEdit,
+    source: &SceneSdkError,
+) -> Option<(&'static str, Value, &'static str)> {
+    let (layer, (value_field, value)) = match edit {
+        SceneEdit::Paint { layer, tile, .. } | SceneEdit::Fill { layer, tile, .. } => {
+            (layer, ("tile", json!(tile)))
+        }
+        SceneEdit::Terrain { layer, terrain, .. } => (layer, ("terrain", json!(terrain))),
+        _ => return None,
+    };
+    let on_layer = |expected| Some(("layer", json!(layer), expected));
+    match source {
+        SceneSdkError::UnknownLayer(_) => on_layer("the name of a tile layer of the map"),
+        SceneSdkError::TileChunkLength(_) => {
+            on_layer("a layer whose tile chunks are whole (recover the map first)")
+        }
+        SceneSdkError::ValidationFailed { reason, .. }
+            if reason.starts_with(engine_scene::terrain::UNKNOWN_TERRAIN) =>
+        {
+            Some((
+                value_field,
+                value,
+                "0 to erase, or a terrain ID of the layer's terrain set",
+            ))
+        }
+        SceneSdkError::ValidationFailed { component, .. } if component == "scene.properties" => {
+            on_layer("a tile layer, or a terrain source rather than its derived display")
+        }
+        _ => None,
+    }
+}
+
 /// Whether `layer` is an IntGrid layer of `doc`, which takes no tileset.
 fn doc_layer_is_intgrid(doc: &SceneDocument, layer: &str) -> bool {
     doc.layer(layer)
@@ -1092,7 +1127,12 @@ impl Session {
                     "Inspect the layer, entity and its reflected field schema, then preview again.");
                 error["index"] = json!(index);
                 let i = usize::try_from(index).expect("bounded batch");
-                if let Some(SceneEdit::SetTileset {layer, path}) = a.edits.get(i)
+                if let Some((field, got, expected)) = a.edits.get(i).and_then(|e| tile_refusal(e, &source)) {
+                    error["path"] = json!(format!("edits[{i}].{field}"));
+                    error["got"] = got;
+                    error["expected"] = json!(expected);
+                    error["hint"] = json!("Read the map's layers with scene_summary and its autotiles terrain sets with scene_get, then preview again.");
+                } else if let Some(SceneEdit::SetTileset {layer, path}) = a.edits.get(i)
                     && matches!(source, SceneSdkError::ValidationFailed {..} | SceneSdkError::UnknownLayer(_))
                 {
                     // Pointed at the field the agent sent: the layer when there is none by that

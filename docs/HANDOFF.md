@@ -8629,6 +8629,26 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - `permission_tiers.rs` checks the annotation rule. `net.rs`'s budget tests pass again.
     - README verified unaffected. Its `destructiveHint` sentence still holds.
 
+199. **Goal 1 Phase 0 and Goal 2: flood fill is one serializable edit, past the batch cap.**
+    - **Shared:** `SceneEdit::Fill` (`"op":"tile.fill"`, with `layer`, `cell` and `tile`) runs `FloodFillCommand`.
+      - The cells are found by `engine_scene::flood_fill_cells`, moved out of Studio unchanged: 4-connected cells holding the start's tile, within `FLOOD_FILL_BEHIND`/`FLOOD_FILL_AHEAD` (still re-exported from `engine_editor`), clipped at the edge of tile space.
+      - It finds them on its first apply, against the document it is applied to, so a fill after a paint in the same batch sees the paint. Redo repaints the same cells.
+      - Its dry-run `before` is the start's tile. A fill whose start already holds the tile records nothing.
+    - **Studio:** the Fill tool runs the same edit. Its undo label is now "Fill Tiles (layer)" instead of "Paint Tiles (layer)".
+    - **MCP:** `tile.fill` is in `transaction_apply`'s schema. A fill paints up to 1,024 cells as one edit and one undo entry; the same cells as 1,024 `tile.paint` edits are refused (`invalid_transaction`, over 256).
+    - **Refusals name the field sent**, for `tile.fill`, and now also for `tile.paint` and `terrain.paint`. These used to point at `scene.properties.autotiles` with `got: null`, or at `edits[i]` alone. Each refusal gives `got`, `expected` and a hint:
+      - an unknown layer, a broken chunk, or a terrain display layer gives `edits[i].layer`;
+      - a terrain ID the set lacks gives `edits[i].tile` or `edits[i].terrain`. Its message is `terrain::UNKNOWN_TERRAIN`.
+    - **Proof:** `tile_fill.rs` covers:
+      - discovery and the refused 1,024-paint batch;
+      - a dry run, an unknown layer refused at `edits[0].layer`, and a missing `tile` refused;
+      - a 1,024-cell fill with its window edges checked, and the entry's touched count;
+      - a no-op fill, undo and redo;
+      - Studio's Fill tool and MCP saving byte-identical map text, for an open-ground fill and a fill of Meadowbrook's own ground. `flood_fill_bounds.rs` still passes at the edges of tile space.
+      - `terrain.rs` now checks the field path and value of each terrain refusal, including a `tile.fill` on a terrain source. It and `tile_fill.rs` fail without the mapping.
+    - **Ruling recorded (hub #3001):** rename, move and Undo File Action stay `write`. A silent overwrite of a changed file would be a data-loss bug, not a tier.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8645,7 +8665,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Restoring an upgrade is destructive too (item 196).
    - One actor spelling per kind of actor (item 197).
    - Set tileset is `layer.tileset.set` for both (item 198).
-   - Phase 0 next: `tile.fill` (flood fill as one edit, past the 256-edit cap), group move and delete, then Studio's remaining direct sites onto `SceneEdit`.
+   - Fill is `tile.fill` for both (item 199).
+   - Phase 0 next: group move and delete, then Studio's remaining direct sites onto `SceneEdit`.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
