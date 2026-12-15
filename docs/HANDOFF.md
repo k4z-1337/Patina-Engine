@@ -9448,6 +9448,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Not run: a release pack and verify (the hosted Patina download workflow runs it), physical GPUs, other desktops.
     - README updated: the Meadowbrook check's branch label is gone.
 
+269. **Scripting audit P0-5: a corrupt instance write counter is refused instead of panicking, reviewed and merged** (Peter, hub #3076; Codex's `codex-script-checkpoint-version`, `2095c85`, from his original audit queue). Restoring a checkpoint with `write_version = u64::MAX` succeeded, and the guide's next interaction panicked on overflow.
+    - The fix: strict restore and `migrate_checkpoint` refuse an instance `write_version` outside 1..=`MAX_CHECKPOINT_COUNTER` (2^62) before changing anything; a handler that would pass the limit fails with PS0201 before staging effects; hot reload checks every affected instance before migrating the first. Spawns start at 1, and no stored fixture carries a `write_version`, so no valid checkpoint is refused. No layout or format change.
+    - My runs: 123 native `engine_script` tests; `checkpoint_restore` and `runtime_state_audit` on wasm32-wasip1 under Wasmtime; Studio's five replay tests including the bundled starter replay; Clippy `-D warnings` all targets on 1.100.1 and 1.98.1.
+    - Mutations caught: no restore range check, no check before a handler commits, no hot-reload preflight.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
