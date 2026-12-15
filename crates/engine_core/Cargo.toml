@@ -30,5 +30,8 @@ env_logger.workspace = true
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen.workspace = true
 web-sys.workspace = true
+
+# The browser console: WASI has none.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 console_error_panic_hook.workspace = true
 console_log.workspace = true
