@@ -9825,3 +9825,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — script timer bindings
+
+On `codex-script-timer-bindings` from 0e40730, renamed handler locals no longer corrupt typed state or prevent a pending signal from restoring. Delivery, reload and restore bind named signal values in declaration order. The compiler refuses duplicate payload keys and signals shadowing registered triggers. Studio zone events accept the registered player key and historical handler names. Custom host triggers still use handler names. No checkpoint or bytecode format changes.
+
+Seven failing-before regressions now pass. All 131 script tests passed on Linux and WASI, including serial and pooled delivery, malformed arguments, migration and reload. Formatting and strict native and browser-target library Clippy passed.

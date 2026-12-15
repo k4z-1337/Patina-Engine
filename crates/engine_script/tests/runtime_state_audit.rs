@@ -1,5 +1,72 @@
-//! Job-pool determinism checks from the scripting audit (P0-1a/b/b2): a `JobPool` must give
-//! the same results as the serial path, and shared-world work must stay on the serial lane.
+//! Scripting audit regressions for job-pool determinism and checkpoint integrity.
+
+fn bell_with_pending_toll() -> engine_script::ScriptRuntime {
+    use engine_script::{BehaviorRegistry, InteractionIntent, ScriptRuntime, compile_pscript};
+
+    // Both the named arguments and sorted map keys put accent before times.
+    // The handler binds in signal declaration order, even with two Int arguments.
+    let src = "object Bell
+  state rings: Int = 0
+  state volume: Int = 0
+  signal toll(times: Int, accent: Int)
+
+  on interact(player)
+    after 3 ticks emit toll(accent: 9, times: 2)
+  end
+
+  on toll(n: Int, strength: Int)
+    set rings = n
+    set volume = strength
+  end
+end
+";
+    let asset = "behaviors/bell.pscript";
+    let compiled = compile_pscript(asset, src, &BehaviorRegistry::with_patina_defaults());
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    let mut rt = ScriptRuntime::new();
+    rt.register_behavior(compiled.artifact.expect("compiled Bell"));
+    rt.spawn_instance(7, asset, Default::default())
+        .expect("spawn Bell");
+    rt.register_session("alice", 3);
+    let tap = InteractionIntent {
+        session: "alice".to_owned(),
+        sequence: 1,
+        target: 7,
+    };
+    let out = rt.step_tick(1, &[tap], None);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    rt
+}
+
+#[test]
+fn timer_handler_alias_restores_pending_checkpoint() {
+    use engine_script::ScriptValue;
+
+    let mut rt = bell_with_pending_toll();
+    let pending = rt.checkpoint();
+    assert_eq!(pending.timers.len(), 1);
+    assert_eq!(pending.timers[0].args["times"], ScriptValue::Int(2));
+    assert_eq!(pending.timers[0].args["accent"], ScriptValue::Int(9));
+    rt.despawn_instance(7);
+    rt.restore(pending).expect("restore pending toll");
+    let pool = engine_core::jobs::JobPool::with_workers(2, 16);
+    let out = rt.step_tick(4, &[], Some(&pool));
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(rt.instance_state(7, "rings"), Some(&ScriptValue::Int(2)));
+    assert_eq!(rt.instance_state(7, "volume"), Some(&ScriptValue::Int(9)));
+}
+
+#[test]
+fn timer_handler_alias_fires_with_signal_values() {
+    use engine_script::ScriptValue;
+
+    let mut rt = bell_with_pending_toll();
+    let out = rt.step_tick(4, &[], None);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(rt.instance_state(7, "rings"), Some(&ScriptValue::Int(2)));
+    assert_eq!(rt.instance_state(7, "volume"), Some(&ScriptValue::Int(9)));
+    rt.restore(rt.checkpoint()).expect("restore after toll");
+}
 
 #[test]
 fn timer_cap_rollback_matches_between_serial_and_job_pool() {
