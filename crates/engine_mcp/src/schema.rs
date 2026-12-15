@@ -217,7 +217,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "unsaved_drafts",
-        "This session's unsaved material, sprite-source, script, prefab and hosted sound_loop drafts (path, revision, text, import settings, prefab definition or loop frame pair), as Studio's unsaved-changes prompt reads them.",
+        "This session's unsaved material, sprite-source, script, prefab and hosted sound_loop drafts (path, revision, text, import settings, prefab definition or loop frame pair). Studio also shares unapplied animator drafts from every open map in the project. Each animator has the owning map's path, entity (decimal string) and definition. Match both path and entity.",
     ),
     (
         "ai_explain",

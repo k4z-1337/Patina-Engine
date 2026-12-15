@@ -259,6 +259,97 @@ fn scenario_a_a_person_and_an_agent_share_one_map() {
     assert_eq!(gone["error"]["data"]["code"], "session_host_gone", "{gone}");
 }
 
+#[test]
+fn attached_agent_reads_animator_drafts_by_map_when_entity_ids_match() {
+    use engine_core::animator::Definition;
+    use engine_editor::StudioState;
+
+    const NORTH: &str = "scenes/north.scene.json";
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let id = SceneEntityId(2);
+    let definition = |clip: &str| {
+        let mut def = Definition::default();
+        def.states.get_mut("idle").unwrap().clip = clip.into();
+        serde_json::to_value(def).unwrap()
+    };
+    let edit = |studio: &mut StudioState, clip: &str| {
+        let applied = &studio.doc.entities[&id].components["engine.animator"]["definition"];
+        studio.animator_drafts.select(id, applied).unwrap();
+        studio
+            .animator_drafts
+            .draft_mut()
+            .states
+            .get_mut("idle")
+            .unwrap()
+            .clip = clip.into();
+    };
+    let read = |c: &mut super::Client| c.call("unsaved_drafts", json!({}), true)["drafts"].clone();
+    for (map, clip) in [(MAIN, "walk"), (NORTH, "run")] {
+        studio.open_project_file(map);
+        studio
+            .set_entity_property(
+                id,
+                "engine.animator",
+                "definition",
+                definition("rest"),
+                None,
+            )
+            .unwrap();
+        edit(&mut studio, clip);
+    }
+    // Meadowbrook is shared but parked. Both maps have Rowan at the same local ID.
+    let expected = json!([
+        {"kind":"animator","path":MAIN,"entity":"2","definition":definition("walk")},
+        {"kind":"animator","path":NORTH,"entity":"2","definition":definition("run")}
+    ]);
+    let (c, listed) = agent(&mut studio, c, |c| {
+        assert_eq!(
+            c.call("session_info", json!({}), true)["hosted_by"],
+            "studio"
+        );
+        read(c)
+    });
+    assert_eq!(listed, expected);
+    studio.open_project_file(MAIN);
+    let (c, listed) = agent(&mut studio, c, read);
+    assert_eq!(
+        listed, expected,
+        "sorting follows map paths across tab switches"
+    );
+
+    studio.open_project_file(NORTH);
+    studio.save_unsaved_drafts().unwrap();
+    assert_eq!(studio.scene_path, root.join(NORTH));
+    assert_eq!(
+        studio.doc.entities[&id].components["engine.animator"]["definition"],
+        definition("run")
+    );
+    let (c, shared) = agent(&mut studio, c, |c| {
+        assert_eq!(read(c), json!([]));
+        c.call("entity_get", json!({"entity":"2"}), true)
+    });
+    assert_eq!(
+        shared["components"]["engine.animator"]["definition"],
+        definition("walk")
+    );
+
+    edit(&mut studio, "jump");
+    studio.open_project_file(MAIN);
+    edit(&mut studio, "wave");
+    let (c, listed) = agent(&mut studio, c, read);
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    studio.discard_unsaved_drafts();
+    let (_c, listed) = agent(&mut studio, c, read);
+    assert_eq!(listed, json!([]));
+    for (map, clip) in [(MAIN, "walk"), (NORTH, "run")] {
+        studio.open_project_file(map);
+        assert_eq!(
+            studio.doc.entities[&id].components["engine.animator"]["definition"],
+            definition(clip)
+        );
+    }
+}
+
 const WATER: &str = include_str!("../../../../testdata/materials/water.material.json");
 const SHADER: &str = include_str!("../../../../testdata/materials/water.wgsl");
 const PNG: &[u8] =

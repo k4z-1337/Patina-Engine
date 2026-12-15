@@ -116,6 +116,163 @@ fn files_and_tabs_restore_each_maps_draft_history_camera_and_cursor() {
 }
 
 #[test]
+fn saving_an_animator_draft_edits_only_its_map_when_entity_ids_match() {
+    use engine_core::animator::Definition;
+    use engine_scene::drafts::UnsavedDraft;
+
+    let project = Project::new();
+    let mut studio = project.open();
+    let id = *studio.doc.entities.keys().next().unwrap();
+    // Cabin was copied from Meadowbrook, so both maps have this entity.
+    let definition = |clip: &str| {
+        let mut def = Definition::default();
+        def.states.get_mut("idle").unwrap().clip = clip.into();
+        serde_json::to_value(def).unwrap()
+    };
+    for (map, clip) in [(B, "run"), (A, "rest")] {
+        studio.open_project_file(map);
+        studio
+            .set_entity_property(id, "engine.animator", "definition", definition(clip), None)
+            .unwrap();
+        studio.save_scene().unwrap();
+    }
+    let applied = |studio: &StudioState| {
+        studio.doc.entities[&id].components["engine.animator"]["definition"].clone()
+    };
+    let select = |studio: &mut StudioState| {
+        let value = applied(studio);
+        studio.animator_drafts.select(id, &value).unwrap();
+    };
+    select(&mut studio);
+    studio
+        .animator_drafts
+        .draft_mut()
+        .states
+        .get_mut("idle")
+        .unwrap()
+        .clip = "walk".into();
+    assert_eq!(applied(&studio), definition("rest"));
+
+    studio.activate_open_tab(tab(&studio, B));
+    select(&mut studio);
+    assert_eq!(studio.animator_drafts.draft().states["idle"].clip, "run");
+    assert!(studio.has_any_unsaved_changes());
+    assert!(matches!(
+        &studio.unsaved_drafts()[..],
+        [UnsavedDraft::Animator { entity, definition: draft, .. }]
+            if *entity == id.0 && *draft == definition("walk")
+    ));
+
+    studio.save_unsaved_drafts().unwrap();
+    assert!(studio.unsaved_drafts().is_empty());
+    assert_eq!(studio.files.active_tab, tab(&studio, B));
+    assert_eq!(studio.scene_path, project.0.join(B));
+    assert_eq!(applied(&studio), definition("run"));
+    assert!(!studio.is_project_path_dirty(B));
+    assert!(studio.is_project_path_dirty(A));
+
+    studio.activate_open_tab(tab(&studio, A));
+    assert_eq!(applied(&studio), definition("walk"));
+    studio.undo().unwrap();
+    assert_eq!(applied(&studio), definition("rest"));
+    assert!(!studio.has_any_unsaved_changes());
+}
+
+// Both copies have the same entity ID and applied definition. Only the map
+// distinguishes their drafts. Leave A parked behind B with no applied edits.
+fn park_animator(studio: &mut StudioState, invalid: bool) -> engine_scene::SceneEntityId {
+    let id = *studio.doc.entities.keys().next().unwrap();
+    let mut def = engine_core::animator::Definition::default();
+    def.states.get_mut("idle").unwrap().clip = "rest".into();
+    let value = serde_json::to_value(def).unwrap();
+    for map in [B, A] {
+        studio.open_project_file(map);
+        studio
+            .set_entity_property(id, "engine.animator", "definition", value.clone(), None)
+            .unwrap();
+        studio.save_scene().unwrap();
+    }
+    studio.animator_drafts.select(id, &value).unwrap();
+    let draft = studio.animator_drafts.draft_mut();
+    if invalid {
+        draft.states.clear();
+    } else {
+        draft.states.get_mut("idle").unwrap().clip = "walk".into();
+    }
+    assert!(!studio.undo.is_dirty());
+    studio.activate_open_tab(tab(studio, B));
+    id
+}
+
+#[test]
+fn closing_a_parked_animator_prompts_and_saves_only_its_map() {
+    let project = Project::new();
+    let mut studio = project.open();
+    let id = park_animator(&mut studio, false);
+    let before = project.files();
+    let a = tab(&studio, A);
+    studio.request_close_tab(a);
+    assert_eq!(studio.files.pending_close_dirty_tab, Some(a));
+    assert_eq!(project.files(), before);
+    studio.confirm_save_and_close_tab(a).unwrap();
+    assert_eq!(studio.files.pending_close_dirty_tab, None);
+    assert_eq!(studio.files.open_tabs.len(), 1);
+    assert_eq!(studio.scene_path, project.0.join(B));
+    assert_eq!(&project.files()[1..], &before[1..]);
+    assert!(!studio.has_any_unsaved_changes());
+
+    studio.open_project_file(A);
+    assert_eq!(studio.scene_path, project.0.join(A));
+    assert_eq!(
+        studio.doc.entities[&id].components["engine.animator"]["definition"]["states"]["idle"]["clip"],
+        "walk"
+    );
+    assert!(!studio.has_any_unsaved_changes());
+}
+
+#[test]
+fn failed_animator_save_keeps_the_prompt_and_discard_keeps_the_sibling_draft() {
+    let project = Project::new();
+    let mut studio = project.open();
+    let id = park_animator(&mut studio, true);
+    let before = project.files();
+    let applied = studio.doc.entities[&id].components["engine.animator"]["definition"].clone();
+    studio.animator_drafts.select(id, &applied).unwrap();
+    studio
+        .animator_drafts
+        .draft_mut()
+        .states
+        .get_mut("idle")
+        .unwrap()
+        .clip = "run".into();
+    let drafts = studio.unsaved_drafts();
+    assert_eq!(drafts.len(), 2);
+
+    let a = tab(&studio, A);
+    studio.request_close_tab(a);
+    assert_eq!(studio.files.pending_close_dirty_tab, Some(a));
+    assert!(studio.confirm_save_and_close_tab(a).is_err());
+    assert_eq!(studio.files.pending_close_dirty_tab, Some(a));
+    assert_eq!(studio.scene_path, project.0.join(B));
+    assert_eq!(studio.unsaved_drafts(), drafts);
+    assert_eq!(project.files(), before);
+
+    studio.force_discard_and_close_tab(a);
+    assert_eq!(studio.files.pending_close_dirty_tab, None);
+    assert_eq!(studio.files.open_tabs.len(), 1);
+    assert_eq!(studio.scene_path, project.0.join(B));
+    assert_eq!(studio.animator_drafts.draft().states["idle"].clip, "run");
+    assert!(studio.is_project_path_dirty(B));
+    assert_eq!(studio.unsaved_drafts().len(), 1);
+    studio.open_project_file(A);
+    studio.animator_drafts.select(id, &applied).unwrap();
+    assert_eq!(studio.animator_drafts.draft().states["idle"].clip, "rest");
+    assert!(!studio.is_project_path_dirty(A));
+    assert!(studio.is_project_path_dirty(B));
+    assert_eq!(project.files(), before);
+}
+
+#[test]
 fn switching_maps_with_the_same_behavior_preserves_the_script_draft_and_history() {
     let project = Project::new();
     let mut studio = project.open();
@@ -305,4 +462,60 @@ fn autosave_protects_a_dirty_parked_map_while_the_active_map_is_clean() {
     assert_eq!(recovered.layer("Ground").unwrap().get_tile(tile), 4);
     // The clean active map gets none.
     assert!(!engine_scene::document::autosave_path_for(&project.0.join(B)).exists());
+}
+
+#[test]
+fn discarding_for_recovery_only_clears_the_recovered_maps_animator() {
+    let project = Project::new();
+    let mut studio = project.open();
+    let id = park_animator(&mut studio, false);
+    let parked = studio.unsaved_drafts();
+    let applied = studio.doc.entities[&id].components["engine.animator"]["definition"].clone();
+    studio.animator_drafts.select(id, &applied).unwrap();
+    studio
+        .animator_drafts
+        .draft_mut()
+        .states
+        .get_mut("idle")
+        .unwrap()
+        .clip = "run".into();
+    let sidecar = engine_scene::document::autosave_path_for(&studio.scene_path);
+    let mut recovered = studio.doc.clone();
+    recovered.name = "Recovered".into();
+    recovered.save_to_path(&sidecar).unwrap();
+    studio.request_recover_autosave().unwrap();
+    studio.confirm_discard_and_continue().unwrap();
+    assert_eq!(studio.doc.name, "Recovered");
+    assert_eq!(studio.unsaved_drafts(), parked);
+}
+
+#[test]
+fn an_applied_edit_under_an_animator_draft_does_not_silently_replace_either_version() {
+    let project = Project::new();
+    let mut studio = project.open();
+    let id = park_animator(&mut studio, false);
+    let parked = studio.unsaved_drafts();
+    studio.open_project_file(A);
+    let mut other = engine_core::animator::Definition::default();
+    other.states.get_mut("idle").unwrap().clip = "jump".into();
+    let value = serde_json::to_value(other).unwrap();
+    studio
+        .set_entity_property(id, "engine.animator", "definition", value.clone(), None)
+        .unwrap();
+    studio.open_project_file(B);
+    assert!(studio.save_unsaved_drafts().is_err());
+    assert_eq!(studio.scene_path, project.0.join(B));
+    studio.open_project_file(A);
+    studio.animator_drafts.select(id, &value).unwrap();
+    assert_eq!(studio.unsaved_drafts(), parked);
+    assert_eq!(
+        studio.doc.entities[&id].components["engine.animator"]["definition"],
+        value
+    );
+    studio.undo().unwrap();
+    studio.save_unsaved_drafts().unwrap();
+    assert_eq!(
+        studio.doc.entities[&id].components["engine.animator"]["definition"]["states"]["idle"]["clip"],
+        "walk"
+    );
 }

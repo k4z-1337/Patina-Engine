@@ -3,6 +3,7 @@ use engine_scene::{
     ComponentRegistry, ConflictPath, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
     UndoStack,
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
+    drafts::UnsavedDraft,
     tier::Tier,
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -449,6 +450,8 @@ enum Disk {
     Lent {
         known: engine_scene::document::KnownMapFiles,
         lent: bool,
+        /// A snapshot for one `unsaved_drafts` request, dropped when this lend ends.
+        animators: Vec<UnsavedDraft>,
         /// A save landed during the current lend.
         saved: bool,
         /// An agent's file action moved the map here (project-relative).
@@ -597,6 +600,7 @@ impl Session {
             Disk::Lent {
                 known: engine_scene::document::KnownMapFiles::default(),
                 lent: false,
+                animators: Vec::new(),
                 saved: false,
                 moved: None,
             },
@@ -668,9 +672,17 @@ impl Session {
     /// Swaps the lender's map in (or, called again, back out): its document, history,
     /// registries and disk tracker trade places with this session's. Only a lent session lends.
     pub(crate) fn swap_lent(&mut self, map: &mut crate::embed::LentMap<'_>) {
-        let Disk::Lent { known, lent, .. } = &mut self.disk else {
+        let Disk::Lent {
+            known,
+            lent,
+            animators,
+            ..
+        } = &mut self.disk
+        else {
             return;
         };
+        // Also runs when a malformed or interrupted request never consumed its snapshot.
+        animators.clear();
         std::mem::swap(&mut self.doc, map.doc);
         std::mem::swap(&mut self.history, map.history);
         std::mem::swap(&mut self.registry, map.registry);
@@ -683,6 +695,29 @@ impl Session {
         std::mem::swap(&mut self.loop_drafts, map.loop_drafts);
         std::mem::swap(&mut self.play_pair, map.play_pair);
         *lent = !*lent;
+    }
+
+    /// Only the hosted project's animator definitions may cross the session
+    /// boundary. Check each map once, including links in the path and at its end.
+    pub(crate) fn lend_animators(&mut self, mut drafts: Vec<UnsavedDraft>) {
+        let Disk::Lent {
+            animators,
+            lent: true,
+            ..
+        } = &mut self.disk
+        else {
+            return;
+        };
+        let mut checked = std::collections::BTreeMap::new();
+        drafts.retain(|draft| {
+            let UnsavedDraft::Animator { path, .. } = draft else {
+                return false;
+            };
+            *checked.entry(path.clone()).or_insert_with(|| {
+                engine_scene::project_path::confined_join(&self.root, path).is_ok()
+            })
+        });
+        *animators = drafts;
     }
 
     /// The map's path as opened: the project root joined with its project-relative spelling.
@@ -1209,6 +1244,9 @@ impl Session {
             let _: Empty = arguments(args)?;
             let mut drafts = self.materials.unsaved();
             drafts.extend(self.sprites.unsaved());
+            if let Disk::Lent { animators, .. } = &mut self.disk {
+                drafts.append(animators);
+            }
             drafts.extend(self.scripts.unsaved());
             drafts.extend(self.prefab_drafts.read_unsaved());
             drafts.extend(engine_sprite::project::sound_loop::unsaved(

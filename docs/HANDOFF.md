@@ -9669,6 +9669,38 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Not yet proven: hosted macOS proof comes only when CI runs on a push that includes this change. Until then Scenario A on macOS stays unproven and item 222 stays a known red; this change does not hide it. When that run lands, Scenario A counts as proven only if `engine_mcp`'s binaries ran and the annotation lists only the known failures.
     - README verified unaffected: it already says macOS is untested for the shared session.
 
+288. **Studio: unapplied animator drafts stay with their map, and saving, closing, opening and recovering never lose or misroute one, reviewed and merged** (Codex's `codex-animator-map-drafts` at `5e51251`, branched from `aa94370`; hub #3168; review in Peter's #3170). Codex's record from the branch:
+    - Studio keeps unapplied animator definitions with each map and exposes the map path and entity through hosted MCP. Closing, saving and recovering an autosave respect the owning tab. Save refuses Play and conflicting edits. Failed opens preserve drafts. See [sprite animator](sprite-animator.md).
+    - Reproduced the Play and same-ID failures before the fix. Editor, scene and MCP native suites passed (779 tests including attached stdio), as did formatting, strict Clippy, 58 WASI library tests and browser-target library Clippy.
+    - My merge review on local main (items 280–287 included):
+      - Scope:
+        - Animator drafts now belong to each map tab: `MapTabState` holds them and they swap with the tab.
+        - The base definition is kept with each draft, so Save refuses if the applied definition changed underneath.
+        - Save refuses during Play; a failed open keeps the prompt and the drafts.
+        - The recovery prompt saves or discards only the recovered map.
+        - Hosted `unsaved_drafts` reads every open map's drafts through a new `Lender::unsaved_animators`, confined to the project root.
+        - `UnsavedDraft::Animator` gains `path`. It is Serialize-only MCP output, not a file format, so no migration is needed. Scene files are unchanged.
+      - Merge: `state.rs` and `ui.rs` conflicted as Codex forecast.
+        - `MapTabState` keeps both `play_pair` and `animator_drafts` (field, init and swap).
+        - All 13 map resets keep `play_pair = Default::default()` followed by `reset_map_history`.
+        - No other raw `studio_history` reset remains outside `reset_map_history`.
+        - Recovery is an undoable history entry, so it clears only the recovered map's animator drafts and leaves `play_pair` alone, as main does.
+        - Both new `ui.rs` tests are kept.
+        - README's branch-labelled line is now main wording.
+      - Each fix reverted on the merged tree fails its own test:
+        - the Play guard;
+        - per-tab drafts: five `two_map_tabs` tests fail;
+        - the failed-open discard order;
+        - the base-definition check;
+        - the map save applying its animators;
+        - the hosted `unsaved_drafts` lender call.
+      - Gap: the recovery prompt's two UI branches were untested. Removing `!recovering` from Discard (which drops every other map's drafts) or the recovery branch from Save still passed all 236 `engine_editor` tests. The recovery test drives the state API, not the prompt.
+      - Tests on the merged tree: `engine_editor`, `engine_scene` and `engine_mcp`: 790 passed, 2 ignored, 0 failed, with both the animator and the Play x2 tests.
+      - wasm32-wasip1 under Wasmtime: `engine_editor` and `engine_scene` `--lib --tests`, 108 passed. Codex's base could not build the editor's integration tests for WASI; item 281's gating on main fixed that.
+      - Lints: fmt; Clippy `-D warnings` on 1.98.1 and 1.100.1 for the workspace, all targets with CI's features; CI's wasm32-unknown-unknown workspace Clippy; `engine_editor`/`engine_scene` Clippy on wasip1; `engine_mcp` checks on wasip1.
+      - Parity note, not new here: an agent reads Studio's animator drafts but cannot apply or discard them over MCP. It edits the animator component directly, as before.
+    - README updated: the animator-draft line is now main truth.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Studio animator drafts
+
+- Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.
+
 ### Networking
 
 - The dedicated server's replay journal keeps its history when one world edit to the built-in simulation replaces an entity and shifts thousands of sorted records. It records two version 4 patches through a temporary checkpoint, provided both fit the frame's 64 KiB budget, and otherwise restarts as before. Custom simulations are unchanged ([details](docs/networking.md)).

@@ -41,6 +41,8 @@ pub enum UnsavedDraft {
     },
     /// An entity's animator state machine with edits not yet applied to the scene.
     Animator {
+        /// The owning map's tab path. Entity IDs are local to that map.
+        path: String,
         /// The entity's stable scene ID.
         #[serde(serialize_with = "decimal")]
         entity: u64,

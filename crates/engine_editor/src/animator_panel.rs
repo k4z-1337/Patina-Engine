@@ -11,6 +11,7 @@ use serde_json::Value;
 /// panel keeps only the preview it draws.
 #[derive(Default)]
 pub(super) struct Panel {
+    origin: Option<u64>,
     state_name: String,
     param_name: String,
     rule_name: String,
@@ -28,6 +29,13 @@ impl Panel {
         definition: Option<&Value>,
         source: Option<&Value>,
     ) {
+        if self.origin != Some(studio.undo.origin()) {
+            *self = Self {
+                origin: Some(studio.undo.origin()),
+                preview_ticks: 1,
+                ..Self::default()
+            };
+        }
         // The drafts are taken out of Studio's state for the frame, so the section can apply
         // through `studio` while editing them, and put back after.
         let mut drafts = std::mem::take(&mut studio.animator_drafts);
@@ -67,6 +75,9 @@ impl Panel {
         }
         ui.collapsing("Sprite animator", |ui| {
             ui.add_enabled_ui(studio.pie.is_none(), |ui| {
+                if drafts.changed_under_draft(value) {
+                    ui.label("The applied animator changed. Apply animator replaces that change with this draft.");
+                }
                 self.states(ui, drafts.draft_mut());
                 self.parameters(ui, drafts.draft_mut());
                 self.rules(ui, drafts.draft_mut());
@@ -205,7 +216,6 @@ impl Panel {
         id: SceneEntityId,
         def: &Definition,
     ) {
-        drafts.forget(id);
         studio.last_error_banner = studio
             .set_entity_property(
                 id,
@@ -214,6 +224,7 @@ impl Panel {
                 serde_json::to_value(def).unwrap(),
                 None,
             )
+            .map(|()| drafts.forget(id))
             .err()
             .map(|e| e.to_string());
     }
@@ -537,7 +548,7 @@ mod tests {
         let read = studio.unsaved_drafts();
         assert!(matches!(
             &read[..],
-            [UnsavedDraft::Animator { entity, definition }]
+            [UnsavedDraft::Animator { entity, definition, .. }]
                 if *entity == id.0 && definition["states"]["idle"]["clip"] == "walk"
         ));
         assert_eq!(
@@ -568,6 +579,48 @@ mod tests {
         assert!(!studio.unsaved_drafts().is_empty());
         ui.discard_unsaved_drafts(&mut studio);
         assert!(studio.unsaved_drafts().is_empty());
+    }
+
+    #[test]
+    fn saving_during_play_keeps_the_animator_draft_for_after_stop() {
+        let mut studio = StudioState::new_with_sample();
+        let id = *studio.doc.entities.keys().next().unwrap();
+        let def = serde_json::to_value(Definition::default()).unwrap();
+        studio
+            .set_entity_property(id, "engine.animator", "definition", def.clone(), None)
+            .unwrap();
+        studio.undo.mark_saved();
+        let authored = studio.doc.clone();
+        assert_eq!(studio.animator_drafts.select(id, &def), Some(true));
+        studio
+            .animator_drafts
+            .draft_mut()
+            .states
+            .get_mut("idle")
+            .unwrap()
+            .clip = "walk".into();
+        let edited = studio.unsaved_drafts();
+        assert_eq!(studio.animator_drafts.unsaved(), [id]);
+
+        studio.start_play().unwrap();
+        let err = studio.save_unsaved_drafts().unwrap_err().to_lowercase();
+        assert!(err.contains("stop") && err.contains("play"), "{err}");
+        assert!(studio.pie.is_some());
+        assert_eq!(studio.unsaved_drafts(), edited);
+        assert_eq!(studio.doc, authored);
+        assert!(!studio.undo.is_dirty());
+
+        studio.stop_play();
+        assert_eq!(studio.unsaved_drafts(), edited);
+        studio.save_unsaved_drafts().unwrap();
+        assert!(studio.unsaved_drafts().is_empty());
+        assert_eq!(
+            studio.doc.entities[&id].components["engine.animator"]["definition"]["states"]["idle"]
+                ["clip"],
+            "walk"
+        );
+        studio.undo().unwrap();
+        assert_eq!(studio.doc, authored);
     }
 
     /// Draw the Inspector's animator section for `id`, as Studio does each frame.
