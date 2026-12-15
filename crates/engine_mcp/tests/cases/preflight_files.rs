@@ -34,6 +34,7 @@ pub(super) fn studio_preflight(root: &Path) -> Option<String> {
         Err("no player here"),
     )
     .err()
+    .map(|e| e.message)
 }
 
 fn codes(c: &mut super::Client) -> Vec<Value> {

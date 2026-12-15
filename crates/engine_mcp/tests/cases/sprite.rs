@@ -562,7 +562,16 @@ fn unified_export_targets_and_empty_project_first_hour_exports_work_over_stdio()
             json!({"expected_revision": "2", "target": other}),
             false,
         );
-        assert_eq!(err["code"], "unsupported_target");
+        super::export_issues::check_issue(&err, "unsupported_target");
+        assert_eq!(err["path"], "target");
+        assert_eq!(
+            client.call(
+                "scene_export",
+                json!({"expected_revision": "2", "target": other, "dry_run": true}),
+                false,
+            ),
+            err,
+        );
         assert!(
             err["message"]
                 .as_str()
@@ -623,7 +632,7 @@ fn unified_export_targets_and_empty_project_first_hour_exports_work_over_stdio()
             json!({"expected_revision": "2", "target": desktop.as_str()}),
             false,
         );
-        assert_eq!(blocked["code"], "export_error");
+        super::export_issues::check_issue(&blocked, "export_previous_modified");
         assert!(
             blocked["message"]
                 .as_str()

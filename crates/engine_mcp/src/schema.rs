@@ -257,7 +257,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "scene_export",
-        "Export the scene and validated assets as a standalone web, linux, windows or macos build. dry_run plans without writing, even read-only.",
+        "Export the scene and validated assets as a standalone web, linux, windows or macos build. dry_run plans without writing, even read-only. Studio and MCP return the same ExportIssue on refusal. Use code, path, entity (decimal string), component and asset to locate it. Unavailable context is null. Check expected, got, message and hint. For example, export_asset_missing means restore the file or update its reference. Player availability warnings stay in the plan.",
     ),
     (
         "sound_loop",

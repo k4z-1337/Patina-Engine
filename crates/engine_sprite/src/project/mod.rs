@@ -126,6 +126,39 @@ impl EditorCommand<Option<Value>> for Replace {
         self
     }
 }
+#[derive(Debug)]
+enum OpenError {
+    File(files::ReadError),
+    Sprite(String),
+}
+
+impl OpenError {
+    fn message(self) -> String {
+        match self {
+            Self::File(e) => e.message,
+            Self::Sprite(message) => message,
+        }
+    }
+}
+
+impl From<files::ReadError> for OpenError {
+    fn from(error: files::ReadError) -> Self {
+        Self::File(error)
+    }
+}
+
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        Self::Sprite(message)
+    }
+}
+
+impl From<&str> for OpenError {
+    fn from(message: &str) -> Self {
+        Self::Sprite(message.into())
+    }
+}
+
 pub struct SpriteDocument {
     root: PathBuf,
     source: String,
@@ -138,17 +171,27 @@ pub struct SpriteDocument {
 }
 impl SpriteDocument {
     pub fn open(root: &Path, source: &str) -> Result<Self, String> {
+        Self::open_checked(root, source).map_err(OpenError::message)
+    }
+    fn open_checked(root: &Path, source: &str) -> Result<Self, OpenError> {
         if !asset_path(source) {
-            return Err("expected a project-relative .sprite.json, .ase or .aseprite".into());
+            return Err(files::ReadError::new(
+                files::ReadKind::BadPath,
+                source,
+                "expected a project-relative .sprite.json, .ase or .aseprite",
+            )
+            .into());
         }
-        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let root = root
+            .canonicalize()
+            .map_err(|e| files::ReadError::io(source, &e, e.to_string()))?;
         let metadata = if native(source) {
-            files::resolve(&root, source, false)?;
+            files::resolve_checked(&root, source, false)?;
             ImportSettings::sidecar_path(source)
         } else {
             source.into()
         };
-        let baseline = files::json(&root, &metadata)?;
+        let baseline = files::json_checked(&root, &metadata)?;
         let value = baseline
             .as_deref()
             .map(serde_json::from_slice)
@@ -178,28 +221,42 @@ impl SpriteDocument {
         json!({"source":self.source,"metadata":self.metadata,"revision":self.revision().to_string(),"dirty":self.history.is_dirty(),"definition":self.definition(),"undo_count":self.history.undo_len(),"redo_count":self.history.redo_len()})
     }
     pub fn preview(&self) -> Result<Preview, String> {
-        self.cook(
-            &self
-                .definition()
-                .ok_or("choose a PNG layout before previewing the sprite")?,
-        )
+        self.preview_checked().map_err(OpenError::message)
+    }
+    fn preview_checked(&self) -> Result<Preview, OpenError> {
+        let definition = self.definition().ok_or_else(|| {
+            files::ReadError::new(
+                files::ReadKind::Missing,
+                &self.metadata,
+                "choose a PNG layout before previewing the sprite",
+            )
+        })?;
+        self.cook_checked(&definition)
     }
     fn cook(&self, definition: &Value) -> Result<Preview, String> {
+        self.cook_checked(definition).map_err(OpenError::message)
+    }
+    fn cook_checked(&self, definition: &Value) -> Result<Preview, OpenError> {
         preview::cook(&self.source, definition, |name, max| {
-            self.read_source(name, max)
+            self.read_source_checked(name, max)
         })
     }
+    #[cfg(all(feature = "animator", feature = "sprite-import"))]
     fn read_source(&self, name: &str, max: usize) -> Result<Vec<u8>, String> {
+        self.read_source_checked(name, max)
+            .map_err(OpenError::message)
+    }
+    fn read_source_checked(&self, name: &str, max: usize) -> Result<Vec<u8>, OpenError> {
         if let Some(b) = &self.bundle
             && !b.installed
             && let Some(bytes) = b.media.get(name)
         {
             if bytes.len() > max {
-                return Err(format!("{name} exceeds source limit"));
+                return Err(format!("{name} exceeds source limit").into());
             }
             return Ok(bytes.clone());
         }
-        files::read(&self.root, name, max)
+        files::read_checked(&self.root, name, max).map_err(OpenError::File)
     }
     fn require(&self, revision: u64) -> Result<(), String> {
         if self.revision() != revision {

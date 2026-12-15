@@ -61,8 +61,10 @@ fn a_rigid_body_or_hinge_is_refused_by_export_built_without_the_dynamics_check()
             Err("no player"),
         )
         .unwrap_err();
+        assert_eq!(e.code, "export_component_unavailable");
+        assert_eq!(e.component.as_deref(), Some(component));
         assert_eq!(
-            e,
+            e.message,
             format!(
                 "Scene entity {} uses {component}, which this build of export cannot check. Export from Patina Studio or patina-mcp.",
                 id.0

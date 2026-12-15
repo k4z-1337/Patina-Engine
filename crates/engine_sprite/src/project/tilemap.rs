@@ -1,4 +1,4 @@
-use super::SpriteDocument;
+use super::{OpenError, SpriteDocument};
 use engine_core::digest::sha256_hex;
 use engine_scene::{command_bus::SceneEdit, sprite_source::TileSource};
 use serde_json::{Value, json};
@@ -17,14 +17,30 @@ impl SpriteDocument {
         ),
         String,
     > {
+        self.cooked_tilemap_checked(frame, include_hidden, max_edge)
+            .map_err(OpenError::message)
+    }
+    pub(super) fn cooked_tilemap_checked(
+        &self,
+        frame: u32,
+        include_hidden: bool,
+        max_edge: u32,
+    ) -> Result<
+        (
+            engine_tilemap::aseprite::ImportedTilemap,
+            std::collections::BTreeMap<String, String>,
+        ),
+        OpenError,
+    > {
         let mut sources = std::collections::BTreeMap::new();
         let file = super::preview::native_file(
             self.source(),
-            |n, l| self.read_source(n, l),
+            |n, l| self.read_source_checked(n, l),
             &mut sources,
         )?;
-        let map =
-            engine_tilemap::aseprite::import(&file, frame as usize, include_hidden, max_edge)?;
+        let frame =
+            usize::try_from(frame).map_err(|_| "tilemap frame exceeds addressable range")?;
+        let map = engine_tilemap::aseprite::import(&file, frame, include_hidden, max_edge)?;
         Ok((map, sources))
     }
     /// Inspect bounded pages of the same converted native tile data used by the chunked renderer.
@@ -45,10 +61,16 @@ impl SpriteDocument {
             .next()
             .ok_or("tilemap contains no level")?;
         let layers=level.layers.iter().map(|l|json!({"id":l.iid,"name":l.identifier,"grid":l.grid_size,"size":l.size_cells.to_array(),"offset":l.px_total_offset.to_array(),"opacity":l.opacity,"tileset":l.tileset_uid,"cells":l.tiles.len()})).collect::<Vec<_>>();
-        let cells=level.layers.iter().flat_map(|l|l.tiles.iter().map(move|t|(l,t))).skip(offset as usize).take(limit as usize).map(|(l,t)|json!({"layer":l.iid,"id":t.tile_id,"position":t.px.to_array(),"source":t.src.to_array(),"flip":[t.flip_x,t.flip_y]})).collect::<Vec<_>>();
+        let start = usize::try_from(offset).map_err(|_| "tile offset exceeds address space")?;
+        let size = usize::try_from(limit).map_err(|_| "tile page exceeds address space")?;
+        let count = level.layers.iter().try_fold(0u64, |total, layer| {
+            let len = u64::try_from(layer.tiles.len()).map_err(|_| "tile count exceeds u64")?;
+            total.checked_add(len).ok_or("tile count exceeds u64")
+        })?;
+        let cells=level.layers.iter().flat_map(|l|l.tiles.iter().map(move|t|(l,t))).skip(start).take(size).map(|(l,t)|json!({"layer":l.iid,"id":t.tile_id,"position":t.px.to_array(),"source":t.src.to_array(),"flip":[t.flip_x,t.flip_y]})).collect::<Vec<_>>();
         let sets=map.project.tilesets.iter().map(|s|json!({"id":s.uid,"name":s.identifier,"grid":s.tile_grid_size,"size":s.px_size.to_array(),"rgba_sha256":map.images.get(&s.uid).map(|im|sha256_hex(&im.rgba8))})).collect::<Vec<_>>();
         Ok(
-            json!({"source":self.source(),"sources":sources,"frame":frame,"include_hidden":include_hidden,"layers":layers,"tilesets":sets,"cells":cells,"cell_count":level.layers.iter().map(|l|l.tiles.len()).sum::<usize>()}),
+            json!({"source":self.source(),"sources":sources,"frame":frame,"include_hidden":include_hidden,"layers":layers,"tilesets":sets,"cells":cells,"cell_count":count}),
         )
     }
 }

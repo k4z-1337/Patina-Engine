@@ -96,8 +96,12 @@ fn a_tile_filter_without_an_aseprite_tilemap_is_refused_in_both_hosts() {
         )
     );
     // Export refuses it in the same words, planned or not, and writes nothing.
-    assert_eq!(export(&mut c, &revision, true)["message"], json!(message));
-    assert_eq!(export(&mut c, &revision, false)["message"], json!(message));
+    let issue = export(&mut c, &revision, true);
+    super::export_issues::check_issue(&issue, "export_tile_filter_unbound");
+    assert_eq!(issue["entity"], entity);
+    assert_eq!(issue["component"], engine_scene::material::TILE_FILTER);
+    assert_eq!(issue["message"], message);
+    assert_eq!(export(&mut c, &revision, false), issue);
     drop(c);
     // Studio's Problems list says the same, and its Export window refuses it alike.
     assert_eq!(studio_unbound(root), validated);

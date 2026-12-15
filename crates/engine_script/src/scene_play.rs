@@ -212,17 +212,50 @@ pub struct Attachment {
     pub params: BTreeMap<String, ScriptValue>,
 }
 
+/// A script attachment that could not be resolved, read or started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentError {
+    /// Scene entity carrying the behavior.
+    pub entity: u64,
+    /// Script path, when the behavior has resolved to one.
+    pub asset: Option<String>,
+    /// The same refusal shown by [`attachments`] or [`ScenePlay::start`].
+    pub message: String,
+}
+
+impl std::fmt::Display for AttachmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AttachmentError {}
+
 /// Every `patina.behavior` attached in `doc`, in scene order, with prefabs resolved.
 pub fn attachments(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> Result<Vec<Attachment>, String> {
+    attachments_checked(doc, registry, prefabs).map_err(|e| e.message)
+}
+
+/// Resolve [`attachments`] with the entity and available asset path on failure.
+pub fn attachments_checked(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Result<Vec<Attachment>, AttachmentError> {
     let mut out = Vec::new();
     for (id, record) in &doc.entities {
+        let problem = |asset: Option<&str>, message| AttachmentError {
+            entity: id.0,
+            asset: asset.map(str::to_owned),
+            message,
+        };
         let resolved = record
             .resolve_components(registry, prefabs)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| problem(None, e.to_string()))?;
         let Some(behavior) = resolved.get("patina.behavior") else {
             continue;
         };
@@ -230,8 +263,12 @@ pub fn attachments(
             .get("asset")
             .and_then(Value::as_str)
             .filter(|a| !a.is_empty())
-            .ok_or_else(|| format!("Entity {} has a behavior with no script asset", id.0))?
-            .to_owned();
+            .ok_or_else(|| {
+                problem(
+                    None,
+                    format!("Entity {} has a behavior with no script asset", id.0),
+                )
+            })?;
         let mut params = BTreeMap::new();
         if let Some(value) = behavior
             .get("params")
@@ -240,18 +277,22 @@ pub fn attachments(
             // The field's own validation, as Studio's Play judges it.
             registry
                 .validate_property("patina.behavior", "params", value)
-                .map_err(|e| format!("Entity {}: {e}", id.0))?;
+                .map_err(|e| problem(Some(asset), format!("Entity {}: {e}", id.0)))?;
         }
         if let Some(obj) = behavior.get("params").and_then(Value::as_object) {
             for (name, value) in obj {
-                let value = json_to_script_value(value)
-                    .map_err(|e| format!("Entity {} behavior parameter {name}: {e}", id.0))?;
+                let value = json_to_script_value(value).map_err(|e| {
+                    problem(
+                        Some(asset),
+                        format!("Entity {} behavior parameter {name}: {e}", id.0),
+                    )
+                })?;
                 params.insert(name.clone(), value);
             }
         }
         out.push(Attachment {
             entity: id.0,
-            asset,
+            asset: asset.to_owned(),
             params,
         });
     }
@@ -415,6 +456,26 @@ pub fn diagnostic_problem(d: &crate::ScriptDiagnostic) -> engine_scene::preview:
     }
 }
 
+/// Why the scene's scripts could not start.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartError {
+    /// A source or package failed compilation.
+    Compile(ScriptsError),
+    /// An entity's script instance could not be created.
+    Attachment(AttachmentError),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Compile(error) => std::fmt::Display::fmt(error, f),
+            Self::Attachment(error) => std::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
 /// A scene's running scripts.
 pub struct ScenePlay {
     runtime: ScriptRuntime,
@@ -431,7 +492,16 @@ impl ScenePlay {
         attachments: &[Attachment],
         player: u64,
     ) -> Result<Self, String> {
-        let artifacts = compile_scripts(sources)?;
+        Self::start_checked(sources, attachments, player).map_err(|e| e.to_string())
+    }
+
+    /// Start as [`Self::start`] does, retaining the compiler diagnostic or failing attachment.
+    pub fn start_checked(
+        sources: &BTreeMap<String, String>,
+        attachments: &[Attachment],
+        player: u64,
+    ) -> Result<Self, StartError> {
+        let artifacts = check_scripts(sources).map_err(StartError::Compile)?;
         let mut runtime = ScriptRuntime::new();
         runtime.register_session(LOCAL_SESSION, player);
         for artifact in artifacts.into_values() {
@@ -440,7 +510,13 @@ impl ScenePlay {
         for a in attachments {
             runtime
                 .spawn_instance(a.entity, &a.asset, a.params.clone())
-                .map_err(|e| format!("Entity {}: {e}", a.entity))?;
+                .map_err(|e| {
+                    StartError::Attachment(AttachmentError {
+                        entity: a.entity,
+                        asset: Some(a.asset.clone()),
+                        message: format!("Entity {}: {e}", a.entity),
+                    })
+                })?;
         }
         Ok(Self {
             runtime,
@@ -566,6 +642,14 @@ mod tests {
         let error = check_scripts(&sources).unwrap_err();
         assert_eq!(error.to_string(), said);
         assert_eq!(error.path.as_deref(), Some("behaviors/b.pscript"));
+        assert_eq!(
+            ScenePlay::start_checked(&sources, &[], 1).err(),
+            Some(StartError::Compile(error.clone()))
+        );
+        assert_eq!(
+            ScenePlay::start(&sources, &[], 1).err().as_ref(),
+            Some(&said)
+        );
         let d = problem_diagnostic(&error);
         assert_eq!(
             (d.code.as_deref(), d.line, d.column),
@@ -624,6 +708,9 @@ mod tests {
             .remove("p.pscript")
             .unwrap();
         let params = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        let mut prefabs = PrefabRegistry::new();
+        crate::register_authoring(&mut registry, &mut prefabs);
         assert!(
             param_problems(
                 &compiled,
@@ -648,13 +735,38 @@ mod tests {
             let found = param_problems(&compiled, &params(given.clone()));
             assert_eq!(found.len(), 1, "{given}");
             assert_eq!(found[0].refusal(7, "p.pscript"), said);
+            let doc: SceneDocument = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "name": "Test", "tile_size": 16, "next_entity_id": 8,
+                "tile_layers": [], "entities": {"7": {"id": 7, "components": {
+                    "patina.behavior": {"asset": "p.pscript", "params": given}
+                }}}
+            }))
+            .unwrap();
+            let expected = AttachmentError {
+                entity: 7,
+                asset: Some("p.pscript".into()),
+                message: said.into(),
+            };
+            let attached = attachments_checked(&doc, &registry, &prefabs);
             // What the runtime itself says, for the overrides it can be given.
             if let Ok(value) = json_to_script_value(&found[0].value) {
+                let attached = attached.unwrap();
+                assert_eq!(
+                    ScenePlay::start_checked(&sources, &attached, 1).err(),
+                    Some(StartError::Attachment(expected))
+                );
+                assert_eq!(
+                    ScenePlay::start(&sources, &attached, 1).err().as_deref(),
+                    Some(said)
+                );
                 let mut rt = ScriptRuntime::new();
                 rt.register_behavior(compiled.clone());
                 let overrides = BTreeMap::from([(found[0].name.clone(), value)]);
                 let refused = rt.spawn_instance(7, "p.pscript", overrides).unwrap_err();
                 assert_eq!(format!("Entity 7: {refused}"), said);
+            } else {
+                assert_eq!(attached.unwrap_err(), expected);
+                assert_eq!(attachments(&doc, &registry, &prefabs).unwrap_err(), said);
             }
         }
     }

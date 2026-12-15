@@ -6,6 +6,7 @@ use engine_scene::{
     drafts::UnsavedDraft,
     tier::Tier,
 };
+use engine_sprite::project::export::ExportIssue;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -237,20 +238,6 @@ fn entries<'a>(
         })
         .collect::<Vec<_>>();
     json!({"listed":listed,"omitted":u64::try_from(omitted).expect("supported host width")})
-}
-/// An export refusal, pointed at the entity it names when it names one.
-fn export_failure(message: String) -> Value {
-    let entity = message
-        .strip_prefix("Scene entity ")
-        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-        .filter(|id| !id.is_empty());
-    let path = entity.map_or_else(|| "scene".to_owned(), |id| format!("scene/entities/{id}"));
-    failure(
-        "export_error",
-        message,
-        &path,
-        "Fix what the message names, then call scene_export with dry_run: true to check again.",
-    )
 }
 pub(crate) fn arguments<T: DeserializeOwned>(v: Value) -> Result<T, Value> {
     serde_json::from_value(v).map_err(|e| {
@@ -1152,12 +1139,7 @@ impl Session {
                 return Err(self.scene_conflict(expected, self.history.revision(), Some(&[])));
             }
             if let Some(reason) = target.unavailable_reason() {
-                return Err(failure(
-                    "unsupported_target",
-                    reason,
-                    "target",
-                    "Call scene_export_targets to inspect targets available on this host OS.",
-                ));
+                return Err(json!(ExportIssue::unsupported_target(reason)));
             }
             if dry_run {
                 let player = engine_sprite::project::export::template_for_scene(
@@ -1175,7 +1157,7 @@ impl Session {
                     target,
                     player.as_deref().map_err(String::as_str),
                 )
-                .map_err(export_failure)?;
+                .map_err(|issue| json!(issue))?;
                 let mut plan = serde_json::to_value(plan)
                     .map_err(|e| failure("internal", e, "plan", "Report this export plan bug."))?;
                 plan["dry_run"] = json!(true);
@@ -1187,14 +1169,7 @@ impl Session {
                 &self.registry,
                 &self.prefabs,
             )
-            .map_err(|e| {
-                failure(
-                    "player_unavailable",
-                    e,
-                    "player",
-                    "Install a complete Patina SDK or build the player the message names.",
-                )
-            })?;
+            .map_err(|e| json!(ExportIssue::player_unavailable(e)))?;
             let receipt = engine_sprite::project::export::export_scene(
                 &self.root,
                 Some(&self.scene_folder()),
@@ -1204,7 +1179,7 @@ impl Session {
                 target,
                 &player,
             )
-            .map_err(export_failure)?;
+            .map_err(|issue| json!(issue))?;
             self.record(name, "Export playable 2D game", tier);
             return Ok(receipt);
         }

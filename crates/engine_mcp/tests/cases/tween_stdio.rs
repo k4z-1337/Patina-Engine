@@ -191,7 +191,10 @@ fn a_scene_with_tween_clips_exports_from_studio_and_mcp_alike() {
         )
         .unwrap_err(),
     ] {
-        assert!(e.contains("tween clips the game cannot play"), "{e}");
+        assert!(
+            e.message.contains("tween clips the game cannot play"),
+            "{e}"
+        );
     }
     let mut c = launch();
     for dry_run in [true, false] {

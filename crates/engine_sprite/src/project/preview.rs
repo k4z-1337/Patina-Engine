@@ -1,5 +1,6 @@
 //! Convert the two shared runtime cooks to native Studio textures and paginated tool metadata.
 
+use super::OpenError;
 use engine_aseprite::import::{ImportSettings, layer_identities};
 use engine_assets::ImageAsset;
 use engine_core::digest::sha256_hex;
@@ -135,8 +136,8 @@ impl Preview {
 pub(super) fn cook(
     source: &str,
     settings: &Value,
-    bytes_at: impl Fn(&str, usize) -> Result<Vec<u8>, String>,
-) -> Result<Preview, String> {
+    bytes_at: impl Fn(&str, usize) -> Result<Vec<u8>, OpenError>,
+) -> Result<Preview, OpenError> {
     let mut preview = Preview::new();
     if native(source) {
         let config: ImportSettings =
@@ -244,11 +245,11 @@ pub(super) fn cook(
     Ok(preview)
 }
 
-pub(super) fn native_file(
+pub(super) fn native_file<E: From<String> + From<&'static str>>(
     source: &str,
-    bytes_at: impl Fn(&str, usize) -> Result<Vec<u8>, String>,
+    bytes_at: impl Fn(&str, usize) -> Result<Vec<u8>, E>,
     sources: &mut BTreeMap<String, String>,
-) -> Result<engine_aseprite::SpriteFile, String> {
+) -> Result<engine_aseprite::SpriteFile, E> {
     use engine_scene::sprite_source::tile_asset_path;
     if !tile_asset_path(source) {
         return Err("expected a project-relative Aseprite document".into());

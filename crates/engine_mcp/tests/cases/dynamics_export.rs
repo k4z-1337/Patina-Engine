@@ -256,6 +256,7 @@ fn a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_m
             &player(with),
         )
         .unwrap_err()
+        .message
     };
     let e = refuse(&doc, ExportTarget::Web, "PATINA_WEB_PLAYER");
     assert_eq!(
@@ -513,7 +514,8 @@ fn a_body_or_hinge_the_solver_would_drop_is_refused_in_its_words_everywhere() {
                 ExportTarget::Web,
                 Ok(&web),
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .message,
             refusal,
             "{name}"
         );
@@ -527,7 +529,8 @@ fn a_body_or_hinge_the_solver_would_drop_is_refused_in_its_words_everywhere() {
                 ExportTarget::Web,
                 &web,
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .message,
             refusal,
             "{name}"
         );

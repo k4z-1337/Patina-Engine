@@ -420,18 +420,24 @@ fn a_read_only_dry_run_plans_the_meadowbrook_export_without_writing() {
                 "engine.timeline":{}}}]}),
         true,
     );
-    let id = out["created"][0].as_str().map(str::to_owned);
+    let id = out["created_entities"][0].as_str().unwrap();
     let refused = c.call(
         "scene_export",
         json!({"target":"web","expected_revision":"1","dry_run":true}),
         false,
     );
-    let text = refused.to_string();
-    assert!(
-        text.contains("export_error") && text.contains("scene/entities/"),
-        "{text} {out}"
+    super::export_issues::check_issue(&refused, "export_component_unsupported");
+    assert_eq!(refused["entity"], id);
+    assert_eq!(refused["component"], "engine.timeline");
+    assert!(refused["asset"].is_null());
+    assert!(!project.path().join("exports").exists());
+    assert_eq!(
+        c.call(
+            "scene_export",
+            json!({"target":"web","expected_revision":"1"}),
+            false
+        ),
+        refused,
     );
-    if let Some(id) = id {
-        assert!(text.contains(&format!("scene/entities/{id}")), "{text}");
-    }
+    assert!(!project.path().join("exports").exists());
 }

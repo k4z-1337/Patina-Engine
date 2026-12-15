@@ -8,6 +8,11 @@ All notable changes to the engine repository are documented in this file.
 
 - Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.
 
+### Export diagnostics
+
+- Studio and MCP `scene_export` share [structured export issues](docs/sprite-import.md#export-issues). Clients checking for `export_error` should handle the specific `code` and use the supplied location fields. Successful plans and receipts are unchanged.
+- Rust callers of `engine_sprite::project::export::{preflight_export, export_scene, export_web}` now receive `Box<ExportIssue>` on failure. Use `.message` or `.to_string()` for the old text. Script callers can opt into `attachments_checked` and `ScenePlay::start_checked` for typed diagnostics. The original script methods remain available.
+
 ### Networking
 
 - `patina-net-server --export-replay` now exits with failure before overwriting a file if recording is paused, empty or stale. A current but partial window can still export with a [coverage warning](docs/networking.md#replay-coverage-and-recovery) on stderr. Only embedders can collect the previous segment with `take_previous_journal()`.

@@ -9800,6 +9800,37 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Not run: web Studio (the viewport is native-only), WebGPU and WebGL2 browsers, and Metal and DX12. CI runs no engine_editor GPU test on GL; the Mesa GPU matrix covers engine_render and its neighbours only.
     - README verified unaffected: it does not name Studio's GPU backends, and they have not changed.
 
+295. **Export: Studio and MCP share one structured `ExportIssue` for every export refusal, reviewed and merged** (Codex's `codex-export-issues` at `db81507`, branched from `0e40730`; open queue 7, hub #3205, report #3210; review requested in Peter's #3212). Codex's record from the branch:
+    - Queue item 7 is implemented on `codex-export-issues` from 0e40730, pending merge review. On that base, removing Meadowbrook’s guide script gave the same generic `export_error` for a plan and a real export. MCP parsed an entity from the text and Studio kept a string. Both now use the exporter’s [nine-field issue](sprite-import.md#export-issues). Rust callers can read `.message` on the boxed error for the old wording. Plans still warn when a player is unavailable. Publishing additionally checks the binary, destination, staged writes and previous files. Spot lights already exported and still do. No project format changed.
+    - The missing-script fixture checks the Export window’s accessibility tree, both Studio jobs and MCP. Restoring a generic response for MCP preflight made the regression test fail. Tests also cover the 4,097th file, an escaped scene over 8 MiB, a sparse player crossing 768 MiB in preflight, and a staged Linux write failure. A digest change is tested directly between verification and copy, without timing an external writer. The missing project root is tested at the Rust boundary. A shared geometry error across multiple tilesets can point to `scene/tile_layers` without identifying a single asset. The aggregate validator only returns text. The tests do not force thread creation failure, serialization failure or a count beyond u32.
+    - Local verification on Linux passed 879 native tests across editor, MCP, script and sprite with destruction and dynamics enabled, including 447 stdio cases and the registered-component acceptance test. The one ignored installed-player test passed separately with the existing Linux and web players. Studio and MCP produced identical Meadowbrook exports. The import-authoring run without dynamics passed 38 tests and the script library passed 18 under Wasmtime. Strict Clippy passed for all four native crates, import-authoring alone and the sprite and script libraries on wasm32-unknown-unknown. Formatting and diff checks passed. No hosted CI, Windows or macOS run, or browser gameplay run for this diagnostic change.
+    - My merge review on local main, with items 287–294 included:
+      - The audit holds on 0e40730. MCP's `export_failure` parsed "Scene entity N" out of the text and returned `export_error`, and Studio kept a string. Neither is left. MCP serializes the exporter's issue, a superset of its usual `code`/`message`/`path`/`hint` error.
+      - Behaviour is unchanged where the code changed shape:
+        - `files.rs` path resolution keeps every message and refusal, and only adds the kind.
+        - The four merged component-file loops read with the same caps. Only the audio emitter yields sidecars.
+        - Script, material and sound reads keep their limits.
+        - Player binary checks still apply to `.wasm` files on Web and always on native.
+        - `ScenePlay::start` still runs the same `check_scripts`, so Studio Play is unchanged.
+      - The Studio window's accessibility tree, both Studio jobs and MCP return the identical missing-script issue.
+      - Negative controls, each caught:
+        - MCP collapsed to generic `export_error`;
+        - missing reported as unreadable;
+        - the owning entity dropped;
+        - symlinks reported as missing;
+        - 4,097 sources allowed;
+        - a compile error not located on its entity;
+        - reserved `scene.json` allowed.
+      - Two survive, both gaps in field precision. A `ReadKind::Changed` read mapped to the unreadable code is untested: the digest-change path and the read-boundary kind are tested separately, but not the mapping between them. The byte limit in `export_asset_too_large`'s `expected` is not asserted. The docs' code table also omits Studio-only codes (`export_project_required`, `export_worker_unavailable`, `export_worker_stopped`) and `internal`.
+      - Gates on the merge:
+        - 903 tests across editor, MCP, sprite and script, with destruction and dynamics, 0 failed and 1 ignored;
+        - sprite with import-authoring only, 56 tests;
+        - script under wasip1, 18 tests;
+        - fmt and diff checks;
+        - strict Clippy on 1.98.1 and 1.100.1 for the workspace with CI's features and for sprite import-authoring, and CI's wasm32-unknown-unknown Clippy.
+      - The merge kept both new CHANGELOG sections.
+    - README updated: the export-codes sentence is now main wording.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
