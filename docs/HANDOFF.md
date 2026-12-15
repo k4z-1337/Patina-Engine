@@ -9436,6 +9436,11 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Not run locally: a full release pack and verify of the archive; the hosted Patina download workflow runs it on push. No published release changes.
     - README updated: the branch label became a main sentence that keeps the published preview separate.
 
+267. **Goal 1: script reads of the game menu's kept text (`codex-menu-script-values`, `503be43`), reviewed and held** (Peter, hub #3076; item 250's "scripts cannot read typed values").
+    - The change is sound in itself: `patina.has_menu_answer` and `patina.menu_answer` are SharedWorld queries over a snapshot the host installs when the menu closes (Studio's Play, the exported player, `ScenePlay::set_menu_answers`). The game is paused while the menu is open, so the answers change only between ticks. The exported player has no replay recorder, and the crash recorder captures no text entry by policy. MCP discovers the queries (`docs_search`) and edits scripts using them; driving the Studio-Play menu itself stays outside MCP by Peter's ruling (#3037, item 250).
+    - Defect, so held: the two built-in queries change the script registry's `schema_hash`, which every artifact hash and so every checkpoint includes. `replay::tests::bundled_starter_replay_verifies_against_meadowbrook_template` fails on the merge ("Replay diverged at tick 60") and passes on main. Fix wanted, as `a34bcb1` did for `patina.destruction_damage`: re-record `tools/distribution/replay` with `cargo run --locked -p engine_editor --example record_starter_replay -- tools/distribution/templates/Meadowbrook <out>` and check that only the tick-60 digest and the annotated frame change.
+    - What passed on the trial merge: the new tests in `engine_script` (native and wasm32-wasip1), `engine_editor` and the exported player, 147 of 148 `engine_editor` library tests, Clippy `-D warnings` on 1.100.1 and 1.98.1 (native all targets, the player example with CI's features, wasm32 libraries).
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
