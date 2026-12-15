@@ -542,7 +542,7 @@ fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
     );
 
     // One undo: the agent takes back the person's edit, then saves.
-    let (_c, saved) = agent(&mut studio, c, |c| {
+    let (c, saved) = agent(&mut studio, c, |c| {
         let undone = c.call(
             "prefab_edit",
             json!({"path": CRATE, "expected_revision": now["revision"], "dry_run": false,
@@ -592,4 +592,180 @@ fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
         serde_json::from_str(&std::fs::read_to_string(root.join(CRATE)).unwrap()).unwrap();
     assert_eq!(file["category"], "Mine");
     assert_eq!(file["components"]["engine.collider2d"]["sensor"], true);
+
+    // An agent unsets the person's stored field. The person can undo it.
+    let revision = studio
+        .prefab_drafts
+        .get(CRATE)
+        .unwrap()
+        .revision()
+        .to_string();
+    let (_c, unset) = agent(&mut studio, c, |c| {
+        c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision": revision, "dry_run": false,
+                "op": "unset_field", "component":"engine.collider2d", "field":"sensor"}),
+            true,
+        )
+    });
+    let draft = studio.prefab_drafts.get(CRATE).unwrap();
+    assert_eq!(unset["revision"], draft.revision().to_string());
+    assert!(
+        draft.value().components["engine.collider2d"]
+            .get("sensor")
+            .is_none()
+    );
+    studio
+        .prefab_drafts
+        .apply(CRATE, None, PrefabOp::Undo, &registry, None, false)
+        .unwrap();
+    assert!(!studio.prefab_drafts.get(CRATE).unwrap().dirty());
+}
+
+#[test]
+fn an_agent_reloads_studios_prefab_and_the_person_can_undo() {
+    use super::prefab_edit::{CRATE, write_crate};
+    use engine_scene::drafts::PrefabOp;
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            write_crate(root);
+        });
+    studio.open_project_file(CRATE);
+    let registry = studio.registry.clone();
+    let edit = studio
+        .prefab_drafts
+        .apply(
+            CRATE,
+            None,
+            PrefabOp::Category("Person".into()),
+            &registry,
+            None,
+            false,
+        )
+        .unwrap();
+    let file = root.join(CRATE);
+    let mut disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    disk["category"] = json!("Disk");
+    std::fs::write(&file, serde_json::to_vec(&disk).unwrap()).unwrap();
+    let revision = edit.draft.revision().to_string();
+    let go = |c: &mut super::Client, dry| {
+        c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision":revision, "op":"reload","dry_run":dry}),
+            true,
+        )
+    };
+    let (c, preview) = agent(&mut studio, c, |c| go(c, true));
+    assert_eq!(preview["definition"], disk);
+    assert_eq!(studio.prefabs.get("prop.crate").unwrap().category, "Props");
+    let (_c, outcome) = agent(&mut studio, c, |c| go(c, false));
+    assert_eq!(outcome["saved"], true);
+    assert_eq!(studio.prefabs.get("prop.crate").unwrap().category, "Disk");
+    assert!(
+        studio
+            .console
+            .iter()
+            .any(|e| e.text.contains("An agent reloaded prefab"))
+    );
+    let undone = studio
+        .prefab_drafts
+        .apply(CRATE, None, PrefabOp::Undo, &registry, None, false)
+        .unwrap();
+    assert_eq!(undone.draft.value().category, "Person");
+    assert!(undone.draft.dirty());
+    studio.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert_eq!(studio.last_error_banner, None);
+    let written: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(written["category"], "Person");
+    assert_eq!(written["x_tool"], disk["x_tool"]);
+}
+
+#[test]
+fn shared_trash_undo_restores_dirty_prefabs_without_overwriting_the_file() {
+    use super::prefab_edit::{CRATE, write_crate};
+    use engine_scene::drafts::PrefabOp;
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            write_crate(root);
+        });
+    let file = root.join(CRATE);
+    let bytes = std::fs::read(&file).unwrap();
+    let action = |c: &mut super::Client, trash: bool, ok| {
+        let mut args = json!({"op":"undo","expected_revision":revision(c),"dry_run":false});
+        if trash {
+            args["op"] = json!("trash");
+            args["path"] = json!(CRATE);
+        }
+        c.call("project_file_edit", args, ok)
+    };
+    // An agent's draft is held by Studio even when the person has no prefab tab.
+    let (c, _) = agent(&mut studio, c, |c| {
+        let draft = c.call("prefab_read", json!({"path":CRATE}), true);
+        c.call(
+            "prefab_edit",
+            json!({"op":"category","text":"Agent","path":CRATE,
+            "expected_revision":draft["revision"],"dry_run":false}),
+            true,
+        );
+        action(c, true, true)
+    });
+    assert!(!studio.prefab_drafts.contains(CRATE));
+    assert!(!file.exists());
+    studio.undo_file_operation().unwrap();
+    assert_eq!(
+        studio.prefab_drafts.get(CRATE).unwrap().value().category,
+        "Agent"
+    );
+    assert!(studio.is_project_path_dirty(CRATE));
+    studio.open_project_file(CRATE);
+    let (c, refused) = agent(&mut studio, c, |c| action(c, true, false));
+    assert_eq!(refused["code"], "file_open_in_studio");
+    studio.tick_autosave(61.0);
+    let sidecar = engine_scene::document::autosave_path_for(&file);
+    let copy = std::fs::read(&sidecar).unwrap();
+    let registry = studio.registry.clone();
+    studio
+        .prefab_drafts
+        .apply(
+            CRATE,
+            None,
+            PrefabOp::Category("Person".into()),
+            &registry,
+            None,
+            false,
+        )
+        .unwrap();
+    studio.trash_project_file(CRATE).unwrap();
+    assert!(!studio.prefab_drafts.contains(CRATE));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), copy);
+    // A newly occupied destination refuses undo, without consuming the record.
+    std::fs::write(&file, b"other").unwrap();
+    assert!(studio.undo_file_operation().is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"other");
+    std::fs::rename(&file, root.join("other.txt")).unwrap();
+    let (_c, restored) = agent(&mut studio, c, |c| {
+        action(c, false, true);
+        c.call("prefab_read", json!({"path":CRATE}), true)
+    });
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(restored["definition"]["category"], "Person");
+    assert_eq!(restored["saved"], false);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), copy);
+    // The restored draft still protects even formatting-only changes.
+    let mut formatted = bytes.clone();
+    formatted.push(b' ');
+    std::fs::write(&file, &formatted).unwrap();
+    let drafts = &mut studio.prefab_drafts;
+    assert_eq!(
+        drafts
+            .save(&root, CRATE, None, &registry, false)
+            .unwrap_err()
+            .code,
+        "prefab_changed_on_disk"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), formatted);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), copy);
+    std::fs::write(&file, &bytes).unwrap();
+    drafts.save(&root, CRATE, None, &registry, false).unwrap();
+    assert!(!sidecar.exists());
 }

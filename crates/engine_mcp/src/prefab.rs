@@ -104,10 +104,12 @@ enum Op {
     Category,
     Thumbnail,
     Field,
+    UnsetField,
     AddComponent,
     RemoveComponent,
     Undo,
     Redo,
+    Reload,
     Save,
 }
 
@@ -134,11 +136,11 @@ fn missing(field: &'static str, op: &str) -> Value {
 }
 
 /// What `prefab_edit` returns, its audit-log line when it changed something, and the prefab
-/// it saved, for the session to use as the map's defaults.
+/// it saved or reloaded, for the session to use as the map's defaults.
 pub(crate) struct Edited {
     pub(crate) result: Value,
     pub(crate) label: Option<String>,
-    pub(crate) saved: bool,
+    pub(crate) refresh_defaults: bool,
 }
 
 /// `prefab_edit`: one op on held prefab `path`, through the shared edit path.
@@ -165,10 +167,12 @@ pub(crate) fn edit(
         Op::Category => "category",
         Op::Thumbnail => "thumbnail",
         Op::Field => "field",
+        Op::UnsetField => "unset_field",
         Op::AddComponent => "add_component",
         Op::RemoveComponent => "remove_component",
         Op::Undo => "undo",
         Op::Redo => "redo",
+        Op::Reload => "reload",
         Op::Save => "save",
     };
     let component = || {
@@ -177,7 +181,16 @@ pub(crate) fn edit(
             .ok_or_else(|| missing("component", name))
     };
     let text = || a.text.clone().ok_or_else(|| missing("text", name));
-    let (mut result, changed, saved) = if let Op::Save = a.op {
+    let (mut result, changed, refresh_defaults) = if let Op::Reload = a.op {
+        let applied = drafts
+            .reload(root, &rel, expected, a.dry_run)
+            .map_err(refusal)?;
+        (
+            draft_json(&applied.draft),
+            applied.changed,
+            applied.changed && !a.dry_run,
+        )
+    } else if let Op::Save = a.op {
         let outcome = drafts
             .save(root, &rel, expected, registry, a.dry_run)
             .map_err(refusal)?;
@@ -196,6 +209,10 @@ pub(crate) fn edit(
                 component: component()?,
                 field: a.field.clone().ok_or_else(|| missing("field", name))?,
                 value: a.value.clone().ok_or_else(|| missing("value", name))?,
+            },
+            Op::UnsetField => PrefabOp::UnsetField {
+                component: component()?,
+                field: a.field.clone().ok_or_else(|| missing("field", name))?,
             },
             Op::AddComponent => PrefabOp::AddComponent(component()?),
             Op::RemoveComponent => PrefabOp::RemoveComponent(component()?),
@@ -219,7 +236,7 @@ pub(crate) fn edit(
     Ok(Edited {
         result,
         label,
-        saved,
+        refresh_defaults,
     })
 }
 
@@ -234,13 +251,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "prefab_edit",
-            description: "Edit, undo or save a prefab read with prefab_read, as Studio's prefab tab does.",
+            description: "Edit, undo, save or reload a prefab opened with prefab_read, as Studio's tab does.",
             access: Access::PreviewOrWrite,
             input: json!({"type":"object","properties":{
                 "path":{"type":"string"},
                 "expected_revision":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
                 "dry_run":{"type":"boolean"},
-                "op":{"enum":["display_name","category","thumbnail","field","add_component","remove_component","undo","redo","save"]},
+                "op":{"enum":["display_name","category","thumbnail","field","unset_field","add_component","remove_component","undo","redo","reload","save"]},
                 "text":{"type":"string"},
                 "component":{"type":"string"},
                 "field":{"type":"string"},

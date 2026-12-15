@@ -98,7 +98,11 @@ pub trait ProjectFileHost {
     /// [`script_reference_targets`]). These are re-pointed by [`Self::relocated`]; every other
     /// map is rewritten on disk.
     fn held_maps(&self, script: &str) -> Vec<MapReferences>;
-    /// Every prefab the host holds as a draft (Studio's prefab tabs; MCP holds none), with
+    /// The host's open prefab drafts. Hosts without a prefab editor have none.
+    fn prefab_drafts(&mut self) -> Option<&mut crate::drafts::PrefabDrafts> {
+        None
+    }
+    /// Every prefab the host holds as a draft, with
     /// whether its own `patina.behavior.asset` is `script` ([`prefab_uses_script`]). These are
     /// re-pointed by [`Self::relocated_prefabs`]; every other prefab file is rewritten on disk.
     fn held_prefabs(&self, script: &str) -> Vec<(String, bool)>;
@@ -1392,6 +1396,9 @@ pub fn trash<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
         Vec::new()
     };
     let script_source = host.script_source(&norm);
+    let prefab = host
+        .prefab_drafts()
+        .and_then(|drafts| drafts.take_for_trash(&norm));
     host.removed(&norm);
     let kept_as_missing = host.has_dependents(&norm);
     let files = host.files_mut();
@@ -1408,6 +1415,7 @@ pub fn trash<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
     files.file_undo_stack.push(FileUndoRecord::Trashed {
         entry,
         script_source,
+        prefab,
         trashed,
         kept_as_missing,
     });
@@ -1553,16 +1561,19 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
         FileUndoRecord::Trashed {
             mut entry,
             script_source,
+            prefab,
             trashed,
             kept_as_missing,
         } => {
             let rel = entry.rel_path.clone();
             // Something new at the path is never overwritten: the record stays for later.
-            let occupied = host
-                .files()
-                .entries
-                .get(&rel)
-                .is_some_and(|e| !e.is_missing);
+            let occupied = (prefab.is_some()
+                && host.prefab_drafts().is_none_or(|d| d.contains(&rel)))
+                || host
+                    .files()
+                    .entries
+                    .get(&rel)
+                    .is_some_and(|e| !e.is_missing);
             #[cfg(not(target_family = "wasm"))]
             let restored = if occupied {
                 Err(SceneSdkError::Io(format!(
@@ -1588,6 +1599,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
                     .push(FileUndoRecord::Trashed {
                         entry,
                         script_source,
+                        prefab,
                         trashed,
                         kept_as_missing,
                     });
@@ -1597,6 +1609,9 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
             let files = host.files_mut();
             files.entries.insert(rel.clone(), entry);
             files.selected_row_key = Some(format!("file:{rel}"));
+            if let (Some(draft), Some(drafts)) = (prefab, host.prefab_drafts()) {
+                drafts.restore_trashed(&rel, *draft);
+            }
             host.restored(&rel, script_source);
             Ok(Some(format!("Restored `{rel}` from Trash")))
         }

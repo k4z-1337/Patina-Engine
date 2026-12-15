@@ -314,6 +314,15 @@ impl StudioState {
                 }
                 continue;
             };
+            if old != rev
+                && self
+                    .prefab_drafts
+                    .get(rel)
+                    .is_some_and(|draft| draft.reloaded())
+            {
+                lines.push(format!("An agent reloaded prefab `{rel}`."));
+                continue;
+            }
             if old != rev {
                 lines.push(format!("An agent edited prefab `{rel}`."));
             }

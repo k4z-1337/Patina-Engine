@@ -9557,3 +9557,41 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+### Codex branch: prefab parity (codex-prefab-parity)
+
+Item 244, 2026-12-15. Studio's Unset and MCP `prefab_edit` op
+`unset_field` remove one key through the same draft operation. The MCP
+regression first failed on the missing op after a refused save. Both
+hosts now repair the file without losing plugin components or other
+unknown keys. Tests cover preview, revisions, audit, shared undo, redo,
+save, recovery cleanup and the tools/list budget. Local gates passed
+38 MCP stdio, six editor and eight scene tests, fmt and strict Clippy
+on all three crates.
+
+Prefab saves now compare SHA-256 of the bytes read or written. On
+2f72fa2 replacing a space by a tab passed preview and was overwritten
+by save. Both hosts now refuse it. Studio Reload and `prefab_edit` op
+`reload` adopt the current file, update the map's defaults and clear
+the draft's own recovery copy. Undo restores prior edits against that
+baseline. Changes to formatting alone advance the revision without an
+empty undo entry. A different prefab ID is refused, matching the identity
+check on recovery. A failed or previewed reload keeps the draft and copy.
+This is a pre-write check, with no cross-process file lock.
+
+Local checks passed 40 selected stdio tests, seven Studio prefab tests,
+ten scene prefab tests, MCP library and registered-component acceptance,
+and a second selection of 29 script and shared-session tests. Workspace
+fmt and strict all-target Clippy on all three crates passed. No hosted
+CI or merge. Reconcile this section and the README branch label when
+integrating. Item 244's Trash/Undo and duplicate-ID opening issues remain.
+
+Item 244 follow-up. At c699a85 Undo File Action returned the on-disk
+category and lost the newer unsaved one. The Trash record now holds the
+dirty draft until a successful restore, including its own history, byte
+baseline and recovery ownership. This works within the same session.
+Standalone MCP and shared Studio tested both directions of undo, newer
+edits than autosave, retry after a refused restore, the open-tab
+refusal and a formatting conflict after restoration. Local checks passed
+44 stdio, seven editor and 19 scene tests plus fmt and strict Clippy.
+The remaining prefab issue is duplicate IDs.

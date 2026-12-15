@@ -7404,6 +7404,10 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             .collect()
     }
 
+    fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
+        Some(&mut self.prefab_drafts)
+    }
+
     fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
         self.prefab_drafts.uses_script(script)
     }

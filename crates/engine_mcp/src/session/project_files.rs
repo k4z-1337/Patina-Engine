@@ -208,6 +208,10 @@ impl ProjectFileHost for Session {
         }]
     }
 
+    fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
+        Some(&mut self.prefab_drafts)
+    }
+
     // The prefabs `prefab_read` opened; every other prefab is on disk.
     fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
         self.prefab_drafts.uses_script(script)
@@ -372,8 +376,8 @@ impl Session {
     }
 
     /// `prefab_edit`: one op on a prefab draft `prefab_read` opened, through the edit path
-    /// Studio's prefab tab uses; while Studio hosts the map, on Studio's own drafts. A save makes
-    /// the saved prefab the map's defaults, as Studio's does.
+    /// Studio's prefab tab uses; while Studio hosts the map, on Studio's own drafts. A save or reload makes
+    /// the file's prefab the map's defaults, as Studio's does.
     pub(super) fn prefab_edit(
         &mut self,
         args: Value,
@@ -387,7 +391,7 @@ impl Session {
             args,
             writable,
         )?;
-        if edited.saved
+        if edited.refresh_defaults
             && let Some(path) = edited.result["path"].as_str()
             && let Some(draft) = self.prefab_drafts.get(path)
         {
@@ -739,6 +743,9 @@ impl ProjectFileHost for AgentFiles<'_> {
     }
     fn held_maps(&self, script: &str) -> Vec<MapReferences> {
         self.inner.held_maps(script)
+    }
+    fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
+        self.inner.prefab_drafts()
     }
     fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
         self.inner.held_prefabs(script)

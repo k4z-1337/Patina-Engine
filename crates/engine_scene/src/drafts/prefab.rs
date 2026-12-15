@@ -45,6 +45,11 @@ pub struct PrefabDraft {
     value: PrefabDocument,
     saved: PrefabDocument,
     existed_on_disk: bool,
+    /// SHA-256 of the exact file the host opened, reloaded or wrote.
+    #[cfg(not(target_family = "wasm"))]
+    baseline: Option<[u8; 32]>,
+    #[cfg(not(target_family = "wasm"))]
+    reload_revision: Option<u64>,
     undo: VecDeque<PrefabDocument>,
     redo: Vec<PrefabDocument>,
     last_group: Option<u64>,
@@ -60,6 +65,10 @@ impl PrefabDraft {
             saved: value.clone(),
             value,
             existed_on_disk,
+            #[cfg(not(target_family = "wasm"))]
+            baseline: None,
+            #[cfg(not(target_family = "wasm"))]
+            reload_revision: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
             last_group: None,
@@ -67,6 +76,12 @@ impl PrefabDraft {
             #[cfg(not(target_family = "wasm"))]
             recovery: None,
         }
+    }
+
+    /// Whether the current revision was adopted from disk by Reload.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn reloaded(&self) -> bool {
+        self.reload_revision == Some(self.revision)
     }
 
     /// The prefab with its edits.
@@ -152,6 +167,8 @@ pub enum PrefabOp {
         field: String,
         value: Value,
     },
+    /// Removes a stored key, even one the registered component no longer declares.
+    UnsetField { component: String, field: String },
     /// Adds a registered component the prefab lacks, with its defaults.
     AddComponent(String),
     /// Removes a registered component from the prefab.
@@ -282,6 +299,23 @@ fn known_component<'r>(
     })
 }
 
+fn component_fields<'a>(
+    doc: &'a mut PrefabDocument,
+    component: &str,
+) -> Result<&'a mut serde_json::Map<String, Value>, PrefabDraftError> {
+    doc.components
+        .get_mut(component)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            PrefabDraftError::new(
+                "prefab_component_invalid",
+                format!("The prefab's `{component}` is not a JSON object."),
+                "component",
+                "Remove the component and add it again.",
+            )
+        })
+}
+
 /// `doc` with `op` applied, or why it is refused. Undo and redo are not handled here.
 fn changed(
     registry: &ComponentRegistry,
@@ -326,19 +360,13 @@ fn changed(
                     "Send a value the field accepts (schema_describe gives its type and range).",
                 )
             })?;
-            let Some(obj) = out
-                .components
-                .get_mut(&component)
-                .and_then(Value::as_object_mut)
-            else {
-                return Err(PrefabDraftError::new(
-                    "prefab_component_invalid",
-                    format!("The prefab's `{component}` is not a JSON object."),
-                    "component",
-                    "Remove the component and add it again.",
-                ));
-            };
-            obj.insert(field, value);
+            component_fields(&mut out, &component)?.insert(field, value);
+        }
+        PrefabOp::UnsetField { component, field } => {
+            // Validate the component, not the key. An unrecognised key is
+            // exactly what can prevent saving this prefab.
+            known_component(registry, doc, &component)?;
+            component_fields(&mut out, &component)?.remove(&field);
         }
         PrefabOp::AddComponent(id) => {
             let desc = registry.get(&id).ok_or_else(|| {
@@ -410,6 +438,18 @@ fn thumbnail_problem(doc: &PrefabDocument) -> Option<PrefabDraftError> {
     })
 }
 
+fn check_revision_space() -> Result<(), PrefabDraftError> {
+    if revisions_exhausted() {
+        return Err(PrefabDraftError::new(
+            "prefab_revision_exhausted",
+            "This process has used every prefab revision.",
+            "expected_revision",
+            "Save, then restart the editor or MCP session.",
+        ));
+    }
+    Ok(())
+}
+
 impl PrefabDrafts {
     /// No prefabs open.
     pub fn new() -> Self {
@@ -460,6 +500,8 @@ impl PrefabDrafts {
 
     /// Holds `doc` as prefab `rel`'s draft, as a host reads it; `existed_on_disk` says whether
     /// it came from the file. Nothing changes when `rel` is already open.
+    /// A document supplied without its original bytes cannot authorize
+    /// overwriting an existing file. Use `open` or `reload` to read those bytes.
     pub fn hold(&mut self, rel: &str, doc: PrefabDocument, existed_on_disk: bool) {
         self.drafts
             .entry(rel.to_owned())
@@ -504,14 +546,7 @@ impl PrefabDrafts {
         dry_run: bool,
     ) -> Result<Applied, PrefabDraftError> {
         self.checked(rel, expected)?;
-        if revisions_exhausted() {
-            return Err(PrefabDraftError::new(
-                "prefab_revision_exhausted",
-                "This process has used every prefab revision.",
-                "expected_revision",
-                "Save, then restart the editor or MCP session.",
-            ));
-        }
+        check_revision_space()?;
         let held = self.drafts.get_mut(rel).ok_or_else(|| not_open(rel))?;
         let held_revision = held.revision;
         let mut scratch;
@@ -596,6 +631,25 @@ impl PrefabDrafts {
         }
     }
 
+    /// Move a dirty draft into the file action after Trash succeeds. A clean
+    /// draft closes normally, including cleanup of its own stale recovery.
+    pub(crate) fn take_for_trash(&mut self, rel: &str) -> Option<Box<PrefabDraft>> {
+        if self.get(rel).is_some_and(PrefabDraft::dirty) {
+            self.drafts.remove(rel).map(Box::new)
+        } else {
+            self.close(rel);
+            None
+        }
+    }
+
+    /// Undo restores the exact draft, including edits newer than its recovery
+    /// copy. Start a new gesture and reject revisions from before the close.
+    pub(crate) fn restore_trashed(&mut self, rel: &str, mut draft: PrefabDraft) {
+        draft.last_group = None;
+        draft.revision = next_revision();
+        self.drafts.insert(rel.to_owned(), draft);
+    }
+
     /// Stops holding every prefab (another project opened).
     pub fn clear(&mut self) {
         self.drafts.clear();
@@ -644,8 +698,9 @@ impl PrefabDrafts {
 
 #[cfg(not(target_family = "wasm"))]
 mod disk {
-    use super::{Opened, PrefabDraft, PrefabDraftError, PrefabDrafts, SaveOutcome};
+    use super::{Applied, Opened, PrefabDraft, PrefabDraftError, PrefabDrafts, SaveOutcome};
     use crate::{ComponentRegistry, PrefabDocument, PrefabRegistry};
+    use engine_core::digest::sha256_bytes;
     use std::path::{Path, PathBuf};
 
     fn file(root: &Path, rel: &str) -> Result<PathBuf, PrefabDraftError> {
@@ -669,11 +724,17 @@ mod disk {
     }
 
     /// The prefab file `rel` of the project at `root` now, or `None` when there is none.
-    fn read(root: &Path, rel: &str) -> Result<Option<PrefabDocument>, PrefabDraftError> {
+    fn read(
+        root: &Path,
+        rel: &str,
+    ) -> Result<Option<(PrefabDocument, [u8; 32])>, PrefabDraftError> {
         let path = file(root, rel)?;
         crate::document::read_regular_text(&path, super::MAX_PREFAB_BYTES)
             .map_err(|e| unreadable(rel, e))?
-            .map(|text| PrefabDocument::from_json(&text).map_err(|e| unreadable(rel, e)))
+            .map(|text| {
+                let doc = PrefabDocument::from_json(&text).map_err(|e| unreadable(rel, e))?;
+                Ok((doc, sha256_bytes(text.as_bytes())))
+            })
             .transpose()
     }
 
@@ -693,7 +754,7 @@ mod disk {
                 return Ok(Opened { recovered: false });
             }
             let path = file(root, rel)?;
-            let Some(doc) = read(root, rel)? else {
+            let Some((doc, baseline)) = read(root, rel)? else {
                 let doc = fallback.get(id).cloned().ok_or_else(|| {
                     PrefabDraftError::new(
                         "prefab_not_found",
@@ -707,6 +768,7 @@ mod disk {
                 return Ok(Opened { recovered: false });
             };
             let mut draft = PrefabDraft::new(doc, true);
+            draft.baseline = Some(baseline);
             let recovered = crate::document::read_draft_recovery(&path, &path)
                 .and_then(|text| PrefabDocument::from_json(&text).ok())
                 .filter(|r| r.prefab_id == draft.saved.prefab_id && *r != draft.saved);
@@ -719,6 +781,62 @@ mod disk {
             }
             self.drafts.insert(rel.to_owned(), draft);
             Ok(opened)
+        }
+
+        /// Adopt the latest file as the saved document. A changed definition
+        /// is one undoable edit. Undo restores the draft, retaining the new
+        /// disk baseline. A preview never removes a recovery copy.
+        pub fn reload(
+            &mut self,
+            root: &Path,
+            rel: &str,
+            expected: Option<u64>,
+            dry_run: bool,
+        ) -> Result<Applied, PrefabDraftError> {
+            let held = self.checked(rel, expected)?;
+            let (doc, baseline) = read(root, rel)?.ok_or_else(|| {
+                PrefabDraftError::new(
+                    "prefab_not_found",
+                    format!("Prefab `{rel}` has no file to reload."),
+                    "path",
+                    "Restore the file before reloading.",
+                )
+            })?;
+            if doc.prefab_id != held.saved.prefab_id {
+                return Err(PrefabDraftError {
+                    expected: Some(held.saved.prefab_id.clone()),
+                    actual: Some(doc.prefab_id),
+                    ..PrefabDraftError::new(
+                        "prefab_id_changed",
+                        format!("The file at `{rel}` now defines a different prefab."),
+                        "prefab_id",
+                        "Restore the original prefab or open the replacement separately.",
+                    )
+                });
+            }
+            let mut draft = held.clone();
+            let changed = draft.baseline != Some(baseline) || draft.dirty();
+            if changed {
+                super::check_revision_space()?;
+                if draft.value != doc {
+                    draft.edit(doc.clone(), None);
+                } else if !dry_run {
+                    // Invalidate stale edit plans even on a formatting-only reload.
+                    draft.revision = super::next_revision();
+                }
+                draft.saved = doc;
+                draft.baseline = Some(baseline);
+                draft.existed_on_disk = true;
+                draft.last_group = None;
+                if dry_run {
+                    draft.revision = held.revision;
+                } else {
+                    draft.reload_revision = Some(draft.revision);
+                    draft.forget_recovery();
+                    self.drafts.insert(rel.to_owned(), draft.clone());
+                }
+            }
+            Ok(Applied { changed, draft })
         }
 
         /// Writes open prefab `rel` to its file in the project at `root`, checking each
@@ -739,9 +857,8 @@ mod disk {
                 return Ok(SaveOutcome::Unchanged);
             }
             let path = file(root, rel)?;
-            let on_disk = read(root, rel);
-            let same = match &on_disk {
-                Ok(Some(doc)) => draft.existed_on_disk && *doc == draft.saved,
+            let same = match crate::document::read_regular_text(&path, super::MAX_PREFAB_BYTES) {
+                Ok(Some(text)) => draft.baseline == Some(sha256_bytes(text.as_bytes())),
                 Ok(None) => !draft.existed_on_disk,
                 Err(_) => false,
             };
@@ -749,10 +866,10 @@ mod disk {
                 return Err(PrefabDraftError::new(
                     "prefab_changed_on_disk",
                     format!(
-                        "Prefab {rel} changed on disk or cannot be read. Reopen it to reload the file."
+                        "Prefab {rel} changed on disk or cannot be read. Use Reload to read the file."
                     ),
                     "path",
-                    "Reopen the prefab to read the file, then make the edit again.",
+                    "Use reload to adopt the current file. Undo brings your draft back.",
                 ));
             }
             if let Some(problem) = super::thumbnail_problem(&draft.value) {
@@ -765,7 +882,7 @@ mod disk {
                             "prefab_field_invalid",
                             e.to_string(),
                             "component",
-                            "Fix or remove the field before saving.",
+                            "Fix the value or use Unset (unset_field) on the named field before saving.",
                         )
                     })?;
                 }
@@ -777,7 +894,7 @@ mod disk {
                 .drafts
                 .get_mut(rel)
                 .ok_or_else(|| super::not_open(rel))?;
-            draft.value.save_to_path(&path).map_err(|e| {
+            let text = draft.value.save_with_text(&path).map_err(|e| {
                 PrefabDraftError::new(
                     "prefab_save_failed",
                     format!("Prefab `{rel}` could not be written: {e}"),
@@ -787,6 +904,7 @@ mod disk {
             })?;
             draft.forget_recovery();
             let _ = std::fs::remove_file(crate::document::autosave_path_for(&path));
+            draft.baseline = Some(sha256_bytes(text.as_bytes()));
             draft.saved = draft.value.clone();
             draft.existed_on_disk = true;
             draft.last_group = None;
@@ -1135,6 +1253,93 @@ mod tests {
                 .code,
             "path_outside_project"
         );
+    }
+
+    #[test]
+    fn reload_checks_disk_bytes_without_making_a_phantom_undo_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join(REL);
+        let doc = crate_prefab();
+        doc.save_to_path(&path).unwrap();
+        let mut drafts = PrefabDrafts::new();
+        drafts
+            .open(root, REL, &PrefabRegistry::new(), "prop.crate")
+            .unwrap();
+        let r = drafts.get(REL).unwrap().revision();
+        let compact = serde_json::to_vec(&doc).unwrap();
+        std::fs::write(&path, &compact).unwrap();
+        let applied = drafts.reload(root, REL, Some(r), false).unwrap();
+        assert!(applied.changed);
+        assert_ne!(r, applied.draft.revision());
+        assert_eq!(applied.draft.history(), (0, 0));
+        assert!(!applied.draft.dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), compact);
+        drafts
+            .apply(REL, None, sensor(json!(true)), &registry(), None, false)
+            .unwrap();
+        drafts.save(root, REL, None, &registry(), false).unwrap();
+        // The save itself becomes the new baseline.
+        drafts
+            .apply(REL, None, sensor(json!(false)), &registry(), None, false)
+            .unwrap();
+        drafts.save(root, REL, None, &registry(), false).unwrap();
+        assert!(!drafts.reload(root, REL, None, false).unwrap().changed);
+    }
+
+    #[test]
+    fn rejected_or_previewed_reload_keeps_history_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join(REL);
+        let recovery = crate::document::autosave_path_for(&path);
+        let doc = crate_prefab();
+        doc.save_to_path(&path).unwrap();
+        let mut drafts = PrefabDrafts::new();
+        drafts
+            .open(root, REL, &PrefabRegistry::new(), "prop.crate")
+            .unwrap();
+        let before = drafts
+            .apply(REL, None, sensor(json!(true)), &registry(), None, false)
+            .unwrap()
+            .draft;
+        assert!(drafts.write_recovery_under(root).is_empty());
+        let copy = std::fs::read(&recovery).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            drafts.reload(root, REL, None, false).unwrap_err().code,
+            "prefab_not_found"
+        );
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(
+            drafts.reload(root, REL, Some(0), false).unwrap_err().code,
+            "revision_conflict"
+        );
+        assert_eq!(
+            drafts.reload(root, REL, None, false).unwrap_err().code,
+            "prefab_unreadable"
+        );
+        let mut other = doc.clone();
+        other.prefab_id = "different".into();
+        other.save_to_path(&path).unwrap();
+        assert_eq!(
+            drafts.reload(root, REL, None, false).unwrap_err().code,
+            "prefab_id_changed"
+        );
+        doc.save_to_path(&path).unwrap();
+        assert!(drafts.reload(root, REL, None, true).unwrap().changed);
+        let held = drafts.get(REL).unwrap();
+        assert_eq!(held.value(), before.value());
+        assert_eq!(held.history(), before.history());
+        assert_eq!(held.revision(), before.revision());
+        assert_eq!(std::fs::read(&recovery).unwrap(), copy);
+        drafts.reload(root, REL, None, false).unwrap();
+        assert!(!recovery.exists());
+        let undo = drafts
+            .apply(REL, None, PrefabOp::Undo, &registry(), None, false)
+            .unwrap();
+        assert_eq!(undo.draft.value(), before.value());
+        assert!(undo.draft.dirty());
     }
 
     /// A thumbnail is typed freely, a key at a time, and checked when saved: a path outside
