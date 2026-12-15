@@ -109,6 +109,76 @@ CI runs the pixel-parity smoke and the lean suites on lavapipe and llvmpipe (the
 cargo test -p render_bench --features current,lean,meadowbrook -- --test-threads=1
 ```
 
+## Run it on a real GPU (hub #2979)
+
+Matthew asked for this comparison on his own RTX 5080 machine, because this host has no GPU. `render-bench-suite` runs the whole comparison on one machine with no Rust toolchain, and `tools/render_bench/package.py` packs it into one folder with launch scripts, a `README.txt`, the licenses and `SHA256SUMS.txt`.
+
+**Getting the package.** The **Renderer head-to-head package** workflow (`.github/workflows/render-bench-package.yml`) builds a Windows x86_64 and a Linux x86_64 package on every change to the harness or the renderers on `main`, and keeps each as a workflow artifact for 90 days. Download `patina-render-bench-windows-x86_64` from the latest successful run's page (signed in to GitHub). GitHub shows the artifact's SHA-256 digest there, and the run summary lists every file's checksum. To build one instead:
+
+```sh
+python3 tools/render_bench/package.py --out dist
+```
+
+**Running it.** On Windows, extract the zip, double-click `Run-Quick-Check.bat` to check that everything runs, then `Run-Benchmark.bat`. The full run has never been timed on a real GPU or on Windows. It is 540 processes; a guess is 15 to 60 minutes, and the window shows the minutes left. On Linux, `sh run-quick-check.sh`, then `sh run-benchmark.sh`. The window ends with the path of the results zip. Nothing is uploaded, no port is opened, and no admin rights are needed. The binaries are not code-signed, so Windows SmartScreen may warn; the package's `README.txt` says how to check the checksum first.
+
+**What it proves before measuring.** For each backend (DX12 and Vulkan on Windows; Vulkan and GL on Linux) it lists every adapter wgpu offers, with vendor and device IDs and driver, and asks for the adapter both renderers will take: high performance, no surface. Neither renderer can be pointed at another adapter. It stops before benchmarking, with exit code 3 and a results zip holding the adapter list, if that adapter is:
+
+- a software rasterizer;
+- an integrated GPU while a discrete one is present on that backend or any other (GL lists only its default adapter);
+- one of several discrete GPUs not named with `--expect-adapter`;
+- not named like the expected one. The launchers expect `5080`. Every run's report names its adapter, and the suite stops (exit 4) if one differs.
+
+**What it runs.** The same ten scenes and three variants as above, each run its own process:
+
+- 5 interleaved timing runs, with 60 warm-up frames, then 300 measured frames (100 at 100k sprites), then 300 pipelined frames;
+- 3 GPU-timed runs;
+- 1 presorted run for pixel parity.
+
+**What it reports.** `summary.md` holds the medians across runs, and `summary.json` keeps each spread. Measured:
+
+- CPU submit and wall-to-idle, p50 and p95;
+- the pipelined frame time, p50 and p95;
+- GPU time where the backend has timestamps;
+- draw calls, heap allocations, startup, RSS and wgpu's GPU allocator memory;
+- pixel parity as generated and presorted.
+
+A refusal is lean's own typed capacity error, given by the renderer binary's exit code 6. A device, poll, readback or scene-file error is a harness failure, not a refusal. Refusals and caps are results, not failures:
+
+- the 32nd image refused;
+- lights past 256 dropped without an error;
+- the 65,536 lit-sprite and UI caps (no scene reaches them);
+- tie-order differences, told apart by the presorted run.
+
+The zip also holds every raw report, capture, diff, log, the machine description (OS, CPU, memory, power plan) and `nvidia-smi` clocks and temperature before and after where NVIDIA's tool is installed.
+
+**Harness changes for the package.** None touches either renderer, and the earlier measurements keep their meaning:
+
+- **Pipelined frames.** After the capture, frames run back to back with two in flight, timed on the CPU. This is the sustained, uncapped frame time, the slower of CPU and GPU.
+- **GPU time.** An empty compute pass that writes a timestamp is submitted before and after each pipelined frame. This works the same way for both renderers. Lean's `Renderer2d` exposes no frame timer, and the current renderer's covers its main encoder only (finding 5). When the CPU is the bottleneck the span includes time the GPU waited, so it is an upper bound. The GPU-timed runs are separate processes:
+  - Lean asks for timestamp queries through `NegotiationPolicy::request_timestamps`.
+  - The current renderer asks for them only when built with `engine_render`'s `profiling` feature, which also runs its own small frame timer. That build is shipped as `render-bench-current-timed`, and its CPU numbers are not used.
+  - GL has no timestamps, and the summary says so.
+- **Reports.** Report version 2 adds the adapter's vendor and device IDs, the OS, lean's declared caps, and Windows working-set memory and CPU names.
+- **Exit codes.** A renderer binary now exits with code 6 when lean refuses an image through its typed capacity error (`PoolExhausted`, `SizeOutOfBounds`). It used to exit 1 for every error.
+- **Meadowbrook.** The scene ships pre-extracted, because the extractor reads the template from a source checkout.
+
+**Proven so far, by environment:**
+
+- **Homebase, Linux, software rasterizers only.** The Linux package was built, unpacked and checked against `SHA256SUMS.txt`. It refuses lavapipe and llvmpipe by default (exit 3, zip written). With `--allow-software` a quick run finished on both, and timestamps were measured on lavapipe. It reproduced this page's pixel findings exactly: 36,894 px of tie order at 10k sprites, 452,571 px past the light cap, and the 32nd image refused.
+- **Windows.** The Windows code is compile- and Clippy-checked here against `x86_64-pc-windows-msvc`, and nothing more on this host. Only the workflow builds the Windows package, on a hosted runner with no GPU. Its smokes are:
+  - the adapter refusal;
+  - the `.bat` launcher;
+  - a quick run on WARP, which is allowed to fail.
+
+  The HANDOFF records what the workflow's runs showed.
+
+**Not proven:** any real-GPU number. No result from the RTX 5080 or any other hardware GPU exists until Matthew runs the package and sends the zip back. Nothing here claims what it will show.
+
+**Not included:**
+
+- WebGPU and WebGL2 in a browser. The harness has no browser path, and building one would mean new harness code that measures something else.
+- macOS. There is no Metal machine to prove it on.
+
 ## Pixel parity
 
 | Scene | As generated | Presorted |
