@@ -3,14 +3,14 @@
 Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992): build Phases 0–2 on this ADR's own recommendations, local machine only.
 - (a) is Option 1: an editor-only host library and one host per canonical root holding `.patina-mcp.lock`. Rendezvous is a per-user record (endpoint plus random token) in a user-only directory. Transport is a Unix socket on Unix, and on Windows a named pipe with the first-instance and reject-remote flags, the default ACL plus the token, and no `unsafe` island. Windows is named as untested until it is proven. Never TCP or loopback.
 - (d) is document-level detection with rejection; rebase is Phase 4.
-- (e) is tier-based, with a `Destructive` tier. For Phase 0 that tier covers today's commands from this ADR's examples (`entity.delete`, Trash, upgrade apply, overwriting a file), documented, and never widened silently.
+- (e) is tier-based, with a `Destructive` tier. For Phase 0 that tier covers today's commands from this ADR's examples (`entity.delete`, Trash, upgrade apply, overwriting a file), documented, and never widened silently. Peter ruled in hub #2999 that restoring an upgrade is destructive too: it writes the backed-up originals over the project's files, which is this ADR's "overwriting a file". There is no separate launch grant for the tier: until proposals exist it is information and audit, and destructive commands run under `--write`.
 - (g) is one session log with selective undo, `u64` entry IDs, `undo_conflict` on overlap, and explicit cascades only.
 - (h) is today's recovery copies until the journal phase.
 - (i) is as written below.
 - The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
 - (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
 
-Progress is in HANDOFF items 190–195.
+Progress is in HANDOFF items 190–196.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -494,7 +494,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 - Studio's map saves (`save_scene_to` and `save_map_document`) check the disk against a baseline, as MCP's does. This ends today's silent overwrite of a map an agent saved. It is a reproducible data-loss bug and could be a slice on its own (see "Found while drafting"). Done in HANDOFF item 190.
 - `project_upgrade` learns that another host holds unsaved work, or refuses while another host is attached.
 - The Cold `--write` path takes the lock. The release-and-retake window during an upgrade reopen closes. (The window is closed in HANDOFF item 192. The Cold path writes only through `publish`, which already takes the folder exclusively, and a lock file would break its empty-folder rule; one host per uncreated root moves to Phase 1's rendezvous.)
-- Add a `Destructive` tier. (Done in HANDOFF item 194: `engine_scene::tier` lists `entity.delete`, `file.trash` and `project.upgrade.apply`. No command overwrites a file today. Until proposals exist, the tier is declared, reported and audited, and still runs under `--write`.)
+- Add a `Destructive` tier. (Done in HANDOFF items 194 and 196: `engine_scene::tier` lists `entity.delete`, `file.trash`, `project.upgrade.apply` and `project.upgrade.restore`. Restoring an upgrade is this ADR's "overwriting a file". No save is one: every save writes only its own document and refuses a file changed on disk. Other commands that rewrite files are not on the list unless a ruling adds them: apply, a rename or move re-pointing references in other maps, and Undo File Action. Until proposals exist, the tier is declared, reported and audited, and still runs under `--write`.)
 - Move Studio's direct call sites onto the serializable path, and give the tileset, group and fill commands MCP-expressible forms.
 - Give history entries an actor, an entry ID and their touched paths. (Done in HANDOFF item 195, in the shared `UndoStack`; MCP lists them in `history_list`.)
 - Reconcile the actor spellings.

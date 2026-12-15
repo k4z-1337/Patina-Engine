@@ -227,6 +227,9 @@ impl Panel {
                     close = true;
                 }
             });
+            if i.plan.status == PlanStatus::Ready {
+                ui.label(destructive("project.upgrade.apply"));
+            }
             if self.show_report {
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
@@ -253,6 +256,11 @@ impl Panel {
         } else if ui.button("Check again").clicked() {
             action = Some(Action::Refresh);
         }
+        let restorable = self
+            .inspection
+            .as_ref()
+            .is_some_and(|i| !i.interrupted.is_empty())
+            || self.history.iter().any(|r| r.status == "applied");
         if !self.history.is_empty() {
             ui.separator();
             ui.label("Earlier upgrades");
@@ -269,6 +277,9 @@ impl Panel {
                     }
                 });
             }
+        }
+        if restorable {
+            ui.label(destructive("project.upgrade.restore"));
         }
         if let Some(note) = &self.note {
             ui.separator();
@@ -315,6 +326,15 @@ enum Action {
     Apply(String),
     Restore(u64),
     Refresh,
+}
+
+/// The window's line for destructive command `id`: the shared description MCP's `docs_search`
+/// gives, so Studio and agents describe the same commands alike.
+fn destructive(id: &str) -> String {
+    format!(
+        "Destructive: {}",
+        engine_scene::tier::description(id).unwrap_or_default()
+    )
 }
 
 /// Takes the project's writer lock for an upgrade's apply or restore and its reopen: refused
@@ -463,8 +483,22 @@ mod tests {
             "reviewing writes nothing"
         );
 
+        assert!(
+            w.shows("Destructive: Rewrites project files"),
+            "{:?}",
+            w.nodes
+        );
+        assert!(
+            !w.shows("Destructive: Writes an upgrade"),
+            "nothing to restore yet"
+        );
         w.click(&mut studio, "Upgrade");
         assert!(w.shows("Upgraded 1 file(s)"), "{:?}", w.nodes);
+        assert!(
+            w.shows("Destructive: Writes an upgrade's backed-up originals"),
+            "{:?}",
+            w.nodes
+        );
         assert!(root.join("patina.project.json").is_file());
         assert!(w.shows("This project is current"), "{:?}", w.nodes);
         assert!(

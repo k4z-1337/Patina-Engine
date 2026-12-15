@@ -155,7 +155,8 @@ fn docs_search_lists_the_destructive_commands() {
         [
             ("entity.delete", "transaction_apply"),
             ("file.trash", "project_file_edit"),
-            ("project.upgrade.apply", "project_upgrade")
+            ("project.upgrade.apply", "project_upgrade"),
+            ("project.upgrade.restore", "project_upgrade")
         ]
     );
     let trash = c.call("docs_search", json!({"query":"trash"}), true)["matches"].clone();

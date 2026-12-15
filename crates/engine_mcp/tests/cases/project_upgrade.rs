@@ -687,3 +687,47 @@ fn studio_does_not_upgrade_while_an_agent_can_write_the_project() {
     studio.restore_project_upgrade(record).unwrap();
     assert!(!root.join("patina.project.json").exists(), "restored");
 }
+
+/// Applying and restoring an upgrade are both destructive (ADR-0014 (e); restoring writes the
+/// backed-up originals over the project's files). The dry run says what applying would be, both
+/// results report their tier, and the session's audit names both with their tier: the audit is
+/// carried across the reopen each one makes, rather than lost with the session it replaced.
+#[test]
+fn applying_and_restoring_an_upgrade_are_destructive_and_audited() {
+    let project = preview_meadowbrook();
+    let mut c = on_folder(project.path(), true, false, None);
+    let dry = upgrade(&mut c, json!({"operation": "dry_run"}), true);
+    assert_eq!(dry["tier"], "destructive");
+    let plan = dry["plan"]["plan_id"].clone();
+    let applied = upgrade(&mut c, json!({"operation": "apply", "plan_id": plan}), true);
+    tools_changed(&mut c);
+    assert_eq!(applied["tier"], "destructive");
+    let record = applied["record"].clone();
+    let restored = upgrade(
+        &mut c,
+        json!({"operation": "restore", "record": record}),
+        true,
+    );
+    assert_eq!(restored["tier"], "destructive", "{restored}");
+    let audit: Vec<(Value, Value, Value)> = c.call("history_list", json!({}), true)["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["tool"].clone(), a["label"].clone(), a["tier"].clone()))
+        .collect();
+    assert_eq!(
+        audit,
+        [
+            (
+                json!("project_upgrade"),
+                json!("Apply upgrade 1"),
+                json!("destructive")
+            ),
+            (
+                json!("project_upgrade"),
+                json!("Restore upgrade 1"),
+                json!("destructive")
+            )
+        ]
+    );
+}

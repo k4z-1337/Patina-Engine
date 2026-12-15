@@ -44,7 +44,7 @@ rustup target add wasm32-unknown-unknown
 cargo xtask web-serve --example overworld --release
 ```
 
-To let an agent start a project in a new, empty directory, build the MCP server and have your MCP client launch it over stdio with an absolute project path. Leave out `--write` for a session that can only read and preview, and add `--execute` for bot playtests and debug sessions. Deleting an entity, moving a file to Trash and applying a project upgrade are marked destructive. MCP clients see this as `destructiveHint`, and each result and audit entry names its tier. They still run under `--write` and can be undone or restored. Pointed at a Preview 1 project, the server first offers only its upgrade, then opens the map.
+To let an agent start a project in a new, empty directory, build the MCP server and have your MCP client launch it over stdio with an absolute project path. Leave out `--write` for a session that can only read and preview, and add `--execute` for bot playtests and debug sessions. Deleting an entity, moving a file to Trash, and applying or restoring a project upgrade are marked destructive. MCP clients see this as `destructiveHint`, and each result and audit entry names its tier. This is information and audit, not an extra permission: they still run under `--write`. A delete or Trash can be undone, and an upgrade can be restored from its backup. Pointed at a Preview 1 project, the server first offers only its upgrade, then opens the map.
 
 ```sh
 cargo build --locked -p engine_mcp

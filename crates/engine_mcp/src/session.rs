@@ -451,6 +451,23 @@ impl Session {
             .push_back(json!({"actor":self.actor,"tool":tool,"label":label,
             "tier":tier.as_str(),"revision":self.history.revision().to_string()}));
     }
+    /// Audits a project upgrade's apply or restore (destructive command `command`) in this
+    /// session, the one that ran it or the one reopened after it.
+    pub(crate) fn record_upgrade(&mut self, command: &str, label: &str) {
+        self.record(
+            "project_upgrade",
+            label,
+            engine_scene::tier::of_change(command),
+        );
+    }
+    /// Hands this session's audit to the session reopened in its place, so a reopen after an
+    /// upgrade does not lose it.
+    pub(crate) fn take_audit(&mut self) -> VecDeque<Value> {
+        std::mem::take(&mut self.audit)
+    }
+    pub(crate) fn continue_audit(&mut self, audit: VecDeque<Value>) {
+        self.audit = audit;
+    }
     pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
         if matches!(access, Access::Execute) && !self.execute {
             return Err(failure(

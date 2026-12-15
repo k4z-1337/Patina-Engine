@@ -85,7 +85,7 @@ pub fn destructive_commands(name: &str) -> &'static [&'static str] {
     match name {
         "transaction_apply" => &["entity.delete"],
         "project_file_edit" => &["file.trash"],
-        "project_upgrade" => &["project.upgrade.apply"],
+        "project_upgrade" => &["project.upgrade.apply", "project.upgrade.restore"],
         _ => &[],
     }
 }

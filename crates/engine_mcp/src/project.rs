@@ -237,9 +237,9 @@ impl Host {
             _ => format!("stdio:{}", self.actor),
         };
         let (mut value, effect) = crate::upgrade::call(&root, args, writable, &actor, unsaved)?;
-        if effect != crate::upgrade::Effect::FilesChanged {
+        let crate::upgrade::Effect::FilesChanged { command, label } = effect else {
             return Ok(value);
-        }
+        };
         // The files changed on disk either way; a failure here carries what was done.
         // The session keeps its writer lock (and its writes) when the reopen fails.
         let reopen_failed = |e: String, done: &Value| {
@@ -270,11 +270,13 @@ impl Host {
                     Ok(mut fresh) => {
                         fresh.archive = archive;
                         fresh.adopt_writer(s.hand_over_writer());
+                        fresh.continue_audit(s.take_audit());
                         value["scene"] = json!(relative.to_string_lossy().replace('\\', "/"));
                         fresh
                     }
                     Err(e) => {
                         s.restore_after_failed_reopen(archive);
+                        s.record_upgrade(command, &label);
                         return Err(reopen_failed(e.to_string(), &value));
                     }
                 }
@@ -304,6 +306,8 @@ impl Host {
             },
             Workspace::Cold { .. } => return Ok(value),
         };
+        let mut fresh = fresh;
+        fresh.record_upgrade(command, &label);
         self.state = Workspace::Scene(Box::new(fresh));
         value["workspace"] = json!("scene");
         Ok(value)

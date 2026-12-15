@@ -8536,14 +8536,14 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - `entity.delete` (`SceneEdit::tier`);
       - `file.trash` (the Files panel's Trash);
       - `project.upgrade.apply`.
-    - "Overwriting a file" has no command today: every save writes only its own document and refuses a file changed on disk. Changing the list is an ADR-0014 decision.
+    - Corrected in item 196: `project.upgrade.restore` is destructive too (Peter, hub #2999). It is the ADR's "overwriting a file": it writes the backed-up originals over the project's files. No save is one, since every save writes only its own document and refuses a file changed on disk. Changing the list is an ADR-0014 decision.
     - **MCP:**
       - `tools/list` sets `destructiveHint` on `transaction_apply`, `project_file_edit` and `project_upgrade` for a writable session. It was `false` everywhere before. A read-only session lists nothing destructive.
       - `transaction_apply` reports `tier` in its dry run and its result. A batch with a delete is destructive.
       - `project_file_edit` reports `tier` (trash is destructive). `project_upgrade` apply reports `destructive`.
       - `history_list` audit entries carry `tier`; an undo is a write.
       - `docs_search` lists the destructive commands and their tools.
-    - **Not done (by design):** nothing extra gates the tier. It runs under `--write` until Phase 3's proposals. Studio's own Delete, Trash and Upgrade call the same commands, but Studio keeps no audit, so it shows no tier.
+    - **Not done (by design):** nothing extra gates the tier. It runs under `--write` until Phase 3's proposals. Studio's own Delete, Trash and Upgrade call the same commands, but Studio keeps no audit. Its Delete and Trash show no tier; since item 196, its Project upgrade window shows it.
     - **Proof:**
       - `permission_tiers.rs` (4 tests): annotations for a writer and for a reader; a delete's dry run, result, audit and undo; trash against rename; `docs_search`.
       - Schema unit test `each_destructive_command_has_exactly_one_tool`.
@@ -8572,6 +8572,27 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - `scene_recover.rs` now checks the undo result by field.
     - README verified unaffected.
 
+196. **Goal 1, ADR-0014 Phase 0: restoring an upgrade is destructive (Peter's ruling, hub #2999).**
+    - **Shared:** `engine_scene::tier::DESTRUCTIVE_COMMANDS` adds `project.upgrade.restore`, and only that. `tier::description` gives each command's shared description.
+    - **MCP:**
+      - `project_upgrade`'s dry run reports the tier applying would be.
+      - Its apply and restore results report `destructive`.
+      - `docs_search` lists both upgrade commands.
+      - `destructiveHint` was already set on `project_upgrade`.
+    - **Audit:** each apply or restore is now entered in the session's `history_list` audit with its tier.
+      - Before, a scene session's audit was lost when the upgrade reopened its map. The reopened session now carries it on.
+      - A failed reopen audits in the session that stays.
+      - An upgrade-only workspace has no audit until its map opens.
+      - The durable `.patina-upgrade` record (with `actor` and `restored_by`) is unchanged, so no format changed.
+    - **Studio:** the Project upgrade window shows the shared descriptions. It shows "Destructive: Rewrites project files…" while an upgrade is ready, and "Destructive: Writes an upgrade's backed-up originals…" while one can be restored.
+    - **No `--destructive` grant** (Peter, hub #2999). The tier is information and audit, not an extra gate.
+    - **Proof:**
+      - New `project_upgrade.rs` test `applying_and_restoring_an_upgrade_are_destructive_and_audited` (dry run, both results, both audit entries across the reopens).
+      - `permission_tiers.rs` lists four destructive commands.
+      - Studio's window test checks both lines.
+      - With `59de9e7`'s source (the same as `d0f4dbb`'s for these paths), the new test and the `docs_search` test fail.
+    - README updated: restoring is named destructive, and the tier is described as information and audit, not an extra permission.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8584,8 +8605,9 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Studio does not upgrade a project an agent can write (item 193). Peter's ruling on the ADR is recorded in ADR-0014 (hub #2995).
    - The `Destructive` tier is declared, reported and audited (item 194).
    - History entries carry an entry ID, an actor and their touched paths (item 195).
-   - Peter's rulings (hub #2999): `project_upgrade` restore is destructive too; it is the next slice. There is no separate `--destructive` grant: until proposals exist, the tier is information and audit, not an extra gate.
-   - Phase 0 next: the restore correction, then actor spellings, then Studio's direct call sites onto the serializable path.
+   - Peter's rulings (hub #2999): `project_upgrade` restore is destructive too. There is no separate `--destructive` grant: until proposals exist, the tier is information and audit, not an extra gate.
+   - Restoring an upgrade is destructive too (item 196).
+   - Phase 0 next: actor spellings, then Studio's direct call sites onto the serializable path.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

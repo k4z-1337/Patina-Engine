@@ -42,12 +42,26 @@ enum Operation {
 }
 
 /// What a call did to the project's files.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Effect {
     None,
-    /// Files were rewritten, created or removed; a host holding documents reopens them.
-    FilesChanged,
+    /// Files were rewritten, created or removed; a host holding documents reopens them. They
+    /// changed through destructive command `command` (its stable ID), described for the
+    /// session's audit by `label`.
+    FilesChanged {
+        command: &'static str,
+        label: String,
+    },
 }
+
+/// A destructive command's tier, as its result reports it.
+fn tier(command: &str) -> &'static str {
+    engine_scene::tier::of_change(command).as_str()
+}
+
+/// The destructive commands this tool runs ([`engine_scene::tier::DESTRUCTIVE_COMMANDS`]).
+const APPLY: &str = "project.upgrade.apply";
+const RESTORE: &str = "project.upgrade.restore";
 
 fn upgrade_failure(e: UpgradeError) -> Value {
     failure(
@@ -139,6 +153,8 @@ pub(crate) fn call(
             v["interrupted"] = records(&i.interrupted);
             v["report_text"] = json!(i.plan.to_text());
             v["formats"] = json!(registry.formats());
+            // What applying this plan would be.
+            v["tier"] = json!(tier(APPLY));
             v
         }
         Operation::Apply => {
@@ -151,17 +167,31 @@ pub(crate) fn call(
                 )
             })?;
             let r = fs::apply(root, &registry, &plan_id, actor).map_err(upgrade_failure)?;
-            let v = json!({"status": "applied", "tier": engine_scene::tier::of_change("project.upgrade.apply").as_str(),
+            let v = json!({"status": "applied", "tier": tier(APPLY),
                 "record": r.record.to_string(), "backup": r.backup,
                 "files": r.files, "report_text": r.plan.to_text()});
-            return Ok((v, Effect::FilesChanged));
+            let label = format!("Apply upgrade {}", r.record);
+            return Ok((
+                v,
+                Effect::FilesChanged {
+                    command: APPLY,
+                    label,
+                },
+            ));
         }
         Operation::Restore => {
             let id = record_id(a.record.as_deref())?;
             let r = fs::restore(root, id, actor).map_err(upgrade_failure)?;
-            let v = json!({"status": r.status, "record": id.to_string(), "restored": r.restored,
-                "removed": r.removed, "unchanged": r.unchanged});
-            return Ok((v, Effect::FilesChanged));
+            let v = json!({"status": r.status, "tier": tier(RESTORE), "record": id.to_string(),
+                "restored": r.restored, "removed": r.removed, "unchanged": r.unchanged});
+            let label = format!("Restore upgrade {id}");
+            return Ok((
+                v,
+                Effect::FilesChanged {
+                    command: RESTORE,
+                    label,
+                },
+            ));
         }
         Operation::History => {
             json!({"upgrades": records(&fs::history(root).map_err(upgrade_failure)?)})

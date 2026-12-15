@@ -41,9 +41,10 @@ pub struct DestructiveCommand {
     pub description: &'static str,
 }
 
-/// Today's destructive commands (ADR-0014 (e), as Peter accepted it in hub #2995). Overwriting
-/// a file is in the ADR's list too, but no command does it today: every save writes only its
-/// own document and refuses a file changed on disk since it was read.
+/// Today's destructive commands (ADR-0014 (e), as Peter accepted it in hub #2995; restoring an
+/// upgrade added by his ruling in hub #2999). Restoring an upgrade is the ADR's "overwriting a
+/// file": it writes the backed-up originals over the project's files. No save is: every save
+/// writes only its own document and refuses a file changed on disk since it was read.
 pub const DESTRUCTIVE_COMMANDS: &[DestructiveCommand] = &[
     DestructiveCommand {
         id: "entity.delete",
@@ -57,7 +58,20 @@ pub const DESTRUCTIVE_COMMANDS: &[DestructiveCommand] = &[
         id: "project.upgrade.apply",
         description: "Rewrites project files to the current format, with a backup (Project upgrade's Apply).",
     },
+    DestructiveCommand {
+        id: "project.upgrade.restore",
+        description: "Writes an upgrade's backed-up originals back over the project's files (Project upgrade's Restore).",
+    },
 ];
+
+/// What destructive command `id` does, for Studio and docs: `None` when `id` is not destructive.
+#[must_use]
+pub fn description(id: &str) -> Option<&'static str> {
+    DESTRUCTIVE_COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.description)
+}
 
 /// The tier of the command with stable ID `id` that is known to change something: destructive
 /// when [`DESTRUCTIVE_COMMANDS`] lists it, otherwise write.
