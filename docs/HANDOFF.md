@@ -9229,6 +9229,18 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Scene validation does not yet warn about a literal preset name the scene lacks; the run-time report names it.
     - README updated: scripts can shake the player's camera with the scene's named shakes, edited alike in Studio and by agents. `docs/sprite-import.md`, `SCRIPTING_DESIGN.md`, the action's help text and `tools/export_verify/README.md` say so.
 
+249. **Goal 3, slice X3: validation says what export refuses about own tilesets, and names unknown shake presets.** Items 247 and 248 left these as remains: Studio's Problems list and MCP's `scene_validate` said nothing about a painted tile outside its own tileset, or a missing tileset image, although export refuses both. A script shaking with a preset the scene lacks was only reported at run time.
+    - `engine_sprite::project::export::own_tilesets` is X1's reading of own-tileset images, moved out of `prepare`: resolve from the map's folder, read under the asset cap, check as a PNG, then every painted tile against its image. Export and validation call it, so they cannot disagree.
+    - `project_checks::scene_problems` takes the map's project-relative `scene_folder` (Studio: `StudioState::scene_folder`; MCP: the session's), and `tileset_problems` adds one `scene.tileset_unusable` error, in export's words.
+    - `engine_script::camera::written_presets` lists the preset names a compiled script passes to `patina.camera_shake` as written text, with their lines; a computed name is left to Play. `shake_validation` adds a `scene.camera_shake_unknown` warning for each one the scene's `camera_shakes` lacks, on the entity, with the script's path. Studio's web build runs it too.
+    - Proof:
+      - `tileset_export` (stdio): for a tile outside the image and for a missing image, `scene_validate` and Studio's Problems list give the same single problem, whose message is export's refusal; the valid scene has none.
+      - `camera_shakes` (stdio): Meadowbrook's guide script given a `quake` shake is warned about in both hosts alike (line 6, "it has none"), and no longer once the scene names it.
+      - Unit test `engine_script::camera::validation_names_a_written_preset_the_scene_lacks`.
+      - Mutations: validation without the tileset check, Studio without the map's folder, and validation without the shake check each failed a test.
+    - ADR-0012's list of `scene_validate` codes names both.
+    - README verified unaffected: it describes neither the Problems list's codes nor these checks.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9264,7 +9276,9 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Cards authoring is done (item 245): `script_edit` adds an event handler and Studio's starter snippets, and `script_read` lists the triggers, as Studio's Cards view does. With it, Goal 2's named items are done. Next: Goal 3.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason. **In progress.**
    - Custom tileset layers export (item 247), drawn and stacked as Studio draws them.
-   - Script camera cues play in Studio's Play and in exports (item 248), from the scene's named camera shakes. Next: UI menus in authored export.
+   - Script camera cues play in Studio's Play and in exports (item 248), from the scene's named camera shakes.
+   - Validation reports what export refuses about an own-tileset layer, and a script's unknown shake preset (item 249).
+   - Next: UI menus in authored export, as a pause menu (Peter, hub #3037): Esc or gamepad Start opens the scene's game menu over the paused game, F1 in Studio's Play, through one shared host. Then spot lights and the Studio viewport's lights and materials, which each need a decision on the lighting rig and renderer.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.

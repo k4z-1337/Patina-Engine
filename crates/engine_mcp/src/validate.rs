@@ -12,6 +12,7 @@ pub(crate) const MAX_REPORTED_PROBLEMS: usize = 256;
 /// The problems Studio shows for `doc` with its default validators.
 pub(crate) fn scene_problems(
     root: &Path,
+    scene_folder: &str,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
@@ -19,7 +20,10 @@ pub(crate) fn scene_problems(
     checks: &mut ImportChecks,
 ) -> Vec<ValidationProblem> {
     shared_scene_problems(
-        Some(root),
+        engine_sprite::project_checks::ScenePlace {
+            root: Some(root),
+            folder: Some(scene_folder),
+        },
         doc,
         registry,
         prefabs,

@@ -1256,8 +1256,10 @@ impl Session {
             ),
             "scene_validate" => {
                 let _: Empty = arguments(args)?;
+                let folder = self.scene_folder();
                 let problems = crate::validate::scene_problems(
                     &self.root,
+                    &folder,
                     &self.doc,
                     &self.registry,
                     &self.prefabs,

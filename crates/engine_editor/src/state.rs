@@ -1458,13 +1458,24 @@ impl StudioState {
                 &behavior,
                 &mut problems,
             );
+            engine_script::camera::shake_validation(
+                &self.doc,
+                &self.registry,
+                &self.prefabs,
+                &behavior,
+                &mut problems,
+            );
             self.problems = problems;
         }
         #[cfg(not(target_family = "wasm"))]
         {
             let root = self.validation_root();
+            let folder = self.scene_folder();
             self.problems = engine_sprite::project_checks::scene_problems(
-                root.as_deref(),
+                engine_sprite::project_checks::ScenePlace {
+                    root: root.as_deref(),
+                    folder: folder.as_deref(),
+                },
                 &self.doc,
                 &self.registry,
                 &self.prefabs,

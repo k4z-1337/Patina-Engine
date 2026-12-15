@@ -66,6 +66,11 @@ fn a_layer_with_its_own_tileset_exports_from_both_hosts() {
     let revision = bind_and_paint(&mut c, Vec::new());
     let plan = export(&mut c, &revision, true);
     assert_eq!(plan["ready"], true, "{plan}");
+    let problems = c.call("scene_validate", json!({}), true)["problems"].clone();
+    assert!(
+        !problems.to_string().contains("scene.tileset_unusable"),
+        "{problems}"
+    );
     let receipt = export(&mut c, &revision, false);
     assert_eq!(receipt["message"], Value::Null, "{receipt}");
     drop(c);
@@ -105,6 +110,14 @@ fn a_tile_outside_its_image_or_a_missing_image_is_refused_in_both_hosts() {
         }
         let plan = export(&mut c, &revision, true);
         let refused = export(&mut c, &revision, false);
+        // Validation says so before an export is tried, in export's words, in both hosts.
+        let validated: Vec<Value> = c.call("scene_validate", json!({}), true)["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["code"] == "scene.tileset_unusable")
+            .cloned()
+            .collect();
         drop(c);
         let message = refused["message"].as_str().unwrap_or_default().to_owned();
         match case {
@@ -122,6 +135,19 @@ fn a_tile_outside_its_image_or_a_missing_image_is_refused_in_both_hosts() {
             plan["message"],
             json!(message),
             "{case}: preflight refuses it too"
+        );
+        assert_eq!(validated.len(), 1, "{case}: {validated:?}");
+        assert_eq!(validated[0]["message"], json!(message), "{case}");
+        assert_eq!(validated[0]["severity"], "error", "{case}");
+        let mut studio = super::uncompilable_script::studio(root);
+        studio.refresh_validation();
+        let in_studio: Vec<Value> = super::uncompilable_script::studio_problems(&studio)
+            .into_iter()
+            .filter(|p| p["code"] == "scene.tileset_unusable")
+            .collect();
+        assert_eq!(
+            in_studio, validated,
+            "{case}: Studio's Problems list says the same"
         );
         assert_eq!(studio_export_in_folder(root), Err(message), "{case}");
         assert!(!root.join("exports").exists(), "{case}: nothing is written");

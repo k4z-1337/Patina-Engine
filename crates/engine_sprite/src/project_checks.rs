@@ -15,7 +15,7 @@ use crate::project::export;
 use engine_scene::preview::{
     ASSET_MISSING, ASSET_TOO_LARGE, ASSET_UNREADABLE, MATERIAL_FILE_MISSING, MATERIAL_INVALID,
     ProblemDiagnostic, ProblemFinding, ProblemSeverity, ProblemSize, SOUND_SIDECAR_UNUSABLE,
-    SceneValidator, ScriptCheck, ValidationProblem, validate_scene,
+    SceneValidator, ScriptCheck, TILESET_UNUSABLE, ValidationProblem, validate_scene,
 };
 use engine_scene::sprite_source::{self, SpriteSource, TileSource};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
@@ -227,9 +227,10 @@ impl ImportChecks {
 /// compiled copy `held` returns (Studio: the copy its Play registers; none in MCP). Any other
 /// is missing unless it is a regular file in the project at `root`, which is read and compiled
 /// as export reads and compiles it ([`crate::project::export::read_script`],
-/// [`engine_script::scene_play::compiled_scripts`]).
+/// [`engine_script::scene_play::compiled_scripts`]). Layers drawn from their own tileset are
+/// judged as export judges them ([`tileset_problems`]), from the map's folder in `place`.
 pub fn scene_problems<'a>(
-    root: Option<&Path>,
+    place: ScenePlace<'_>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
@@ -238,7 +239,7 @@ pub fn scene_problems<'a>(
     checks: &mut ImportChecks,
 ) -> Vec<ValidationProblem> {
     let mut problems = validate_scene(doc, registry, prefabs, validators);
-    let root = root.filter(|r| r.exists());
+    let root = place.root.filter(|r| r.exists());
     let mut compiled = BTreeMap::new();
     let mut check = |used: &BTreeSet<String>| {
         let (known, disk) = project_scripts(root, used, held);
@@ -251,10 +252,49 @@ pub fn scene_problems<'a>(
         None => compiled.get(rel),
     };
     engine_script::scene_play::param_validation(doc, registry, prefabs, &behavior, &mut problems);
+    engine_script::camera::shake_validation(doc, registry, prefabs, &behavior, &mut problems);
     if let Some(root) = root {
         asset_problems(root, doc, registry, prefabs, checks, &mut problems);
+        tileset_problems(root, place.folder, doc, &mut problems);
     }
     problems
+}
+
+/// Where a map is: the root of the project it belongs to, if any, and its own project-relative
+/// folder (`""` at the root), which its layers' tileset paths are relative to, when its file is
+/// in the project.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScenePlace<'a> {
+    /// The project's root folder.
+    pub root: Option<&'a Path>,
+    /// The map's folder in the project.
+    pub folder: Option<&'a str>,
+}
+
+/// One [`TILESET_UNUSABLE`] problem when export would refuse `doc`'s own-tileset layers
+/// ([`export::own_tilesets`], export's own reading and words), whose map is in `scene_folder`
+/// of the project at `root` (`None`: not in the project).
+pub fn tileset_problems(
+    root: &Path,
+    scene_folder: Option<&str>,
+    doc: &SceneDocument,
+    out: &mut Vec<ValidationProblem>,
+) {
+    if let Err(why) = export::own_tilesets(root, scene_folder, doc) {
+        out.push(ValidationProblem {
+            code: Some(TILESET_UNUSABLE),
+            diagnostic: None,
+            asset_kind: None,
+            parameter: None,
+            material: None,
+            size: None,
+            finding: None,
+            severity: ProblemSeverity::Error,
+            message: why,
+            entity: None,
+            asset_ref: None,
+        });
+    }
 }
 
 /// What validation knows about each script in `used`: held ones as the host judges them, the

@@ -78,3 +78,51 @@ fn an_agent_authors_the_scene_s_camera_shakes_as_studio_does() {
     let read = c.call("scene_properties", json!({}), true);
     assert!(read["properties"].get("camera_shakes").is_none());
 }
+
+/// A script that shakes the camera with a written preset the scene lacks is a warning in
+/// `scene_validate` and in Studio's Problems list alike, until the scene names it.
+#[test]
+fn validation_names_a_shake_preset_the_scene_lacks_in_both_hosts() {
+    let project = super::meadowbrook::meadowbrook_copy();
+    let root = project.path();
+    let guide = root.join("behaviors/guide.pscript");
+    let source = std::fs::read_to_string(&guide).unwrap().replace(
+        "  on interact(player)\n",
+        "  on interact(player)\n    do patina.camera_shake(to: player, preset: \"quake\")\n",
+    );
+    std::fs::write(&guide, source).unwrap();
+    let shakes = |c: &mut Client| -> Vec<Value> {
+        c.call("scene_validate", json!({}), true)["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["code"] == "scene.camera_shake_unknown")
+            .cloned()
+            .collect()
+    };
+    let mut c = super::meadowbrook::open(root, true);
+    let warned = shakes(&mut c);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(warned[0]["severity"], "warning");
+    assert_eq!(warned[0]["asset_ref"], "behaviors/guide.pscript");
+    let message = warned[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("preset \"quake\" at line 6, which is not one of this scene's camera shakes (it has none)"),
+        "{message}"
+    );
+    let studio = super::uncompilable_script::studio(root);
+    let in_studio: Vec<Value> = super::uncompilable_script::studio_problems(&studio)
+        .into_iter()
+        .filter(|p| p["code"] == "scene.camera_shake_unknown")
+        .collect();
+    assert_eq!(in_studio, warned, "Studio's Problems list says the same");
+    // Once the scene names it, neither host warns.
+    c.call(
+        "transaction_apply",
+        json!({"label": "Quake", "expected_revision": "0", "dry_run": false,
+               "edits": [{"op": "scene.property.set", "field": "camera_shakes",
+                          "value": {"quake": {"kind": "kick", "x": [2], "hold_ticks": 2}}}]}),
+        true,
+    );
+    assert_eq!(shakes(&mut c), Vec::<Value>::new());
+}

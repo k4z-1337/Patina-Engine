@@ -7,9 +7,18 @@
 //! `engine_camera::ScreenShake`, stepped once per script tick by [`SceneCamera::play`], so both
 //! hosts show the same offset after the same script tick, whatever their frame pacing. The
 //! offset moves only the view: nothing reads it back into simulation.
-use crate::{ScriptCameraCue, ScriptCameraKind, TickOutcome, scene_play::SCRIPT_HZ};
+use crate::{
+    CAMERA_SHAKE_ACTION, CompiledBehavior, ScriptCameraCue, ScriptCameraKind, ScriptValue,
+    TickOutcome,
+    compiler::{IrExprKind, IrStmt},
+    scene_play::SCRIPT_HZ,
+};
 use engine_camera::{NamedShake, ScreenShake, ShakeConfig, ShakeLevel, ShakeProfile, ShakeStart};
 use engine_scene::SceneDocument;
+use engine_scene::{
+    ComponentRegistry, PrefabRegistry,
+    preview::{CAMERA_SHAKE_UNKNOWN, ProblemSeverity, ValidationProblem},
+};
 use glam::Vec2;
 
 /// A shake a cue started, for the host's log.
@@ -133,6 +142,118 @@ impl SceneCamera {
     }
 }
 
+/// The preset names `behavior` passes to `patina.camera_shake` as written text, with the
+/// 1-based line of each call, in handler then procedure order. A name computed at run time is
+/// not listed: only Play can know it.
+#[must_use]
+pub fn written_presets(behavior: &CompiledBehavior) -> Vec<(String, u32)> {
+    fn walk(body: &[IrStmt], out: &mut Vec<(String, u32)>) {
+        for stmt in body {
+            match stmt {
+                IrStmt::Action {
+                    action_id,
+                    args,
+                    span,
+                    ..
+                } if action_id == CAMERA_SHAKE_ACTION => {
+                    for (name, arg) in args {
+                        if name == "preset"
+                            && let IrExprKind::Const(ScriptValue::Text(preset)) = &arg.kind
+                        {
+                            out.push((preset.clone(), span.line));
+                        }
+                    }
+                }
+                IrStmt::Repeat { body, .. } => walk(body, out),
+                IrStmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    walk(then_branch, out);
+                    walk(else_branch, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for handler in behavior.handlers.values() {
+        walk(&handler.body, &mut out);
+    }
+    for proc in behavior.procs.values() {
+        walk(&proc.body, &mut out);
+    }
+    out
+}
+
+/// One [`CAMERA_SHAKE_UNKNOWN`] warning for each written preset name (see [`written_presets`])
+/// an entity's behavior script shakes the camera with that `doc`'s camera shakes do not have.
+/// `behavior` gives the compiled script for a path, as validation judges it. A scene whose
+/// `camera_shakes` does not read is left to that property's own check.
+pub fn shake_validation<'a>(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    behavior: &dyn Fn(&str) -> Option<&'a CompiledBehavior>,
+    out: &mut Vec<ValidationProblem>,
+) {
+    let Ok(profile) = engine_scene::camera_shakes::profile(doc) else {
+        return;
+    };
+    let default = registry.get("patina.behavior").and_then(|d| {
+        (d.default_json)()
+            .get("asset")
+            .and_then(|a| a.as_str().map(str::to_owned))
+    });
+    for (&id, record) in &doc.entities {
+        let Ok(resolved) = record.resolve_components(registry, prefabs) else {
+            continue;
+        };
+        let Some(component) = resolved.get("patina.behavior") else {
+            continue;
+        };
+        let asset = match component.get("asset") {
+            Some(serde_json::Value::String(asset)) => asset.clone(),
+            None => match &default {
+                Some(asset) => asset.clone(),
+                None => continue,
+            },
+            Some(_) => continue,
+        };
+        let Some(compiled) = behavior(&asset) else {
+            continue;
+        };
+        for (preset, line) in written_presets(compiled) {
+            if profile.get(&preset).is_some() {
+                continue;
+            }
+            let names: Vec<&str> = profile.0.keys().map(String::as_str).collect();
+            let has = if names.is_empty() {
+                "it has none".to_owned()
+            } else {
+                names.join(", ")
+            };
+            out.push(ValidationProblem {
+                severity: ProblemSeverity::Warning,
+                message: format!(
+                    "Entity #{}'s script `{asset}` shakes the camera with preset \"{preset}\" at line {line}, which is not one of this scene's camera shakes ({has}). Add it to the scene property camera_shakes, or Play and the game report the shake and do not play it.",
+                    id.0
+                ),
+                entity: Some(id),
+                asset_ref: Some(asset.clone()),
+                code: Some(CAMERA_SHAKE_UNKNOWN),
+                diagnostic: None,
+                asset_kind: None,
+                parameter: None,
+                material: None,
+                size: None,
+                finding: None,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +354,70 @@ end
                 .unwrap_err()
                 .ends_with("camera_shakes property is invalid (hold_ticks is 1)")
         );
+    }
+
+    /// The written preset names are found with their lines, and validation warns about the
+    /// one the scene lacks, on the entity the script is attached to.
+    #[test]
+    fn validation_names_a_written_preset_the_scene_lacks() {
+        let compiled = compile_pscript(
+            "behaviors/drum.pscript",
+            DRUM,
+            &BehaviorRegistry::with_patina_defaults(),
+        );
+        let artifact = compiled.artifact.unwrap();
+        assert_eq!(
+            written_presets(&artifact),
+            [
+                ("bump".to_owned(), 3),
+                ("bump".to_owned(), 4),
+                ("quake".to_owned(), 5)
+            ]
+        );
+        let mut registry = engine_scene::ComponentRegistry::with_engine_defaults();
+        registry.register(crate::patina_behavior_descriptor());
+        let prefabs = engine_scene::PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Drum", 16);
+        doc.properties.insert(
+            engine_scene::camera_shakes::FIELD.into(),
+            json!({"bump": {"kind": "kick", "x": [3], "hold_ticks": 2}}),
+        );
+        let id = doc.allocate_entity_id();
+        doc.entities.insert(
+            id,
+            engine_scene::EntityRecord {
+                extra: Default::default(),
+                id,
+                prefab: None,
+                components: [(
+                    "patina.behavior".to_owned(),
+                    json!({"asset": "behaviors/drum.pscript"}),
+                )]
+                .into(),
+            },
+        );
+        let behavior = |rel: &str| (rel == "behaviors/drum.pscript").then_some(&artifact);
+        let mut problems = Vec::new();
+        shake_validation(&doc, &registry, &prefabs, &behavior, &mut problems);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].code, Some(CAMERA_SHAKE_UNKNOWN));
+        assert_eq!(problems[0].entity, Some(id));
+        assert_eq!(
+            problems[0].message,
+            format!(
+                "Entity #{}'s script `behaviors/drum.pscript` shakes the camera with preset \"quake\" at line 5, which is not one of this scene's camera shakes (bump). Add it to the scene property camera_shakes, or Play and the game report the shake and do not play it.",
+                id.0
+            )
+        );
+        // Once the scene has it, nothing is reported.
+        doc.properties.insert(
+            engine_scene::camera_shakes::FIELD.into(),
+            json!({"bump": {"kind": "kick", "x": [3], "hold_ticks": 2},
+                   "quake": {"kind": "kick", "x": [1], "hold_ticks": 2}}),
+        );
+        problems.clear();
+        shake_validation(&doc, &registry, &prefabs, &behavior, &mut problems);
+        assert_eq!(problems, []);
     }
 
     trait ErrOrDefault {

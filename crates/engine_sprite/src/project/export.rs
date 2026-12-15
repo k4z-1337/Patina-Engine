@@ -608,6 +608,67 @@ fn macos_info_plist(bundle_name: &str, executable: &str) -> String {
     )
 }
 
+/// A painted layer's own tileset image, as export reads and carries it.
+pub struct OwnTileset {
+    /// The layer's name.
+    pub layer: String,
+    /// The image's project path.
+    pub path: String,
+    /// The SHA-256 of the bytes read, in hex.
+    pub digest: String,
+}
+
+/// The tileset images of `doc`'s layers drawn from their own tileset
+/// (`engine_tilemap::starter::draws_with_own_tileset`), in layer order, as export reads them:
+/// each path resolved from `scene_folder` (the map's project-relative folder; `None` when the
+/// map is not in the project) inside `root`, read under the asset cap and checked as a PNG.
+/// Every painted tile must be a cell of its image, or the game would draw what Studio skips.
+/// Validation reports the same refusal ([`engine_scene::preview::TILESET_UNUSABLE`]).
+///
+/// # Errors
+/// The first layer whose image cannot be read, or which paints outside it, named.
+pub fn own_tilesets(
+    root: &Path,
+    scene_folder: Option<&str>,
+    doc: &SceneDocument,
+) -> Result<Vec<OwnTileset>, String> {
+    let mut out = Vec::new();
+    let mut image_px = BTreeMap::new();
+    for layer in doc
+        .tile_layers
+        .iter()
+        .filter(|l| engine_tilemap::starter::draws_with_own_tileset(l))
+    {
+        let rel = layer.tileset_rel_path.as_deref().unwrap_or_default();
+        let folder = scene_folder.ok_or_else(|| {
+            format!(
+                "Layer {}: tileset {rel} is relative to the map's folder, which is not in the project. Save the map inside the project folder.",
+                layer.name
+            )
+        })?;
+        let path = engine_scene::project_path::resolve_rel(folder, rel)
+            .map_err(|e| format!("Layer {}: tileset {rel}: {e}", layer.name))?;
+        let max = usize::try_from(MAX_ASSET_FILE_BYTES)
+            .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
+        let bytes = files::read(root, &path, max)
+            .map_err(|e| format!("Layer {}: tileset {path}: {e}", layer.name))?;
+        let png = engine_assets::validate_png_chunk_framing(&bytes).map_err(|e| {
+            format!(
+                "Layer {}: tileset {path} is not a PNG image: {e}",
+                layer.name
+            )
+        })?;
+        image_px.insert(layer.name.clone(), glam::UVec2::new(png.width, png.height));
+        out.push(OwnTileset {
+            layer: layer.name.clone(),
+            path,
+            digest: sha256_hex(&bytes),
+        });
+    }
+    engine_tilemap::starter::own_tileset_project(doc, &image_px)?;
+    Ok(out)
+}
+
 /// What an export carries, checked without writing anything.
 struct Prepared {
     source_paths: BTreeSet<String>,
@@ -638,46 +699,18 @@ fn prepare(
     // A layer with its own tileset is drawn from that image, as Studio draws it: the export
     // carries the image under its project path, and the game's scene names it so.
     let mut tilesets = BTreeMap::new();
-    let mut image_px = BTreeMap::new();
-    for layer in doc
-        .tile_layers
-        .iter()
-        .filter(|l| engine_tilemap::starter::draws_with_own_tileset(l))
-    {
-        let rel = layer.tileset_rel_path.as_deref().unwrap_or_default();
-        let folder = scene_folder.ok_or_else(|| {
-            format!(
-                "Layer {}: tileset {rel} is relative to the map's folder, which is not in the project. Save the map inside the project folder.",
-                layer.name
-            )
-        })?;
-        let path = engine_scene::project_path::resolve_rel(folder, rel)
-            .map_err(|e| format!("Layer {}: tileset {rel}: {e}", layer.name))?;
-        let max = usize::try_from(MAX_ASSET_FILE_BYTES)
-            .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
-        let bytes = files::read(&root, &path, max)
-            .map_err(|e| format!("Layer {}: tileset {path}: {e}", layer.name))?;
-        let png = engine_assets::validate_png_chunk_framing(&bytes).map_err(|e| {
-            format!(
-                "Layer {}: tileset {path} is not a PNG image: {e}",
-                layer.name
-            )
-        })?;
-        image_px.insert(layer.name.clone(), glam::UVec2::new(png.width, png.height));
-        let digest = sha256_hex(&bytes);
+    for own in own_tilesets(&root, scene_folder, doc)? {
         if verified
-            .insert(path.clone(), digest.clone())
-            .is_some_and(|old| old != digest)
+            .insert(own.path.clone(), own.digest.clone())
+            .is_some_and(|old| old != own.digest)
         {
-            return Err(format!("{path} changed during export; retry"));
+            return Err(format!("{} changed during export; retry", own.path));
         }
-        if source_paths.insert(path.clone()) {
+        if source_paths.insert(own.path.clone()) {
             artwork += 1;
         }
-        tilesets.insert(layer.name.clone(), path);
+        tilesets.insert(own.layer, own.path);
     }
-    // Every painted tile must be a cell of its image, or the game would draw what Studio skips.
-    engine_tilemap::starter::own_tileset_project(doc, &image_px)?;
     // Painted tile layers without their own tileset draw with Studio's starter art, which the
     // export carries.
     let starter_tiles = engine_tilemap::starter::starter_project(doc)?;

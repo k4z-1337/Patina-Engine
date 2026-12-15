@@ -242,6 +242,20 @@ pub const ASSET_UNREADABLE: &str = "scene.asset_unreadable";
 /// `sound_sidecar`, and the message carries export's reason.
 pub const SOUND_SIDECAR_UNUSABLE: &str = "scene.sound_sidecar_unusable";
 
+/// Problem code: an entity's behavior script shakes the camera
+/// (`patina.camera_shake(preset: "name")`) with a written preset name that is not one of the
+/// scene's camera shakes (the scene property `camera_shakes`), so Play and the exported game
+/// report the cue and do not shake. A warning: the scene still plays and exports. `entity` is
+/// the entity and `asset_ref` the script's path; the message names the preset and its line.
+pub const CAMERA_SHAKE_UNKNOWN: &str = "scene.camera_shake_unknown";
+
+/// Problem code: a painted layer drawn from its own tileset image (Set tileset) cannot be
+/// exported as Studio draws it: the map is not in the project, or the image is missing,
+/// unreadable, too large or not a PNG, or smaller than one tile, or a painted tile is not a cell
+/// of it (Studio skips that tile). Export refuses the scene with the same words, which name the
+/// layer and its tileset. Reported once, for the first such layer, as export reports it.
+pub const TILESET_UNUSABLE: &str = "scene.tileset_unusable";
+
 /// Problem code: an entity is destructible but has no `engine.transform`, so it has nowhere to
 /// stand: Play does not stand it and export refuses the scene, before it judges anything else
 /// about the destructible. `entity` is the entity.
