@@ -435,6 +435,8 @@ mod unreadable_files;
 #[path = "cases/validate_apply.rs"]
 mod validate_apply;
 
+#[path = "cases/behavior_attach.rs"]
+mod behavior_attach;
 #[path = "cases/brush_footprint.rs"]
 mod brush_footprint;
 #[path = "cases/group_delete.rs"]

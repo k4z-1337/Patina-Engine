@@ -8715,6 +8715,19 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Still direct: the new-map template's player spawn (applied to a fresh document before its history begins), and behaviour attach and detach (next).
     - README verified unaffected.
 
+204. **Goal 1 Phase 0: Studio's behaviour attach and detach run the shared edits.**
+    - Attaching a script (an existing one, or the scene half of a starter template) writes `patina.behavior` whole, as Studio always did, dropping an old behaviour's params. As one `SceneEdit::execute_all` entry, it is:
+      - `component.remove` of `patina.behavior` when the entity has one;
+      - then `component.set` of its `asset`.
+    - Detaching is `component.remove`. Detaching a behaviour the entity lacks now records nothing; before, it recorded an entry that changed nothing.
+    - Labels are unchanged ("Attach behavior `…` to #n", "Remove behavior from #n").
+    - `SetEntityBehaviorCommand` stays public but unused by Studio.
+    - Proof: `behavior_attach.rs`:
+      - Studio sets params, re-attaches (params dropped), attaches to another entity, detaches, and detaches again (no entry), with the labels checked. Its map saves byte-identical text to an agent's same edits.
+      - Undo takes the re-attach back in one step, params and all.
+    - The template's script file is still Studio's own draft. Creating a script over MCP is `project_file_edit`.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8736,7 +8749,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Group delete is `entities.delete` for both (item 201).
    - Brush footprint and stamp paste run `tile.paint` edits (item 202).
    - Prefab place, single drag and single Delete run the shared edits (item 203).
-   - Phase 0 next: behaviour attach and detach onto `component.set`/`component.remove` of `patina.behavior` (recover already shares `RecoverMapCommand` with MCP's `scene_recover`).
+   - Behaviour attach and detach run the shared edits (item 204). Recover already shares `RecoverMapCommand` with MCP's `scene_recover`. Every Studio map edit now goes through `SceneEdit`, except the new-map template's player spawn on a fresh document.
+   - Phase 0 next: the rest of ADR-0014 Phases 0–2, in the ADR's order.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

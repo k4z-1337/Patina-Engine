@@ -32,8 +32,7 @@ use crate::sample::{
     PlayerSpawn, SampleNpc, SampleProp, build_meadowbrook_sample_scene, register_studio_sample_pack,
 };
 use crate::script_workspace::{
-    BehaviorTemplateKind, ScriptDocument, ScriptViewMode, ScriptWorkspaceState,
-    SetEntityBehaviorCommand, WorkspaceSurface,
+    BehaviorTemplateKind, ScriptDocument, ScriptViewMode, ScriptWorkspaceState, WorkspaceSurface,
 };
 
 /// The prefab Place has selected in a fresh session, and again after opening another project.
@@ -4955,9 +4954,7 @@ impl StudioState {
             .ensure_template_script(template, slug_opt.as_deref());
         #[cfg(not(target_family = "wasm"))]
         self.expect_script_file(&path);
-        let cmd = SetEntityBehaviorCommand::attach(entity_id, path.clone());
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        self.set_behavior(entity_id, Some(&path))?;
         self.scripts.owner_entity = Some(entity_id);
         self.scripts.active_script = Some(path.clone());
         self.files.register_script_entry(&path, false);
@@ -4981,9 +4978,7 @@ impl StudioState {
         asset_path: &str,
     ) -> Result<(), SceneSdkError> {
         self.guard_not_playing("Attach Existing Behavior")?;
-        let cmd = SetEntityBehaviorCommand::attach(entity_id, asset_path);
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        self.set_behavior(entity_id, Some(asset_path))?;
         self.scripts.owner_entity = Some(entity_id);
         self.scripts.active_script = Some(asset_path.to_owned());
         self.e1_progress.edited_inspector = true;
@@ -4997,11 +4992,56 @@ impl StudioState {
         entity_id: SceneEntityId,
     ) -> Result<(), SceneSdkError> {
         self.guard_not_playing("Remove Behavior")?;
-        let cmd = SetEntityBehaviorCommand::detach(entity_id);
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        self.set_behavior(entity_id, None)?;
         self.refresh_validation();
         Ok(())
+    }
+
+    /// Attaches script `asset` to `entity_id` as its whole `patina.behavior` (dropping the old
+    /// behaviour's params), or removes it, as one undo entry of the shared edits MCP sends:
+    /// `component.remove` of `patina.behavior` when the entity has one, then `component.set` of
+    /// its `asset`. Removing a behaviour the entity does not have records nothing.
+    fn set_behavior(
+        &mut self,
+        entity_id: SceneEntityId,
+        asset: Option<&str>,
+    ) -> Result<(), SceneSdkError> {
+        const BEHAVIOR: &str = "patina.behavior";
+        let record = self
+            .doc
+            .entity(entity_id)
+            .ok_or(SceneSdkError::UnknownEntity(entity_id.0))?;
+        let mut edits = Vec::new();
+        if record.components.contains_key(BEHAVIOR) {
+            edits.push(SceneEdit::RemoveComponent {
+                entity: entity_id,
+                component: BEHAVIOR.into(),
+            });
+        }
+        let label = match asset {
+            Some(asset) => {
+                edits.push(SceneEdit::Set {
+                    entity: entity_id,
+                    component: BEHAVIOR.into(),
+                    field: "asset".into(),
+                    value: json!(asset),
+                });
+                format!("Attach behavior `{asset}` to #{}", entity_id.0)
+            }
+            None => format!("Remove behavior from #{}", entity_id.0),
+        };
+        if edits.is_empty() {
+            return Ok(());
+        }
+        SceneEdit::execute_all(
+            &edits,
+            &label,
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            None,
+        )
     }
 
     /// Opens `asset_path` in the Script Workspace for `entity_id` (and registers/focuses its persistent Document Tab!).

@@ -181,6 +181,9 @@ impl BehaviorTemplateKind {
 }
 
 /// Reversible `EditorCommand` that attaches, updates, or removes `"patina.behavior"` on a `SceneEntityId`.
+///
+/// Studio no longer uses it: its attach and detach run the shared `component.remove` and
+/// `component.set` edits MCP sends. It stays public for code that builds it.
 #[derive(Debug, Clone)]
 pub struct SetEntityBehaviorCommand {
     entity_id: SceneEntityId,
