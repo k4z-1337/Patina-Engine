@@ -4689,16 +4689,22 @@ impl StudioState {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    /// Logs a game-menu change, as the exported game prints it, and each caption cue of a page
+    /// Shares kept answers with scripts on close. Logs each change and each caption cue of a page
     /// shown as not played: a scene cannot name the sound a menu cue is yet.
     fn report_game_menu(&mut self, change: Option<engine_ui::accessibility::pause::MenuChange>) {
-        let (Some(change), Some(menu)) =
-            (change, self.pie.as_ref().and_then(|p| p.game_menu.as_ref()))
-        else {
+        let (Some(change), Some(pie)) = (change, self.pie.as_mut()) else {
             return;
         };
-        let page = menu.menu().page().to_owned();
-        let cues: Vec<String> = menu.menu().cues().into_iter().map(str::to_owned).collect();
+        let Some(detached) = pie.game_menu.as_ref() else {
+            return;
+        };
+        let menu = detached.menu();
+        if change == engine_ui::accessibility::pause::MenuChange::Closed {
+            pie.script_runtime
+                .set_menu_answers(menu.session().answers().clone());
+        }
+        let page = menu.page().to_owned();
+        let cues: Vec<String> = menu.cues().into_iter().map(str::to_owned).collect();
         self.log(
             LogLevel::Info,
             format!("Game menu {}: page {page}", change.as_str()),
@@ -7890,5 +7896,55 @@ mod play_snapshot_tests {
             assert_eq!(e, u, "step {step}");
         }
         assert_ne!(unchanged.first(), unchanged.last(), "the walk moves");
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn menu_answer_pair_in_studio_play() {
+    use engine_ui::accessibility::{Input, pause::MenuChange};
+    let mut studio = StudioState::new_with_sample();
+    studio.doc.properties.insert(
+        "accessible_menu".into(),
+        serde_json::from_str(include_str!("../../../testdata/accessibility/menu.json")).unwrap(),
+    );
+    studio.start_play().unwrap();
+    let runtime = &mut studio.pie.as_mut().unwrap().script_runtime;
+    let source = include_str!("../../../testdata/accessibility/menu_answers.pscript");
+    let compiled = engine_script::compile_pscript(
+        "reader.pscript",
+        source,
+        &engine_script::scene_play::script_registry(),
+    );
+    let reader = SceneEntityId(98765);
+    runtime.register_behavior(compiled.artifact.expect("compiled reader"));
+    runtime
+        .spawn_instance(reader.0, "reader.pscript", Default::default())
+        .unwrap();
+    let read = |studio: &mut StudioState| studio.interact_with_entity_in_play(reader).unwrap().1;
+    assert_eq!(read(&mut studio), "absent");
+    for (input, expected, via_page) in [
+        (None, "Ari", true),
+        (Some(" Zoë "), " Zoë ", false),
+        (Some(""), "cleared", true),
+    ] {
+        assert_eq!(studio.game_menu_key(), Some(MenuChange::Opened));
+        if let Some(text) = input {
+            studio
+                .game_menu_act("name", Input::SetValue { value: text.into() })
+                .unwrap();
+        }
+        if via_page {
+            assert_eq!(
+                studio.game_menu_act("speak", Input::Activate).unwrap(),
+                Some(MenuChange::Page)
+            );
+            assert_eq!(studio.game_menu_back(), Some(MenuChange::Page));
+            assert_eq!(studio.game_menu_back(), Some(MenuChange::Closed));
+        } else {
+            assert_eq!(studio.game_menu_key(), Some(MenuChange::Closed));
+        }
+        assert!(!studio.game_menu_open());
+        assert_eq!(read(&mut studio), expected);
     }
 }

@@ -2,4 +2,4 @@
 {"kind":"tick","tick":1,"input":{"movement":[1.0,0.0]}}
 {"kind":"tick","tick":11,"input":{"movement":[0.0,0.0]}}
 {"kind":"tick","tick":30,"intents":[{"action":"interact","target":2}]}
-{"kind":"tick","tick":60,"digest":"8aa5f7dde5cd864be8dedfdb2b68004f9f026c7f9261e7bd7da9891e5ef386d1"}
+{"kind":"tick","tick":60,"digest":"55539ec44c1d595bff1d055c856275f8cdae173f069f876db6f4c74ab5a38df8"}

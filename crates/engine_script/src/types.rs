@@ -330,6 +330,9 @@ pub struct ScriptProjectManifest {
     pub queries: Vec<QueryDescriptor>,
 }
 
+pub(crate) const HAS_MENU_ANSWER: &str = "patina.has_menu_answer";
+pub(crate) const MENU_ANSWER: &str = "patina.menu_answer";
+
 /// ID of the built-in camera cue action `patina.camera_shake(to: Entity, preset: Text)`.
 ///
 /// The runtime stages it as a recipient-scoped [`crate::runtime::ScriptCameraCue`] in
@@ -365,6 +368,7 @@ impl BehaviorRegistry {
     }
 
     /// Creates a registry populated with Patina's game-agnostic core primitives:
+    /// - Shared-world queries `patina.has_menu_answer` and `patina.menu_answer` for kept text
     /// - Trigger `patina.interact(player: Entity)` (alias `interact`)
     /// - Trigger `patina.enter_zone(player: Entity)` (alias `enter_zone`)
     /// - Action `patina.show_dialogue(text: Text, to: Entity)` (`say <text> to <player>`)
@@ -372,6 +376,42 @@ impl BehaviorRegistry {
     ///   ([`CAMERA_SHAKE_ACTION`]). Preset names are game data; the engine ships none.
     pub fn with_patina_defaults() -> Self {
         let mut reg = Self::new();
+        for (id, return_type, label, help) in [
+            (
+                HAS_MENU_ANSWER,
+                ScriptType::Bool,
+                "Has menu answer",
+                "True if the game menu kept this text field when it closed, including an empty value or unchanged default. False for a missing page, key or answer.",
+            ),
+            (
+                MENU_ANSWER,
+                ScriptType::Text,
+                "Menu answer",
+                "Reads the exact text kept when the game menu closed. Returns empty text if absent. Use patina.has_menu_answer to distinguish a kept empty value.",
+            ),
+        ] {
+            reg.register_query(QueryDescriptor {
+                id: id.into(),
+                params: [
+                    ("page", "Menu page ID."),
+                    ("key", "Text input ID on that page."),
+                ]
+                .into_iter()
+                .map(|(name, help)| ParamSpec {
+                    name: name.into(),
+                    ty: ScriptType::Text,
+                    default_value: None,
+                    help: help.into(),
+                })
+                .collect(),
+                return_type,
+                label: label.into(),
+                help: help.into(),
+                provider: "patina.core 0.1".into(),
+                access: AccessFootprint::SharedWorld,
+                registered_by: "engine_script::with_patina_defaults".into(),
+            });
+        }
         reg.register_trigger(TriggerDescriptor {
             id: "patina.interact".to_owned(),
             alias: Some("interact".to_owned()),

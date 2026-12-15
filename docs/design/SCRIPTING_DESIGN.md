@@ -144,6 +144,28 @@ Studio generates cards, autocomplete, pickers and diagnostics from these descrip
 
 ## Scene hosts
 
+After a game menu closes, scripts in desktop Studio Play and in an exported game can read
+the text it kept. Use the page ID and the text input ID, both of type `Text`.
+
+```text
+object Greeter
+  on interact(player)
+    if patina.has_menu_answer(page: "welcome", key: "name")
+      say patina.menu_answer(page: "welcome", key: "name") to player
+    else
+      say "Welcome, traveler!" to player
+    end
+  end
+end
+```
+
+`patina.has_menu_answer` returns `Bool`. It is true for a kept value, including a cleared field
+or the original default kept on leaving a page. `patina.menu_answer` returns the exact kept
+`Text`. Before the first close, without a menu, or for a missing page, key or answer, the
+queries return false and empty text. Both are read-only `SharedWorld` queries. They cannot
+change the menu or read an edit in progress. Search for `menu_answer` in the Studio manual
+or through MCP `docs_search` to see both signatures.
+
 Studio's Play and the exported game (`authored_scene`) host scene scripts. Each committed tick goes through the same shared code:
 - **Lines:** `say` lines are shown.
 - **Tweens:** `engine_script::tween::step` advances tweens once per script tick, on entities with `engine.tweens`.

@@ -450,6 +450,11 @@ impl ScenePlay {
         })
     }
 
+    /// Publish the menu's kept text on close, as in [`ScriptRuntime::set_menu_answers`].
+    pub fn set_menu_answers(&mut self, answers: BTreeMap<(String, String), String>) {
+        self.runtime.set_menu_answers(answers);
+    }
+
     /// Whether `entity` runs a script.
     pub fn is_scripted(&self, entity: u64) -> bool {
         self.runtime.instances().contains_key(&entity)
@@ -509,6 +514,41 @@ mod tests {
 
     const GUIDE: &str =
         include_str!("../../../tools/distribution/templates/Meadowbrook/behaviors/guide.pscript");
+
+    #[test]
+    fn menu_answer_queries_share_the_latest_snapshot() {
+        let registry = script_registry();
+        for id in ["patina.has_menu_answer", "patina.menu_answer"] {
+            assert_eq!(
+                registry.query(id).unwrap().access,
+                crate::AccessFootprint::SharedWorld
+            );
+        }
+        let source = include_str!("../../../testdata/accessibility/menu_answers.pscript");
+        let reader = Attachment {
+            entity: 2,
+            asset: "reader.pscript".into(),
+            params: BTreeMap::new(),
+        };
+        let sources = BTreeMap::from([(reader.asset.clone(), source.to_owned())]);
+        let mut play = ScenePlay::start(&sources, &[reader], 1).unwrap();
+        let read = |play: &mut ScenePlay| {
+            play.interact(2);
+            let mut outcome = play.step();
+            assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+            outcome.dialogue.remove(0).text
+        };
+        assert_eq!(read(&mut play), "absent");
+        for (value, expected) in [("Ari", "Ari"), (" Zoë ", " Zoë "), ("", "cleared")] {
+            play.set_menu_answers(BTreeMap::from([(
+                ("welcome".into(), "name".into()),
+                value.into(),
+            )]));
+            assert_eq!(read(&mut play), expected);
+        }
+        play.set_menu_answers(BTreeMap::new());
+        assert_eq!(read(&mut play), "absent");
+    }
 
     /// Its handler's `(` is left open (its first error, item 177), so the handler takes the
     /// object's `end` and the object is left open too.

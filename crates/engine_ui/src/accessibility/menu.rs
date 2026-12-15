@@ -58,7 +58,13 @@ impl MenuSession {
         }
         self.items.clear();
     }
-    /// The value typed into text input `key` of `page`, if one was typed and kept.
+    /// Text kept on leaving each page, keyed by (page ID, input ID). Includes
+    /// unchanged defaults and cleared fields. Live edits stay in the widget tree.
+    #[must_use]
+    pub fn answers(&self) -> &BTreeMap<(String, String), String> {
+        &self.answers
+    }
+    /// The last value kept for text input `key` of `page`, if any.
     pub fn answer(&self, page: &str, key: &str) -> Option<&str> {
         self.answers
             .get(&(page.to_owned(), key.to_owned()))

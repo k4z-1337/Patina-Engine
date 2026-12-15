@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use crate::ast::{BinOp, UnaryOp};
 use crate::compiler::{CompiledBehavior, IrExpr, IrExprKind, IrStmt};
 use crate::types::{
-    CAMERA_SHAKE_ACTION, DiagnosticSeverity, ScriptDiagnostic, ScriptType, ScriptValue, Span,
+    CAMERA_SHAKE_ACTION, DiagnosticSeverity, HAS_MENU_ANSWER, MENU_ANSWER, ScriptDiagnostic,
+    ScriptType, ScriptValue, Span,
 };
 
 /// Deepest a handler may nest blocks, expressions and procedure calls while it runs, whatever
@@ -459,6 +460,33 @@ impl ScriptRuntime {
     /// Registers a pure host query callback (`inventory.has_key`, etc.).
     pub fn register_query_handler(&mut self, query_id: impl Into<String>, handler: HostQueryFn) {
         self.host_queries.insert(query_id.into(), handler);
+    }
+
+    /// Replace the kept text visible to `patina.has_menu_answer` and `patina.menu_answer`.
+    /// Supply the whole (page, input) snapshot when the menu closes, before the next tick.
+    /// Like other host queries, these reads default to false and empty text before installation.
+    /// Hosts replaying a session must supply the same snapshots at the same tick boundaries.
+    pub fn set_menu_answers(&mut self, answers: BTreeMap<(String, String), String>) {
+        let answers = Arc::new(answers);
+        for id in [HAS_MENU_ANSWER, MENU_ANSWER] {
+            let answers = Arc::clone(&answers);
+            self.register_query_handler(
+                id,
+                Arc::new(move |_, args| {
+                    let (Some(ScriptValue::Text(page)), Some(ScriptValue::Text(key))) =
+                        (args.get("page"), args.get("key"))
+                    else {
+                        return Err("Pass both page and key as Text.".into());
+                    };
+                    let answer = answers.get(&(page.clone(), key.clone()));
+                    Ok(if id == HAS_MENU_ANSWER {
+                        ScriptValue::Bool(answer.is_some())
+                    } else {
+                        ScriptValue::Text(answer.cloned().unwrap_or_default())
+                    })
+                }),
+            );
+        }
     }
 
     /// Registers a host action validator (`game.open_door`, etc.; returning `Err` rolls back the invocation!).
