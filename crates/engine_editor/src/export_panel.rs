@@ -503,12 +503,7 @@ mod tests {
     /// game carries `tiles/props.png` for Decor's `../tiles/props.png` and its scene names it so.
     #[test]
     fn the_window_exports_a_layer_drawn_from_its_own_tileset() {
-        let project = tempfile::tempdir().unwrap();
-        copy(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tools/distribution/templates/Meadowbrook"),
-            project.path(),
-        );
+        let project = meadowbrook();
         std::fs::create_dir_all(project.path().join("tiles")).unwrap();
         let mut bytes = Vec::new();
         // 3 x 2 cells: Meadowbrook's Decor already paints tiles up to 6.
@@ -535,12 +530,7 @@ mod tests {
         panel
             .start_export_with(&studio, ExportTarget::Web, Ok(web.path().to_owned()))
             .unwrap();
-        let start = std::time::Instant::now();
-        while panel.busy() {
-            assert!(start.elapsed().as_secs() < 120, "export did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            panel.poll();
-        }
+        wait(&mut panel);
         assert_eq!(panel.error, None);
         let receipt = panel.receipt.clone().unwrap();
         let dir = project.path().join(receipt["directory"].as_str().unwrap());
@@ -556,72 +546,98 @@ mod tests {
         assert_eq!(decor["tileset_rel_path"], "tiles/props.png");
     }
 
-    /// Studio's Export game window exports the bundled Meadowbrook starter with the same
-    /// shared `export_scene` MCP uses, carrying its starter art and the guide's script.
-    #[test]
-    fn studio_exports_the_meadowbrook_starter_with_its_script() {
+    fn meadowbrook() -> tempfile::TempDir {
         let project = tempfile::tempdir().unwrap();
         copy(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tools/distribution/templates/Meadowbrook"),
             project.path(),
         );
-        let mut studio = StudioState::new_with_sample();
-        studio.open_project_directory(project.path()).unwrap();
-        assert_eq!(studio.doc.name, "Meadowbrook Sample");
-        let web = tempfile::tempdir().unwrap();
-        for name in [
-            "index.html",
-            "authored_scene.js",
-            "icon-192.png",
-            "icon-512.png",
-            "manifest.webmanifest",
-        ] {
-            std::fs::write(web.path().join(name), name).unwrap();
-        }
-        std::fs::write(
-            web.path().join("authored_scene_bg.wasm"),
-            b"\0asm\x01\0\0\0test",
+        project
+    }
+
+    fn mcp_export(project: &Path, target: ExportTarget, dry_run: bool) -> Value {
+        let calls = json!([{
+            "name": "scene_export",
+            "arguments": {"target": target, "dry_run": dry_run, "expected_revision": "0"}
+        }]);
+        let mut out = Vec::new();
+        engine_mcp::run_batch(
+            project,
+            Path::new("scenes/meadowbrook.scene.json"),
+            engine_mcp::Permissions {
+                write: !dry_run,
+                execute: false,
+            },
+            calls.to_string().as_bytes(),
+            &mut out,
         )
         .unwrap();
-        // Opening the window checks the scene in the background, as MCP's dry run does.
+        let [result]: [Value; 1] = serde_json::from_slice(&out).unwrap();
+        result
+    }
+
+    fn wait(panel: &mut Panel) {
+        let start = std::time::Instant::now();
+        while panel.busy() {
+            assert!(
+                start.elapsed().as_secs() < 120,
+                "export work did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            panel.poll();
+        }
+    }
+
+    fn frame(panel: &mut Panel, studio: &StudioState, ctx: &egui::Context) {
+        let mut out = ctx.run_ui(Default::default(), |ui| panel.show(ui.ctx(), studio));
+        out.textures_delta.clear();
+    }
+
+    /// A read-only MCP client and Studio's window should give the same answer even when
+    /// a player has not been built yet. Use separate projects so neither can reuse an export.
+    fn checked_panel(studio: &StudioState, agent: &Path, target: ExportTarget) -> Panel {
         let mut panel = Panel {
-            target: ExportTarget::Web,
+            target,
             ..Panel::default()
         };
         panel.open();
         let ctx = egui::Context::default();
-        let frame = |panel: &mut Panel| {
-            let mut out = ctx.run_ui(Default::default(), |ui| panel.show(ui.ctx(), &studio));
-            out.textures_delta.clear();
-        };
-        frame(&mut panel);
+        frame(&mut panel, studio, &ctx);
         assert!(panel.busy(), "the check runs off the UI thread");
-        let wait = |panel: &mut Panel| {
-            let start = std::time::Instant::now();
-            while panel.busy() {
-                assert!(
-                    start.elapsed().as_secs() < 120,
-                    "export work did not finish"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                panel.poll();
-            }
-        };
         wait(&mut panel);
-        let plan = panel.plan.clone().unwrap().unwrap();
+        let plan = panel.plan.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(plan["scripts"], json!(["behaviors/guide.pscript"]));
+        assert_eq!(plan["entities"], 11);
+        assert_eq!(plan["tile_layers"], 3);
+        let mut preview = mcp_export(agent, target, true);
         assert_eq!(
-            plan["scripts"],
-            serde_json::json!(["behaviors/guide.pscript"])
+            preview.as_object_mut().unwrap().remove("dry_run"),
+            Some(json!(true))
         );
-        assert_eq!(plan["entities"], studio.doc.entities.len());
-        frame(&mut panel);
+        assert_eq!(plan, &preview);
+        for root in [studio.files.project_root.as_deref().unwrap(), agent] {
+            assert!(!root.join("exports").exists());
+        }
+        frame(&mut panel, studio, &ctx);
         assert!(!panel.busy(), "an unchanged scene is not checked again");
+        panel
+    }
 
+    /// Studio's Export game window exports the bundled Meadowbrook starter with the same
+    /// shared `export_scene` MCP uses, carrying its starter art and the guide's script.
+    #[test]
+    fn studio_exports_the_meadowbrook_starter_with_its_script() {
+        let project = meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        assert_eq!(studio.doc.name, "Meadowbrook Sample");
+        let web = web_player();
+        let mut panel = checked_panel(&studio, meadowbrook().path(), ExportTarget::Web);
         panel
             .start_export_with(&studio, ExportTarget::Web, Ok(web.path().to_owned()))
             .unwrap();
-        frame(&mut panel);
+        frame(&mut panel, &studio, &egui::Context::default());
         wait(&mut panel);
         assert_eq!(panel.error, None);
         let receipt = panel.receipt.clone().unwrap();
@@ -642,5 +658,49 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
         assert!(scene["scripts"]["behaviors/guide.pscript"].is_string());
         assert!(dir.join("assets/patina/starter_atlas.png").is_file());
+    }
+
+    /// Run with PATINA_NATIVE_PLAYER and PATINA_WEB_PLAYER pointing at the built
+    /// authored_scene executable and web directory. Ordinary CI needs no built players.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the Linux and Web authored_scene players"]
+    fn installed_players_export_meadowbrook_identically_in_studio_and_mcp() {
+        for target in [ExportTarget::Linux, ExportTarget::Web] {
+            let project = meadowbrook();
+            let agent = meadowbrook();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(project.path()).unwrap();
+            let mut panel = checked_panel(&studio, agent.path(), target);
+            let plan = panel.plan.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(plan["ready"], true, "{plan}");
+            // Use the Export button's installed-player lookup and worker.
+            panel.start_export(&studio, target).unwrap();
+            frame(&mut panel, &studio, &egui::Context::default());
+            wait(&mut panel);
+            assert_eq!(panel.error, None);
+            let receipt = panel.receipt.unwrap();
+            let mcp = mcp_export(agent.path(), target, false);
+            assert_eq!(receipt, mcp);
+            assert_eq!(receipt["target"], target.as_str());
+            let digest = receipt["sha256"].as_str().unwrap();
+            assert_eq!(digest.len(), 64);
+            let files = receipt["files"].as_object().unwrap();
+            assert!(files.contains_key("assets/scene.json"));
+            assert!(files.contains_key("assets/patina/starter_atlas.png"));
+            let dir = receipt["directory"].as_str().unwrap();
+            let entry = Path::new(receipt["entry"].as_str().unwrap())
+                .strip_prefix(dir)
+                .unwrap();
+            assert!(files.contains_key(entry.to_str().unwrap()));
+            for path in files.keys() {
+                let bytes = |root: &Path| std::fs::read(root.join(dir).join(path)).unwrap();
+                assert!(
+                    bytes(project.path()) == bytes(agent.path()),
+                    "{target:?} {path}"
+                );
+            }
+            println!("{target:?} Meadowbrook {digest} ({} files)", files.len());
+        }
     }
 }
