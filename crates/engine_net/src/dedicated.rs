@@ -2264,6 +2264,40 @@ mod tests {
         }
     }
 
+    /// The split never removes a player's avatar to build its midpoint: replacing the avatar
+    /// itself keeps the ordinary restart, and the restarted journal still verifies.
+    #[test]
+    fn replacing_a_players_avatar_restarts_instead_of_splitting() {
+        let mut host =
+            DedicatedServerHost::with_sim("shift", Net::coop().dedicated(), world_until(3300));
+        let mut t = Scripted::default();
+        let mut p = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut p]);
+        let avatar = host.sim.controlled_entity(p.peer).unwrap();
+        // The avatar sorts first, so replacing it shifts every world entity.
+        assert_eq!(host.sim.replication().entity_ids().next(), Some(avatar));
+        for tick in 1..=5 {
+            if tick == 2 {
+                host.edit_sim(|sim| replace_entity(sim, avatar.0, 3300));
+            }
+            t.inbound = vec![p.input(tick, 50)];
+            host.step(&mut t, tick * 16);
+        }
+        assert_eq!(host.journal_error(), None);
+        assert_eq!(host.journal_restarts(), 1);
+        let loaded =
+            NetReplayJournal::from_json_str(&host.journal.to_json_string().unwrap()).unwrap();
+        assert!(loaded.frames.iter().all(|f| {
+            f.events
+                .iter()
+                .filter(|e| matches!(e, ReplayEvent::Patch { .. }))
+                .count()
+                < 2
+        }));
+        let result = verify_and_bisect_replay(&loaded);
+        assert!(result.verified, "{result:?}");
+    }
+
     #[test]
     fn shifted_edits_still_verify_after_checkpoint_eviction() {
         let mut host =

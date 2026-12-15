@@ -400,8 +400,9 @@ or a mismatched result stops verification. Capturing and comparing large checkpo
 time even for a one-byte edit.
 
 Replacing one entity in the built-in simulation can shift thousands of sorted records
-without changing checkpoint size. If the direct edit would overflow the frame, the host tries two version 4 patches. The first removes
-the departing entity in a temporary simulation. The second restores the final state.
+without changing checkpoint size. If the direct edit would overflow the frame, the host
+tries two version 4 patches. The first removes the departing entity in a temporary
+simulation. The second restores the final state.
 Both patches must fit in the remaining frame budget, including their event overhead.
 There is no simulation tick between them. The host keeps the normal restart rule
 when the pair cannot fit. It never synthesizes this intermediate state for a custom
