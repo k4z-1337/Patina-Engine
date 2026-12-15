@@ -1,10 +1,70 @@
 """Synthetic failure injection. Never enter the execution CLI or a real namespace."""
 import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch, call
 
 import netem_execution as driver
 import netem_plan as plan
+
+
+class ServiceSnapshots(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.out = Path(directory.name)
+        self.pids = {"dbzfe-server": "103\n101", "clipper serve": "202"}
+
+        def synthetic_read(*args):
+            if args[0] in ("ip", "tc"):
+                return ""
+            self.assertEqual(args[:2], ("pgrep", "-f"))
+            result = self.pids.get(args[2], 1)
+            if isinstance(result, int):
+                raise subprocess.CalledProcessError(result, args)
+            return result
+
+        reader = patch.object(driver, "read", side_effect=synthetic_read)
+        self.read = reader.start()
+        self.addCleanup(reader.stop)
+
+    def test_both_services_are_recorded_by_pid(self):
+        state = driver.snapshot(self.out, "before")
+        self.read.assert_any_call("pgrep", "-f", "dbzfe-server")
+        self.read.assert_any_call("pgrep", "-f", "clipper serve")
+        recorded = json.loads((self.out / "before.json").read_text())
+        self.assertEqual(recorded, state)
+        self.assertEqual(recorded["DBZFE"], ["101", "103"])
+        self.assertEqual(recorded["Clipper"], ["202"])
+
+    def test_missing_service_stops_and_records_the_failed_snapshot(self):
+        for name, pattern in (("DBZFE", "dbzfe-server"), ("Clipper", "clipper serve")):
+            with self.subTest(name=name):
+                original = self.pids.pop(pattern)
+                with self.assertRaisesRegex(RuntimeError, f"{name} absent"):
+                    driver.snapshot(self.out, name)
+                recorded = json.loads((self.out / f"{name}.json").read_text())
+                self.assertEqual(recorded[name], [])
+                self.pids[pattern] = original
+
+    def test_empty_output_and_query_errors_fail_closed(self):
+        self.pids["dbzfe-server"] = ""
+        with self.assertRaisesRegex(RuntimeError, "DBZFE absent"):
+            driver.snapshot(self.out, "empty")
+        self.pids["dbzfe-server"] = 2
+        with self.assertRaises(subprocess.CalledProcessError):
+            driver.snapshot(self.out, "failed")
+
+    def test_replaced_pid_with_unchanged_service_count_aborts(self):
+        before = driver.snapshot(self.out, "before")
+        self.pids["dbzfe-server"] = "101\n104"
+        after = driver.snapshot(self.out, "during")
+        self.assertEqual(len(before["DBZFE"]), len(after["DBZFE"]))
+        with self.assertRaisesRegex(RuntimeError, "state changed"):
+            driver.check_host(before, after, {})
 
 
 class Ownership(unittest.TestCase):

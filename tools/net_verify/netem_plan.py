@@ -1,6 +1,7 @@
 """Closed, offline-by-default Patina QUIC soak plan. See docs/netem-soak.md."""
 import ipaddress
 import json
+import os
 import sys
 
 LINKS = (("patina-a", "pa0", "10.99.0.1/24"), ("patina-b", "pb0", "10.99.0.2/24"))
@@ -59,16 +60,52 @@ def shape(profile):
     )
 
 
+def inspection(ns, dev):
+    return ("sudo", "-n", "tc", "-n", ns, "-j", "qdisc", "show", "dev", dev)
+
+
+# The child runs in the private receipt directory. Keep the launcher one
+# argument and check the privilege drop before writing a PID or running code.
+LAUNCH = ("import os,sys;"
+          "os.getuid()==os.geteuid()!=0 or sys.exit('expected unprivileged child');"
+          "open(sys.argv[1],'x').write(str(os.getpid()));"
+          "os.execv(sys.argv[2],sys.argv[2:])")
+WORKLOADS = {
+    True: ("patina-a", "patina-net-server", SERVER),
+    False: ("patina-b", "net_soak", CLIENT),
+}
+
+
+def workload_argv(server):
+    ns, exe, args = WORKLOADS[server]
+    return ("sudo", "-n", "ip", "netns", "exec", ns, "sudo", "-n", "-u",
+            f"#{os.getuid()}", "--", sys.executable, "-I", "-c", LAUNCH,
+            exe + ".pid", "./" + exe, *args)
+
+
 def commands():
-    phases = tuple(cmd for name, _, _ in PROFILES for cmd in shape(name))
-    return MODULES + CREATE + SETUP + phases * ROUNDS + DELETE
+    for command in MODULES + CREATE + SETUP:
+        yield tuple(command.split())
+    for index, (name, _, _) in enumerate(PROFILES * ROUNDS):
+        for ns, dev, _ in LINKS:
+            yield inspection(ns, dev)
+        for command in shape(name):
+            yield tuple(command.split())
+        if index == 0:
+            yield workload_argv(True)
+            yield workload_argv(False)
+    for command in DELETE:
+        yield tuple(command.split())
 
 
-ALLOWED = frozenset(tuple(cmd.split()) for cmd in commands())
+QUERIES = {ns: inspection(ns, dev) for ns, dev, _ in LINKS}
+LAUNCHES = {server: workload_argv(server) for server in WORKLOADS}
+ALLOWED = frozenset(commands())
+MUTATIONS = ALLOWED.difference(QUERIES.values(), LAUNCHES.values())
 
 
-def validate_command(argv):
-    if tuple(argv) not in ALLOWED:
+def validate_command(argv, allowed=ALLOWED):
+    if tuple(argv) not in ALLOWED or tuple(argv) not in allowed:
         raise ValueError("command outside the fixed Patina soak plan")
 
 
@@ -76,9 +113,9 @@ def plan():
     validate_links(LINKS)
     return dict(execute=False, links=LINKS, rounds=ROUNDS, duration_secs=SECONDS,
                 profiles=[dict(name=n, seconds=s, netem=a.split()) for n, s, a in PROFILES],
-                commands=[cmd.split() for cmd in commands()],
-                workloads=[["patina-a", "patina-net-server", *SERVER],
-                           ["patina-b", "net_soak", *CLIENT]],
+                commands=[list(argv) for argv in commands()],
+                workload_cwd="private receipt directory under target",
+                workloads=[[ns, exe, *args] for ns, exe, args in WORKLOADS.values()],
                 records=["before", "after_setup", "each profile", "after_teardown"],
                 gates=["fresh namespaces, links and subnet", "host and service identity unchanged",
                        "12 original players, hybrid TLS and two-way DATAGRAM in all four sessions",

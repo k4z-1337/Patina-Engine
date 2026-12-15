@@ -1,6 +1,7 @@
 """Unprivileged checks for the netem planner. All network state is synthetic."""
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -14,6 +15,24 @@ LINKS = [
     ["patina-b", "pb0", "10.99.0.2/24"],
 ]
 OUTAGE = "sudo -n tc -n patina-a qdisc replace dev pa0 root netem limit 10000 loss 100%".split()
+
+
+def planner():
+    if __package__:
+        from . import netem_plan
+    else:
+        import netem_plan
+    return netem_plan
+
+
+def workloads(plan):
+    return [
+        ["sudo", "-n", "ip", "netns", "exec", ns, "sudo", "-n", "-u",
+         f"#{os.getuid()}", "--", sys.executable, "-I", "-c", plan.LAUNCH,
+         exe + ".pid", "./" + exe, *args]
+        for ns, exe, args in (("patina-a", "patina-net-server", plan.SERVER),
+                              ("patina-b", "net_soak", plan.CLIENT))
+    ]
 
 
 def guarded_cli():
@@ -81,6 +100,38 @@ class DryRun(unittest.TestCase):
             self.assertTrue(argv)
             self.assertTrue(all(isinstance(word, str) and word for word in argv))
 
+    def test_all_97_privileged_commands_in_execution_order(self):
+        result = self.cli("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = json.loads(result.stdout)["commands"]
+        self.assertEqual(len(commands), 97)
+        plan = planner()
+        expected = [line.split() for line in (
+            "sudo -n modprobe sch_netem",
+            "sudo -n modprobe veth",
+            "sudo -n ip netns add patina-a",
+            "sudo -n ip netns add patina-b",
+            "sudo -n ip -n patina-a link add pa0 type veth peer name pb0 netns patina-b",
+        )]
+        for ns, dev, address in LINKS:
+            expected.append(f"sudo -n ip -n {ns} addr add {address} dev {dev}".split())
+            expected.append(f"sudo -n ip -n {ns} link set {dev} up".split())
+        for index, (_, _, impairment) in enumerate(plan.PROFILES * 3):
+            # Inspect both ends before replacing either root.
+            for ns, dev, _ in LINKS:
+                expected.append(f"sudo -n tc -n {ns} -j qdisc show dev {dev}".split())
+            for ns, dev, _ in LINKS:
+                replace = f"sudo -n tc -n {ns} qdisc replace dev {dev} root netem limit 10000"
+                expected.append([*replace.split(), *(impairment or "loss 0%").split()])
+            if index == 0:
+                expected.extend(workloads(plan))
+        for ns, _, _ in reversed(LINKS):
+            expected.append(f"sudo -n ip netns del {ns}".split())
+        self.assertEqual(commands, expected)
+        for index, argv in enumerate(commands):
+            with self.subTest(index=index):
+                plan.validate_command(argv)
+
     def test_refuses_extra_arguments(self):
         for args in (("--dry-run", "eth0"), ("--device", "eth0"), ("--dry-run", "--unknown")):
             with self.subTest(args=args):
@@ -93,11 +144,7 @@ class DryRun(unittest.TestCase):
 class Guards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if __package__:
-            from . import netem_plan
-        else:
-            import netem_plan
-        cls.plan = netem_plan
+        cls.plan = planner()
 
     def test_links_are_fixed_pairs(self):
         self.plan.validate_links(LINKS)
@@ -125,6 +172,35 @@ class Guards(unittest.TestCase):
         ):
             with self.subTest(argv=argv), self.assertRaises(ValueError):
                 self.plan.validate_command(argv)
+
+    def test_queries_require_the_exact_namespace_and_device(self):
+        for ns, dev, _ in LINKS:
+            query = f"sudo -n tc -n {ns} -j qdisc show dev {dev}".split()
+            self.plan.validate_command(query)
+            for argv in (query[:3] + query[5:], query[:-1], query + ["extra"],
+                         query[:-1] + ["eth0"], query[:-1] + ["pb0" if dev == "pa0" else "pa0"]):
+                with self.subTest(argv=argv), self.assertRaises(ValueError):
+                    self.plan.validate_command(argv)
+
+    def test_workload_identity_launcher_paths_and_targets_are_pinned(self):
+        self.assertTrue(hasattr(self.plan, "LAUNCH"))
+        for argv in workloads(self.plan):
+            self.plan.validate_command(argv)
+            target = argv.index("10.99.0.1:4433")
+            changes = (
+                (5, "patina-b" if argv[5] == "patina-a" else "patina-a"),
+                (9, f"#{os.getuid() + 1}"), (11, "python3"), (12, "-B"),
+                (14, "pass"), (15, "../" + argv[15]), (16, "../" + argv[16]),
+                (16, "./other"), (target - 1, "--other"), (target, "127.0.0.1:4433"),
+            )
+            for index, value in changes:
+                changed = argv.copy()
+                changed[index] = value
+                with self.subTest(exe=argv[16], index=index, value=value), self.assertRaises(ValueError):
+                    self.plan.validate_command(changed)
+            for changed in (argv[:-1], argv + ["extra"], argv[:6] + argv[11:]):
+                with self.subTest(argv=changed), self.assertRaises(ValueError):
+                    self.plan.validate_command(changed)
 
     def test_preflight_refuses_collisions_on_either_end_or_any_subnet_address(self):
         self.plan.preflight(["unrelated"], ["lo", "eth0"], ["192.0.2.1/24"])

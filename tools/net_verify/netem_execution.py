@@ -24,7 +24,7 @@ def read(*args):
 
 def mutate(command):
     argv = command.split()
-    plan.validate_command(argv)
+    plan.validate_command(argv, plan.MUTATIONS)
     subprocess.run(argv, check=True, timeout=15)
 
 
@@ -45,7 +45,12 @@ def snapshot(out, label):
         ):
             state[key] = sorted(read(*query.split()).splitlines())
         for name, pattern in (("DBZFE", "dbzfe-server"), ("Clipper", "clipper serve")):
-            state[name] = sorted(read("pgrep", "-f", pattern).split())
+            try:
+                state[name] = sorted(read("pgrep", "-f", pattern).split())
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1:  # pgrep returns 1 for no matches.
+                    raise
+                state[name] = []
             require(state[name], f"{name} absent")
         return state
     finally:
@@ -111,7 +116,9 @@ def shape(created, name, previous):
     # root instead of replacing a qdisc we did not install.
     check_identity(created)
     for ns, dev, _ in plan.LINKS:
-        roots = json.loads(read("sudo", "-n", "tc", "-n", ns, "-j", "qdisc", "show", "dev", dev))
+        argv = plan.inspection(ns, dev)
+        plan.validate_command(argv, (plan.QUERIES[ns],))
+        roots = json.loads(read(*argv))
         require([q["kind"] for q in roots] == ["netem" if previous else "noqueue"],
                 f"unexpected qdisc on {ns}/{dev}")
     start = now()
@@ -131,17 +138,13 @@ def wait_until(condition, seconds, error):
 @contextmanager
 def workload(out, created, server):
     check_identity(created)
-    ns, exe, args = (("patina-a", "patina-net-server", plan.SERVER) if server else
-                     ("patina-b", "net_soak", plan.CLIENT))
+    argv = plan.workload_argv(server)
+    plan.validate_command(argv, (plan.LAUNCHES[server],))
+    _, exe, _ = plan.WORKLOADS[server]
     binary = out / exe
     # Drop privileges before executing any project code. Pin the resulting
     # child with a pidfd so a timeout can never signal a reused PID.
     pidfile = out / (exe + ".pid")
-    launch = ("import os,sys;open(sys.argv[1],'x').write(str(os.getpid()));"
-              "os.execv(sys.argv[2],sys.argv[2:])")
-    argv = ["sudo", "-n", "ip", "netns", "exec", ns, "sudo", "-n", "-u",
-            f"#{os.getuid()}", "--", sys.executable, "-I", "-c", launch,
-            str(pidfile), str(binary), *args]
     log = out / ("server.out" if server else "bots.jsonl")
     with log.open("x") as stdout, (out / (exe + ".err")).open("x") as stderr:
         proc = subprocess.Popen(argv, cwd=out, stdout=stdout, stderr=stderr)
@@ -235,7 +238,8 @@ def schedule(out, created, verify, host, bots, stream, cancelled):
 
 def run():
     root = Path(__file__).resolve().parents[2]
-    require(os.getuid() != 0 and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+    require(os.getuid() == os.geteuid() != 0 and hasattr(os, "pidfd_open")
+            and hasattr(signal, "pidfd_send_signal"),
             "run only as the authorized unprivileged Linux operator")
     os.chdir(root)
     head = read("git", "rev-parse", "HEAD")
