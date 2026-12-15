@@ -691,6 +691,20 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   the player, its avatar, the peer's transport security and the avatar's first and last x. The
   QUIC client connects without blocking, so the 3 s fallback deadline moves the player on, as
   in browsers; the check takes about 3.6 s. Studio runs it off the UI thread.
+- **Browser player on a listen host** (`tools/net_verify/browser_session.mjs --listen`)
+  - This loopback test runs a native `ListenServerPlugin` and a browser ECS client. One
+    authenticator assigns separate players to the in-memory host and the pinned WebTransport
+    connection. The browser uses `NetReplicationPlugin::remote_client` without a fallback.
+  - The host moves right and the browser player moves down. The test compares both avatars’
+    starting positions and requires both ECS worlds to match the authoritative positions on
+    ten distinct matching server ticks after movement stops. Each browser gets a fresh
+    listener, certificate and origin allowlist.
+  - Build `net_probe` and run `wasm-bindgen` as in the browser transport check below. With
+    Chromium and Firefox installed for the repository’s Playwright version, run
+    `cargo build --locked -p engine_net --features quic --example net_listen` then
+    `node tools/net_verify/browser_session.mjs --listen target/debug/examples/net_listen target/net-probe chromium firefox`.
+    Set `PATINA_PLAYWRIGHT_ROOT` to the directory containing `node_modules/playwright` if it
+    differs from `target/proxy-browser`. Studio and MCP’s `listen_check` continue to run in memory.
 - **Browser players on a dedicated server (`tools/net_verify/browser_session.mjs`), 2026-12-11:**
   - Starts `patina-net-server` with a browser certificate, a WebTransport path and the loopback
     WebSocket fallback, then opens two pages at once in each browser. Each runs Patina's Wasm
