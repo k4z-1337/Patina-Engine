@@ -24,6 +24,7 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- `engine_core::LocalStorage::in_memory` never reads or writes the browser's `localStorage`; before, in the browser it did. On WASI hosts (Wasmtime), which have no settings store, a store opened with `LocalStorage::new` refuses `set` with `StorageError::Io` instead of panicking, and the console logger and panic hook are installed only in the browser.
 - Added optional native binding arrays for plain RGBA sprites in `engine_render`. The renderer preserves image and stable ID order. `SpritePrepareStats::batches` counts logical runs and `RenderFrameStats::draw_calls` counts submitted draws. Use `Renderer::use_bounded_sprite_batches` or `render-bench-current --table-mode bounded` for comparisons. The benchmark reports the active path in `environment.renderer_mode`.
 
 - Added device-loss recovery to `engine_render`. The window render system rebuilds automatically when the backend reports loss. Embedders can call `Renderer::is_device_lost` and `Renderer::recreate_device`, then recreate external targets. Detach custom overlays before recovery. WebGL2 context loss requires a reload. Exhaustive matches on `RenderInitError` must handle `WebGlContextLost`, `OverlayNeedsRebuild` and `RestoreShader`.

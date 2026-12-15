@@ -1,6 +1,10 @@
-//! Cross-platform local key-value settings storage (JSON file on desktop, `localStorage` on web).
-//! Game progress uses `engine_save` slots. This store holds client preferences (audio volume,
-//! keybinds, reduced-motion, window/scaling mode).
+//! Cross-platform local key-value settings storage (JSON file on desktop, `localStorage` in the
+//! browser). Game progress uses `engine_save` slots. This store holds client preferences (audio
+//! volume, keybinds, reduced-motion, window/scaling mode).
+//!
+//! Other WebAssembly hosts (WASI, under Wasmtime) have no settings store: there, a store opened
+//! with [`LocalStorage::new`] refuses to [`set`](LocalStorage::set) with [`StorageError::Io`]
+//! rather than keep a value it cannot persist. [`LocalStorage::in_memory`] works on every target.
 
 use std::collections::HashMap;
 #[cfg(not(target_family = "wasm"))]
@@ -16,7 +20,7 @@ pub enum StorageError {
     /// Serialization or deserialization error.
     #[error("JSON serialization failed: {0}")]
     Json(#[from] serde_json::Error),
-    /// Filesystem or browser `localStorage` failure.
+    /// Filesystem or browser `localStorage` failure, or no settings store on this host (WASI).
     #[error("Storage I/O error: {0}")]
     Io(String),
 }
@@ -28,6 +32,10 @@ pub struct LocalStorage {
     cache: HashMap<String, String>,
     #[cfg(not(target_family = "wasm"))]
     file_path: Option<PathBuf>,
+    /// Opened with [`Self::new`], so it persists (browser) or refuses (WASI); `false` for
+    /// [`Self::in_memory`].
+    #[cfg(target_family = "wasm")]
+    persistent: bool,
 }
 
 impl LocalStorage {
@@ -54,24 +62,30 @@ impl LocalStorage {
             Self {
                 namespace,
                 cache: HashMap::new(),
+                persistent: true,
             }
         }
     }
 
-    /// Creates an in-memory-only store for deterministic unit tests.
+    /// Creates an in-memory-only store for deterministic unit tests. It never reads or writes a
+    /// file or the browser's `localStorage`, on any target.
     pub fn in_memory(namespace: impl Into<String>) -> Self {
         Self {
             namespace: namespace.into(),
             cache: HashMap::new(),
             #[cfg(not(target_family = "wasm"))]
             file_path: None,
+            #[cfg(target_family = "wasm")]
+            persistent: false,
         }
     }
 
     /// Reads and deserializes a typed setting under `key`.
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, StorageError> {
-        #[cfg(target_family = "wasm")]
-        if let Some(raw) = web_storage_get(&self.scoped_key(key)) {
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if self.persistent
+            && let Some(raw) = web_storage_get(&self.scoped_key(key))
+        {
             return Ok(Some(serde_json::from_str(&raw)?));
         }
 
@@ -84,10 +98,19 @@ impl LocalStorage {
     /// Serializes and persists `value` under `key`.
     pub fn set<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), StorageError> {
         let raw = serde_json::to_string(value)?;
+        #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
+        if self.persistent {
+            return Err(StorageError::Io(format!(
+                "no settings store on this WebAssembly host to keep {key:?} in {:?}; \
+                 LocalStorage persists on desktop and in the browser, and \
+                 LocalStorage::in_memory works everywhere",
+                self.namespace
+            )));
+        }
         self.cache.insert(key.to_owned(), raw.clone());
 
-        #[cfg(target_family = "wasm")]
-        {
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if self.persistent {
             web_storage_set(&self.scoped_key(key), &raw)?;
         }
 
@@ -107,8 +130,8 @@ impl LocalStorage {
     pub fn remove(&mut self, key: &str) -> Result<(), StorageError> {
         self.cache.remove(key);
 
-        #[cfg(target_family = "wasm")]
-        {
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if self.persistent {
             web_storage_remove(&self.scoped_key(key))?;
         }
 
@@ -127,7 +150,7 @@ impl LocalStorage {
         &self.namespace
     }
 
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     fn scoped_key(&self, key: &str) -> String {
         format!("{}:{}", self.namespace, key)
     }
@@ -152,14 +175,14 @@ fn default_settings_path(namespace: &str) -> Option<PathBuf> {
     Some(base.join(&safe_ns).join("settings.json"))
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 fn web_storage_get(scoped_key: &str) -> Option<String> {
     let window = web_sys::window()?;
     let storage = window.local_storage().ok().flatten()?;
     storage.get_item(scoped_key).ok().flatten()
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 fn web_storage_set(scoped_key: &str, value: &str) -> Result<(), StorageError> {
     let window = web_sys::window().ok_or_else(|| StorageError::Io("no browser window".into()))?;
     let storage = window
@@ -171,7 +194,7 @@ fn web_storage_set(scoped_key: &str, value: &str) -> Result<(), StorageError> {
         .map_err(|e| StorageError::Io(format!("{e:?}")))
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 fn web_storage_remove(scoped_key: &str) -> Result<(), StorageError> {
     if let Some(window) = web_sys::window()
         && let Ok(Some(storage)) = window.local_storage()
@@ -195,5 +218,21 @@ mod tests {
         assert_eq!(store.get::<bool>("reduced_motion").unwrap(), Some(true));
         store.remove("master_volume").unwrap();
         assert_eq!(store.get::<f32>("master_volume").unwrap(), None);
+    }
+
+    /// WASI has no settings store: a persistent store refuses plainly and keeps nothing, never
+    /// calling the browser.
+    #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
+    #[test]
+    fn a_settings_store_on_wasi_refuses_to_keep_values() {
+        let mut store = LocalStorage::new("test_ns");
+        let err = store.set("master_volume", &0.85_f32).unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Io(why)
+                if why.contains("\"master_volume\"") && why.contains("in_memory")),
+            "{err}"
+        );
+        assert_eq!(store.get::<f32>("master_volume").unwrap(), None);
+        store.remove("master_volume").unwrap();
     }
 }
