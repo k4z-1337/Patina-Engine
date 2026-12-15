@@ -158,6 +158,11 @@ fn build_scene(lighting: bool) -> Scene {
             Transform::from_xy(28.0, 18.0),
         )),
     ];
+    // A spot light glows through `PostLights` as the point lights do, lighting on or off.
+    let spot = world.spawn((
+        SpotLight::new(Color::WHITE, 20.0, Vec3::new(0.0, 0.6, -0.8)).with_height(8.0),
+        Transform::from_xy(40.0, 10.0),
+    ));
 
     let mut res = Resources::new();
     res.insert(viewport());
@@ -198,11 +203,7 @@ fn build_scene(lighting: bool) -> Scene {
         world.spawn((DirectionalLight::from_shadow_screen_angle(30.0, 50.0)
             .with_intensity(0.25)
             .with_shadows(false),));
-        world.spawn((
-            SpotLight::new(Color::WHITE, 20.0, Vec3::new(0.0, 0.6, -0.8)).with_height(8.0),
-            LightGlow::default(),
-            Transform::from_xy(40.0, 10.0),
-        ));
+        world.insert_one(spot, LightGlow::default()).unwrap();
         res.insert(sky);
         res.insert(LightReference::new(&sun, sky));
     }
@@ -352,7 +353,10 @@ fn lighting_disabled_with_proxies_present_is_byte_identical() {
 
     let reference = render(&mut renderer, &mut plain, Some(default_look.clone()));
     assert!(reference.look.shadow_draws > 0, "the mask pass must run");
-    assert!(reference.look.lights_drawn >= 2, "both lights must draw");
+    assert_eq!(
+        reference.look.lights_drawn, 3,
+        "both point lights and the spot must draw"
+    );
     assert!(reference.look.graded && reference.look.post_target_used);
 
     let configs = [

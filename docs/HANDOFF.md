@@ -9305,6 +9305,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Viewport limits, stated plainly: Studio's viewport draws neither tile-filter case, nor sprite surface materials. A shared surface-shading entry point needs `engine_render`'s `post_registry.rs` (the surface bind-group layout) and `sprite_batch.rs` (surface inputs), which are on Codex's `codex-renderer-ports` branch. Peter's ruling (#3059): deferred until those files are free on main, neither forked nor touched. Post-stage materials (they replace the whole scene's post chain, first entity wins, only under a post target) stay out of the viewport by ruling, and their export is unchanged.
     - README verified unaffected: it claims material authoring and shared material and export checks, and nothing about tile filters exporting.
 
+255. **CI on c40d16e: the spot-glow slice broke a lighting-off pin on Mesa.** Both Mesa jobs (GL and Vulkan) failed `gpu_lighting_off::lighting_disabled_with_proxies_present_is_byte_identical`: with lighting off, the lit scene drew 3 glows against the plain scene's 2. The cause was item 251's change: spot lights glow through `PostLights` whether lighting is on or not, as point lights do. The test spawned its spot light only in the lit scene, as if it were a lighting-only component.
+    - Fix (test only): the spot light is in both scenes, like the point lights; the lit scene adds `LightGlow` to it. The pin stays as strict for the lighting components, and the reference frame now asserts exactly 3 glows.
+    - Proof: every Mesa GPU step of `ci.yml` passes locally on Vulkan and GL with `--no-fail-fast`. On CI the failure had stopped that step's later test binaries from running at all.
+    - Also on that run: Windows is green again (item 253's tileset fix). The cues check missed its window again on WebGPU (the annotation showed `swung 185, left 101`), which fd33250 addresses; WebGL2 passed. Known and unrelated: macOS item 222 (FoW at 100 km) and the 2D frame-budget workflow.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
