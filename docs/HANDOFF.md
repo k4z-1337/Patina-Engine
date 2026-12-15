@@ -9925,7 +9925,10 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The stalled-server test's cause is unknown. The proposed delayed-ACK mechanism does not follow from XNU's ACK rules.
       - Neither test is changed until its message is known.
       - The failure annotation now adds one entry per failing test with that test's own output, up to nine. The next macOS run should carry both messages.
-      - Product limit found on the way: on every non-Linux target, the 16 KiB send buffer caps a WebSocket connection at about 16 KiB per round trip. `TCP_NOTSENT_LOWAT` is used only on Linux and Android, because socket2 offers it only there and the crate forbids unsafe code. Changing that changes the shedding bound and needs a decision.
+      - Product limit found on the way: on every non-Linux target, the 16 KiB send buffer caps a WebSocket connection at about 16 KiB per round trip. `TCP_NOTSENT_LOWAT` is used only on Linux and Android, because socket2 offers it only there and the crate forbids unsafe code. Two options; nothing changes before Peter's ruling (hub #3238), which waits for the macOS panic messages and a measurement of the 2 ms sleep:
+        - (a) a larger send buffer on Apple or every non-Linux target, such as 64 KiB as a named constant. This changes the shedding bound: about 162 against 225 for the server test and about 291 against 400 for the client test, by the reviewer's arithmetic.
+        - (b) `TCP_NOTSENT_LOWAT` on Apple through a safe API, which needs socket2 support or a dependency decision.
+      - The client worker also sleeps 2 ms every time it is backlogged. That caps throughput on every platform and is to be measured.
 
     Until item 287, cargo stopped at the item 222 binary on macOS. This run is therefore the first time those four binaries ran on macOS since item 209. Whether they failed before is not proven. Linux and Windows pass them. Fixes come one per proven cause. The pushed CI run is the only macOS proof available, because no Mac is available here.
 
