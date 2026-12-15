@@ -9292,6 +9292,19 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Also on that run, known and unrelated: the Mesa Vulkan `gpu_3d_m6` sky timing (4.2 ms against a 4.0 ms budget) and the frame-budget workflow.
     - README verified unaffected.
 
+254. **Goal 3: an authored tile surface filter that binds nothing is refused.** `engine.tile_surface_filter` exported silently even where the game draws nothing with it. Peter ruled reproduction first (hub #3059), then refusing only the no-op case (#3065).
+    - Reproduction (scratch web exports, frames with and without the material diffed, on WebGL2 and WebGPU alike):
+      - On an entity that also has `engine.aseprite_tilemap`, the filter binds and draws: `engine_tilemap::aseprite_scene` puts the `Tilemap` on that same entity, so `MaterialLibrary::entity_surface` finds it. 974 pixels changed, all inside the tilemap.
+      - On a plain entity (say, meant for the painted map, `layer: "Ground"`), nothing changed. The authored player spawns the painted map as its own plain entity, and the filter is not bound to it.
+    - The refusal: `export::unbound_tile_filter` names an entity with a tile surface filter but no Aseprite tilemap of its own. Export refuses with it, and validation (`project_checks::tile_filter_problems`, so Studio's Problems list and MCP's `scene_validate`) reports `scene.tile_filter_unbound` in the same words, one error per entity. The filter's field tooltips (Inspector, `docs_search`) say where it applies. Nothing binds to the painted map and no tile numbering is invented; Studio's Ground is Wang-autotiled, so which tile a `tile_id` would mean there is a later decision.
+    - Unchanged: a filter on its own Aseprite tilemap, scenes without filters, and sprite surface materials. The engine's tilemap-entity path is untouched.
+    - Proof:
+      - `tile_filter_export` (MCP stdio tests): the no-op case is refused by MCP's export (planned and real), Studio's Problems list and Studio's Export window, all in the same words, and nothing is written. The Aseprite case validates clean and exports from both hosts to the same directory, with all three components.
+      - Mutations caught: export without the check, validation without it, and refusing even with an Aseprite tilemap.
+      - `tools/export_verify/tilefilter.mjs` on WebGPU and WebGL2 (new CI steps): the tilemap drawn plain, and 64 px right with ink and a filter for tile 3. Only tile 3 of the dyed copy differs, by exactly the dye (256 pixels; tiles 1, 2 and 4 unchanged). An export shading every tile fails it.
+    - Viewport limits, stated plainly: Studio's viewport draws neither tile-filter case, nor sprite surface materials. A shared surface-shading entry point needs `engine_render`'s `post_registry.rs` (the surface bind-group layout) and `sprite_batch.rs` (surface inputs), which are on Codex's `codex-renderer-ports` branch. Peter's ruling (#3059): deferred until those files are free on main, neither forked nor touched. Post-stage materials (they replace the whole scene's post chain, first entity wins, only under a post target) stay out of the viewport by ruling, and their export is unchanged.
+    - README verified unaffected: it claims material authoring and shared material and export checks, and nothing about tile filters exporting.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9332,7 +9345,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - The scene's game menu is the exported game's pause menu (item 250): Esc or a gamepad's Start opens it over the paused game, F1 in Studio's Play, through one shared host (Peter, hub #3037).
    - Spot lights export as additive glows bounded by their cones (item 251; Peter's decision 1a, hub #3046).
    - Studio's viewport draws the point- and spot-light glow the game draws, in edit and in Play, from one glow shader and the shared light constructors (item 252; Peter's decision 2a, hub #3046).
-   - Next: 2D materials in Studio's viewport, as their own slice, if their authored definition is unambiguous.
+   - An authored tile surface filter that binds nothing is refused in export and validation; one on its own Aseprite tilemap exports and draws (item 254; Peter, #3065).
+   - Remains: 2D materials in Studio's viewport. Sprite surface materials wait for Codex's renderer files (`post_registry.rs`, `sprite_batch.rs`) to be free on main (#3059). Post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.

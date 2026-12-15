@@ -29,6 +29,10 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
 - `material` / `material.mjs`: the export carries `materials/ink.material.json` and its shader;
   the plain signpost matches the starter art texel for texel, and the one bound to the ink
   material is dyed teal by its shader.
+- `tilefilter` / `tilefilter.mjs`: testdata's Aseprite tilemap twice, plain and with the ink
+  material and a tile surface filter selecting tile 3 on the same entity. Only that tile of the
+  dyed copy differs from the plain one, by exactly the dye. A filter on an entity without an
+  Aseprite tilemap is refused at export (`scene.tile_filter_unbound`).
 - `wall` / `wall.mjs`: a destructible brick wall on a rock slab exports with the destruction
   player (`web-build --example authored_scene_destruction`, `PATINA_WEB_PLAYER_DESTRUCTION`);
   the wall and slab stand drawn from their own art. Natively (`PATINA_NATIVE_PLAYER_DESTRUCTION`),

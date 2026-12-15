@@ -253,11 +253,43 @@ pub fn scene_problems<'a>(
     };
     engine_script::scene_play::param_validation(doc, registry, prefabs, &behavior, &mut problems);
     engine_script::camera::shake_validation(doc, registry, prefabs, &behavior, &mut problems);
+    tile_filter_problems(doc, registry, prefabs, &mut problems);
     if let Some(root) = root {
         asset_problems(root, doc, registry, prefabs, checks, &mut problems);
         tileset_problems(root, place.folder, doc, &mut problems);
     }
     problems
+}
+
+/// One [`TILE_FILTER_UNBOUND`](engine_scene::preview::TILE_FILTER_UNBOUND) error for each
+/// entity whose tile surface filter export refuses ([`export::unbound_tile_filter`], export's
+/// own judgement and words), in scene ID order.
+pub fn tile_filter_problems(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    out: &mut Vec<ValidationProblem>,
+) {
+    for (&id, rec) in &doc.entities {
+        let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
+            continue;
+        };
+        if let Some(why) = export::unbound_tile_filter(id.0, &resolved) {
+            out.push(ValidationProblem {
+                code: Some(engine_scene::preview::TILE_FILTER_UNBOUND),
+                diagnostic: None,
+                asset_kind: None,
+                parameter: None,
+                material: None,
+                size: None,
+                finding: None,
+                severity: ProblemSeverity::Error,
+                message: why,
+                entity: Some(id),
+                asset_ref: None,
+            });
+        }
+    }
 }
 
 /// Where a map is: the root of the project it belongs to, if any, and its own project-relative

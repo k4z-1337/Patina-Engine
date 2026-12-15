@@ -617,6 +617,26 @@ pub struct OwnTileset {
     pub digest: String,
 }
 
+/// Why export refuses the entity `id` with these resolved `components`, or `None`: a tile
+/// surface filter ([`engine_scene::material::TILE_FILTER`]) selects tiles of the Aseprite
+/// tilemap ([`TILE_COMPONENT`]) on its own entity, as the game binds it, and is not bound to
+/// the painted map. On an entity without one the game would draw nothing with it, so export
+/// refuses it and validation reports it in these words
+/// ([`engine_scene::preview::TILE_FILTER_UNBOUND`]).
+#[must_use]
+pub fn unbound_tile_filter(
+    id: u64,
+    components: &BTreeMap<String, serde_json::Value>,
+) -> Option<String> {
+    (components.contains_key(engine_scene::material::TILE_FILTER)
+        && !components.contains_key(TILE_COMPONENT))
+    .then(|| {
+        format!(
+            "Scene entity {id} has a tile surface filter, which applies only to an Aseprite tilemap on the same entity; it is not bound to the painted map yet. Add an Aseprite tilemap to this entity, or remove its tile surface filter."
+        )
+    })
+}
+
 /// The tileset images of `doc`'s layers drawn from their own tileset
 /// (`engine_tilemap::starter::draws_with_own_tileset`), in layer order, as export reads them:
 /// each path resolved from `scene_folder` (the map's project-relative folder; `None` when the
@@ -798,6 +818,11 @@ fn prepare(
                     "Scene entity {} uses {name}, which this build of export cannot check. Export from Patina Studio or patina-mcp.",
                     record.id.0
                 ));
+            }
+            if name == engine_scene::material::TILE_FILTER
+                && let Some(why) = unbound_tile_filter(record.id.0, &record.components)
+            {
+                return Err(why);
             }
             if name == DESTRUCTIBLE {
                 // Recipes cook in the game itself; a cooked structure file travels with the

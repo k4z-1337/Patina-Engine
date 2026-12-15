@@ -128,6 +128,8 @@ jobs:
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tileset-linux tileset linux)
           "$native/tileset" --smoke-ticks 6 | tee target/tileset-native.txt
           grep -q "PATINA_AUTHORED_SCENE_READY .*tilemaps=2" target/tileset-native.txt
+          # A tile surface filter on its own Aseprite tilemap shades only the tiles it selects.
+          PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tilefilter-web tilefilter web > target/tilefilter-export-path.txt
           # Spot lights glow through PostLights, bounded by their cones.
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/spot-web spot web > target/spot-export-path.txt
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/spot-linux spot linux)
@@ -225,6 +227,15 @@ jobs:
       - name: Verify exported spot lights glowing inside their cones on fallback WebGL2
         if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.spotgpu.outcome == 'success' || steps.spotgpu.outcome == 'failure') }}
         run: node tools/export_verify/spot.mjs target/web-dist/authored_scene webgl2
+      - name: Verify an exported tile surface filter shading only its tiles on WebGPU
+        id: tilefiltergpu
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' }}
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/tilefilter.mjs target/web-dist/authored_scene webgpu
+      - name: Verify an exported tile surface filter shading only its tiles on fallback WebGL2
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.tilefiltergpu.outcome == 'success' || steps.tilefiltergpu.outcome == 'failure') }}
+        run: node tools/export_verify/tilefilter.mjs target/web-dist/authored_scene webgl2
       - name: Verify an exported game menu pausing the game on WebGPU
         id: menugpu
         if: ${{ !cancelled() && matrix.example == 'authored_scene' }}

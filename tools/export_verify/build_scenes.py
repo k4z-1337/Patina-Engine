@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|spot|material|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|spot|material|tilefilter|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -22,6 +22,9 @@ spot:    a flat grey (90, 90, 90) Ground from (-6, -4) to (5, 3), drawn from its
 material: the starter meadow with a player spawn at (64, 96), a plain signpost at (0, 96) and
          one at (160, 96) bound to testdata's ink material dyed teal
          (tools/export_verify/material.mjs).
+tilefilter: the starter meadow with a player spawn at (64, 96) and testdata's Aseprite tilemap
+         twice: plain at (122, 60), clear of the player, and 64 px right at (186, 60) with the ink material dyed teal
+         and a tile surface filter selecting its tile 3 (tools/export_verify/tilefilter.mjs).
 wall:    the starter meadow and a destructible 4 m brick wall (scene entity 1) standing at (160, 120)
          in its own 128 x 64 brick-and-mortar art, on a 40 m rock slab (entity 2, its top at
          y = 120) that the rubble settles on; it exports with the destruction player
@@ -243,6 +246,27 @@ elif kind == "material":
                "prefab": "prop.signpost", "components": {"engine.material2d": {
                    "material": "materials/ink.material.json",
                    "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}}}}]
+elif kind == "tilefilter":
+    testdata = os.path.join(os.path.dirname(__file__), "../../testdata")
+    os.makedirs(os.path.join(root, "materials"), exist_ok=True)
+    os.makedirs(os.path.join(root, "art"), exist_ok=True)
+    shutil.copy(os.path.join(testdata, "materials/ink.wgsl"), os.path.join(root, "materials/ink.wgsl"))
+    with open(os.path.join(testdata, "materials/ink.material.json")) as f:
+        ink = json.load(f)
+    ink["shader"] = "materials/ink.wgsl"
+    with open(os.path.join(root, "materials/ink.material.json"), "w") as f:
+        json.dump(ink, f)
+    shutil.copy(os.path.join(testdata, "aseprite/tilemap.aseprite"), os.path.join(root, "art/tilemap.aseprite"))
+    weave = {"source": "art/tilemap.aseprite", "frame": 0, "include_hidden": False}
+    edits += [paint("Ground", x, y, 1) for y in range(-2, 14) for x in range(-2, 24)]
+    edits += [spawn(64.0, 96.0, "Hero", "player.spawn"),
+              {"op": "entity.spawn", "position": [122.0, 60.0], "name": "Plain",
+               "components": {"engine.aseprite_tilemap": weave}},
+              {"op": "entity.spawn", "position": [186.0, 60.0], "name": "Dyed", "components": {
+                  "engine.aseprite_tilemap": weave,
+                  "engine.material2d": {"material": "materials/ink.material.json",
+                                        "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}},
+                  "engine.tile_surface_filter": {"layer": "", "tile_id": 3}}}]
 elif kind == "wall":
     os.makedirs(os.path.join(root, "art"), exist_ok=True)
     write_png(os.path.join(root, "art/wall.png"), wall_art())
