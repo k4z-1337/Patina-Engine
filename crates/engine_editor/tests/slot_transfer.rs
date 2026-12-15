@@ -1,5 +1,8 @@
 //! Cross-platform save acceptance using the same prefab pack, authored map and reflected ranger
 //! as the Studio starter project. The browser harness drives the exported functions below.
+//! Its two ends are the browser's IndexedDB slots and the desktop's slot files; WASI has
+//! neither, so nothing here builds for it.
+#![cfg(any(not(target_family = "wasm"), target_os = "unknown"))]
 use engine_core::{Transform, World};
 use engine_save::{
     AreaDeltas, LoadOutcome, Migrations, SaveArchive, SaveHeader, SaveSlot, StorageBackend,

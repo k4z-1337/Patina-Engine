@@ -13,9 +13,6 @@
 //!    - State and single-row log output survive `RuntimeCheckpoint` save/restart with `0` duplicate rows.
 //! 4. Live `egui` display-list verification at `1440x900` and `1024x640` in Cards + `F1` Manual view.
 
-use engine_editor::theme::install_studio_fonts;
-use engine_editor::ui::{StudioUiInteraction, draw_studio_ui};
-use engine_editor::viewport_gpu::StudioAtlasData;
 use engine_editor::{BehaviorTemplateKind, StudioState};
 use engine_scene::validate_scene;
 use engine_script::{
@@ -383,6 +380,9 @@ fn t111_pie_loopback_board_read_only_offer_accept_field_turn_in_anti_farm_and_ch
 fn t111_in_builder_f1_recipe_preview_and_egui_cards_display_list_have_zero_ligatures_or_clipping() {
     use egui::epaint::{Shape, TextShape};
     use egui::{Pos2, RawInput, Rect, TextureOptions, vec2};
+    use engine_editor::theme::install_studio_fonts;
+    use engine_editor::ui::{StudioUiInteraction, draw_studio_ui};
+    use engine_editor::viewport_gpu::StudioAtlasData;
 
     fn flatten_texts(shapes: &[Shape], out: &mut Vec<TextShape>) {
         for s in shapes {

@@ -7,6 +7,10 @@
 //!   `Recent projects` `Locate…` & `Remove`, modal focus restoration (`F1` / `Esc`), and map-scoped writing shortcuts.
 //! - **Project File Explorer (`studio-project-files.md` §3 & `#21` §10.C)**: Create, Rename (with entity reference
 //!   updates), Move, Move to Trash, and full Undo across disk & in-memory state.
+//!
+//! Native only: every test drives Studio's egui UI or its project files on disk, which Studio
+//! has only off wasm.
+#![cfg(not(target_family = "wasm"))]
 
 use egui::{Event, Id, Key, Modifiers, Pos2, RawInput, Rect, TextureId, vec2};
 use engine_core::Transform;

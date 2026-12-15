@@ -9528,7 +9528,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - The cause is the test, not a browser path. Its step 8 (save and reopen) is `#[cfg(not(target_family = "wasm"))]`, so `e1_progress.saved_scene` (`state.rs:1936`) is never set on wasm, but the final assertion still expects all 7 E1 steps. The same mismatch exists on wasm32-unknown-unknown, where lib tests are not run.
     - With that test skipped, the other 15 of the 16 wasip1 lib tests pass. Natively, `engine_editor`'s lib tests pass: 148, with 1 ignored.
     - Landed, test only (Peter, hub #3140). Step 8's block now asserts `saved_scene` where the save runs, and native keeps the exact 7-step assertion. Where step 8 is compiled out, the test asserts that `saved_scene` is not set and that exactly 6 steps ran. No production code changed.
-    - Proof: wasip1 `engine_editor` lib tests under Wasmtime pass 16 of 16. Native lib tests: 148 passed, 1 ignored, as before. Clippy `-D warnings`: native all targets on 1.100.1 and 1.98.1; the lib on wasm32-unknown-unknown and wasip1 (1.100.1). The wasip1 `--lib --tests` diagnostics (37, from integration test files without a wasm gate, as the gate audit recorded) are identical before and after, and none are in `lib.rs`. fmt. README verified unaffected.
+    - Proof: wasip1 `engine_editor` lib tests under Wasmtime pass 16 of 16. Native lib tests: 148 passed, 1 ignored, as before. Clippy `-D warnings`: native all targets on 1.100.1 and 1.98.1; the lib on wasm32-unknown-unknown and wasip1 (1.100.1). The wasip1 `--lib --tests` diagnostics (37, from integration test files without a wasm gate, as the gate audit recorded) are identical before and after, and none are in `lib.rs` (item 281 clears them). fmt. README verified unaffected.
 
 280. **Networking: native QUIC prefers hybrid X25519MLKEM768 key exchange, reviewed and merged** (Codex's `codex-quic-hybrid` at `df0f08d`; Matthew, hub #3110 and #3119; gates in Peter's #3124). Codex's record from the branch:
     - Native QUIC uses an explicit rustls AWS-LC provider and prefers X25519MLKEM768 with X25519 fallback. Development certificates retain classical ECDSA signatures. Browser TLS stays with the browser. No game protocol or durable format changes.
@@ -9550,6 +9550,19 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - My native runs on the merge: fmt; Clippy `-D warnings` for the workspace with CI's features and `engine_net --features quic`, all targets, on 1.100.1 and 1.98.1. `engine_net`: 159 tests with `quic`, 160 with `test-hooks`. `tools/net_verify` tests pass, and `packet_cost` builds. CI's `cargo test --workspace` on the merge: 2,513 passed, 0 failed, 241 ignored.
       - Reconciled: README and `docs/networking.md` lose the branch labels; CHANGELOG (Networking) and STATUS state the change and its accepted cost; this item replaces Codex's branch section.
     - README updated: the C toolchain needed for native source builds, and hybrid key exchange with classical signatures, are now main truth.
+
+281. **`engine_editor`'s integration tests build for wasip1 and the browser target; those that can run on wasip1 pass** (hub #3142). Before, `clippy -p engine_editor --lib --tests --target wasm32-wasip1` reported 37 diagnostics from four test files, and the wasm32-unknown-unknown run reported 29. Every cause was a lib API that Studio has only off wasm (`not(target_family = "wasm")`). No production code changed.
+    - `studio_t13_t25_ldtk.rs` (23 errors): all six tests drive Studio's egui UI (`ui`, `theme`, `viewport_gpu`) or its project files on disk (`save_scene_to`, autosave, `open_project_directory`, `bootstrap_and_open_sample_project`, recent projects, `SceneDocument::save_to_path`/`load_from_path`). The file is now `#![cfg(not(target_family = "wasm"))]`, the spelling of the other 13 native-only files here, with the reason in its doc comment.
+    - `studio_practice_trial_recipe.rs` and `studio_t111_errand_notice_board_recipe.rs` (3 errors each): the file-level imports of `theme`, `ui` and `viewport_gpu` serve only the display-list test, which was already `not(target_family = "wasm")`. They moved into that test. Nothing is gated away: each file's recipe-source and PIE loopback tests now build for wasm, and pass under Wasmtime (2 per file).
+    - `slot_transfer.rs` (8 dead-code warnings): its two ends are the browser's IndexedDB slots (browser cfg) and the desktop's `NativeSlots` (native only), so on WASI its shared helpers were unused. The file is now `#![cfg(any(not(target_family = "wasm"), target_os = "unknown"))]`, with the reason. No WASI test existed to lose.
+    - Proof:
+      - Diagnostics: wasip1 37 → 0; wasm32-unknown-unknown 29 → 0. Both are now clean under Clippy `-D warnings` (`--lib --tests`, 1.100.1).
+      - wasip1 under Wasmtime, `--lib --tests`: 26 binaries, 36 passed, 0 failed. The lib stays 16 of 16. The 20 integration tests are the two recipe files (2 each), five template files (3 each) and `tileset_binding` (1). These integration binaries had not run on wasip1 before, because the build failed.
+      - Native `cargo test -p engine_editor`: 226 passed, 1 ignored, identical per binary before and after.
+      - Native Clippy `--all-targets --all-features` `-D warnings` on 1.98.1 and 1.100.1; fmt.
+      - Not run: the browser tests of these files (wasm-bindgen-test in a browser).
+    - Remains: none of the 37. CI's Wasmtime job still runs only its listed crates and tests; adding `engine_editor` there would be a CI workflow change, not made here.
+    - README verified unaffected.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

@@ -1,9 +1,6 @@
 //! End-to-end acceptance & display-list regression suite for `T-115`:
 //! Game-agnostic Patina Studio `"Practice Trial / Tactical Challenge"` `.pscript` starter recipe (`T-114` section 5).
 
-use engine_editor::theme::install_studio_fonts;
-use engine_editor::ui::{StudioUiInteraction, draw_studio_ui};
-use engine_editor::viewport_gpu::StudioAtlasData;
 use engine_editor::{BehaviorTemplateKind, StudioState};
 use engine_scene::validate_scene;
 use std::collections::BTreeMap;
@@ -403,6 +400,9 @@ fn t115_pie_loopback_prep_gate_staged_bouts_safe_exit_daily_once_bonus_and_check
 fn t115_in_builder_f1_recipe_preview_and_egui_cards_display_list_have_zero_ligatures_or_clipping() {
     use egui::epaint::{Shape, TextShape};
     use egui::{Pos2, RawInput, Rect, TextureOptions, vec2};
+    use engine_editor::theme::install_studio_fonts;
+    use engine_editor::ui::{StudioUiInteraction, draw_studio_ui};
+    use engine_editor::viewport_gpu::StudioAtlasData;
 
     fn flatten_texts(shapes: &[Shape], out: &mut Vec<TextShape>) {
         for s in shapes {
