@@ -9396,6 +9396,20 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Limits: an edit that rewrites most of a large world still restarts the journal, and both captures cost CPU even for a one-byte edit. Not run: netem.
     - README updated: the branch label became one main sentence; `networking.md` now states version 4 as main.
 
+261. **Goal 4 and Goal 5: the resume loopback check and the current renderer's repeated-recovery test, reviewed and merged** (Peter, hub #3076).
+    - `codex-net-resume` (`8f99fcb`) adds `net_soak --join-events`, `tests/quic_resume_replay.rs`, `tests/resume_adverse.rs` and `tools/net_verify/resume_loopback.py` with its receipt tests. No protocol or runtime change.
+    - Codex's run: 12/12 FPS bots resumed their original player, Welcome 2,202–3,202 ms after restoration, 2,014 journal frames verified.
+    - My run on this host (`resume_loopback.py`, seed 3073, cut at 125 s for 15 s): 12/12 resumed with zero refusals, Welcome 2,169–3,219 ms after restoration (median 2,219 ms), first new state 2,186–3,252 ms, 2,012 frames (ticks 7,169–9,180) verified with no anomalies. One loopback run, subject to startup and polling skew; netem not run.
+    - My other runs: 157 native `engine_net` tests with `quic` and the three Python receipt tests. Mutation caught: a disconnect cleaned up at time 0 fails `long_match_resumes_over_quic_and_replays_both_avatars`.
+    - `codex-renderer-ports` (`189a771`) adds `tools/render_bench/tests/current_ports.rs`. Run on Vulkan and GL with `ENGINE_GPU_TESTS=1`: on both, binding arrays draw 4,096 sprites in 2 draws where available, the bounded path 4,046 draws, 4,047 with a 257th image, and pixels match through two recoveries.
+    - README updated: the loopback check is a main sentence; `networking.md` drops its branch label.
+
+262. **Goal 1: prefab Unset, byte-checked saves, shared Reload and Trash undo of drafts, reviewed and merged through `982f6f1`; the duplicate-ID commit is held** (Peter, hub #3076, item 244).
+    - Merged: `2f72fa2` (Studio **Unset** and MCP `prefab_edit` op `unset_field`, one `PrefabOp::UnsetField`), `c699a85` (saves compare the SHA-256 of the bytes read or written; Studio **Reload** and op `reload` adopt the file with undo), `982f6f1` (Undo File Action restores a trashed prefab's unsaved draft and its history within the session). No format change.
+    - My runs: 762 tests across `engine_scene`, `engine_mcp` and `engine_editor`; Clippy `-D warnings` all targets on 1.100.1 and 1.98.1, and the wasm32 library check. Mutations caught: Unset as a no-op (three tests), save ignoring the byte baseline (three), Trash undo dropping the draft (two).
+    - Held, not merged: `6645b0c` (keep the first prefab's defaults on a duplicate `prefab_id`). Its rescan prefers the source a long-running host already registered, while a fresh host takes the first in sorted order. My probe: with `b.prefab.json` loaded first and a copy `a.prefab.json` added later, the long-running registry keeps B and a newly started one picks A, each warning about the other file. Studio, an agent's MCP session and export can therefore resolve one ID to different defaults. Fix wanted: one rule independent of history (for example always the first sorted path), or refuse the duplicate everywhere. Main keeps the old behaviour (the last file in sorted order wins, silently) until then.
+    - README updated: the Unset, Reload and Trash undo sentence is main, no longer a branch label.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9426,7 +9440,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Phase 2's planned slices are done: Scenario A passed in Linux CI and MCP-4 is "Partly implemented" (235). Remains: Scenario A on macOS and Windows CI (items 222 and 234), and lending loop-point drafts. An agent is now told when its change stopped the person's gesture (item 259). Phase 3 (leases, scopes, approvals, activity presence) is not started.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only. **In progress.**
    - Script writing is done (items 236–242): `script_edit` edits text and Cards through Studio's own edit path, with dry run, undo, save and reload, and while Studio hosts, on Studio's own drafts.
-   - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Remains, named in item 244: a byte-baseline save check with Reload, unsetting a field, and keeping a trashed dirty prefab's edits in Undo File Action.
+   - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Unset, the byte-baseline save check with Reload and Trash undo of drafts followed (item 262). Remains: one rule for duplicate prefab IDs (item 262's held commit).
    - Set tileset, fill, group move and group delete were done under Goal 1 (items 198–201), and the destructive tier too (item 194).
    - Cards authoring is done (item 245): `script_edit` adds an event handler and Studio's starter snippets, and `script_read` lists the triggers, as Studio's Cards view does. With it, Goal 2's named items are done. Next: Goal 3.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason. **In progress.**
@@ -9557,41 +9571,3 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
-
-### Codex branch: prefab parity (codex-prefab-parity)
-
-Item 244, 2026-12-15. Studio's Unset and MCP `prefab_edit` op
-`unset_field` remove one key through the same draft operation. The MCP
-regression first failed on the missing op after a refused save. Both
-hosts now repair the file without losing plugin components or other
-unknown keys. Tests cover preview, revisions, audit, shared undo, redo,
-save, recovery cleanup and the tools/list budget. Local gates passed
-38 MCP stdio, six editor and eight scene tests, fmt and strict Clippy
-on all three crates.
-
-Prefab saves now compare SHA-256 of the bytes read or written. On
-2f72fa2 replacing a space by a tab passed preview and was overwritten
-by save. Both hosts now refuse it. Studio Reload and `prefab_edit` op
-`reload` adopt the current file, update the map's defaults and clear
-the draft's own recovery copy. Undo restores prior edits against that
-baseline. Changes to formatting alone advance the revision without an
-empty undo entry. A different prefab ID is refused, matching the identity
-check on recovery. A failed or previewed reload keeps the draft and copy.
-This is a pre-write check, with no cross-process file lock.
-
-Local checks passed 40 selected stdio tests, seven Studio prefab tests,
-ten scene prefab tests, MCP library and registered-component acceptance,
-and a second selection of 29 script and shared-session tests. Workspace
-fmt and strict all-target Clippy on all three crates passed. No hosted
-CI or merge. Reconcile this section and the README branch label when
-integrating. Item 244's Trash/Undo and duplicate-ID opening issues remain.
-
-Item 244 follow-up. At c699a85 Undo File Action returned the on-disk
-category and lost the newer unsaved one. The Trash record now holds the
-dirty draft until a successful restore, including its own history, byte
-baseline and recovery ownership. This works within the same session.
-Standalone MCP and shared Studio tested both directions of undo, newer
-edits than autosave, retry after a refused restore, the open-tab
-refusal and a formatting conflict after restoration. Local checks passed
-44 stdio, seven editor and 19 scene tests plus fmt and strict Clippy.
-The remaining prefab issue is duplicate IDs.
