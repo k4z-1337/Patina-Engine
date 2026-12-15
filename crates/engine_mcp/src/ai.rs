@@ -159,13 +159,13 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "ai_simulate",
-            description: "Run the fixed-tick Town Day preview with its guard or resident, or an entity's engine.brain.definition: actions, perception, movement, replay ID.",
+            description: "Run a fixed-tick AI preview: actions, perception, movement.",
             access: Access::Read,
             input: json!({"type":"object","additionalProperties":false,"properties":{"role":{"enum":["guard","resident"]},"ticks":tick,"entity":id,"report":{"enum":["schedules","stuck","events"]}},"required":["role","ticks"]}),
         },
         Tool {
             name: "ai_explain",
-            description: "Inspect an exact tick of a retained run: actions, utility scores, blackboard, sight/hearing/damage memory, weather and position.",
+            description: "Inspect an exact tick of a retained AI run.",
             access: Access::Read,
             input: json!({"type":"object","additionalProperties":false,"properties":{"run_id":id,"tick":tick},"required":["run_id","tick"]}),
         },

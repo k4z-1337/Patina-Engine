@@ -1327,17 +1327,7 @@ impl Session {
                 }
                 // The operations and options a tool's input schema names (its `const` and `enum`
                 // values) are searched too, so `layer.tileset.set` finds `transaction_apply`.
-                for tool in &tools {
-                    if [tool.name, tool.description]
-                        .iter()
-                        .any(|v| v.to_lowercase().contains(&needle))
-                        || schema::named_values(&tool.input)
-                            .iter()
-                            .any(|v| v.to_lowercase().contains(&needle))
-                    {
-                        hits.push(json!({"tool":tool.name,"description":tool.description}));
-                    }
-                }
+                hits.extend(tools.iter().filter_map(|t| schema::tool_hit(t, &needle)));
                 let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
                 hits.extend(schema::tier_docs(&needle, &names));
                 hits.extend(schema::output_docs(&needle, &names));

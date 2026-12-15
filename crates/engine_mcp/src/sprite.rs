@@ -237,7 +237,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_import_stage",
-            description: "Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together.",
+            description: "Stage source images as a new sprite bundle.",
             access: Access::Read,
             input: object(
                 json!({"name":{"type":"string"},"paths":{"type":"array","minItems":1,"maxItems":256,"items":path}}),

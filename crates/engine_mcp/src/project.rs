@@ -214,11 +214,8 @@ impl Host {
                 let Search { query } = arguments(args)?;
                 let query = query.to_lowercase();
                 let hits = cold_tools()
-                    .into_iter()
-                    .filter(|t| {
-                        t.name.contains(&query) || t.description.to_lowercase().contains(&query)
-                    })
-                    .map(|t| json!({"tool":t.name,"description":t.description}))
+                    .iter()
+                    .filter_map(|t| crate::schema::tool_hit(t, &query))
                     .collect::<Vec<_>>();
                 Ok(json!({"hits":hits}))
             }
@@ -403,14 +400,7 @@ fn upgrade_workspace_call(name: &str, args: Value) -> ToolResult {
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         let mut hits = tools
             .iter()
-            .filter(|t| {
-                t.name.contains(&query)
-                    || t.description.to_lowercase().contains(&query)
-                    || crate::schema::named_values(&t.input)
-                        .iter()
-                        .any(|v| v.to_lowercase().contains(&query))
-            })
-            .map(|t| json!({"tool":t.name,"description":t.description}))
+            .filter_map(|t| crate::schema::tool_hit(t, &query))
             .collect::<Vec<_>>();
         hits.extend(crate::schema::tier_docs(&query, &names));
         return Ok(json!({"hits":hits}));

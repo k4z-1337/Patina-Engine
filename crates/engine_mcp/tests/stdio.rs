@@ -458,6 +458,8 @@ mod psd;
 
 #[path = "cases/net.rs"]
 mod net;
+#[path = "cases/tool_docs.rs"]
+mod tool_docs;
 
 #[path = "cases/meadowbrook.rs"]
 mod meadowbrook;

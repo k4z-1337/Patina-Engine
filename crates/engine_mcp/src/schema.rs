@@ -115,6 +115,88 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// What a tool does in full, for `docs_search`: tools/list carries a short description to stay
+/// within its 32 KiB budget, and an agent searching for a tool's operation, option or limit
+/// finds the rest here, returned as the hit's `details`.
+pub const TOOL_DOCS: &[(&str, &str)] = &[
+    (
+        "ai_explain",
+        "Inspect an exact tick of a retained run: actions, utility scores, blackboard, sight/hearing/damage memory, weather and position.",
+    ),
+    (
+        "ai_simulate",
+        "Run the fixed-tick Town Day preview with its guard or resident, or an entity's engine.brain.definition: actions, perception, movement, replay ID.",
+    ),
+    (
+        "animator_sample",
+        "Replay a sprite animator from its project source with tick-scheduled parameters: state, transition, frame events, pixel digest.",
+    ),
+    (
+        "debug_session",
+        "Drive an isolated fixed-tick debugger without editing the scene; hit strikes a destructible. capture is a CPU schematic (cpu_schematic_2d), not GPU pixels.",
+    ),
+    (
+        "destruction",
+        "Destructibles, one entity or all. validate: findings. report: supports, weak points, mass, centre, budgets. preview: hits on a sandbox copy; never edits.",
+    ),
+    (
+        "net_preset",
+        "Network presets: list, or set one undoably on scene.properties.network_session; or run checks (conformance, replication, rollback/shard, QUIC TLS 1.3, WebTransport, WebSocket fallback, origin guards, fuzz/soak, preflight, replay bisection, Play x2, listen server, schema manifest, dedicated metrics). set_preset: --write unless dry_run; sockets: --execute.",
+    ),
+    (
+        "playtest_bot_run",
+        "Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate.",
+    ),
+    (
+        "project_file_edit",
+        "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Supports dry_run.",
+    ),
+    (
+        "project_upgrade",
+        "Upgrade an older Patina project: status, dry_run (report, plan_id), apply a plan (backed up), restore (undo), history, report.",
+    ),
+    (
+        "scene_export",
+        "Export the scene and validated assets as a standalone web, linux, windows or macos build. dry_run plans without writing, even read-only.",
+    ),
+    (
+        "sound_loop",
+        "Studio's loop tab: read a track's loop (sample frames) and revision, set it at that revision, or undo the last set. Supports dry_run.",
+    ),
+    (
+        "sprite_import_stage",
+        "Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together.",
+    ),
+    (
+        "transaction_apply",
+        "Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. asset_paths.use_slash fixes \\ in asset paths.",
+    ),
+];
+
+/// The [`TOOL_DOCS`] text of `tool`, if it has one.
+#[must_use]
+pub fn tool_details(tool: &str) -> Option<&'static str> {
+    TOOL_DOCS.iter().find(|(t, _)| *t == tool).map(|(_, d)| *d)
+}
+
+/// A `docs_search` hit for `tool` when `needle` (lower case) is in its name, description,
+/// details ([`TOOL_DOCS`]) or the values its input names ([`named_values`]).
+#[must_use]
+pub fn tool_hit(tool: &Tool, needle: &str) -> Option<Value> {
+    let details = tool_details(tool.name);
+    let found = [Some(tool.name), Some(tool.description), details]
+        .into_iter()
+        .flatten()
+        .any(|v| v.to_lowercase().contains(needle))
+        || named_values(&tool.input)
+            .iter()
+            .any(|v| v.to_lowercase().contains(needle));
+    found.then(|| match details {
+        Some(details) => json!({"tool":tool.name,"description":tool.description,"details":details}),
+        None => json!({"tool":tool.name,"description":tool.description}),
+    })
+}
+
 /// The [`OUTPUT_DOCS`] entries matching `needle` (lower case) among `tools`.
 #[must_use]
 pub fn output_docs(needle: &str, tools: &[&str]) -> Vec<Value> {
@@ -257,7 +339,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "animator_sample",
-            description: "Replay a sprite animator from its project source with tick-scheduled parameters: state, transition, frame events, pixel digest.",
+            description: "Replay a sprite animator with tick-scheduled parameters.",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"definition":{"type":"object","description":"Optional validated draft animator definition."},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0},"description":"Optional [x,y,width,height] crop. At most 65536 pixels."},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
@@ -272,7 +354,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export",
-            description: "Export the scene and validated assets as a standalone web, linux, windows or macos build. dry_run plans without writing, even read-only.",
+            description: "Export the scene as a standalone web or desktop build.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({
@@ -312,7 +394,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_file_edit",
-            description: "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Supports dry_run.",
+            description: "Studio's Files-panel operations. Supports dry_run.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo"]},"path":string(),"new_name":string(),"folder":string()}),
@@ -384,7 +466,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "transaction_apply",
-            description: "Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. asset_paths.use_slash fixes \\ in asset paths.",
+            description: "Preview or commit a labeled, atomic batch of Studio edits.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
@@ -393,7 +475,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "playtest_bot_run",
-            description: "Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate.",
+            description: "Run a registered fixed-tick 2D playtest scene.",
             access: Access::Execute,
             input: object(
                 json!({"scenario":{"type":"string","enum":engine_playtest::SCENARIOS},"profile":{"type":"boolean"}}),

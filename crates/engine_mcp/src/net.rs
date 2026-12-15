@@ -270,7 +270,7 @@ pub fn prepare(
 pub fn tool() -> Tool {
     Tool {
         name: "net_preset",
-        description: "Network presets: list, or set one undoably on scene.properties.network_session; or run checks (conformance, replication, rollback/shard, QUIC TLS 1.3, WebTransport, WebSocket fallback, origin guards, fuzz/soak, preflight, replay bisection, Play x2, listen server, schema manifest, dedicated metrics). set_preset: --write unless dry_run; sockets: --execute.",
+        description: "Network presets: list, set one undoably, or run a check.",
         access: Access::PreviewOrWrite,
         input: json!({
             "type": "object",

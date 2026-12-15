@@ -12,7 +12,7 @@ use std::path::Path;
 pub(crate) fn tool() -> Tool {
     Tool {
         name: "project_upgrade",
-        description: "Upgrade an older Patina project: status, dry_run (report, plan_id), apply a plan (backed up), restore (undo), history, report.",
+        description: "Upgrade an older Patina project, backed up and undoable.",
         access: Access::PreviewOrWrite,
         input: json!({"type":"object","properties":{
             "operation":{"enum":["status","dry_run","apply","restore","history","report"]},

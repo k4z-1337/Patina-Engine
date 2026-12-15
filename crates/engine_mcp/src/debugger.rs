@@ -65,7 +65,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "debug_session",
-            description: "Drive an isolated fixed-tick debugger without editing the scene; hit strikes a destructible. capture is a CPU schematic (cpu_schematic_2d), not GPU pixels.",
+            description: "Drive an isolated fixed-tick debugger; never edits the scene.",
             access: Access::Execute,
             input: json!({
                 "type": "object",
