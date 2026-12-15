@@ -24,7 +24,9 @@ use crate::traits::{NetError, PeerId, PlayerId};
 use std::collections::BTreeMap;
 
 /// The built-in simulation's ID in replay journals.
-pub const BUILTIN_MOVE2D_SIM_ID: &str = "patina.builtin_move2d.v1";
+pub const BUILTIN_MOVE2D_SIM_ID: &str = "patina.builtin_move2d.v2";
+/// Recordings made before avatar allocation respected existing entities and wire bounds.
+pub const LEGACY_MOVE2D_SIM_ID: &str = "patina.builtin_move2d.v1";
 /// Longest simulation ID; IDs use only `a-z`, `0-9`, `.`, `_` and `-`.
 pub const MAX_SIM_ID_BYTES: usize = 64;
 /// Largest checkpoint a simulation may produce.
@@ -116,6 +118,7 @@ pub struct BuiltInMoveSim {
     server: ReplicationServer,
     players: BTreeMap<PeerId, (PlayerId, ReplicatedId)>,
     next_entity_id: u64,
+    legacy: bool,
 }
 
 impl BuiltInMoveSim {
@@ -127,7 +130,72 @@ impl BuiltInMoveSim {
             server: ReplicationServer::new(view_radius_px, max_visible_entities),
             players: BTreeMap::new(),
             next_entity_id: 1,
+            legacy: false,
         }
+    }
+
+    /// Select the recorded admission rules before restoring a checkpoint. A game's
+    /// own simulation ID still needs its own hook.
+    #[must_use]
+    pub fn for_replay_id(id: &str) -> Option<Self> {
+        let legacy = match id {
+            BUILTIN_MOVE2D_SIM_ID => false,
+            LEGACY_MOVE2D_SIM_ID => true,
+            _ => return None,
+        };
+        Some(Self {
+            legacy,
+            ..Self::for_replay()
+        })
+    }
+
+    fn allocate_avatar(&self) -> Result<(ReplicatedId, [f32; 2]), AssignRefusal> {
+        let full = || AssignRefusal {
+            code: RejectCode::ServerFull,
+            detail: "no free replicated entity ID".into(),
+        };
+        let mut id = u32::try_from(self.next_entity_id).map_err(|_| full())?;
+        if self.legacy {
+            // Preserve the exact v1 float rounding, including positions outside wire bounds.
+            #[allow(clippy::cast_precision_loss)]
+            let x = (id.saturating_sub(1) as f32) * 24.0;
+            return Ok((ReplicatedId(id), [x, 0.0]));
+        }
+        while self.server.entity(ReplicatedId(id)).is_some() {
+            id = id.checked_add(1).ok_or_else(full)?;
+        }
+        let entity = ReplicatedId(id);
+        // Keep the original row through x=2040. Further admissions use 100×100
+        // slots outside that row, leaving 48 px of movement inside the wire limit.
+        const FIRST_GRID_ID: u32 = 87;
+        if id < FIRST_GRID_ID {
+            let column = u16::try_from(id.saturating_sub(1)).map_err(|_| full())?;
+            return Ok((entity, [f32::from(column) * 24.0, 0.0]));
+        }
+        const SLOTS: u32 = 10_000;
+        let start = (id - FIRST_GRID_ID) % SLOTS;
+        // An earlier player may still be here after a full cycle, or may have
+        // moved into a future slot. Never allocate a slot occupied by an avatar.
+        let occupied: std::collections::BTreeSet<_> = self
+            .players
+            .values()
+            .filter_map(|(_, avatar)| self.server.entity(*avatar))
+            .map(|st| [st.pos_x_q64, st.pos_y_q64])
+            .collect();
+        for offset in 0..SLOTS {
+            let slot = (start + offset) % SLOTS;
+            let col = i16::try_from(slot % 100).map_err(|_| full())?;
+            let row = i16::try_from(slot / 100).map_err(|_| full())?;
+            let x = if col < 50 { col } else { col - 100 } * 40;
+            let y = if row < 50 { row + 1 } else { row - 100 } * 40;
+            if !occupied.contains(&[i32::from(x) * 64, i32::from(y) * 64]) {
+                return Ok((entity, [f32::from(x), f32::from(y)]));
+            }
+        }
+        Err(AssignRefusal {
+            code: RejectCode::ServerFull,
+            detail: "all built-in avatar spawn positions are occupied".into(),
+        })
     }
 
     /// A simulation for replaying journals, which never sends snapshots.
@@ -163,7 +231,11 @@ impl BuiltInMoveSim {
 
 impl DedicatedSimHook for BuiltInMoveSim {
     fn sim_id(&self) -> &str {
-        BUILTIN_MOVE2D_SIM_ID
+        if self.legacy {
+            LEGACY_MOVE2D_SIM_ID
+        } else {
+            BUILTIN_MOVE2D_SIM_ID
+        }
     }
 
     fn admit(
@@ -172,20 +244,12 @@ impl DedicatedSimHook for BuiltInMoveSim {
         player: PlayerId,
         _tick: u64,
     ) -> Result<Option<ReplicatedId>, AssignRefusal> {
-        // Refuse rather than reuse an entity ID after u32::MAX.
-        let id = u32::try_from(self.next_entity_id).map_err(|_| AssignRefusal {
-            code: RejectCode::ServerFull,
-            detail: "no free replicated entity ID".into(),
-        })?;
-        let entity = ReplicatedId(id);
-        self.next_entity_id = self.next_entity_id.saturating_add(1);
-        // Avatars start 24 px apart; the precision lost converting a large ID is cosmetic.
-        #[allow(clippy::cast_precision_loss)]
-        let start_x = (id.saturating_sub(1) as f32) * 24.0;
-        self.server.add_peer(peer, player, 1, [start_x, 0.0]);
+        let (entity, position) = self.allocate_avatar()?;
+        self.next_entity_id = u64::from(entity.0) + 1;
+        self.server.add_peer(peer, player, 1, position);
         self.server.upsert_entity(ReplicatedState2d::from_pixels(
             entity,
-            [start_x, 0.0],
+            position,
             [0.0, 0.0],
             100,
             0,
@@ -549,6 +613,64 @@ mod tests {
         for bad in ["", "../bad", "BAD", "with space", &"a".repeat(65)] {
             assert!(!valid_sim_id(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn admission_leaves_existing_world_entities_intact() {
+        let mut sim = BuiltInMoveSim::for_replay();
+        let world = ReplicatedState2d::from_pixels(
+            ReplicatedId(1),
+            [5.0, 6.0],
+            [0.0, 0.0],
+            17,
+            0,
+            None,
+            InterestScope::SpatialPublic,
+        );
+        sim.replication_mut().upsert_entity(world);
+        let peer = PeerId(1);
+        let avatar = sim.admit(peer, PlayerId(1), 1).unwrap().unwrap();
+        assert_eq!(sim.replication().entity(world.id), Some(&world));
+        assert_eq!(avatar, ReplicatedId(2));
+        sim.remove(peer, 2);
+        assert_eq!(sim.replication().entity(world.id), Some(&world));
+    }
+
+    #[test]
+    fn wrapped_spawn_slots_and_final_ids_are_bounded_and_replayable() {
+        let mut sim = BuiltInMoveSim::new(120.0, 32);
+        let mut active = Vec::new();
+        // First and last columns on either side of both axes, a full grid wrap
+        // with the first avatar still active, then the final assignable ID.
+        for id in [87_u32, 136, 137, 186, 4987, 5087, 10086, 10087, u32::MAX] {
+            sim.next_entity_id = u64::from(id);
+            let peer = PeerId(u64::from(id));
+            let player = PlayerId(peer.0);
+            let mut restored = BuiltInMoveSim::for_replay();
+            restored
+                .restore_checkpoint(&sim.capture_checkpoint().unwrap())
+                .unwrap();
+            let avatar = sim.admit(peer, player, 1).unwrap().unwrap();
+            assert_eq!(avatar, ReplicatedId(id));
+            assert_eq!(restored.admit(peer, player, 1).unwrap(), Some(avatar));
+            assert_eq!(
+                sim.capture_checkpoint().unwrap(),
+                restored.capture_checkpoint().unwrap()
+            );
+            let state = *sim.replication().entity(avatar).unwrap();
+            let xy = [state.pos_x_q64, state.pos_y_q64];
+            assert!(xy.into_iter().all(|p| p.abs() <= 2000 * 64));
+            assert_ne!(xy[1], 0);
+            assert!(!active.contains(&xy));
+            active.push(xy);
+            let bytes = sim.snapshot_for(peer, 1).unwrap();
+            let snapshot = crate::SnapshotDelta::decode(&bytes).unwrap();
+            assert!(snapshot.upserts.contains(&state));
+        }
+        let before = sim.capture_checkpoint().unwrap();
+        let refusal = sim.admit(PeerId(2), PlayerId(2), 2).unwrap_err();
+        assert_eq!(refusal.code, RejectCode::ServerFull);
+        assert_eq!(sim.capture_checkpoint().unwrap(), before);
     }
 
     fn populated() -> BuiltInMoveSim {

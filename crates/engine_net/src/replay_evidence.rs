@@ -775,14 +775,14 @@ impl ReplayBisectResult {
 #[must_use]
 pub fn verify_and_bisect_replay(journal: &NetReplayJournal) -> ReplayBisectResult {
     if journal.format_version >= SIM_FORMAT {
-        if journal.sim_id != BUILTIN_MOVE2D_SIM_ID {
+        let Some(mut sim) = BuiltInMoveSim::for_replay_id(&journal.sim_id) else {
             return ReplayBisectResult::unverifiable(format!(
                 "simulation `{}` replays only with the game's DedicatedSimHook; call \
                  verify_and_bisect_replay_with",
                 journal.sim_id
             ));
-        }
-        return verify_and_bisect_replay_with(journal, &mut BuiltInMoveSim::for_replay())
+        };
+        return verify_and_bisect_replay_with(journal, &mut sim)
             .unwrap_or_else(|e| ReplayBisectResult::unverifiable(e.to_string()));
     }
     let mut server = replay_server(&journal.peers, &journal.initial_entities);
@@ -1476,13 +1476,40 @@ mod tests {
         assert_eq!(a.sim_tampered_first_divergent_tick, Some(18));
     }
 
+    // Recorded with aa94370 after 86 admissions and removals, before the first
+    // out-of-bounds join. Replaying with today's rules must diverge on that join.
+    #[test]
+    fn old_high_avatar_join_replays_only_under_its_recorded_rules() {
+        let raw = include_str!("../tests/data/builtin_move_v1_late_join.json");
+        let mut journal = NetReplayJournal::from_json_str(raw).unwrap();
+        assert_eq!(journal.to_json_string().unwrap(), raw);
+        assert_eq!(
+            journal.canonical_bundle_digest(),
+            "ff9588c2d91e2f4eae02f6183512cf52f6d5a5b64840288f2b33eec78f5b46ab"
+        );
+        assert!(verify_and_bisect_replay(&journal).verified);
+        journal.sim_id = BUILTIN_MOVE2D_SIM_ID.to_owned();
+        assert_eq!(
+            verify_and_bisect_replay(&journal).first_divergent_tick,
+            Some(87)
+        );
+    }
+
     /// The version 3 match is the same bytes on 64-bit native and wasm32 (CI runs this crate's
     /// library tests on wasm32-wasip1).
     #[test]
     fn the_version_three_match_digest_is_golden() {
         let report = run_replay_evidence_check();
         assert_eq!(report.sim_error, None);
-        assert_eq!(report.sim_bundle_digest, GOLDEN_SIM_MATCH_DIGEST);
+        assert_eq!(
+            report.sim_bundle_digest,
+            "aa4d26d5b4ae6d83268003c8e2ecffdd43a466ad5067a89d35790f8c19af27dd"
+        );
+        // This two-player fixture exercises the original spawn row on both versions.
+        let mut legacy = record_builtin_sim_match().unwrap();
+        legacy.sim_id = crate::LEGACY_MOVE2D_SIM_ID.into();
+        assert!(verify_and_bisect_replay(&legacy).verified);
+        assert_eq!(legacy.canonical_bundle_digest(), GOLDEN_SIM_MATCH_DIGEST);
     }
 
     const GOLDEN_SIM_MATCH_DIGEST: &str =

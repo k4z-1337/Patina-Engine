@@ -9692,3 +9692,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — repeated avatar admissions
+
+On `codex-net-avatar-churn` from `aa94370`, `resume_churn` first failed at admission 87. The host placed the avatar at 2,064 px while the snapshot reported 2,048. A separate test showed that placing an avatar over an existing world ID replaced that entity. The built-in movement host now skips used IDs and places later avatars on a bounded grid with room to move. Both regressions pass. A single player resumes 86 times and all 695 ticks replay with the same digest on native and wasm32-wasip1. This is simulated churn, independent of any external network soak.
+
+The [built-in simulation](networking.md#repeated-admissions-in-the-built-in-simulation) now records `patina.builtin_move2d.v2`. Old recordings automatically select v1, including the unmodified join-87 fixture generated with `aa94370`. Custom hooks and the wire, checkpoint and replay formats are unchanged. The v1 golden digests remain tested alongside v2.
+
+Integration with the separate repeat-resume and shifted-edit branches requires updating their simulation-dependent golden values. Tested the combined sources without merging, on native and Wasmtime. For v2 the 262-frame digest starts `40b2ff2fa3b94c14`, the shifted-edit JSON hash starts `a7e6563cfa7ebc09` and its digest starts `4d8e6f6b171206ac`. Those tests are absent on this branch's base.

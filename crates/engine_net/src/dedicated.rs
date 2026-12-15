@@ -2134,14 +2134,27 @@ mod tests {
         assert_eq!(loaded.frames.len(), 24);
         assert_eq!(loaded.format_version, 4);
         assert!(result.verified && result.ticks_verified == 24, "{result:?}");
+        // This fixture admits only avatar 1. The v1 and v2 journals must match
+        // byte for byte apart from their declared simulation ID.
+        let mut legacy = loaded.clone();
+        legacy.sim_id = crate::LEGACY_MOVE2D_SIM_ID.into();
+        assert!(verify_and_bisect_replay(&legacy).verified);
+        assert_eq!(
+            engine_core::digest::sha256_hex(legacy.to_json_string().unwrap().as_bytes()),
+            "2d4402a6d7d4f76614afb6187c0277d547f865c2a44b25e9e8511a6bbdcb5620"
+        );
+        assert_eq!(
+            legacy.canonical_bundle_digest(),
+            "76f533cc2ca6ebade8549a6f89832691ff1bfa453e5d5c3fb366f2c830a4f695"
+        );
         assert_eq!(
             engine_core::digest::sha256_hex(json.as_bytes()),
-            "2d4402a6d7d4f76614afb6187c0277d547f865c2a44b25e9e8511a6bbdcb5620"
+            "f8a621dabc990206498f0755faf7677b0215510f88ecc18f5f751ede7a896e85"
         );
         let digest = loaded.canonical_bundle_digest();
         assert_eq!(
             digest,
-            "76f533cc2ca6ebade8549a6f89832691ff1bfa453e5d5c3fb366f2c830a4f695"
+            "85c0ecf1e9d27e535dd2f48076464f89f998c8925ed157fc1e46e5c849da07fb"
         );
         let mut changed = loaded.clone();
         changed.max_frames -= 1;

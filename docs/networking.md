@@ -179,6 +179,31 @@ admits the player again and decides what happens to their avatar. A secret for a
 peer, a peer removed by the host's integrity hook, or an expired or consumed resume returns
 `ResumeInvalid`. A refused placement leaves the original deadline in force.
 
+### Repeated admissions in the built-in simulation
+
+Each successful reconnect gets a fresh avatar. The built-in host skips IDs already in
+the world, including those added by the game. IDs 1–86 keep the original row at 24 px
+intervals. Higher IDs use a 100 × 100 grid off that row. The host skips occupied avatar
+positions there and keeps both axes within ±2,000 px. Previously avatar 87 appeared
+at 2,064 px on the server but 2,048 px on the client. Moving right could move it left
+on the server. The host now places the avatar and its observer at the same representable
+point. An exhausted ID space or full grid returns `ServerFull`.
+
+The `resume_churn` integration test takes one player through 86 consecutive resumes
+in process. At each admission it compares the server to a decoded snapshot before
+and after moving right. All 695 ticks replay on native and wasm32-wasip1 with
+canonical digest `905bcf570e10b715…`. This tests admission and replication independently
+of real network timing.
+
+New journals identify the built-in simulation as `patina.builtin_move2d.v2`.
+`verify_and_bisect_replay` selects the recorded rules automatically, including the
+original placement for v1 recordings. If calling `verify_and_bisect_replay_with`,
+select the built-in hook with `BuiltInMoveSim::for_replay_id(&journal.sim_id)`.
+Unknown IDs still require the game's hook. The simulation ID contributes to the
+bundle digest. The journal, checkpoint and network formats are unchanged. The v1
+fixture in `crates/engine_net/tests/data/builtin_move_v1_late_join.json` came from
+`aa94370` after 86 joins and removals, with join 87 recorded as the only frame.
+
 Clients use `SessionClient` over any transport: it sends `ClientHello` when the transport
 connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` and
 `Disconnected` events. `patina-net-server` prints what clients need in its ready line: `session`
@@ -435,7 +460,7 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     `ReplayReviewIntegrityHook` flagging/refusal + 4 KiB payload cap).
   - The version 3 reference journal, for a 30-tick match of the built-in
     simulation with two joins, a world edit and a leave: `11,048 B` JSON, digest
-    **`b427a5805858d687…`** on native and `wasm32-wasip1` (`sim_*` fields of the report), clean
+    **`aa4d26d5b4ae6d83…`** on native and `wasm32-wasip1` (`sim_*` fields of the report), clean
     replay 30/30, tampered tick 18 bisected to `Some(18)`. Studio shows it as a second line under
     **Replay Evidence**.
   - Version 4 on Homebase (AMD Ryzen 7 9700X, release). One position edit
@@ -446,7 +471,7 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   - In the 24-tick regression with a player sending input, version 3 restarted every tick
     on a 68,422-byte starting checkpoint. The patched journal kept all 24 frames with
     zero restarts. Native and wasm32-wasip1 produced identical 101,437-byte JSON and
-    canonical digest `76f533cc2ca6ebad…`.
+    canonical digest `85c0ecf1e9d27e53…` with the v2 simulation.
   - Recording cost (Homebase, Ryzen 7 9700X, release, `v3_journal_cost`): with 64 players each
     sending an input every tick and 1,024 entities, a host step takes about 2.0 ms at p50 with
     recording on or off, before and after the 2,048-frame cap; the difference is within

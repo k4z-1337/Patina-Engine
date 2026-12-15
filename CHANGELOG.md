@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Networking
 
+- The built-in movement host now skips occupied entity IDs and keeps later avatars within the snapshot coordinate range. New replay journals use simulation ID `patina.builtin_move2d.v2`. The default verifier selects v1 or v2 automatically. Callers passing a built-in hook explicitly should use `BuiltInMoveSim::for_replay_id(&journal.sim_id)` to select the recorded rules. The on-disk layout and network protocol are unchanged.
+
 - Dedicated server replay journals use version 4 on the first checkpoint patch. Versions 1 through 3 still load and replay. Rust consumers matching `ReplayEvent` should handle `Patch { delta }` and use the replay verifier to reconstruct state. `REPLAY_JOURNAL_FORMAT_VERSION` names the newest readable version. A journal without patches can still be version 3.
 
 ### Editor and MCP
