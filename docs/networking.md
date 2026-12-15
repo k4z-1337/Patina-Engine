@@ -168,6 +168,39 @@ connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` an
 `"authenticator": "allow_all_local_dev"`, because the binary has no game authenticator, and
 `allow_unencrypted`, which is true only when its WebSocket fallback is bound to loopback.
 
+### Beacon Pair
+
+On the `codex-net-browser-game` branch, [Beacon Pair](../crates/engine/examples/beacon_pair.rs)
+runs a Patina game in each of two browser windows. Both join the same local dedicated server.
+Build with the matching wasm-bindgen CLI and launch with Node from the repository root.
+
+```sh
+cargo build --locked -p engine_net --features quic --bin patina-net-server
+cargo build --locked -p engine --example beacon_pair --no-default-features --features net,render,input --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir target/beacon-pair target/wasm32-unknown-unknown/debug/examples/beacon_pair.wasm
+node tools/net_verify/beacon_pair.mjs target/debug/patina-net-server target/beacon-pair play
+```
+
+Open the printed URL in two visible windows. Click a board to focus it. The white pointer marks
+your robot. Tap an arrow once per tile, waiting for each move to finish. Land the teal robot on
+the upper left pad and the coral robot on the lower right pad. The diamond turns gold while both
+occupy their pads. Stop with Ctrl+C and restart the launcher for a fresh pair.
+
+The game sends movement inputs through `SessionClient`. Patina sprites, the local pointer and
+the shared win condition use the server's replicated positions. The server runs its built-in
+movement simulation. The pads and beacon are visual rules in the game. The launcher binds only
+to loopback with a pinned development certificate and no game authentication. `FallbackClient`
+tries WebTransport first and can fall back to unencrypted local WebSocket after three seconds.
+The console reports the selected path. The example assumes two players and a local connection.
+Lost inputs can shorten a move.
+
+With Playwright Chromium installed, point `PATINA_PLAYWRIGHT_ROOT` at the directory containing
+`node_modules/playwright`. Replace `play` with `webgpu` and then `webgl2` for the two-window test.
+Set `PATINA_SOFTWARE_GPU=1` for software adapters. Each run checks both WebTransport joins,
+the selected rendering backend in both windows, two active peers in server metrics, and the
+presented canvas pixels after each key press. Screenshots go to `target/beacon-proof`. The
+separate `browser_session.mjs` probe exercises the dropped-UDP fallback.
+
 ### Running your game's simulation (`DedicatedSimHook`)
 
 `DedicatedServerHost::new` runs the built-in 2D movement simulation (`BuiltInMoveSim`,
@@ -450,5 +483,4 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 - The version 2 journal's canonical digest leaves out the starting roster and entities. Version 3, which the host now writes, covers every field.
 - A world edit through `edit_sim` records the whole state. On a world over about 48,000 bytes of checkpoint (about 1,200 built-in entities), every edit restarts the journal, so a host that edits a large world every tick keeps no replay history. The built-in simulation's checkpoint holds at most about 6,800 entities; past that, recording stops.
 - `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
-- The browser players in `browser_session.mjs` are the `net_probe` test client, not a game example.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.

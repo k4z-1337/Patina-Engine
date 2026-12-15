@@ -9449,3 +9449,13 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — playable dedicated browser pair
+
+Branch `codex-net-browser-game` from c40d16e adds [Beacon Pair](networking.md#beacon-pair).
+Two Patina windows use the real loopback dedicated host, the existing fallback/session clients
+and server movement snapshots. Chromium 159 on Linux passed both software WebGPU and WebGL2
+runs with two WebTransport peers, distinct local pointers, eight keyboard moves observed in both
+canvases and the shared beacon lit. Native and Wasm example Clippy passed with warnings denied.
+The unchanged Chromium session probe also passed with UDP dropped for its second player.
+Two-player local example only. No physical GPU, Safari or public network result.
