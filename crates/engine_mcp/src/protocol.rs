@@ -35,6 +35,10 @@ impl Server {
         }
     }
     /// The name the client gave in `initialize`, or the host's rename of it.
+    /// What this client was launched to do.
+    pub(crate) fn grant(&self) -> Permissions {
+        self.grant
+    }
     pub(crate) fn client(&self) -> Option<&str> {
         self.client.as_deref()
     }

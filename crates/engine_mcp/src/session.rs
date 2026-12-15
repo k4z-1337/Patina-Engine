@@ -1,6 +1,7 @@
 use crate::schema::{self, Access};
 use engine_scene::{
-    ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError, UndoStack,
+    ComponentRegistry, ConflictPath, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
+    UndoStack,
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
     tier::Tier,
 };
@@ -407,6 +408,15 @@ pub struct Session {
     files: engine_scene::project_files::ProjectExplorerState,
     gesture: u64,
     file_warnings: Vec<Value>,
+    /// The agents connected to the shared session this session serves, in the order they
+    /// connected; `None` when it serves one client of its own (`--stdio`).
+    present: Option<Vec<Present>>,
+}
+
+/// An agent connected to a shared session: its actor and what it was launched to do.
+pub(crate) struct Present {
+    pub(crate) actor: String,
+    pub(crate) grant: crate::Permissions,
 }
 
 /// What a session checks the map on disk against before saving over it.
@@ -626,6 +636,7 @@ impl Session {
             files,
             gesture: 0,
             file_warnings: Vec::new(),
+            present: None,
         }
     }
 
@@ -699,6 +710,30 @@ impl Session {
     }
     pub(crate) fn set_grant(&mut self, grant: crate::Permissions) {
         self.grant = grant;
+    }
+    /// The agents connected to the shared session, as its hub sees them now.
+    pub(crate) fn set_present(&mut self, present: Vec<Present>) {
+        self.present = Some(present);
+    }
+    /// `session_info.session`: who shares the map now, the host first (the person, when
+    /// Studio hosts), each agent with what it may do here. Null outside a shared session.
+    fn presence(&self) -> Value {
+        let Some(agents) = &self.present else {
+            return Value::Null;
+        };
+        let mut actors = Vec::new();
+        if self.is_lent() {
+            actors.push(
+                json!({"actor": engine_scene::actor::STUDIO, "kind": "person",
+                "write": true, "execute": true}),
+            );
+        }
+        actors.extend(agents.iter().map(|a| {
+            json!({"actor": a.actor, "kind": "agent",
+                "write": self.writer.is_some() && a.grant.write,
+                "execute": self.execute && a.grant.execute})
+        }));
+        json!({"host": if self.is_lent() { "studio" } else { "patina-mcp" }, "actors": actors})
     }
     /// The open map, project-relative and `/`-separated.
     pub(crate) fn scene_path(&self) -> String {
@@ -800,22 +835,42 @@ impl Session {
         if actual == expected {
             Ok(actual)
         } else {
-            Err(self.scene_conflict_in(history, expected, actual))
+            Err(self.scene_conflict_in(history, expected, actual, Some(&[])))
         }
     }
     /// A revision conflict on the map, naming the map and the newest change since `expected`:
-    /// who made it and the entry it made, undid or redid (ADR-0014 (d)). Additive to
-    /// [`conflict`]'s fields.
-    fn scene_conflict(&self, expected: u64, actual: u64) -> Value {
-        self.scene_conflict_in(&self.history, expected, actual)
+    /// who made it and the entry it made, undid or redid (ADR-0014 (d)); and `conflict_path`,
+    /// where `paths` (what the refused edits would change) first meet a change since `expected`,
+    /// or null, with `conflict_path_complete: false` when that null is not a proof (part of what
+    /// changed can no longer be read, or `paths` is `None`: too many edits to compare). Additive
+    /// to [`conflict`]'s fields.
+    fn scene_conflict(&self, expected: u64, actual: u64, paths: Option<&[String]>) -> Value {
+        self.scene_conflict_in(&self.history, expected, actual, paths)
     }
-    fn scene_conflict_in(&self, history: &UndoStack, expected: u64, actual: u64) -> Value {
+    fn scene_conflict_in(
+        &self,
+        history: &UndoStack,
+        expected: u64,
+        actual: u64,
+        paths: Option<&[String]>,
+    ) -> Value {
         let mut v = conflict(expected, actual);
         v["document"] = json!(self.scene_path());
         if let Some(c) = history.log().next_back().filter(|c| c.revision > expected) {
             v["by"] = json!({"actor": c.actor.as_deref(), "entry": c.entry.to_string(),
                 "change": c.kind.as_str()});
         }
+        let at = paths.map_or(ConflictPath::Unknown, |p| {
+            history.conflict_path(expected, p)
+        });
+        v["conflict_path"] = match at {
+            ConflictPath::At(path) => json!(path),
+            ConflictPath::Nowhere => Value::Null,
+            ConflictPath::Unknown => {
+                v["conflict_path_complete"] = json!(false);
+                Value::Null
+            }
+        };
         v
     }
     /// Whether the map as opened is still this session's map in this project: `opened` still
@@ -1005,7 +1060,7 @@ impl Session {
             }
             let expected = decimal(&expected_revision, "expected_revision")?;
             if self.history.revision() != expected {
-                return Err(self.scene_conflict(expected, self.history.revision()));
+                return Err(self.scene_conflict(expected, self.history.revision(), Some(&[])));
             }
             if let Some(reason) = target.unavailable_reason() {
                 return Err(failure(
@@ -1149,7 +1204,7 @@ impl Session {
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio")}),
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence()}),
                 )
             }
             "scene_properties" => {
@@ -1277,6 +1332,7 @@ impl Session {
                 }
                 let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
                 hits.extend(schema::tier_docs(&needle, &names));
+                hits.extend(schema::output_docs(&needle, &names));
                 Ok(json!({"matches":hits}))
             }
             "animator_sample" => {
@@ -1529,7 +1585,13 @@ impl Session {
         let changes = transaction.run(
             &mut self.doc, &mut self.history, &self.registry, &self.prefabs, a.dry_run,
         ).map_err(|e| match e {
-            TransactionError::Conflict {expected, actual} => self.scene_conflict(expected, actual),
+            TransactionError::Conflict {expected, actual} => {
+                // A batch over the cap is refused for that too; its paths are not compared.
+                let paths: Option<Vec<String>> = (a.edits.len()
+                    <= usize::from(engine_scene::command_bus::MAX_BATCH_EDITS))
+                .then(|| a.edits.iter().flat_map(SceneEdit::paths).collect());
+                self.scene_conflict(expected, actual, paths.as_deref())
+            }
             TransactionError::InvalidEdit {index, source: source @ SceneSdkError::NothingToChange(_)} => {
                 let mut error = failure("nothing_to_change", &source, &format!("edits[{index}]"),
                     "Run scene_validate to see what remains, and drop this edit.");

@@ -243,6 +243,52 @@ impl EditorCommand for ScenePropertyEdit {
 }
 
 impl SceneEdit {
+    /// The paths this edit would change, in [`crate::history_path`]'s spelling, known before it
+    /// runs: as wide as needed to cover what it may change (a fill, every cell of its layer; a
+    /// terrain paint or `asset_paths.use_slash`, the whole map). An edit that makes a new entity
+    /// changes nothing that exists, so it has none. For naming a conflict (`conflict_path`).
+    #[must_use]
+    pub fn paths(&self) -> Vec<String> {
+        use crate::history_path::{cells, component, entity, field, path};
+        match self {
+            #[cfg(feature = "sprite-source")]
+            Self::PlaceSprite { .. } | Self::PlaceTilemap { .. } => Vec::new(),
+            Self::SpawnEntity { .. } => Vec::new(),
+            Self::SetSceneProperty { field: name, .. }
+            | Self::RemoveSceneProperty { field: name } => {
+                #[cfg(feature = "terrain")]
+                if name == crate::terrain::PROPERTY.name {
+                    return vec![String::new()];
+                }
+                vec![path(&["properties", name])]
+            }
+            #[cfg(feature = "terrain")]
+            Self::Terrain { .. } => vec![String::new()],
+            Self::UseSlashInAssetPaths {} => vec![String::new()],
+            Self::SetTileset { layer, .. } => vec![path(&["tile_layers", layer, "tileset"])],
+            Self::Paint { layer, cell, .. } => cells(layer, [(cell[0], cell[1])].into_iter()),
+            Self::Fill { layer, .. } => vec![path(&["tile_layers", layer, "cells"])],
+            Self::MoveEntities { entities, .. } => entities
+                .iter()
+                .map(|&id| field(id, "engine.transform", "xy"))
+                .collect(),
+            Self::DeleteEntities { entities } => entities.iter().map(|&id| entity(id)).collect(),
+            Self::DeleteEntity { entity: id } => vec![entity(*id)],
+            Self::RemoveComponent {
+                entity: id,
+                component: c,
+            } => vec![component(*id, c)],
+            Self::Set {
+                entity: id,
+                component: c,
+                field: f,
+                ..
+            } => vec![field(*id, c, f)],
+        }
+    }
+}
+
+impl SceneEdit {
     fn command(&self, gesture: Option<u64>) -> Box<dyn EditorCommand> {
         match self {
             #[cfg(feature = "sprite-source")]
@@ -741,6 +787,80 @@ mod tests {
     /// staged batch of several commands too), naming who changed that path, and so is the rest
     /// of that gesture. An edit without a gesture, with one Studio does not watch (a merge
     /// only), or in another watched gesture is not refused by it.
+    #[test]
+    fn conflict_path_reads_cascades_and_says_when_it_cannot_know() {
+        use crate::commands::{ConflictPath, LOG_LIMIT, MAX_GESTURE_PATHS};
+        let mut doc = SceneDocument::new_template("garden", 16);
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let mut history = UndoStack::new();
+        history.set_actor("a");
+        let paint = |layer: &str, x: i32, tile| SceneEdit::Paint {
+            layer: layer.into(),
+            cell: [x, 0],
+            tile,
+        };
+        let run = |history: &mut UndoStack, doc: &mut SceneDocument, edits: &[SceneEdit]| {
+            SceneEdit::execute_all(edits, "Paint", history, doc, &registry, &prefabs, None)
+                .unwrap();
+            history.log().next_back().unwrap().entry
+        };
+        let cell = |layer: &str, x: i32| crate::history_path::cells(layer, [(x, 0)].into_iter());
+        let first = run(&mut history, &mut doc, &[paint("Ground", 1, 3)]);
+        run(
+            &mut history,
+            &mut doc,
+            &[paint("Ground", 1, 4), paint("Decor", 2, 4)],
+        );
+        let since = history.revision();
+        // Undoing the first entry takes back the second, which built on it: its Decor cell
+        // changed too.
+        history
+            .undo_entry(first, true, &mut doc, &registry, &prefabs)
+            .unwrap();
+        assert_eq!(
+            history.conflict_path(since, &cell("Decor", 2)),
+            ConflictPath::At("/tile_layers/Decor/cells/2,0".into())
+        );
+        assert_eq!(
+            history.conflict_path(since, &cell("Decor", 7)),
+            ConflictPath::Nowhere
+        );
+        assert_eq!(history.conflict_path(since, &[]), ConflictPath::Nowhere);
+        // A new edit by the same actor drops the undone entries: what they changed is unknown.
+        run(&mut history, &mut doc, &[paint("Ground", 9, 1)]);
+        assert_eq!(
+            history.conflict_path(since, &cell("Decor", 7)),
+            ConflictPath::Unknown
+        );
+        assert_eq!(
+            history.conflict_path(since, &cell("Ground", 9)),
+            ConflictPath::At("/tile_layers/Ground/cells/9,0".into())
+        );
+        // More paths than are compared.
+        let many = vec![String::from("/x"); usize::try_from(MAX_GESTURE_PATHS).unwrap() + 1];
+        let now = history.revision();
+        assert_eq!(history.conflict_path(now - 1, &many), ConflictPath::Unknown);
+        // Changes pushed out of the log are unknown; those after them are not.
+        let mut fresh = UndoStack::new();
+        for i in 0..=LOG_LIMIT {
+            run(
+                &mut fresh,
+                &mut doc,
+                &[paint("Ground", 0, i32::try_from(i % 2).unwrap() + 1)],
+            );
+        }
+        assert_eq!(
+            fresh.conflict_path(0, &cell("Decor", 7)),
+            ConflictPath::Unknown
+        );
+        let recent = fresh.revision() - 2;
+        assert_eq!(
+            fresh.conflict_path(recent, &cell("Decor", 7)),
+            ConflictPath::Nowhere
+        );
+    }
+
     #[test]
     fn a_gesture_reaching_what_another_actor_changed_is_refused() {
         let mut doc = SceneDocument::new_template("garden", 16);

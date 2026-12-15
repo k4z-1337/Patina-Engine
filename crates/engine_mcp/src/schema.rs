@@ -90,6 +90,48 @@ pub fn destructive_commands(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// Output fields a tool's input schema cannot show, for `docs_search`: what they mean, without
+/// growing `tools/list`. `(tool, field, description)`.
+pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
+    (
+        "session_info",
+        "hosted_by",
+        "\"studio\" when Studio hosts the map and lends it to agents between frames; null otherwise.",
+    ),
+    (
+        "session_info",
+        "session",
+        "Who shares the map now: host (\"studio\" or \"patina-mcp\") and actors, each with actor, kind (\"person\" or \"agent\"), write and execute. When Studio hosts, the person (\"studio\") comes first; patina-mcp itself is never listed. Then each connected agent, in the order it connected. Null outside a shared session. Presence only: no leases, selection or activity.",
+    ),
+    (
+        "transaction_apply",
+        "conflict_path",
+        "On revision_conflict: where the refused edits first meet a change made since expected_revision, oldest change first, as the narrower path in history spelling (/entities/<id>/components/<component>/<field>, /tile_layers/<layer>/cells/<x>,<y>). Null when they overlap none; null with conflict_path_complete false when that is not certain (a change since can no longer be read, or the batch is over the edit cap). Computed for transaction_apply only: undo, redo, scene_save, scene_recover and scene_export send null. Diagnostic only: any change since expected_revision still refuses.",
+    ),
+    (
+        "transaction_apply",
+        "by",
+        "On revision_conflict: the newest change since expected_revision: its actor, entry and change (edit, undo or redo).",
+    ),
+];
+
+/// The [`OUTPUT_DOCS`] entries matching `needle` (lower case) among `tools`.
+#[must_use]
+pub fn output_docs(needle: &str, tools: &[&str]) -> Vec<Value> {
+    OUTPUT_DOCS
+        .iter()
+        .filter(|(tool, field, description)| {
+            tools.contains(tool)
+                && [tool, field, description]
+                    .iter()
+                    .any(|v| v.to_lowercase().contains(needle))
+        })
+        .map(|(tool, field, description)| {
+            json!({"tool": tool, "output": field, "description": description})
+        })
+        .collect()
+}
+
 /// `docs_search` hits for the permission tiers: each destructive command whose ID, description
 /// or tool matches `needle` (lowercase), or all of them for "destructive" or "tier".
 #[must_use]

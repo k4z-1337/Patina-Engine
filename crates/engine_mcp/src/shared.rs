@@ -428,6 +428,19 @@ impl Hub {
                 );
             }
             Event::Frame(id, frame) => {
+                // Who is connected now, for `session_info.session`: every client that has
+                // named itself, in the order they connected.
+                host.set_present(
+                    clients
+                        .values()
+                        .filter_map(|c| {
+                            Some(crate::session::Present {
+                                actor: engine_scene::actor::stdio(c.server.client()?),
+                                grant: c.server.grant(),
+                            })
+                        })
+                        .collect(),
+                );
                 let Some(client) = clients.get_mut(&id) else {
                     return true;
                 };

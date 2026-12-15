@@ -986,7 +986,8 @@ impl ChangeKind {
 
 /// One change to the document, in the order they happened: the revision it made, who made it,
 /// and the entry it made, undid or redid. An undo or redo of several entries at once (a
-/// cascade) is one change, naming the entry asked for. The frames of one drag that merge into
+/// cascade) is one change, naming the entry asked for, with the others it moved in `moved`.
+/// The frames of one drag that merge into
 /// one entry are one change too, spanning `first_revision` to `revision`, so a long drag does
 /// not push every other change out of the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -997,6 +998,22 @@ pub struct Change {
     pub actor: Option<Arc<str>>,
     pub entry: u64,
     pub kind: ChangeKind,
+    /// The other entries a cascade undid or redid with `entry`; empty otherwise.
+    pub moved: Box<[u64]>,
+}
+
+/// Where refused edits meet what changed since the revision they were planned against
+/// ([`UndoStack::conflict_path`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictPath {
+    /// The first overlap found, as the narrower of the two paths.
+    At(String),
+    /// Nothing that changed overlaps them.
+    Nowhere,
+    /// No overlap was found among what is still known, but not everything that changed is:
+    /// an entry a change made, undid or redid is no longer held, a change left the bounded log,
+    /// or the edits name more paths than are compared.
+    Unknown,
 }
 
 /// An entry named in a refusal: its ID, actor and label.
@@ -1316,6 +1333,10 @@ impl<D> UndoStack<D> {
     }
 
     fn note(&mut self, revision: u64, entry: u64, kind: ChangeKind) {
+        self.note_moved(revision, entry, kind, Box::default());
+    }
+
+    fn note_moved(&mut self, revision: u64, entry: u64, kind: ChangeKind, moved: Box<[u64]>) {
         self.revision = revision;
         REVISION_HIGH_WATER.fetch_max(revision, Ordering::Relaxed);
         if self.log.len() == LOG_LIMIT {
@@ -1328,6 +1349,7 @@ impl<D> UndoStack<D> {
             actor: self.actor.clone(),
             entry,
             kind,
+            moved,
         });
     }
 
@@ -1503,6 +1525,7 @@ impl<D> UndoStack<D> {
             }
             undone.push(k);
         }
+        let moved = set[1..].iter().map(|&k| self.done[k].id).collect();
         let mut labels = Vec::new();
         for &k in set.iter().rev() {
             let entry = self.done.remove(k);
@@ -1511,7 +1534,7 @@ impl<D> UndoStack<D> {
         }
         // `id`'s label first: it was pushed last.
         labels.reverse();
-        self.note(revision, id, ChangeKind::Undo);
+        self.note_moved(revision, id, ChangeKind::Undo, moved);
         Ok(labels)
     }
 
@@ -1555,6 +1578,7 @@ impl<D> UndoStack<D> {
             let dependents = needed.iter().map(|&k| self.redone[k].reference()).collect();
             return Err(HistoryRefusal::Dependents { id, dependents });
         }
+        let with: Box<[u64]> = needed.iter().map(|&k| self.redone[k].id).collect();
         let order: Vec<usize> = needed.iter().copied().chain([at]).collect();
         let mut redone: Vec<usize> = Vec::new();
         for &k in &order {
@@ -1583,7 +1607,7 @@ impl<D> UndoStack<D> {
         }
         // `id`'s label first: it came back last.
         labels.rotate_right(1);
-        self.note(revision, id, ChangeKind::Redo);
+        self.note_moved(revision, id, ChangeKind::Redo, with);
         Ok(labels)
     }
 
@@ -1668,6 +1692,51 @@ impl<D> UndoStack<D> {
             .chain(self.redone.iter().rev())
             .find(|e| e.id == id)
             .map(|e| e.command.touched())
+    }
+
+    /// Where `paths` (what refused edits would change) meet what changed after revision `since`:
+    /// the first overlap, oldest change first (within a cascade, the entry asked for first), as
+    /// the narrower of the two paths in [`crate::history_path`]'s spelling. [`ConflictPath::Unknown`]
+    /// rather than `Nowhere` when part of what changed can no longer be read, or `paths` holds
+    /// more than [`MAX_GESTURE_PATHS`]. A diagnostic: detection stays document-level
+    /// (ADR-0014 (d)).
+    #[must_use]
+    pub fn conflict_path(&self, since: u64, paths: &[String]) -> ConflictPath {
+        if paths.is_empty() {
+            return ConflictPath::Nowhere;
+        }
+        if !u32::try_from(paths.len()).is_ok_and(|n| n <= MAX_GESTURE_PATHS) {
+            return ConflictPath::Unknown;
+        }
+        let mut refused = PathSet::default();
+        refused.extend(paths);
+        // Changes since `since` that left the log are unknown.
+        let mut unknown = self.log_dropped > 0
+            && self
+                .log
+                .front()
+                .is_none_or(|c| c.first_revision > since.saturating_add(1));
+        for c in self.log.iter().filter(|c| c.revision > since) {
+            for entry in std::iter::once(c.entry).chain(c.moved.iter().copied()) {
+                let Some(touched) = self.touched_of(entry) else {
+                    unknown = true;
+                    continue;
+                };
+                if let Some(t) = touched.into_iter().find(|t| refused.overlaps(t)) {
+                    // The refused path it meets: under it (narrower) or over it.
+                    let p = paths
+                        .iter()
+                        .find(|p| crate::history_path::overlaps(&t, p))
+                        .filter(|p| p.len() > t.len());
+                    return ConflictPath::At(p.cloned().unwrap_or(t));
+                }
+            }
+        }
+        if unknown {
+            ConflictPath::Unknown
+        } else {
+            ConflictPath::Nowhere
+        }
     }
 
     /// The changes made to the document, oldest first, at most [`LOG_LIMIT`].

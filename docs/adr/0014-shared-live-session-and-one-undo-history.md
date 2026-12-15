@@ -24,7 +24,7 @@ Phase 2 rulings by Peter (hub #3015, 2026-12-15), on the plan in hub #3014: Stud
 - **Parity.** A CLI flag, a `CommandAction` and `session_info` are enough. An agent cannot stop a human's host: that is a security boundary, documented as one.
 - **SDK.** The hand-rolled synchronous JSON-RPC adapter stays, recorded as an ADR-0012 amendment. No new dependency.
 
-Progress is in HANDOFF items 190–227.
+Progress is in HANDOFF items 190–228.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -596,7 +596,7 @@ These were reported for Peter when drafting; nothing was changed then. Each is n
 What exists, by phase:
 - **Phase 0** (HANDOFF items 190–205): the `Destructive` tier, actors, entry IDs and touched paths on history entries, and Studio's map edits on the serializable path.
 - **Phase 1** (items 206–210): `patina-mcp --host` with local IPC (a Unix socket, and on Windows a named pipe not yet run on Windows), the attach mode, the handshake in which both sides prove the token, and undo by entry ID across clients.
-- **Phase 2, in progress** (items 212–227): Studio's entries carry actor `studio` and its revisions never restart; Studio's Ctrl+Z and redo take its own entries; a drag is one change in the log; Play keeps its map; the hub closes cleanly; the `engine_mcp::embed` lend mode; and Studio hosts the session for its open map (`--share` and a Command Palette command), with one registry construction for both hosts; and the Undo History panel shows the sharing, names the agents, filters to Studio's own entries and shares or stops (item 223); and agents' file actions run against Studio's own project, the session following the shared map through renames (item 224); and Studio's own gestures carry a base: a drag, stroke or Inspector typing stops when it reaches a path an agent changed after it began (item 227).
+- **Phase 2, in progress** (items 212–228): Studio's entries carry actor `studio` and its revisions never restart; Studio's Ctrl+Z and redo take its own entries; a drag is one change in the log; Play keeps its map; the hub closes cleanly; the `engine_mcp::embed` lend mode; and Studio hosts the session for its open map (`--share` and a Command Palette command), with one registry construction for both hosts; and the Undo History panel shows the sharing, names the agents, filters to Studio's own entries and shares or stops (item 223); and agents' file actions run against Studio's own project, the session following the shared map through renames (item 224); and Studio's own gestures carry a base: a drag, stroke or Inspector typing stops when it reaches a path an agent changed after it began (item 227); and `session_info.session` names who shares the map, and a revision conflict names where the refused edits met the newer change (`conflict_path`) (item 228).
 
 None of these exist yet:
 - an event cursor;

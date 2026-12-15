@@ -1105,3 +1105,22 @@ fn rowan_asset(studio: &StudioState) -> String {
         .unwrap()
         .to_owned()
 }
+
+/// Under Studio, `session_info.session` names Studio as the host and the person first, then
+/// the agent.
+#[test]
+fn an_agent_sees_the_person_sharing_the_map() {
+    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    let (_c, info) = agent(&mut studio, c, |c| c.call("session_info", json!({}), true));
+    let session = &info["session"];
+    assert_eq!(session["host"], "studio", "{info}");
+    let actors = session["actors"].as_array().unwrap();
+    assert_eq!(actors.len(), 2, "{session}");
+    assert_eq!(
+        actors[0],
+        json!({"actor": "studio", "kind": "person", "write": true, "execute": true})
+    );
+    assert_eq!(actors[1]["actor"], info["actor"]);
+    assert_eq!(actors[1]["kind"], "agent");
+    assert_eq!(actors[1]["write"], true);
+}

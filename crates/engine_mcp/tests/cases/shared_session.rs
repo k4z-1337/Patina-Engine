@@ -604,3 +604,127 @@ fn every_line_is_answered_however_the_input_ends() {
     assert_eq!(answers[2]["id"], 1);
     assert!(answers[2].get("result").is_some(), "{out}");
 }
+
+/// `session_info.session` names who shares the map (ADR-0014 Phase 2, presence only): the
+/// host, and each connected agent with what it may do here, in the order they connected. An
+/// agent that disconnects drops out. A session of its own (`--stdio`) shares with no one.
+#[test]
+fn agents_see_who_shares_the_map() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
+    let b = Client::launch_as(client(root, &sessions, false), "agent-b");
+    let session = a.call("session_info", json!({}), true)["session"].clone();
+    assert_eq!(
+        session,
+        json!({"host": "patina-mcp", "actors": [
+            {"actor": "stdio:agent-a", "kind": "agent", "write": true, "execute": false},
+            {"actor": "stdio:agent-b", "kind": "agent", "write": false, "execute": false},
+        ]})
+    );
+    drop(b);
+    let start = Instant::now();
+    loop {
+        let actors = a.call("session_info", json!({}), true)["session"]["actors"].clone();
+        if actors.as_array().map(Vec::len) == Some(1) {
+            assert_eq!(actors[0]["actor"], "stdio:agent-a");
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "agent-b never dropped out: {actors}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let own = meadowbrook_copy();
+    let mut alone = Client::launch(command(own.path(), MAP, true));
+    assert_eq!(
+        alone.call("session_info", json!({}), true)["session"],
+        Value::Null
+    );
+}
+
+/// A refused transaction says where it met the change that refused it (`conflict_path`, in the
+/// history's spelling): the field another agent set, the cell it painted, or, for a delete of
+/// the entity it moved, the field. Null when the edits overlap nothing changed since.
+/// `docs_search` explains it, and `session_info.session`.
+#[test]
+fn a_conflict_names_where_the_edits_met_the_change() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
+    let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let stale = revision(&mut b);
+    set_xy(&mut a, "2", [64.0, 64.0], &stale.clone(), true);
+    let now = revision(&mut a);
+    a.call(
+        "transaction_apply",
+        json!({"expected_revision": now, "label": "Paint", "dry_run": false,
+            "edits": [{"op": "tile.paint", "layer": "Ground", "cell": [3, 3], "tile": 4}]}),
+        true,
+    );
+    let refused = |b: &mut Client, edits: Value| {
+        b.call(
+            "transaction_apply",
+            json!({"expected_revision": stale, "label": "Late", "dry_run": false, "edits": edits}),
+            false,
+        )
+    };
+    let moved = refused(
+        &mut b,
+        json!([{"op": "component.set", "entity": "2", "component": "engine.transform",
+            "field": "xy", "value": [0.0, 0.0]}]),
+    );
+    assert_eq!(moved["code"], "revision_conflict", "{moved}");
+    assert_eq!(moved["path"], "expected_revision");
+    assert_eq!(
+        moved["conflict_path"],
+        "/entities/2/components/engine.transform/xy"
+    );
+    let painted = refused(
+        &mut b,
+        json!([{"op": "tile.paint", "layer": "Ground", "cell": [3, 3], "tile": 1}]),
+    );
+    assert_eq!(painted["conflict_path"], "/tile_layers/Ground/cells/3,3");
+    let deleted = refused(&mut b, json!([{"op": "entity.delete", "entity": "2"}]));
+    assert_eq!(
+        deleted["conflict_path"],
+        "/entities/2/components/engine.transform/xy"
+    );
+    let elsewhere = refused(
+        &mut b,
+        json!([{"op": "tile.paint", "layer": "Ground", "cell": [9, 9], "tile": 1}]),
+    );
+    assert_eq!(elsewhere["code"], "revision_conflict");
+    assert_eq!(elsewhere["conflict_path"], Value::Null, "{elsewhere}");
+    assert_eq!(elsewhere.get("conflict_path_complete"), None);
+    // A batch over the edit cap is not compared: its null is not a proof.
+    let cells: Vec<Value> = (0..=256)
+        .map(|x| json!({"op": "tile.paint", "layer": "Ground", "cell": [x, 40], "tile": 1}))
+        .collect();
+    let over = refused(&mut b, Value::Array(cells));
+    assert_eq!(over["code"], "revision_conflict", "{over}");
+    assert_eq!(over["conflict_path"], Value::Null);
+    assert_eq!(over["conflict_path_complete"], false);
+
+    for (query, output) in [
+        ("conflict_path", "conflict_path"),
+        ("who shares", "session"),
+    ] {
+        let hits = b.call("docs_search", json!({"query": query}), true)["matches"].clone();
+        assert!(
+            hits.as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["output"] == output),
+            "{query}: {hits}"
+        );
+    }
+}

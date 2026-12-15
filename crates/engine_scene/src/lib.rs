@@ -72,10 +72,10 @@ pub mod upgrade;
 pub use proxy::SceneProxySource;
 
 pub use commands::{
-    Change, ChangeKind, DeleteEntityCommand, EditorCommand, EntryRef, FLOOD_FILL_AHEAD,
-    FLOOD_FILL_BEHIND, FloodFillCommand, HistoryEntry, HistoryRefusal, PaintTileCommand,
-    PlaceEntityCommand, RecoverMapCommand, RemoveComponentCommand, SetPropertyCommand,
-    SetTilesetCommand, UndoStack, check_tileset_path, flood_fill_cells,
+    Change, ChangeKind, ConflictPath, DeleteEntityCommand, EditorCommand, EntryRef,
+    FLOOD_FILL_AHEAD, FLOOD_FILL_BEHIND, FloodFillCommand, HistoryEntry, HistoryRefusal,
+    PaintTileCommand, PlaceEntityCommand, RecoverMapCommand, RemoveComponentCommand,
+    SetPropertyCommand, SetTilesetCommand, UndoStack, check_tileset_path, flood_fill_cells,
 };
 pub use document::{
     EntityRecord, InstantiatedScene, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,

@@ -134,6 +134,12 @@ impl Host {
             s.set_grant(grant);
         }
     }
+    /// The agents connected to the shared session, for `session_info.session`.
+    pub(crate) fn set_present(&mut self, present: Vec<crate::session::Present>) {
+        if let Workspace::Scene(s) = &mut self.state {
+            s.set_present(present);
+        }
+    }
     /// The canonical project root and the open map, `/`-separated, when a map is open.
     pub fn open_map(&self) -> Option<(PathBuf, String)> {
         match &self.state {
