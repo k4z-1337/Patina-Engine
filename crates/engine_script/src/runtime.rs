@@ -29,7 +29,7 @@ use crate::types::{
 /// the web). It fails the invocation with PS0201 and rolls it back like any runtime error.
 pub const MAX_VM_NESTING: u32 = 256;
 
-/// Highest `next_delivery_id` / `next_timer_order` a checkpoint may carry. A runtime issues at
+/// Highest delivery, timer or instance write counter a checkpoint may carry. A runtime issues at
 /// most a few IDs a tick, so it never gets near this from a real save; a larger value is a
 /// corrupt or hand-made checkpoint, refused before it can run a counter out. A policy limit.
 pub const MAX_CHECKPOINT_COUNTER: u64 = 1 << 62;
@@ -307,6 +307,19 @@ pub struct InstanceRuntimeState {
     pub write_version: u64,
 }
 
+impl InstanceRuntimeState {
+    // Keep the next checkpoint restorable even at the counter limit.
+    fn next_write_version(&self) -> Result<u64, String> {
+        self.write_version
+            .checked_add(1)
+            .filter(|next| *next <= MAX_CHECKPOINT_COUNTER)
+            .ok_or_else(|| format!(
+                "Instance #{} write_version is {}, expected less than {MAX_CHECKPOINT_COUNTER} to commit. Restore an earlier checkpoint.",
+                self.instance_id, self.write_version
+            ))
+    }
+}
+
 /// Serializable end-of-tick authority + session cursor checkpoint (`SCRIPTING_DESIGN.md` §Saves).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCheckpoint {
@@ -544,6 +557,7 @@ impl ScriptRuntime {
 
         // Preflight all live instances & timers BEFORE mutating anything!
         for inst in self.instances.values().filter(|i| i.asset_id == asset_id) {
+            inst.next_write_version()?;
             for (saved_sid, existing_val) in &inst.state {
                 let Some(new_sf) = new_compiled
                     .states
@@ -629,6 +643,7 @@ impl ScriptRuntime {
             }
             inst.state = migrated;
             inst.compiled_hash = new_compiled.artifact_hash;
+            // Preflight checked the same live instances before any migration.
             inst.write_version += 1;
         }
 
@@ -703,6 +718,12 @@ impl ScriptRuntime {
                 return Err(format!(
                     "Corrupted checkpoint: key #{id} does not match instance_id #{}.",
                     inst.instance_id
+                ));
+            }
+            if !(1..=MAX_CHECKPOINT_COUNTER).contains(&inst.write_version) {
+                return Err(format!(
+                    "Corrupted checkpoint: instance #{id} write_version is {}, expected 1..={MAX_CHECKPOINT_COUNTER}. Restore an earlier checkpoint.",
+                    inst.write_version
                 ));
             }
             let Some(beh) = self.behaviors.get(&inst.asset_id) else {
@@ -1028,7 +1049,7 @@ impl ScriptRuntime {
                             {
                                 next_inst.state = ok.new_state.clone();
                                 next_inst.rng_state = ok.new_rng;
-                                next_inst.write_version += 1;
+                                next_inst.write_version = ok.write_version;
                                 let queued = pending.saturating_add(count_u64(ok.timers.len()));
                                 guard.insert((target, new_tok), (next_inst, queued));
                             }
@@ -1096,7 +1117,7 @@ impl ScriptRuntime {
                         if let Some(inst) = self.instances.get_mut(&target) {
                             inst.state = ok.new_state.clone();
                             inst.rng_state = ok.new_rng;
-                            inst.write_version += 1;
+                            inst.write_version = ok.write_version;
                         }
                         self.finalize_committed_invocation(
                             tick,
@@ -1300,6 +1321,16 @@ where
         return Ok(None);
     };
 
+    let write_version = inst.next_write_version().map_err(|message| {
+        Box::new(ScriptDiagnostic {
+            code: "PS0201".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            title: "Instance write counter exhausted".to_owned(),
+            message,
+            span: Span::default(),
+            quick_fix: None,
+        })
+    })?;
     let mut locals = BTreeMap::new();
     item.bind_locals(&handler.param_names, &mut locals);
 
@@ -1334,6 +1365,7 @@ where
     }
 
     Ok(Some(EvalSuccess {
+        write_version,
         new_state: vm.staged_state,
         new_rng: vm.rng_state,
         cues: vm.cues,
@@ -1351,6 +1383,7 @@ enum DialogueLine {
 
 #[derive(Clone)]
 struct EvalSuccess {
+    write_version: u64,
     new_state: BTreeMap<String, ScriptValue>,
     new_rng: u64,
     cues: Vec<(u64, u64, DialogueLine)>,

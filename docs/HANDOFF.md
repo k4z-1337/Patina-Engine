@@ -9488,3 +9488,10 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
 
+
+## Codex branch — script checkpoint write versions
+
+On `codex-script-checkpoint-version` from ff69270, audit P0-5 still reproduced for the per-instance write counter. Restoring `write_version = u64::MAX` succeeded and the guide's next interaction panicked at runtime.rs:1099. Both restore paths now enforce the documented counter range before changing the runtime. A handler or hot reload that would exceed the range fails before committing. No checkpoint layout, interface or command changed.
+
+- The failing-before interaction and the refusal tests use the guide fixture. Strict restore and migration reject zero, 2^62 + 1 and u64::MAX. The last legal write round-trips. Hot reload and both serial and job-pool execution preserve the instance at the limit.
+- All 123 native engine_script tests, 16 checkpoint, runtime audit and nesting tests under Wasmtime, formatting and all-target strict Clippy passed. README verified unaffected.

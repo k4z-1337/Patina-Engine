@@ -125,3 +125,51 @@ fn restore_refuses_counters_a_runtime_never_issues() {
     let out = tap(&mut rt, 1);
     assert_eq!(out.dialogue[0].delivery_id, MAX_CHECKPOINT_COUNTER);
 }
+
+#[test]
+fn corrupt_write_version_is_refused_before_restore_or_migration() {
+    let (guide, saved) = guide();
+    for version in [u64::MAX, 0, MAX_CHECKPOINT_COUNTER + 1] {
+        let mut corrupt = saved.clone();
+        corrupt.instances.get_mut(&1).unwrap().write_version = version;
+        for restore in [ScriptRuntime::restore, ScriptRuntime::migrate_checkpoint] {
+            let mut rt = runtime(&guide);
+            let before = rt.checkpoint();
+            let err = restore(&mut rt, corrupt.clone()).unwrap_err();
+            assert!(err.contains("instance #1 write_version"), "{err}");
+            assert!(err.contains(&version.to_string()), "{err}");
+            assert_eq!(rt.checkpoint(), before);
+        }
+    }
+}
+
+#[test]
+fn last_write_is_restorable_and_further_writes_fail_before_mutation() {
+    let (guide, mut saved) = guide();
+    saved.instances.get_mut(&1).unwrap().write_version = MAX_CHECKPOINT_COUNTER - 1;
+    let mut rt = runtime(&guide);
+    rt.restore(saved).unwrap();
+    assert_eq!(tap(&mut rt, 1).dialogue.len(), 1);
+    let last = rt.checkpoint();
+    assert_eq!(last.instances[&1].write_version, MAX_CHECKPOINT_COUNTER);
+    for pool in [None, Some(engine_core::jobs::JobPool::with_workers(2, 16))] {
+        let mut rt = runtime(&guide);
+        rt.restore(last.clone()).unwrap();
+        let err = rt.hot_reload_behavior(guide.clone()).unwrap_err();
+        assert!(err.contains("write_version"), "{err}");
+        assert_eq!(rt.checkpoint(), last);
+        let out = rt.step_tick(
+            2,
+            &[InteractionIntent {
+                session: "alice".to_owned(),
+                sequence: 3,
+                target: 1,
+            }],
+            pool.as_ref(),
+        );
+        assert_eq!(out.diagnostics[0].code, "PS0201");
+        assert!(out.diagnostics[0].message.contains("write_version"));
+        assert!(out.dialogue.is_empty());
+        assert_eq!(rt.instances(), &last.instances);
+    }
+}
