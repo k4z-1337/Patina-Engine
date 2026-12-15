@@ -4,7 +4,7 @@ Matthew asked for this head-to-head before any lean GPU work goes further (hub #
 
 **This host has no real GPU.** Every frame here was drawn by a software rasterizer: Mesa lavapipe for Vulkan and llvmpipe for GL. GPU-side times are CPU times of that rasterizer. Nothing below is a real-hardware speed claim, a performance threshold, or a case for replacing a renderer.
 
-**Scope of the original results.** The comparison through the cut plan predates the two [renderer ports on codex-renderer-ports](#renderer-ports-on-codex-renderer-ports). See that section for new draw counts and device recovery tests.
+**Scope of the original results.** The comparison through the cut plan predates the two [renderer ports](#renderer-ports), now on main. See that section for new draw counts and device recovery tests.
 
 ## Verdict
 
@@ -361,7 +361,7 @@ On real GPUs, the balance between per-draw CPU cost and rasterizing changes comp
 - Each draws the frame it drew before the resize.
 - The test covers sprite scenes. In this harness the light and UI passes keep the size they were built for, so the harness refuses to resize those scenes.
 
-**Device loss in the original comparison.** Only lean recovered the same pixels. See the [branch results](#renderer-ports-on-codex-renderer-ports) for the subsequent port.
+**Device loss in the original comparison.** Only lean recovered the same pixels. See the [renderer ports](#renderer-ports) for the subsequent port.
 
 ## Findings in the lean renderer
 
@@ -426,10 +426,10 @@ The first two can be carried into the renderer that games already use. Its losse
 
 Nothing is deleted on this verdict.
 
-## Renderer ports on codex-renderer-ports
+## Renderer ports
 
-**Branch evidence, 2026-12-15.** Review `c3b8d12` (device recovery) then
-`41ce0ac` (binding arrays) on base `e930d63`. These changes leave the lean
+**Evidence, 2026-12-15.** Codex's `c3b8d12` (device recovery) and `41ce0ac`
+(binding arrays), measured on base `e930d63` and merged to main after review. These changes leave the lean
 crates intact. The original comparison above describes the earlier renderers.
 The RTX 5080 run recorded under Goal 5 in [HANDOFF](HANDOFF.md) predates both
 ports. The measurements below cover software rendering on Homebase only.
@@ -586,10 +586,8 @@ node tools/sprite_mask_verify/masks.mjs "$bundle" webgl2
 
 ### Integration limits
 
-Review both commits together. The runtime change is shared by offscreen
-and window rendering. It adds no editor command or project format.
-Before merging, reconcile the branch label in README and the branch
-section at the end of HANDOFF. Full repository CI, physical GPUs,
+The runtime change is shared by offscreen and window rendering. It adds no
+editor command or project format. Full repository CI on these commits, physical GPUs,
 Windows DX12, macOS Metal and browsers beyond Chromium remain unverified
 for these commits.
 

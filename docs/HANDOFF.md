@@ -9311,6 +9311,23 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Also on that run: Windows is green again (item 253's tileset fix). The cues check missed its window again on WebGPU (the annotation showed `swung 185, left 101`), which fd33250 addresses; WebGL2 passed. Known and unrelated: macOS item 222 (FoW at 100 km) and the 2D frame-budget workflow.
     - README verified unaffected.
 
+256. **Goal 5 (a) and (b): Codex's renderer ports reviewed and merged** (Peter, hub #3076). `codex-renderer-ports` (`c3b8d12` device recovery, `41ce0ac` native sprite arrays, `a312847` its evidence) merged cleanly onto `64e3d60`. The measurements and Codex's own gates are in [the head-to-head's renderer ports section](renderer-head-to-head.md#renderer-ports).
+    - Review, by reading the whole diff against #2997:
+      - WebGPU and WebGL2 stay bounded: arrays need a native Vulkan, Metal or DX12 device granting binding arrays, non-uniform indexing and 256 elements, and are compiled out on `target_family = "wasm"`. A refused optional device request retries bounded.
+      - No image cap: a 257th image, or any indexed, masked, glyph or material sprite, sends the whole frame back to ordered runs, checked before any instance is changed. The sort and its tie-break (layer, foot, image, palette, ID) and the shadow-split boundaries are untouched. Lit and oblique frames keep the original instances, and shadows build their own.
+      - Recovery: the loss callback only sets a flag, and frames on the lost device are skipped, never presented. The window path rebuilds the renderer on the same instance at a frame boundary, restoring registered post shaders and the flash limiter and rebinding the surface only if the new adapter accepts its format. Headless and external-target embedders call `Renderer::recreate_device` themselves. WebGL2 context loss needs a reload, and an installed overlay refuses recovery; a failed rebuild records the `RenderInitError` and stops drawing.
+      - Counts and buffer sizes are checked (`u32`/`u16` `try_from`, the instance buffer against the device's `u64` limit).
+    - One fix of mine: `TextureArray::prepare` kept its old bind group when a run's image was missing after it had already rewritten its views, so a later frame could bind stale textures. Both are now dropped, as for an incompatible image. Batches only name resident images, so this was latent.
+    - Proof on the merge (my runs, software rasterizers only):
+      - Every Mesa GPU step of `ci.yml` on Vulkan and GL with `--no-fail-fast`: 82 test binaries and 1,062 tests each, one benchmark ignored by default. This includes `current_texture_arrays_match_bounded_order_and_fall_back_over_capacity` (full readbacks at 31, 256 and 257 images and 10k sprites), `current_recovers_a_lost_device_to_the_same_pixels` and the post-shader recovery in `gpu_look_post`.
+      - The Vulkan run really takes the array path (`render-bench-current` reports `binding array` natively and `bounded` when forced); GL stays bounded.
+      - Mutation caught: writing slot 0 for every run fails the parity test at 31 textures.
+      - Chromium: `tools/render_bench/device_loss.mjs` (a replaced device, the identical frame, and input after a forced WebGPU loss), and the sprite-mask checks on WebGPU and WebGL2. The loss check is now a CI step in the sprite_masks browser job.
+      - fmt, and Clippy with `-D warnings` on 1.100.1 and newest stable: workspace native, wasm and Windows, plus `engine_render` and `render_bench` with all their features, native and wasm32.
+    - Not verified: real GPUs, Windows DX12, macOS Metal, browsers beyond Chromium, physical device resets and driver hangs. Software timings make no speed claim; at 100k sprites the Vulkan p95 was worse than before despite fewer draws.
+    - No lean code removed. Goal 5 (c) waits for green CI and a separate review. Item 222 (macOS Metal FoW at 100 km, in `engine_gpu_2d`) stays open.
+    - README updated: the branch-labelled paragraphs now state device recovery and native sprite arrays as main, with the software-only limit.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9357,6 +9374,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.
    - (b) Port device-loss recovery for `GpuContext`, following `engine_gpu`'s `recreate_device`, as a small tested slice.
+   - (a) and (b): Codex's ports reviewed and merged (item 256), proven on software rasterizers only.
    - (c) Only after both ports are proven and CI is green, remove exactly what `docs/renderer-head-to-head.md` names: `engine_gpu_2d`'s duplicated 2D passes, plus whatever of `engine_gpu` only `engine_gpu_2d` uses. Never `engine_gpu_3d` or the `engine_gpu` core it needs. The benchmark harness keeps working or is updated honestly.
 6. **Fresh versioned download** for Windows, macOS and Linux, extracted and smoke-tested, with the README and Studio screenshot current.
 
@@ -9470,34 +9488,3 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
 
-### Codex branch: renderer ports (codex-renderer-ports)
-
-Goal 5, 2026-12-15. Ports only, no lean removal.
-
-1. Device recovery. The renderer observes wgpu loss, skips dead frames and
-   rebuilds its passes and caches on a new device. Window rendering uses the
-   async initialization path. Embedders must recreate external views and
-   overlays. WebGL2 context loss needs a reload. Mesa Vulkan and GL passed
-   forced device destruction with byte-identical 256-image, UI, lights and
-   registered post-shader readbacks. Chromium WebGPU replaced the destroyed
-   device, reproduced the sprite-mask frame and accepted input. Chromium
-   WebGPU and WebGL2 both passed the regular mask image and input checks.
-2. Native sprite arrays. The renderer chooses a full 256-view table only
-   for compatible devices and plain runs. Larger sets use bounded draws.
-   Sorting and shadow split boundaries are unchanged. GPU validation errors
-   now fail the current-renderer benchmark. Mesa Vulkan and GL passed the
-   31/256/257-image readbacks, a resize across capacity and the 10k overlap
-   test. All five release scene hashes matched c3b8d12 on each backend.
-   For 256 textures, software Vulkan went from 4,046 draws to two including
-   compositing, with median CPU submit 1,620 to 697 µs and 104 to 83 heap
-   allocations. GL stayed bounded. Chromium WebGPU recovered after a forced
-   loss and both browser backends passed the mask checks.
-3. [Review packet](renderer-head-to-head.md#renderer-ports-on-codex-renderer-ports)
-   for c3b8d12 and 41ce0ac on e930d63. Mesa Vulkan and GL each passed
-   358 renderer/UI/text/tilemap tests, 26 benchmark tests including
-   Meadowbrook, and five area-streaming tests. The standalone post cost
-   benchmark is ignored by default. Workspace fmt and scoped strict Clippy
-   passed native and wasm32. No editor or project format change. Review
-   both commits together and reconcile the README branch label at merge.
-   Hardware, macOS, Windows and full CI remain unverified. Item 222's
-   engine_gpu_2d Metal precision failure is still open. No merge or cut.

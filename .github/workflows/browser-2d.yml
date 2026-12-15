@@ -191,6 +191,12 @@ jobs:
       - name: Verify fallback WebGL2 presentation and input
         if: ${{ !cancelled() && (steps.webgpu.outcome == 'success' || steps.webgpu.outcome == 'failure') }}
         run: node "${{ matrix.verify }}" "target/web-dist/${{ matrix.example }}" webgl2
+      # A separate run, so the checks above still fail on any device loss they did not cause.
+      - name: Verify the 2D renderer recovering a lost WebGPU device
+        if: ${{ !cancelled() && matrix.example == 'sprite_masks' && (steps.webgpu.outcome == 'success' || steps.webgpu.outcome == 'failure') }}
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/render_bench/device_loss.mjs target/web-dist/sprite_masks
       - name: Verify the exported cooked structure on WebGPU
         id: cookedgpu
         if: ${{ !cancelled() && matrix.example == 'authored_scene_destruction' }}
