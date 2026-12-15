@@ -9364,6 +9364,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Codex's evidence, not rerun by me: a Linux loopback soak with `patina-net-server` and 12 QUIC `net_soak` bots through a userspace UDP relay (1% loss, 10–30 ms each way, 15 s outages at 5 s and 155 s). Before the fix, all 12 resumed after the first outage and none after the second; with it, all 12 resumed as the same player after each outage. There was no netem rerun.
     - README updated: the branch-labelled metric line is removed. The README never described resume, and the CHANGELOG carries both entries.
 
+259. **Goal 1: an agent is told when its change stopped the person's gesture, reviewed and merged** (Peter, hub #3076). Codex's `codex-gesture-notice` (`7565175`) merged cleanly.
+    - Before, Studio's banner named the agent, but the agent learned nothing (item 227's remaining point). Now the first refusal of a gesture records a notice for each connection behind the banner's actor label, a cascade's several actors included. `session_info.gesture_notices` returns the caller's latest 16 notices, oldest first, each with an increasing decimal `id`, `path` (empty for the whole map), `what` and `message`.
+    - Notices are held in memory per connection, are never persisted, vanish on disconnect, and read as empty in a standalone session. `OUTPUT_DOCS` describes the field, so `docs_search` finds it and `tools/list` does not grow.
+    - Review, by reading the whole diff:
+      - Recipients are matched by connection handle (`Arc`/`Weak` identity), never by parsing a display label.
+      - A connection that joined after the change (`joined_at < revision`) cannot inherit notices under a reused name.
+      - One notice per stop: later frames reuse the stored refusal.
+      - The queue's mutex is poison-safe, and IDs are `u64` with a checked add.
+      - Studio's `live_session.rs` now calls the host's `note_gesture_changes`, with the same banner text as before.
+    - My runs:
+      - `engine_scene`, `engine_mcp` and `engine_editor` tests: 754 passed.
+      - Clippy `-D warnings` on 1.100.1 and 1.98.1 for the three crates with all targets, and `engine_scene` on wasm.
+    - Mutations: dropping the record, and letting any actor read another's notices, are both caught by the hosted-drag test. Ignoring the join-time check is not caught: the guard against a reused name in the same pump is untested. It is correct by reading, and the gap is named here.
+    - README updated: the branch label became main truth in the Studio-hosting paragraph.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9391,7 +9406,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Selective undo by entry ID across agents, and conflicts naming who changed the map (item 207). Phase 1's bullets are done, except the lease step of Scenario B (Phase 3) and Windows pipes.
    - Scenario B passes without its lease step (item 208). Phase 1 is done on Unix.
    - Phase 2 so far: Studio's entries carry actor `studio` (item 212); Ctrl+Z takes Studio's own entries (213); a drag is one change in the log (214); Play keeps its map (215); the hub closes cleanly (216); lend mode (217); the edit costs measured (218); Studio hosts the session for its open map (221); the History panel for a shared map (223); agents' file actions through Studio (224); the person's gestures stop at an agent's change (227); presence and `conflict_path` (228); Scenario A passes locally (229); material and sprite drafts lent (230); Scenario A green in Linux CI and MCP-4 partly implemented (235).
-   - Phase 2's planned slices are done: Scenario A passed in Linux CI and MCP-4 is "Partly implemented" (235). Remains: Scenario A on macOS and Windows CI (items 222 and 234), lending loop-point drafts, and telling an agent that its change stopped the person's gesture. Phase 3 (leases, scopes, approvals, activity presence) is not started.
+   - Phase 2's planned slices are done: Scenario A passed in Linux CI and MCP-4 is "Partly implemented" (235). Remains: Scenario A on macOS and Windows CI (items 222 and 234), and lending loop-point drafts. An agent is now told when its change stopped the person's gesture (item 259). Phase 3 (leases, scopes, approvals, activity presence) is not started.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only. **In progress.**
    - Script writing is done (items 236–242): `script_edit` edits text and Cards through Studio's own edit path, with dry run, undo, save and reload, and while Studio hosts, on Studio's own drafts.
    - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Remains, named in item 244: a byte-baseline save check with Reload, unsetting a field, and keeping a trashed dirty prefab's edits in Undo File Action.
@@ -9525,24 +9540,3 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
-
-### Codex branch: stopped gesture notices (codex-gesture-notice)
-
-Goal 1, items 227 and 228 from c40d16e. The real hosted drag test first
-found no gesture_notices field. The first refusal now notifies the
-connections behind the banner's actor label. A cascade keeps individual
-recipients without splitting a client name. Each connection owns 16 recent
-notices in memory. A read of session_info returns only that caller's
-notices in order, each with a decimal ID, path, what changed and a message.
-There are no draft values or activity reports. Standalone sessions return
-an empty array. OUTPUT_DOCS describes this without growing tools/list.
-
-The two-agent test checks before, after, repeated frames, repeated reads
-and the other agent. Store tests cover the limit and a label that could
-name one or several agents. Local passes include 33 selected stdio tests,
-seven MCP library and registered-component tests, four scene and two
-editor gesture tests, workspace fmt and strict Clippy for scene and MCP
-all targets plus the editor library and binaries. The broader editor test
-Clippy gate hits an existing needless_range_loop in viewport_gpu.rs at
-line 3782 on Rust 1.98.1. That file is unchanged on this branch. No hosted
-CI or merge. Reconcile the README branch label on integration.
