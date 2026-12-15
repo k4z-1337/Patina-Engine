@@ -281,7 +281,7 @@ def verify_destruction_export(bundle, where, suffix):
         if len(binaries) != 1:
             raise ValueError(f"the desktop {kind} export does not carry the bundled destruction player: {binaries}")
         smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600", *hit],
-                                        cwd=where, text=True, timeout=120)
+                                        cwd=where, text=True, timeout=120, stderr=subprocess.PIPE)
         if settled not in smoke:
             raise ValueError(f"the exported {kind} did not break and settle as pinned: {smoke}")
         print(f"Exported and broke the {kind} destructible at {desktop}: {smoke.strip()}")
@@ -313,7 +313,8 @@ def verify_dynamics_export(bundle, where, suffix):
     binaries = [p for p in desktop.rglob("*") if p.is_file() and checksum(p) == player]
     if len(binaries) != 1:
         raise ValueError(f"the desktop yard export does not carry the bundled dynamics player: {binaries}")
-    smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600"], cwd=where, text=True, timeout=120)
+    smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600"], cwd=where, text=True, timeout=120,
+                                    stderr=subprocess.PIPE)
     if settled not in smoke:
         raise ValueError(f"the exported yard did not step as pinned: {smoke}")
     print(f"Exported and stepped the crate yard at {desktop}: {smoke.strip().splitlines()[-1]}")
@@ -411,6 +412,13 @@ if __name__ == "__main__":
         main()
     except (KeyError, ValueError, OSError, subprocess.SubprocessError, shutil.Error) as error:
         message = f"release bundle: {type(error).__name__}: {error}"
+        # A failed command's own words, so the annotation says why without the job log.
+        for stream in ("stdout", "stderr"):
+            text = getattr(error, stream, None)
+            if isinstance(text, bytes):
+                text = text.decode("utf-8", "replace")
+            if text and text.strip():
+                message += f"\n{stream} (last 2000 characters):\n{text.strip()[-2000:]}"
         if os.environ.get("GITHUB_ACTIONS") == "true":
             escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
             print(f"::error title=Patina package::{escaped}", flush=True)
