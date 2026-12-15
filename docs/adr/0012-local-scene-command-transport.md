@@ -10,6 +10,16 @@ A transaction validates and applies each edit to a private scene copy. Its previ
 
 `engine_mcp` owns the protocol boundary. The initial stdio adapter implements initialization, ping, tool discovery and tool invocation for the pinned 2025-11-25 specification. We evaluated the official Rust SDK's feature set. Its server and async transport machinery would add dependencies to host a small synchronous interface with an existing reflection registry. This slice uses the workspace's JSON support and Rust standard I/O. Re-evaluate the SDK when adding server notifications, cancellation and attached Studio sessions. The game and its Wasm dependency graph remain independent of the host. An independent compatibility check using the official TypeScript SDK 1.32.2 negotiated the session and read the Meadowbrook template's tool list and schemas. [Rust SDK features](https://docs.rs/crate/rmcp/3.13.0/features) and [MCP stdio specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
 
+### Amendment: the SDK re-evaluation for attached Studio sessions (2026-12-15)
+
+ADR-0014 Phase 2, in which Studio hosts the shared session, is the re-evaluation named above. Peter ruled (hub #3015) to keep the hand-rolled synchronous adapter, for these reasons:
+- **The host is serial by design.** It runs on the thread that owns the document: Studio's UI thread when Studio hosts, or one thread under `patina-mcp --host`. An async service model would add nothing there.
+- **The schemas are generated.** They come from the reflection registry, under the tools/list size budget.
+- **There is nothing to reuse.** No MCP SDK, `tokio-util` or `schemars` is in the lock, and ADR-0014's non-goals rule out an added async runtime.
+- **Licences.** Any new dependency's licence is Matthew's call.
+
+Server notifications already fit the per-client answer queue. Two things would reopen the question: a specification feature that is costly to hand-roll while staying local-only (tasks, progress or elicitation), or long tools moving to workers, which would make `notifications/cancelled` meaningful.
+
 ## Running a session
 
 Configure the MCP client to start this executable with the project and scene supplied as separate arguments. The scene path is relative to the project root.

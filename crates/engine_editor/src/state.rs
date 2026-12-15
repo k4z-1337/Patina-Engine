@@ -3428,7 +3428,9 @@ impl StudioState {
         }
         self.undo.history_labels()
     }
-    /// Undoes the latest command (`Ctrl+Z`).
+    /// Undoes Studio's own newest map entry (`Ctrl+Z`), not an agent's that came later
+    /// (ADR-0014 (g)). When a later entry builds on it, nothing changes yet: the step is held
+    /// as [`Self::history_prompt`] for the user to confirm with what goes with it.
     pub fn undo(&mut self) -> Result<Option<String>, SceneSdkError> {
         self.guard_not_playing("Undo")?;
         if let Some(draft) = self.active_prefab_draft() {
@@ -3439,13 +3441,51 @@ impl StudioState {
         {
             return Ok(self.loop_drafts.get_mut(rel_path).and_then(|d| d.undo()));
         }
-        let res = self
-            .undo
-            .undo(&mut self.doc, &self.registry, &self.prefabs)?;
-        if let Some(label) = &res {
-            self.after_map_history_step(std::slice::from_ref(label), "Undo");
+        let Some(id) = self.undo.newest_undo_by(engine_scene::actor::STUDIO) else {
+            self.nothing_of_yours(self.undo.undo_len(), "undo");
+            return Ok(None);
+        };
+        self.own_history_step(id, true)
+    }
+
+    /// Ctrl+Z or Ctrl+Y on Studio's own map entry `id`: done at once when nothing else must go
+    /// with it, otherwise held as [`Self::history_prompt`].
+    fn own_history_step(&mut self, id: u64, undo: bool) -> Result<Option<String>, SceneSdkError> {
+        let result = if undo {
+            self.undo_map_entry(id, false)
+        } else {
+            self.redo_map_entry(id, false)
+        };
+        match result {
+            Ok(labels) => {
+                self.history_prompt = None;
+                Ok(labels.into_iter().next())
+            }
+            Err(engine_scene::HistoryRefusal::Dependents { id, dependents }) => {
+                self.history_prompt = Some(HistoryPrompt {
+                    undo,
+                    entry: id,
+                    with: dependents,
+                });
+                Ok(None)
+            }
+            Err(engine_scene::HistoryRefusal::Failed(e)) => Err(e),
+            Err(e @ engine_scene::HistoryRefusal::NotFound { .. }) => {
+                Err(SceneSdkError::Io(e.to_string()))
+            }
         }
-        Ok(res)
+    }
+
+    /// Says why Ctrl+Z or Ctrl+Y did nothing while the map's history holds `others` entries,
+    /// none of them Studio's.
+    fn nothing_of_yours(&mut self, others: usize, verb: &str) {
+        if others > 0 {
+            let words = format!(
+                "Nothing of yours to {verb}. The Undo History panel lists every entry, an agent's too."
+            );
+            self.log(LogLevel::Info, words.clone());
+            self.last_error_banner = Some(words);
+        }
     }
 
     /// Undoes map history entry `id` from the Undo History panel (ADR-0014 (g)): any entry, not
@@ -3588,7 +3628,8 @@ impl StudioState {
         }
     }
 
-    /// Redoes the latest undone command (`Ctrl+Y`).
+    /// Redoes Studio's own most recently undone map entry (`Ctrl+Y`, `Ctrl+Shift+Z`), as
+    /// [`Self::undo`] does.
     pub fn redo(&mut self) -> Result<Option<String>, SceneSdkError> {
         self.guard_not_playing("Redo")?;
         if let Some(draft) = self.active_prefab_draft() {
@@ -3599,13 +3640,11 @@ impl StudioState {
         {
             return Ok(self.loop_drafts.get_mut(rel_path).and_then(|d| d.redo()));
         }
-        let res = self
-            .undo
-            .redo(&mut self.doc, &self.registry, &self.prefabs)?;
-        if let Some(label) = &res {
-            self.after_map_history_step(std::slice::from_ref(label), "Redo");
-        }
-        Ok(res)
+        let Some(id) = self.undo.newest_redo_by(engine_scene::actor::STUDIO) else {
+            self.nothing_of_yours(self.undo.redo_len(), "redo");
+            return Ok(None);
+        };
+        self.own_history_step(id, false)
     }
 
     /// Saves `self.doc` to `self.scene_path` (`Ctrl+S`), marking `UndoStack` clean.

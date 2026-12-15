@@ -8909,6 +8909,17 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Gates: `engine_scene`, `engine_editor`, `engine_mcp` and `engine_session` suites, 692 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features) and wasm32.
     - README verified unaffected: the Undo History panel already showed entries without an actor as Studio's.
 
+213. **Goal 1, ADR-0014 Phase 2, slice S3: the new Ctrl+Z and redo; Peter's Phase 2 rulings recorded.**
+    - Peter ruled on the Phase 2 plan (hub #3015). ADR-0014 now records the rulings under its acceptance: engine_editor may depend on engine_mcp (non-wasm, with `cargo tree` guards); hosting only; presence as an output-only `session_info.session.actors`; `conflict_path` as diagnostics; one registry construction for both hosts; sharing opt-in with execute tools on; an agent's `project_upgrade` refused under a Studio host; the parity boundary.
+    - ADR-0012 gains the SDK re-evaluation amendment: the hand-rolled synchronous adapter stays, with the reasons and what would reopen it.
+    - **Ctrl+Z** (`StudioState::undo`) now undoes Studio's own newest map entry (`newest_undo_by("studio")`), not an agent's that came later. **Ctrl+Y and Ctrl+Shift+Z** (`redo`) redo Studio's own most recently undone entry.
+      - Both go through `undo_map_entry` and `redo_map_entry`, as the Undo History panel does. When a later entry builds on Studio's, nothing changes: the step is held as `history_prompt` ("needs N other entries", "Undo all N"), exactly as in the panel.
+      - With no entry of Studio's but others present, the banner and log say "Nothing of yours to undo" and point to the panel.
+      - Prefab, loop and script drafts are unchanged. With Studio as the only actor, behaviour is unchanged.
+    - Test: `ctrl_z_takes_back_studios_own_edit_and_asks_before_an_agents` presses the real shortcuts through `handle_global_shortcuts` and asserts after every press. It fails with the old Ctrl+Z, which undid the agent's newer entry.
+    - Gates: `engine_editor` and `engine_mcp` suites, 590 passed; clippy `-D warnings`.
+    - README verified unaffected: Studio does not share yet, and alone its Ctrl+Z behaves as before.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

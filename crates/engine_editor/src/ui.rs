@@ -10597,6 +10597,131 @@ mod map_history_panel_tests {
         frame(ctx, studio, Vec::new(), time)
     }
 
+    /// Presses Ctrl+`key` (with Shift when `shift`) through Studio's shortcuts, then draws the
+    /// Undo History panel.
+    fn press(
+        ctx: &egui::Context,
+        studio: &mut StudioState,
+        time: &mut f64,
+        key: egui::Key,
+        shift: bool,
+    ) -> Vec<(String, egui::Pos2)> {
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            shift,
+            ..Default::default()
+        };
+        *time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            time: Some(*time),
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            handle_global_shortcuts(
+                &ui.ctx().clone(),
+                studio,
+                &mut StudioUiInteraction::default(),
+                false,
+            );
+            draw_undo_history_panel(ui, studio);
+        });
+        out.textures_delta.clear();
+        // The keys are let go before anything else is clicked.
+        frame(
+            ctx,
+            studio,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::default())],
+            time,
+        )
+    }
+
+    /// Ctrl+Z takes back Studio's own newest edit, not an agent's that came after it, and
+    /// Ctrl+Shift+Z puts it back. When the agent's edit builds on Studio's, Ctrl+Z asks first,
+    /// as the panel does, and "Undo all 2" undoes both as one change. With nothing of Studio's
+    /// left, Ctrl+Z says so and changes nothing. Checked after every press.
+    #[test]
+    fn ctrl_z_takes_back_studios_own_edit_and_asks_before_an_agents() {
+        let mut studio = StudioState::new_with_sample();
+        let entity = *studio.doc.entities.keys().next().unwrap();
+        let other = *studio.doc.entities.keys().nth(1).unwrap();
+        let xy = |studio: &StudioState, id| {
+            studio.doc.entities[&id].components["engine.transform"]["xy"].clone()
+        };
+        let (start, other_start) = (xy(&studio, entity), xy(&studio, other));
+        let set = |studio: &mut StudioState, actor: &str, id, value: [f32; 2]| {
+            // An agent's request lands on the same history under its own actor.
+            studio.undo.set_actor(actor);
+            studio
+                .set_entity_property(id, "engine.transform", "xy", json!(value), None)
+                .unwrap();
+            studio.undo.set_actor(engine_scene::actor::STUDIO);
+        };
+        set(
+            &mut studio,
+            engine_scene::actor::STUDIO,
+            entity,
+            [10.0, 20.0],
+        );
+        set(&mut studio, "stdio:agent-a", other, [30.0, 40.0]);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        frame(&ctx, &mut studio, Vec::new(), &mut time);
+
+        press(&ctx, &mut studio, &mut time, egui::Key::Z, false);
+        assert_eq!(xy(&studio, entity), start, "Studio's own edit is undone");
+        assert_eq!(xy(&studio, other), json!([30.0, 40.0]), "the agent's stays");
+
+        press(&ctx, &mut studio, &mut time, egui::Key::Z, true);
+        assert_eq!(xy(&studio, entity), json!([10.0, 20.0]), "and redone");
+        assert_eq!(xy(&studio, other), json!([30.0, 40.0]));
+
+        set(&mut studio, "stdio:agent-a", entity, [50.0, 60.0]);
+        let revision = studio.undo.revision();
+        let nodes = press(&ctx, &mut studio, &mut time, egui::Key::Z, false);
+        assert!(
+            nodes.iter().any(|(l, _)| l.contains("needs 1 other entry")),
+            "{nodes:?}"
+        );
+        assert_eq!(
+            (xy(&studio, entity), studio.undo.revision()),
+            (json!([50.0, 60.0]), revision),
+            "nothing changes before the confirm"
+        );
+
+        click(&ctx, &mut studio, &mut time, "Undo all 2", 0);
+        assert_eq!(xy(&studio, entity), start);
+        assert_eq!(xy(&studio, other), json!([30.0, 40.0]));
+        assert_eq!(studio.undo.revision(), revision + 1, "one change");
+
+        press(&ctx, &mut studio, &mut time, egui::Key::Z, false);
+        assert_eq!(xy(&studio, other), json!([30.0, 40.0]), "the agent's stays");
+        assert!(
+            studio
+                .last_error_banner
+                .as_deref()
+                .is_some_and(|b| b.starts_with("Nothing of yours to undo")),
+            "{:?}",
+            studio.last_error_banner
+        );
+        assert_ne!(other_start, json!([30.0, 40.0]));
+    }
+
     /// The panel lists every map entry with its ID and actor and undoes one that is not the
     /// newest; one that a later entry builds on asks first, and "Undo all 2" undoes both.
     #[test]

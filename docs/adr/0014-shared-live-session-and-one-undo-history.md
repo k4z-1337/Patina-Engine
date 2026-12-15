@@ -10,7 +10,19 @@ Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992
 - The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
 - (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
 
-Progress is in HANDOFF items 190–212.
+Phase 2 rulings by Peter (hub #3015, 2026-12-15), on the plan in hub #3014: Studio keeps its own document and history and lends the hosted map to an embedded engine_mcp session for each batch of agent requests, with a guard that hands it back with actor `studio` even on panic, a UI-thread wake, and one disk tracker.
+- **Crate boundary.** engine_editor may depend on engine_mcp, non-wasm only, as the editor-only host library. No `engine_host` crate is extracted in this gate. CI's `cargo tree` guards must prove engine_mcp, the IPC and tokio `net` stay out of the player and Wasm trees. If the dependency cycle's feature unification breaks those guards, that slice stops and is reported; the guards are not weakened. This amends (a)'s "a new editor-only crate"; the hosting slice records it.
+- **Hosting only.** Phase 2 ships Studio hosting. When an agent's `--write` session or a `patina-mcp --host` already holds the root, Studio refuses plainly, naming the holder and the next step. Studio as a client (Option 2) is not built.
+- **Presence.** Only an output-only `session_info.session.actors` (connected actor labels and kind), if it adds nothing to tools/list. Otherwise Scenario A step 1 is dropped and the drop is named. Leases, selection, viewport, panel and activity presence stay Phase 3.
+- **`conflict_path`.** Ships as additive diagnostics: the first overlap with later entries' touched paths, in the history spelling (`/entities/<id>/components/engine.transform/xy`). Detection stays document-level with rejection, and `path: "expected_revision"` stays.
+- **MCP-4** changes status only when Scenario A passes headless in CI, with the item-207 adaptation (an undo is a log change, not a new entry) and drafts and loops named as remaining.
+- **Registry.** One registry construction for both hosts, so hosted and headless validate identically: the starter and engine component descriptors always, project and sample content only as the project declares it. A hosted-versus-headless test pins it.
+- **Defaults.** Sharing is opt-in (`--share` and a Studio command), local only. Execute-tier tools stay on while Studio hosts, serial as today; a long export or playtest blocks Studio's UI while it runs, and that is documented. A tool is refused only if a test proves deadlock, reentrancy or a data race.
+- **Agent `project_upgrade`** under a Studio host is refused with `session_hosted_by_studio`, naming the next step.
+- **Parity.** A CLI flag, a `CommandAction` and `session_info` are enough. An agent cannot stop a human's host: that is a security boundary, documented as one.
+- **SDK.** The hand-rolled synchronous JSON-RPC adapter stays, recorded as an ADR-0012 amendment. No new dependency.
+
+Progress is in HANDOFF items 190–213.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
