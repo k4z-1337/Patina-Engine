@@ -8835,6 +8835,22 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - a refused undo is not written to the audit.
     - **README updated:** the --host paragraph now says how undo works across agents and that a stale edit names who changed the map; the intro says Studio's Undo History panel undoes any map entry by its ID.
 
+208. **Goal 1, ADR-0014 Phase 1: Scenario B passes, without its lease step.**
+    - `shared_session.rs`, `scenario_b_two_agents`, runs the ADR's steps 2 to 8 with agent A in Studio's place, on one `patina-mcp --host`:
+      - B's edit planned at R0 is refused with `revision_conflict`. The refusal has `path` `expected_revision`, `document` (the map), `expected` R0, `actual` R1, `by` (A's actor, entry `h1`, `edit`) and a hint. The document, revision and history entries are unchanged.
+      - B re-reads and dry-runs; the revision does not move. B commits (`h2`, `stdio:agent-b`), and A reads `[20,0]` at once.
+      - A undoes B's `h2` by its ID, and B undoes A's `h1`, which nothing live builds on now (item 207's difference from (g)). `undo_conflict` and the cascade are covered by `agents_undo_each_others_entries_by_id`.
+      - The session log lists edit `h1` (A), edit `h2` (B), undo `h2` (A), undo `h1` (B).
+      - An `expected_revision` of `u64::MAX - 1` is refused, echoed as a decimal string. Entry IDs near `u64::MAX` are covered by item 207's test.
+      - The host's save writes the document. A second save from the other client raises no `external_change`.
+    - No code changed. The test passed on its first run, so it is an acceptance test of items 206 and 207, not a fix.
+    - **Remain (named):**
+      - the lease step ("kill agent A while it holds a document lease"), which is Phase 3;
+      - Recording a refusal in the audit is not built; the ADR asserts it only once it is.
+      - `conflict_path` is Phase 4.
+      - Windows named pipes.
+    - **README verified unaffected:** the --host paragraph already says what this test proves.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8860,6 +8876,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - An upgrade waits for Studio's unsaved work (item 205). With that, ADR-0014 Phase 0 is done.
    - Phase 1: a headless host serves several agents on one map (item 206).
    - Selective undo by entry ID across agents, and conflicts naming who changed the map (item 207). Phase 1's bullets are done, except the lease step of Scenario B (Phase 3) and Windows pipes.
+   - Scenario B passes without its lease step (item 208). Phase 1 is done on Unix.
    - Next: Phase 2, Studio attaches (hosts or joins; the new Ctrl+Z; ADR-0012 SDK re-evaluation; Scenario A). Studio's History panel with undo by entry ID is in (item 207).
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.

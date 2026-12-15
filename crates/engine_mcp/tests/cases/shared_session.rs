@@ -434,3 +434,122 @@ fn clients_with_the_same_name_stay_apart() {
     assert_eq!(empty["code"], "empty_history", "{empty}");
     assert_eq!(xy(&mut b, &entity), json!([10.0, 0.0]));
 }
+
+/// ADR-0014's Scenario B, steps 2 to 8 with agent A in Studio's place (the lease step is Phase
+/// 3). B's edit planned at an older revision is refused naming the map and A's entry, and
+/// changes nothing; B re-reads, dry-runs and commits; A undoes B's edit by its ID and B undoes
+/// A's; the session log names each change; the host's save is the document, with no
+/// `external_change`. Revisions near `u64::MAX` are refused plainly.
+#[test]
+fn scenario_b_two_agents() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
+    let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let entity = a.call("scene_summary", json!({}), true)["entities"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let original = xy(&mut a, &entity);
+    let newest = |c: &mut Client| {
+        c.call("history_list", json!({}), true)["entries"]["listed"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    };
+
+    // 2. A sets the position at R0.
+    let r0 = revision(&mut a);
+    set_xy(&mut a, &entity, [10.0, 0.0], &r0, true);
+    let r1 = revision(&mut a);
+    let h1 = newest(&mut a);
+    assert_eq!(h1["actor"], "stdio:agent-a");
+    let h1 = h1["entry"].clone();
+
+    // 3. B's edit planned at R0 is refused, and nothing changes.
+    let entries_before = b.call("history_list", json!({}), true)["entries"].clone();
+    let refused = set_xy(&mut b, &entity, [20.0, 0.0], &r0, false);
+    assert_eq!(refused["code"], "revision_conflict", "{refused}");
+    assert_eq!(refused["path"], "expected_revision");
+    assert_eq!(refused["document"], MAP);
+    assert_eq!((&refused["expected"], &refused["actual"]), (&r0, &r1));
+    assert_eq!(
+        refused["by"],
+        json!({"actor": "stdio:agent-a", "entry": h1, "change": "edit"})
+    );
+    assert!(refused["hint"].as_str().is_some_and(|h| !h.is_empty()));
+    assert_eq!(xy(&mut b, &entity), json!([10.0, 0.0]));
+    assert_eq!(revision(&mut b), r1);
+    assert_eq!(
+        b.call("history_list", json!({}), true)["entries"],
+        entries_before
+    );
+
+    // 4. B re-reads, dry-runs (the revision stays), then commits.
+    let r = revision(&mut b);
+    b.call(
+        "transaction_apply",
+        json!({"expected_revision": r, "label": "Move", "dry_run": true, "edits": [
+            {"op": "component.set", "entity": entity, "component": "engine.transform",
+             "field": "xy", "value": [20.0, 0.0]}]}),
+        true,
+    );
+    assert_eq!(revision(&mut b), r1);
+    set_xy(&mut b, &entity, [20.0, 0.0], &r1, true);
+    let h2 = newest(&mut b);
+    assert_eq!(h2["actor"], "stdio:agent-b");
+    let h2 = h2["entry"].clone();
+    assert_eq!(xy(&mut a, &entity), json!([20.0, 0.0]), "A sees it at once");
+
+    // 5. A undoes B's entry by its ID.
+    let r = revision(&mut a);
+    a.call("undo", json!({"expected_revision": r, "entry": h2}), true);
+    assert_eq!(xy(&mut b, &entity), json!([10.0, 0.0]));
+
+    // 6. B undoes A's entry: nothing live builds on it now.
+    let r = revision(&mut b);
+    b.call("undo", json!({"expected_revision": r, "entry": h1}), true);
+    assert_eq!(xy(&mut a, &entity), original);
+
+    // 7. The session log names each change, its actor and entry.
+    let changes = a.call("history_list", json!({}), true)["changes"]["listed"].clone();
+    let got: Vec<Value> = changes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| json!([c["actor"], c["entry"], c["change"]]))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            json!(["stdio:agent-a", h1, "edit"]),
+            json!(["stdio:agent-b", h2, "edit"]),
+            json!(["stdio:agent-a", h2, "undo"]),
+            json!(["stdio:agent-b", h1, "undo"]),
+        ]
+    );
+
+    // A revision near u64::MAX is refused plainly, naming it.
+    let far = (u64::MAX - 1).to_string();
+    let refused = set_xy(&mut a, &entity, [1.0, 1.0], &json!(far), false);
+    assert_eq!(refused["code"], "revision_conflict", "{refused}");
+    assert_eq!(refused["expected"], far);
+
+    // 8. The host saves: the file is the document, and a second save raises no
+    // external_change.
+    let r = revision(&mut a);
+    a.call("scene_save", json!({"expected_revision": r}), true);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(MAP)).unwrap()).unwrap();
+    assert_eq!(
+        saved["entities"][&entity]["components"]["engine.transform"]["xy"],
+        original
+    );
+    let r = revision(&mut b);
+    b.call("scene_save", json!({"expected_revision": r}), true);
+}
