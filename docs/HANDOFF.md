@@ -9490,6 +9490,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Proof: `guide_conformance` passes natively and under Wasmtime on wasm32-wasip1 (13 of 13 each). All of `engine_script` passes on wasip1 (124) and natively (124). Mutations caught: the runtime reporting no replays (fails natively with two and four workers) and always reporting one (fails with none and one). Clippy `-D warnings` all targets on 1.100.1 and 1.98.1 natively and on 1.100.1 for wasip1 (1.98.1 here has no wasip1 target installed); fmt.
     - CI still does not run `engine_script` on wasip1; no workflow change in this slice. README verified unaffected.
 
+275. **Goal 6: STATUS.md brought up to date with main** (Peter, hub #3130). It said "Last updated 2026-12-11" and contradicted later work on main. Each claim changed, with its evidence:
+    - "spot lights are refused" by export: spot lights export as glows bounded by their cones (item 251; `engine.spot_light2d` is in export's allowed list, `engine_sprite/src/project/export.rs`).
+    - "script camera cues … are not played by exports yet": a shake that names one of the scene's shakes plays in exports and Studio's Play, and other cues are reported with the reason (item 248; `engine_script::unplayed::not_played`).
+    - "Studio's viewport does not draw lights or materials": it draws point and spot light glows (item 252, `viewport_gpu::GlowPass`), sprite surface materials (item 257) and Aseprite tilemap tile selections (item 271). The limits stay stated: post-stage materials are game-only, and a tile filter meant for the painted map is refused until its tile numbering is decided (item 254).
+    - "an ECS listen-server host is open": done (item 39, `ListenServerPlugin`; open queue item 6).
+    - The CI section's Wasmtime suite now says it does not run `engine_script` (item 274).
+    - New paragraph of open limits on main: CI not green (macOS item 222's Metal test, and the 2D frame budgets workflow); the shared session unproven on macOS (item 272); post-quantum key exchange not on main; the lean 2D renderer not cut (Goal 5c); Preview 1 predating main's work.
+    - Left as written, since main can neither prove nor disprove it here: "the hosted WebGPU job fails intermittently" (frame budgets), "Windows capture verification is pending" (debugger row), and the historical measurements and Preview 1 size table. The repository link names `mclol0`, as the README's does; GitHub redirects it.
+    - README cross-checked for the same claims: it already says spot lights export as glows, camera shakes play, the map draws lights and surface materials with tile selections, and post-stage materials are game-only. README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
